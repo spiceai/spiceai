@@ -7,9 +7,10 @@ description: >
   exactly right after it; from its start through three appends it sends one
   data-file LIST, and its scans none; a kill during an append leaves no partial
   write; an instance that loses its directory serves every row with the source
-  down, three times; a copy of the location at another prefix serves the same
-  rows; a data file that is truncated, then deleted, fails the query with
-  its error each time, and `mode: file_create` reloads the dataset. The
+  down, three times; a data file that is truncated, then deleted, fails the
+  query with its error each time, and `mode: file_create` reloads the dataset;
+  a read replica at a new prefix becomes ready and serves the same rows with
+  the source down, refuses a refresh, and leaves the object keys intact. The
   `today` variant (no flag, local data) gives the same answers where it takes
   part; the steps that need the location are for object-native-s3 only.
 
@@ -165,38 +166,8 @@ steps:
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/facts-, contains: .vortex, min: 1 }
     only: *in-location
 
-  # A copy of the location at another prefix, with the source down and the
-  # original deleted: the dataset serves the same rows from the copy, so its
-  # placement is recorded relative to the location.
-  - stop: {}
-    only: *in-location
-  - stop-source: src
-    only: *in-location
-  - source-exec:
-      lake: |
-        copy state/ moved/
-        delete-prefix state/
-    only: *in-location
-  - assert-objects: { source: lake, prefix: state/, max: 0 }
-    only: *in-location
-  - start:
-      ready: false
-      patch: { spicepod: { runtime: { state: { location: 's3://${sources.lake.bucket}/moved/' } } } }
-    only: *in-location
-  - query: SELECT * FROM facts
-    expect: { same-as: before-wipe }
-    eventually: 60s
-    only: *in-location
-  - start-source: src
-    only: *in-location
-  - wait-ready: { timeout: 60s }
-    only: *in-location
   - query: SELECT * FROM facts
     eventually: 60s
-  - assert-objects: { source: lake, prefix: moved/cayenne/v1/datasets/facts-, contains: .vortex, min: 1 }
-    only: *in-location
-  - assert-objects: { source: lake, prefix: state/, max: 0 }
-    only: *in-location
 
   # A data file truncated, then deleted: each query fails with its error and
   # returns no rows, rather than fewer. `mode: file_create` reloads the dataset
@@ -204,7 +175,7 @@ steps:
   # the file from the store rather than the segments this process already
   # holds, and each query reads rows, since `count(*)` and `sum` are answered
   # from maintained aggregates without the data files.
-  - source-exec: { lake: 'truncate-first moved/cayenne/v1/datasets/facts- .vortex' }
+  - source-exec: { lake: 'truncate-first state/cayenne/v1/datasets/facts- .vortex' }
     only: *in-location
   - restart: {}
     only: *in-location
@@ -217,7 +188,7 @@ steps:
   - query: SELECT id, ts FROM facts WHERE v > 0
     expect-error: "so the query fails rather than return partial results. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     only: *in-location
-  - source-exec: { lake: 'delete-first moved/cayenne/v1/datasets/facts- .vortex' }
+  - source-exec: { lake: 'delete-first state/cayenne/v1/datasets/facts- .vortex' }
     only: *in-location
   - restart: {}
     only: *in-location
@@ -236,7 +207,7 @@ steps:
   - query: SELECT * FROM facts
     eventually: 60s
   - assert-log:
-      contains: ["Dataset 'facts' \\(cayenne\\) dropped its acceleration for `mode: file_create` and reloads from its source into a new folder in the state location\\. Its previous folder 's3://[^']+/moved/cayenne/v1/datasets/facts-[^']+' is deleted once the data-file retention has passed and no query reads it; if Spice stops first, it is deleted at a later start\\."]
+      contains: ["Dataset 'facts' \\(cayenne\\) dropped its acceleration for `mode: file_create` and reloads from its source into a new folder in the state location\\. Its previous folder 's3://[^']+/state/cayenne/v1/datasets/facts-[^']+' is deleted once the data-file retention has passed and no query reads it; if Spice stops first, it is deleted at a later start\\."]
       lacks: ['Deleted the acceleration data directory', 'were not removed from the object store']
     only: *in-location
   - restart:
@@ -245,7 +216,61 @@ steps:
   - query: SELECT * FROM facts
     eventually: 60s
   - query: SELECT count(*) AS n, sum(v) AS s FROM facts
-  - assert-objects: { source: lake, prefix: moved/cayenne/v1/datasets/facts-, contains: .vortex, min: 1 }
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/facts-, contains: .vortex, min: 1 }
     only: *in-location
   - assert-files: { lacks: ['(^|/)s3:', '\.vortex$'], lacks-dirs: ['^\.spice/data/facts/'] }
+    only: *in-location
+
+  # With the writer stopped and its original prefix deleted, the new instance
+  # serves the copied rows without PostgreSQL. Keep the starting keys under a
+  # separate prefix so both unexpected additions and removals are visible.
+  - stop: {}
+    only: *in-location
+  - stop-source: src
+    only: *in-location
+  - source-exec:
+      lake: |
+        copy state/ moved/
+        copy moved/ moved-before-start/
+        delete-prefix state/
+    only: *in-location
+  - assert-objects: { source: lake, prefix: state/, max: 0 }
+    only: *in-location
+  - start:
+      ready: false
+      patch: { spicepod: { runtime: { state: { location: 's3://${sources.lake.bucket}/moved/' } } } }
+    only: *in-location
+  - assert-log:
+      count:
+        ' INFO .*State location ''s3://[^/'' ]+/moved/'' is a copy of ''s3://[^/'' ]+/state'', so this instance is a read replica: it serves the accelerated datasets stored there as they arrive, and does not write to the location\.$': 1
+    eventually: 5s
+    only: *in-location
+  - http: { path: /v1/ready, method: GET }
+    expect: { status: 200 }
+    eventually: 60s
+    only: *in-location
+  - query: SELECT * FROM facts
+    expect: { same-as: before-wipe }
+    eventually: 60s
+    only: *in-location
+  - http:
+      path: /v1/datasets/facts/acceleration/refresh
+      method: POST
+    expect:
+      status: 500
+      json:
+        - pointer: /message
+          equals: "Failed to refresh dataset 'facts' (cayenne): this instance is a read replica of 's3://${sources.lake.bucket}/state' and does not refresh datasets. Refresh it on the deployment that writes that location."
+    only: *in-location
+  - assert-objects: { source: lake, prefix: moved/cayenne/v1/datasets/facts-, contains: .vortex, min: 1 }
+    only: *in-location
+  - stop: {}
+    only: *in-location
+  - source-query: { lake: 'keys-only-in moved moved-before-start instance' }
+    expect: { rows: [] }
+    only: *in-location
+  - source-query: { lake: 'keys-only-in moved-before-start moved instance' }
+    expect: { rows: [] }
+    only: *in-location
+  - assert-objects: { source: lake, prefix: state/, max: 0 }
     only: *in-location

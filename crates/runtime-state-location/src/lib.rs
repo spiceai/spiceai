@@ -45,7 +45,8 @@ pub mod metrics;
 pub mod scheduler_deprecation;
 
 pub use check::{
-    CheckError, FORMAT_FILE, FORMAT_VERSION, RUNTIME_STATE_DOCS, StateLocationCheck, check_location,
+    CheckError, FORMAT_FILE, FORMAT_VERSION, RUNTIME_STATE_DOCS, StateLocationCheck,
+    StateLocationRole, check_location,
 };
 
 fn s3_parameters() -> Vec<ParameterSpec> {
@@ -387,6 +388,48 @@ impl StoreIdentity {
     }
 }
 
+/// The address recorded in a state location's format file.
+///
+/// # Errors
+/// Returns an error when `location` is not a URL or is an invalid local file URL.
+pub fn canonical_location(location: &str) -> Result<String> {
+    let usage = StateFeature::StartupCheck.usage();
+    let url = Url::parse(location).context(InvalidStateLocationSnafu { usage, location })?;
+    let url = if url.scheme() == "file" {
+        let invalid = || Error::InvalidFileLocation {
+            usage,
+            location: location.to_string(),
+        };
+        let local_path = url.to_file_path().map_err(|()| invalid())?;
+        Url::from_file_path(local_path).map_err(|()| invalid())?
+    } else {
+        url
+    };
+    let scheme = match url.scheme() {
+        "gcs" => "gs",
+        "abfss" => "abfs",
+        scheme => scheme,
+    };
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let mut address = format!("{scheme}://");
+    if scheme == "abfs" && !url.username().is_empty() {
+        // The Hadoop-style ABFS URL puts the container name before the host.
+        address.push_str(url.username());
+        address.push('@');
+    }
+    address.push_str(&host);
+    // The startup store keeps the URL path encoded, and Path::from skips
+    // empty segments when turning its prefix into an object key.
+    for segment in url.path().split('/').filter(|segment| !segment.is_empty()) {
+        address.push('/');
+        address.push_str(segment);
+    }
+    if address == "file://" {
+        address.push('/');
+    }
+    Ok(address)
+}
+
 /// [`build_object_store`] without the metrics: the caller meters the store with
 /// [`metrics::metered`], once for each feature whose requests go through it.
 /// Also returns the store's [`StoreIdentity`] for an `s3://` location (`None`
@@ -401,6 +444,30 @@ pub async fn build_unmetered_object_store(
     io_runtime: Handle,
     state: &StateLocation,
     feature: StateFeature,
+) -> Result<LocationStore> {
+    build_unmetered_store(secrets, io_runtime, state, feature, false).await
+}
+
+/// Build the store of an existing copy without provisioning its directory or
+/// exposing unfinished uploads for cleanup. The caller must guard writes.
+///
+/// # Errors
+/// As [`build_unmetered_object_store`].
+pub async fn build_unmetered_replica_store(
+    secrets: Arc<RwLock<Secrets>>,
+    io_runtime: Handle,
+    state: &StateLocation,
+    feature: StateFeature,
+) -> Result<LocationStore> {
+    build_unmetered_store(secrets, io_runtime, state, feature, true).await
+}
+
+async fn build_unmetered_store(
+    secrets: Arc<RwLock<Secrets>>,
+    io_runtime: Handle,
+    state: &StateLocation,
+    feature: StateFeature,
+    replica: bool,
 ) -> Result<LocationStore> {
     let usage = feature.usage();
     let state_location = state.location.as_str();
@@ -428,12 +495,14 @@ pub async fn build_unmetered_object_store(
                 location: state_location.to_string(),
             })?;
 
-        tokio::fs::create_dir_all(&local_path)
-            .await
-            .context(CreateLocalDirectorySnafu {
-                usage,
-                location: local_path.display().to_string(),
-            })?;
+        if !replica {
+            tokio::fs::create_dir_all(&local_path)
+                .await
+                .context(CreateLocalDirectorySnafu {
+                    usage,
+                    location: local_path.display().to_string(),
+                })?;
+        }
 
         // The Cayenne metastore acknowledges a source once its commit is
         // published, so its puts, and those of the data files the commit names,
@@ -451,7 +520,7 @@ pub async fn build_unmetered_object_store(
             location: local_path.display().to_string(),
             source: Box::new(source),
         })?;
-        let unfinished_uploads = cayenne.then(|| {
+        let unfinished_uploads = (cayenne && !replica).then(|| {
             Arc::new(local.unfinished_uploads()) as Arc<dyn object_store_occ::UnfinishedUploads>
         });
         let store: Arc<dyn ObjectStore> = Arc::new(local);
@@ -526,7 +595,7 @@ pub async fn build_unmetered_object_store(
             bucket: url.host_str().unwrap_or_default().to_string(),
             prefix: base_prefix.clone(),
         });
-        if cayenne {
+        if cayenne && !replica {
             let (store, uploads) =
                 builder
                     .build_with_unfinished_uploads()
@@ -773,6 +842,82 @@ mod tests {
     }
 
     /// A `runtime.state` `file://` location gives each feature its own folder.
+    #[test]
+    fn state_location_address_uses_the_configured_namespace_and_path() {
+        for (configured, expected) in [
+            (
+                "S3://user:password@US-BUCKET:9000/spice%20data/%252F/?region=test#fragment",
+                "s3://us-bucket/spice%20data/%252F",
+            ),
+            (
+                "gs://GCS-BUCKET/spice%2Fdata/",
+                "gs://gcs-bucket/spice%2Fdata",
+            ),
+            ("s3://bucket/team//spice/", "s3://bucket/team/spice"),
+            ("s3://bucket/team/./spice/", "s3://bucket/team/spice"),
+            ("gcs://GCS-BUCKET/", "gs://gcs-bucket"),
+            ("abfs://CONTAINER/spice/", "abfs://container/spice"),
+            (
+                "abfss://container@Account.dfs.core.windows.net/spice%20dir/",
+                "abfs://container@account.dfs.core.windows.net/spice%20dir",
+            ),
+            (
+                "file://localhost/tmp/spice%20data/",
+                "file:///tmp/spice%20data",
+            ),
+            ("file://localhost/", "file:///"),
+        ] {
+            let address = canonical_location(configured).expect("canonical address");
+            assert_eq!(address, expected, "{configured}");
+            assert_eq!(
+                canonical_location(&address).expect("the recorded address is valid"),
+                expected,
+                "{configured}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_check_accepts_locations_with_empty_or_dot_path_segments() {
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path;
+
+        for location in ["s3://bucket/team//spice/", "s3://bucket/team/./spice/"] {
+            let built = build_unmetered_object_store(
+                secrets(),
+                Handle::current(),
+                &runtime_state(location, S3_KEY_PARAMS),
+                StateFeature::StartupCheck,
+            )
+            .await
+            .expect("the startup store builds for this URL");
+            let prefix = Path::from(built.prefix);
+            assert_eq!(prefix, Path::from("team/spice/_spice"), "{location}");
+
+            let store = InMemory::new();
+            assert_eq!(
+                check_location(&store, &prefix, location)
+                    .await
+                    .expect("the startup check accepts the location"),
+                StateLocationRole::Writer,
+                "{location}"
+            );
+            let bytes = store
+                .get(&prefix.join(FORMAT_FILE))
+                .await
+                .expect("format record exists at the builder's key")
+                .bytes()
+                .await
+                .expect("read the format record");
+            assert_eq!(
+                bytes.as_ref(),
+                br#"{"format-version":1,"location":"s3://bucket/team/spice"}"#,
+                "{location}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn runtime_state_file_location_writes_each_feature_to_its_folder() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");

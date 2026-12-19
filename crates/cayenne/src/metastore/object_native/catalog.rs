@@ -77,7 +77,9 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
 
     fn data_write_gate(&self, table_id: &str) -> crate::catalog::DataWriteGate {
-        self.for_table(table_id).data_write_gate(table_id)
+        self.for_table(table_id)
+            .data_write_gate(table_id)
+            .with_read_only(self.copy_of().is_some())
     }
     async fn follow_commits(
         &self,
@@ -104,6 +106,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
 
     async fn list_table_names(&self) -> CatalogResult<Vec<String>> {
+        // On a copy, the open logs list the tables this instance can serve.
         let mut names: Vec<String> = self
             .on_every_log(|domain| async move { domain.list_table_names().await })
             .await?
@@ -163,7 +166,8 @@ impl MetadataCatalog for ObjectNativeCatalog {
         dataset_name: &str,
         data_dir_anchor: &std::path::Path,
     ) -> CatalogResult<crate::metastore::snapshot::DatasetMetastoreSlice> {
-        self.for_name(dataset_name)
+        self.dataset_for_read(dataset_name)
+            .await?
             .export_dataset_slice(dataset_name, data_dir_anchor)
             .await
     }
@@ -217,7 +221,10 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .await
     }
     async fn get_table(&self, table_name: &str) -> CatalogResult<TableMetadata> {
-        self.for_name(table_name).get_table(table_name).await
+        self.dataset_for_read(table_name)
+            .await?
+            .get_table(table_name)
+            .await
     }
     async fn get_sequence_number(&self, table_id: &str) -> CatalogResult<i64> {
         self.for_table(table_id).get_sequence_number(table_id).await
@@ -657,7 +664,8 @@ impl MetadataCatalog for ObjectNativeCatalog {
         table_name: &str,
         verify_digests: bool,
     ) -> CatalogResult<()> {
-        self.for_name(table_name)
+        self.dataset_for_read(table_name)
+            .await?
             .verify_existing_stored_data_files(table_name, verify_digests)
             .await
     }

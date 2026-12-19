@@ -128,9 +128,23 @@ impl MetadataCatalog for Domain {
     ) -> CatalogResult<crate::catalog::FollowedCommits> {
         // Only a table that may not write asks: a replica's, or one opened
         // before this instance last became the writer.
+        if let Some(follower) = &self.late_arrival_follower
+            && self.is_registry()
+        {
+            return follower
+                .advance(self, served_revision, super::late_arrival::clock_ms)
+                .await;
+        }
         self.inner.take().await.follow(served_revision).await
     }
     async fn init(&self) -> CatalogResult<()> {
+        if self
+            .late_arrival_follower
+            .as_ref()
+            .is_some_and(|follower| !follower.ready())
+        {
+            return Ok(());
+        }
         self.read().await?;
         Ok(())
     }
@@ -139,6 +153,13 @@ impl MetadataCatalog for Domain {
         inner.flush().await
     }
     async fn list_table_names(&self) -> CatalogResult<Vec<String>> {
+        if self
+            .late_arrival_follower
+            .as_ref()
+            .is_some_and(|follower| !follower.ready())
+        {
+            return Ok(Vec::new());
+        }
         Ok(self.read().await?.list_table_names())
     }
     async fn get_table(&self, table_name: &str) -> CatalogResult<TableMetadata> {
