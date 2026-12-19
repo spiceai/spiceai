@@ -2609,6 +2609,35 @@ impl Drop for DropThreadProbe {
     }
 }
 
+type ReplicaCatalogView = crate::metastore::object_native::ReplicaCatalogView;
+
+#[derive(Clone, Copy)]
+struct ReplicaHeadRead {
+    sent_at: Instant,
+    boot_ns: Option<u64>,
+}
+
+impl ReplicaHeadRead {
+    fn now() -> Self {
+        Self {
+            sent_at: Instant::now(),
+            boot_ns: crate::boot_clock::now_ns(),
+        }
+    }
+}
+
+struct ReplicaIndexLoad {
+    target: ReplicaCatalogView,
+    read: ReplicaHeadRead,
+    completion: tokio::sync::watch::Receiver<bool>,
+    runs: Arc<ParkingMutex<Option<super::lookup_index::PreparedFollowedRuns>>>,
+}
+
+enum HeadConfirmation {
+    Current,
+    Loading(tokio::sync::watch::Receiver<bool>),
+}
+
 /// A completed, cached scan view plus its identity and ordering metadata. Held by
 /// [`ScanViewCache::latest_complete`].
 struct CompletedScanView {
@@ -3733,6 +3762,10 @@ pub struct CayenneTableProvider {
     /// ([`Self::confirm_head`]); `u64::MAX` until it has. Shared across all
     /// clones for the same table.
     loaded_revision: Arc<AtomicU64>,
+    replica_catalog_view: Arc<ArcSwapOption<ReplicaCatalogView>>,
+    replica_index_load: Arc<ParkingMutex<Option<ReplicaIndexLoad>>>,
+    replica_served_read: Arc<ParkingMutex<Option<ReplicaHeadRead>>>,
+    replica_catalog_reload_incomplete: Arc<AtomicBool>,
     /// When the latest head confirmation that found the location unreachable
     /// gave up, and its error; `None` once a later one ends otherwise. A query
     /// that arrived before it gave up fails with it rather than make an
@@ -7911,7 +7944,7 @@ fn encode_shard_unit_bytes(target_size_bytes: usize) -> u64 {
 /// handed on in its place, so the write fails on it as it would have.
 ///
 /// Holds at most `limit_bytes` plus one batch, and nothing is read twice.
-async fn measure_small_input(
+pub(crate) async fn measure_small_input(
     mut stream: SendableRecordBatchStream,
     limit_bytes: u64,
 ) -> (SendableRecordBatchStream, Option<u64>) {
@@ -9198,6 +9231,48 @@ const fn append_only_merge_bytes(tiers: &super::compaction::CompactionTiers) -> 
 /// table of tiny files reads a bounded number of them however small they are.
 const APPEND_ONLY_MERGE_MAX_FILES: usize = 512;
 
+/// The most bytes a file's rows are taken to hold once decoded, per byte of the
+/// file, when [`sort_fits_one_merge`] sizes a sort of a pick from its files'
+/// bytes. A file's encodings (dictionaries, FSST, frame-of-reference and
+/// bit-packing of sorted columns) can shrink its rows many times, so this is
+/// generous. A pick whose rows decode to more still sorts, spilling to the
+/// compaction runtime's disk past its pool, as a sort of an uncut pick
+/// always could.
+const SORTED_PICK_DECODED_BYTES_PER_FILE_BYTE: u64 = 16;
+
+/// Whether sorting a pick of `pick_bytes` of files holds no more memory than one
+/// merge of `runs` sorted runs budgets for its working batches
+/// ([`util::stream_utils::MERGE_RUN_WORKING_BYTES`] a run): the rows decoded
+/// ([`SORTED_PICK_DECODED_BYTES_PER_FILE_BYTE`]), twice over, as a sort charges
+/// each batch it buffers at its size and its sorted copy's. Such a pick need not
+/// be cut to one merge: sorting it costs about what merging it would.
+#[doc(hidden)]
+#[must_use]
+pub fn sort_fits_one_merge(pick_bytes: u64, runs: usize) -> bool {
+    let merge_bytes = u64::try_from(runs).unwrap_or(u64::MAX).saturating_mul(
+        u64::try_from(util::stream_utils::MERGE_RUN_WORKING_BYTES).unwrap_or(u64::MAX),
+    );
+    pick_bytes
+        .saturating_mul(SORTED_PICK_DECODED_BYTES_PER_FILE_BYTE)
+        .saturating_mul(2)
+        <= merge_bytes
+}
+
+/// `cfg` limited to the files one merge of `runs` sorted runs takes beside the
+/// `named_files` a pass must also take; `None` when that leaves room for fewer
+/// than two, since a pick merges at least two.
+fn one_merge_picker_config(
+    cfg: &super::compaction::CompactionPickerConfig,
+    runs: usize,
+    named_files: usize,
+) -> Option<super::compaction::CompactionPickerConfig> {
+    let max_merge_files = runs.checked_sub(named_files).filter(|files| *files >= 2)?;
+    Some(super::compaction::CompactionPickerConfig {
+        max_merge_files,
+        ..cfg.clone()
+    })
+}
+
 /// The last segment of a `/`-separated path: a manifest may name a file by a path
 /// relative to the table, and a position deletion vector by its full location.
 fn file_name_of(path: &str) -> &str {
@@ -9507,8 +9582,7 @@ impl ColdGcMarksRegistry {
                 marks: released
                     .remove(key)
                     .filter(|released| !released.expired(now))
-                    .map(|released| released.marks)
-                    .unwrap_or_default(),
+                    .map_or_default(|released| released.marks),
                 holders: 0,
             });
         held.holders += 1;
@@ -9996,21 +10070,16 @@ impl CayenneTableProvider {
     /// its live schema; any other change to the stored schema leaves it
     /// refusing queries until it reopens the dataset. Called from
     /// [`Self::confirm_head`], after the reload of the listing.
-    async fn adopt_committed_schema(&self) -> Result<()> {
-        let stored = self
-            .catalog
-            .get_table(&self.table_metadata.table_name)
-            .await
-            .map_err(|source| Error::Catalog { source })?;
+    async fn adopt_committed_schema(&self, stored: &SchemaRef) -> Result<()> {
         let current = self.table_schema();
-        if stored.schema.as_ref() == current.as_ref() {
+        if stored.as_ref() == current.as_ref() {
             return Ok(());
         }
         let constraint_columns = self.constraint_columns();
         let ctx = EvolutionContext {
             constraint_columns: &constraint_columns,
         };
-        let change = match classify(&current, &stored.schema, &ctx) {
+        let change = match classify(&current, stored, &ctx) {
             SchemaEvolution::Identical => return Ok(()),
             SchemaEvolution::Widening(plan) => plan.describe(),
             SchemaEvolution::Incompatible { reason } => {
@@ -10027,7 +10096,7 @@ impl CayenneTableProvider {
         let index_shapes = self
             .lookup_index
             .as_ref()
-            .map(|state| state.shapes_for(&stored.schema))
+            .map(|state| state.shapes_for(stored))
             .transpose()
             .map_err(|message| Error::InvalidConfiguration {
                 table: self.table_metadata.table_name.clone(),
@@ -10039,7 +10108,7 @@ impl CayenneTableProvider {
             // The cold manifest and the statistics are read again from the
             // catalog at the new width by the reload that follows.
             self.cold_manifest.store(Arc::new(None));
-            self.install_schema_under_held_fence(&stored.schema, index_shapes)
+            self.install_schema_under_held_fence(stored, index_shapes)
                 .await?;
         }
         tracing::info!(
@@ -15102,6 +15171,23 @@ impl CayenneTableProvider {
         let mut orphans_reclaimed = RetiredDirReclaim::default();
         let mut failed = 0_u64;
         for batch in due.chunks(crate::dataset_storage::DELETE_BATCH) {
+            let allowed;
+            let batch = if self.table_writes.allows() {
+                batch
+            } else {
+                allowed = batch
+                    .iter()
+                    .filter(|key| {
+                        key.split_once('/')
+                            .is_none_or(|(dir, _)| dir != LOOKUP_INDEX_DIR_NAME)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if allowed.is_empty() {
+                    continue;
+                }
+                &allowed
+            };
             let mut orphans: Vec<(ObjectStorePath, u64)> = Vec::new();
             let mut retired: Vec<(ObjectStorePath, u64)> = Vec::new();
             {
@@ -16933,6 +17019,73 @@ impl CayenneTableProvider {
         runtime_env: Arc<RuntimeEnv>,
         options: CayenneTableProviderOpenOptions,
     ) -> CatalogResult<Self> {
+        let mut metadata = catalog.get_table(table_name).await?;
+        // Bind the same lease generation to opening the catalog and to the
+        // provider's storage and sequence allocator.
+        let table_writes = catalog.data_write_gate(&metadata.table_id).for_table();
+        let replica_view = if options.index_persistence == IndexPersistence::Enabled
+            && !metadata.vortex_config.memory_mode
+            && crate::metastore_layout::is_object_native_data_path(&metadata.path)
+            && !table_writes.allows()
+            && !validated_lookup_index_keys(
+                table_name,
+                &metadata.schema,
+                &options.secondary_indexes,
+                false,
+                &options.automatic_index_columns,
+            )?
+            .is_empty()
+            && let Some(native) = catalog
+                .as_any()
+                .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>(
+            ) {
+            // Pin all the reads opening this replica to the same committed
+            // files and registry, including reads while saved runs are loading.
+            let read = ReplicaHeadRead::now();
+            let view = tokio::time::timeout(
+                crate::metastore_layout::HEAD_CONFIRM_DEADLINE,
+                native.follow_replica_view(&metadata.table_id, u64::MAX),
+            )
+            .await
+            .map_err(|source| CatalogError::LocationUnreachable {
+                message: format!(
+                    "The location of table '{table_name}' did not answer before the read deadline"
+                ),
+                source: object_store::Error::Generic {
+                    store: "Cayenne",
+                    source: Box::new(source),
+                },
+            })??;
+            metadata = view.reader.get_table(table_name).await?;
+            Some((view, read))
+        } else {
+            None
+        };
+        let open = Box::pin(Self::new_internal_at_view(
+            table_name,
+            catalog,
+            runtime_env,
+            options,
+            metadata,
+            table_writes,
+            replica_view.clone(),
+        ));
+        if let Some((view, _)) = replica_view {
+            view.scope(open).await
+        } else {
+            open.await
+        }
+    }
+
+    async fn new_internal_at_view(
+        table_name: &str,
+        catalog: Arc<dyn MetadataCatalog>,
+        runtime_env: Arc<RuntimeEnv>,
+        options: CayenneTableProviderOpenOptions,
+        mut table_metadata: TableMetadata,
+        table_writes: crate::catalog::DataWriteGate,
+        replica_view: Option<(ReplicaCatalogView, ReplicaHeadRead)>,
+    ) -> CatalogResult<Self> {
         let CayenneTableProviderOpenOptions {
             retention_filters,
             time_retention_filter_builder,
@@ -16967,7 +17120,6 @@ impl CayenneTableProvider {
             catalog: _,
         } = taken_over;
 
-        let mut table_metadata = catalog.get_table(table_name).await?;
         let partition_key = super::partition_key::resolve_stored_partition_key(
             table_name,
             &table_metadata.schema,
@@ -16997,12 +17149,6 @@ impl CayenneTableProvider {
         // its own store, under a URL of its own (see `crate::dataset_storage`).
         // A `file://` table given no store (the `cayenne_vnext` flag off) keeps the
         // local data path, as it always has.
-        // Whether this table may write, bound once to the generation current
-        // now and shared by its data store, its sequence allocator and its
-        // reads (see `serves_from_writer`).
-        let table_writes = catalog
-            .data_write_gate(&table_metadata.table_id)
-            .for_table();
         let (object_store_config, dataset_storage) =
             if crate::is_object_store_path(&table_metadata.path)
                 && (object_store_config.is_some() || !table_metadata.path.starts_with("file://"))
@@ -17471,7 +17617,19 @@ impl CayenneTableProvider {
             scan_state_lock: Arc::new(tokio::sync::RwLock::new(())),
             table_writes,
             last_query_ns: Arc::new(AtomicU64::new(u64::MAX)),
-            loaded_revision: Arc::new(AtomicU64::new(u64::MAX)),
+            loaded_revision: Arc::new(AtomicU64::new(
+                replica_view
+                    .as_ref()
+                    .map_or(u64::MAX, |(view, _)| view.followed.revision),
+            )),
+            replica_served_read: Arc::new(ParkingMutex::new(
+                replica_view.as_ref().map(|(_, read)| *read),
+            )),
+            replica_catalog_view: Arc::new(ArcSwapOption::from(
+                replica_view.map(|(view, _)| Arc::new(view)),
+            )),
+            replica_index_load: Arc::new(ParkingMutex::new(None)),
+            replica_catalog_reload_incomplete: Arc::new(AtomicBool::new(false)),
             failed_head_confirmation: Arc::new(parking_lot::Mutex::new(None)),
             replica_view_lag_ns: Arc::new(AtomicU64::new(
                 u64::try_from(replica_view_lag.as_nanos()).unwrap_or(u64::MAX),
@@ -17820,11 +17978,13 @@ impl CayenneTableProvider {
 
         if index_persistence == IndexPersistence::Enabled {
             provider.open_persisted_lookup_index().await;
-        } else if let Ok(url) = ListingTableUrl::parse(Self::snapshot_dir_url(
-            provider.data_root(),
-            &provider.table_metadata.table_id,
-            LOOKUP_INDEX_DIR_NAME,
-        )) {
+        } else if provider.table_writes.allows()
+            && let Ok(url) = ListingTableUrl::parse(Self::snapshot_dir_url(
+                provider.data_root(),
+                &provider.table_metadata.table_id,
+                LOOKUP_INDEX_DIR_NAME,
+            ))
+        {
             super::lookup_index::PersistedRuns::fence(url.to_string()).await;
         }
 
@@ -17843,18 +18003,27 @@ impl CayenneTableProvider {
             return;
         };
         let Ok(store) = self.context.runtime_env().object_store(&url) else {
-            super::lookup_index::PersistedRuns::fence(url.to_string()).await;
+            if self.table_writes.allows() {
+                super::lookup_index::PersistedRuns::fence(url.to_string()).await;
+            }
             return;
         };
+        let table = super::lookup_index::PersistedTable {
+            catalog: Arc::clone(&self.catalog),
+            table_id: self.table_metadata.table_id.clone(),
+            in_flight: Arc::clone(&self.uncommitted_files),
+            writes: self.table_writes.clone(),
+        };
         let Some(state) = &self.lookup_index else {
+            if !self.table_writes.allows() {
+                return;
+            }
             super::lookup_index::PersistedRuns::remove_all(
                 self.table_metadata.table_name.clone(),
                 store,
-                Arc::clone(&self.catalog),
-                self.table_metadata.table_id.clone(),
+                table,
                 url.prefix().clone(),
                 url.to_string(),
-                Arc::clone(&self.uncommitted_files),
             )
             .await;
             return;
@@ -17881,20 +18050,19 @@ impl CayenneTableProvider {
                     .collect(),
                 Err(error) => {
                     tracing::debug!(table = %self.table_metadata.table_name, %error, "Persisted secondary index runs were not loaded: the table's files could not be listed");
-                    super::lookup_index::PersistedRuns::fence(url.to_string()).await;
+                    if self.table_writes.allows() {
+                        super::lookup_index::PersistedRuns::fence(url.to_string()).await;
+                    }
                     return;
                 }
             }
         };
+        let registered = self
+            .replica_catalog_view
+            .load_full()
+            .map(|view| view.reader.list_index_runs(&self.table_metadata.table_id));
         state
-            .open_persisted_runs(
-                store,
-                Arc::clone(&self.catalog),
-                self.table_metadata.table_id.clone(),
-                &url,
-                live,
-                Arc::clone(&self.uncommitted_files),
-            )
+            .open_persisted_runs(store, table, &url, live, registered)
             .await;
     }
 
@@ -18360,15 +18528,29 @@ impl CayenneTableProvider {
     /// partway through; it spills within the reservation, going past it only
     /// to hold a batch wider than the reservation (see
     /// [`util::stream_utils::ReservedSort`]). The write never waits for memory.
-    fn reserve_write_sort(&self) -> Result<Option<util::stream_utils::ReservedSort>> {
+    fn reserve_write_sort(
+        &self,
+        input_bytes: Option<u64>,
+    ) -> Result<Option<util::stream_utils::ReservedSort>> {
         let task_ctx = SessionContext::new_with_config_rt(
             util::session_state::session_config(),
             super::compaction::compaction_runtime_env()
                 .unwrap_or_else(|| Arc::clone(self.context.runtime_env())),
         )
         .task_ctx();
-        let bytes = util::stream_utils::write_sort_bytes(&task_ctx);
         let name = format!("CayenneWriteSort[{}]", self.table_metadata.table_name);
+        // Room for the whole measured input first; when the pool cannot grant
+        // that, the base reservation, so the sort spills past it rather than
+        // the delta being written unsorted.
+        if input_bytes.is_some() {
+            let bytes = util::stream_utils::write_sort_bytes_for(&task_ctx, input_bytes);
+            match util::stream_utils::ReservedSort::try_new(&task_ctx, name.as_str(), bytes) {
+                Ok(sort) => return Ok(Some(sort)),
+                Err(DataFusionError::ResourcesExhausted(_)) => {}
+                Err(source) => return Err(Error::DataFusion { source }),
+            }
+        }
+        let bytes = util::stream_utils::write_sort_bytes(&task_ctx);
         match util::stream_utils::ReservedSort::try_new(&task_ctx, name.as_str(), bytes) {
             Ok(sort) => Ok(Some(sort)),
             Err(DataFusionError::ResourcesExhausted(reason)) => {
@@ -18493,6 +18675,7 @@ impl CayenneTableProvider {
             observe_full_text,
             max_shards,
             sorted_input,
+            sort_input_bytes,
             marks_unsketched,
         } = policy;
         // A range plan routes on its key column, whatever the policy asked for.
@@ -18552,10 +18735,13 @@ impl CayenneTableProvider {
 
         // A delta of a table with `cayenne_sort_columns` is written sorted when
         // its sort's memory can be reserved now (see
-        // [`Self::reserve_write_sort`]).
+        // [`Self::reserve_write_sort`]); one whose caller measured its input
+        // (`sort_input_bytes`) reserves room for all of it.
         let is_delta = matches!(write_class, super::delta_encoding::WriteClass::Delta);
         let write_sort = match self.sorted_file_order(&write_schema) {
-            Some(order) if is_delta => self.reserve_write_sort()?.map(|sort| (order, sort)),
+            Some(order) if is_delta => self
+                .reserve_write_sort(sort_input_bytes)?
+                .map(|sort| (order, sort)),
             _ => None,
         };
 
@@ -20408,6 +20594,10 @@ impl CayenneTableProvider {
             table_writes: self.table_writes.clone(),
             last_query_ns: Arc::clone(&self.last_query_ns),
             loaded_revision: Arc::clone(&self.loaded_revision),
+            replica_catalog_view: Arc::clone(&self.replica_catalog_view),
+            replica_index_load: Arc::clone(&self.replica_index_load),
+            replica_served_read: Arc::clone(&self.replica_served_read),
+            replica_catalog_reload_incomplete: Arc::clone(&self.replica_catalog_reload_incomplete),
             failed_head_confirmation: Arc::clone(&self.failed_head_confirmation),
             replica_view_lag_ns: Arc::clone(&self.replica_view_lag_ns),
             oldest_unserved_commit_ms: Arc::clone(&self.oldest_unserved_commit_ms),
@@ -29551,7 +29741,7 @@ impl CayenneTableProvider {
     fn small_file_pass_owed(&self, cfg: &super::compaction::CompactionPickerConfig) -> bool {
         match self.committed_compaction_eligible(&self.get_current_snapshot_id(), cfg) {
             Some(eligible) => {
-                small_file_decline_key(eligible.stamp, cfg)
+                small_file_decline_key(eligible.stamp, cfg, self.one_merge_decline_term(cfg))
                     != self.small_file_pass_declined_at.load(Ordering::Acquire)
                     && (eligible
                         .at_most
@@ -30089,9 +30279,11 @@ impl CayenneTableProvider {
         let (snapshot_id, generation_before, _source_pin) =
             self.pin_current_snapshot_for_compaction();
         let credits_seen = self.new_files_since_last_compaction.load(Ordering::Acquire);
-        let listed_decline_key = self
-            .committed_compaction_eligible(&snapshot_id, &cfg)
-            .map(|eligible| small_file_decline_key(eligible.stamp, &cfg));
+        let listed_decline_key =
+            self.committed_compaction_eligible(&snapshot_id, &cfg)
+                .map(|eligible| {
+                    small_file_decline_key(eligible.stamp, &cfg, self.one_merge_decline_term(&cfg))
+                });
         // Recorded rather than propagated bare: this pass has no wrapper to
         // catch its errors (unlike the protected-snapshot merge and the bake), so
         // a listing failure would be the one exit that leaves no outcome — and
@@ -30130,6 +30322,12 @@ impl CayenneTableProvider {
         // Recorded rather than propagated bare, as the listing's failure is: a
         // partitioned table's selection reads its files' keys from the catalog.
         let merge_set = match self.small_file_merge_set(&snapshot_id, &files, &cfg).await {
+            // A backlog a pass limited to one merge left may be too few files for a
+            // full pick, but enough for one merge.
+            Ok(None) => self.one_merge_backlog_set(&snapshot_id, &files, &cfg).await,
+            selected => selected,
+        };
+        let merge_set = match merge_set {
             Ok(merge_set) => merge_set,
             Err(e) => {
                 maintenance_metrics::track_compaction(
@@ -30163,11 +30361,28 @@ impl CayenneTableProvider {
             return Ok(false);
         };
 
+        // Recorded as the first selection's failure is.
+        let candidate = match self
+            .repick_within_one_merge(&snapshot_id, &files, &cfg, candidate)
+            .await
+        {
+            Ok(candidate) => candidate,
+            Err(e) => {
+                maintenance_metrics::track_compaction(
+                    table_name,
+                    CompactionKind::SubsetCurrent,
+                    CompactionOutcome::Failed,
+                );
+                return Err(e);
+            }
+        };
+
         self.log_snapshot_maintenance_trigger(SnapshotMaintenanceTrigger::SmallFileCount {
             number_picker_candidate_files: picked_files,
             compaction_trigger_files: cfg.trigger_files,
         });
         let candidate = self.with_position_deleted_files(candidate, &files);
+        let candidate = self.pick_within_one_merge(candidate, &files);
 
         let total_bytes: u64 = files.iter().map(|(_, sz)| *sz).sum();
         let write_amp_x100 = subset_write_amp_x100(total_bytes, candidate.total_bytes);
@@ -30542,7 +30757,7 @@ impl CayenneTableProvider {
             super::compaction::MergeBudget {
                 bytes: append_only_merge_bytes(&cfg.tiers),
                 file_below_bytes: cfg.tiers.tiny_max_bytes(),
-                files: APPEND_ONLY_MERGE_MAX_FILES,
+                files: APPEND_ONLY_MERGE_MAX_FILES.min(cfg.max_merge_files),
             },
         )
     }
@@ -30689,6 +30904,273 @@ impl CayenneTableProvider {
         matches!(order, RewriteOrder::Sorted(columns)
             if self.context.sort_columns_are_authoritative()
                 && columns.as_slice() == self.context.sort_columns())
+    }
+
+    /// Whether this table's small-file passes are limited to one merge of
+    /// sorted runs ([`Self::one_merge_runs`]), whatever memory is free: an
+    /// append-only table whose rewrite writes sorted runs of a sorted file
+    /// order.
+    fn passes_stay_within_one_merge(&self) -> bool {
+        self.pk_deletion_strategy.is_position_based()
+            && self.rewrite_writes_sorted_runs(&self.subset_rewrite_order())
+            && self.sorted_file_order(&self.table_schema()).is_some()
+    }
+
+    /// How many sorted runs one merge of a small-file pass over this table
+    /// takes; `None` when the pass need not stay within one merge.
+    ///
+    /// The rewrite merges the picked files as sorted runs only up to
+    /// [`super::sorted_runs::MAX_REWRITE_SORTED_RUNS`] runs, and only as many
+    /// as the compaction pool's free memory gives each run's working batch
+    /// ([`util::stream_utils::max_merge_runs`]). Past either, the pass scans
+    /// the pick unordered and sorts every row, which costs far more memory and
+    /// CPU and fails where the pool cannot hold the sort. A staged batch is a
+    /// run of its own, so a busy table holds hundreds of small files. Each
+    /// picked file is at most one run, so a pass of no more files than that
+    /// stays a merge, unless the pool's free memory shrinks before the rewrite
+    /// plans its scan (other tables' work shares the pool; the rewrite checks
+    /// again and sorts if it must). The files a pass leaves are picked by a
+    /// later pass, which then merges the runs this pass wrote, and a backlog
+    /// so left qualifies at one merge's files ([`Self::one_merge_backlog_set`]).
+    /// A pick small enough to sort within the memory one merge budgets
+    /// ([`sort_fits_one_merge`]) is not cut: sorting it costs about what
+    /// merging it would, and one pass leaves the table one run.
+    ///
+    /// Only an append-only table is limited: it keeps the credits of the files
+    /// a pass leaves, so the next pass is due without a new write, where a
+    /// keyed table's pass resets them. A limit under two runs is none, since a
+    /// one-file pick is no subset rewrite and would widen the pass to the whole
+    /// table just when memory is short.
+    fn one_merge_runs(&self) -> Option<usize> {
+        if !self.passes_stay_within_one_merge() {
+            return None;
+        }
+        // The pool the rewrite's session runs in
+        // ([`Self::create_compaction_session_context`]).
+        let runtime_env = super::compaction::compaction_runtime_env()
+            .unwrap_or_else(|| Arc::clone(self.context.runtime_env()));
+        let most_runs = super::sorted_runs::MAX_REWRITE_SORTED_RUNS.min(
+            util::stream_utils::max_merge_runs(runtime_env.memory_pool.as_ref()),
+        );
+        (most_runs >= 2).then_some(most_runs)
+    }
+
+    /// How many of `files` a position deletion vector names (matched by file
+    /// name), which a pass must take to retire every vector.
+    fn position_named_files(&self, files: &[(String, u64)]) -> usize {
+        let positions = self.pk_deletion_strategy.position_cache().load();
+        if positions.is_empty() {
+            return 0;
+        }
+        let named: std::collections::HashSet<&str> = positions
+            .keys()
+            .map(String::as_str)
+            .map(file_name_of)
+            .collect();
+        files
+            .iter()
+            .filter(|(path, _)| named.contains(file_name_of(path)))
+            .count()
+    }
+
+    /// The merge set of a pass whose full pick found nothing, over a table
+    /// whose passes stay within one merge ([`Self::one_merge_runs`]): the
+    /// picker limited to the runs one merge takes, which qualifies an
+    /// append-only table's Small tier at that many files (and the trigger)
+    /// rather than at a full pick (`pick_append_only_candidates`).
+    ///
+    /// A pass limited to one merge leaves the rest of its pick, often more
+    /// files than the trigger and fewer than a full pick. Without this, they
+    /// would wait for enough new files to make a full pick again, and a table
+    /// written at a steady rate would keep about a full pick of overlapping
+    /// runs, too many for an ordered scan to merge. A tier whose files all
+    /// sort within one merge's memory ([`sort_fits_one_merge`]) waits for a
+    /// full pick instead, as without the limit: that pick is not cut.
+    ///
+    /// Files position deletes name take runs of that merge too, but the picker
+    /// cannot tell which of its files they are, so it is limited to the runs
+    /// they leave and at least two; [`Self::with_position_deleted_files`] then
+    /// adds them, and [`Self::pick_within_one_merge`] keeps them and as many
+    /// others as the merge has room for.
+    async fn one_merge_backlog_set<'a>(
+        &self,
+        snapshot_id: &str,
+        files: &'a [(String, u64)],
+        cfg: &super::compaction::CompactionPickerConfig,
+    ) -> Result<Option<(usize, CompactionCandidate<&'a str>)>> {
+        let Some(most_runs) = self.one_merge_runs() else {
+            return Ok(None);
+        };
+        let capped = super::compaction::CompactionPickerConfig {
+            max_merge_files: most_runs.saturating_sub(self.position_named_files(files)),
+            ..cfg.clone()
+        };
+        let Some((picked, candidate)) = self
+            .small_file_merge_set(snapshot_id, files, &capped)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // A tier that sorts whole within one merge's memory waits for a full
+        // pick, which the repick then keeps whole, as a table not limited to one
+        // merge does.
+        let tier_bytes: u64 = files
+            .iter()
+            .filter(|(_, size)| {
+                super::compaction::Tier::classify(*size, &cfg.tiers) == Some(candidate.tier)
+            })
+            .map(|(_, size)| *size)
+            .sum();
+        if sort_fits_one_merge(tier_bytes, most_runs) {
+            return Ok(None);
+        }
+        Ok(Some((picked, candidate)))
+    }
+
+    /// What a small-file pass's selection over an unchanged file set depends on
+    /// beyond its picker settings, for its decline key
+    /// ([`small_file_decline_key`]): for a table whose passes stay within one
+    /// merge ([`Self::one_merge_backlog_set`]), the runs that merge takes up to
+    /// a full pick when the compaction pool is free, and the files position
+    /// deletes name (counted from the vectors, as the due check has no listing;
+    /// a vector names one file).
+    ///
+    /// From the pool's limit, not its free memory, which other tables' work
+    /// moves from one check to the next: keyed by free memory, a declined table
+    /// would be listed again on nearly every trigger. A decline taken while the
+    /// pool was short therefore holds until the table's files change.
+    fn one_merge_decline_term(
+        &self,
+        cfg: &super::compaction::CompactionPickerConfig,
+    ) -> Option<(usize, usize)> {
+        if !self.passes_stay_within_one_merge() {
+            return None;
+        }
+        let runtime_env = super::compaction::compaction_runtime_env()
+            .unwrap_or_else(|| Arc::clone(self.context.runtime_env()));
+        let runs = match runtime_env.memory_pool.memory_limit() {
+            datafusion::execution::memory_pool::MemoryLimit::Finite(limit) => {
+                limit / 2 / util::stream_utils::MERGE_RUN_WORKING_BYTES
+            }
+            datafusion::execution::memory_pool::MemoryLimit::Infinite
+            | datafusion::execution::memory_pool::MemoryLimit::Unknown => usize::MAX,
+        };
+        let named = self.pk_deletion_strategy.position_cache().load().len();
+        Some((
+            super::sorted_runs::MAX_REWRITE_SORTED_RUNS
+                .min(runs)
+                .min(cfg.max_files_per_pick),
+            named,
+        ))
+    }
+
+    /// The pass's pick, picked again with no more files than one merge takes
+    /// ([`Self::one_merge_runs`]) when it and the files position deletes name
+    /// (which [`Self::with_position_deleted_files`] adds to it) would take
+    /// more, unless sorting them all fits the memory that merge budgets
+    /// ([`sort_fits_one_merge`]). The picker then applies its size rules to the files it takes,
+    /// where [`Self::pick_within_one_merge`] cuts a pick without them.
+    ///
+    /// The pick within the limit is kept only when it merges the same tier:
+    /// a narrower Small-tier window that no longer qualifies must not hand the
+    /// pass to the Mid tier, which an uncapped pass would leave for later. The
+    /// pick is left as it was when no such pick qualifies, or when the named
+    /// files leave room for fewer than two others; the trim then keeps the
+    /// pass within one merge.
+    async fn repick_within_one_merge<'a>(
+        &self,
+        snapshot_id: &str,
+        files: &'a [(String, u64)],
+        cfg: &super::compaction::CompactionPickerConfig,
+        candidate: CompactionCandidate<&'a str>,
+    ) -> Result<CompactionCandidate<&'a str>> {
+        let Some(most_runs) = self.one_merge_runs() else {
+            return Ok(candidate);
+        };
+        let named_files = self.position_named_files(files);
+        if candidate.paths.len().saturating_add(named_files) <= most_runs
+            || sort_fits_one_merge(
+                self.with_position_deleted_files(candidate.clone(), files)
+                    .total_bytes,
+                most_runs,
+            )
+        {
+            return Ok(candidate);
+        }
+        let Some(capped) = one_merge_picker_config(cfg, most_runs, named_files) else {
+            return Ok(candidate);
+        };
+        Ok(
+            match self
+                .small_file_merge_set(snapshot_id, files, &capped)
+                .await?
+            {
+                Some((_, repicked)) if repicked.tier == candidate.tier => repicked,
+                _ => candidate,
+            },
+        )
+    }
+
+    /// Trim a pass's pick so a table written in sorted runs compacts it with
+    /// one merge ([`Self::one_merge_runs`]): the files left over are picked by
+    /// a later pass. [`Self::repick_within_one_merge`] has picked within that
+    /// limit already where it could, so this cuts a pick only when no pick
+    /// within it qualifies; the cut can then break the picker's size rules,
+    /// which cost write amplification, where sorting the whole pick could cost
+    /// more memory than the pool holds. A pick that sorts within the memory one
+    /// merge budgets ([`sort_fits_one_merge`]) is not cut.
+    ///
+    /// Runs after [`Self::with_position_deleted_files`]: every file a position
+    /// deletion vector names stays, since the pass must retire every vector,
+    /// and the other files fill the runs left, if any. When the named files
+    /// alone take more runs than one merge does, the pick is left alone.
+    fn pick_within_one_merge<'a>(
+        &self,
+        mut candidate: CompactionCandidate<&'a str>,
+        files: &[(String, u64)],
+    ) -> CompactionCandidate<&'a str> {
+        let Some(most_runs) = self.one_merge_runs() else {
+            return candidate;
+        };
+        if candidate.paths.len() <= most_runs
+            || sort_fits_one_merge(candidate.total_bytes, most_runs)
+        {
+            return candidate;
+        }
+        let positions = self.pk_deletion_strategy.position_cache().load();
+        let named: std::collections::HashSet<&str> = positions
+            .keys()
+            .map(String::as_str)
+            .map(file_name_of)
+            .collect();
+        let is_named = |path: &str| named.contains(file_name_of(path));
+        let named_picked = candidate.paths.iter().filter(|path| is_named(path)).count();
+        let Some(mut others_left) = most_runs.checked_sub(named_picked) else {
+            return candidate;
+        };
+        let picked = candidate.paths.len();
+        candidate.paths.retain(|path| {
+            if is_named(path) {
+                return true;
+            }
+            let keep = others_left > 0;
+            others_left = others_left.saturating_sub(1);
+            keep
+        });
+        let kept: std::collections::HashSet<&str> = candidate.paths.iter().copied().collect();
+        candidate.total_bytes = files
+            .iter()
+            .filter(|(path, _)| kept.contains(path.as_str()))
+            .map(|(_, size)| *size)
+            .sum();
+        tracing::debug!(
+            target: "cayenne::compaction",
+            table = self.table_metadata.table_name.as_str(),
+            picked,
+            kept = candidate.paths.len(),
+            "Trimmed a small-file pass to the sorted runs one merge takes"
+        );
+        candidate
     }
 
     /// Re-encode only the picker's small-file subset and carry the remaining
@@ -32500,6 +32982,9 @@ impl CayenneTableProvider {
         table_prefix: &ObjectStorePath,
         objects: &[ObjectMeta],
     ) -> Result<Vec<String>> {
+        if !self.table_writes.allows() {
+            return Ok(Vec::new());
+        }
         let registered: HashSet<(String, String)> = self
             .catalog
             .list_index_runs(table_id)
@@ -32567,7 +33052,7 @@ impl CayenneTableProvider {
             };
             unregistered.push((key, name, files, relative));
         }
-        if !unregistered.is_empty() {
+        if !unregistered.is_empty() && self.table_writes.allows() {
             let runs: Vec<crate::metastore::object_native::IndexRunFile<'_>> = unregistered
                 .iter()
                 .map(
@@ -34675,9 +35160,15 @@ impl CayenneTableProvider {
         let (snapshot_id, generation_before, _source_pin) =
             self.pin_current_snapshot_for_compaction();
         let credits_seen = self.new_files_since_last_compaction.load(Ordering::Acquire);
-        let listed_decline_key = self
-            .committed_compaction_eligible(&snapshot_id, &cfg)
-            .map(|eligible| small_file_decline_key(eligible.stamp, &cfg));
+        let listed_decline_key =
+            self.committed_compaction_eligible(&snapshot_id, &cfg)
+                .map(|eligible| {
+                    // This pass selects by its full pick only, never within one merge
+                    // (`one_merge_backlog_set`), so its decline must not stand for the
+                    // small-file pass that would: keyed without the one-merge term, it
+                    // matches only a table not limited to one merge.
+                    small_file_decline_key(eligible.stamp, &cfg, None)
+                });
         // Recorded rather than propagated bare, for the reason
         // `compact_current_snapshot_small_files` documents at the same call: this
         // pass has no wrapper to catch its errors, so a listing failure would be
@@ -35866,14 +36357,13 @@ impl CayenneTableProvider {
         let (written_statistics, written_partition, sketch_pending) = self
             .uncommitted_files
             .written_record(file_name)
-            .map(|record| {
+            .map_or_default(|record| {
                 (
                     record.statistics,
                     record.partition_values,
                     record.sketch_pending,
                 )
-            })
-            .unwrap_or_default();
+            });
         let written_statistics = written_statistics.filter(|_| self.records_file_statistics());
         let statistics =
             written_statistics.or_else(|| existing.and_then(|row| row.recorded_statistics.clone()));
@@ -37863,8 +38353,7 @@ impl CayenneTableProvider {
             // synchronous statistics path consistent with the new snapshot.
             let covered_files = manifest_listed
                 .as_ref()
-                .map(|files| files.iter().map(|(key, _)| key.clone()).collect())
-                .unwrap_or_default();
+                .map_or_default(|files| files.iter().map(|(key, _)| key.clone()).collect());
             let statistics = self.begin_rewrite_statistics(input_epoch).await;
             // The survivors' files are read with the fence released, so scans
             // are not held behind the read.
@@ -45558,9 +46047,18 @@ impl CayenneTableProvider {
             });
         }
 
+        if self.serves_from_writer()
+            && self
+                .lookup_index
+                .as_ref()
+                .is_some_and(|index| index.follows_persisted_runs())
+        {
+            self.follow_committed_revision().await?;
+            return Ok(());
+        }
         // Acquire the write lock so no insert/delete is in-flight while we reload state.
         let _write_guard = self.write_lock.lock().await;
-        self.reload_from_catalog().await
+        self.reload_from_catalog().await.map(|_| ())
     }
 
     /// Whether this table serves another instance's writes: its data is in an
@@ -45615,8 +46113,9 @@ impl CayenneTableProvider {
     }
 
     /// How long a replica's scan view serves queries before a query confirms
-    /// the head again: a query serves every commit acknowledged at least this
-    /// long before it started. Zero makes every query wait for the first view
+    /// the head again. A query serves commits acknowledged at least this
+    /// long before it started while no index load is in progress. Zero makes
+    /// every query wait for the first view
     /// whose head read was sent after it arrived, shared with the queries
     /// around it.
     pub(crate) fn replica_view_lag(&self) -> Duration {
@@ -45649,52 +46148,249 @@ impl CayenneTableProvider {
     ///
     /// The caller holds `write_lock`, taken before the scan view's build
     /// admission: a rewrite takes them in that order too.
-    async fn confirm_head(&self) -> Result<()> {
-        let loaded = self.loaded_revision.load(Ordering::Acquire);
-        let followed = self.follow_head_within_deadline(loaded).await?;
-        let revision = followed.revision;
-        if loaded != revision {
-            // Not served until the reload below completes; a reload that
-            // fails leaves it unserved, and the replica's lag grows from the
-            // oldest commit it has not served.
-            let prepared_ms = followed
-                .oldest_unserved_ms
-                .unwrap_or_else(unix_time_ms_now)
-                .min(u64::MAX - 1);
-            self.oldest_unserved_commit_ms
-                .fetch_min(prepared_ms, Ordering::AcqRel);
-            // A capture must pair the committed schema, listing, deletion view
-            // and inline cache from one reload, including background confirmations.
-            let _structural_guard = self.structural_version.begin_mutation();
-            // Remote commits do not feed this instance's maintained aggregates.
-            // Base-table scans remain authoritative until they are rebuilt.
-            self.mark_maintained_aggregates_stale();
-            self.reload_from_catalog().await?;
-            self.adopt_committed_schema().await?;
-            self.reload_cached_statistics_and_inline_state().await?;
-            self.loaded_revision.store(revision, Ordering::Release);
+    async fn confirm_head(&self, strict_requested_at: Option<Instant>) -> Result<HeadConfirmation> {
+        let reload_incomplete = self
+            .replica_catalog_reload_incomplete
+            .load(Ordering::Acquire);
+        let fresh_for_caller = |read: ReplicaHeadRead| {
+            strict_requested_at.is_some_and(|requested_at| read.sent_at >= requested_at)
+        };
+        if !reload_incomplete
+            && self
+                .replica_served_read
+                .lock()
+                .is_some_and(fresh_for_caller)
+        {
+            return Ok(HeadConfirmation::Current);
         }
+
+        let loading = {
+            let pending = self.replica_index_load.lock();
+            if let Some(load) = pending.as_ref() {
+                let sender_open = load.completion.has_changed().is_ok();
+                let completed = *load.completion.borrow();
+                if sender_open && !completed {
+                    return Ok(HeadConfirmation::Loading(load.completion.clone()));
+                }
+                Some((load.target.followed.revision, load.read, completed))
+            } else {
+                None
+            }
+        };
+        // A completed switch can use the head read sent after the strict query
+        // arrived. If the load task exited without signaling, confirm again.
+        let ready_for_caller = loading
+            .filter(|&(_, read, completed)| completed && fresh_for_caller(read))
+            .and_then(|_| self.replica_index_load.lock().take());
+        if let Some(load) = ready_for_caller {
+            let revision = load.target.followed.revision;
+            let runs = load.runs.lock().take();
+            self.adopt_followed(Some(&load.target), revision, runs)
+                .await?;
+            self.note_replica_current(load.read);
+            return Ok(HeadConfirmation::Current);
+        }
+
+        let loaded = self.loaded_revision.load(Ordering::Acquire);
+        let read = ReplicaHeadRead::now();
+        let (followed, view) = self
+            .follow_head_within_deadline(loading.map_or(loaded, |(revision, _, _)| revision))
+            .await?;
+        let revision = followed.revision;
+        if loaded == revision && !reload_incomplete {
+            self.note_replica_current(read);
+            return Ok(HeadConfirmation::Current);
+        }
+        let prepared_ms = followed
+            .oldest_unserved_ms
+            .unwrap_or_else(unix_time_ms_now)
+            .min(u64::MAX - 1);
+        self.oldest_unserved_commit_ms
+            .fetch_min(prepared_ms, Ordering::AcqRel);
+
+        let pending = self.replica_index_load.lock().take();
+        if let Some(load) = pending {
+            let runs = load.runs.lock().take();
+            self.adopt_followed(Some(&load.target), load.target.followed.revision, runs)
+                .await?;
+            if load.target.followed.revision == revision {
+                self.note_replica_current(read);
+                return Ok(HeadConfirmation::Current);
+            }
+            self.oldest_unserved_commit_ms
+                .store(prepared_ms, Ordering::Release);
+            *self.replica_served_read.lock() = Some(load.read);
+        }
+
+        // A cancelled or failed catalog reload may have partially updated the
+        // caches. Repair them before allowing any scan to use an older view.
+        if !reload_incomplete
+            && let Some(view) = &view
+            && let Some(index) = &self.lookup_index
+        {
+            let registered = view.reader.list_index_runs(&self.table_metadata.table_id);
+            let metadata = view
+                .reader
+                .get_table(&self.table_metadata.table_name)
+                .await?;
+            let schema = self.table_schema();
+            let changed_schema = (schema != metadata.schema).then_some(metadata.schema.as_ref());
+            let registered = index.followed_runs_to_load(registered, changed_schema);
+            if !registered.is_empty() {
+                let completion = self.start_replica_index_load(
+                    Arc::clone(index),
+                    view.clone(),
+                    read,
+                    registered,
+                    metadata,
+                );
+                return Ok(HeadConfirmation::Loading(completion));
+            }
+        }
+        self.adopt_followed(view.as_ref(), revision, None).await?;
+        self.note_replica_current(read);
+        Ok(HeadConfirmation::Current)
+    }
+
+    fn note_replica_current(&self, read: ReplicaHeadRead) {
+        *self.replica_served_read.lock() = Some(read);
         self.oldest_unserved_commit_ms
             .store(u64::MAX, Ordering::Release);
+    }
+
+    fn start_replica_index_load(
+        &self,
+        index: Arc<super::lookup_index::LookupIndexState>,
+        target: ReplicaCatalogView,
+        read: ReplicaHeadRead,
+        registered: Vec<crate::metadata::IndexRunRecord>,
+        metadata: TableMetadata,
+    ) -> tokio::sync::watch::Receiver<bool> {
+        let (done, completion) = tokio::sync::watch::channel(false);
+        let runs = Arc::new(ParkingMutex::new(None));
+        let reader = Arc::clone(&target.reader);
+        let result = Arc::clone(&runs);
+        let table_id = self.table_metadata.table_id.clone();
+        // Keyless native tables represent staged writes as protected groups.
+        let include_protected = !self.pk_deletion_strategy.is_position_based()
+            || self.table_metadata.primary_key.is_empty();
+        task::spawn(async move {
+            let mut snapshots = if include_protected {
+                reader.get_all_snapshot_sequences(&table_id)
+            } else {
+                HashMap::new()
+            };
+            snapshots.entry(metadata.current_snapshot_id).or_default();
+            let live = snapshots
+                .keys()
+                .flat_map(|snapshot| reader.get_snapshot_files(&table_id, snapshot))
+                .map(|file| super::lookup_index::file_name(&file.file_path).to_string())
+                .collect();
+            match index
+                .load_followed(registered, live, &metadata.schema)
+                .await
+            {
+                Ok(prepared) => *result.lock() = prepared,
+                Err(error) => {
+                    tracing::debug!(table = %metadata.table_name, %error,
+                        "Could not load the followed secondary index; uncovered files can be scanned");
+                }
+            }
+            done.send_replace(true);
+        });
+        *self.replica_index_load.lock() = Some(ReplicaIndexLoad {
+            target,
+            read,
+            completion: completion.clone(),
+            runs,
+        });
+        completion
+    }
+
+    async fn adopt_followed(
+        &self,
+        view: Option<&ReplicaCatalogView>,
+        revision: u64,
+        runs: Option<super::lookup_index::PreparedFollowedRuns>,
+    ) -> Result<()> {
+        let _structural_guard = self.structural_version.begin_mutation();
+        // Cancellation or I/O failure can interrupt the reload after a
+        // cache swap. Until a reload completes, don't capture a mixed view.
+        self.replica_catalog_reload_incomplete
+            .store(true, Ordering::Release);
+        self.mark_maintained_aggregates_stale();
+        let reload = async {
+            let metadata = self.reload_from_catalog().await?;
+            self.adopt_committed_schema(&metadata.schema).await?;
+            self.reload_cached_statistics_and_inline_state().await
+        };
+        if let Some(view) = view {
+            view.scope(reload).await?;
+        } else {
+            reload.await?;
+        }
+        if let (Some(index), Some(runs)) = (&self.lookup_index, runs) {
+            let index = Arc::clone(index);
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let _cancel_on_drop = cancel.clone().drop_guard();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                index.adopt_followed(runs, &cancel);
+            })
+            .await
+            {
+                tracing::debug!(table = %self.table_metadata.table_name, %error,
+                    "Could not publish the followed secondary index; uncovered files can be scanned");
+            }
+        }
+        if let Some(view) = view {
+            self.replica_catalog_view
+                .store(Some(Arc::new(view.clone())));
+        }
+        self.loaded_revision.store(revision, Ordering::Release);
+        self.replica_catalog_reload_incomplete
+            .store(false, Ordering::Release);
         Ok(())
     }
 
-    /// Confirm the dataset head and return the catalog revision this table now
-    /// holds. A replica uses this to rebuild sidecar search indexes from the
-    /// committed contents the next scan would serve.
+    /// Confirm the head and return the catalog revision this table serves.
+    /// A replica uses it to rebuild sidecar search indexes. Strict callers
+    /// wait for the version switch, including the lookup index load.
     ///
     /// # Errors
-    ///
-    /// Returns an error when the head cannot be read or the cached catalog
-    /// state cannot be reloaded.
+    /// Returns an error if head confirmation or the catalog reload fails.
     pub async fn follow_committed_revision(&self) -> Result<u64> {
-        let _guard = self.write_lock.lock().await;
-        // Match the query/rewrite lock order, as the replica view refresh does:
-        // keep scan-view captures out while the reload awaits I/O, so a capture
-        // never sees catalog state change under it and exhausts its retries.
-        let _build_permit = self.scan_view_cache.build_lock.lock().await;
-        self.confirm_head().await?;
+        let strict =
+            self.replica_view_lag().is_zero() || self.replica_catalog_view.load().is_none();
+        let requested_at = strict.then(Instant::now);
+        loop {
+            let confirmed = {
+                let _guard = self.write_lock.lock().await;
+                let _build_permit = self.scan_view_cache.build_lock.lock().await;
+                self.confirm_head(requested_at).await?
+            };
+            if strict && let HeadConfirmation::Loading(completion) = confirmed {
+                Self::wait_replica_index(completion).await;
+            } else {
+                break;
+            }
+        }
         Ok(self.loaded_revision.load(Ordering::Acquire))
+    }
+
+    async fn wait_replica_index(mut completion: tokio::sync::watch::Receiver<bool>) {
+        // A closed channel also wakes the caller so it can confirm the head again.
+        let _ = completion.wait_for(|done| *done).await;
+    }
+
+    fn replica_location_unreachable(&self, cause: String) -> Error {
+        Error::QueryRead {
+            source: crate::dataset_storage::QueryReadError::LocationUnreachable {
+                dataset: self.table_metadata.table_name.clone(),
+                location: crate::metastore_layout::state_location_of(&self.table_metadata.path)
+                    .unwrap_or_else(|| self.table_metadata.path.clone()),
+                cause,
+            },
+        }
     }
 
     /// [`MetadataCatalog::follow_commits`] for this table, bounded by
@@ -45706,30 +46402,42 @@ impl CayenneTableProvider {
     async fn follow_head_within_deadline(
         &self,
         served_revision: u64,
-    ) -> Result<crate::catalog::FollowedCommits> {
-        let unreachable = |cause: String| Error::QueryRead {
-            source: crate::dataset_storage::QueryReadError::LocationUnreachable {
-                dataset: self.table_metadata.table_name.clone(),
-                location: crate::metastore_layout::state_location_of(&self.table_metadata.path)
-                    .unwrap_or_else(|| self.table_metadata.path.clone()),
-                cause,
-            },
-        };
+    ) -> Result<(crate::catalog::FollowedCommits, Option<ReplicaCatalogView>)> {
         let catalog = Arc::clone(&self.catalog);
         let table_id = self.table_metadata.table_id.clone();
-        let follow =
-            task::spawn(async move { catalog.follow_commits(&table_id, served_revision).await });
-        let deadline = crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
-        match tokio::time::timeout(deadline, follow).await {
-            Err(_) => Err(unreachable(format!(
+        let indexed_replica = self
+            .lookup_index
+            .as_ref()
+            .is_some_and(|index| index.follows_persisted_runs())
+            && self.serves_from_writer();
+        let follow = task::spawn(async move {
+            if indexed_replica
+                && let Some(native) = catalog
+                    .as_any()
+                    .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>(
+                )
+            {
+                let view = native
+                    .follow_replica_view(&table_id, served_revision)
+                    .await?;
+                return Ok((view.followed, Some(view)));
+            }
+            catalog
+                .follow_commits(&table_id, served_revision)
+                .await
+                .map(|followed| (followed, None))
+        });
+        let timeout = crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
+        match tokio::time::timeout(timeout, follow).await {
+            Err(_) => Err(self.replica_location_unreachable(format!(
                 "no answer within {}",
-                crate::metastore_layout::describe_duration(deadline)
+                crate::metastore_layout::describe_duration(timeout)
             ))),
             Ok(Err(join_error)) => Err(Error::Catalog {
                 source: CatalogError::TaskJoin { source: join_error },
             }),
             Ok(Ok(Err(CatalogError::LocationUnreachable { message, .. }))) => {
-                Err(unreachable(message))
+                Err(self.replica_location_unreachable(message))
             }
             Ok(Ok(Err(source))) => Err(Error::Catalog { source }),
             Ok(Ok(Ok(followed))) => Ok(followed),
@@ -45826,7 +46534,7 @@ impl CayenneTableProvider {
 
     /// Reload deletion vectors, protected snapshots, the current snapshot and the
     /// listing from the catalog. The caller holds `write_lock`.
-    async fn reload_from_catalog(&self) -> Result<()> {
+    async fn reload_from_catalog(&self) -> Result<TableMetadata> {
         // Reload deletion vectors from the catalog (SQLite) — the source of truth.
         // This picks up any deletions committed by writes that completed after the
         // source provider was opened.
@@ -45889,7 +46597,7 @@ impl CayenneTableProvider {
         }
         self.schedule_followed_retirement_release();
 
-        Ok(())
+        Ok(fresh_metadata)
     }
 
     /// Delete rows matching the given primary key values.
@@ -47466,8 +48174,7 @@ impl CayenneTableProvider {
             .read()
             .carried_ndv
             .as_ref()
-            .map(|carried| carried.files.iter().cloned().collect())
-            .unwrap_or_default();
+            .map_or_default(|carried| carried.files.iter().cloned().collect());
         if let Err(error) = self
             .sketch_unsketched_files_except(&covered, ResketchPass::Background)
             .await
@@ -50330,7 +51037,8 @@ impl CayenneTableProvider {
                 }
                 last_idle_confirm = Some(now);
                 let _reload_guard = provider.write_lock.lock().await;
-                if let Err(error) = provider.confirm_head().await {
+                let _build_permit = provider.scan_view_cache.build_lock.lock().await;
+                if let Err(error) = provider.confirm_head(None).await {
                     tracing::debug!(
                         table = %provider.table_metadata.table_name,
                         %error,
@@ -50347,8 +51055,9 @@ impl CayenneTableProvider {
                 // the reload awaits I/O under the structural mutation guard.
                 let _build_permit = provider.scan_view_cache.build_lock.lock().await;
                 provider
-                    .confirm_head()
+                    .confirm_head(None)
                     .await
+                    .map(|_| ())
                     .map_err(|error| error.to_string())
             } else {
                 // Rebuilt every round unless a query rebuilt it within the last
@@ -50635,8 +51344,9 @@ impl CayenneTableProvider {
         }
     }
 
-    /// Returns `None` when a structural mutation overlapped the capture. A
-    /// writer may need build admission, so the caller waits outside this scope.
+    /// Returns `None` to retry after a replica index load or a structural
+    /// mutation. A writer may need build admission, so the caller waits for
+    /// structural stability outside this scope.
     async fn try_capture_scan_view(
         &self,
         reuse: ScanViewReuse,
@@ -50688,9 +51398,11 @@ impl CayenneTableProvider {
         // `ReadDeadline`); taken here, not converted from `sent_at` later,
         // so a suspend during the read itself counts.
         let confirmed_at = if let Some(reload_guard) = reload_guard {
-            let sent_at = Instant::now();
-            let sent_at_boot_ns = crate::boot_clock::now_ns();
-            let confirmed = self.confirm_head().await;
+            // A former writer's caches can contain buffered writes. It can
+            // fall back only after adopting its first committed replica view.
+            let strict = matches!(reuse, ScanViewReuse::WithinLag(lag) if lag.is_zero())
+                || self.replica_catalog_view.load().is_none();
+            let confirmed = self.confirm_head(strict.then_some(requested_at)).await;
             *self.failed_head_confirmation.lock() = match &confirmed {
                 Err(Error::QueryRead {
                     source:
@@ -50698,9 +51410,17 @@ impl CayenneTableProvider {
                 }) => Some((Instant::now(), source.clone())),
                 _ => None,
             };
-            confirmed.map_err(|error| DataFusionError::External(Box::new(error)))?;
+            let confirmed =
+                confirmed.map_err(|error| DataFusionError::External(Box::new(error)))?;
             drop(reload_guard);
-            Some((sent_at, sent_at_boot_ns))
+            if strict && let HeadConfirmation::Loading(completion) = confirmed {
+                drop(build_permit);
+                Self::wait_replica_index(completion).await;
+                return Ok(None);
+            }
+            // A scan served during a load keeps the prior version's
+            // confirmation for both view reuse and file retention.
+            *self.replica_served_read.lock()
         } else {
             None
         };
@@ -50716,14 +51436,14 @@ impl CayenneTableProvider {
             // capture read: freshness checks compare it with when a scan asked,
             // and a stamp taken after the capture would let a write that
             // completed in between pass for already included.
-            let captured_at = confirmed_at.map_or_else(Instant::now, |(sent_at, _)| sent_at);
+            let captured_at = confirmed_at.map_or_else(Instant::now, |read| read.sent_at);
             // When the captured files were known current: when a head read
             // that this capture follows was sent, or, on the instance that
             // writes the table, now, its own state being the head. A capture
             // of a table that serves another instance's writes without a head
             // read proves nothing.
             let files_current_at = match confirmed_at {
-                Some((_, sent_at_boot_ns)) => sent_at_boot_ns,
+                Some(read) => read.boot_ns,
                 None if !self.serves_from_writer() => crate::boot_clock::now_ns(),
                 None => None,
             };
@@ -50735,7 +51455,14 @@ impl CayenneTableProvider {
             };
             let (structural_version, raw) = match self
                 .structural_version
-                .read_validated_async(|| self.capture_raw_scan_input())
+                .read_validated_async(|| async {
+                    let capture = self.capture_raw_scan_input();
+                    if confirm_head && let Some(view) = self.replica_catalog_view.load_full() {
+                        view.scope(capture).await
+                    } else {
+                        capture.await
+                    }
+                })
                 .await
             {
                 Some((v0, Ok(raw))) => (v0, raw),
@@ -59899,8 +60626,9 @@ impl CayenneTableProvider {
     }
 
     /// This table's predicate cache entries as `(file path, file size,
-    /// conjunct, positions)`, sorted. Exposed so tests can compare positions a
-    /// write recorded with those a scan computes for the same files.
+    /// conjunct, positions)`, sorted; a conjunct admission forgot shows as its
+    /// id. Exposed so tests can compare positions a write recorded with those
+    /// a scan computes for the same files.
     #[doc(hidden)]
     #[must_use]
     pub fn predicate_cache_entries(&self) -> Vec<(String, u64, String, Vec<u64>)> {
@@ -59912,6 +60640,21 @@ impl CayenneTableProvider {
     #[doc(hidden)]
     pub fn drop_predicate_cache_entries(&self) {
         self.context.predicate_cache().drop_entries();
+    }
+
+    /// Predicate cache fills of this table that have not finished. For tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn predicate_cache_pending_fills(&self) -> usize {
+        self.context.predicate_cache().pending_fills()
+    }
+
+    /// Handles callers hold on this table's unfinished predicate cache fills of
+    /// the file named `name`: two for each caller awaiting one. For tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn predicate_cache_fill_waiters(&self, name: &str) -> usize {
+        self.context.predicate_cache().fill_waiters(name)
     }
 
     /// Per-file aggregate cache accounting for this table: aggregate runs that
@@ -64964,13 +65707,21 @@ impl Drop for PrehashedDigests {
 /// `stamp` together with every picker setting the selection depends on, so a
 /// change of trigger, pick size or target file size lists it again. Never 0, the
 /// value that records no decline.
-fn small_file_decline_key(stamp: u64, cfg: &super::compaction::CompactionPickerConfig) -> u64 {
+fn small_file_decline_key(
+    stamp: u64,
+    cfg: &super::compaction::CompactionPickerConfig,
+    one_merge: Option<(usize, usize)>,
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
     (
         stamp,
         cfg.trigger_files,
         cfg.max_files_per_pick,
+        // A table whose passes stay within one merge selects by that merge's
+        // runs, which follow the compaction pool's free memory: a decline while
+        // it was short is checked again once it frees.
+        one_merge,
         cfg.tiers.small_max_bytes,
         cfg.tiers.mid_max_bytes,
     )

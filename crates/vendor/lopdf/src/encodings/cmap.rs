@@ -99,9 +99,9 @@ impl ToUnicodeCMap {
 
         let mut rev_map = HashMap::new();
 
-        for code_len_idx in 0..cmap.bf_ranges.len() {
+        for (code_len_idx, ranges) in cmap.bf_ranges.iter().enumerate() {
             let code_len = (code_len_idx + 1) as u8;
-            for (range, target) in cmap.bf_ranges[code_len_idx].iter() {
+            for (range, target) in ranges.iter() {
                 for src_code in range.clone() {
                     let unicode_sequence: Option<Vec<u16>> = match target {
                         BfRangeTarget::UTF16CodePoint { offset } => {

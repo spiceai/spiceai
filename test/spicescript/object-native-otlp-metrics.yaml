@@ -1,5 +1,5 @@
 name: object-native-otlp-metrics
-duration: 90s
+duration: 58s
 tags: []
 description: >
   Three instances share one state location in a RustFS bucket, an OTLP

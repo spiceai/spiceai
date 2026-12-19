@@ -82,7 +82,7 @@ fn registry_entry(folder: &str, definition: Option<&DatasetDefinition>) -> Vec<u
     let entry = RegisteredDataset {
         copies: vec![RegisteredCopy {
             folder: folder.to_string(),
-            definition: definition.map(|d| d.id().to_vec()).unwrap_or_default(),
+            definition: definition.map_or_default(|d| d.id().to_vec()),
         }],
     };
     let mut bytes = vec![COPIES_MARKER];
@@ -520,6 +520,14 @@ impl ObjectNativeCatalog {
             .datasets
             .get(dataset)
             .map(|domain| self.datasets.clone().join(domain.folder.as_str()))
+    }
+
+    pub(crate) async fn follow_replica_view(
+        &self,
+        table_id: &str,
+        served: u64,
+    ) -> CatalogResult<super::ReplicaCatalogView> {
+        self.for_table(table_id).follow_replica_view(served).await
     }
 
     /// Whether the log of the dataset that holds `table_id` is reading its

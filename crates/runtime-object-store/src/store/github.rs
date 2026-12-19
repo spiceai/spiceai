@@ -545,8 +545,7 @@ mod tests {
                 let path_and_query = request
                     .uri()
                     .path_and_query()
-                    .map(ToString::to_string)
-                    .unwrap_or_default();
+                    .map_or_default(ToString::to_string);
                 let authorization = request
                     .headers()
                     .get(AUTHORIZATION)

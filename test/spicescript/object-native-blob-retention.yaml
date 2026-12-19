@@ -1,5 +1,5 @@
 name: object-native-blob-retention
-duration: 88s
+duration: 87s
 description: >
   An object-native Cayenne table's metastore blobs (its schema, NDV sketches
   and PK index) stay bounded under a steady stream of writes. The column
