@@ -52568,20 +52568,18 @@ impl CayenneTableProvider {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let plan_start = Instant::now();
                     rayon::spawn(move || {
-                        let _ = tx.send(tier.plan_tombstone_maintenance());
+                        let cpu_start = Instant::now();
+                        let step = tier.plan_tombstone_maintenance();
+                        let _ = tx.send((step, cpu_start.elapsed()));
                     });
-                    let Ok(Some(step)) = rx.await else {
+                    let Ok((Some(step), plan_cpu)) = rx.await else {
                         break;
                     };
-                    record_cayenne_write_phase(&table_name, "tombstone_maint_plan", plan_start);
+                    let plan_total = plan_start.elapsed();
                     let lock_wait_start = Instant::now();
-                    let replaced = {
+                    let (replaced, lock_wait, held) = {
                         let _publish = locks[shard_id].lock().await;
-                        record_cayenne_write_phase(
-                            &table_name,
-                            "tombstone_maint_lock_wait",
-                            lock_wait_start,
-                        );
+                        let lock_wait = lock_wait_start.elapsed();
                         let held_start = Instant::now();
                         let cur = mem_tier.shard(shard_id).load_full();
                         let replaced = match cur.with_tombstone_maintenance(&step) {
@@ -52591,17 +52589,35 @@ impl CayenneTableProvider {
                             }
                             None => None,
                         };
-                        record_cayenne_write_phase(
-                            &table_name,
-                            if replaced.is_some() {
+                        (replaced, lock_wait, held_start.elapsed())
+                    };
+                    // Recorded after the lock is released so telemetry adds no
+                    // lock-held time.
+                    let installed = replaced.is_some();
+                    for (phase, elapsed) in [
+                        ("tombstone_maint_plan_cpu", plan_cpu),
+                        (
+                            "tombstone_maint_plan_queue",
+                            plan_total.saturating_sub(plan_cpu),
+                        ),
+                        ("tombstone_maint_lock_wait", lock_wait),
+                        (
+                            if installed {
                                 "tombstone_maint_install"
                             } else {
                                 "tombstone_maint_discard"
                             },
-                            held_start,
+                            held,
+                        ),
+                    ] {
+                        telemetry::cayenne::track_write_phase_duration(
+                            elapsed,
+                            &[
+                                telemetry::KeyValue::new("table", table_name.clone()),
+                                telemetry::KeyValue::new("phase", phase),
+                            ],
                         );
-                        replaced
-                    };
+                    }
                     // Free the folded inputs and the replaced tier off the runtime.
                     rayon::spawn(move || drop((step, replaced)));
                 }
