@@ -1368,44 +1368,31 @@ async fn test_cayenne_file_fts_dml_sync() -> Result<(), anyhow::Error> {
     dataset.access = spicepod::component::access::AccessMode::ReadWrite;
     dataset.columns = vec![
         spicepod::semantic::Column::new("answer").with_full_text_search(
-            spicepod::semantic::FullTextSearchConfig {
-                enabled: true,
-                row_ids: Some(vec!["kb_id".to_string()]),
-                ..Default::default()
-            },
+            spicepod::semantic::FullTextSearchConfig::enabled().with_row_id("kb_id"),
         ),
     ];
-    let mut acc_params = HashMap::new();
-    acc_params.insert(
-        "cayenne_file_path".to_string(),
-        ParamValue::String(
-            dir.path()
-                .join("cayenne_data")
-                .to_string_lossy()
-                .to_string(),
-        ),
-    );
-    acc_params.insert(
-        "cayenne_metadata_dir".to_string(),
-        ParamValue::String(
-            dir.path()
-                .join("cayenne_meta")
-                .to_string_lossy()
-                .to_string(),
-        ),
-    );
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
         mode: Mode::File,
         primary_key: Some("kb_id".to_string()),
-        write_mode: Some(spicepod::acceleration::WriteMode::Acceleration),
-        params: Some(spicepod::param::Params::from_string_map(
-            acc_params
-                .into_iter()
-                .map(|(k, v)| (k, v.as_string().unwrap_or_default()))
-                .collect(),
-        )),
+        write_mode: spicepod::acceleration::WriteMode::Acceleration,
+        params: Some(spicepod::param::Params::from_string_map(HashMap::from([
+            (
+                "cayenne_file_path".to_string(),
+                dir.path()
+                    .join("cayenne_data")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            (
+                "cayenne_metadata_dir".to_string(),
+                dir.path()
+                    .join("cayenne_meta")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+        ]))),
         ..Acceleration::default()
     });
 
@@ -1444,6 +1431,7 @@ async fn test_cayenne_file_fts_dml_sync() -> Result<(), anyhow::Error> {
                 let url = format!("{base_url}/v1/search");
                 let body = json!({"text": text, "datasets": ["kb"]}).to_string();
                 let headers = json_headers();
+                let text = text.to_string();
                 async move {
                     let resp = http_post(&url, &body, headers).await?;
                     serde_json::from_str::<Value>(&resp)
