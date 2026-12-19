@@ -3141,7 +3141,7 @@ mod gate_tests {
         assert!(gate.suspend(), "an open gate is suspended");
         gate.set(true);
         assert_eq!(table.after_suspension(), AfterSuspension::Resumed);
-        let writer = gate.clone();
+        let writer = gate;
         READ_HOOK.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
                 assert!(writer.suspend(), "the resumed gate is suspended again");
@@ -3169,13 +3169,19 @@ mod gate_tests {
         use super::AfterSuspension;
         let gate = DataWriteGate::open();
         let table = gate.for_table();
-        assert!(!table.suspended_since_bound(), "precondition: no late lease");
+        assert!(
+            !table.suspended_since_bound(),
+            "precondition: no late lease"
+        );
         gate.hold_until_boot_ns(0);
         assert_eq!(table.after_suspension(), AfterSuspension::Suspended);
         assert!(table.suspended_since_bound(), "a late lease counts");
         gate.hold_until_boot_ns(u64::MAX);
         assert_eq!(table.after_suspension(), AfterSuspension::Resumed);
-        assert!(!table.suspended_since_bound(), "the renewal landed before any suspension");
+        assert!(
+            !table.suspended_since_bound(),
+            "the renewal landed before any suspension"
+        );
         assert!(gate.suspend(), "the gate is suspended");
         gate.set(true);
         assert!(

@@ -10754,8 +10754,8 @@ impl CayenneTableProvider {
         if !self.data_in_object_native_location() || !self.table_writes.suspended_since_bound() {
             return false;
         }
-        let deadline = tokio::time::Instant::now()
-            + crate::metastore::object_native::writer_lease_duration();
+        let deadline =
+            tokio::time::Instant::now() + crate::metastore::object_native::writer_lease_duration();
         let Some(native) = self
             .catalog
             .as_any()

@@ -273,7 +273,9 @@ async fn settling_gives_up_once_the_state_stays_unreadable_for_a_lease() {
 
     // The data upload lands; the commit that would publish it cannot learn
     // whether it did.
-    catalog_path.cut.store(true, std::sync::atomic::Ordering::SeqCst);
+    catalog_path
+        .cut
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     tokio::time::pause();
     ctx.register_table("orders", Arc::new(provider.clone_for_write()))
         .expect("register");
@@ -296,7 +298,10 @@ async fn settling_gives_up_once_the_state_stays_unreadable_for_a_lease() {
     let settled = tokio::time::timeout(lease * 10, provider.settle_before_replacement())
         .await
         .expect("settling ends while the state stays unreadable");
-    assert!(!settled, "a close is not forgiven while nothing shows what committed");
+    assert!(
+        !settled,
+        "a close is not forgiven while nothing shows what committed"
+    );
     assert!(
         started.elapsed() + UNKNOWN_OUTCOME_REOPEN_RETRY >= lease,
         "settling tried for a writer lease's duration ({lease:?}), not {:?}",

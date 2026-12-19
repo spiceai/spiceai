@@ -507,12 +507,17 @@ async fn drain_an_object_native_cayenne_table_whose_close_is_refused(
             // A late lease renewal suspended the table's writes, and a renewal
             // has since resumed them: the close failed while this instance
             // could not confirm its lease.
-            assert!(cayenne.write_gate().suspend(), "the table's writes are suspended");
+            assert!(
+                cayenne.write_gate().suspend(),
+                "the table's writes are suspended"
+            );
             cayenne.write_gate().set(true);
         }
-        let result =
-            drain_a_table_whose_close_is_refused(Arc::clone(&cayenne) as Arc<dyn TableProvider>, shared)
-                .await;
+        let result = drain_a_table_whose_close_is_refused(
+            Arc::clone(&cayenne) as Arc<dyn TableProvider>,
+            shared,
+        )
+        .await;
         cayenne.quiesce().await;
         drop(ctx);
         drop(cayenne);
@@ -522,8 +527,11 @@ async fn drain_an_object_native_cayenne_table_whose_close_is_refused(
             .await
             .expect("reopen the table from the location");
         let ctx = SessionContext::new();
-        ctx.register_table("refused_close_drain", Arc::new(reopened) as Arc<dyn TableProvider>)
-            .expect("register the reopened table");
+        ctx.register_table(
+            "refused_close_drain",
+            Arc::new(reopened) as Arc<dyn TableProvider>,
+        )
+        .expect("register the reopened table");
         let rows: usize = ctx
             .sql("SELECT id FROM refused_close_drain")
             .await
@@ -547,8 +555,7 @@ async fn drain_an_object_native_cayenne_table_whose_close_is_refused(
 /// that table reads exactly what committed. A failed drain would fence the
 /// dataset until a restart.
 #[tokio::test]
-async fn a_refused_close_after_a_suspension_does_not_fail_the_drain_of_an_object_native_table()
-{
+async fn a_refused_close_after_a_suspension_does_not_fail_the_drain_of_an_object_native_table() {
     for shared in [true, false] {
         let (result, rows) =
             drain_an_object_native_cayenne_table_whose_close_is_refused(true, shared).await;
@@ -556,7 +563,10 @@ async fn a_refused_close_after_a_suspension_does_not_fail_the_drain_of_an_object
             result.is_ok(),
             "the close of an object-native table settles and does not fail the drain (shared: {shared}): {result:?}"
         );
-        assert_eq!(rows, 25, "the replacing table holds every committed row (shared: {shared})");
+        assert_eq!(
+            rows, 25,
+            "the replacing table holds every committed row (shared: {shared})"
+        );
     }
 }
 
@@ -574,6 +584,9 @@ async fn a_refused_close_without_a_suspension_fails_the_drain_of_an_object_nativ
             error.to_string().contains(REFUSED_CLOSE),
             "the drain reports the refused close (shared: {shared}): {error}"
         );
-        assert_eq!(rows, 25, "the committed rows stay committed (shared: {shared})");
+        assert_eq!(
+            rows, 25,
+            "the committed rows stay committed (shared: {shared})"
+        );
     }
 }
