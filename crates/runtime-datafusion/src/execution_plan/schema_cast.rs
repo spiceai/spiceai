@@ -26,7 +26,9 @@ use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Expr;
-use datafusion::physical_expr::projection::{ProjectionMapping, ProjectionTargets};
+use datafusion::physical_expr::projection::{
+    ProjectionExprs, ProjectionMapping, ProjectionTargets,
+};
 use datafusion::physical_expr::{EquivalenceProperties, OrderingRequirements};
 use datafusion::physical_plan::execution_plan::{
     CardinalityEffect, InvariantLevel, check_default_invariants,
@@ -55,6 +57,8 @@ pub struct SchemaCastScanExec {
     target_schema: SchemaRef,
     /// The actual output schema (target schema with nullability adjustments from input)
     output_schema: SchemaRef,
+    /// Unchanged input indices in output order, computed once for these schemas.
+    input_columns: Vec<Option<usize>>,
     properties: Arc<PlanProperties>,
 }
 
@@ -97,8 +101,13 @@ impl SchemaCastScanExec {
             .with_metadata(schema.metadata().clone()),
         );
 
-        let eq_properties =
-            Self::output_equivalence_properties(&input, &input_schema, &output_schema);
+        let input_columns = Self::output_to_input_columns(&input_schema, &output_schema);
+        let eq_properties = Self::output_equivalence_properties(
+            &input,
+            &input_schema,
+            &output_schema,
+            &input_columns,
+        );
         let emission_type = input.pipeline_behavior();
         let boundedness = input.boundedness();
         let properties = Arc::new(PlanProperties::new(
@@ -111,6 +120,7 @@ impl SchemaCastScanExec {
             input,
             target_schema: schema,
             output_schema,
+            input_columns,
             properties,
         }
     }
@@ -120,10 +130,7 @@ impl SchemaCastScanExec {
     /// [`Self::output_to_input_columns`].
     #[must_use]
     pub fn input_column(&self, index: usize) -> Option<usize> {
-        Self::output_to_input_columns(&self.input.schema(), &self.output_schema)
-            .get(index)
-            .copied()
-            .flatten()
+        self.input_columns.get(index).copied().flatten()
     }
 
     /// For each output column, the input column it is derived from, or `None`
@@ -180,14 +187,12 @@ impl SchemaCastScanExec {
         input: &Arc<dyn ExecutionPlan>,
         input_schema: &SchemaRef,
         output_schema: &SchemaRef,
+        input_columns: &[Option<usize>],
     ) -> EquivalenceProperties {
         // Grouped by source column: one input column may be produced more than once,
         // and every target of a source has to travel with it.
         let mut sources: Vec<(usize, ProjectionTargets)> = Vec::new();
-        for (output_idx, input_idx) in Self::output_to_input_columns(input_schema, output_schema)
-            .into_iter()
-            .enumerate()
-        {
+        for (output_idx, input_idx) in input_columns.iter().copied().enumerate() {
             let Some(input_idx) = input_idx else { continue };
             let target: Arc<dyn PhysicalExpr> = Arc::new(Column::new(
                 output_schema.field(output_idx).name(),
@@ -251,7 +256,7 @@ impl SchemaCastScanExec {
     /// - a selected column the input does not carry (the cast fills it with
     ///   NULLs): the restated projection could not produce it, so this exec's
     ///   output columns would no longer sit at the positions of its input's, and
-    ///   filter and sort pushdown through this exec pair columns by position;
+    ///   sort pushdown through this exec pairs columns by position;
     /// - a dropped column that does not carry over unchanged (see
     ///   [`Self::output_to_input_columns`]): a retyped column, or one the input
     ///   lacks. Its cast can fail — a value that does not convert, an overflow,
@@ -312,10 +317,9 @@ impl SchemaCastScanExec {
             ));
             target_fields.push(target_field.as_ref().clone().with_name(&projected.alias));
         }
-        let carried = Self::output_to_input_columns(&input_schema, &self.output_schema);
         if selected
             .iter()
-            .zip(&carried)
+            .zip(&self.input_columns)
             .any(|(selected, carried)| !selected && carried.is_none())
         {
             return Ok(None);
@@ -348,6 +352,7 @@ impl fmt::Debug for SchemaCastScanExec {
             .field("input", &self.input)
             .field("target_schema", &self.target_schema)
             .field("output_schema", &self.output_schema)
+            .field("input_columns", &self.input_columns)
             .field("properties", &self.properties)
             .finish()
     }
@@ -520,10 +525,10 @@ impl ExecutionPlan for SchemaCastScanExec {
         // in `AnalysisContext::try_from_statistics` (#14144). Project onto the
         // output schema via the same mapping as the equivalence properties;
         // dropped and retyped columns become unknown.
-        let column_map = Self::output_to_input_columns(&self.input.schema(), &self.output_schema);
-
-        let column_statistics: Vec<ColumnStatistics> = column_map
-            .into_iter()
+        let column_statistics: Vec<ColumnStatistics> = self
+            .input_columns
+            .iter()
+            .copied()
             .map(|input_idx| {
                 input_idx
                     .and_then(|idx| input_stats.column_statistics.get(idx).cloned())
@@ -594,10 +599,39 @@ impl ExecutionPlan for SchemaCastScanExec {
 
     fn gather_filters_for_pushdown(
         &self,
-        _phase: FilterPushdownPhase,
-        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        phase: FilterPushdownPhase,
+        mut parent_filters: Vec<Arc<dyn PhysicalExpr>>,
         _config: &ConfigOptions,
     ) -> Result<FilterDescription> {
+        let columns = &self.input_columns;
+        if !parent_filters.is_empty()
+            && columns
+                .iter()
+                .enumerate()
+                .any(|(i, &index)| index != Some(i))
+        {
+            let Some(indices) = columns.iter().copied().collect::<Option<Vec<_>>>() else {
+                // Keep the scan's ordinary static filters. A runtime bound
+                // on an unchanged key could suppress a conversion error in
+                // another column by discarding a losing row before the cast.
+                return match phase {
+                    FilterPushdownPhase::Pre => {
+                        FilterDescription::from_children(parent_filters, &self.children())
+                    }
+                    FilterPushdownPhase::Post => Ok(FilterDescription::all_unsupported(
+                        &parent_filters,
+                        &self.children(),
+                    )),
+                };
+            };
+            // from_children checks positions. Translate both static predicates
+            // and live filters through the same projection as the values,
+            // preserving each dynamic filter's producer id.
+            let projection = ProjectionExprs::from_indices(&indices, &self.input.schema());
+            for filter in &mut parent_filters {
+                *filter = projection.unproject_expr(filter)?;
+            }
+        }
         FilterDescription::from_children(parent_filters, &self.children())
     }
 
