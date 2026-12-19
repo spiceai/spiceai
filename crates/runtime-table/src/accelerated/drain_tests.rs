@@ -311,6 +311,7 @@ impl runtime_checkpoint_api::BlobCheckpointStore for InitialLoad {
 async fn drain_a_table_whose_close_is_refused(
     accelerator: Arc<dyn TableProvider>,
     shared: bool,
+    status: Arc<runtime_status::RuntimeStatus>,
 ) -> datafusion::error::Result<()> {
     let schema = accelerator.schema();
     let source = Arc::new(
@@ -319,7 +320,7 @@ async fn drain_a_table_whose_close_is_refused(
     );
     let (writes_tx, writes) = tokio::sync::watch::channel(true);
     let mut builder = Builder::new(
-        runtime_status::RuntimeStatus::new(),
+        status,
         TableReference::bare("refused_close_drain"),
         Arc::new(FederatedTable::new_unchecked(source)),
         "arrow".into(),
@@ -390,7 +391,12 @@ async fn drain_a_cayenne_table_whose_close_is_refused(
             refuses_work,
             "premise: the table refuses work until reloaded exactly when marked"
         );
-        let drained = drain_a_table_whose_close_is_refused(Arc::new(cayenne), shared).await;
+        let drained = drain_a_table_whose_close_is_refused(
+            Arc::new(cayenne),
+            shared,
+            runtime_status::RuntimeStatus::new(),
+        )
+        .await;
         drop(temp_dir);
         drained
     })
@@ -433,10 +439,12 @@ async fn a_refused_close_does_not_fail_the_drain_of_a_table_that_refuses_work() 
 }
 
 /// Drains, as [`drain_a_table_whose_close_is_refused`] does, a Cayenne table
-/// whose catalog and data are in an object-native location.
+/// whose catalog and data are in an object-native location, at shutdown when
+/// `shutdown` is set.
 async fn drain_an_object_native_cayenne_table_whose_close_is_refused(
     suspended: bool,
     shared: bool,
+    shutdown: bool,
 ) -> (datafusion::error::Result<()>, usize) {
     use cayenne::metadata::{CreateTableOptions, ObjectStoreConfig, VortexConfig};
     use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
@@ -513,9 +521,14 @@ async fn drain_an_object_native_cayenne_table_whose_close_is_refused(
             );
             cayenne.write_gate().set(true);
         }
+        let status = runtime_status::RuntimeStatus::new();
+        if shutdown {
+            status.mark_shutdown();
+        }
         let result = drain_a_table_whose_close_is_refused(
             Arc::clone(&cayenne) as Arc<dyn TableProvider>,
             shared,
+            status,
         )
         .await;
         cayenne.quiesce().await;
@@ -558,7 +571,7 @@ async fn drain_an_object_native_cayenne_table_whose_close_is_refused(
 async fn a_refused_close_after_a_suspension_does_not_fail_the_drain_of_an_object_native_table() {
     for shared in [true, false] {
         let (result, rows) =
-            drain_an_object_native_cayenne_table_whose_close_is_refused(true, shared).await;
+            drain_an_object_native_cayenne_table_whose_close_is_refused(true, shared, false).await;
         assert!(
             result.is_ok(),
             "the close of an object-native table settles and does not fail the drain (shared: {shared}): {result:?}"
@@ -578,8 +591,29 @@ async fn a_refused_close_after_a_suspension_does_not_fail_the_drain_of_an_object
 async fn a_refused_close_without_a_suspension_fails_the_drain_of_an_object_native_table() {
     for shared in [true, false] {
         let (result, rows) =
-            drain_an_object_native_cayenne_table_whose_close_is_refused(false, shared).await;
+            drain_an_object_native_cayenne_table_whose_close_is_refused(false, shared, false).await;
         let error = result.expect_err("the refused close fails the drain");
+        assert!(
+            error.to_string().contains(REFUSED_CLOSE),
+            "the drain reports the refused close (shared: {shared}): {error}"
+        );
+        assert_eq!(
+            rows, 25,
+            "the committed rows stay committed (shared: {shared})"
+        );
+    }
+}
+
+/// At shutdown no table replaces this one, so the same refused close after a
+/// suspension fails the drain at once rather than wait for the location to
+/// settle: shutdown does not wait out a writer lease on an unreachable
+/// location.
+#[tokio::test]
+async fn a_refused_close_after_a_suspension_fails_the_drain_at_shutdown() {
+    for shared in [true, false] {
+        let (result, rows) =
+            drain_an_object_native_cayenne_table_whose_close_is_refused(true, shared, true).await;
+        let error = result.expect_err("the refused close fails the drain at shutdown");
         assert!(
             error.to_string().contains(REFUSED_CLOSE),
             "the drain reports the refused close (shared: {shared}): {error}"

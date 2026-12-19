@@ -707,12 +707,16 @@ pub async fn cayenne_settle_before_replacement(table_provider: &Arc<dyn TablePro
     if instances.is_empty() {
         return false;
     }
-    for store in instances {
-        if !store.settle_before_replacement().await {
-            return false;
-        }
-    }
-    true
+    // Together, so the drain waits at most one writer lease however many
+    // instances there are.
+    futures::future::join_all(
+        instances
+            .iter()
+            .map(|store| store.settle_before_replacement()),
+    )
+    .await
+    .into_iter()
+    .all(|settled| settled)
 }
 
 /// Whether `error` is the refusal of a write by a Cayenne instance

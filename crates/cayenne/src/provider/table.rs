@@ -10661,10 +10661,13 @@ impl CayenneTableProvider {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        // Sequentially consistent with the ended wait below, so either this
+        // request sees that wait gone and starts its own task, or the ending
+        // task sees this request and makes it.
         if !wait_while_suspended {
-            self.reopen_without_waiting.store(true, Ordering::Release);
+            self.reopen_without_waiting.store(true, Ordering::SeqCst);
         }
-        if self.reopen_requested.swap(true, Ordering::AcqRel) {
+        if self.reopen_requested.swap(true, Ordering::SeqCst) {
             return;
         }
         let catalog = Arc::clone(&self.catalog);
@@ -10685,8 +10688,18 @@ impl CayenneTableProvider {
                         }
                         // Another instance took the dataset over, or this one
                         // lost its lease: the change of writer reloads the
-                        // dataset, so this table asks for nothing.
-                        crate::catalog::AfterSuspension::Ended => return,
+                        // dataset, so this wait asks for nothing. A request
+                        // that does not wait, such as for a commit whose
+                        // outcome is unknown, is still made.
+                        crate::catalog::AfterSuspension::Ended => {
+                            table.reopen_requested.store(false, Ordering::SeqCst);
+                            if !table.reopen_without_waiting.load(Ordering::SeqCst)
+                                || table.reopen_requested.swap(true, Ordering::SeqCst)
+                            {
+                                return;
+                            }
+                            continue;
+                        }
                         crate::catalog::AfterSuspension::Resumed => {}
                     }
                 }

@@ -189,7 +189,7 @@ async fn a_failed_change_asks_for_a_reopen_and_keeps_serving() {
 /// A change that failed while this instance's lease stayed confirmed failed
 /// for a reason of its own: a reopened table would replay it and fail the same
 /// way, so no reopen is asked for, and the dataset stays stopped with the
-/// change's error, as before.
+/// change's error.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_that_fails_while_the_lease_is_confirmed_asks_for_no_reopen() {
     let (catalog, provider) = placed("orders").await;
@@ -453,6 +453,44 @@ async fn a_failed_change_asks_for_no_reopen_once_the_table_closes() {
         provider.table_writes.is_suspended(),
         "premise: writes are still suspended, so only the close ended the wait"
     );
+}
+
+/// A failed change's waiting reopen that ended because the table's writes
+/// ended leaves the table free to ask again: a commit whose outcome it then
+/// cannot learn refuses all work, and asks for the reopen that ends that.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_outcome_after_a_failed_changes_wait_ended_asks_for_the_reopen() {
+    let (catalog, provider) = placed("orders").await;
+    let mut reopens = catalog
+        .reopen_watch("orders")
+        .expect("the dataset's log follows reopen requests");
+    assert!(
+        provider.table_writes.suspend(),
+        "precondition: the table's writes were open, and are now suspended"
+    );
+    assert!(
+        provider.reload_after_failed_change(),
+        "a reopen is asked for"
+    );
+    provider.table_writes.set(false);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.test_wait_for_reopen_request(),
+    )
+    .await
+    .expect("the waiting request ends once the table's writes end");
+    assert!(
+        !reopens.has_changed().expect("the log is open"),
+        "precondition: the ended wait asked for nothing"
+    );
+
+    provider.mark_publication_outcome_unknown();
+    tokio::time::timeout(std::time::Duration::from_secs(10), reopens.changed())
+        .await
+        .expect("the unknown outcome asks for the reopen")
+        .expect("the log is open");
+    assert_eq!(*reopens.borrow_and_update(), 1, "one request");
+    provider.quiesce().await;
 }
 
 /// A store that, while cut, refuses every request at once: one instance's

@@ -2155,6 +2155,7 @@ impl AcceleratedTable {
                 let claims = Arc::clone(&self.in_flight_revalidations);
                 let shared_writes = self.shared_writes.clone();
                 let accelerator = Arc::clone(&self.accelerator);
+                let runtime_status = Arc::clone(self.refresher.runtime_status());
                 let (sender, receiver) = tokio::sync::watch::channel(None);
                 self.io_runtime.spawn(async move {
                     let mut producer_failure = None;
@@ -2236,9 +2237,11 @@ impl AcceleratedTable {
                     // not saved was acknowledged. Elsewhere, for a failure
                     // while the lease stayed confirmed, or while the state
                     // stays unreadable, the failure keeps the dataset fenced.
+                    // At shutdown nothing replaces it, so it does not wait.
                     let storage_result = match storage_result {
                         Err(error)
-                            if write::dual_write::cayenne_settle_before_replacement(
+                            if !runtime_status.is_shutdown()
+                                && write::dual_write::cayenne_settle_before_replacement(
                                 &accelerator,
                             )
                             .await =>
