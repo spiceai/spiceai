@@ -1,5 +1,5 @@
 name: task-history-context
-duration: 21s
+duration: 26s
 tags: [long]
 description: >
   runtime.task_history.captured_context shapes every task that records a
@@ -8,7 +8,9 @@ description: >
   those rows stores `[redacted]`, and a value the caller sent survives only in
   the SQL text of the queries that carried it, which captured_context does not
   cover. Under the default, `truncated`, an ai() prompt over 4,096 characters
-  is cut there and marked, and SQL text is stored whole. A mock server stands
+  is cut there and marked, and SQL text is stored whole. An error message
+  that quotes a large computed value is cut the same way, so a short query
+  cannot store a value of any size. A mock server stands
   in for the model.
 
 sources:
@@ -132,3 +134,22 @@ steps:
       SELECT task, input FROM runtime.task_history
       WHERE task = 'sql_query' AND input LIKE '%repeat(%'
     expect: { rows: [['sql_query', "SELECT ai(repeat('p', 5000), 'mock') AS answer"]] }
+
+  # The error quotes the 100,000-character value that the cast refused. Its
+  # error_message is cut at 4,096 characters and marked, as a prompt is.
+  - query: SELECT CAST(repeat('x', 100000) AS INT) AS n
+    expect-error: true
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: text/plain }
+      body: >-
+        SELECT length(error_message) AS n, ends_with(error_message, '...[truncated]') AS marked
+        FROM runtime.task_history WHERE task = 'sql_query' AND error_message LIKE '%xxxxxxxx%'
+    expect:
+      status: 200
+      json:
+        - { pointer: '', type: array, length: 1 }
+        - { pointer: /0/n, equals: 4110 }
+        - { pointer: /0/marked, equals: true }
+    eventually: 60s

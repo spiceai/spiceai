@@ -1,0 +1,100 @@
+name: cli-model-commands
+duration: 1s
+description: >
+  The `spice chat` and `spice nsql` commands against a model served by a
+  mock OpenAI server. `spice chat --temperature -1` is refused with a message
+  about the temperature, not read as an unknown flag, and sends nothing to
+  the model. `spice chat` with a model that supports the Responses API (an
+  `openai:` model) goes through `/v1/responses`, not `/v1/chat/completions`.
+  `spice nsql` reports the number of rows it printed.
+
+sources:
+  api: { kind: mock-http }
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cli-model-commands
+  models:
+    - from: openai:gpt-4o-mini
+      name: mock
+      params:
+        endpoint: ${sources.api.url}/v1
+        openai_api_key: test
+  datasets:
+    - from: 'file://${sources.lake.path}/t/'
+      name: t
+      params: { file_format: parquet }
+
+steps:
+  # Chat completions answer with the SQL that nsql runs; the model's health
+  # check at start reads the same answer. The Responses API answers with a
+  # stream of one text delta.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          method: POST
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"{\"sql\": \"SELECT * FROM t\"}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        # `|+` keeps the blank line that ends the last event.
+        - |+
+          path: /v1/responses
+          method: POST
+          status: 200
+          headers: { content-type: text/event-stream }
+          body: |+
+            event: response.created
+            data: {"type":"response.created","sequence_number":0,"response":{"created_at":1,"id":"resp_1","model":"gpt-4o-mini","object":"response","output":[],"status":"in_progress"}}
+
+            event: response.output_text.delta
+            data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"answered-by-responses"}
+
+            event: response.completed
+            data: {"type":"response.completed","sequence_number":2,"response":{"created_at":1,"id":"resp_1","model":"gpt-4o-mini","object":"response","output":[],"status":"completed"}}
+
+  - generate:
+      lake:
+        table: t
+        rows: 3
+        seed: 1
+        format: parquet
+        columns:
+          - { name: id, sequence: 1 }
+  - start: {}
+  # The health check at start is the only request so far.
+  - source-query: { api: count /v1/chat/completions }
+    expect: { rows: [['1']] }
+  - source-query: { api: count /v1/responses }
+    expect: { rows: [['0']] }
+
+  # A negative temperature is refused before any request.
+  - spice: [chat, --model, mock, --temperature, '-1']
+    input: "hi\n"
+    expect-error: true
+    output-contains: temperature must be greater than or equal to 0
+  - source-query: { api: count /v1/chat/completions }
+    expect: { rows: [['1']] }
+  - source-query: { api: count /v1/responses }
+    expect: { rows: [['0']] }
+
+  # The runtime's own Responses stream for the model ends with its terminal
+  # event, which the CLI waits for.
+  - http: { method: POST, path: /v1/responses, headers: { content-type: application/json }, body: '{"model":"mock","input":"hi","stream":true}' }
+    expect: { status: 200, body-contains: response.completed }
+
+  # An openai: model supports the Responses API, so the chat goes through it.
+  - spice: [chat, --model, mock]
+    input: "hi\n"
+    output-contains: answered-by-responses
+  - source-query: { api: count /v1/responses }
+    expect: { rows: [['2']] }
+  - source-query: { api: count /v1/chat/completions }
+    expect: { rows: [['1']] }
+
+  # nsql prints the 3 rows of `t` and says so.
+  - spice: [nsql, --model, mock]
+    input: "all rows\n"
+    output-contains: ' 3 rows.'

@@ -1,0 +1,94 @@
+name: drasi-forward-metrics
+duration: 95s
+description: >
+  A dataset that forwards its PostgreSQL change stream to Drasi with `delivery:
+  queued` reports each batch on the metrics endpoint. When the forwarder
+  starts, every outcome of `drasi_forward_batches` is published at zero, and
+  the queue and dead-letter gauges too. A batch that Drasi accepts counts as
+  `delivered`. While Drasi answers 500, each batch counts as `retried` and is
+  kept in the dead-letter store, which `drasi_dead_letter_batches` shows;
+  when Drasi recovers, the store is delivered and the gauge goes back to 0. A
+  mock server stands in for the Drasi HTTP source.
+
+sources:
+  src: { kind: postgres }
+  drasi: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: drasi-forward-metrics
+  datasets:
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+      drasi:
+        source_id: spice-cdc
+        delivery: queued
+        params:
+          drasi_http_endpoint: ${sources.drasi.url}
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: CREATE TABLE orders (id int PRIMARY KEY, v text); INSERT INTO orders SELECT i, 'v' || i FROM generate_series(1, 10) i;
+  - source-exec:
+      drasi:
+        - &ok |
+          path: /sources/spice-cdc/events/batch
+          method: POST
+          status: 200
+          headers: { content-type: application/json }
+          body: '{"success":true,"message":"All events processed"}'
+  - start: {}
+  - query: SELECT * FROM orders
+
+  # The metrics endpoint drops counter suffixes, so the counter is
+  # `drasi_forward_batches`, not `..._total`.
+  # Seeded at zero when the forwarder starts, before any batch is delivered.
+  - wait-metric: { name: drasi_forward_batches, labels: { component: orders, transport: http, outcome: retried }, below: 1, timeout: 30s }
+  - wait-metric: { name: drasi_forward_batches, labels: { component: orders, transport: http, outcome: dead_lettered }, below: 1, timeout: 30s }
+  - wait-metric: { name: drasi_forward_batches, labels: { component: orders, transport: http, outcome: discarded }, below: 1, timeout: 30s }
+  - wait-metric: { name: drasi_queue_depth, labels: { component: orders }, below: 1, timeout: 30s }
+  - wait-metric: { name: drasi_dead_letter_batches, labels: { component: orders }, below: 1, timeout: 30s }
+  - wait-metric: { name: drasi_forward_batches, labels: { component: orders, transport: http, outcome: delivered }, below: 100000, timeout: 30s }
+
+  # Drasi accepts: each change batch counts as delivered.
+  - mark-metrics: first
+  - source-exec: { src: "INSERT INTO orders VALUES (11, 'v11')" }
+  - query: SELECT * FROM orders
+    eventually: 30s
+  - wait-metric: { name: drasi_forward_batches, labels: { component: orders, transport: http, outcome: delivered }, increased-by: 1, since: first, timeout: 30s }
+  # The batch Drasi received holds the inserted row.
+  - source-query: { drasi: 'json /sources/spice-cdc/events/batch /events/*/element/id last' }
+    expect: { rows: [['["public.orders:11"]']] }
+
+  # Drasi fails: the batch is retried and kept in the dead-letter store.
+  - source-exec:
+      drasi:
+        - |
+          path: /sources/spice-cdc/events/batch
+          method: POST
+          status: 500
+          body: unavailable
+  - mark-metrics: outage
+  - source-exec: { src: "BEGIN; INSERT INTO orders VALUES (12, 'v12'); INSERT INTO orders VALUES (13, 'v13'); COMMIT" }
+  # Replication does not wait for Drasi under `delivery: queued`.
+  - query: SELECT * FROM orders
+    eventually: 30s
+  - wait-metric: { name: drasi_forward_batches, labels: { component: orders, transport: http, outcome: retried }, above: 0, timeout: 180s }
+  - wait-metric: { name: drasi_dead_letter_batches, labels: { component: orders }, above: 0, timeout: 180s }
+
+  # Drasi recovers: the store is delivered and empties.
+  - mark-metrics: recovered
+  - source-exec: { drasi: [*ok] }
+  - wait-metric: { name: drasi_dead_letter_batches, labels: { component: orders }, below: 1, timeout: 90s }
+  - wait-metric: { name: drasi_forward_batches, labels: { component: orders, transport: http, outcome: delivered }, increased-by: 1, since: recovered, timeout: 30s }
+  # The one held batch (both inserts, from one transaction) reaches Drasi.
+  - source-query: { drasi: 'json /sources/spice-cdc/events/batch /events/*/element/id last' }
+    expect: { rows: [['["public.orders:12","public.orders:13"]']] }
+  - wait-metric: { name: drasi_queue_depth, labels: { component: orders }, below: 1, timeout: 30s }
+  - assert-log: { contains: ['Retaining a Drasi change batch for orders for redelivery'] }

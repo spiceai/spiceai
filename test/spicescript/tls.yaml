@@ -1,12 +1,21 @@
 name: tls
-duration: 3s
+duration: 13s
 description: >
   With TLS enabled, HTTP, Flight and the metrics endpoint serve TLS with the
   configured certificate: queries, readiness, refreshes and metrics all work
-  over it.
+  over it. A client that opens a TCP connection to the HTTP listener and
+  sends no TLS bytes is disconnected when the handshake deadline (10 s)
+  passes, so idle connections cannot hold the listener's resources.
 
 sources:
   src: { kind: postgres }
+  # A client in a container that reaches spiced on the host.
+  probe:
+    kind: docker
+    image: docker.io/library/python:3.12-alpine
+    host-network: true
+    command: [sleep, infinity]
+    ready: 'true'
 
 spicepod:
   version: v1
@@ -43,3 +52,20 @@ steps:
     eventually: 30s
   - wait-metric: { name: dataset_acceleration_refresh_duration_ms_count, labels: { dataset: t }, above: 1, timeout: 30s }
   - assert-log: { lacks: ['(?i)tls.*error', 'handshake'] }
+
+  # Open a TCP connection and send nothing. `closed` means that spiced closed
+  # it within 20 s; `open` means that it was still open after 20 s.
+  - source-query:
+      probe: |
+        python3 - <<'PY'
+        import socket
+        s = socket.create_connection(("${instance.host_from_container}", ${instance.http_port}))
+        s.settimeout(20)
+        try:
+            print("closed" if s.recv(1) == b"" else "data")
+        except socket.timeout:
+            print("open")
+        except ConnectionResetError:
+            print("closed")
+        PY
+    expect: { rows: [['closed']] }
