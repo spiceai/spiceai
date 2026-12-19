@@ -23,7 +23,9 @@ use datafusion::{catalog::TableProvider, common::Constraint};
 
 /// Create a new [`SchemaRef`] with the additional fields specified.
 ///
-/// If a new field is already in [`SchemaRef`], it will be ignored.
+/// If a new field is already in [`SchemaRef`], it will be ignored. The schema-level
+/// metadata of `schema` is kept, so a scan that advertises the result matches the
+/// batches it streams.
 #[must_use]
 pub fn append_fields(schema: &SchemaRef, new_fields: Vec<Arc<Field>>) -> SchemaRef {
     let existing_names: HashSet<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
@@ -36,7 +38,10 @@ pub fn append_fields(schema: &SchemaRef, new_fields: Vec<Arc<Field>>) -> SchemaR
         }
     }
 
-    Arc::new(Schema::new(all_fields))
+    Arc::new(Schema::new_with_metadata(
+        all_fields,
+        schema.metadata().clone(),
+    ))
 }
 
 pub fn get_primary_keys(tbl: &Arc<dyn TableProvider>) -> Result<Vec<String>, ArrowError> {
@@ -63,4 +68,30 @@ pub fn get_primary_keys(tbl: &Arc<dyn TableProvider>) -> Result<Vec<String>, Arr
                 .map(|f| f.name().clone())
                 .collect::<Vec<_>>()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use arrow_schema::DataType;
+
+    use super::*;
+
+    #[test]
+    fn append_fields_keeps_schema_metadata() {
+        let metadata = HashMap::from([("k".to_string(), "v".to_string())]);
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![Field::new("id", DataType::Int64, true)],
+            metadata.clone(),
+        ));
+
+        let out = append_fields(
+            &schema,
+            vec![Arc::new(Field::new("_score", DataType::Float64, true))],
+        );
+
+        assert_eq!(out.fields().len(), 2);
+        assert_eq!(out.metadata(), &metadata);
+    }
 }
