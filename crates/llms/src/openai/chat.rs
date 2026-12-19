@@ -113,13 +113,23 @@ impl<C: Config + Send + Sync + Clone> Chat for Openai<C> {
             req.reasoning_effort = Some(async_openai::types::chat::ReasoningEffort::Low);
         }
 
-        if self.supports_max_completion_tokens() {
+        let result = if self.supports_max_completion_tokens() {
             req.max_completion_tokens = Some(300);
+            self.chat_request(req).instrument(span.clone()).await
         } else {
             req.max_tokens = Some(300);
-        }
-
-        let result = self.chat_request(req).instrument(span.clone()).await;
+            let result = self.chat_request(req.clone()).instrument(span.clone()).await;
+            // A model the name does not mark as reasoning, behind an endpoint the API base does
+            // not identify, may still refuse `max_tokens`: ask once more with the parameter the
+            // error names instead of failing the load.
+            if matches!(&result, Err(e) if refuses_max_tokens(e)) {
+                req.max_tokens = None;
+                req.max_completion_tokens = Some(300);
+                self.chat_request(req).instrument(span.clone()).await
+            } else {
+                result
+            }
+        };
         tracing::debug!("{} model health check response: {:?}", self.model, result);
         if let Err(e) = result {
             tracing::error!(target: "task_history", parent: &span, "{e}");
@@ -204,6 +214,50 @@ impl<C: Config + Send + Sync + Clone> Openai<C> {
         drop(permit);
 
         responses_adapter::chat_completion_response_from_response(response, outer_model)
+    }
+}
+
+/// Whether the server refused a request because it carried `max_tokens`, as `OpenAI` answers a
+/// reasoning model: `unsupported_parameter` naming `max_tokens`.
+fn refuses_max_tokens(error: &OpenAIError) -> bool {
+    matches!(
+        error,
+        OpenAIError::ApiError(api) if api.param.as_deref() == Some("max_tokens")
+            && api.code.as_deref() == Some("unsupported_parameter")
+    )
+}
+
+#[cfg(test)]
+mod refuses_max_tokens_tests {
+    use async_openai::error::{ApiError, OpenAIError};
+
+    fn api_error(param: Option<&str>, code: Option<&str>) -> OpenAIError {
+        OpenAIError::ApiError(ApiError {
+            message: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.".to_string(),
+            r#type: Some("invalid_request_error".to_string()),
+            param: param.map(str::to_string),
+            code: code.map(str::to_string),
+        })
+    }
+
+    #[test]
+    fn only_an_unsupported_max_tokens_error_asks_again() {
+        assert!(super::refuses_max_tokens(&api_error(
+            Some("max_tokens"),
+            Some("unsupported_parameter")
+        )));
+        assert!(!super::refuses_max_tokens(&api_error(
+            Some("temperature"),
+            Some("unsupported_parameter")
+        )));
+        assert!(!super::refuses_max_tokens(&api_error(
+            Some("max_tokens"),
+            Some("invalid_value")
+        )));
+        assert!(!super::refuses_max_tokens(&api_error(None, None)));
+        assert!(!super::refuses_max_tokens(&OpenAIError::InvalidArgument(
+            "max_tokens".to_string()
+        )));
     }
 }
 
