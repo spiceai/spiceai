@@ -1,0 +1,56 @@
+name: document-parse-limits
+duration: 1s
+description: >
+  PDF datasets read with `file_format: pdf`. A small text PDF returns its
+  text. A PDF whose Flate stream decompresses past the per-document limit is
+  refused with the decompression-budget error, also when decoy bytes (a
+  `streamX`, an unterminated string, a comment on the object's header line)
+  sit in front of it, and spiced keeps serving. A PDF with 1,000 streams whose
+  /DecodeParms nest 16 deep answers well inside the query timeout. A filter
+  on the `content` column of a directory of PDFs returns the file that holds
+  the word. The fixtures come from seed/documents/make_pdfs.py.
+
+defaults:
+  query-timeout: 30s
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: document-parse-limits
+  datasets:
+    - from: file:${script.dir}/seed/documents/good/alpha.pdf
+      name: alpha
+      params: { file_format: pdf }
+    - from: file:${script.dir}/seed/documents/bomb/bomb.pdf
+      name: bomb
+      params: { file_format: pdf }
+    - from: file:${script.dir}/seed/documents/nested/nested.pdf
+      name: nested
+      params: { file_format: pdf }
+    - from: file:${script.dir}/seed/documents/good/
+      name: docs
+      params: { file_format: pdf }
+
+steps:
+  - start: { ready: false }
+
+  - query: SELECT trim(content) AS text FROM alpha
+    expect: { rows: [[alpha spice document]] }
+    eventually: 30s
+
+  # 300 MiB of page content from a 1 KiB file: over the 256 MiB limit.
+  - query: SELECT content FROM bomb
+    expect-error: 'its compressed streams decompress to more than 256 MiB, the per-document limit'
+    eventually: 30s
+  - assert-status: { dataset: alpha, status: Ready }
+
+  - query: SELECT trim(content) AS text FROM nested
+    expect: { rows: [[nested parameters page]] }
+    eventually: 30s
+
+  # The `content` filter is evaluated by Spice, not pushed into the file listing.
+  - query: SELECT reverse(split_part(reverse(location), '/', 1)) AS file FROM docs WHERE content LIKE '%other%'
+    expect: { rows: [[beta.pdf]] }
+    eventually: 30s
+  - query: SELECT count(*) AS n FROM docs WHERE length(content) > 0
+    expect: { rows: [['2']] }

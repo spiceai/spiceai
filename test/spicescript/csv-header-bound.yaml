@@ -1,0 +1,67 @@
+name: csv-header-bound
+duration: 2s
+description: >
+  A CSV file whose header record does not end within the first 1 MiB of
+  decoded bytes fails to load with an error that names the file and the
+  limit, whether the file is plain or gzip-compressed, and spiced's
+  resident memory stays small while it refuses them. A header with a quoted
+  name that holds an escaped quote binds that name and returns its row.
+
+sources:
+  api: { kind: mock-http }
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: csv-header-bound
+  datasets:
+    - from: ${sources.api.url}/wide.csv
+      name: wide
+      params: { file_format: csv }
+    - from: ${sources.api.url}/wide.csv.gz
+      name: wide_gz
+      params: { file_format: csv }
+    - from: file://${sources.lake.path}/quoted.csv
+      name: quoted
+      params: { file_format: csv, csv_escape: '"' }
+
+steps:
+  # One header record of 300,000 names (about 2.2 MB) with no line end, plain and as a
+  # gzip file (`.gz`: the bytes are gzip on the wire, and Spice decompresses them).
+  - source-exec:
+      api:
+        - |
+          path: /wide.csv
+          headers: { content-type: text/csv }
+          body: 'c{i},'
+          repeat: 300000
+        - |
+          path: /wide.csv.gz
+          headers: { content-type: text/csv }
+          body: 'c{i},'
+          repeat: 300000
+          encoding: gzip
+  - source-exec:
+      lake: |
+        quoted.csv: |
+          "a""b",c
+          1,2
+  - start: { ready: false }
+
+  - assert-status:
+      dataset: wide
+      status: Error
+      message-contains: "wide.csv': the header record does not end within the first 1048576 decoded bytes, the header size limit"
+    eventually: 60s
+  - assert-status:
+      dataset: wide_gz
+      status: Error
+      message-contains: "wide.csv.gz': the header record does not end within the first 1048576 decoded bytes, the header size limit"
+    eventually: 60s
+  # Decoding either header in full, with a column per name, takes far more than this.
+  - wait-metric: { name: process_resident_memory_bytes, below: 1073741824, timeout: 10s }
+
+  - query: SELECT "a""b" AS ab, c FROM quoted
+    expect: { rows: [['1', '2']] }
+    eventually: 30s

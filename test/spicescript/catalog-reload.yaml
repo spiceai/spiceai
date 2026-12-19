@@ -1,0 +1,90 @@
+name: catalog-reload
+duration: 16s
+description: >
+  A spicepod reload applies catalog changes while spiced runs. Changing an
+  Iceberg catalog from `access: read_write` to `access: read` refuses the
+  next INSERT through it at once, and DuckDB still sees only the first
+  INSERT. With the Iceberg catalog server stopped, a reload that adds a
+  catalog on that server and a file dataset does not wait for the catalog:
+  the dataset is Ready within 15 s, and so is one that a later reload adds.
+
+sources:
+  ice: { kind: iceberg }
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: catalog-reload
+  catalogs:
+    - &ice
+      from: 'iceberg:${sources.ice.catalog}/v1/namespaces'
+      name: ice
+      access: read_write
+      include: ['${sources.ice.namespace}.*']
+      params: ${sources.ice.params}
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      ice: |
+        CREATE TABLE t (id INTEGER, v VARCHAR);
+        INSERT INTO t VALUES (1, 'seed');
+  - source-exec:
+      lake: |
+        added/a.csv: |
+          id,name
+          1,alpha
+        later/b.csv: |
+          id,name
+          2,beta
+  - start: {}
+
+  - spice-exec: "INSERT INTO ice.${sources.ice.namespace}.t (id, v) VALUES (2, 'while read_write')"
+  - query: SELECT id, v FROM ice.${sources.ice.namespace}.t
+    expect: { oracle: ice }
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
+
+  # Withdrawing write access takes effect at once.
+  - edit-spicepod:
+      spicepod:
+        catalogs:
+          - { <<: *ice, access: read }
+  # The watcher applies the edit: the catalog registers a second time.
+  - assert-log:
+      count: { "Registered catalog 'ice' with 1 schema": 2 }
+    eventually: 30s
+  - spice-exec: "INSERT INTO ice.${sources.ice.namespace}.t (id, v) VALUES (3, 'after read')"
+    expect-error: 'not allowed on read-only'
+  - source-query: { ice: 'SELECT count(*) AS n, max(id) AS m FROM t' }
+    expect: { rows: [['2', '2']] }
+
+  # A reload whose new catalog cannot reach its server does not hold back the rest.
+  - stop-source: ice
+  - edit-spicepod:
+      spicepod:
+        catalogs:
+          - { <<: *ice, access: read }
+          - { <<: *ice, name: ice_down }
+        datasets:
+          - { from: 'file://${sources.lake.path}/added/', name: added, params: { file_format: csv } }
+  - assert-status: { dataset: added, status: Ready }
+    eventually: 15s
+  - query: SELECT id, name FROM added
+    expect: { rows: [['1', alpha]] }
+  - edit-spicepod:
+      spicepod:
+        catalogs:
+          - { <<: *ice, access: read }
+          - { <<: *ice, name: ice_down }
+        datasets:
+          - { from: 'file://${sources.lake.path}/added/', name: added, params: { file_format: csv } }
+          - { from: 'file://${sources.lake.path}/later/', name: later, params: { file_format: csv } }
+  - assert-status: { dataset: later, status: Ready }
+    eventually: 15s
+  - query: SELECT id, name FROM later
+    expect: { rows: [['2', beta]] }
+  - start-source: ice

@@ -1,0 +1,117 @@
+name: azure-sas
+duration: 2s
+description: >
+  An Azure dataset with `abfs_sas_string` signs its requests with that SAS,
+  even when the runtime also has the Azurite emulator key, which serves as
+  the fallback credential. A valid read SAS reads the CSV rows; a SAS whose
+  signature is wrong is refused with 403 instead of reading with the
+  emulator key; a blank SAS is ignored, so the emulator key reads. Dataset
+  status and the log never print a configured SAS, also for a dataset on a
+  host that no object store serves.
+
+sources:
+  az:
+    kind: docker
+    image: mcr.microsoft.com/azure-storage/azurite:3.35.0
+    command: [azurite-blob, --blobHost, 0.0.0.0, --blobPort, '10000']
+    ports: [10000]
+    ready: wget -q -O /dev/null http://127.0.0.1:10000/devstoreaccount1?comp=list 2>&1 | grep -q 403 || wget -S -q -O /dev/null http://127.0.0.1:10000/devstoreaccount1?comp=list 2>&1 | grep -q HTTP/
+
+variants:
+  azurite:
+    env:
+      # The runtime's own Azure credentials: the emulator account and its key.
+      AZURE_STORAGE_USE_EMULATOR: 'true'
+      AZURITE_BLOB_STORAGE_URL: 'http://127.0.0.1:${sources.az.port.10000}'
+
+# The valid SAS is a service SAS for container `hrdata` (read and list, no start, expiry
+# 2099-01-01, version 2021-08-06), signed with Azurite's published account key. The seed
+# step checks it against Azurite.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: azure-sas
+  datasets:
+    - from: abfs://hrdata@devstoreaccount1.dfs.core.windows.net/exports/
+      name: valid_sas
+      params:
+        file_format: csv
+        abfs_use_emulator: 'true'
+        abfs_sas_string: 'sv=2021-08-06&sr=c&sp=rl&se=2099-01-01T00%3A00%3A00Z&sig=Y2DObIEvchbBrAvhojhnOhWN31rutnJSgBt9oRnWkzc%3D'
+    - from: abfs://hrdata@devstoreaccount1.dfs.core.windows.net/exports/
+      name: bad_sas
+      params:
+        file_format: csv
+        abfs_use_emulator: 'true'
+        abfs_sas_string: 'sv=2021-08-06&sr=c&sp=rl&se=2099-01-01T00%3A00%3A00Z&sig=CANARY-SIG-1'
+    - from: abfs://hrdata@devstoreaccount1.dfs.core.windows.net/exports/
+      name: blank_sas
+      params:
+        file_format: csv
+        abfs_use_emulator: 'true'
+        abfs_sas_string: ' '
+    - from: abfs://hrdata@devstoreaccount1.unknown-host.example/exports/
+      name: unknown_host
+      params:
+        file_format: csv
+        abfs_sas_string: 'sv=2021-08-06&sr=c&sp=rl&se=2099-01-01T00%3A00%3A00Z&sig=CANARY-SIG-2'
+
+steps:
+  - source-exec:
+      az: |
+        cat > /tmp/put.js <<'JS'
+        // Seeds Azurite with SharedKey-signed requests: put.js <container> [<blob> <body>]
+        const crypto = require("crypto"), http = require("http");
+        const account = "devstoreaccount1";
+        const key = Buffer.from("Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==", "base64");
+        function put(path, query, body, extra) {
+          return new Promise((resolve, reject) => {
+            const headers = Object.assign({ "x-ms-date": new Date().toUTCString(), "x-ms-version": "2021-08-06" }, extra);
+            const length = body ? String(Buffer.byteLength(body)) : "";
+            const canonical = Object.keys(headers).filter(k => k.startsWith("x-ms-")).sort().map(k => k + ":" + headers[k] + "\n").join("");
+            const resource = "/" + account + path + Object.keys(query).sort().map(k => "\n" + k + ":" + query[k]).join("");
+            const toSign = ["PUT", "", "", length, "", headers["Content-Type"] || "", "", "", "", "", "", ""].join("\n") + "\n" + canonical + resource;
+            headers.Authorization = "SharedKey " + account + ":" + crypto.createHmac("sha256", key).update(toSign, "utf8").digest("base64");
+            if (body) headers["Content-Length"] = length;
+            const qs = Object.keys(query).map(k => k + "=" + query[k]).join("&");
+            const req = http.request({ host: "127.0.0.1", port: 10000, method: "PUT", path: path + (qs ? "?" + qs : ""), headers }, res => {
+              res.resume();
+              res.on("end", () => (res.statusCode < 300 ? resolve() : reject(new Error(path + ": " + res.statusCode))));
+            });
+            req.on("error", reject);
+            if (body) req.write(body);
+            req.end();
+          });
+        }
+        const [container, blob, body] = process.argv.slice(2);
+        const run = blob
+          ? put("/" + account + "/" + container + "/" + blob, {}, body.replace(/\\n/g, "\n"), { "x-ms-blob-type": "BlockBlob", "Content-Type": "text/plain" })
+          : put("/" + account + "/" + container, { restype: "container" }, "", {});
+        run.catch(e => { console.error(e.message); process.exit(1); });
+        JS
+        node /tmp/put.js hrdata
+        node /tmp/put.js hrdata exports/a.csv 'id,name\n1,alice\n2,bob\n'
+  # Azurite itself accepts the valid SAS and refuses the altered one.
+  - source-query:
+      az: "wget -q -O - 'http://127.0.0.1:10000/devstoreaccount1/hrdata/exports/a.csv?sv=2021-08-06&sr=c&sp=rl&se=2099-01-01T00%3A00%3A00Z&sig=Y2DObIEvchbBrAvhojhnOhWN31rutnJSgBt9oRnWkzc%3D' | head -1"
+    expect: { rows: [['id,name']] }
+  - source-query:
+      az: "wget -S -q -O /dev/null 'http://127.0.0.1:10000/devstoreaccount1/hrdata/exports/a.csv?sv=2021-08-06&sr=c&sp=rl&se=2099-01-01T00%3A00%3A00Z&sig=CANARY-SIG-1' 2>&1 | grep -o '403' | head -1"
+    expect: { rows: [['403']] }
+  - start: { ready: false }
+
+  - query: SELECT id, name FROM valid_sas
+    expect: { rows: [['1', alice], ['2', bob]] }
+    eventually: 60s
+  - query: SELECT id, name FROM blank_sas
+    expect: { rows: [['1', alice], ['2', bob]] }
+    eventually: 60s
+  - assert-status: { dataset: bad_sas, status: Error, message-contains: '403' }
+    eventually: 60s
+  - assert-status: { dataset: unknown_host, status: Error }
+    eventually: 60s
+
+  - http: { path: /v1/datasets, query: { status: 'true' } }
+    expect: { status: 200, body-lacks: CANARY-SIG }
+  - assert-log:
+      lacks: [CANARY-SIG, 'Y2DObIEvchbBrAvhojhnOhWN31rutnJSgBt9oRnWkzc']
