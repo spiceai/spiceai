@@ -241,7 +241,7 @@ async fn an_append_keeps_the_old_file_list_alive_only_through_replacement_planni
     assert_eq!(scan_sorted_ids(&provider).await, ids(1));
     let old = latest_scan_view(&provider);
     let source = Arc::downgrade(&old.raw.warm_files.files);
-    let during_build = source.clone();
+    let during_build = std::sync::Weak::clone(&source);
 
     append(&provider, 1).await;
     // Release the replaced view deterministically while its successor is being built.
