@@ -617,8 +617,7 @@ impl Service {
         // allowed; when it is not, this does nothing and the write rejects the batch.
         let added = existing_schema
             .as_ref()
-            .map(|existing| detect_added_columns(existing, record_batch.schema_ref()))
-            .unwrap_or_default();
+            .map_or_default(|existing| detect_added_columns(existing, record_batch.schema_ref()));
         if !added.is_empty()
             && let Some(runtime) = self.runtime.as_ref().and_then(Weak::upgrade)
         {

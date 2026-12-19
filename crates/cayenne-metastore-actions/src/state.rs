@@ -700,17 +700,13 @@ impl DatasetState {
         changed
             .into_iter()
             .map(|(table_id, (action, files_change))| {
-                let keys = self
-                    .tables
-                    .get(table_id)
-                    .map(|table| {
-                        if files_change {
-                            table.live_keys()
-                        } else {
-                            table.blob_keys().map(str::to_string).collect()
-                        }
-                    })
-                    .unwrap_or_default();
+                let keys = self.tables.get(table_id).map_or_default(|table| {
+                    if files_change {
+                        table.live_keys()
+                    } else {
+                        table.blob_keys().map(str::to_string).collect()
+                    }
+                });
                 (table_id.to_string(), (action, files_change, keys))
             })
             .collect()

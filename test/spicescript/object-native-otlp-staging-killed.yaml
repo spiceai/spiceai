@@ -1,5 +1,5 @@
 name: object-native-otlp-staging-killed
-duration: 72s
+duration: 81s
 tags: []
 description: >
   As object-native-otlp-staging.yaml: A writes an OTLP logs dataset, and B

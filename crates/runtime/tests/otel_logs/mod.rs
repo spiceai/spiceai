@@ -671,19 +671,16 @@ async fn json_key_rewrite_reaches_the_logs_dataset() -> Result<(), anyhow::Error
         let got = run_query(&rt, sql).await?;
         let want = oracle.sql(sql).await?.collect().await?;
         let render = |batches: &[RecordBatch]| -> Result<String, anyhow::Error> {
-            let types = batches
-                .first()
-                .map(|b| {
-                    format!(
-                        "{:?}",
-                        b.schema()
-                            .fields()
-                            .iter()
-                            .map(|f| f.data_type().clone())
-                            .collect::<Vec<_>>()
-                    )
-                })
-                .unwrap_or_default();
+            let types = batches.first().map_or_default(|b| {
+                format!(
+                    "{:?}",
+                    b.schema()
+                        .fields()
+                        .iter()
+                        .map(|f| f.data_type().clone())
+                        .collect::<Vec<_>>()
+                )
+            });
             Ok(format!(
                 "{types}\n{}",
                 arrow::util::pretty::pretty_format_batches(batches)?

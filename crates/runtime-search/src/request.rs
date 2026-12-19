@@ -369,7 +369,7 @@ impl SearchRequest {
                 let col = Column::from_qualified_name_ignore_case(c);
 
                 // Check equality whilst ignoring quotation.
-                let mut parts = col.relation.as_ref().map(TableReference::to_vec).unwrap_or_default();
+                let mut parts = col.relation.as_ref().map_or_default(TableReference::to_vec);
                 parts.push(col.name.clone());
                 let from_ident: Vec<_> = idents.iter().map(|i| i.value.clone()).collect();
                 if parts != from_ident {

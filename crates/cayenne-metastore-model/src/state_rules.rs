@@ -267,8 +267,8 @@ impl Model for Protocol {
             }
         } else if self.has("coverage") {
             if s.step < self.bound {
-                for k in 0..2 {
-                    if s.expected[k] {
+                for (k, expected) in s.expected.iter().enumerate() {
+                    if *expected {
                         a.push(Action::DeleteKey(k));
                     }
                     a.push(Action::UpsertKey(k));
@@ -299,8 +299,8 @@ impl Model for Protocol {
             }
         } else if self.has("index") {
             if s.step < self.bound {
-                for k in 0..2 {
-                    a.push(Action::SetKey(k, !s.keys[k]));
+                for (k, key) in s.keys.iter().enumerate() {
+                    a.push(Action::SetKey(k, !key));
                 }
             }
             if s.index.is_none() {
