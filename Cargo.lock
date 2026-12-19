@@ -19100,6 +19100,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "twox-hash",
+ "url",
  "util",
  "utoipa 6.0.0",
 ]

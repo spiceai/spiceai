@@ -5993,6 +5993,11 @@ const MEM_TIER_INDEX_INLINE_ROWS: usize = 1_024;
 /// learn.
 const UNKNOWN_OUTCOME_REOPEN_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How often a table that asks to be reopened after a change it could not
+/// store checks whether its instance's writes are still suspended for a late
+/// lease renewal.
+const SUSPENDED_REOPEN_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// A table's compaction lock, with a record of the guards holding it and of
 /// whether it turned a pass away.
 ///
@@ -10606,7 +10611,7 @@ impl CayenneTableProvider {
     pub fn mark_publication_outcome_unknown(&self) {
         self.publication_outcome_unknown
             .store(true, Ordering::Release);
-        self.request_reopen();
+        self.request_reopen(false);
     }
 
     /// The mark [`Self::mark_publication_outcome_unknown`] sets, for a write
@@ -10629,8 +10634,11 @@ impl CayenneTableProvider {
     /// object-native location whose outcome is unknown. Recorded outside a
     /// Tokio runtime, as a write dropped there records it, the request waits
     /// for the next call refused ([`Self::ensure_publication_outcome_known`]),
-    /// which runs in one.
-    fn request_reopen(&self) {
+    /// which runs in one. With `wait_while_suspended`, the request also
+    /// waits while this instance's writes are suspended for a late lease
+    /// renewal, so the reopened table can write once it opens rather than be
+    /// refused again.
+    fn request_reopen(&self, wait_while_suspended: bool) {
         if !self.data_in_object_native_location() {
             return;
         }
@@ -10650,6 +10658,10 @@ impl CayenneTableProvider {
             // Until the request is made or this table is replaced, which ends
             // its need: a reopened table is a new one.
             while !table.is_maintenance_closed() {
+                if wait_while_suspended && table.table_writes.is_suspended() {
+                    tokio::time::sleep(SUSPENDED_REOPEN_POLL).await;
+                    continue;
+                }
                 let Some(native) = catalog
                     .as_any()
                     .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>(
@@ -10692,7 +10704,7 @@ impl CayenneTableProvider {
         if !self.data_in_object_native_location() {
             return false;
         }
-        self.request_reopen();
+        self.request_reopen(true);
         true
     }
 
@@ -10795,7 +10807,7 @@ impl CayenneTableProvider {
             self.data_in_object_native_location(),
         );
         if known.is_err() {
-            self.request_reopen();
+            self.request_reopen(false);
         }
         known
     }

@@ -431,3 +431,77 @@ async fn a_refused_close_does_not_fail_the_drain_of_a_table_that_refuses_work() 
         );
     }
 }
+
+/// Drains, as [`drain_a_table_whose_close_is_refused`] does, a Cayenne table
+/// whose catalog and data are in an object-native location.
+async fn drain_an_object_native_cayenne_table_whose_close_is_refused(
+    shared: bool,
+) -> datafusion::error::Result<()> {
+    use cayenne::metadata::{CreateTableOptions, ObjectStoreConfig, VortexConfig};
+    use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+    use cayenne::{CayenneTableProviderBuilder, MetadataCatalog};
+    use object_store::{ObjectStore, memory::InMemory, path::Path};
+
+    tokio::time::timeout(WAIT, async {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let catalog = Arc::new(
+            ObjectNativeCatalog::open_or_create_at(
+                Arc::clone(&bucket),
+                Path::from("state/cayenne/v1/catalog"),
+                "s3://bucket/state/cayenne/v1",
+            )
+            .await
+            .expect("open the object-native catalog"),
+        );
+        catalog.init().await.expect("catalog initialized");
+        let data_url = format!(
+            "s3://bucket/{}/{}/data",
+            catalog.datasets_prefix(),
+            new_dataset_folder("refused_close_drain")
+        );
+        let cayenne = CayenneTableProviderBuilder::new(
+            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+            SessionContext::new().runtime_env(),
+        )
+        .with_object_store(ObjectStoreConfig {
+            url: url::Url::parse(&data_url).expect("data url"),
+            store: bucket,
+        })
+        .create(CreateTableOptions {
+            table_name: "refused_close_drain".to_string(),
+            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            primary_key: vec![],
+            on_conflict: None,
+            base_path: data_url,
+            partition_column: None,
+            vortex_config: VortexConfig::default(),
+        })
+        .await
+        .expect("Cayenne table");
+        assert!(
+            !cayenne.refuses_work_until_reload(),
+            "premise: the table serves, so the drain is not forgiven for refusing work"
+        );
+        drain_a_table_whose_close_is_refused(Arc::new(cayenne), shared).await
+    })
+    .await
+    .expect("drain finishes")
+}
+
+/// A table whose close fails while its Cayenne table, in the object-native
+/// location, still serves does not fail its drain: the table's changes
+/// settle and the location's state is read back first, so none can land
+/// after the table that replaces it opens, and that table reads what
+/// committed. A failed drain would fence the dataset until a restart. The
+/// same failure on a `SQLite` metastore still fails the drain
+/// ([`a_refused_close_fails_the_drain_of_a_table_that_still_serves`]).
+#[tokio::test]
+async fn a_refused_close_does_not_fail_the_drain_of_an_object_native_table() {
+    for shared in [true, false] {
+        let result = drain_an_object_native_cayenne_table_whose_close_is_refused(shared).await;
+        assert!(
+            result.is_ok(),
+            "the close of an object-native table settles and does not fail the drain (shared: {shared}): {result:?}"
+        );
+    }
+}

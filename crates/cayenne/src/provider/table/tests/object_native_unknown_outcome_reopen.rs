@@ -138,3 +138,74 @@ async fn an_unknown_outcome_recorded_outside_the_runtime_asks_for_the_reopen_whe
     assert_eq!(*reopens.borrow_and_update(), 1, "one request");
     provider.quiesce().await;
 }
+
+/// A change the table could not store, unlike an unknown outcome, asks for
+/// its dataset to be reopened from what committed while the table keeps
+/// serving: nothing it had not committed is in its view. A second request
+/// before the reopen asks for nothing more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_change_asks_for_a_reopen_and_keeps_serving() {
+    let (catalog, provider) = placed("orders").await;
+    let mut reopens = catalog
+        .reopen_watch("orders")
+        .expect("the dataset's log follows reopen requests");
+
+    assert!(
+        provider.reload_after_failed_change(),
+        "a table in the object-native location asks for a reopen"
+    );
+    assert!(
+        provider.reload_after_failed_change(),
+        "it still reports the reopen it asked for"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), reopens.changed())
+        .await
+        .expect("the table asks for a reopen once its log serves reads")
+        .expect("the log is open");
+    assert_eq!(*reopens.borrow_and_update(), 1, "one request");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), reopens.changed())
+            .await
+            .is_err(),
+        "a second failed change asks for nothing more"
+    );
+    assert!(
+        !provider.refuses_work_until_reload(),
+        "the table keeps serving until the reopen replaces it"
+    );
+    provider
+        .ensure_publication_outcome_known()
+        .expect("the table keeps taking queries");
+    provider.quiesce().await;
+}
+
+/// While this instance's writes are suspended for a late lease renewal, a
+/// failed change's reopen waits: a table reopened then would have its first
+/// write refused and ask again. Once the renewal resumes writes, it asks once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_change_reopens_only_once_writes_resume() {
+    let (catalog, provider) = placed("orders").await;
+    let mut reopens = catalog
+        .reopen_watch("orders")
+        .expect("the dataset's log follows reopen requests");
+    assert!(
+        provider.table_writes.suspend(),
+        "precondition: the table's writes were open, and are now suspended"
+    );
+
+    assert!(provider.reload_after_failed_change(), "a reopen is asked for");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), reopens.changed())
+            .await
+            .is_err(),
+        "no reopen while writes are suspended"
+    );
+
+    provider.table_writes.set(true);
+    tokio::time::timeout(std::time::Duration::from_secs(10), reopens.changed())
+        .await
+        .expect("the reopen is asked for once writes resume")
+        .expect("the log is open");
+    assert_eq!(*reopens.borrow_and_update(), 1, "one request");
+    provider.quiesce().await;
+}
