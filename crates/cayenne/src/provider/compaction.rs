@@ -677,7 +677,7 @@ pub(crate) fn merge_group_ranges(
     };
     let groups = max_groups.min(sizes.len() / 2).min(by_bytes).max(1);
     if groups == 1 {
-        return vec![0..sizes.len()];
+        return std::iter::once(0..sizes.len()).collect();
     }
     let mut ranges = Vec::with_capacity(groups);
     let mut start = 0;
@@ -3202,8 +3202,14 @@ mod tests {
     /// The groups a pass splits its pick into tile the pick in order, hold two
     /// files or more each, and stay within the group cap and the bytes floor.
     #[test]
+    #[expect(
+        clippy::single_range_in_vec_init,
+        reason = "a case's expected groups are ranges, and a pass that stays one merge has one"
+    )]
     fn merge_groups_tile_the_pick_within_the_caps() {
-        let cases: &[(&[u64], usize, u64, &[std::ops::Range<usize>])] = &[
+        /// The file sizes, group cap and bytes floor, and the groups expected.
+        type Case<'a> = (&'a [u64], usize, u64, &'a [std::ops::Range<usize>]);
+        let cases: &[Case] = &[
             (&[], 3, 10, &[0..0]),
             (&[5], 3, 1, &[0..1]),
             (&[5, 5, 5], 3, 1, &[0..3]),
@@ -3254,7 +3260,10 @@ mod tests {
                 covered = range.end;
             }
             assert_eq!(covered, sizes.len(), "ranges cover the pick: {ranges:?}");
-            assert!(ranges.len() <= max_groups.max(1), "{ranges:?} over cap {max_groups}");
+            assert!(
+                ranges.len() <= max_groups.max(1),
+                "{ranges:?} over cap {max_groups}"
+            );
             if ranges.len() > 1 {
                 let total: u64 = sizes.iter().sum();
                 assert!(

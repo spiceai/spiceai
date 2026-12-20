@@ -3003,7 +3003,11 @@ async fn grouped_subset_rewrite_keeps_every_row_once(name: &str, sort_columns: V
     delete_ids(&provider, &ctx, 230, 240).await;
     let listed = list_current(&provider).await;
     assert_eq!(listed.files.len(), 8, "fixture: one file per append");
-    assert_eq!(position_vectors(&provider), 2, "fixture: two files hold deletes");
+    assert_eq!(
+        position_vectors(&provider),
+        2,
+        "fixture: two files hold deletes"
+    );
 
     provider.test_merge_groups.store(3, Ordering::Release);
     assert!(
@@ -3033,11 +3037,8 @@ async fn a_grouped_pass_keeps_every_row_once() {
 
 #[tokio::test]
 async fn a_grouped_pass_of_sorted_runs_keeps_every_row_once() {
-    grouped_subset_rewrite_keeps_every_row_once(
-        "grouped_pass_sorted",
-        vec!["value".to_string()],
-    )
-    .await;
+    grouped_subset_rewrite_keeps_every_row_once("grouped_pass_sorted", vec!["value".to_string()])
+        .await;
 }
 
 /// A table with no primary key whose data and metastore are in the object-native
@@ -3134,7 +3135,11 @@ async fn placed_grouped_fixture(name: &str) -> (PlacedTable, Listed) {
     delete_ids(provider, &ctx, 230, 240).await;
     let listed = list_current(provider).await;
     assert_eq!(listed.files.len(), 8, "fixture: one file per append");
-    assert_eq!(position_vectors(provider), 2, "fixture: two files hold deletes");
+    assert_eq!(
+        position_vectors(provider),
+        2,
+        "fixture: two files hold deletes"
+    );
     (placed, listed)
 }
 

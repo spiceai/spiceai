@@ -31770,8 +31770,7 @@ impl CayenneTableProvider {
                 0 => (max_groups, min_group_bytes),
                 forced => (forced, 0),
             };
-            let ranges =
-                super::compaction::merge_group_ranges(&sizes, max_groups, min_group_bytes);
+            let ranges = super::compaction::merge_group_ranges(&sizes, max_groups, min_group_bytes);
             tracing::debug!(
                 table = %self.table_metadata.table_name,
                 files = sizes.len(),
@@ -31797,9 +31796,10 @@ impl CayenneTableProvider {
         let mut deletion_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(groups.len());
         // The groups share the scan parallelism one scan of the pick would use, so
         // splitting a pass does not multiply the reads it runs at once.
-        let group_scan_config = state.config().clone().with_target_partitions(
-            (state.config().target_partitions() / groups.len()).max(1),
-        );
+        let group_scan_config = state
+            .config()
+            .clone()
+            .with_target_partitions((state.config().target_partitions() / groups.len()).max(1));
         for group in &groups {
             let planned = self
                 .create_snapshot_scan_plan_with_config(
@@ -32802,7 +32802,9 @@ impl CayenneTableProvider {
         let picked_row_count = picked_rows
             .iter()
             .map(|file| u64::try_from(file.row_count).ok().filter(|&rows| rows > 0))
-            .try_fold(0_u64, |total, rows| rows.map(|rows| total.saturating_add(rows)));
+            .try_fold(0_u64, |total, rows| {
+                rows.map(|rows| total.saturating_add(rows))
+            });
         let url = Self::snapshot_listing_url(self.data_root(), table_id, source_snapshot_id)
             .map_err(|source| Error::DataFusion { source })?;
         let files = Self::manifest_files_as_partitioned_files(url.prefix(), picked_rows);
