@@ -1234,6 +1234,41 @@ impl Runtime {
         self.llm_runtime_stores.forwarded().read().contains(model)
     }
 
+    /// On a cluster scheduler, the placement of each model it forwards to the executors: each
+    /// rank, with the executor that reports holding it and its state. Empty on any other node.
+    #[must_use]
+    pub fn forwarded_model_placements(
+        &self,
+    ) -> HashMap<String, runtime_api_types::v1::ModelPlacement> {
+        #[cfg(feature = "models")]
+        if let Some(registry) = self.scheduler_executor_registry() {
+            let forwarded: Vec<String> = self
+                .llm_runtime_stores
+                .forwarded()
+                .read()
+                .iter()
+                .cloned()
+                .collect();
+            return forwarded
+                .into_iter()
+                .filter_map(|model| {
+                    let group = registry.model_group(&model)?;
+                    let ranks = group
+                        .ranks
+                        .iter()
+                        .map(|rank| runtime_api_types::v1::ModelRank {
+                            rank: u64::try_from(rank.rank).unwrap_or(u64::MAX),
+                            executor: rank.executor.clone(),
+                            status: rank.state().as_str().to_string(),
+                        })
+                        .collect();
+                    Some((model, runtime_api_types::v1::ModelPlacement { ranks }))
+                })
+                .collect();
+        }
+        HashMap::new()
+    }
+
     /// Returns the executor outbound broadcaster used to send
     /// `PartitionsLoaded` and other unsolicited messages back to schedulers.
     /// Only available when this runtime is running as a cluster executor.

@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use llms::chat::{Chat, TokenLimits};
-use runtime_cluster::RankZero;
+use runtime_cluster::{ModelGroup, RankState};
 use runtime_proto::{HeldModel, HeldModelState, PlaceModel};
 
 use crate::status::ComponentStatus;
@@ -243,27 +243,36 @@ pub fn held_model(
     held
 }
 
-/// The status, on a scheduler, of a model it forwards to its rank 0: the state that executor
-/// reports, or the reason the placer could not place it (`unplaced`).
+/// The status, on a scheduler, of a model it forwards to its rank 0: ready once the executor
+/// of each rank of its placement reports that rank ready, failed when one reports a failed load,
+/// or the reason the placer could not place it (`unplaced`) when no executor holds it.
 #[must_use]
 pub fn forwarded_status(
     model: &str,
-    rank_zero: Option<&RankZero>,
+    group: Option<&ModelGroup>,
     unplaced: Option<String>,
 ) -> ComponentStatus {
-    let Some(rank_zero) = rank_zero else {
+    let Some(group) = group else {
         return unplaced.map_or(
             ComponentStatus::Initializing,
             ComponentStatus::error_with_message,
         );
     };
-    match rank_zero.held.state() {
-        HeldModelState::Ready => ComponentStatus::Ready,
-        HeldModelState::Error => ComponentStatus::error_with_message(format!(
-            "Model '{model}' failed to load on executor '{}': {}",
-            rank_zero.executor, rank_zero.held.error
-        )),
-        HeldModelState::Loading | HeldModelState::Unspecified => ComponentStatus::Initializing,
+    match group.not_ready() {
+        None => ComponentStatus::Ready,
+        Some(rank) if rank.state() == RankState::Error => {
+            let executor = rank.executor.as_deref().unwrap_or_default();
+            let error = rank.held.as_ref().map_or("", |held| held.error.as_str());
+            ComponentStatus::error_with_message(if rank.rank == 0 {
+                format!("Model '{model}' failed to load on executor '{executor}': {error}")
+            } else {
+                format!(
+                    "Model '{model}' failed to load rank {} on executor '{executor}': {error}",
+                    rank.rank
+                )
+            })
+        }
+        Some(_) => ComponentStatus::Initializing,
     }
 }
 
@@ -314,7 +323,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use llms::chat::TokenLimits;
-    use runtime_cluster::RankZero;
+    use runtime_cluster::{GroupRank, ModelGroup};
     use runtime_proto::{HeldModel, HeldModelState};
 
     use super::{ModelPlacement, ModelPlacements, Taken, forwarded_status, held_model, loads_here};
@@ -440,19 +449,25 @@ mod tests {
     }
 
     #[test]
-    fn a_forwarded_model_has_the_status_its_rank_0_reports() {
-        let rank_zero = |state, error: &str| {
-            let mut held = HeldModel {
-                model: "qwen".to_string(),
-                error: error.to_string(),
-                ..HeldModel::default()
-            };
-            held.set_state(state);
-            RankZero {
-                executor: "e1".to_string(),
+    fn a_forwarded_model_is_ready_once_each_rank_of_its_placement_is() {
+        let rank = |rank: usize, executor: Option<&str>, state, error: &str| {
+            let held = executor.map(|_| {
+                let mut held = HeldModel {
+                    model: "qwen".to_string(),
+                    error: error.to_string(),
+                    ..HeldModel::default()
+                };
+                held.set_state(state);
+                held
+            });
+            GroupRank {
+                rank,
+                host: format!("10.0.0.{rank}"),
+                executor: executor.map(str::to_string),
                 held,
             }
         };
+        let group = |ranks: Vec<GroupRank>| ModelGroup { sequence: 3, ranks };
         assert_eq!(
             forwarded_status("qwen", None, None),
             ComponentStatus::Initializing
@@ -461,22 +476,48 @@ mod tests {
             forwarded_status("qwen", None, Some("needs 9 GiB".to_string())),
             ComponentStatus::error_with_message("needs 9 GiB")
         );
+        let loading = group(vec![rank(0, Some("e1"), HeldModelState::Loading, "")]);
         assert_eq!(
-            forwarded_status("qwen", Some(&rank_zero(HeldModelState::Loading, "")), None),
+            forwarded_status("qwen", Some(&loading), None),
             ComponentStatus::Initializing
         );
+        let alone = group(vec![rank(0, Some("e1"), HeldModelState::Ready, "")]);
         assert_eq!(
-            forwarded_status("qwen", Some(&rank_zero(HeldModelState::Ready, "")), None),
+            forwarded_status("qwen", Some(&alone), None),
             ComponentStatus::Ready
         );
+        let failed = group(vec![rank(0, Some("e1"), HeldModelState::Error, "bad file")]);
         assert_eq!(
-            forwarded_status(
-                "qwen",
-                Some(&rank_zero(HeldModelState::Error, "bad file")),
-                None
-            ),
+            forwarded_status("qwen", Some(&failed), None),
             ComponentStatus::error_with_message(
                 "Model 'qwen' failed to load on executor 'e1': bad file"
+            )
+        );
+        let split = group(vec![
+            rank(0, Some("e1"), HeldModelState::Ready, ""),
+            rank(1, Some("e2"), HeldModelState::Ready, ""),
+        ]);
+        assert_eq!(
+            forwarded_status("qwen", Some(&split), None),
+            ComponentStatus::Ready
+        );
+        let lost = group(vec![
+            rank(0, Some("e1"), HeldModelState::Ready, ""),
+            rank(1, None, HeldModelState::Unspecified, ""),
+        ]);
+        assert_eq!(
+            forwarded_status("qwen", Some(&lost), None),
+            ComponentStatus::Initializing,
+            "rank 0 is ready, and rank 1's executor left"
+        );
+        let rank_failed = group(vec![
+            rank(0, Some("e1"), HeldModelState::Ready, ""),
+            rank(1, Some("e2"), HeldModelState::Error, "out of memory"),
+        ]);
+        assert_eq!(
+            forwarded_status("qwen", Some(&rank_failed), None),
+            ComponentStatus::error_with_message(
+                "Model 'qwen' failed to load rank 1 on executor 'e2': out of memory"
             )
         );
     }

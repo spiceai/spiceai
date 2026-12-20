@@ -27,8 +27,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use runtime_cluster::ExecutorRegistry;
-use runtime_cluster::placement::{Instruction, NoFit, Placed, adopt, replan};
+use runtime_cluster::placement::{ExecutorHost, Instruction, NoFit, Placed, adopt, replan};
+use runtime_cluster::{ExecutorRegistry, RankState, metrics};
 use runtime_proto::scheduler_control_message::Message;
 use runtime_proto::{GpuInventory, PlaceModel, SchedulerControlMessage};
 use spicepod::component::model::{Model, ModelSource};
@@ -123,8 +123,9 @@ impl ModelPlacer {
         }
     }
 
-    /// Sets the status of each model this scheduler forwards from the state its rank 0 reports,
-    /// or from why this placer could not place it.
+    /// Sets the status of each model this scheduler forwards from what the executors of the
+    /// ranks of its placement report, or from why this placer could not place it, and counts its
+    /// ranks in each state.
     async fn update_forwarded_statuses(&self) {
         let forwarded: Vec<String> = self
             .rt
@@ -146,9 +147,24 @@ impl ModelPlacer {
             {
                 continue;
             }
+            let group = self.registry.model_group(&model);
+            for state in RankState::ALL {
+                let ranks = group.as_ref().map_or(0, |group| {
+                    group
+                        .ranks
+                        .iter()
+                        .filter(|rank| rank.state() == state)
+                        .count()
+                });
+                metrics::set_model_ranks(
+                    &model,
+                    state.as_str(),
+                    u64::try_from(ranks).unwrap_or(u64::MAX),
+                );
+            }
             let now = forwarded_status(
                 &model,
-                self.registry.rank_zero(&model).as_ref(),
+                group.as_ref(),
                 self.no_fit
                     .get(&model)
                     .map(|no_fit| no_fit_message(&model, *no_fit)),
@@ -161,11 +177,21 @@ impl ModelPlacer {
 
     /// Adopts the placements that the executors report holding, so a scheduler that starts again
     /// keeps the models where they are loaded. Once, before its first plan.
-    fn adopt_held(&mut self, needs: &[(String, u64)], reported: &HashMap<String, GpuInventory>) {
+    fn adopt_held(
+        &mut self,
+        needs: &[(String, u64)],
+        reported: &HashMap<String, GpuInventory>,
+        hosts: &HashMap<String, ExecutorHost>,
+    ) {
         if std::mem::replace(&mut self.adopted, true) {
             return;
         }
-        let adopted = adopt(&self.registry.held_models_snapshot(), reported, needs);
+        let adopted = adopt(
+            &self.registry.held_models_snapshot(),
+            reported,
+            hosts,
+            needs,
+        );
         for (model, placed) in adopted {
             if self.placed.contains_key(&model) {
                 continue;
@@ -188,11 +214,11 @@ impl ModelPlacer {
             return;
         };
         let needs = self.needs(&app.models).await;
-        self.adopt_held(&needs, &reported);
+        let hosts = self.registry.executor_hosts_snapshot();
+        self.adopt_held(&needs, &reported, &hosts);
         if needs.is_empty() && self.placed.is_empty() && self.unsent_take_offs.is_empty() {
             return;
         }
-        let hosts = self.registry.executor_hosts_snapshot();
         self.last_sequence = next_sequence(self.last_sequence, unix_millis());
         let plan = replan(
             &needs,
@@ -203,6 +229,13 @@ impl ModelPlacer {
             self.last_sequence,
         );
 
+        for (model, reason) in &plan.regrouped {
+            tracing::warn!(
+                "Placing model '{model}' again, because {}.",
+                reason.because()
+            );
+            metrics::record_model_regroup(model, reason.as_str());
+        }
         let mut placed = plan.placed;
         let instructions = with_unsent_take_offs(
             plan.instructions,
@@ -431,6 +464,7 @@ mod tests {
                 .iter()
                 .map(|(executor, _)| (*executor).to_string())
                 .collect(),
+            processes: vec![String::new(); shares.len()],
             bytes: shares.iter().map(|(_, gib)| gib * GIB).sum(),
             sequence: 1,
             on_cpu: false,

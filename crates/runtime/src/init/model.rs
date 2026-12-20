@@ -504,13 +504,13 @@ impl Runtime {
         Ok(ClusterLoad::Local)
     }
 
-    /// The status, on this scheduler, of model `name` that it forwards: the state its rank 0
-    /// reports.
+    /// The status, on this scheduler, of model `name` that it forwards: what the executors of
+    /// the ranks of its placement report.
     pub(crate) fn forwarded_model_status(&self, name: &str) -> status::ComponentStatus {
-        let rank_zero = self
+        let group = self
             .scheduler_executor_registry()
-            .and_then(|registry| registry.rank_zero(name));
-        forwarded_status(name, rank_zero.as_ref(), None)
+            .and_then(|registry| registry.model_group(name));
+        forwarded_status(name, group.as_ref(), None)
     }
 
     /// Reports the models placed on this executor, each with its state, to every scheduler: on

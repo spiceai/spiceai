@@ -294,6 +294,8 @@ pub enum ApiErrorKind {
     RateLimited,
     /// The account has no quota left.
     InsufficientQuota,
+    /// The model cannot serve requests now, for example while it loads; a later request may.
+    Unavailable,
 }
 
 impl ApiErrorKind {
@@ -314,6 +316,7 @@ impl ApiErrorKind {
             Self::NotFound => "not_found_error",
             Self::RateLimited => "rate_limit_error",
             Self::InsufficientQuota => "insufficient_quota",
+            Self::Unavailable => "service_unavailable",
         }
     }
 
@@ -325,6 +328,7 @@ impl ApiErrorKind {
             "not_found_error" => Some(Self::NotFound),
             "rate_limit_exceeded" | "rate_limit_error" => Some(Self::RateLimited),
             "insufficient_quota" => Some(Self::InsufficientQuota),
+            "service_unavailable" => Some(Self::Unavailable),
             _ => None,
         }
     }
@@ -761,6 +765,7 @@ mod tests {
             ApiErrorKind::NotFound,
             ApiErrorKind::RateLimited,
             ApiErrorKind::InsufficientQuota,
+            ApiErrorKind::Unavailable,
         ] {
             let error = ApiError {
                 message: String::new(),

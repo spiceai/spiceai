@@ -38,11 +38,13 @@ use flight_client::cookie::CookieStore;
 use runtime_datafusion::analyzer_rule::{PartitionProviders, TablePartitionProvider};
 use runtime_datafusion::error::SpiceExternalError;
 use runtime_proto::{
-    Ack, BytesArray, GpuInventory, HeldModel, HeldModels, MetricsRequest, MetricsResponse,
-    SchedulerControlMessage, UpdatePartitions,
+    Ack, BytesArray, GpuInventory, HeldModel, HeldModelState, HeldModels, MetricsRequest,
+    MetricsResponse, SchedulerControlMessage, UpdatePartitions,
 };
 use snafu::prelude::*;
 use tokio::sync::{Notify, RwLock, mpsc};
+
+use crate::placement::ExecutorHost;
 use tokio::time::Instant;
 
 use crate::cluster_state::now_ms;
@@ -770,15 +772,31 @@ impl ExecutorRegistry {
         rank_zero_of(model, &self.held_models_snapshot())
     }
 
-    /// The host of each executor's Flight endpoint, without the port, by
-    /// executor id: where the ranks of a model split across executors reach
-    /// each other. An executor without an endpoint yet has none.
+    /// The ranks of `model`'s newest placement, each with the executor that reports holding
+    /// it, or `None` when no executor reports holding the model as rank 0.
     #[must_use]
-    pub fn executor_hosts_snapshot(&self) -> HashMap<String, String> {
+    pub fn model_group(&self, model: &str) -> Option<ModelGroup> {
+        group_of(model, &self.held_models_snapshot())
+    }
+
+    /// The host of each executor's Flight endpoint, without the port, and the
+    /// process that registered it, by executor id: where the ranks of a model
+    /// split across executors reach each other. An executor without an endpoint
+    /// yet has none.
+    #[must_use]
+    pub fn executor_hosts_snapshot(&self) -> HashMap<String, ExecutorHost> {
         self.flight_sql_endpoints
             .read()
             .iter()
-            .map(|(executor, endpoint)| (executor.clone(), host_of(&endpoint.address)))
+            .map(|(executor, endpoint)| {
+                (
+                    executor.clone(),
+                    ExecutorHost {
+                        host: host_of(&endpoint.address),
+                        process_id: endpoint.process_id.clone(),
+                    },
+                )
+            })
             .collect()
     }
 
@@ -922,6 +940,11 @@ impl ExecutorRegistry {
                 clients.remove(&executor_id);
                 endpoints.remove(&executor_id);
             }
+            drop((clients, processes, endpoints));
+            // The earlier run's GPUs and models went with it; the new process reports its own.
+            self.gpus.write().remove(&executor_id);
+            self.held_models.write().remove(&executor_id);
+            self.wake_model_placer();
         }
 
         Registered {
@@ -1638,6 +1661,136 @@ pub fn rank_zero_of<S: std::hash::BuildHasher>(
         })
 }
 
+/// What one rank of a model's placement does, as the executor that holds it reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RankState {
+    /// No executor reports holding the rank: its executor left, or has not taken the
+    /// placement yet.
+    Missing,
+    /// Its executor loads it, or waits to.
+    Initializing,
+    Ready,
+    /// The last attempt of its executor to load it failed.
+    Error,
+}
+
+impl RankState {
+    pub const ALL: [Self; 4] = [Self::Missing, Self::Initializing, Self::Ready, Self::Error];
+
+    /// The state's name in `/v1/models` and in the `status` label of the `model_ranks` metric.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Initializing => "initializing",
+            Self::Ready => "ready",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// One rank of a model's placement: the host the placement gives it, and the executor that
+/// reports holding it, with what it reports.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupRank {
+    pub rank: usize,
+    pub host: String,
+    pub executor: Option<String>,
+    pub held: Option<HeldModel>,
+}
+
+impl GroupRank {
+    #[must_use]
+    pub fn state(&self) -> RankState {
+        match self.held.as_ref().map(HeldModel::state) {
+            None => RankState::Missing,
+            Some(HeldModelState::Ready) => RankState::Ready,
+            Some(HeldModelState::Error) => RankState::Error,
+            Some(HeldModelState::Loading | HeldModelState::Unspecified) => RankState::Initializing,
+        }
+    }
+}
+
+/// The ranks of a model's newest placement, in rank order: the executors that serve it
+/// together. Rank 0 serves the model's requests.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelGroup {
+    pub sequence: u64,
+    pub ranks: Vec<GroupRank>,
+}
+
+impl ModelGroup {
+    /// The rank that keeps the group from serving: the first that failed, else the first that
+    /// is not ready. `None` when every rank is ready.
+    #[must_use]
+    pub fn not_ready(&self) -> Option<&GroupRank> {
+        self.ranks
+            .iter()
+            .find(|rank| rank.state() == RankState::Error)
+            .or_else(|| {
+                self.ranks
+                    .iter()
+                    .find(|rank| rank.state() != RankState::Ready)
+            })
+    }
+
+    /// The executor that holds rank 0.
+    #[must_use]
+    pub fn rank_zero_executor(&self) -> Option<&str> {
+        self.ranks.first().and_then(|rank| rank.executor.as_deref())
+    }
+}
+
+/// The ranks of `model`'s newest placement, by what the executors report in `held`: rank 0 is
+/// the newest that [`rank_zero_of`] finds, and each other rank is the executor that reports
+/// holding that rank of the same placement (the lowest id, if several do). `None` when no
+/// executor reports holding the model as rank 0.
+#[must_use]
+pub fn group_of<S: std::hash::BuildHasher>(
+    model: &str,
+    held: &HashMap<String, Vec<HeldModel>, S>,
+) -> Option<ModelGroup> {
+    let RankZero {
+        executor: zero_executor,
+        held: zero,
+    } = rank_zero_of(model, held)?;
+    let ranks = zero
+        .ranks
+        .iter()
+        .enumerate()
+        .map(|(rank, host)| {
+            let holder = if rank == 0 {
+                Some((zero_executor.clone(), zero.clone()))
+            } else {
+                held.iter()
+                    .filter_map(|(executor, models)| {
+                        models
+                            .iter()
+                            .find(|m| {
+                                m.model == model
+                                    && m.sequence == zero.sequence
+                                    && usize::try_from(m.rank).ok() == Some(rank)
+                            })
+                            .map(|m| (executor, m))
+                    })
+                    .min_by(|(a, _), (b, _)| a.cmp(b))
+                    .map(|(executor, m)| (executor.clone(), m.clone()))
+            };
+            let (executor, held) = holder.unzip();
+            GroupRank {
+                rank,
+                host: host.clone(),
+                executor,
+                held,
+            }
+        })
+        .collect();
+    Some(ModelGroup {
+        sequence: zero.sequence,
+        ranks,
+    })
+}
+
 /// The host of `address` (`host:port`, or `[v6]:port`), without the port.
 fn host_of(address: &str) -> String {
     match address.rsplit_once(':') {
@@ -2123,8 +2276,8 @@ mod tests {
 
     /// The models an executor holds are those its current process reported last: an older
     /// report, one from a replaced process, or the same models again change nothing, and they
-    /// go when the executor unregisters. A model's rank 0 is the executor that holds it as rank
-    /// 0 of its newest placement.
+    /// go when the executor unregisters or restarts. A model's rank 0 is the executor that holds
+    /// it as rank 0 of its newest placement.
     #[tokio::test]
     async fn an_executors_held_models_are_its_current_processs_newest_report() {
         use runtime_proto::HeldModelState::{Loading, Ready};
@@ -2198,14 +2351,20 @@ mod tests {
             .register("exec-a".to_string(), "run-2", None, tx3)
             .await;
         assert!(
-            !registry.record_held_models("exec-a", "run-1", held(9, Vec::new())),
+            !registry.held_models_snapshot().contains_key("exec-a"),
+            "the restarted process holds nothing yet"
+        );
+        assert!(
+            !registry.record_held_models("exec-a", "run-1", held(9, vec![holding(0, 5, Ready)])),
             "the replaced process reports late"
         );
-        assert!(registry.unregister("exec-b", b.connection).await);
+        assert!(!registry.held_models_snapshot().contains_key("exec-a"));
         assert_eq!(
             registry.rank_zero("qwen").expect("rank 0").executor,
-            "exec-a"
+            "exec-b"
         );
+        assert!(registry.unregister("exec-b", b.connection).await);
+        assert_eq!(registry.rank_zero("qwen"), None);
         assert!(!registry.held_models_snapshot().contains_key("exec-b"));
     }
 
@@ -2418,7 +2577,13 @@ mod tests {
         assert!(woken(&wakeups), "a Flight endpoint");
         assert_eq!(
             registry.executor_hosts_snapshot(),
-            HashMap::from([("exec-a".to_string(), "10.0.0.7".to_string())])
+            HashMap::from([(
+                "exec-a".to_string(),
+                ExecutorHost {
+                    host: "10.0.0.7".to_string(),
+                    process_id: "run-1".to_string(),
+                }
+            )])
         );
 
         let _ = registry.record_gpus("exec-a", "run-1", GpuInventory::default());
@@ -2429,6 +2594,56 @@ mod tests {
         assert!(registry.unregister("exec-a", registration.connection).await);
         assert!(woken(&wakeups), "the executor leaves");
         assert!(registry.executor_hosts_snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restart_drops_the_gpus_and_models_of_the_earlier_run() {
+        let woken = |wakeups: &Notify| {
+            let notified = wakeups.notified();
+            futures::pin_mut!(notified);
+            futures::FutureExt::now_or_never(notified).is_some()
+        };
+        let registry = make_registry().await;
+        let wakeups = registry.model_placer_wakeups();
+        let (tx1, _rx1) = mpsc::channel(1);
+        let (tx2, _rx2) = mpsc::channel(1);
+        registry
+            .register("exec-a".to_string(), "run-1", None, tx1)
+            .await;
+        let _ = registry.record_gpus(
+            "exec-a",
+            "run-1",
+            GpuInventory {
+                applied_sequence: 5,
+                ..GpuInventory::default()
+            },
+        );
+        assert!(registry.record_held_models(
+            "exec-a",
+            "run-1",
+            HeldModels {
+                version: 1,
+                models: vec![HeldModel {
+                    model: "qwen".to_string(),
+                    sequence: 5,
+                    ranks: vec!["10.0.0.1".to_string()],
+                    ..HeldModel::default()
+                }],
+            }
+        ));
+        let _ = woken(&wakeups);
+
+        let restart = registry
+            .register("exec-a".to_string(), "run-2", None, tx2)
+            .await;
+        assert_eq!(restart.registration, ExecutorRegistration::Restarted);
+        assert!(registry.gpus_snapshot().is_empty());
+        assert!(registry.held_models_snapshot().is_empty());
+        assert_eq!(registry.rank_zero("qwen"), None);
+        assert!(
+            woken(&wakeups),
+            "the placer places what the earlier run held again"
+        );
     }
 
     #[tokio::test]
@@ -4001,5 +4216,76 @@ mod tests {
             "got {err:?}"
         );
         assert!(!err.is_retryable());
+    }
+
+    /// A model's group is ready only when the executor of each rank of its newest placement
+    /// reports that rank ready. A rank whose executor left, or reports another placement, is
+    /// missing, and a failed rank is named before one that loads.
+    #[test]
+    fn a_models_group_is_ready_only_when_each_rank_of_its_placement_is() {
+        use runtime_proto::HeldModelState::{Error, Loading, Ready};
+        let holding = |rank: u32, sequence: u64, state: HeldModelState| {
+            let mut model = HeldModel {
+                model: "glm".to_string(),
+                sequence,
+                rank,
+                ranks: vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()],
+                error: if state == Error {
+                    "out of memory".to_string()
+                } else {
+                    String::new()
+                },
+                ..HeldModel::default()
+            };
+            model.set_state(state);
+            model
+        };
+        let states = |group: &ModelGroup| -> Vec<(Option<String>, RankState)> {
+            group
+                .ranks
+                .iter()
+                .map(|rank| (rank.executor.clone(), rank.state()))
+                .collect()
+        };
+        let mut held = HashMap::from([
+            ("exec-a".to_string(), vec![holding(0, 5, Ready)]),
+            ("exec-b".to_string(), vec![holding(1, 5, Ready)]),
+        ]);
+        let group = group_of("glm", &held).expect("a group");
+        assert_eq!(
+            states(&group),
+            [
+                (Some("exec-a".to_string()), RankState::Ready),
+                (Some("exec-b".to_string()), RankState::Ready)
+            ]
+        );
+        assert_eq!(group.not_ready(), None);
+        assert_eq!(group.rank_zero_executor(), Some("exec-a"));
+        assert_eq!(group.ranks[1].host, "10.0.0.2");
+
+        // b left: rank 0 still reports ready, and the group is not
+        held.remove("exec-b");
+        let group = group_of("glm", &held).expect("a group");
+        assert_eq!(
+            group.not_ready().map(|rank| (rank.rank, rank.state())),
+            Some((1, RankState::Missing))
+        );
+
+        // b reports rank 1 of a newer placement, which is not this group's
+        held.insert("exec-b".to_string(), vec![holding(1, 6, Ready)]);
+        let group = group_of("glm", &held).expect("a group");
+        assert_eq!(group.ranks[1].state(), RankState::Missing);
+
+        // a failed rank is named before one that loads
+        held.insert("exec-a".to_string(), vec![holding(0, 5, Loading)]);
+        held.insert("exec-b".to_string(), vec![holding(1, 5, Error)]);
+        let group = group_of("glm", &held).expect("a group");
+        let blocked = group.not_ready().expect("a rank not ready");
+        assert_eq!(
+            (blocked.rank, blocked.state(), blocked.executor.as_deref()),
+            (1, RankState::Error, Some("exec-b"))
+        );
+
+        assert_eq!(group_of("qwen", &held), None);
     }
 }

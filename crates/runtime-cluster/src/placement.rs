@@ -114,12 +114,16 @@ pub fn place(models: &[(String, u64)], offers: &[Offer]) -> Vec<(String, Placeme
 }
 
 /// A model the scheduler placed: its executors in rank order with their shares, the host each
-/// rank serves its GPUs at, the bytes the model needs, the sequence the placement was sent
-/// with, and whether it runs on its executor's CPU, in a cluster where no executor has a GPU.
+/// rank serves its GPUs at and the executor process placed there, the bytes the model needs, the
+/// sequence the placement was sent with, and whether it runs on its executor's CPU, in a cluster
+/// where no executor has a GPU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placed {
     pub shares: Vec<Share>,
     pub hosts: Vec<String>,
+    /// The process each rank's executor ran when the model was placed; empty for an executor
+    /// that sends no process id. A process that restarted under the id holds nothing.
+    pub processes: Vec<String>,
     pub bytes: u64,
     pub sequence: u64,
     pub on_cpu: bool,
@@ -143,6 +147,51 @@ pub struct NoFit {
     pub available: u64,
 }
 
+/// Where an executor serves Flight, and the process that serves there now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutorHost {
+    pub host: String,
+    /// Empty for an executor that sends no process id.
+    pub process_id: String,
+}
+
+/// Why a model placed before is placed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Regroup {
+    /// An executor it was placed on left, or serves from another host now.
+    ExecutorLost,
+    /// An executor it was placed on restarted under the same id, and so holds nothing.
+    ExecutorRestarted,
+    /// The cluster's executors went from no GPU to a GPU, or back.
+    DevicesChanged,
+    /// Its weights need other bytes than it was placed by.
+    ModelChanged,
+}
+
+impl Regroup {
+    /// The value of the `reason` label of the `model_regroups` metric.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ExecutorLost => "executor_lost",
+            Self::ExecutorRestarted => "executor_restarted",
+            Self::DevicesChanged => "devices_changed",
+            Self::ModelChanged => "model_changed",
+        }
+    }
+
+    /// Why the model is placed again, to complete "Placing model 'x' again because ...".
+    #[must_use]
+    pub fn because(self) -> &'static str {
+        match self {
+            Self::ExecutorLost => "an executor it was placed on left",
+            Self::ExecutorRestarted => "an executor it was placed on restarted",
+            Self::DevicesChanged => "the executors' GPUs changed",
+            Self::ModelChanged => "its weights changed size",
+        }
+    }
+}
+
 /// The placements after a replan, what to tell the executors, and the models that fit nowhere.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
@@ -150,6 +199,9 @@ pub struct Plan {
     /// By model, then executor.
     pub instructions: Vec<Instruction>,
     pub no_fit: BTreeMap<String, NoFit>,
+    /// The models placed before whose placement no longer holds, each with why. Each is placed
+    /// again in this plan, or is in [`Plan::no_fit`].
+    pub regrouped: BTreeMap<String, Regroup>,
 }
 
 /// Places `needs` (each a model and the bytes its weights need) again, given the placements
@@ -168,6 +220,10 @@ pub struct Plan {
 /// holds the fewest models, ties going to the lowest executor id. Nothing is split, and no
 /// memory is checked, as on a single node.
 ///
+/// A model whose placement no longer holds is placed again, before the others. The shares it
+/// held on executors that remain count as free for it alone: an executor unloads a model before
+/// it loads the model's new placement, but may load another model before it unloads this one.
+///
 /// An executor without a Flight endpoint holds nothing. An executor that held a model placed
 /// elsewhere now is told to take it off.
 #[must_use]
@@ -175,7 +231,7 @@ pub fn replan<S: BuildHasher, T: BuildHasher>(
     needs: &[(String, u64)],
     placed: &BTreeMap<String, Placed>,
     reported: &HashMap<String, GpuInventory, S>,
-    hosts: &HashMap<String, String, T>,
+    hosts: &HashMap<String, ExecutorHost, T>,
     budget: impl Fn(u64) -> u64,
     sequence: u64,
 ) -> Plan {
@@ -184,9 +240,15 @@ pub fn replan<S: BuildHasher, T: BuildHasher>(
         .filter_map(|(executor, inventory)| {
             hosts
                 .get(executor)
-                .map(|host| (executor.as_str(), (inventory, host.as_str())))
+                .map(|at| (executor.as_str(), (inventory, at.host.as_str())))
         })
         .collect();
+    let process_of = |executor: &str| {
+        eligible
+            .contains_key(executor)
+            .then(|| hosts.get(executor).map(|at| at.process_id.as_str()))
+            .flatten()
+    };
     let on_cpu = reported.values().all(|inventory| inventory.gpus.is_empty());
     let mut offered: BTreeMap<String, u64> = eligible
         .iter()
@@ -206,8 +268,11 @@ pub fn replan<S: BuildHasher, T: BuildHasher>(
 
     let mut plan = Plan::default();
     let mut take_off: BTreeSet<(String, String)> = BTreeSet::new();
+    // By model: the bytes each executor that remains frees once it takes the model's old share
+    // off.
+    let mut freed: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     for (model, before) in placed {
-        let holds = before
+        let serves = before
             .shares
             .iter()
             .zip(&before.hosts)
@@ -216,6 +281,13 @@ pub fn replan<S: BuildHasher, T: BuildHasher>(
                     .get(share.executor.as_str())
                     .is_some_and(|(_, reported_host)| reported_host == host)
             });
+        let restarted = serves
+            && before
+                .shares
+                .iter()
+                .zip(&before.processes)
+                .any(|(share, process)| process_of(&share.executor) != Some(process.as_str()));
+        let holds = serves && !restarted;
         if holds && before.on_cpu == on_cpu && need_of.get(model.as_str()) == Some(&before.bytes) {
             for share in &before.shares {
                 let applied = eligible
@@ -236,6 +308,34 @@ pub fn replan<S: BuildHasher, T: BuildHasher>(
                     .filter(|share| reported.contains_key(&share.executor))
                     .map(|share| (model.clone(), share.executor.clone())),
             );
+            if need_of.contains_key(model.as_str()) {
+                let reason = if !serves {
+                    Regroup::ExecutorLost
+                } else if restarted {
+                    Regroup::ExecutorRestarted
+                } else if before.on_cpu != on_cpu {
+                    Regroup::DevicesChanged
+                } else {
+                    Regroup::ModelChanged
+                };
+                plan.regrouped.insert(model.clone(), reason);
+                // A share applied shows in its executor's reported free memory as taken.
+                let credit: BTreeMap<String, u64> = before
+                    .shares
+                    .iter()
+                    .filter(|share| {
+                        eligible
+                            .get(share.executor.as_str())
+                            .is_some_and(|(inventory, _)| {
+                                inventory.applied_sequence >= before.sequence
+                            })
+                    })
+                    .map(|share| (share.executor.clone(), share.bytes))
+                    .collect();
+                if !before.on_cpu && !on_cpu && !credit.is_empty() {
+                    freed.insert(model.clone(), credit);
+                }
+            }
         }
     }
 
@@ -250,11 +350,7 @@ pub fn replan<S: BuildHasher, T: BuildHasher>(
     } else if on_cpu {
         place_on_cpus(&to_place, &plan.placed, &eligible)
     } else {
-        let offers: Vec<Offer> = offered
-            .into_iter()
-            .map(|(executor, bytes)| Offer { executor, bytes })
-            .collect();
-        place(&to_place, &offers)
+        place_regrouped_first(&to_place, offered, &freed)
     };
     for (model, placement) in placements {
         match placement {
@@ -276,12 +372,17 @@ pub fn replan<S: BuildHasher, T: BuildHasher>(
                         ranks: hosts.clone(),
                     });
                 }
+                let processes = shares
+                    .iter()
+                    .map(|share| process_of(&share.executor).unwrap_or_default().to_string())
+                    .collect();
                 let bytes = need_of.get(model.as_str()).copied().unwrap_or_default();
                 plan.placed.insert(
                     model,
                     Placed {
                         shares,
                         hosts,
+                        processes,
                         bytes,
                         sequence,
                         on_cpu,
@@ -303,6 +404,62 @@ pub fn replan<S: BuildHasher, T: BuildHasher>(
     plan.instructions
         .sort_by(|a, b| (&a.model, &a.executor).cmp(&(&b.model, &b.executor)));
     plan
+}
+
+/// Places the models in `freed` first, largest first, each on `offered` plus the bytes its old
+/// shares free, then the rest by [`place`] on what is left. A model placed again takes what
+/// its old shares free before it takes from the offers.
+fn place_regrouped_first(
+    models: &[(String, u64)],
+    mut offered: BTreeMap<String, u64>,
+    freed: &BTreeMap<String, BTreeMap<String, u64>>,
+) -> Vec<(String, Placement)> {
+    let mut regrouped: Vec<&(String, u64)> = models
+        .iter()
+        .filter(|(model, _)| freed.contains_key(model))
+        .collect();
+    regrouped.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut placements: BTreeMap<String, Placement> = BTreeMap::new();
+    for (model, need) in regrouped {
+        let credit = freed.get(model).cloned().unwrap_or_default();
+        let mut left = offered.clone();
+        for (executor, bytes) in &credit {
+            if let Some(offer) = left.get_mut(executor) {
+                *offer = offer.saturating_add(*bytes);
+            }
+        }
+        left.retain(|_, bytes| *bytes > 0);
+        let before = left.clone();
+        let placement = place_one(*need, &mut left);
+        for (executor, offer) in &mut offered {
+            let used = before
+                .get(executor)
+                .copied()
+                .unwrap_or_default()
+                .saturating_sub(left.get(executor).copied().unwrap_or_default());
+            let from_credit = used.min(credit.get(executor).copied().unwrap_or_default());
+            *offer = offer.saturating_sub(used - from_credit);
+        }
+        placements.insert(model.clone(), placement);
+    }
+    let rest: Vec<(String, u64)> = models
+        .iter()
+        .filter(|(model, _)| !placements.contains_key(model))
+        .cloned()
+        .collect();
+    let offers: Vec<Offer> = offered
+        .into_iter()
+        .map(|(executor, bytes)| Offer { executor, bytes })
+        .collect();
+    placements.extend(place(&rest, &offers));
+    models
+        .iter()
+        .filter_map(|(model, _)| {
+            placements
+                .remove(model)
+                .map(|placement| (model.clone(), placement))
+        })
+        .collect()
 }
 
 /// Places each of `models` on the CPU of one of the `eligible` executors: the one that holds the
@@ -350,13 +507,15 @@ type HoldersBySequence<'a> = BTreeMap<u64, Vec<(&'a str, &'a HeldModel)>>;
 
 /// The placements that `held` (the models each executor reports holding, by executor) record,
 /// for a scheduler that starts placing: each model's newest placement whose every rank an
-/// executor reports, with the hosts its ranks named. A model gets its bytes from `needs`, or 0
-/// when the app no longer has it, so that the next replan takes it off. Its shares split the
-/// bytes evenly, the remainder going to rank 0.
+/// executor reports, with the hosts its ranks named and the process each rank's executor runs
+/// now by `hosts`. A model gets its bytes from `needs`, or 0 when the app no longer has it, so
+/// that the next replan takes it off. Its shares split the bytes evenly, the remainder going to
+/// rank 0.
 #[must_use]
-pub fn adopt<S: BuildHasher, T: BuildHasher>(
+pub fn adopt<S: BuildHasher, T: BuildHasher, U: BuildHasher>(
     held: &HashMap<String, Vec<HeldModel>, S>,
     reported: &HashMap<String, GpuInventory, T>,
+    hosts: &HashMap<String, ExecutorHost, U>,
     needs: &[(String, u64)],
 ) -> BTreeMap<String, Placed> {
     // By model, then sequence: each rank's executor.
@@ -376,14 +535,14 @@ pub fn adopt<S: BuildHasher, T: BuildHasher>(
         let Some((&sequence, ranks)) = by_sequence.iter().next_back() else {
             continue;
         };
-        let Some(hosts) = ranks.first().map(|(_, held)| held.ranks.clone()) else {
+        let Some(ranks_at) = ranks.first().map(|(_, held)| held.ranks.clone()) else {
             continue;
         };
-        let mut executors: Vec<Option<&str>> = vec![None; hosts.len()];
+        let mut executors: Vec<Option<&str>> = vec![None; ranks_at.len()];
         let mut complete = true;
         for (executor, held) in ranks {
             match executors.get_mut(held.rank as usize) {
-                Some(slot @ None) if held.ranks == hosts => *slot = Some(executor),
+                Some(slot @ None) if held.ranks == ranks_at => *slot = Some(executor),
                 _ => complete = false,
             }
         }
@@ -411,11 +570,21 @@ pub fn adopt<S: BuildHasher, T: BuildHasher>(
                 .get(*executor)
                 .is_some_and(|inventory| inventory.gpus.is_empty())
         });
+        let processes = executors
+            .iter()
+            .map(|executor| {
+                hosts
+                    .get(*executor)
+                    .map(|at| at.process_id.clone())
+                    .unwrap_or_default()
+            })
+            .collect();
         adopted.insert(
             model.to_string(),
             Placed {
                 shares,
-                hosts,
+                hosts: ranks_at,
+                processes,
                 bytes,
                 sequence,
                 on_cpu,
@@ -506,7 +675,8 @@ mod tests {
     use runtime_proto::HeldModel;
 
     use super::{
-        Instruction, NoFit, Offer, Placed, Placement, Share, adopt, offers, place, replan,
+        ExecutorHost, Instruction, NoFit, Offer, Placed, Placement, Regroup, Share, adopt, offers,
+        place, replan,
     };
 
     const GIB: u64 = 1 << 30;
@@ -687,18 +857,31 @@ mod tests {
         format!("{executor}.cluster")
     }
 
+    /// The process an executor runs in these tests until one restarts it.
+    fn process(executor: &str) -> String {
+        format!("{executor}-1")
+    }
+
     /// Executors that each report GPUs with `free_gib` and applied `applied`, and serve Flight
-    /// from their host.
+    /// from their host as their first process.
     fn cluster(
         executors: &[(&str, &[u64], u64)],
-    ) -> (HashMap<String, GpuInventory>, HashMap<String, String>) {
+    ) -> (HashMap<String, GpuInventory>, HashMap<String, ExecutorHost>) {
         let reported = executors
             .iter()
             .map(|&(executor, free, applied)| (executor.to_string(), inventory(free, applied)))
             .collect();
         let hosts = executors
             .iter()
-            .map(|&(executor, _, _)| (executor.to_string(), host(executor)))
+            .map(|&(executor, _, _)| {
+                (
+                    executor.to_string(),
+                    ExecutorHost {
+                        host: host(executor),
+                        process_id: process(executor),
+                    },
+                )
+            })
             .collect();
         (reported, hosts)
     }
@@ -708,9 +891,14 @@ mod tests {
             unreachable!("placed gives a placement");
         };
         let hosts = shares.iter().map(|share| host(&share.executor)).collect();
+        let processes = shares
+            .iter()
+            .map(|share| process(&share.executor))
+            .collect();
         Placed {
             shares,
             hosts,
+            processes,
             bytes: gib * GIB,
             sequence,
             on_cpu: false,
@@ -764,8 +952,9 @@ mod tests {
     }
 
     #[test]
-    fn a_model_whose_executor_leaves_is_taken_off_the_rest_until_it_fits_again() {
-        // b left; a still holds its share, so it offers 10 until it takes the model off
+    fn a_model_whose_executor_leaves_is_placed_again_with_the_share_it_held_on_the_rest() {
+        // b left; a still holds its 60 and offers 10, and frees the 60 when it takes the old
+        // placement off, which it does before it loads the new one
         let (reported, hosts) = cluster(&[("a", &[10], 5), ("c", &[70], 0)]);
         let before = BTreeMap::from([("glm".to_string(), held(&[("a", 60), ("b", 60)], 120, 5))]);
         let plan = replan(
@@ -776,28 +965,9 @@ mod tests {
             NO_BUDGET,
             6,
         );
-        assert_eq!(plan.instructions, [told("a", "glm", 0, &[])]);
         assert_eq!(
-            plan.no_fit,
-            BTreeMap::from([(
-                "glm".to_string(),
-                NoFit {
-                    need: 120 * GIB,
-                    available: 80 * GIB
-                }
-            )])
-        );
-        assert!(plan.placed.is_empty());
-
-        // a took it off and reports its memory free again
-        let (reported, hosts) = cluster(&[("a", &[70], 6), ("c", &[70], 0)]);
-        let plan = replan(
-            &[model("glm", 120)],
-            &plan.placed,
-            &reported,
-            &hosts,
-            NO_BUDGET,
-            7,
+            plan.regrouped,
+            BTreeMap::from([("glm".to_string(), Regroup::ExecutorLost)])
         );
         assert_eq!(
             plan.instructions,
@@ -808,8 +978,172 @@ mod tests {
         );
         assert_eq!(
             plan.placed,
-            BTreeMap::from([("glm".to_string(), held(&[("a", 60), ("c", 60)], 120, 7))])
+            BTreeMap::from([("glm".to_string(), held(&[("a", 60), ("c", 60)], 120, 6))])
         );
+        assert!(plan.no_fit.is_empty());
+    }
+
+    /// `hosts` after `executor` restarted under its id: a new process at the same host.
+    fn restarted(hosts: &mut HashMap<String, ExecutorHost>, executor: &str) {
+        hosts
+            .get_mut(executor)
+            .expect("an executor of the cluster")
+            .process_id = format!("{executor}-2");
+    }
+
+    #[test]
+    fn a_model_whose_executor_restarts_is_placed_again_with_the_new_process() {
+        // b restarted: its new process holds nothing, offers its 70, and has applied nothing
+        let (reported, mut hosts) = cluster(&[("a", &[10], 5), ("b", &[70], 0)]);
+        restarted(&mut hosts, "b");
+        let before = BTreeMap::from([("glm".to_string(), held(&[("a", 60), ("b", 60)], 120, 5))]);
+        let plan = replan(
+            &[model("glm", 120)],
+            &before,
+            &reported,
+            &hosts,
+            NO_BUDGET,
+            6,
+        );
+        assert_eq!(
+            plan.regrouped,
+            BTreeMap::from([("glm".to_string(), Regroup::ExecutorRestarted)])
+        );
+        assert_eq!(
+            plan.instructions,
+            [
+                told("a", "glm", 0, &["a", "b"]),
+                told("b", "glm", 1, &["a", "b"])
+            ]
+        );
+        assert_eq!(
+            plan.placed["glm"],
+            Placed {
+                processes: vec![process("a"), "b-2".to_string()],
+                ..held(&[("a", 60), ("b", 60)], 120, 6)
+            }
+        );
+        assert!(plan.no_fit.is_empty());
+
+        // the next plan keeps it: each rank's executor runs the process it was placed on
+        let next = replan(
+            &[model("glm", 120)],
+            &plan.placed,
+            &reported,
+            &hosts,
+            NO_BUDGET,
+            7,
+        );
+        assert!(next.regrouped.is_empty());
+        assert!(next.instructions.is_empty());
+    }
+
+    #[test]
+    fn a_model_on_the_cpu_of_an_executor_that_restarts_is_placed_on_it_again() {
+        let (reported, mut hosts) = cluster(&[("a", &[], 0)]);
+        restarted(&mut hosts, "a");
+        let before = BTreeMap::from([("qwen".to_string(), on_cpu("a", 4, 1))]);
+        let plan = replan(
+            &[model("qwen", 4)],
+            &before,
+            &reported,
+            &hosts,
+            NO_BUDGET,
+            2,
+        );
+        assert_eq!(
+            plan.regrouped,
+            BTreeMap::from([("qwen".to_string(), Regroup::ExecutorRestarted)])
+        );
+        assert_eq!(plan.instructions, [told("a", "qwen", 0, &["a"])]);
+        assert_eq!(plan.placed["qwen"].sequence, 2);
+        assert_eq!(plan.placed["qwen"].processes, ["a-2"]);
+    }
+
+    #[test]
+    fn a_model_whose_executor_leaves_and_that_fits_nowhere_is_taken_off_the_rest() {
+        // b left and no executor replaces it: a frees its 60, and 70 is short of 120
+        let (reported, hosts) = cluster(&[("a", &[10], 5)]);
+        let before = BTreeMap::from([("glm".to_string(), held(&[("a", 60), ("b", 60)], 120, 5))]);
+        let plan = replan(
+            &[model("glm", 120)],
+            &before,
+            &reported,
+            &hosts,
+            NO_BUDGET,
+            6,
+        );
+        assert_eq!(
+            plan.regrouped,
+            BTreeMap::from([("glm".to_string(), Regroup::ExecutorLost)])
+        );
+        assert_eq!(plan.instructions, [told("a", "glm", 0, &[])]);
+        assert_eq!(
+            plan.no_fit,
+            BTreeMap::from([(
+                "glm".to_string(),
+                NoFit {
+                    need: 120 * GIB,
+                    available: 70 * GIB
+                }
+            )])
+        );
+        assert!(plan.placed.is_empty());
+
+        // an executor registers in b's place
+        let (reported, hosts) = cluster(&[("a", &[70], 6), ("d", &[70], 0)]);
+        let plan = replan(
+            &[model("glm", 120)],
+            &plan.placed,
+            &reported,
+            &hosts,
+            NO_BUDGET,
+            7,
+        );
+        assert!(plan.regrouped.is_empty(), "nothing was placed before");
+        assert_eq!(
+            plan.instructions,
+            [
+                told("a", "glm", 0, &["a", "d"]),
+                told("d", "glm", 1, &["a", "d"])
+            ]
+        );
+    }
+
+    #[test]
+    fn the_share_a_model_frees_is_not_offered_to_another_model() {
+        // b left. a's 60 is free for glm alone: another model could load on a before a unloads
+        // glm.
+        let (reported, hosts) = cluster(&[("a", &[10], 5)]);
+        let before = BTreeMap::from([("glm".to_string(), held(&[("a", 60), ("b", 60)], 120, 5))]);
+        let plan = replan(
+            &[model("glm", 120), model("qwen", 40)],
+            &before,
+            &reported,
+            &hosts,
+            NO_BUDGET,
+            6,
+        );
+        assert_eq!(
+            plan.no_fit,
+            BTreeMap::from([
+                (
+                    "glm".to_string(),
+                    NoFit {
+                        need: 120 * GIB,
+                        available: 70 * GIB
+                    }
+                ),
+                (
+                    "qwen".to_string(),
+                    NoFit {
+                        need: 40 * GIB,
+                        available: 10 * GIB
+                    }
+                )
+            ])
+        );
+        assert_eq!(plan.instructions, [told("a", "glm", 0, &[])]);
     }
 
     #[test]
@@ -825,13 +1159,15 @@ mod tests {
             NO_BUDGET,
             8,
         );
+        // a frees its 40 for qwen, so it offers 70 as b does, and the lower id holds it
         assert_eq!(
-            plan.instructions,
-            [told("a", "qwen", 0, &[]), told("b", "qwen", 0, &["b"])]
+            plan.regrouped,
+            BTreeMap::from([("qwen".to_string(), Regroup::ModelChanged)])
         );
+        assert_eq!(plan.instructions, [told("a", "qwen", 0, &["a"])]);
         assert_eq!(
             plan.placed,
-            BTreeMap::from([("qwen".to_string(), held(&[("b", 60)], 60, 8))])
+            BTreeMap::from([("qwen".to_string(), held(&[("a", 60)], 60, 8))])
         );
     }
 
@@ -842,6 +1178,10 @@ mod tests {
         let plan = replan(&[], &before, &reported, &hosts, NO_BUDGET, 6);
         assert_eq!(plan.instructions, [told("a", "qwen", 0, &[])]);
         assert!(plan.placed.is_empty());
+        assert!(
+            plan.regrouped.is_empty(),
+            "a model taken off is not placed again"
+        );
     }
 
     #[test]
@@ -938,6 +1278,10 @@ mod tests {
             [told("a", "qwen", 0, &[]), told("g", "qwen", 0, &["g"])]
         );
         assert_eq!(plan.placed["qwen"], held(&[("g", 4)], 4, 2));
+        assert_eq!(
+            plan.regrouped,
+            BTreeMap::from([("qwen".to_string(), Regroup::DevicesChanged)])
+        );
     }
 
     #[test]
@@ -991,7 +1335,7 @@ mod tests {
             ("c".to_string(), vec![holding("glm", 0, &["c"], 3)]),
         ]);
         let needs = [model("glm", 121)];
-        let adopted = adopt(&held, &reported, &needs);
+        let adopted = adopt(&held, &reported, &hosts, &needs);
         let glm = Placed {
             shares: vec![
                 Share {
@@ -1004,6 +1348,7 @@ mod tests {
                 },
             ],
             hosts: vec![host("a"), host("b")],
+            processes: vec![process("a"), process("b")],
             bytes: 121 * GIB,
             sequence: 5,
             on_cpu: false,
@@ -1019,9 +1364,9 @@ mod tests {
 
     #[test]
     fn a_placement_with_a_rank_no_executor_reports_is_not_adopted() {
-        let (reported, _) = cluster(&[("a", &[10], 5)]);
+        let (reported, hosts) = cluster(&[("a", &[10], 5)]);
         let held = HashMap::from([("a".to_string(), vec![holding("glm", 0, &["a", "b"], 5)])]);
-        assert!(adopt(&held, &reported, &[model("glm", 120)]).is_empty());
+        assert!(adopt(&held, &reported, &hosts, &[model("glm", 120)]).is_empty());
     }
 
     #[test]

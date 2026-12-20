@@ -34,9 +34,8 @@ use async_openai::types::chat::{
 };
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
-use llms::chat::{Chat, TokenLimits, nsql::SqlGeneration};
-use runtime_cluster::{ExecutorRegistry, RankZero};
-use runtime_proto::HeldModelState;
+use llms::chat::{ApiErrorKind, Chat, TokenLimits, nsql::SqlGeneration};
+use runtime_cluster::{ExecutorRegistry, ModelGroup, RankState};
 use runtime_request_context::{AsyncMarker, RequestContext};
 use serde::{Deserialize, Serialize};
 use tonic::{Request, Response, Status};
@@ -150,6 +149,14 @@ fn api_error(message: String) -> ApiError {
     }
 }
 
+/// An error for a model that cannot serve requests now and may once its placement settles.
+fn unavailable(message: String) -> ApiError {
+    ApiError {
+        r#type: Some(ApiErrorKind::Unavailable.error_type().to_string()),
+        ..api_error(message)
+    }
+}
+
 /// A chat model on the scheduler that forwards each request to the executor that holds the
 /// model as rank 0. The scheduler applies its own defaults and tools above it, as for any model.
 pub(crate) struct ForwardedChat {
@@ -171,8 +178,8 @@ impl ForwardedChat {
         request: CreateChatCompletionRequest,
         stream: bool,
     ) -> Result<tonic::Streaming<arrow_flight::Result>, OpenAIError> {
-        let executor = serving_executor(&self.model, self.registry.rank_zero(&self.model))
-            .map_err(|message| OpenAIError::ApiError(api_error(message)))?;
+        let executor = serving_executor(&self.model, self.registry.model_group(&self.model))
+            .map_err(OpenAIError::ApiError)?;
         let client = self
             .registry
             .flight_sql_clients_handle()
@@ -181,7 +188,7 @@ impl ForwardedChat {
             .get(&executor)
             .cloned()
             .ok_or_else(|| {
-                OpenAIError::ApiError(api_error(format!(
+                OpenAIError::ApiError(unavailable(format!(
                     "Executor '{executor}', which serves model '{}', is not connected to the scheduler. Retry once it is.",
                     self.model
                 )))
@@ -206,32 +213,54 @@ impl ForwardedChat {
             .await
             .map(Response::into_inner)
             .map_err(|status| {
-                OpenAIError::ApiError(api_error(format!(
+                let message = format!(
                     "Executor '{executor}' did not run model '{}': {}",
                     self.model,
                     status.message()
-                )))
+                );
+                OpenAIError::ApiError(if status.code() == tonic::Code::Unavailable {
+                    unavailable(message)
+                } else {
+                    api_error(message)
+                })
             })
     }
 }
 
-/// The executor that serves `model` by its `rank_zero`, or why no executor serves it now.
-fn serving_executor(model: &str, rank_zero: Option<RankZero>) -> Result<String, String> {
-    let Some(RankZero { executor, held }) = rank_zero else {
-        return Err(format!(
+/// The executor that serves `model`, rank 0 of its `group`, or why the group cannot serve it
+/// now: a rank failed to load, or it still loads or has no executor, which may settle.
+fn serving_executor(model: &str, group: Option<ModelGroup>) -> Result<String, ApiError> {
+    let Some(group) = group else {
+        return Err(unavailable(format!(
             "Model '{model}' is not loaded on any executor yet. Retry once it is ready."
-        ));
+        )));
     };
-    match held.state() {
-        HeldModelState::Ready => Ok(executor),
-        HeldModelState::Error => Err(format!(
-            "Model '{model}' failed to load on executor '{executor}', so it cannot serve requests. Cause: {}",
-            held.error
+    let Some(rank) = group.not_ready() else {
+        return group
+            .rank_zero_executor()
+            .map(str::to_string)
+            .ok_or_else(|| api_error(format!("Model '{model}' has no executor for rank 0.")));
+    };
+    let executor = rank.executor.as_deref().unwrap_or_default();
+    let error = rank.held.as_ref().map_or("", |held| held.error.as_str());
+    Err(match (rank.rank, rank.state()) {
+        (0, RankState::Error) => api_error(format!(
+            "Model '{model}' failed to load on executor '{executor}', so it cannot serve requests. Cause: {error}"
         )),
-        HeldModelState::Loading | HeldModelState::Unspecified => Err(format!(
+        (0, _) => unavailable(format!(
             "Model '{model}' is still loading on executor '{executor}'. Retry once it is ready."
         )),
-    }
+        (r, RankState::Error) => api_error(format!(
+            "Model '{model}' failed to load rank {r} on executor '{executor}', so it cannot serve requests. Cause: {error}"
+        )),
+        (r, RankState::Missing) => unavailable(format!(
+            "Model '{model}' has no executor for rank {r} ({}), so it cannot serve requests. Retry once the scheduler places it again.",
+            rank.host
+        )),
+        (r, _) => unavailable(format!(
+            "Model '{model}' is still loading rank {r} on executor '{executor}'. Retry once it is ready."
+        )),
+    })
 }
 
 /// The answer in `reply`, or the error it carries.
@@ -305,7 +334,8 @@ impl Chat for ForwardedChat {
 
 #[cfg(test)]
 mod tests {
-    use runtime_proto::HeldModel;
+    use runtime_cluster::GroupRank;
+    use runtime_proto::{HeldModel, HeldModelState};
 
     use super::*;
 
@@ -326,41 +356,133 @@ mod tests {
         );
     }
 
-    fn rank_zero(state: HeldModelState, error: &str) -> RankZero {
-        let mut held = HeldModel {
-            model: "qwen".to_string(),
-            sequence: 3,
-            rank: 0,
-            ranks: vec!["127.0.0.1".to_string()],
-            error: error.to_string(),
-            ..HeldModel::default()
-        };
-        held.set_state(state);
-        RankZero {
-            executor: "executor-0".to_string(),
+    fn rank(rank: usize, executor: Option<&str>, state: HeldModelState, error: &str) -> GroupRank {
+        let held = executor.map(|_| {
+            let mut held = HeldModel {
+                model: "qwen".to_string(),
+                sequence: 3,
+                rank: u32::try_from(rank).unwrap_or_default(),
+                ranks: vec!["127.0.0.1".to_string(), "127.0.0.2".to_string()],
+                error: error.to_string(),
+                ..HeldModel::default()
+            };
+            held.set_state(state);
+            held
+        });
+        GroupRank {
+            rank,
+            host: format!("127.0.0.{}", rank + 1),
+            executor: executor.map(str::to_string),
             held,
         }
     }
 
+    fn group(ranks: Vec<GroupRank>) -> Option<ModelGroup> {
+        Some(ModelGroup { sequence: 3, ranks })
+    }
+
+    /// The executor, or the error's kind and message, of `serving_executor`.
+    fn serving(
+        model: &str,
+        group: Option<ModelGroup>,
+    ) -> Result<String, (Option<ApiErrorKind>, String)> {
+        serving_executor(model, group).map_err(|e| (ApiErrorKind::of(&e), e.message))
+    }
+
+    fn later(message: &str) -> Result<String, (Option<ApiErrorKind>, String)> {
+        Err((Some(ApiErrorKind::Unavailable), message.to_string()))
+    }
+
+    fn failed(message: &str) -> Result<String, (Option<ApiErrorKind>, String)> {
+        Err((None, message.to_string()))
+    }
+
     #[test]
-    fn a_request_before_rank_0_is_ready_says_which_model_and_executor() {
+    fn a_request_before_each_rank_is_ready_says_which_model_rank_and_executor() {
         assert_eq!(
-            serving_executor("qwen", None),
-            Err("Model 'qwen' is not loaded on any executor yet. Retry once it is ready.".into())
+            serving("qwen", None),
+            later("Model 'qwen' is not loaded on any executor yet. Retry once it is ready.")
         );
         assert_eq!(
-            serving_executor("qwen", Some(rank_zero(HeldModelState::Loading, ""))),
-            Err(
+            serving(
+                "qwen",
+                group(vec![rank(
+                    0,
+                    Some("executor-0"),
+                    HeldModelState::Loading,
+                    ""
+                )])
+            ),
+            later(
                 "Model 'qwen' is still loading on executor 'executor-0'. Retry once it is ready."
-                    .into()
             )
         );
         assert_eq!(
-            serving_executor("qwen", Some(rank_zero(HeldModelState::Error, "out of memory"))),
-            Err("Model 'qwen' failed to load on executor 'executor-0', so it cannot serve requests. Cause: out of memory".into())
+            serving(
+                "qwen",
+                group(vec![rank(
+                    0,
+                    Some("executor-0"),
+                    HeldModelState::Error,
+                    "out of memory"
+                )])
+            ),
+            failed(
+                "Model 'qwen' failed to load on executor 'executor-0', so it cannot serve requests. Cause: out of memory"
+            )
         );
         assert_eq!(
-            serving_executor("qwen", Some(rank_zero(HeldModelState::Ready, ""))),
+            serving(
+                "qwen",
+                group(vec![rank(0, Some("executor-0"), HeldModelState::Ready, "")])
+            ),
+            Ok("executor-0".to_string())
+        );
+        let ready = rank(0, Some("executor-0"), HeldModelState::Ready, "");
+        assert_eq!(
+            serving(
+                "qwen",
+                group(vec![
+                    ready.clone(),
+                    rank(1, None, HeldModelState::Unspecified, "")
+                ])
+            ),
+            later(
+                "Model 'qwen' has no executor for rank 1 (127.0.0.2), so it cannot serve requests. Retry once the scheduler places it again."
+            )
+        );
+        assert_eq!(
+            serving(
+                "qwen",
+                group(vec![
+                    ready.clone(),
+                    rank(1, Some("executor-1"), HeldModelState::Loading, "")
+                ])
+            ),
+            later(
+                "Model 'qwen' is still loading rank 1 on executor 'executor-1'. Retry once it is ready."
+            )
+        );
+        assert_eq!(
+            serving(
+                "qwen",
+                group(vec![
+                    ready.clone(),
+                    rank(1, Some("executor-1"), HeldModelState::Error, "no GPU")
+                ])
+            ),
+            failed(
+                "Model 'qwen' failed to load rank 1 on executor 'executor-1', so it cannot serve requests. Cause: no GPU"
+            )
+        );
+        assert_eq!(
+            serving(
+                "qwen",
+                group(vec![
+                    ready,
+                    rank(1, Some("executor-1"), HeldModelState::Ready, "")
+                ])
+            ),
             Ok("executor-0".to_string())
         );
     }

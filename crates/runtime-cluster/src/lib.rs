@@ -50,8 +50,9 @@ pub use cluster_state::{
 };
 pub use control_stream_client::ControlStreamManager;
 pub use executor_registry::{
-    ExecutorRegistration, ExecutorRegistry, FederatedPartitionProvider, GpuReport, RankZero,
-    Registered, RegisteredHandles, TablePartitions, rank_zero_of,
+    ExecutorRegistration, ExecutorRegistry, FederatedPartitionProvider, GpuReport, GroupRank,
+    ModelGroup, RankState, RankZero, Registered, RegisteredHandles, TablePartitions, group_of,
+    rank_zero_of,
 };
 pub use metadata::{
     PartitionKey, PartitionMetadata, PartitionValue, TablePartitionMetadata, decode_statistics,
