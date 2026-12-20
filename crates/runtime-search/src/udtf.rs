@@ -220,8 +220,7 @@ impl VectorSearchTableFuncArgs {
                 let mut available: Vec<String> = embedded_columns.keys().cloned().collect();
                 available.sort();
                 let suggestion = closest_column(col, &available)
-                    .map(|s| format!(" Did you mean '{s}'?"))
-                    .unwrap_or_default();
+                    .map_or_default(|s| format!(" Did you mean '{s}'?"));
                 Err(DataFusionError::Plan(format!(
                     "User function 'vector_search' is called on table '{}' that does not have an embedding index on '{col}' column. Indexed column(s): {}.{suggestion}",
                     self.tbl,
@@ -403,8 +402,7 @@ impl TextSearchTableFuncArgs {
                     self.tbl,
                     search_fields.join(", "),
                     closest_column(col, search_fields)
-                        .map(|s| format!(" Did you mean '{s}'?"))
-                        .unwrap_or_default()
+                        .map_or_default(|s| format!(" Did you mean '{s}'?"))
                 )));
             }
             Ok(col.clone())

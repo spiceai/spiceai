@@ -82,7 +82,7 @@ fn registry_entry(folder: &str, definition: Option<&DatasetDefinition>) -> Vec<u
     let entry = RegisteredDataset {
         copies: vec![RegisteredCopy {
             folder: folder.to_string(),
-            definition: definition.map(|d| d.id().to_vec()).unwrap_or_default(),
+            definition: definition.map_or_default(|d| d.id().to_vec()),
         }],
     };
     let mut bytes = vec![COPIES_MARKER];
@@ -223,6 +223,18 @@ fn sibling(prefix: &Path, name: &str) -> Path {
     let mut parts: Vec<_> = prefix.parts().collect();
     parts.pop();
     Path::from_iter(parts).join(name)
+}
+
+/// The key of the `datasets/` folder of the catalog whose log for `dataset` is
+/// at `prefix`: a dataset's log is its folder, `<datasets>/<folder>`, and the
+/// catalog's own log, which is for no dataset (`""`), is beside `datasets/`.
+pub(super) fn datasets_of_log(prefix: &Path, dataset: &str) -> Path {
+    if dataset.is_empty() {
+        return sibling(prefix, "datasets");
+    }
+    let mut parts: Vec<_> = prefix.parts().collect();
+    parts.pop();
+    Path::from_iter(parts)
 }
 
 /// The write units of a catalog at `prefix` opened with `config`: `None`
@@ -520,6 +532,36 @@ impl ObjectNativeCatalog {
             .datasets
             .get(dataset)
             .map(|domain| self.datasets.clone().join(domain.folder.as_str()))
+    }
+
+    pub(crate) async fn follow_replica_view(
+        &self,
+        table_id: &str,
+        served: u64,
+    ) -> CatalogResult<super::ReplicaCatalogView> {
+        self.for_table(table_id).follow_replica_view(served).await
+    }
+
+    /// Whether the log of the dataset that holds `table_id` is reading its
+    /// state back, so that a read or commit for the table would wait for that
+    /// first. Sends nothing to the store and waits for nothing.
+    #[must_use]
+    pub(crate) fn reads_state_back(&self, table_id: &str) -> bool {
+        self.for_table(table_id).inner.reads_state_back()
+    }
+
+    /// The blob keys of `table_id` (`blobs/<id>`) a write of this process
+    /// holds: each uploaded without the log's state, held from before its PUT
+    /// until the commit that names it. Sends nothing to the store and waits
+    /// for nothing.
+    #[must_use]
+    pub(crate) fn held_blob_keys(&self, table_id: &str) -> HashSet<String> {
+        self.for_table(table_id)
+            .inner
+            .held_blobs
+            .held(table_id)
+            .into_iter()
+            .collect()
     }
 
     pub(super) fn for_table(&self, table_id: &str) -> Arc<Domain> {
@@ -1877,24 +1919,35 @@ impl ObjectNativeCatalog {
                     !folder.is_empty() && (rest == "data" || rest.starts_with("data/"))
                 });
         };
-        let Ok(key) = object_key_of_url(&url) else {
-            return false;
-        };
-        // Opened at a location URL: the data must be under that URL, not under
-        // the same key prefix of another bucket. Both are compared as encoded
-        // from their keys.
-        if let Some(anchor) = self.anchor.as_deref()
-            && !url_of_object_key(&url, &key).is_some_and(|canonical| {
-                canonical
-                    .as_str()
-                    .strip_prefix(anchor)
-                    .is_some_and(|rest| rest.starts_with('/'))
-            })
-        {
-            return false;
-        }
-        under_dataset_data(&self.datasets, &key).is_some()
+        dataset_data_key(self.anchor.as_deref(), &self.datasets, &url).is_some()
     }
+}
+
+/// The key of `url`, a table's data path, in the store of the location whose
+/// dataset folders are under `datasets`, for a catalog opened at `anchor`, when
+/// it is a dataset folder's data there
+/// ([`ObjectNativeCatalog::holds_data_at`]); `None` otherwise.
+pub(crate) fn dataset_data_key(
+    anchor: Option<&str>,
+    datasets: &Path,
+    url: &url::Url,
+) -> Option<Path> {
+    let key = object_key_of_url(url).ok()?;
+    // Opened at a location URL: the data must be under that URL, not under
+    // the same key prefix of another bucket. Both are compared as encoded
+    // from their keys.
+    if let Some(anchor) = anchor
+        && !url_of_object_key(url, &key).is_some_and(|canonical| {
+            canonical
+                .as_str()
+                .strip_prefix(anchor)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    {
+        return None;
+    }
+    under_dataset_data(datasets, &key)?;
+    Some(key)
 }
 
 /// The part of `key` under a dataset folder's data path,

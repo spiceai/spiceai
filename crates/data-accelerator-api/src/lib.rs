@@ -609,6 +609,9 @@ pub struct EngineConfig<'a> {
     pub runtime_params: &'a HashMap<String, String>,
     pub state: Option<&'a spicepod::component::runtime::RuntimeState>,
     pub cluster_role: Option<&'a runtime_component::ClusterRole>,
+    /// Bytes the engine's process-wide scan caches may hold together. The
+    /// runtime counts them in the memory it reserves for the engine.
+    pub scan_cache_budget_bytes: u64,
 }
 
 /// A `DataAccelerator` knows how to read, write and create new tables.
@@ -1289,15 +1292,12 @@ impl AcceleratorExternalTableBuilder {
     /// Returns an error if the accumulated acceleration settings are invalid for the
     /// selected engine.
     pub fn build(self) -> Result<CreateExternalTable> {
-        let mut options: HashMap<String, String> = self
-            .options
-            .map(|x| x.to_secret_map())
-            .map(|x| {
+        let mut options: HashMap<String, String> =
+            self.options.map(|x| x.to_secret_map()).map_or_default(|x| {
                 x.into_iter()
                     .map(|(k, v)| (k, v.expose_secret().to_string()))
                     .collect::<HashMap<_, _>>()
-            })
-            .unwrap_or_default();
+            });
 
         options.insert("data_directory".to_string(), spice_data_base_path());
 

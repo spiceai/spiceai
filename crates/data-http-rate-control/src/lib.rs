@@ -681,24 +681,19 @@ impl HttpRateControlMetrics {
 
     pub fn set_config(&self, config: &HttpRateControlConfig) {
         self.max_concurrent_requests.store(
-            config
-                .max_concurrent_requests
-                .map(usize_to_u64)
-                .unwrap_or_default(),
+            config.max_concurrent_requests.map_or_default(usize_to_u64),
             Ordering::Relaxed,
         );
         self.requests_per_second_limit.store(
             config
                 .requests_per_second
-                .map(|limit| u64::from(limit.get()))
-                .unwrap_or_default(),
+                .map_or_default(|limit| u64::from(limit.get())),
             Ordering::Relaxed,
         );
         self.requests_per_minute_limit.store(
             config
                 .requests_per_minute
-                .map(|limit| u64::from(limit.get()))
-                .unwrap_or_default(),
+                .map_or_default(|limit| u64::from(limit.get())),
             Ordering::Relaxed,
         );
         self.rate_control_jitter_min_ms
@@ -784,7 +779,7 @@ impl HttpRateControlMetrics {
         self.rate_controller
             .read()
             .ok()
-            .map(|controller| {
+            .map_or_default(|controller| {
                 controller.as_ref().map_or_else(Vec::new, |controller| {
                     controller
                         .leased_bucket_metrics()
@@ -793,7 +788,6 @@ impl HttpRateControlMetrics {
                         .collect()
                 })
             })
-            .unwrap_or_default()
     }
 
     fn rate_controller_metric(

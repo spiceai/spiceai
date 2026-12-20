@@ -409,6 +409,17 @@ impl AcceleratedTableBuilderError {
     }
 }
 
+/// Whether a table's source holds its rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SourceRows {
+    /// The source holds the table's rows, so a refresh may replace the table's with them.
+    #[default]
+    Held,
+    /// The source reads no rows: every row arrives by a write (`sink`, `otlp`), so a refresh
+    /// that replaces the table's rows with the source's would delete them all.
+    None,
+}
+
 // An accelerated table consists of a federated table and a local accelerator.
 //
 // The accelerator must support inserts.
@@ -442,6 +453,8 @@ pub struct AcceleratedTable {
     disable_federation: bool,
     /// Controls where writes (INSERT INTO) are directed.
     write_mode: WriteMode,
+    /// Whether the source holds the table's rows.
+    source_rows: SourceRows,
     synchronized_with: Option<SynchronizedTable>,
     /// Child accelerators that should receive cached data when this parent stores new cache entries (caching mode only)
     synchronized_children: caching::SynchronizedChildren,
@@ -452,6 +465,10 @@ pub struct AcceleratedTable {
     io_runtime: Handle,
     /// Mutex to protect concurrent access to the accelerator during cache/snapshot operations
     accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    /// Set when post-write external index synchronization fails after a base
+    /// table commit, forcing the next direct write to replay indexes from the
+    /// committed accelerator state.
+    needs_index_repair: Arc<AtomicBool>,
     /// Tracks in-flight revalidation requests to avoid duplicate upstream requests during SWR window
     in_flight_revalidations: caching::InFlightRevalidations,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -460,6 +477,9 @@ pub struct AcceleratedTable {
     last_updated_at: Arc<AtomicI64>,
     /// Sender for batched cache writes. Only used in caching refresh mode.
     batch_write_tx: Option<caching::CacheWriteSender>,
+    /// What the connector this table was built from holds, as the runtime describes it
+    /// ([`Builder::source_contract`]).
+    source_contract: Option<Arc<dyn std::any::Any + Send + Sync>>,
     cluster_role: Option<ClusterRole>,
     /// Schema exposed to user-facing query planning when it differs from the
     /// underlying accelerator's storage schema. Currently set only in caching
@@ -842,6 +862,7 @@ pub struct Builder {
     append_stream: Option<ChangesStream>,
     disable_federation: bool,
     write_to_accelerator_only: bool,
+    source_rows: SourceRows,
     dual_write: bool,
     write_back: bool,
     /// Connector-owned durable write-back delivery, when the source provides it.
@@ -896,6 +917,7 @@ pub struct Builder {
     node_local: bool,
     append_grouping: Option<Arc<AppendGrouping>>,
     concurrent_direct_writes: bool,
+    source_contract: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<runtime_acceleration::dataupdate::DataUpdatePublisher>,
@@ -932,6 +954,7 @@ impl Builder {
             synchronize_with: None,
             disable_federation: false,
             write_to_accelerator_only: false,
+            source_rows: SourceRows::default(),
             dual_write: false,
             write_back: false,
             write_back_deliverer: None,
@@ -969,7 +992,17 @@ impl Builder {
             node_local: false,
             append_grouping: None,
             concurrent_direct_writes: false,
+            source_contract: None,
         }
+    }
+
+    /// Records what the connector the table is built from holds, in the runtime's own
+    /// terms, for the runtime to read back from the table ([`AcceleratedTable::source_contract`]).
+    /// It belongs to the table, so it holds whatever state the table's federated source is
+    /// in, including one a schema change left unresolved.
+    pub fn source_contract(&mut self, contract: Arc<dyn std::any::Any + Send + Sync>) -> &mut Self {
+        self.source_contract = Some(contract);
+        self
     }
 
     /// Override the schema reported by the resulting [`AcceleratedTable`] to
@@ -1095,6 +1128,14 @@ impl Builder {
     /// This is used for a source that discards writes (`sink`).
     pub fn write_to_accelerator_only(&mut self) -> &mut Self {
         self.write_to_accelerator_only = true;
+        self
+    }
+
+    /// Marks the source as reading no rows: every row of the table arrives by a write
+    /// (`sink`, `otlp`). An on-demand refresh that would replace the table's rows with
+    /// the source's is then refused ([`AcceleratedTable::validate_refresh_overrides`]).
+    pub fn source_reads_no_rows(&mut self) -> &mut Self {
+        self.source_rows = SourceRows::None;
         self
     }
 
@@ -2027,6 +2068,7 @@ impl Builder {
             refresher,
             disable_federation: self.disable_federation,
             write_mode,
+            source_rows: self.source_rows,
             synchronized_with: self.synchronize_with,
             synchronized_children: Arc::new(RwLock::new(Vec::new())),
             cache_children_closed: Arc::new(AtomicBool::new(false)),
@@ -2035,6 +2077,7 @@ impl Builder {
             cache_stale_if_error: self.caching_stale_if_error,
             io_runtime: self.io_runtime,
             accelerator_write_mutex: self.accelerator_write_mutex,
+            needs_index_repair: Arc::new(AtomicBool::new(false)),
             in_flight_revalidations,
             last_updated_at,
             batch_write_tx,
@@ -2044,6 +2087,7 @@ impl Builder {
             node_local: self.node_local,
             append_grouping: self.append_grouping,
             concurrent_direct_writes: self.concurrent_direct_writes,
+            source_contract: self.source_contract,
         };
         if let Some(prepared_child) = prepared_child {
             let rows = prepared_child.publish().map_err(|source| {
@@ -2279,14 +2323,20 @@ impl AcceleratedTable {
     }
 
     /// Checks one-off refresh overrides against this dataset: the mode must be one an
-    /// on-demand refresh can run, and a `refresh_sql` must parse and select the
-    /// dataset's `time_column`, as the spicepod's `refresh_sql` must at startup.
+    /// on-demand refresh can run, and one that keeps the written rows of a table whose
+    /// source reads none, and a `refresh_sql` must parse and select the dataset's
+    /// `time_column`, as the spicepod's `refresh_sql` must at startup.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidRefreshOverrides`] describing the first problem found.
     pub async fn validate_refresh_overrides(&self, overrides: &RefreshOverrides) -> Result<()> {
         let refresh = self.refresh_params.read().await.clone();
+        if self.source_rows == SourceRows::None {
+            overrides
+                .validate_keeps_written_rows(&self.dataset_name, &refresh)
+                .context(InvalidRefreshOverridesSnafu)?;
+        }
         let has_primary_key = self.accelerator.constraints().is_some_and(|constraints| {
             !get_primary_keys_from_constraints(constraints, &self.accelerator.schema()).is_empty()
         });
@@ -2366,6 +2416,19 @@ impl AcceleratedTable {
     #[must_use]
     pub fn get_federated_table_ref(&self) -> &Arc<FederatedTable> {
         &self.federated
+    }
+
+    /// The name of the dataset this table was built for, as the dataset loaded with it.
+    #[must_use]
+    pub fn dataset_name(&self) -> &TableReference {
+        &self.dataset_name
+    }
+
+    /// What the connector this table was built from holds ([`Builder::source_contract`]), when
+    /// the runtime recorded one of type `T`.
+    #[must_use]
+    pub fn source_contract<T: 'static>(&self) -> Option<&T> {
+        self.source_contract.as_deref()?.downcast_ref()
     }
 
     /// How a scan of this table must be served, given how far the initial
@@ -3079,6 +3142,19 @@ impl AcceleratedTable {
     ///
     /// `superseded` holds the rows the write does not keep, recorded with the
     /// timestamp.
+    fn direct_write_indexes(&self) -> Vec<Arc<dyn spice_table::Index + Send + Sync>> {
+        // WriteBack requires explicit transactions whose staging is published at
+        // COMMIT; leave WriteBack on its existing transaction path.
+        if !self.write_mode.reaches_accelerator() || matches!(self.write_mode, WriteMode::WriteBack)
+        {
+            return Vec::new();
+        }
+        refresh_task::collect_all_indexes(&self.accelerator, &self.federated)
+            .into_iter()
+            .filter(|idx| idx.requires_external_sync())
+            .collect()
+    }
+
     fn guard_accelerator_write(
         &self,
         plan: Arc<dyn ExecutionPlan>,
@@ -3099,6 +3175,37 @@ impl AcceleratedTable {
             self.concurrent_direct_writes,
             last_updated_at,
             superseded,
+            self.dataset_name.clone(),
+        ))
+    }
+
+    fn guard_indexed_accelerator_write(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        state: &dyn Session,
+        indexes: Vec<Arc<dyn spice_table::Index + Send + Sync>>,
+        op: write::index_sync::DirectWriteIndexOp,
+        superseded: Option<Arc<util::session_state::SupersededRows>>,
+    ) -> Arc<dyn ExecutionPlan> {
+        if !self.write_mode.reaches_accelerator() || indexes.is_empty() {
+            return self.guard_accelerator_write(plan, superseded);
+        }
+
+        let last_updated_at = match self.write_mode {
+            WriteMode::WriteBack => None,
+            _ => Some(Arc::clone(&self.last_updated_at)),
+        };
+
+        Arc::new(write::index_sync::DirectWriteIndexSyncExec::new(
+            plan,
+            Arc::clone(&self.accelerator),
+            Arc::clone(&self.accelerator_write_mutex),
+            last_updated_at,
+            superseded,
+            Arc::clone(&self.needs_index_repair),
+            indexes,
+            op,
+            write::index_sync::capture_session_state(state),
             self.dataset_name.clone(),
         ))
     }
@@ -3264,6 +3371,21 @@ impl TableLayer for AcceleratedTable {
 
         self.stamp_unguarded_write();
 
+        let indexes = self.direct_write_indexes();
+        let captured = if indexes.is_empty() {
+            None
+        } else {
+            Some(Arc::new(write::index_sync::CapturedInsertBatches::new()))
+        };
+        let input: Arc<dyn ExecutionPlan> = match captured.as_ref() {
+            Some(captured) => Arc::new(write::index_sync::CaptureInputBatchesExec::new(
+                input,
+                Arc::clone(captured),
+                &indexes,
+            )),
+            None => input,
+        };
+
         let mut superseded = None;
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => {
@@ -3321,7 +3443,20 @@ impl TableLayer for AcceleratedTable {
             )?,
         };
 
-        Ok(self.guard_accelerator_write(plan, superseded))
+        match captured {
+            Some(captured) if !indexes.is_empty() => Ok(self.guard_indexed_accelerator_write(
+                plan,
+                state,
+                indexes,
+                write::index_sync::DirectWriteIndexOp::Insert {
+                    op: overwrite,
+                    captured,
+                    superseded: superseded.as_ref().map(Arc::clone),
+                },
+                superseded,
+            )),
+            _ => Ok(self.guard_accelerator_write(plan, superseded)),
+        }
     }
 
     async fn delete_from(
@@ -3348,6 +3483,13 @@ impl TableLayer for AcceleratedTable {
 
         self.stamp_unguarded_write();
 
+        let indexes = self.direct_write_indexes();
+        let sync_filters = if indexes.is_empty() {
+            Vec::new()
+        } else {
+            filters.clone()
+        };
+
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => self.accelerator.delete_from(state, filters).await?,
             WriteMode::WriteThrough => {
@@ -3369,7 +3511,15 @@ impl TableLayer for AcceleratedTable {
             }
         };
 
-        Ok(self.guard_accelerator_write(plan, None))
+        Ok(self.guard_indexed_accelerator_write(
+            plan,
+            state,
+            indexes,
+            write::index_sync::DirectWriteIndexOp::Delete {
+                filters: sync_filters,
+            },
+            None,
+        ))
     }
 
     async fn update(
@@ -3388,6 +3538,13 @@ impl TableLayer for AcceleratedTable {
         self.refuse_accelerator_only_write_on_scheduler("UPDATE")?;
 
         self.stamp_unguarded_write();
+
+        let indexes = self.direct_write_indexes();
+        let (sync_assignments, sync_filters) = if indexes.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            (assignments.clone(), filters.clone())
+        };
 
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => {
@@ -3423,7 +3580,16 @@ impl TableLayer for AcceleratedTable {
             }
         };
 
-        Ok(self.guard_accelerator_write(plan, None))
+        Ok(self.guard_indexed_accelerator_write(
+            plan,
+            state,
+            indexes,
+            write::index_sync::DirectWriteIndexOp::Update {
+                assignments: sync_assignments,
+                filters: sync_filters,
+            },
+            None,
+        ))
     }
 
     async fn truncate(
@@ -3453,6 +3619,7 @@ impl TableLayer for AcceleratedTable {
 
         self.stamp_unguarded_write();
 
+        let indexes = self.direct_write_indexes();
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => self.accelerator.truncate(state).await?,
             WriteMode::WriteThrough => {
@@ -3464,7 +3631,13 @@ impl TableLayer for AcceleratedTable {
             }
         };
 
-        Ok(self.guard_accelerator_write(plan, None))
+        Ok(self.guard_indexed_accelerator_write(
+            plan,
+            state,
+            indexes,
+            write::index_sync::DirectWriteIndexOp::Truncate,
+            None,
+        ))
     }
 
     async fn scan_with_args<'a>(

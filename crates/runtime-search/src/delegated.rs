@@ -89,8 +89,7 @@ fn encode(source: &UdtfSource, remote: &str) -> Vec<u8> {
 #[must_use]
 pub fn delegated_embedding_columns(provider: &dyn TableProvider) -> Vec<String> {
     data_components::flight::delegated_search_schema(provider)
-        .map(|schema| embedding_columns(&schema))
-        .unwrap_or_default()
+        .map_or_default(|schema| embedding_columns(&schema))
 }
 
 fn embedding_columns(schema: &Schema) -> Vec<String> {

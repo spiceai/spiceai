@@ -1145,8 +1145,7 @@ async fn write_record_batch_stream_to_files(
     // last one releases the write's lease, before those files' last upload.
     let mut encoding_tokens = output_options
         .encode_lease
-        .map(|lease| ShardsEncoding::tokens(num_shards, lease.clone()))
-        .unwrap_or_default()
+        .map_or_default(|lease| ShardsEncoding::tokens(num_shards, lease.clone()))
         .into_iter();
     let run_sort = run_sort_key.filter(|(_, bytes)| {
         num_shards > 1

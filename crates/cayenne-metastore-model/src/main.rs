@@ -72,6 +72,7 @@ fn main() -> Result<(), String> {
                 "reads-bounded",
                 "table-seq",
                 "delete-coverage",
+                "delete-coverage-inline",
                 "pk-index-checkpoint",
                 "mem-tier-seal-delete-only",
                 "seq-order-2-exhaust",
