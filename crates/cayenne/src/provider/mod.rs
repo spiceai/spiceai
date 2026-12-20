@@ -449,6 +449,21 @@ impl From<CatalogError> for Error {
     }
 }
 
+impl Error {
+    /// Whether this is `DataFusion` running out of memory, under whatever context
+    /// wraps it.
+    pub(crate) fn is_resources_exhausted(&self) -> bool {
+        matches!(
+            self,
+            Self::DataFusion { source }
+                if matches!(
+                    source.find_root(),
+                    datafusion_common::DataFusionError::ResourcesExhausted(_)
+                )
+        )
+    }
+}
+
 impl From<Error> for datafusion_common::DataFusionError {
     fn from(err: Error) -> Self {
         match err {

@@ -27,8 +27,12 @@ use object_store_sim::{
     fault::{Fault, FaultStore},
 };
 
+/// The catalog's log, beside the `v1/datasets/` folder its datasets are in,
+/// where a data path names a dataset folder's data (`v1/datasets/<folder>/data`).
+const CATALOG: &str = "v1/catalog";
+
 fn is_head(path: &Path) -> bool {
-    path.as_ref() == "catalog/head"
+    path.as_ref() == format!("{CATALOG}/head")
 }
 
 /// Head CAS requests that reached storage and succeeded.
@@ -41,7 +45,7 @@ fn landed_head_writes(store: &FaultStore) -> usize {
 }
 
 async fn head_commit(store: &Arc<dyn ObjectStore>) -> u64 {
-    let (reader, _) = Reader::open(Arc::clone(store), Path::from("catalog"))
+    let (reader, _) = Reader::open(Arc::clone(store), Path::from(CATALOG))
         .await
         .expect("open the head log");
     reader.state().head.commit
@@ -50,7 +54,7 @@ async fn head_commit(store: &Arc<dyn ObjectStore>) -> u64 {
 /// The writer generation the head records: it rises each time a writer takes
 /// the log over, including a writer that reopens it.
 async fn head_lease(store: &Arc<dyn ObjectStore>) -> u64 {
-    let (reader, _) = Reader::open(Arc::clone(store), Path::from("catalog"))
+    let (reader, _) = Reader::open(Arc::clone(store), Path::from(CATALOG))
         .await
         .expect("open the head log");
     reader.state().head.lease
@@ -59,7 +63,7 @@ async fn head_lease(store: &Arc<dyn ObjectStore>) -> u64 {
 async fn setup() -> (Arc<FaultStore>, Arc<dyn ObjectStore>, ObjectNativeCatalog) {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
-    let catalog = ObjectNativeCatalog::create(Arc::clone(&store), Path::from("catalog"))
+    let catalog = ObjectNativeCatalog::create(Arc::clone(&store), Path::from(CATALOG))
         .await
         .expect("create the catalog");
     catalog
@@ -93,7 +97,7 @@ async fn a_lost_response_resolves_to_one_accepted_commit() {
         Some(b"2".to_vec())
     );
     drop(catalog);
-    let reopened = ObjectNativeCatalog::open(Arc::clone(&store), Path::from("catalog"))
+    let reopened = ObjectNativeCatalog::open(Arc::clone(&store), Path::from(CATALOG))
         .await
         .expect("reopen");
     assert_eq!(
@@ -153,7 +157,7 @@ async fn reads_never_see_a_commit_before_it_returns() {
     let catalog = Arc::new(
         ObjectNativeCatalog::create_with_config(
             Arc::clone(&store),
-            Path::from("catalog"),
+            Path::from(CATALOG),
             cayenne::metastore::object_native::NativeCatalogConfig {
                 publish_attempts: 2,
                 retry_delay: std::time::Duration::from_millis(10),
@@ -259,7 +263,7 @@ async fn landed_unconfirmed() -> (Arc<FaultStore>, Arc<InMemory>, Arc<ObjectNati
     let catalog = Arc::new(
         ObjectNativeCatalog::create_with_config(
             store,
-            Path::from("catalog"),
+            Path::from(CATALOG),
             cayenne::metastore::object_native::NativeCatalogConfig {
                 publish_attempts: 2,
                 retry_delay: std::time::Duration::from_millis(10),
@@ -302,7 +306,7 @@ async fn a_landed_unconfirmed_commit_recovers_the_commits_of_a_writer_that_took_
     let (faults, inner, catalog) = landed_unconfirmed().await;
     let successor = ObjectNativeCatalog::open(
         Arc::clone(&inner) as Arc<dyn ObjectStore>,
-        Path::from("catalog"),
+        Path::from(CATALOG),
     )
     .await
     .expect("another instance takes the log over");
@@ -344,7 +348,7 @@ async fn a_landed_unconfirmed_commit_whose_reopen_fails_once_leaves_the_successo
     let (faults, inner, catalog) = landed_unconfirmed().await;
     let successor = ObjectNativeCatalog::open(
         Arc::clone(&inner) as Arc<dyn ObjectStore>,
-        Path::from("catalog"),
+        Path::from(CATALOG),
     )
     .await
     .expect("another instance takes the log over");
@@ -467,7 +471,7 @@ async fn a_read_during_a_hung_recovery_is_bounded_by_the_read_back_wait() {
 async fn committed_value(store: &Arc<dyn ObjectStore>, key: &str) -> Option<Vec<u8>> {
     ObjectNativeCatalog::open_with_config(
         Arc::clone(store),
-        Path::from("catalog"),
+        Path::from(CATALOG),
         cayenne::metastore::object_native::NativeCatalogConfig {
             access: cayenne::metastore::object_native::Access::Replica,
             ..cayenne::metastore::object_native::NativeCatalogConfig::default()
@@ -493,7 +497,7 @@ async fn a_change_buffered_behind_an_unknown_outcome_is_not_committed_after_reco
     let catalog = Arc::new(
         ObjectNativeCatalog::create_with_config(
             Arc::clone(&store),
-            Path::from("catalog"),
+            Path::from(CATALOG),
             cayenne::metastore::object_native::NativeCatalogConfig {
                 publish_attempts: 2,
                 retry_delay: std::time::Duration::from_millis(10),
@@ -622,7 +626,7 @@ async fn a_write_that_waited_across_a_reopen_is_not_acknowledged_by_later_commit
     let catalog = Arc::new(
         ObjectNativeCatalog::create_with_config(
             Arc::clone(&store),
-            Path::from("catalog"),
+            Path::from(CATALOG),
             cayenne::metastore::object_native::NativeCatalogConfig {
                 publish_attempts: 2,
                 retry_delay: std::time::Duration::from_millis(10),
@@ -751,7 +755,7 @@ async fn a_scope_that_flushes_only_after_a_reopen_dropped_its_change_is_not_ackn
     let catalog = Arc::new(
         ObjectNativeCatalog::create_with_config(
             Arc::clone(&store),
-            Path::from("catalog"),
+            Path::from(CATALOG),
             cayenne::metastore::object_native::NativeCatalogConfig {
                 publish_attempts: 2,
                 retry_delay: std::time::Duration::from_millis(10),
@@ -859,7 +863,7 @@ async fn a_same_record_owner_that_commits_after_a_reopen_dropped_its_change_is_n
     let catalog = Arc::new(
         ObjectNativeCatalog::create_with_config(
             Arc::clone(&store),
-            Path::from("catalog"),
+            Path::from(CATALOG),
             cayenne::metastore::object_native::NativeCatalogConfig {
                 publish_attempts: 2,
                 retry_delay: std::time::Duration::from_millis(10),
@@ -950,7 +954,7 @@ async fn a_same_record_owner_that_commits_after_a_reopen_dropped_its_change_is_n
 async fn a_group_commit_of_many_changes_is_acknowledged() {
     use cayenne::MetadataCatalog;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let catalog = ObjectNativeCatalog::create(Arc::clone(&store), Path::from("catalog"))
+    let catalog = ObjectNativeCatalog::create(Arc::clone(&store), Path::from(CATALOG))
         .await
         .expect("create the catalog");
     let orders = create(&catalog, "orders").await;
@@ -1080,7 +1084,7 @@ impl Spilling {
         let catalog = Arc::new(
             ObjectNativeCatalog::create_with_config(
                 Arc::clone(&faults) as Arc<dyn ObjectStore>,
-                Path::from("catalog"),
+                Path::from(CATALOG),
                 cayenne::metastore::object_native::NativeCatalogConfig {
                     log: object_store_occ::headlog::HeadLogConfig {
                         spill_above_bytes: 256,
@@ -1442,7 +1446,7 @@ async fn a_writer_replaced_while_its_record_upload_fails_stops_and_follows() {
     log.faults.arm(Op::Create, log.is_record(), Fault::Hold);
     let write = tokio::spawn(log.set(CHECKPOINT, &[b'x'; 1024], true));
     let held = log.faults.wait_held(None).await;
-    let successor = ObjectNativeCatalog::open(Arc::clone(&log.store), Path::from("catalog"))
+    let successor = ObjectNativeCatalog::open(Arc::clone(&log.store), Path::from(CATALOG))
         .await
         .expect("another instance takes the log over");
     successor
@@ -1662,7 +1666,7 @@ async fn an_instance_that_takes_over_writes_the_payload_object_the_head_still_ho
         "premise: the payload's object is not in the store yet"
     );
 
-    let successor = ObjectNativeCatalog::open(Arc::clone(&log.store), Path::from("catalog"))
+    let successor = ObjectNativeCatalog::open(Arc::clone(&log.store), Path::from(CATALOG))
         .await
         .expect("another instance takes the log over");
     successor
@@ -1802,7 +1806,7 @@ async fn head_lease_at(store: &Arc<dyn ObjectStore>, log: Path) -> u64 {
 #[tokio::test]
 async fn a_fenced_catalog_stops_and_its_change_is_absent() {
     let (_faults, store, catalog) = setup().await;
-    let successor = ObjectNativeCatalog::open(Arc::clone(&store), Path::from("catalog"))
+    let successor = ObjectNativeCatalog::open(Arc::clone(&store), Path::from(CATALOG))
         .await
         .expect("take over");
     let before = head_commit(&store).await;
@@ -1861,7 +1865,7 @@ fn record_actions(encoded: &[u8]) -> Vec<cayenne_metastore_actions::Action> {
 async fn committed_positions(store: &Arc<dyn ObjectStore>, dataset: &str) -> Vec<Vec<String>> {
     let log = cayenne::metastore::object_native::dataset_log_at(
         Arc::clone(store),
-        &Path::from("catalog"),
+        &Path::from(CATALOG),
         dataset,
     )
     .await
@@ -1889,9 +1893,13 @@ async fn committed_positions(store: &Arc<dyn ObjectStore>, dataset: &str) -> Vec
         .collect()
 }
 
+/// Create table `name` with its data in its own dataset folder of the catalog's
+/// location, so its blobs are named under its directory, `<data>/<id>/blobs/`,
+/// and retire as its data files do.
 async fn create(catalog: &ObjectNativeCatalog, name: &str) -> String {
     use cayenne::MetadataCatalog;
     use cayenne::metadata::{CreateTableOptions, VortexConfig};
+    use cayenne::metastore::object_native::new_dataset_folder;
     let schema = Arc::new(arrow::datatypes::Schema::new(vec![
         arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
     ]));
@@ -1901,7 +1909,11 @@ async fn create(catalog: &ObjectNativeCatalog, name: &str) -> String {
             schema,
             primary_key: vec!["id".to_string()],
             on_conflict: None,
-            base_path: format!("s3://bucket/v1/datasets/{name}/data"),
+            base_path: format!(
+                "s3://bucket/{}/{}/data",
+                catalog.datasets_prefix(),
+                new_dataset_folder(name)
+            ),
             partition_column: None,
             vortex_config: VortexConfig::default(),
         })
@@ -1975,7 +1987,7 @@ async fn a_name_dropped_in_a_deferred_scope_can_be_created_again() {
     let second = create(&catalog, "orders").await;
     assert_ne!(first, second);
     drop(catalog);
-    let reopened = ObjectNativeCatalog::open(Arc::clone(&store), Path::from("catalog"))
+    let reopened = ObjectNativeCatalog::open(Arc::clone(&store), Path::from(CATALOG))
         .await
         .expect("the log replays");
     assert_eq!(
@@ -4530,7 +4542,7 @@ async fn retired_files_are_answered_from_committed_state_only() {
     );
 
     // A successor reads the record from storage alone, and fences this catalog.
-    let successor = ObjectNativeCatalog::open(Arc::clone(&store), Path::from("catalog"))
+    let successor = ObjectNativeCatalog::open(Arc::clone(&store), Path::from(CATALOG))
         .await
         .expect("take over");
     assert_eq!(
@@ -4562,7 +4574,7 @@ async fn retired_files_are_answered_from_committed_state_only() {
         successor.retired_files(&orders).await.expect("read"),
         Some(vec![])
     );
-    let reopened = ObjectNativeCatalog::open(Arc::clone(&store), Path::from("catalog"))
+    let reopened = ObjectNativeCatalog::open(Arc::clone(&store), Path::from(CATALOG))
         .await
         .expect("reopen");
     assert_eq!(
@@ -4576,7 +4588,7 @@ async fn retired_files_are_answered_from_committed_state_only() {
 async fn dataset_head_commit(store: &Arc<dyn ObjectStore>, dataset: &str) -> u64 {
     let log = cayenne::metastore::object_native::dataset_log_at(
         Arc::clone(store),
-        &Path::from("catalog"),
+        &Path::from(CATALOG),
         dataset,
     )
     .await
