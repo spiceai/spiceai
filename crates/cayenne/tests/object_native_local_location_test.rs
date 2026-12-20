@@ -1323,6 +1323,8 @@ async fn native_text_match_applies_exact_filters_and_limits() {
         .to_string();
     // The TopK's dynamic filter reaches the match.
     assert!(plan.contains("NativeMatchExec") && plan.contains("pushed=1"), "{plan}");
+    // Every file has column statistics, for file pruning and the sort order.
+    assert!(plan.contains("with_statistics=3"), "{plan}");
     // One partition reads all three files in sort order, so the dynamic filter can rule out
     // whole files after the first.
     ctx.sql("SET datafusion.execution.target_partitions = 1")

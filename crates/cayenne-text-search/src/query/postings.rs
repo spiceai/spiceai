@@ -131,18 +131,19 @@ impl RowBits {
         }
     }
 
-    fn rows(&self) -> impl Iterator<Item = u64> + '_ {
-        self.0.iter().enumerate().flat_map(|(index, &word)| {
+    /// The set rows, ascending.
+    fn rows(&self) -> Vec<u64> {
+        let count: u32 = self.0.iter().map(|word| word.count_ones()).sum();
+        let mut rows = Vec::with_capacity(count as usize);
+        for (index, &word) in self.0.iter().enumerate() {
+            let base = index as u64 * 64;
             let mut word = word;
-            std::iter::from_fn(move || {
-                if word == 0 {
-                    return None;
-                }
-                let bit = u64::from(word.trailing_zeros());
+            while word != 0 {
+                rows.push(base + u64::from(word.trailing_zeros()));
                 word &= word - 1;
-                Some(index as u64 * 64 + bit)
-            })
-        })
+            }
+        }
+        rows
     }
 }
 
@@ -553,7 +554,7 @@ pub(super) fn candidate_rows<'a>(
         _ if lists.len() > HEAP_MERGE_MAX_TERMS => {
             // Many lists (a regex or prefix expansion): a row bitmap merges them in one pass.
             let bits = RowBits::union(file.row_count, lists.iter().copied());
-            Box::new(bits.rows().collect::<Vec<_>>().into_iter())
+            Box::new(bits.rows().into_iter())
         }
         _ => Box::new(PostingRows::new(lists)),
     }

@@ -52,7 +52,7 @@ use datafusion::physical_plan::stream::RecordBatchReceiverStream;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use vortex::array::VortexSessionExecute;
@@ -73,6 +73,9 @@ static RUN_HEADERS: std::sync::LazyLock<HeaderCache> =
     std::sync::LazyLock::new(|| HeaderCache::new(RUN_HEADER_CACHE_BYTES));
 
 /// Data files read at the same time when matching rows are read back, each on its own task.
+/// Files whose statistics [`NativeTextQuery::file_statistics`] loads at once.
+const FILE_STATISTICS_CONCURRENCY: usize = 16;
+
 const HYDRATE_CONCURRENCY: usize = 16;
 /// Rows per output batch when no data file is read.
 const OUTPUT_BATCH_ROWS: usize = 8192;
@@ -244,6 +247,7 @@ impl NativeTextQuery {
     /// Also returns the table's index runs, read with the manifests.
     async fn live_files(
         &self,
+        state: &dyn Session,
         view: &super::ScanView,
         catalog: &crate::metastore::object_native::ObjectNativeCatalog,
         store: &Arc<dyn ObjectStore>,
@@ -267,15 +271,20 @@ impl NativeTextQuery {
         } else {
             (InsertRecordHandling::Ignore, None)
         };
-        let mut captured: Vec<(&super::CapturedSnapshotFiles, KeyRule)> =
+        let mut captured: Vec<(&super::CapturedSnapshotFiles, KeyRule, &str)> =
             Vec::with_capacity(raw.protected_map.len() + 1);
-        captured.push((&raw.warm_files, current_rule));
+        captured.push((&raw.warm_files, current_rule, &raw.current_snapshot_id));
         for (snapshot_id, sequence) in raw.protected_map.iter() {
             let files = raw.protected_files.get(snapshot_id).ok_or_else(|| {
                 invalid("Native text search found a protected snapshot without its files")
             })?;
-            captured.push((files, (InsertRecordHandling::Ignore, Some(*sequence))));
+            captured.push((
+                files,
+                (InsertRecordHandling::Ignore, Some(*sequence)),
+                snapshot_id,
+            ));
         }
+        let statistics = self.file_statistics(state, store, &captured).await;
 
         let mut snapshot_ids = Vec::with_capacity(raw.protected_map.len() + 1);
         snapshot_ids.push(raw.current_snapshot_id.as_str());
@@ -291,7 +300,7 @@ impl NativeTextQuery {
             .collect();
 
         let mut live = BTreeMap::new();
-        for (files, rule) in captured {
+        for (files, rule, _) in captured {
             for file in files.files.iter() {
                 let location = file.object_meta.location.clone();
                 let name = relative_name(&root, &location)?;
@@ -313,7 +322,10 @@ impl NativeTextQuery {
                     object: file.object_meta.clone(),
                     row_count,
                     deleted,
-                    statistics: file.statistics.clone(),
+                    statistics: file
+                        .statistics
+                        .clone()
+                        .or_else(|| statistics.get(&location).cloned()),
                 };
                 if live.insert(name, file).is_some() {
                     return Err(invalid(
@@ -323,6 +335,72 @@ impl NativeTextQuery {
             }
         }
         Ok((live, manifest.runs))
+    }
+
+    /// Column statistics for the captured files that carry none, as an ordinary scan with
+    /// `collect_statistics` gets them: from the table's cache, its persisted rows, or the
+    /// file footers. Only for files captured with the table's current position deletes,
+    /// since the statistics are adjusted for those and then cached for every scan. A file
+    /// whose statistics fail to load is left out, which keeps it in every pruning check.
+    async fn file_statistics(
+        &self,
+        state: &dyn Session,
+        store: &Arc<dyn ObjectStore>,
+        captured: &[(&super::CapturedSnapshotFiles, KeyRule, &str)],
+    ) -> HashMap<Path, Arc<datafusion::common::Statistics>> {
+        let table = &self.table;
+        let current = table.pk_deletion_strategy.position_cache().load();
+        let schema = table.table_schema();
+        let format: &dyn datafusion::datasource::file_format::FileFormat =
+            table.context.file_format().as_ref();
+        let pending: Vec<(&str, &datafusion::datasource::listing::PartitionedFile)> = captured
+            .iter()
+            .filter(|(files, _, _)| Arc::ptr_eq(&files.positions, &current))
+            .flat_map(|(files, _, snapshot_id)| {
+                files
+                    .files
+                    .iter()
+                    .filter(|file| file.statistics.is_none())
+                    .map(move |file| (*snapshot_id, file))
+            })
+            .collect();
+        // Futures boxed up front: a stream whose closure borrows `table` makes the scan's
+        // future fail `Send` inside `async_trait`.
+        let loads: Vec<futures::future::BoxFuture<'_, _>> = pending
+            .into_iter()
+            .map(|(snapshot_id, file)| {
+                let schema = &schema;
+                async move {
+                    let statistics = table
+                        .collect_scan_file_statistics(
+                            state,
+                            snapshot_id,
+                            store,
+                            format,
+                            file,
+                            schema,
+                        )
+                        .await;
+                    match statistics {
+                        Ok(statistics) => Some((file.object_meta.location.clone(), statistics)),
+                        Err(error) => {
+                            tracing::debug!(
+                                target: "cayenne::native_fts",
+                                %error,
+                                "No statistics for a native text search file"
+                            );
+                            None
+                        }
+                    }
+                }
+                .boxed()
+            })
+            .collect();
+        futures::stream::iter(loads)
+            .buffer_unordered(FILE_STATISTICS_CONCURRENCY)
+            .filter_map(std::future::ready)
+            .collect()
+            .await
     }
 
     /// The table's live data files and this query's index runs, from a scan view that pins
@@ -344,7 +422,7 @@ impl NativeTextQuery {
         };
         let (reuse, confirm_head) = table.prepare_scan(state, &[]).await?;
         let view = table.scan_view_confirming_head(reuse, confirm_head).await?;
-        let (live, runs) = self.live_files(&view, catalog, store).await?;
+        let (live, runs) = self.live_files(state, &view, catalog, store).await?;
         let root = table
             .data_files_prefix(&view.raw.current_snapshot_id)
             .map_err(external)?
@@ -1218,9 +1296,14 @@ impl DisplayAs for NativeMatchExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(
             f,
-            "NativeMatchExec: query={:?}, files={}, runs={}, limit={:?}, pushed={}",
+            "NativeMatchExec: query={:?}, files={}, with_statistics={}, runs={}, limit={:?}, pushed={}",
             self.inputs.text,
             self.inputs.live.len(),
+            self.inputs
+                .live
+                .values()
+                .filter(|file| file.statistics.is_some())
+                .count(),
             self.inputs.runs.len(),
             self.inputs.limit,
             self.pushed.len()

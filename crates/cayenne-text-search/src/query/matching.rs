@@ -245,7 +245,7 @@ impl MatchPlan {
 fn match_file(file: &FilePostings, plan: &Plan) -> Result<Vec<u64>> {
     // A query without phrases matches by set operations on its posting lists.
     if let Some(bits) = match_bits(&plan.expr, file) {
-        return Ok(bits.rows().collect());
+        return Ok(bits.rows());
     }
     let mut rows = candidate_rows(file, plan);
     let mut matched = Vec::new();
