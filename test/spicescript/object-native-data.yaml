@@ -171,13 +171,16 @@ steps:
 
   # A data file truncated, then deleted: each query fails with its error and
   # returns no rows, rather than fewer. `mode: file_create` reloads the dataset
-  # from its source. Each change is followed by a restart, so the queries read
-  # the file from the store rather than the segments this process already
-  # holds, and each query reads rows, since `count(*)` and `sum` are answered
-  # from maintained aggregates without the data files.
+  # from its source. Each change is followed by a start with the instance's
+  # directory wiped, so the queries read the file from the store rather than a
+  # copy this instance holds in memory or in its warm tier, and each query reads
+  # rows, since `count(*)` and `sum` are answered from maintained aggregates
+  # without the data files.
   - source-exec: { lake: 'truncate-first state/cayenne/v1/datasets/facts- .vortex' }
     only: *in-location
-  - restart: {}
+  - *wipe-and-restart
+  - *wipe
+  - start: {}
     only: *in-location
   - query: SELECT * FROM facts
     expect-error: "Failed to query dataset 'facts' (cayenne): data file '"
@@ -190,7 +193,9 @@ steps:
     only: *in-location
   - source-exec: { lake: 'delete-first state/cayenne/v1/datasets/facts- .vortex' }
     only: *in-location
-  - restart: {}
+  - *wipe-and-restart
+  - *wipe
+  - start: {}
     only: *in-location
   - query: SELECT * FROM facts
     expect-error: "Failed to query dataset 'facts' (cayenne): data file '"
