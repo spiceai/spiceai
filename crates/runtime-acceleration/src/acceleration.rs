@@ -127,6 +127,23 @@ impl From<spicepod_acceleration::RefreshMode> for RefreshMode {
     }
 }
 
+/// The connector of `from: sink`, whose rows arrive by `INSERT INTO`.
+pub const SINK_CONNECTOR: &str = "sink";
+
+/// The connector of `from: otlp:<signal>`, whose rows arrive by OpenTelemetry exports.
+pub const OTLP_CONNECTOR: &str = "otlp";
+
+/// Whether datasets of the connector named `connector` have no source: their rows arrive
+/// only by writes to the acceleration, which therefore holds the whole dataset. Such a
+/// dataset is never refreshed or rebuilt, its writes go to the acceleration alone, and
+/// Cayenne stores it as a stream of appends.
+///
+/// Takes the parsed connector name, as [`unset_refresh_mode_for_connector`] does.
+#[must_use]
+pub fn is_sink_connector(connector: &str) -> bool {
+    connector == SINK_CONNECTOR || connector == OTLP_CONNECTOR
+}
+
 /// The refresh mode a dataset runs with when its `refresh_mode` is left unset, keyed
 /// by CONNECTOR NAME.
 ///
@@ -151,9 +168,9 @@ pub fn unset_refresh_mode_for_connector(connector: &str) -> RefreshMode {
     match connector {
         // Both resolve an unset mode to `changes`.
         "debezium" | "cdc" => RefreshMode::Changes,
-        // Resolves to `disabled`: no refresh runs, but rows arrive by `INSERT INTO`
-        // and accumulate, so files still need consolidating.
-        "sink" => RefreshMode::Disabled,
+        // Resolve to `disabled`: no refresh runs, but rows arrive by `INSERT INTO` or
+        // OpenTelemetry exports and accumulate, so files still need consolidating.
+        connector if is_sink_connector(connector) => RefreshMode::Disabled,
         // `DataConnector::resolve_refresh_mode`'s default is `full`.
         _ => RefreshMode::Full,
     }
@@ -223,8 +240,7 @@ pub async fn shared_change_consumer(
         })?;
     let slot = resolved
         .get(REPLICATION_SLOT_PARAM)
-        .map(|slot| slot.expose_secret().trim().to_string())
-        .unwrap_or_default();
+        .map_or_default(|slot| slot.expose_secret().trim().to_string());
     Ok((!slot.is_empty()).then(|| slot_change_consumer(&slot)))
 }
 
@@ -1210,10 +1226,7 @@ impl TryFrom<spicepod_acceleration::Acceleration> for Acceleration {
             refresh_retry_max_attempts: acceleration.refresh_retry_max_attempts,
             refresh_jitter_max,
             refresh_jitter_enabled: acceleration.refresh_jitter_enabled,
-            params: params
-                .as_ref()
-                .map(Params::as_string_map)
-                .unwrap_or_default(),
+            params: params.as_ref().map_or_default(Params::as_string_map),
             retention_period: acceleration.retention_period,
             retention_sql: acceleration.retention_sql,
             retention_check_interval: acceleration.retention_check_interval,
@@ -1701,8 +1714,20 @@ mod tests {
             unset_refresh_mode_for_connector("sink"),
             RefreshMode::Disabled
         );
+        assert_eq!(
+            unset_refresh_mode_for_connector("otlp"),
+            RefreshMode::Disabled
+        );
         // Every other connector keeps the trait default.
-        for connector in ["postgres", "s3", "spice.ai", "mysql", ""] {
+        for connector in [
+            "postgres",
+            "s3",
+            "spice.ai",
+            "mysql",
+            "",
+            "otlp_logs",
+            "sinks",
+        ] {
             assert_eq!(
                 unset_refresh_mode_for_connector(connector),
                 RefreshMode::Full,

@@ -702,9 +702,9 @@ fn normalize_search_response(mut json: Value) -> String {
     if let Some(duration) = json.get_mut("duration_ms") {
         *duration = json!("duration_ms_val");
     }
-    // JSON object members are unordered, and some of a result's objects (`data`, `matches`)
-    // come out of a per-row hash map. Sort every object's keys before the tie-break below
-    // compares them, so equal scores order the same way in every run.
+    // JSON object members are unordered, so sort every object's keys before the tie-break below
+    // compares them: equal scores then order the same way whatever order the server writes a
+    // result's members in.
     sort_json_keys(&mut json);
     if let Some(matches) = json.get_mut("results").and_then(|m| m.as_array_mut()) {
         // To avoid inconsistent snapshots when scores are equal (common when using RRF),
@@ -755,6 +755,65 @@ fn normalize_search_response(mut json: Value) -> String {
     sort_json_keys(&mut json);
 
     serde_json::to_string_pretty(&json).unwrap_or_default()
+}
+
+// JSON object members are unordered, so results with equal scores must come out of the
+// normalizer in the same order whatever order the response lists each `primary_key`'s members in.
+// The ids and questions sort in opposite orders, so a tie-break that reads the members as written
+// gives a different order for a different member order.
+#[test]
+fn normalized_search_tie_order_ignores_primary_key_member_order() {
+    let result = |id: u64, question: &str, id_first: bool| -> String {
+        let primary_key = if id_first {
+            format!(r#"{{"id":{id},"question":"{question}"}}"#)
+        } else {
+            format!(r#"{{"question":"{question}","id":{id}}}"#)
+        };
+        format!(
+            r#"{{"_score":0.5,"dataset":"qs","matches":{{"answer":["a{id}"]}},"primary_key":{primary_key}}}"#
+        )
+    };
+
+    // Every member order for each result, with the results in either order.
+    let mut normalized = std::collections::BTreeSet::new();
+    for first_id_first in [true, false] {
+        for second_id_first in [true, false] {
+            let first = result(821, "a question", first_id_first);
+            let second = result(449, "z question", second_id_first);
+            for results in [format!("{first},{second}"), format!("{second},{first}")] {
+                let response: Value =
+                    serde_json::from_str(&format!(r#"{{"duration_ms":1,"results":[{results}]}}"#))
+                        .expect("response is valid JSON");
+                normalized.insert(normalize_search_response(response));
+            }
+        }
+    }
+
+    assert_eq!(
+        normalized.len(),
+        1,
+        "the tie order depends on the primary_key member order: {normalized:#?}"
+    );
+    let response: Value =
+        serde_json::from_str(normalized.first().expect("one normalized response"))
+            .expect("normalized response is valid JSON");
+    let keys: Vec<(Value, Value)> = response["results"]
+        .as_array()
+        .expect("normalized response has a results array")
+        .iter()
+        .map(|result| {
+            (
+                result["primary_key"]["id"].clone(),
+                result["_score"].clone(),
+            )
+        })
+        .collect();
+    // Ties order by primary key, descending, comparing the key's members by name (`id` first);
+    // each score is written with two decimals.
+    assert_eq!(
+        keys,
+        vec![(json!(821), json!("0.50")), (json!(449), json!("0.50"))]
+    );
 }
 
 pub async fn start_app(app: App) -> Result<Config, anyhow::Error> {
@@ -1277,6 +1336,200 @@ async fn search_writes_a_null_primary_key_component_as_null() -> Result<(), anyh
                     "row {i}: expected {expected} once in {body}"
                 );
             }
+            Ok(())
+        })
+        .await
+}
+
+/// End-to-end regression test for SQL DML (INSERT, UPDATE, DELETE, TRUNCATE)
+/// keeping the Tantivy full-text search index synchronized on a writable
+/// file-mode Cayenne dataset (`access: read_write`, `write_mode: acceleration`).
+///
+/// Covers PK-only, PK+`_score`, `count(*)`, full projection, and `/v1/search`.
+#[tokio::test]
+async fn test_cayenne_file_fts_dml_sync() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(None);
+
+    let dir = tempfile::tempdir()?;
+    let jsonl = dir.path().join("kb.jsonl");
+    let initial_rows = [
+        json!({"kb_id": 1_i64, "title": "Reset password", "answer": "Click forgot password on the sign-in screen to reset your password.", "topic": "account"}),
+        json!({"kb_id": 2_i64, "title": "Search operators", "answer": "Use quotes for phrase search and minus to exclude words from search results.", "topic": "search"}),
+        json!({"kb_id": 3_i64, "title": "Billing invoices", "answer": "Invoices are issued monthly; contact billing for duplicate charges.", "topic": "billing"}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    std::fs::write(&jsonl, initial_rows)?;
+
+    let mut dataset =
+        spicepod::component::dataset::Dataset::new(format!("file://{}", jsonl.display()), "kb");
+    dataset.access = spicepod::component::access::AccessMode::ReadWrite;
+    dataset.columns = vec![
+        spicepod::semantic::Column::new("answer").with_full_text_search(
+            spicepod::semantic::FullTextSearchConfig::enabled().with_row_id("kb_id"),
+        ),
+    ];
+    dataset.acceleration = Some(Acceleration {
+        enabled: true,
+        engine: Some("cayenne".to_string()),
+        mode: Mode::File,
+        primary_key: Some("kb_id".to_string()),
+        write_mode: spicepod::acceleration::WriteMode::Acceleration,
+        params: Some(spicepod::param::Params::from_string_map(HashMap::from([
+            (
+                "cayenne_file_path".to_string(),
+                dir.path()
+                    .join("cayenne_data")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+            (
+                "cayenne_metadata_dir".to_string(),
+                dir.path()
+                    .join("cayenne_meta")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+        ]))),
+        ..Acceleration::default()
+    });
+
+    test_request_context()
+        .scope(async {
+            let app = AppBuilder::new("cayenne_file_fts_dml_sync")
+                .with_dataset(dataset)
+                .build();
+            let api_config = start_app(app).await?;
+            let base_url = format!("http://{}", api_config.http_bind_address);
+
+            let sql_headers = || {
+                let mut h = HeaderMap::new();
+                h.insert(ACCEPT, HeaderValue::from_static("application/json"));
+                h.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+                h
+            };
+            let json_headers = || {
+                let mut h = HeaderMap::new();
+                h.insert(ACCEPT, HeaderValue::from_static("application/json"));
+                h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                h
+            };
+
+            let run_sql = |query: &str| {
+                let url = format!("{base_url}/v1/sql");
+                let body = query.to_string();
+                let headers = sql_headers();
+                async move {
+                    let resp = http_post(&url, &body, headers).await?;
+                    serde_json::from_str::<Value>(&resp)
+                        .with_context(|| format!("invalid JSON for SQL '{body}': {resp}"))
+                }
+            };
+            let run_search = |text: &str| {
+                let url = format!("{base_url}/v1/search");
+                let body = json!({"text": text, "datasets": ["kb"]}).to_string();
+                let headers = json_headers();
+                let text = text.to_string();
+                async move {
+                    let resp = http_post(&url, &body, headers).await?;
+                    serde_json::from_str::<Value>(&resp)
+                        .with_context(|| format!("invalid JSON for /v1/search '{text}': {resp}"))
+                }
+            };
+
+            // Initial search hits row 1 for 'password'.
+            let before = run_sql("SELECT kb_id FROM text_search(kb, 'password', answer)").await?;
+            assert_eq!(before, json!([{"kb_id": 1}]));
+
+            // INSERT, UPDATE, DELETE on the writable Cayenne table.
+            run_sql(
+                "INSERT INTO kb (kb_id, title, answer, topic) VALUES (4, 'Rotate API keys', 'Rotate the spicekey quarterly from the portal.', 'security')",
+            )
+            .await?;
+            run_sql(
+                "UPDATE kb SET answer = 'Invoices are issued monthly; chargedback items are refunded within five days.' WHERE kb_id = 3",
+            )
+            .await?;
+            run_sql("DELETE FROM kb WHERE kb_id = 1").await?;
+
+            // Deleted row 1 ('password') must not ghost-match in any projection or /v1/search.
+            assert_eq!(
+                run_sql("SELECT kb_id FROM text_search(kb, 'password', answer)").await?,
+                json!([])
+            );
+            assert_eq!(
+                run_sql("SELECT kb_id, _score FROM text_search(kb, 'password', answer)").await?,
+                json!([])
+            );
+            assert_eq!(
+                run_sql("SELECT count(*) AS c FROM text_search(kb, 'password', answer)").await?,
+                json!([{"c": 0}])
+            );
+            assert_eq!(
+                run_sql("SELECT kb_id, answer FROM text_search(kb, 'password', answer)").await?,
+                json!([])
+            );
+            assert_eq!(
+                run_search("password").await?["results"].as_array().map(Vec::len),
+                Some(0)
+            );
+
+            // Updated row 3: old term 'duplicate' gone; new term 'chargedback' searchable.
+            assert_eq!(
+                run_sql("SELECT kb_id FROM text_search(kb, 'duplicate', answer)").await?,
+                json!([])
+            );
+            assert_eq!(
+                run_sql("SELECT kb_id, answer FROM text_search(kb, 'duplicate', answer)").await?,
+                json!([])
+            );
+            assert_eq!(
+                run_sql("SELECT kb_id FROM text_search(kb, 'chargedback', answer)").await?,
+                json!([{"kb_id": 3}])
+            );
+            assert_eq!(
+                run_sql("SELECT kb_id, answer FROM text_search(kb, 'chargedback', answer)").await?,
+                json!([{"kb_id": 3, "answer": "Invoices are issued monthly; chargedback items are refunded within five days."}])
+            );
+            assert_eq!(
+                run_search("chargedback").await?["results"].as_array().map(Vec::len),
+                Some(1)
+            );
+
+            // Inserted row 4 ('spicekey') immediately searchable across SQL and /v1/search.
+            assert_eq!(
+                run_sql("SELECT kb_id FROM text_search(kb, 'spicekey', answer)").await?,
+                json!([{"kb_id": 4}])
+            );
+            assert_eq!(
+                run_sql("SELECT kb_id, answer FROM text_search(kb, 'spicekey', answer)").await?,
+                json!([{"kb_id": 4, "answer": "Rotate the spicekey quarterly from the portal."}])
+            );
+            assert_eq!(
+                run_search("spicekey").await?["results"].as_array().map(Vec::len),
+                Some(1)
+            );
+
+            // Updating the primary key removes the old PK from FTS and indexes the new PK.
+            run_sql("UPDATE kb SET kb_id = 40 WHERE kb_id = 4").await?;
+            assert_eq!(
+                run_sql("SELECT kb_id FROM text_search(kb, 'spicekey', answer)").await?,
+                json!([{"kb_id": 40}])
+            );
+
+            // Unfiltered DELETE clears the FTS index immediately.
+            run_sql("DELETE FROM kb").await?;
+            assert_eq!(
+                run_sql("SELECT kb_id FROM text_search(kb, 'spicekey', answer)").await?,
+                json!([])
+            );
+            assert_eq!(
+                run_sql("SELECT count(*) AS c FROM text_search(kb, 'chargedback', answer)").await?,
+                json!([{"c": 0}])
+            );
+
             Ok(())
         })
         .await

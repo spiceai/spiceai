@@ -187,9 +187,7 @@ pub(crate) fn build_sink(
     on_delivery_error: OnDeliveryError,
     params: Option<&spicepod::param::Params>,
 ) -> runtime_drasi::Result<Arc<DrasiSink>> {
-    let params = params
-        .map(spicepod::param::Params::as_string_map)
-        .unwrap_or_default();
+    let params = params.map_or_default(spicepod::param::Params::as_string_map);
 
     let transport = match transport {
         DrasiTransportSpec::Http => TransportConfig::Http {

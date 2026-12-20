@@ -66,6 +66,9 @@ const CAYENNE_SEGMENT_CACHE_MB_PARAM: &str = "cayenne_segment_cache_mb";
 /// The size in MiB of the Cayenne warm tier for data in an `s3://`
 /// `runtime.state.location`; read by the Cayenne accelerator.
 const CAYENNE_WARM_TIER_MB_PARAM: &str = "cayenne_warm_tier_mb";
+/// Expert tuning: the size in MiB of the Cayenne warm tier's files; read by the
+/// Cayenne accelerator.
+const CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM: &str = "cayenne_warm_tier_blocks_file_size_mb";
 /// The directory the Cayenne warm tier keeps its files in; read by the
 /// Cayenne accelerator.
 const CAYENNE_WARM_TIER_PATH_PARAM: &str = "cayenne_warm_tier_path";
@@ -111,6 +114,7 @@ const KNOWN_CAYENNE_RUNTIME_PARAMS: &[&str] = &[
     CAYENNE_VNEXT_PARAM,
     CAYENNE_SEGMENT_CACHE_MB_PARAM,
     CAYENNE_WARM_TIER_MB_PARAM,
+    CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM,
     CAYENNE_WARM_TIER_PATH_PARAM,
     CAYENNE_SORT_MERGE_MIN_ROWS_PARAM,
     CAYENNE_SORT_MERGE_MEMORY_POOL_FRACTION_PARAM,
@@ -476,6 +480,9 @@ impl RuntimeBuilder {
                 runtime_params: &spicepod_rt.params,
                 state: spicepod_rt.state.as_ref(),
                 cluster_role: role.cluster_role().as_ref(),
+                scan_cache_budget_bytes: scan_cache_budget_bytes(
+                    crate::resource_monitor::get_total_memory(),
+                ),
             });
         }
         let cayenne_filter_propagation = parse_cayenne_filter_propagation(&spicepod_rt.params);
@@ -833,6 +840,10 @@ impl RuntimeBuilder {
             http_api: self.http_api,
             snapshot_sources: Arc::default(),
             state_location_check: state_location_check.clone(),
+            cayenne_vnext: spicepod_rt
+                .params
+                .get(CAYENNE_VNEXT_PARAM)
+                .is_some_and(|value| value == "enabled"),
         };
 
         if let (Some(state), Some(check)) = (spicepod_rt.state.clone(), state_location_check) {
@@ -1120,6 +1131,23 @@ fn install_segment_cache(configured_mb: Option<usize>, cayenne_configured: bool)
     }
 }
 
+/// Bytes the process-wide Cayenne scan caches (predicate positions and per-file
+/// aggregate states) may hold together: 1/40 of `total_memory` (1.2 GiB on a
+/// 48 GiB host), clamped to [192 MiB, 2 GiB]. At the floor the per-file
+/// aggregate cache, which takes a third, still holds 64 MiB; the ceiling is the
+/// segment cache's. Like the segment cache, the budget is counted in
+/// `estimate_cayenne_reservation_bytes`.
+fn scan_cache_budget_bytes(total_memory: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const FLOOR_MIB: u64 = 192;
+    const CEIL_MIB: u64 = 2048;
+    const HOST_FRACTION: u64 = 40;
+
+    (total_memory / HOST_FRACTION / MIB)
+        .clamp(FLOOR_MIB, CEIL_MIB)
+        .saturating_mul(MIB)
+}
+
 fn log_applied_cayenne_param<V: std::fmt::Display>(key: &str, value: Option<V>) {
     if let Some(value) = value {
         tracing::info!("Cayenne runtime tunable applied: runtime.params.{key}={value}");
@@ -1248,13 +1276,19 @@ pub fn streams_cdc_changes(app: Option<&Arc<app::App>>) -> bool {
     })
 }
 
-/// Whether any dataset in `app` ingests OpenTelemetry logs (`otlp_logs: all`).
+/// Whether any dataset in `app` ingests OpenTelemetry logs or traces (`from: otlp:logs` or
+/// `from: otlp:traces`): many small concurrent appends, whose writes must keep running
+/// promptly while analytical queries take the CPU they leave.
 #[must_use]
-pub fn ingests_otlp_logs(app: Option<&Arc<app::App>>) -> bool {
+pub fn ingests_otlp_records(app: Option<&Arc<app::App>>) -> bool {
+    use crate::otlp_datasets::{OtlpSignal, dataset_signal};
     app.is_some_and(|app| {
-        app.datasets
-            .iter()
-            .any(crate::opentelemetry_logs::is_logs_dataset)
+        app.datasets.iter().any(|dataset| {
+            matches!(
+                dataset_signal(dataset),
+                Some(OtlpSignal::Logs | OtlpSignal::Traces)
+            )
+        })
     })
 }
 
@@ -1536,6 +1570,9 @@ pub(crate) fn cayenne_write_profile(
 ///   per-acceleration fold, at whatever capacity was installed — so adding a table
 ///   divides that pool rather than reserving another cache. Its presence in this
 ///   estimate is gated on the pod having something to read through it at all.
+/// * The **scan caches** (predicate positions and per-file aggregate states) are
+///   process-wide too, and counted once beside the segment cache at
+///   [`scan_cache_budget_bytes`], under the same gate.
 /// * The **PK keyset and CDC coalesce buffer** are write-path state that only a
 ///   table on the in-memory CDC tier (the small-write profile) populates, so they
 ///   are counted only for those.
@@ -1599,8 +1636,7 @@ fn estimate_cayenne_reservation_bytes(
         let params = accel
             .params
             .as_ref()
-            .map(spicepod::param::Params::as_string_map)
-            .unwrap_or_default();
+            .map_or_default(spicepod::param::Params::as_string_map);
         // Inline-admission state: the bounded Arrow buffer a write is admitted
         // through, plus the Arrow IPC entry it serializes into. Byte-valued
         // params, so no MB conversion; the accelerator's key lists (with the
@@ -1661,12 +1697,13 @@ fn estimate_cayenne_reservation_bytes(
         total = total.saturating_add(keyset).saturating_add(coalesce);
     }
 
-    // Scan-path cache: one process-wide cache shared by every table, so it is
-    // counted once rather than per acceleration — and only when something exists
-    // to use it, since reserving against the query pool for a cache no table can
-    // read would shrink every other query's budget for nothing. Reading the
-    // installed capacity rather than recomputing the budget also reports zero
-    // when caching is switched off.
+    // Scan-path caches: the segment cache and the scan caches are process-wide,
+    // shared by every table, so they are counted once rather than per
+    // acceleration — and only when something exists to use them, since reserving
+    // against the query pool for a cache no table can read would shrink every
+    // other query's budget for nothing. Reading the segment cache's installed
+    // capacity rather than recomputing its budget also reports zero when it is
+    // switched off.
     //
     // Catalogs count as much as datasets here: a `from: cayenne` catalog builds
     // its tables through `CayenneTableProviderBuilder` and `CayenneContext`, which
@@ -1674,7 +1711,8 @@ fn estimate_cayenne_reservation_bytes(
     // full query pool while the cache filled beside it.
     if has_cayenne_acceleration || reads_from_cayenne_catalog(app) {
         total = total
-            .saturating_add(vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0));
+            .saturating_add(vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0))
+            .saturating_add(scan_cache_budget_bytes(total_memory));
     }
     total
 }
@@ -2049,17 +2087,31 @@ mod test {
     }
 
     /// Asserts the reservation for `app` is `write_path` plus the process-wide
-    /// segment cache. That cache is installed at most once per process, so the
-    /// estimate, which reads it between the two reads here, matches one of them.
+    /// scan caches and segment cache. The segment cache is installed at most once
+    /// per process, so the estimate, which reads it between the two reads here,
+    /// matches one of them.
     fn assert_cayenne_reservation(app: &Arc<app::App>, write_path: u64) {
+        let scan_caches = scan_cache_budget_bytes(crate::resource_monitor::get_total_memory());
         let cache_before = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
         let estimate = estimate_cayenne_reservation_bytes(Some(app), &HashMap::new());
         let cache_after = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
+        let expected = write_path + scan_caches;
         assert!(
-            estimate == write_path + cache_before || estimate == write_path + cache_after,
-            "expected {write_path} bytes of write-path state plus the segment cache \
-             ({cache_before} or {cache_after} bytes), got {estimate}"
+            estimate == expected + cache_before || estimate == expected + cache_after,
+            "expected {write_path} bytes of write-path state, {scan_caches} of scan caches \
+             and the segment cache ({cache_before} or {cache_after} bytes), got {estimate}"
         );
+    }
+
+    /// Small hosts hold 192 MiB of scan caches, 64 MiB of it per-file aggregate
+    /// states, and large hosts stop at the segment cache's 2 GiB ceiling.
+    #[test]
+    fn scan_cache_budget_is_clamped() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        assert_eq!(scan_cache_budget_bytes(2 * GIB), 192 * MIB);
+        assert_eq!(scan_cache_budget_bytes(48 * GIB), 48 * GIB / 40 / MIB * MIB);
+        assert_eq!(scan_cache_budget_bytes(1024 * GIB), 2 * GIB);
     }
 
     /// A catalog-only pod hosts Cayenne tables with no dataset acceleration block,
@@ -2483,34 +2535,39 @@ mod test {
     }
 
     #[test]
-    fn ingests_otlp_logs_detects_logs_datasets() {
+    fn ingests_otlp_records_detects_logs_and_traces_datasets() {
         use spicepod::param::Params;
 
-        assert!(!ingests_otlp_logs(None));
-        assert!(!ingests_otlp_logs(Some(&cayenne_test_app(vec![], vec![]))));
-
-        let plain = cayenne_test_dataset_from(
-            "sink:otel_logs",
-            "otel_logs",
-            cayenne_test_accel("cayenne", true),
-        );
-        assert!(!ingests_otlp_logs(Some(&cayenne_test_app(
-            vec![plain],
+        assert!(!ingests_otlp_records(None));
+        assert!(!ingests_otlp_records(Some(&cayenne_test_app(
+            vec![],
             vec![]
         ))));
 
-        let mut logs_ds = cayenne_test_dataset_from(
-            "sink:otel_logs",
-            "otel_logs",
-            cayenne_test_accel("cayenne", true),
-        );
-        logs_ds.params = Some(Params::from_string_map(std::collections::HashMap::from([
+        let dataset = |from: &str| {
+            cayenne_test_dataset_from(from, "otel", cayenne_test_accel("cayenne", true))
+        };
+        for from in ["sink:otel_logs", "otlp:metrics", "otlp:spans"] {
+            assert!(
+                !ingests_otlp_records(Some(&cayenne_test_app(vec![dataset(from)], vec![]))),
+                "{from}"
+            );
+        }
+        // The retired param fails the dataset's load, so the dataset ingests nothing.
+        let mut retired = dataset("sink:otel_logs");
+        retired.params = Some(Params::from_string_map(std::collections::HashMap::from([
             ("otlp_logs".to_string(), "all".to_string()),
         ])));
-        assert!(ingests_otlp_logs(Some(&cayenne_test_app(
-            vec![logs_ds],
+        assert!(!ingests_otlp_records(Some(&cayenne_test_app(
+            vec![retired],
             vec![]
         ))));
+        for from in ["otlp:logs", "otlp:traces"] {
+            assert!(
+                ingests_otlp_records(Some(&cayenne_test_app(vec![dataset(from)], vec![]))),
+                "{from}"
+            );
+        }
     }
 
     /// One accelerated dataset for [`cayenne_budget_app`], as
