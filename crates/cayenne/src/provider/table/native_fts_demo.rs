@@ -335,7 +335,7 @@ impl NativeTextQuery {
             })
             .collect();
         // (file, physical row, score) per hit, in output order.
-        let hits: Vec<(String, u64, Option<f32>)> = match self.query {
+        let hits: Vec<Hit> = match self.query {
             LocalTextQuery::Search { .. } => {
                 let total_field_bytes = live_field_bytes(store.as_ref(), &runs, &visibility).await?;
                 let mut request = self.query.request(&self.text, &self.column);
@@ -353,7 +353,7 @@ impl NativeTextQuery {
                 .await
                 .map_err(external)?
                 .into_iter()
-                .map(|hit| (hit.file, hit.row, Some(hit.score)))
+                .map(|hit| (Arc::from(hit.file), hit.row, Some(hit.score)))
                 .collect()
             }
             LocalTextQuery::Match => {
@@ -460,7 +460,7 @@ impl NativeTextQuery {
         state: &dyn Session,
         store: &Arc<dyn ObjectStore>,
         live: &BTreeMap<String, LiveFile>,
-        hits: Vec<(String, u64, Option<f32>)>,
+        hits: Vec<Hit>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<FilteredHits> {
@@ -492,17 +492,17 @@ impl NativeTextQuery {
         };
 
         // Hits are in file and row order: one read per file, of the filter columns only.
-        let mut groups: Vec<(String, Vec<u64>)> = Vec::new();
+        let mut groups: Vec<(Arc<str>, Vec<u64>)> = Vec::new();
         for (file, row, _) in &hits {
             match groups.last_mut() {
                 Some((name, rows)) if name == file => rows.push(*row),
-                _ => groups.push((file.clone(), vec![*row])),
+                _ => groups.push((Arc::clone(file), vec![*row])),
             }
         }
         let mut reads = Vec::with_capacity(groups.len());
         for (name, rows) in groups {
             let location = live
-                .get(&name)
+                .get(&*name)
                 .ok_or_else(|| invalid("Native text hit names a file the scan does not read"))?
                 .location
                 .clone();
@@ -529,7 +529,7 @@ impl NativeTextQuery {
                         rows.into_iter()
                             .zip(mask.iter())
                             .filter(|(_, keep)| keep.unwrap_or(false))
-                            .map(|(row, _)| (name.clone(), row, None))
+                            .map(|(row, _)| (Arc::clone(&name), row, None))
                             .collect(),
                     )
                 }
@@ -552,7 +552,7 @@ impl NativeTextQuery {
         &self,
         store: &Arc<dyn ObjectStore>,
         live: &BTreeMap<String, LiveFile>,
-        hits: &[(String, u64, Option<f32>)],
+        hits: &[Hit],
         projection: Option<&Vec<usize>>,
     ) -> Result<Vec<RecordBatch>> {
         let table_fields = self.table.table_schema().fields().clone();
@@ -603,7 +603,7 @@ impl NativeTextQuery {
         // Each file's hit rows, ascending and unique.
         let mut by_file: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
         for (file, row, _) in hits {
-            by_file.entry(file.as_str()).or_default().push(*row);
+            by_file.entry(&**file).or_default().push(*row);
         }
         for rows in by_file.values_mut() {
             rows.sort_unstable();
@@ -665,8 +665,8 @@ impl NativeTextQuery {
                 let sources: Vec<&RecordBatch> = files.iter().map(|(_, batch)| batch).collect();
                 let mut order = Vec::with_capacity(hits.len());
                 for (file, row, _) in hits {
-                    let source = index_of[file.as_str()];
-                    let position = by_file[file.as_str()]
+                    let source = index_of[&**file];
+                    let position = by_file[&**file]
                         .binary_search(row)
                         .map_err(|_| invalid("Native text hydration lost a row"))?;
                     order.push((source, position));
@@ -685,12 +685,16 @@ impl NativeTextQuery {
     }
 }
 
+/// One hit: the table-relative data file (shared by the file's hits), the physical row, and the
+/// BM25 score for `text_search`.
+type Hit = (Arc<str>, u64, Option<f32>);
+
 /// `text_match` hits after [`NativeTextQuery::filter_hits`].
 enum FilteredHits {
     /// Exactly the hits whose rows pass the filters.
-    Exact(Vec<(String, u64, Option<f32>)>),
+    Exact(Vec<Hit>),
     /// The filters could not be evaluated here; every hit is kept.
-    Unfiltered(Vec<(String, u64, Option<f32>)>),
+    Unfiltered(Vec<Hit>),
 }
 
 /// How key tombstones apply to one snapshot's rows: whether a later insert

@@ -17,6 +17,8 @@ limitations under the License.
 //! Unscored matching for `text_match`: the rows of each live file that match
 //! a query, read file by file.
 
+use std::sync::Arc;
+
 use object_store::ObjectStore;
 use tantivy::tokenizer::TextAnalyzer;
 
@@ -69,8 +71,8 @@ fn match_bits(expr: &plan::Expr, file: &FilePostings<'_>) -> Option<RowBits> {
 /// A row that matches a query: its table-relative file and physical row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchedRow {
-    /// Table-relative data file path.
-    pub file: String,
+    /// Table-relative data file path, shared by every match in the file.
+    pub file: Arc<str>,
     /// Physical row number in the file.
     pub row: u64,
 }
@@ -115,13 +117,14 @@ pub async fn matches(
     // reads overlap. Results stay in file order.
     for chunk in files.chunks(READ_CONCURRENCY) {
         let per_file = chunk.iter().map(|(name, file)| async move {
+            let name: Arc<str> = Arc::from(name.as_str());
             // A query without phrases matches by set operations on its posting lists.
             if let Some(bits) = match_bits(&plan.expr, file) {
                 tokio::task::consume_budget().await;
                 return Ok::<_, Error>(
                     bits.rows()
                         .map(|row| MatchedRow {
-                            file: (*name).clone(),
+                            file: Arc::clone(&name),
                             row,
                         })
                         .collect(),
@@ -136,7 +139,7 @@ pub async fn matches(
                 }
                 for hit in find_candidates(file, plan, &batch).await? {
                     matched.push(MatchedRow {
-                        file: (*name).clone(),
+                        file: Arc::clone(&name),
                         row: hit.row,
                     });
                 }

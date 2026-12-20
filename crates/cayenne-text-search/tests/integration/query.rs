@@ -213,7 +213,7 @@ async fn query_matches_snapshot() {
                 .await
                 .expect("match query");
             let rows: Vec<(&str, u64)> =
-                rows.iter().map(|row| (row.file.as_str(), row.row)).collect();
+                rows.iter().map(|row| (&*row.file, row.row)).collect();
             assert_eq!(rows, addresses(&hits), "{query:?}, cached header: {cached}");
         }
         writeln!(matches_by_query, "{query:?} => {:?}", addresses(&hits))
