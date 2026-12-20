@@ -19,8 +19,14 @@ limitations under the License.
 //! `node_rank` and `nodes` params, which cluster mode refuses.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use runtime_proto::PlaceModel;
+use llms::chat::{Chat, TokenLimits};
+use runtime_cluster::RankZero;
+use runtime_proto::{HeldModel, HeldModelState, PlaceModel};
+
+use crate::status::ComponentStatus;
 
 /// Where the scheduler placed a model on this executor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,11 +102,37 @@ pub enum Taken {
     Stale,
 }
 
-/// The placements this executor took, by model name, and those it has yet to apply.
+/// Whether a cluster executor loads a model that the scheduler places (a local GGUF model),
+/// given its `placement` on this executor: only once the scheduler placed it here, alone or as
+/// one rank of several. Until then, and once the scheduler takes it off, it does not load.
+#[must_use]
+pub fn loads_here(placement: Option<&ModelPlacement>) -> bool {
+    placement.is_some_and(ModelPlacement::is_placed)
+}
+
+/// The placements this executor took, by model name, those it has yet to apply, and the models
+/// it serves as rank 0 to the schedulers that forward their requests.
 #[derive(Debug, Default)]
 pub struct ModelPlacements {
     taken: parking_lot::RwLock<HashMap<String, ModelPlacement>>,
     applying: parking_lot::Mutex<Applying>,
+    served: ServedModels,
+    /// The version of the last report of the models this executor holds.
+    held_version: AtomicU64,
+    /// Held while a report is built and sent, so a report never carries an older state than the
+    /// one before it.
+    reporting: tokio::sync::Mutex<()>,
+}
+
+/// Each model this executor loaded as rank 0 of its placement, without the runtime tools and
+/// request defaults that the forwarding scheduler applies.
+#[derive(Default)]
+struct ServedModels(parking_lot::RwLock<HashMap<String, Arc<dyn Chat>>>);
+
+impl std::fmt::Debug for ServedModels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.read().keys()).finish()
+    }
 }
 
 /// The sequences of the placements in progress, each with how many there are (one round sends
@@ -135,6 +167,111 @@ impl ModelPlacements {
     #[must_use]
     pub fn get(&self, model: &str) -> Option<ModelPlacement> {
         self.taken.read().get(model).cloned()
+    }
+
+    /// Every model placed on this executor now, with its placement, by name.
+    #[must_use]
+    pub fn placed(&self) -> BTreeMap<String, ModelPlacement> {
+        self.taken
+            .read()
+            .iter()
+            .filter(|(_, placement)| placement.is_placed())
+            .map(|(model, placement)| (model.clone(), placement.clone()))
+            .collect()
+    }
+
+    /// Serves `chat` as `model` to the schedulers that forward its requests here.
+    pub fn serve(&self, model: &str, chat: Arc<dyn Chat>) {
+        self.served.0.write().insert(model.to_string(), chat);
+    }
+
+    /// Stops serving `model` to the schedulers.
+    pub fn stop_serving(&self, model: &str) {
+        self.served.0.write().remove(model);
+    }
+
+    /// The model this executor serves as `model` to the schedulers, if it loaded it as rank 0.
+    #[must_use]
+    pub fn served(&self, model: &str) -> Option<Arc<dyn Chat>> {
+        self.served.0.read().get(model).cloned()
+    }
+
+    /// The version of the next report of the models this executor holds: greater than every one
+    /// before.
+    pub fn next_held_version(&self) -> u64 {
+        self.held_version.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Held while a report of the models this executor holds is built and sent.
+    pub async fn reporting(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.reporting.lock().await
+    }
+}
+
+/// What this executor reports of `model`, placed here by `placement`, by its `status` (`None`
+/// before the app that names it loads): ready, failed with the error it gave, or else loading.
+/// A model placed here that is not loaded yet loads soon. `limits` are those of the model
+/// this executor serves as rank 0.
+#[must_use]
+pub fn held_model(
+    model: &str,
+    placement: &ModelPlacement,
+    status: Option<&ComponentStatus>,
+    limits: Option<TokenLimits>,
+) -> HeldModel {
+    let (state, error) = match status {
+        Some(ComponentStatus::Ready) => (HeldModelState::Ready, String::new()),
+        Some(ComponentStatus::Error(message)) => (
+            HeldModelState::Error,
+            message
+                .clone()
+                .unwrap_or_else(|| "The model failed to load.".to_string()),
+        ),
+        _ => (HeldModelState::Loading, String::new()),
+    };
+    let mut held = HeldModel {
+        model: model.to_string(),
+        sequence: placement.sequence,
+        rank: u32::try_from(placement.rank).unwrap_or(u32::MAX),
+        ranks: placement.ranks.clone(),
+        error,
+        context_window: limits.and_then(|limits| limits.context_window),
+        max_output_tokens: limits.and_then(|limits| limits.max_output_tokens),
+        ..HeldModel::default()
+    };
+    held.set_state(state);
+    held
+}
+
+/// The status, on a scheduler, of a model it forwards to its rank 0: the state that executor
+/// reports, or the reason the placer could not place it (`unplaced`).
+#[must_use]
+pub fn forwarded_status(
+    model: &str,
+    rank_zero: Option<&RankZero>,
+    unplaced: Option<String>,
+) -> ComponentStatus {
+    let Some(rank_zero) = rank_zero else {
+        return unplaced.map_or(
+            ComponentStatus::Initializing,
+            ComponentStatus::error_with_message,
+        );
+    };
+    match rank_zero.held.state() {
+        HeldModelState::Ready => ComponentStatus::Ready,
+        HeldModelState::Error => ComponentStatus::error_with_message(format!(
+            "Model '{model}' failed to load on executor '{}': {}",
+            rank_zero.executor, rank_zero.held.error
+        )),
+        HeldModelState::Loading | HeldModelState::Unspecified => ComponentStatus::Initializing,
+    }
+}
+
+impl ModelPlacements {
+    /// The token limits of each model this executor serves, for its report.
+    pub(crate) async fn served_limits(&self, model: &str) -> Option<TokenLimits> {
+        let chat = self.served(model)?;
+        Some(chat.token_limits().await)
     }
 
     /// Records that a placement sent with `sequence` is being applied. Each call is ended by
@@ -174,7 +311,14 @@ impl ModelPlacements {
 mod tests {
     use runtime_proto::PlaceModel;
 
-    use super::{ModelPlacement, ModelPlacements, Taken};
+    use std::collections::BTreeMap;
+
+    use llms::chat::TokenLimits;
+    use runtime_cluster::RankZero;
+    use runtime_proto::{HeldModel, HeldModelState};
+
+    use super::{ModelPlacement, ModelPlacements, Taken, forwarded_status, held_model, loads_here};
+    use crate::status::ComponentStatus;
 
     fn placement(rank: usize, ranks: &[&str], sequence: u64) -> ModelPlacement {
         ModelPlacement {
@@ -232,6 +376,128 @@ mod tests {
         );
         assert_eq!(placements.get("glm"), Some(placement(0, &["a", "c"], 4)));
         assert_eq!(placements.get("qwen"), None);
+    }
+
+    #[test]
+    fn an_executor_loads_a_placed_model_only_where_the_scheduler_placed_it() {
+        assert!(!loads_here(None), "not placed yet");
+        assert!(
+            !loads_here(Some(&placement(0, &[], 4))),
+            "taken off this executor"
+        );
+        assert!(
+            loads_here(Some(&placement(0, &["a"], 4))),
+            "placed here alone"
+        );
+        assert!(
+            loads_here(Some(&placement(1, &["a", "b"], 4))),
+            "one rank of several"
+        );
+    }
+
+    #[test]
+    fn an_executor_reports_each_model_placed_on_it_as_ready_failed_or_loading() {
+        let split = placement(1, &["a", "b"], 9);
+        let ready = held_model("glm", &split, Some(&ComponentStatus::Ready), None);
+        assert_eq!(ready.state(), HeldModelState::Ready);
+        assert_eq!((ready.sequence, ready.rank), (9, 1));
+        assert_eq!(ready.ranks, ["a", "b"]);
+
+        let failed = held_model(
+            "glm",
+            &split,
+            Some(&ComponentStatus::error_with_message("out of memory")),
+            None,
+        );
+        assert_eq!(failed.state(), HeldModelState::Error);
+        assert_eq!(failed.error, "out of memory");
+
+        for loading in [
+            None,
+            Some(ComponentStatus::Initializing),
+            Some(ComponentStatus::Refreshing),
+            Some(ComponentStatus::Disabled),
+        ] {
+            assert_eq!(
+                held_model("glm", &split, loading.as_ref(), None).state(),
+                HeldModelState::Loading,
+                "{loading:?}: placed here, so it loads"
+            );
+        }
+
+        let limits = TokenLimits {
+            context_window: Some(40_960),
+            max_output_tokens: None,
+        };
+        let served = held_model(
+            "qwen",
+            &placement(0, &["a"], 3),
+            Some(&ComponentStatus::Ready),
+            Some(limits),
+        );
+        assert_eq!(served.context_window, Some(40_960));
+        assert_eq!(served.max_output_tokens, None);
+    }
+
+    #[test]
+    fn a_forwarded_model_has_the_status_its_rank_0_reports() {
+        let rank_zero = |state, error: &str| {
+            let mut held = HeldModel {
+                model: "qwen".to_string(),
+                error: error.to_string(),
+                ..HeldModel::default()
+            };
+            held.set_state(state);
+            RankZero {
+                executor: "e1".to_string(),
+                held,
+            }
+        };
+        assert_eq!(
+            forwarded_status("qwen", None, None),
+            ComponentStatus::Initializing
+        );
+        assert_eq!(
+            forwarded_status("qwen", None, Some("needs 9 GiB".to_string())),
+            ComponentStatus::error_with_message("needs 9 GiB")
+        );
+        assert_eq!(
+            forwarded_status("qwen", Some(&rank_zero(HeldModelState::Loading, "")), None),
+            ComponentStatus::Initializing
+        );
+        assert_eq!(
+            forwarded_status("qwen", Some(&rank_zero(HeldModelState::Ready, "")), None),
+            ComponentStatus::Ready
+        );
+        assert_eq!(
+            forwarded_status(
+                "qwen",
+                Some(&rank_zero(HeldModelState::Error, "bad file")),
+                None
+            ),
+            ComponentStatus::error_with_message(
+                "Model 'qwen' failed to load on executor 'e1': bad file"
+            )
+        );
+    }
+
+    #[test]
+    fn a_report_of_the_held_models_is_newer_than_every_one_before() {
+        let placements = ModelPlacements::default();
+        let first = placements.next_held_version();
+        assert!(placements.next_held_version() > first);
+    }
+
+    #[test]
+    fn only_the_models_placed_here_now_are_listed() {
+        let placements = ModelPlacements::default();
+        placements.take("glm", placement(1, &["a", "b"], 2));
+        placements.take("qwen", placement(0, &["a"], 2));
+        placements.take("qwen", placement(0, &[], 3));
+        assert_eq!(
+            placements.placed(),
+            BTreeMap::from([("glm".to_string(), placement(1, &["a", "b"], 2))])
+        );
     }
 
     #[test]

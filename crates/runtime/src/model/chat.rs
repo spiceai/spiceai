@@ -137,14 +137,19 @@ pub async fn try_to_chat_model(
         cluster: rt.df.cluster_config.effective_role().is_some(),
         placement: rt.model_placement(&component.name),
     };
-    let model = construct_model(
-        component,
-        params,
-        &secrets,
-        rt.token_provider_registry(),
-        &topology,
-    )
-    .await?;
+    let model = match forwarded_chat(&rt, &component.name) {
+        Some(forwarded) => forwarded,
+        None => {
+            construct_model(
+                component,
+                params,
+                &secrets,
+                rt.token_provider_registry(),
+                &topology,
+            )
+            .await?
+        }
+    };
 
     // Handle tool usage
     let spice_tool_opt: Option<SpiceToolsOptions> = extract_secret!(params, "tools")
@@ -202,6 +207,25 @@ pub async fn try_to_chat_model(
         tools,
         tool_recursion_limit: spice_recursion_limit.unwrap_or(DEFAULT_SPICE_TOOL_RECURSION_LIMIT),
     })
+}
+
+/// On a cluster scheduler, the model that forwards each request for `name` to the executor that
+/// holds it as rank 0, when the scheduler forwards it: the scheduler never loads the weights of a
+/// model it places on the executors.
+#[cfg(feature = "models")]
+fn forwarded_chat(rt: &Runtime, name: &str) -> Option<Arc<dyn Chat>> {
+    if !rt.forwards_model(name) {
+        return None;
+    }
+    let registry = rt.scheduler_executor_registry()?;
+    Some(Arc::new(crate::cluster::model_forward::ForwardedChat::new(
+        name, registry,
+    )))
+}
+
+#[cfg(not(feature = "models"))]
+fn forwarded_chat(_rt: &Runtime, _name: &str) -> Option<Arc<dyn Chat>> {
+    None
 }
 
 /// The request defaults that `component`'s params set, such as `temperature` or `tool_choice`.
@@ -525,6 +549,75 @@ async fn google(
     Ok(Arc::new(Google::from_client(client, model_id)) as Arc<dyn Chat>)
 }
 
+/// The GGUF weight files of a `file:` model, as its Spicepod names them.
+#[cfg(feature = "models")]
+fn gguf_weight_paths(component: &Model) -> Vec<String> {
+    component
+        .find_all_file_path(ModelFileType::Weights)
+        .into_iter()
+        .filter(|path| {
+            std::path::Path::new(path)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+        })
+        .collect()
+}
+
+/// Whether the cluster scheduler places `component` on the executors: a model that loads GGUF
+/// weights locally, the models [`local_gguf_bytes`] sizes. A `file:` model is told by its file
+/// names, without reading the files; a Hugging Face model by the Hub's listing. A local model
+/// that sets the multi-node params is refused first, as its load would refuse it.
+///
+/// # Errors
+///
+/// Returns an error if the params do not parse, set the multi-node params, or the Hub cannot be
+/// read.
+#[cfg(feature = "models")]
+pub(crate) async fn placed_on_executors(
+    component: &Model,
+    params: &HashMap<String, SecretString>,
+    secrets: &Arc<RwLock<Secrets>>,
+) -> Result<bool, LlmError> {
+    match component.get_source() {
+        Some(ModelSource::File) => {
+            let p = typed_params::<FileModelParams>(component, params, ModelSource::File, secrets)
+                .await?;
+            refuse_static_ranks(
+                &component.name,
+                p.distributed_backend,
+                DistributedParams {
+                    node_rank: p.node_rank.as_deref(),
+                    nodes: p.nodes.as_deref(),
+                    head_url: p.head_url.as_deref(),
+                },
+            )?;
+            Ok(!gguf_weight_paths(component).is_empty())
+        }
+        Some(ModelSource::HuggingFace) => {
+            let p = typed_params::<HuggingFaceModelParams>(
+                component,
+                params,
+                ModelSource::HuggingFace,
+                secrets,
+            )
+            .await?;
+            refuse_static_ranks(
+                &component.name,
+                p.distributed_backend,
+                DistributedParams {
+                    node_rank: p.node_rank.as_deref(),
+                    nodes: p.nodes.as_deref(),
+                    head_url: p.head_url.as_deref(),
+                },
+            )?;
+            local_gguf_bytes(component, params, secrets)
+                .await
+                .map(|bytes| bytes.is_some())
+        }
+        _ => Ok(false),
+    }
+}
+
 /// The bytes the GGUF weights of `component` take, for the cluster scheduler to place it on the
 /// executors' GPUs: `None` for a model that loads no GGUF weights on the executors, such as a
 /// hosted model or one mistral.rs loads from safetensors. A Hugging Face model is sized from
@@ -574,15 +667,7 @@ pub(crate) async fn local_gguf_bytes(
             Ok((!resolved.gguf.is_empty()).then_some(resolved.bytes))
         }
         Some(ModelSource::File) => {
-            let gguf: Vec<String> = component
-                .find_all_file_path(ModelFileType::Weights)
-                .into_iter()
-                .filter(|path| {
-                    std::path::Path::new(path)
-                        .extension()
-                        .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
-                })
-                .collect();
+            let gguf = gguf_weight_paths(component);
             if gguf.is_empty() {
                 return Ok(None);
             }
@@ -703,21 +788,7 @@ fn distributed_config(
             topology.allow_insecure_connections,
         );
     }
-    let set = [
-        ("node_rank", params.node_rank.is_some()),
-        ("nodes", params.nodes.is_some()),
-        ("head_url", params.head_url.is_some()),
-        (
-            "distributed_backend",
-            distributed_backend != DistributedBackendSetting::None,
-        ),
-    ];
-    if let Some((param, _)) = set.into_iter().find(|(_, set)| *set) {
-        return Err(LlmError::ClusterAssignsRanks {
-            model: model.to_string(),
-            param,
-        });
-    }
+    refuse_static_ranks(model, distributed_backend, params)?;
     let Some(placement) = topology
         .placement
         .as_ref()
@@ -739,6 +810,32 @@ fn distributed_config(
             message,
         })?;
     Ok(Some(config))
+}
+
+/// Refuses, in cluster mode, a local model that sets the multi-node params that the scheduler's
+/// placement takes the place of.
+#[cfg(feature = "models")]
+fn refuse_static_ranks(
+    model: &str,
+    distributed_backend: DistributedBackendSetting,
+    params: DistributedParams<'_>,
+) -> Result<(), LlmError> {
+    let set = [
+        ("node_rank", params.node_rank.is_some()),
+        ("nodes", params.nodes.is_some()),
+        ("head_url", params.head_url.is_some()),
+        (
+            "distributed_backend",
+            distributed_backend != DistributedBackendSetting::None,
+        ),
+    ];
+    match set.into_iter().find(|(_, set)| *set) {
+        Some((param, _)) => Err(LlmError::ClusterAssignsRanks {
+            model: model.to_string(),
+            param,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Parse the optional multi-node distributed-inference params (`distributed_backend`,

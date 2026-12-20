@@ -151,6 +151,7 @@ message ExecutorControlMessage {
         ExecutorStatistics executor_statistics = 7;
         FlightEndpoint flight_endpoint = 9;
         GpuInventory gpu_inventory = 10;
+        HeldModels held_models = 11;
     }
     // Per-process id of the executor, set on the first message of a stream. A
     // new value under the same executor_id means the executor restarted.
@@ -317,6 +318,45 @@ message Gpu {
     uint64 total_bytes = 2;
     // Free when the executor listed it.
     uint64 free_bytes = 3;
+}
+
+// The models the scheduler placed on this executor, each with its load state. Sent on every
+// control stream, and again each time a placement or a model's load state changes. Each report
+// lists every placed model, so it replaces the one before. A scheduler that starts again adopts
+// these placements, and every scheduler forwards a model's requests to its rank 0.
+message HeldModels {
+    // Grows with each report of this executor process: a scheduler ignores a report older than
+    // the last it took, as reports can arrive out of order.
+    uint64 version = 1;
+    repeated HeldModel models = 2;
+}
+
+// One model the scheduler placed on this executor.
+message HeldModel {
+    // The model's name in the app.
+    string model = 1;
+    // The `PlaceModel.sequence` of the placement.
+    uint64 sequence = 2;
+    // This executor's rank.
+    uint32 rank = 3;
+    // Where each rank serves its GPUs, in rank order.
+    repeated string ranks = 4;
+    HeldModelState state = 5;
+    // Why the model failed to load, when `state` is `HELD_MODEL_STATE_ERROR`.
+    string error = 6;
+    // The model's token limits, once it is ready, where the engine reports them.
+    optional uint64 context_window = 7;
+    optional uint64 max_output_tokens = 8;
+}
+
+enum HeldModelState {
+    HELD_MODEL_STATE_UNSPECIFIED = 0;
+    // Placed, and loading or waiting to load.
+    HELD_MODEL_STATE_LOADING = 1;
+    // Loaded: rank 0 serves the model's requests.
+    HELD_MODEL_STATE_READY = 2;
+    // The last attempt to load it failed. It is retried.
+    HELD_MODEL_STATE_ERROR = 3;
 }
 
 // Executor shutdown notification sent by executor to scheduler.

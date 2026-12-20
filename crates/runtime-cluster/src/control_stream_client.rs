@@ -312,6 +312,7 @@ fn spawn_control_stream(
                 tokio::spawn(async move {
                     b.replay_flight_endpoint(&address, &replay_tx).await;
                     b.replay_gpu_inventory(&address, &replay_tx).await;
+                    b.replay_held_models(&address, &replay_tx).await;
                     b.replay_partitions_loaded(&address, &replay_tx).await;
                 });
             }

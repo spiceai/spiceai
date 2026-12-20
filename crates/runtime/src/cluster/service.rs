@@ -812,6 +812,14 @@ impl ClusterService for ClusterServiceImpl {
                                                 inventory.clone(),
                                             );
                                         }
+                                        ExecutorMessage::HeldModels(held) => {
+                                            // A change wakes the model placer.
+                                            let _ = executor_registry.record_held_models(
+                                                &executor_id,
+                                                &process_id,
+                                                held.clone(),
+                                            );
+                                        }
                                         ExecutorMessage::Shutdown(_) => {
                                             handle_executor_message(
                                                 &executor_id,
@@ -1259,6 +1267,10 @@ async fn handle_executor_message(
         ExecutorMessage::GpuInventory(_) => {
             // Handled in the stream handler, as the Flight endpoint is.
             tracing::warn!("Unexpected GPUs in handle_executor_message for {executor_id}");
+        }
+        ExecutorMessage::HeldModels(_) => {
+            // Handled in the stream handler, as the GPUs are.
+            tracing::warn!("Unexpected held models in handle_executor_message for {executor_id}");
         }
         ExecutorMessage::PartitionsLoaded(loaded) => {
             handle_partitions_loaded(executor_id, process_id, loaded, datafusion).await;

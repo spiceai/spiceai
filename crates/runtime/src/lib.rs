@@ -1198,6 +1198,42 @@ impl Runtime {
         }
     }
 
+    /// The models the scheduler placed on this executor, shared with the Flight server that
+    /// serves the scheduler's forwarded requests. `None` on a process that is no cluster
+    /// executor.
+    #[cfg(feature = "models")]
+    pub(crate) fn model_placements_handle(
+        &self,
+    ) -> Option<Arc<crate::cluster::model_placement::ModelPlacements>> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Executor {
+                model_placements, ..
+            }) => Some(Arc::clone(model_placements)),
+            _ => None,
+        }
+    }
+
+    /// The executors connected to this scheduler. `None` on a process that is no cluster
+    /// scheduler.
+    pub(crate) fn scheduler_executor_registry(
+        &self,
+    ) -> Option<Arc<runtime_cluster::ExecutorRegistry>> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Scheduler {
+                executor_registry, ..
+            }) => Some(Arc::clone(executor_registry)),
+            _ => None,
+        }
+    }
+
+    /// Whether this scheduler forwards `model` to the executor that holds it as rank 0, in place
+    /// of loading its weights.
+    #[cfg(feature = "models")]
+    #[must_use]
+    pub(crate) fn forwards_model(&self, model: &str) -> bool {
+        self.llm_runtime_stores.forwarded().read().contains(model)
+    }
+
     /// Returns the executor outbound broadcaster used to send
     /// `PartitionsLoaded` and other unsolicited messages back to schedulers.
     /// Only available when this runtime is running as a cluster executor.

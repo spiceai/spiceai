@@ -655,6 +655,8 @@ pub(crate) use runtime_cluster::cluster_state;
 mod composite_flight_service;
 pub mod datafusion;
 mod heartbeat;
+#[cfg(feature = "models")]
+pub(crate) mod model_forward;
 pub mod model_placement;
 #[cfg(feature = "models")]
 mod model_placer;

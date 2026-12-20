@@ -15,22 +15,28 @@ limitations under the License.
 */
 
 //! The scheduler places the app's local GGUF models on the executors' GPUs, and tells each
-//! executor its rank of each model it holds. One scheduler places: the one with the lowest
-//! advertise address, so two schedulers never send competing placements.
+//! executor its rank of each model it holds. In a cluster whose executors have no GPU, it runs
+//! each model on one executor's CPU. One scheduler places: the one with the lowest advertise
+//! address, so two schedulers never send competing placements. A scheduler that starts, or
+//! starts to place, first adopts the placements the executors report holding.
+//!
+//! Every scheduler keeps the status of each model it forwards to the executors in step with the
+//! state its rank 0 reports.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runtime_cluster::ExecutorRegistry;
-use runtime_cluster::placement::{Instruction, NoFit, Placed, replan};
+use runtime_cluster::placement::{Instruction, NoFit, Placed, adopt, replan};
 use runtime_proto::scheduler_control_message::Message;
-use runtime_proto::{PlaceModel, SchedulerControlMessage};
+use runtime_proto::{GpuInventory, PlaceModel, SchedulerControlMessage};
 use spicepod::component::model::{Model, ModelSource};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use super::SchedulerPeers;
+use super::model_placement::forwarded_status;
 use crate::Runtime;
 
 /// How long the placer waits after a change for the changes that come with it, such as the
@@ -54,6 +60,9 @@ pub(crate) struct ModelPlacer {
     /// until one is sent or the model is placed on the executor again.
     unsent_take_offs: BTreeSet<(String, String)>,
     last_sequence: u64,
+    /// Whether this scheduler adopted the placements the executors hold since it started to
+    /// place.
+    adopted: bool,
 }
 
 impl ModelPlacer {
@@ -79,6 +88,7 @@ impl ModelPlacer {
             size_warned: HashSet::new(),
             unsent_take_offs: BTreeSet::new(),
             last_sequence: 0,
+            adopted: false,
         }
     }
 
@@ -101,13 +111,71 @@ impl ModelPlacer {
                 .values()
                 .map(|peer| peer.advertise_address.clone())
                 .collect();
-            if !places(&self.local_address, &peers) {
+            if places(&self.local_address, &peers) {
+                self.place().await;
+            } else {
                 self.placed.clear();
                 self.no_fit.clear();
                 self.unsent_take_offs.clear();
+                self.adopted = false;
+            }
+            self.update_forwarded_statuses().await;
+        }
+    }
+
+    /// Sets the status of each model this scheduler forwards from the state its rank 0 reports,
+    /// or from why this placer could not place it.
+    async fn update_forwarded_statuses(&self) {
+        let forwarded: Vec<String> = self
+            .rt
+            .llm_runtime_stores
+            .forwarded()
+            .read()
+            .iter()
+            .cloned()
+            .collect();
+        let status = self.rt.status();
+        for model in forwarded {
+            // Not before its handlers are registered: a request finds a ready model.
+            if !self
+                .rt
+                .model_capabilities()
+                .read()
+                .await
+                .contains_key(&model)
+            {
                 continue;
             }
-            self.place().await;
+            let now = forwarded_status(
+                &model,
+                self.registry.rank_zero(&model).as_ref(),
+                self.no_fit
+                    .get(&model)
+                    .map(|no_fit| no_fit_message(&model, *no_fit)),
+            );
+            if status.get_model_status(&model).as_ref() != Some(&now) {
+                status.update_model(&model, now);
+            }
+        }
+    }
+
+    /// Adopts the placements that the executors report holding, so a scheduler that starts again
+    /// keeps the models where they are loaded. Once, before its first plan.
+    fn adopt_held(&mut self, needs: &[(String, u64)], reported: &HashMap<String, GpuInventory>) {
+        if std::mem::replace(&mut self.adopted, true) {
+            return;
+        }
+        let adopted = adopt(&self.registry.held_models_snapshot(), reported, needs);
+        for (model, placed) in adopted {
+            if self.placed.contains_key(&model) {
+                continue;
+            }
+            self.last_sequence = self.last_sequence.max(placed.sequence);
+            tracing::info!(
+                "Kept the placement the executors hold. {}",
+                describe_placement(&model, &placed)
+            );
+            self.placed.insert(model, placed);
         }
     }
 
@@ -120,6 +188,7 @@ impl ModelPlacer {
             return;
         };
         let needs = self.needs(&app.models).await;
+        self.adopt_held(&needs, &reported);
         if needs.is_empty() && self.placed.is_empty() && self.unsent_take_offs.is_empty() {
             return;
         }
@@ -298,6 +367,12 @@ fn gib(bytes: u64) -> String {
 /// `Placed model 'glm' on 2 executors: 'a' (rank 0, 40.0 GiB) and 'b' (rank 1, 30.0 GiB).`
 fn describe_placement(model: &str, placed: &Placed) -> String {
     if let [only] = placed.shares.as_slice() {
+        if placed.on_cpu {
+            return format!(
+                "Placed model '{model}' on executor '{}', to run on its CPU: the cluster's executors have no GPU.",
+                only.executor
+            );
+        }
         return format!(
             "Placed model '{model}' on executor '{}' ({}).",
             only.executor,
@@ -358,6 +433,7 @@ mod tests {
                 .collect(),
             bytes: shares.iter().map(|(_, gib)| gib * GIB).sum(),
             sequence: 1,
+            on_cpu: false,
         }
     }
 
@@ -374,6 +450,14 @@ mod tests {
         assert_eq!(
             describe_placement("deepseek", &placed(&[("a", 70), ("b", 70), ("c", 60)])),
             "Placed model 'deepseek' on 3 executors: 'a' (rank 0, 70.0 GiB), 'b' (rank 1, 70.0 GiB) and 'c' (rank 2, 60.0 GiB)."
+        );
+        let on_cpu = Placed {
+            on_cpu: true,
+            ..placed(&[("executor-1", 1)])
+        };
+        assert_eq!(
+            describe_placement("stub", &on_cpu),
+            "Placed model 'stub' on executor 'executor-1', to run on its CPU: the cluster's executors have no GPU."
         );
     }
 

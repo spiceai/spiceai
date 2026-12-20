@@ -38,8 +38,8 @@ use flight_client::cookie::CookieStore;
 use runtime_datafusion::analyzer_rule::{PartitionProviders, TablePartitionProvider};
 use runtime_datafusion::error::SpiceExternalError;
 use runtime_proto::{
-    Ack, BytesArray, GpuInventory, MetricsRequest, MetricsResponse, SchedulerControlMessage,
-    UpdatePartitions,
+    Ack, BytesArray, GpuInventory, HeldModel, HeldModels, MetricsRequest, MetricsResponse,
+    SchedulerControlMessage, UpdatePartitions,
 };
 use snafu::prelude::*;
 use tokio::sync::{Notify, RwLock, mpsc};
@@ -476,6 +476,21 @@ pub enum GpuReport {
     Refused,
 }
 
+/// The rank 0 of a model placed on the executors, as its executor reports it: the executor
+/// that serves the model's requests.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankZero {
+    pub executor: String,
+    pub held: HeldModel,
+}
+
+/// The models an executor process reported holding, by the process that reported them.
+#[derive(Debug, Clone)]
+struct HeldReport {
+    process_id: String,
+    held: HeldModels,
+}
+
 /// Registry for tracking executor control stream connections.
 ///
 /// Schedulers use this registry to:
@@ -541,6 +556,10 @@ pub struct ExecutorRegistry {
     /// are placed by them.
     gpus: Arc<parking_lot::RwLock<HashMap<String, GpuInventory>>>,
 
+    /// Map of `executor_id` -> the models the scheduler placed on its current
+    /// process, with their load state, as it reported them last.
+    held_models: Arc<parking_lot::RwLock<HashMap<String, HeldReport>>>,
+
     /// Woken when what models are placed by changes: an executor's GPUs, its
     /// Flight endpoint, or its leaving.
     model_placer_wakeups: Arc<Notify>,
@@ -597,6 +616,7 @@ impl ExecutorRegistry {
             executor_statistics: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             coverage: Arc::default(),
             gpus: Arc::default(),
+            held_models: Arc::default(),
             model_placer_wakeups: Arc::default(),
             ddl_log: Arc::new(RwLock::new(DdlLog::default())),
             process_order,
@@ -692,6 +712,62 @@ impl ExecutorRegistry {
     #[must_use]
     pub fn gpus_snapshot(&self) -> HashMap<String, GpuInventory> {
         self.gpus.read().clone()
+    }
+
+    /// Records the models the process `process_id` of `executor_id` reported holding,
+    /// replacing those it reported before, unless the report is older than the last one the
+    /// process sent or a process replaced under the id sent it. Returns whether what the
+    /// executor holds changed.
+    #[must_use]
+    pub fn record_held_models(
+        &self,
+        executor_id: &str,
+        process_id: &str,
+        held: HeldModels,
+    ) -> bool {
+        let current = self.current_process(executor_id);
+        if !process_id.is_empty() && !current.is_empty() && current != process_id {
+            return false;
+        }
+        let mut reports = self.held_models.write();
+        if let Some(before) = reports.get_mut(executor_id)
+            && before.process_id == process_id
+        {
+            if before.held.version > held.version {
+                return false;
+            }
+            if before.held.models == held.models {
+                before.held.version = held.version;
+                return false;
+            }
+        }
+        reports.insert(
+            executor_id.to_string(),
+            HeldReport {
+                process_id: process_id.to_string(),
+                held,
+            },
+        );
+        drop(reports);
+        self.wake_model_placer();
+        true
+    }
+
+    /// The models each executor reported holding, by executor id.
+    #[must_use]
+    pub fn held_models_snapshot(&self) -> HashMap<String, Vec<HeldModel>> {
+        self.held_models
+            .read()
+            .iter()
+            .map(|(executor, report)| (executor.clone(), report.held.models.clone()))
+            .collect()
+    }
+
+    /// The executor that holds `model` as rank 0 of its newest placement, with what it
+    /// reports of it, or `None` when no executor reports holding it as rank 0.
+    #[must_use]
+    pub fn rank_zero(&self, model: &str) -> Option<RankZero> {
+        rank_zero_of(model, &self.held_models_snapshot())
     }
 
     /// The host of each executor's Flight endpoint, without the port, by
@@ -1047,6 +1123,7 @@ impl ExecutorRegistry {
         }
         self.partitions.write().await.remove(executor_id);
         self.gpus.write().remove(executor_id);
+        self.held_models.write().remove(executor_id);
         self.wake_model_placer();
 
         // Drop the disconnected executor's reported statistics across all tables
@@ -1536,6 +1613,31 @@ struct Routed {
 }
 
 /// A routing failure a later retry can overcome.
+/// The executor of `held` (models by executor) that holds `model` as rank 0 of the newest
+/// placement of it, ties going to the lowest executor id.
+#[must_use]
+pub fn rank_zero_of<S: std::hash::BuildHasher>(
+    model: &str,
+    held: &HashMap<String, Vec<HeldModel>, S>,
+) -> Option<RankZero> {
+    held.iter()
+        .filter_map(|(executor, models)| {
+            models
+                .iter()
+                .find(|m| m.model == model && m.rank == 0 && !m.ranks.is_empty())
+                .map(|m| (executor, m))
+        })
+        .max_by(|(a_executor, a), (b_executor, b)| {
+            a.sequence
+                .cmp(&b.sequence)
+                .then_with(|| b_executor.cmp(a_executor))
+        })
+        .map(|(executor, held)| RankZero {
+            executor: executor.clone(),
+            held: held.clone(),
+        })
+}
+
 /// The host of `address` (`host:port`, or `[v6]:port`), without the port.
 fn host_of(address: &str) -> String {
     match address.rsplit_once(':') {
@@ -2017,6 +2119,94 @@ mod tests {
 
         let executors = registry.connected_executors().await;
         assert_eq!(executors, [] as [String; 0]);
+    }
+
+    /// The models an executor holds are those its current process reported last: an older
+    /// report, one from a replaced process, or the same models again change nothing, and they
+    /// go when the executor unregisters. A model's rank 0 is the executor that holds it as rank
+    /// 0 of its newest placement.
+    #[tokio::test]
+    async fn an_executors_held_models_are_its_current_processs_newest_report() {
+        use runtime_proto::HeldModelState::{Loading, Ready};
+        let held = |version: u64, models: Vec<HeldModel>| HeldModels { version, models };
+        let holding = |rank: u32, sequence: u64, state: runtime_proto::HeldModelState| {
+            let mut model = HeldModel {
+                model: "qwen".to_string(),
+                sequence,
+                rank,
+                ranks: vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()],
+                ..HeldModel::default()
+            };
+            model.set_state(state);
+            model
+        };
+        let registry = make_registry().await;
+        let (tx1, _rx1) = mpsc::channel(1);
+        registry
+            .register("exec-a".to_string(), "run-1", None, tx1)
+            .await;
+        assert!(registry.record_held_models(
+            "exec-a",
+            "run-1",
+            held(2, vec![holding(0, 5, Loading)])
+        ));
+        assert!(
+            !registry.record_held_models("exec-a", "run-1", held(1, vec![holding(0, 5, Ready)])),
+            "an older report, sent on another scheduler's stream"
+        );
+        assert!(
+            !registry.record_held_models("exec-a", "run-1", held(3, vec![holding(0, 5, Loading)])),
+            "the same models again, as a reconnected stream replays them"
+        );
+        assert!(registry.record_held_models(
+            "exec-a",
+            "run-1",
+            held(4, vec![holding(0, 5, Ready)])
+        ));
+        let rank_zero = registry.rank_zero("qwen").expect("rank 0");
+        assert_eq!(rank_zero.executor, "exec-a");
+        assert_eq!(rank_zero.held.state(), Ready);
+        assert_eq!(registry.rank_zero("glm"), None);
+
+        let (tx2, _rx2) = mpsc::channel(1);
+        let b = registry
+            .register("exec-b".to_string(), "run-1", None, tx2)
+            .await;
+        // b holds rank 1 of the same placement, and rank 0 of a newer one.
+        assert!(registry.record_held_models(
+            "exec-b",
+            "run-1",
+            held(1, vec![holding(1, 5, Ready)])
+        ));
+        assert_eq!(
+            registry.rank_zero("qwen").expect("rank 0").executor,
+            "exec-a"
+        );
+        assert!(registry.record_held_models(
+            "exec-b",
+            "run-1",
+            held(2, vec![holding(0, 6, Loading)])
+        ));
+        let newest = registry.rank_zero("qwen").expect("rank 0");
+        assert_eq!(
+            (newest.executor.as_str(), newest.held.state()),
+            ("exec-b", Loading)
+        );
+
+        let (tx3, _rx3) = mpsc::channel(1);
+        registry
+            .register("exec-a".to_string(), "run-2", None, tx3)
+            .await;
+        assert!(
+            !registry.record_held_models("exec-a", "run-1", held(9, Vec::new())),
+            "the replaced process reports late"
+        );
+        assert!(registry.unregister("exec-b", b.connection).await);
+        assert_eq!(
+            registry.rank_zero("qwen").expect("rank 0").executor,
+            "exec-a"
+        );
+        assert!(!registry.held_models_snapshot().contains_key("exec-b"));
     }
 
     /// An executor's GPUs are the ones its current process reported: a report

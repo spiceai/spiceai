@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use runtime_proto::{
     BytesArray, ExecutorControlMessage, ExecutorStatistics, FlightEndpoint, GpuInventory,
-    PartitionsLoaded, executor_control_message::Message as ExecutorMessage,
+    HeldModels, PartitionsLoaded, executor_control_message::Message as ExecutorMessage,
 };
 use tokio::sync::{RwLock, mpsc};
 
@@ -112,6 +112,10 @@ struct ExecutorOutboundBroadcasterInner {
     /// (re)connect like the Flight endpoint: a scheduler places models only on
     /// the GPUs its streams have reported.
     gpu_inventory: RwLock<Option<GpuInventory>>,
+    /// The models the scheduler placed on this executor, with their load state, once it has
+    /// reported them, replayed to schedulers on (re)connect: a scheduler that starts again
+    /// adopts these placements, and every scheduler forwards a model's requests by them.
+    held_models: RwLock<Option<HeldModels>>,
 }
 
 impl ExecutorOutboundBroadcaster {
@@ -126,6 +130,7 @@ impl ExecutorOutboundBroadcaster {
                 loads_in_flight: parking_lot::Mutex::default(),
                 flight_endpoint: RwLock::new(None),
                 gpu_inventory: RwLock::new(None),
+                held_models: RwLock::new(None),
             }),
         }
     }
@@ -369,6 +374,48 @@ impl ExecutorOutboundBroadcaster {
         true
     }
 
+    /// Sends the models placed on this executor to every connected scheduler and caches them
+    /// for schedulers that connect later ([`Self::replay_held_models`]), as
+    /// [`Self::announce_gpu_inventory`] does the GPUs. Returns the number of schedulers they
+    /// are sent to.
+    pub async fn announce_held_models(&self, held: HeldModels) -> usize {
+        {
+            let mut cached = self.inner.held_models.write().await;
+            // Reports can be made concurrently: an older one never replaces a newer one.
+            if cached
+                .as_ref()
+                .is_some_and(|before| before.version > held.version)
+            {
+                return 0;
+            }
+            *cached = Some(held.clone());
+        }
+        let executor_id = self.inner.executor_id.read().await.clone();
+        self.send_to_every_stream(held_models_message(executor_id, held), "HeldModels")
+            .await
+    }
+
+    /// Sends the cached models placed on this executor, if any, to the scheduler whose
+    /// just-established control stream sender is `tx`, as [`Self::replay_gpu_inventory`] does
+    /// the GPUs. Returns whether they were sent.
+    pub async fn replay_held_models(
+        &self,
+        scheduler_address: &str,
+        tx: &mpsc::Sender<ExecutorControlMessage>,
+    ) -> bool {
+        let Some(held) = self.inner.held_models.read().await.clone() else {
+            return false;
+        };
+        let executor_id = self.inner.executor_id.read().await.clone();
+        if let Err(err) = tx.send(held_models_message(executor_id, held)).await {
+            tracing::debug!(
+                "HeldModels replay to {scheduler_address} aborted (channel closed): {err}"
+            );
+            return false;
+        }
+        true
+    }
+
     /// Sends `payload` to every connected scheduler, each in its own task that
     /// waits for room in its stream, so a stalled scheduler cannot hold up the
     /// others. Returns the number of schedulers it is sent to.
@@ -562,6 +609,14 @@ fn gpu_inventory_message(executor_id: String, inventory: GpuInventory) -> Execut
     ExecutorControlMessage {
         executor_id,
         message: Some(ExecutorMessage::GpuInventory(inventory)),
+        process_id: String::new(),
+    }
+}
+
+fn held_models_message(executor_id: String, held: HeldModels) -> ExecutorControlMessage {
+    ExecutorControlMessage {
+        executor_id,
+        message: Some(ExecutorMessage::HeldModels(held)),
         process_id: String::new(),
     }
 }
@@ -895,6 +950,51 @@ mod tests {
         assert_eq!(
             rx2.recv().await.expect("replayed GPUs").message,
             Some(ExecutorMessage::GpuInventory(inventory))
+        );
+    }
+
+    /// The models an executor holds reach the schedulers connected when they are reported,
+    /// and each scheduler that connects later through the replay. An older report, made
+    /// concurrently, never replaces a newer one.
+    #[tokio::test]
+    async fn held_models_reach_connected_and_later_schedulers() {
+        let held = |version: u64| HeldModels {
+            version,
+            models: vec![runtime_proto::HeldModel {
+                model: "qwen".to_string(),
+                sequence: 3,
+                ranks: vec!["10.0.0.1".to_string()],
+                ..runtime_proto::HeldModel::default()
+            }],
+        };
+        let broadcaster = ExecutorOutboundBroadcaster::new("exec-1".to_string());
+        let (tx1, mut rx1) = mpsc::channel(8);
+        broadcaster
+            .register("scheduler-1".to_string(), tx1.clone())
+            .await;
+        assert!(
+            !broadcaster.replay_held_models("scheduler-1", &tx1).await,
+            "nothing to replay before the models are reported"
+        );
+
+        assert_eq!(broadcaster.announce_held_models(held(2)).await, 1);
+        let msg = rx1.recv().await.expect("reported models");
+        assert_eq!(msg.executor_id, "exec-1");
+        assert_eq!(msg.message, Some(ExecutorMessage::HeldModels(held(2))));
+        assert_eq!(
+            broadcaster.announce_held_models(held(1)).await,
+            0,
+            "an older report is not sent"
+        );
+
+        let (tx2, mut rx2) = mpsc::channel(8);
+        broadcaster
+            .register("scheduler-2".to_string(), tx2.clone())
+            .await;
+        assert!(broadcaster.replay_held_models("scheduler-2", &tx2).await);
+        assert_eq!(
+            rx2.recv().await.expect("replayed models").message,
+            Some(ExecutorMessage::HeldModels(held(2)))
         );
     }
 
