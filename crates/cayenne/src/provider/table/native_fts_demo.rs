@@ -191,6 +191,8 @@ struct LiveFile {
     row_count: u64,
     /// Its deleted physical row numbers, ascending.
     deleted: Vec<u64>,
+    /// Its column statistics, when the scan view has them.
+    statistics: Option<Arc<datafusion::common::Statistics>>,
 }
 
 impl NativeTextQuery {
@@ -272,6 +274,7 @@ impl NativeTextQuery {
                     location,
                     row_count,
                     deleted,
+                    statistics: file.statistics.clone(),
                 };
                 if live.insert(name, file).is_some() {
                     return Err(invalid(
@@ -301,6 +304,10 @@ impl NativeTextQuery {
         let (reuse, confirm_head) = table.prepare_scan(state, &[]).await?;
         let view = table.scan_view_confirming_head(reuse, confirm_head).await?;
         let (live, runs) = self.live_files(&view, catalog, store).await?;
+        let live = match self.query {
+            LocalTextQuery::Match => self.prune_files(state, live, filters),
+            LocalTextQuery::Search { .. } => live,
+        };
         let root = table
             .data_files_prefix(&view.raw.current_snapshot_id)
             .map_err(external)?
@@ -386,6 +393,53 @@ impl NativeTextQuery {
         let batches = self.hydrate(store, &live, &hits, projection).await?;
         drop(view);
         Ok(batches)
+    }
+
+    /// `live` without the files whose statistics prove that no row passes `filters`. Such a
+    /// file's rows cannot be in the result, since DataFusion applies the filters above this
+    /// scan, so neither its postings nor its rows are read. Keeps files without statistics.
+    fn prune_files(
+        &self,
+        state: &dyn Session,
+        mut live: BTreeMap<String, LiveFile>,
+        filters: &[Expr],
+    ) -> BTreeMap<String, LiveFile> {
+        let Some(predicate) = datafusion::logical_expr::utils::conjunction(filters.iter().cloned())
+        else {
+            return live;
+        };
+        let schema = self.table.table_schema();
+        let Ok(df_schema) = datafusion::common::DFSchema::try_from(schema.as_ref().clone()) else {
+            return live;
+        };
+        let Ok(physical) = state.create_physical_expr(predicate, &df_schema) else {
+            return live;
+        };
+        let with_statistics: Vec<(&String, &Arc<datafusion::common::Statistics>)> = live
+            .iter()
+            .filter_map(|(name, file)| file.statistics.as_ref().map(|stats| (name, stats)))
+            .collect();
+        let stats: Vec<&Arc<datafusion::common::Statistics>> =
+            with_statistics.iter().map(|(_, stats)| *stats).collect();
+        let may_match =
+            crate::provider::file_pruning::statistics_may_match(&stats, &schema, &physical);
+        let pruned: Vec<String> = with_statistics
+            .iter()
+            .zip(may_match)
+            .filter(|(_, may_match)| !may_match)
+            .map(|((name, _), _)| (*name).clone())
+            .collect();
+        tracing::debug!(
+            target: "cayenne::native_fts",
+            files = live.len(),
+            with_statistics = stats.len(),
+            pruned = pruned.len(),
+            "Pruned native text search files by their statistics"
+        );
+        for name in pruned {
+            live.remove(&name);
+        }
+        live
     }
 
     /// The hits whose rows pass `filters`, evaluated on only the columns the filters name,
