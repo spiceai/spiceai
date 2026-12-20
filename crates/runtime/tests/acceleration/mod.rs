@@ -90,6 +90,7 @@ mod retention_arrow;
 #[cfg(not(target_os = "windows"))]
 mod retention_cayenne;
 #[cfg(not(target_os = "windows"))]
+mod retention_time_column_names;
 mod settings_change_cayenne;
 #[cfg(feature = "duckdb")]
 mod single_instance_duckdb;
