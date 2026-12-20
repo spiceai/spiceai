@@ -129,11 +129,14 @@ impl FullTextWrite {
         }
     }
 
+    /// `early` is where a file's run goes as soon as the file is written, when its final
+    /// key is its name; `None` keeps every file's rows until the publication.
     pub(crate) fn observer(
         self: &Arc<Self>,
         snapshot: String,
         files: Arc<UncommittedFiles>,
         pool: &Arc<dyn MemoryPool>,
+        early: Option<EarlyRuns>,
     ) -> Arc<WriteObserver> {
         Arc::new(WriteObserver {
             config: Arc::clone(self),
@@ -141,6 +144,8 @@ impl FullTextWrite {
             files,
             pool: Arc::clone(pool),
             pending: Mutex::default(),
+            staged: Mutex::default(),
+            early,
         })
     }
 }
@@ -212,12 +217,49 @@ impl PendingFile {
     }
 }
 
+/// Files with at least this many rows get a run of their own as soon as they are written
+/// (see [`EarlyRuns`]): the publication would put them in a run alone, or with a few small
+/// files. Smaller files keep their rows until the publication groups them.
+pub(crate) const EARLY_RUN_MIN_ROWS: u64 = 1_000_000;
+
+/// Where a write uploads a file's run as soon as the file is written, so that a large
+/// write holds the analyzed rows of only the files being written and encoded, not of every
+/// file until it publishes. Only for files whose final key is their name (a flat table),
+/// so the run names the file as the publication will.
+#[derive(Clone)]
+pub(crate) struct EarlyRuns {
+    pub(crate) store: Arc<dyn object_store::ObjectStore>,
+    /// The table's directory: runs go under it, as the publication puts them.
+    pub(crate) prefix: Path,
+    pub(crate) table_id: String,
+    pub(crate) runtime: tokio::runtime::Handle,
+}
+
+type RunTask = tokio::task::JoinHandle<Result<IndexRunRecord, String>>;
+
 /// A written file's analyzed rows, waiting for the publication's run.
 pub(crate) struct ObservedFile {
     rows: u64,
-    /// Taken once, by the run that covers the file.
-    builder: Mutex<Option<cayenne_text_search::RunBuilder>>,
-    _memory: MemoryReservation,
+    /// Taken once, by the publication.
+    content: Mutex<Option<ObservedContent>>,
+    _memory: Option<MemoryReservation>,
+}
+
+/// What the publication finds for a written file.
+pub(crate) enum ObservedContent {
+    /// The analyzed rows, for the publication to put in a run.
+    Rows(cayenne_text_search::RunBuilder),
+    /// The upload of the file's own run, under the file's name (see [`EarlyRuns`]).
+    Run { key: String, task: RunTask },
+}
+
+impl Drop for ObservedFile {
+    fn drop(&mut self) {
+        // A write that does not publish leaves its early runs unnamed: stop any not uploaded.
+        if let Some(ObservedContent::Run { task, .. }) = self.content.get_mut().take() {
+            task.abort();
+        }
+    }
 }
 
 impl fmt::Debug for ObservedFile {
@@ -233,6 +275,11 @@ impl ObservedFile {
     pub(crate) fn row_count(&self) -> usize {
         usize::try_from(self.rows).unwrap_or(usize::MAX)
     }
+
+    /// The file's rows or its early run; `None` once taken.
+    pub(crate) fn take(&self) -> Option<ObservedContent> {
+        self.content.lock().take()
+    }
 }
 
 pub(crate) struct WriteObserver {
@@ -243,6 +290,9 @@ pub(crate) struct WriteObserver {
     /// Files being written. Each has its own lock, so files written in parallel analyze in
     /// parallel.
     pending: Mutex<HashMap<String, Arc<Mutex<Result<PendingFile, String>>>>>,
+    /// Files staged and not yet reported written, with what was captured for them.
+    staged: Mutex<HashMap<String, Observed>>,
+    early: Option<EarlyRuns>,
 }
 
 impl fmt::Debug for WriteObserver {
@@ -301,12 +351,35 @@ impl vortex_datafusion::VortexWriteObserver for WriteObserver {
         let Some(name) = path.filename() else {
             return;
         };
+        let captured = match self.staged.lock().remove(name) {
+            Some(captured) => captured,
+            None => self.observe(name, footer),
+        };
+        self.files.note_full_text(&self.snapshot, name, captured);
+    }
+
+    /// Finish the file's rows as soon as it is staged, so a large write starts its early
+    /// runs (and frees their rows) file by file instead of when the write returns.
+    fn file_staged(&self, path: &Path, footer: &vortex::file::Footer) {
+        let Some(name) = path.filename() else {
+            return;
+        };
+        let captured = self.observe(name, footer);
+        self.staged.lock().insert(name.to_owned(), captured);
+    }
+}
+
+impl WriteObserver {
+    /// The rows captured for the closed file `name`, checked against its footer. A file
+    /// with at least [`EARLY_RUN_MIN_ROWS`] rows starts its early run when the write has
+    /// [`EarlyRuns`].
+    fn observe(&self, name: &str, footer: &vortex::file::Footer) -> Observed {
         let entry = self.pending.lock().remove(name);
         let captured = match entry {
             Some(entry) => std::mem::replace(&mut *entry.lock(), Err(String::new())),
             None => PendingFile::new(&self.pool),
         };
-        let captured = captured.and_then(|file| {
+        captured.and_then(|file| {
             if file.rows != footer.row_count() {
                 return Err(format!(
                     "Captured {} full-text rows for '{name}', expected {}",
@@ -314,30 +387,82 @@ impl vortex_datafusion::VortexWriteObserver for WriteObserver {
                     footer.row_count()
                 ));
             }
+            let rows = file.rows;
+            let (content, memory) = match &self.early {
+                Some(early) if rows >= EARLY_RUN_MIN_ROWS => {
+                    let task = early.spawn(&self.config, name, file, &self.pool);
+                    let key = name.to_owned();
+                    (ObservedContent::Run { key, task }, None)
+                }
+                _ => (ObservedContent::Rows(file.builder), Some(file.memory)),
+            };
             Ok(Arc::new(ObservedFile {
-                rows: file.rows,
-                builder: Mutex::new(Some(file.builder)),
-                _memory: file.memory,
+                rows,
+                content: Mutex::new(Some(content)),
+                _memory: memory,
             }))
-        });
-        self.files.note_full_text(&self.snapshot, name, captured);
+        })
+    }
+}
+
+impl EarlyRuns {
+    /// Encode and upload `file`'s run under its final key `name`, off the writer's thread.
+    /// The task holds the file's memory reservation until its rows are encoded.
+    fn spawn(
+        &self,
+        config: &Arc<FullTextWrite>,
+        name: &str,
+        file: PendingFile,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> RunTask {
+        let early = self.clone();
+        let config = Arc::clone(config);
+        let pool = Arc::clone(pool);
+        let name = name.to_owned();
+        self.runtime.spawn(async move {
+            let (send, receive) = tokio::sync::oneshot::channel();
+            rayon::spawn(move || {
+                let PendingFile {
+                    builder, memory, ..
+                } = file;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    encode_builders(vec![(name, builder)], &pool)
+                }))
+                .unwrap_or_else(|_| Err("Full-text index encoding task panicked".to_owned()));
+                drop(memory);
+                let _ = send.send(result);
+            });
+            let (run, run_memory) = receive
+                .await
+                .map_err(|error| format!("Full-text index encoding task did not finish: {error}"))??;
+            let record = index_run_record(&early.table_id, &config.column(), &run);
+            let path = object_path(&early.prefix, &record);
+            upload(&early.store, &path, run.bytes)
+                .await
+                .map_err(|error| format!("Failed to write a full-text run: {error}"))?;
+            drop(run_memory);
+            Ok(record)
+        })
     }
 }
 
 /// Merge the files' analyzed rows, under their final keys, into one run.
 pub(crate) fn encode_observed(
     _config: &FullTextWrite,
-    files: &[(String, Arc<ObservedFile>)],
+    files: Vec<(String, cayenne_text_search::RunBuilder)>,
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<(EncodedRun, MemoryReservation), String> {
+    encode_builders(files, pool)
+}
+
+/// Merge analyzed rows, each under its file's final key, into one run.
+fn encode_builders(
+    files: Vec<(String, cayenne_text_search::RunBuilder)>,
     pool: &Arc<dyn MemoryPool>,
 ) -> Result<(EncodedRun, MemoryReservation), String> {
     let memory = MemoryConsumer::new("CayenneFullTextRun").register(pool);
     let mut builder = cayenne_text_search::RunBuilder::default();
-    for (name, file) in files {
-        let analyzed = file
-            .builder
-            .lock()
-            .take()
-            .ok_or_else(|| format!("Full-text rows of '{name}' were already encoded"))?;
+    for (name, analyzed) in files {
         builder
             .absorb(analyzed, &[name.as_str()])
             .map_err(|error| error.to_string())?;
@@ -441,6 +566,7 @@ pub(crate) fn owns_index_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use cayenne_text_search::{IndexedFile, IndexedRow, encode_run};
+    use object_store::ObjectStoreExt as _;
 
     use super::*;
 
@@ -468,12 +594,65 @@ mod tests {
                 index_key: key.clone(),
                 run_name: run_name.clone(),
                 row_count: 1,
-                size_bytes: 72,
+                size_bytes: run.bytes.len() as u64,
             }
         );
         assert_eq!(
             object_path(&Path::from("table-id"), &record).as_ref(),
             format!("table-id/_fts_index/{key}/{run_name}"),
         );
+    }
+
+    fn analyzed(config: &FullTextWrite, pool: &Arc<dyn MemoryPool>, rows: &[&str]) -> PendingFile {
+        let mut file = PendingFile::new(pool).expect("start a pending file");
+        let column: ArrayRef = Arc::new(StringArray::from(rows.to_vec()));
+        file.analyze(config, &column).expect("analyze rows");
+        file.rows = rows.len() as u64;
+        file
+    }
+
+    /// A file's early run is the run the publication builds for that file alone, uploaded
+    /// where the publication puts it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_early_run_is_the_publication_run_of_its_file() {
+        let config = Arc::new(FullTextWrite::for_local_search("body".to_owned()));
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let rows = ["red fox", "", "blue fox jumps"];
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let early = EarlyRuns {
+            store: Arc::clone(&store),
+            prefix: Path::from("table-id"),
+            table_id: "table-id".to_owned(),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let record = early
+            .spawn(&config, "w_1.vortex", analyzed(&config, &pool, &rows), &pool)
+            .await
+            .expect("early run task finishes")
+            .expect("early run uploads");
+
+        let (run, run_memory) = encode_observed(
+            &config,
+            vec![(
+                "w_1.vortex".to_owned(),
+                analyzed(&config, &pool, &rows).builder,
+            )],
+            &pool,
+        )
+        .expect("encode the publication run");
+        assert_eq!(record, index_run_record("table-id", &config.column(), &run));
+        let uploaded = store
+            .get(&object_path(&Path::from("table-id"), &record))
+            .await
+            .expect("early run is uploaded")
+            .bytes()
+            .await
+            .expect("read early run");
+        assert_eq!(uploaded.as_ref(), run.bytes.as_slice());
+        // The early task released the file's reservation and its run's.
+        drop(run_memory);
+        assert_eq!(pool.reserved(), 0);
     }
 }
