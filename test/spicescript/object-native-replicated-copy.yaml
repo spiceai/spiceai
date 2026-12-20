@@ -274,7 +274,7 @@ steps:
     except: writer
   - source-exec: { lake: 'replicate held copy' }
     only: writer
-  - query: *all_rows
+  - query: SELECT id, "Label" FROM full_rows ORDER BY id
     eventually: 15s
     except: writer
   - wait-metric: *lag_lower
@@ -292,6 +292,12 @@ steps:
     only: writer
   - wait-metric:
       { name: dataset_acceleration_replica_lag_ms, labels: *lag_labels, increased-by: 0, since: served-data-first, timeout: 1s }
+    except: writer
+  # The other datasets' commits can reach the writer's location after the held copy was taken.
+  - source-exec: *replicate
+    only: writer
+  - query: *all_rows
+    eventually: 15s
     except: writer
 
   # 7. A cold instance waits for the newest full refresh before serving full_rows.
