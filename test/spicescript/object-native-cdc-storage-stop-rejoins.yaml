@@ -1,11 +1,12 @@
 # Regression test for #17514: the state location's store stops (its container
 # is stopped, so connections are refused) while CDC changes flow, and stays
 # stopped until both datasets log that their writer lease lapsed, then starts
-# again. Writes stop 27.5 s after a lease's last renewal, so the store is down
-# for at most about 28 s, less than the 30 s writer lease. A change in flight
-# when a dataset's lease lapses fails to store; the dataset must reopen from
-# what the location committed and resume its slot once the lease renews,
-# rather than stop applying changes until a restart.
+# again. A lease stops writes 27.5 s after its last renewal, so the leases
+# lapse at most 27.5 s into the stop, before the 30 s lease would end; the
+# store was down about 21 s in practice. A change in flight when a dataset's
+# lease lapses fails to store; the dataset must reopen from what the location
+# committed and resume its slot once the lease renews, rather than stop
+# applying changes until a restart.
 #
 # The lapse is certain, but whether a change is in flight at that moment is
 # timing, so the data checks below (caught up, Ready, a late insert applied)
@@ -15,11 +16,11 @@
 # sizes, and the run is far shorter than either), so each row has at most two
 # legal versions, which the source's final row determines.
 name: object-native-cdc-storage-stop-rejoins
-duration: 56s
+duration: 54s
 description: >
   One object-native instance applies PostgreSQL CDC changes to two datasets
   while the state location's store is stopped until both datasets' writer
-  leases lapse, at most about 28 s. Once the store is back and the source
+  leases lapse, at most 27.5 s into the stop. Once the store is back and the source
   stops changing, each dataset holds exactly the rows the source holds,
   without a restart, and its status is Ready.
 
@@ -131,7 +132,9 @@ steps:
   - sleep: 5s
 
   # The store stops until both datasets' writer leases lapse, then starts
-  # again.
+  # again. No lease has lapsed before the stop, so the lapses the waits find
+  # are this outage's.
+  - assert-log: { lacks: ["Dataset 'orders' \\(cayenne\\) could not renew its writer lease before it could lapse", "Dataset 'lines' \\(cayenne\\) could not renew its writer lease before it could lapse"] }
   - stop-source: lake
   - assert-log: { contains: ["Dataset 'orders' \\(cayenne\\) could not renew its writer lease before it could lapse"] }
     eventually: 40s
