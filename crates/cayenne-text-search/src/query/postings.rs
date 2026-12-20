@@ -31,6 +31,7 @@ use object_store::path::Path;
 use snafu::{OptionExt, ResultExt, ensure};
 
 use super::headers::{HeaderCache, LoadedBlocks, RunIndex, read_blocks, read_index};
+use super::matching::FileRows;
 use super::plan::Plan;
 use super::{
     Error, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, READ_CONCURRENCY, Result, RunObject,
@@ -54,6 +55,7 @@ impl Posting {
 }
 
 /// A set of a file's physical rows, one bit per row.
+#[derive(Clone)]
 pub(super) struct RowBits(Vec<u64>);
 
 impl RowBits {
@@ -225,6 +227,10 @@ pub(super) struct FileRead {
 pub(super) struct DecodeShape {
     terms: usize,
     positional: Arc<[bool]>,
+    /// Per term id, whether the query names it as a leaf.
+    leaves: Vec<bool>,
+    /// Whether the query matches by rows alone, so a match can decode [`FileRows`](super::matching::FileRows).
+    by_rows: bool,
     /// Per plan expansion, its term ids.
     expansions: Vec<Vec<usize>>,
 }
@@ -234,6 +240,8 @@ impl DecodeShape {
         Self {
             terms: plan.terms.len(),
             positional: plan.positional_terms().into(),
+            leaves: plan.leaf_terms(),
+            by_rows: plan.matches_by_rows(),
             expansions: plan
                 .expansions
                 .iter()
@@ -390,13 +398,25 @@ pub(super) async fn load_file<T: Send + 'static>(
     shape: Arc<DecodeShape>,
     then: impl FnOnce(FilePostings) -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    load_with(store, path, read, shape, decode_file, then).await
+}
+
+/// [`load_file`], decoding with `decode`.
+pub(super) async fn load_with<D: 'static, T: Send + 'static>(
+    store: &dyn ObjectStore,
+    path: &Path,
+    read: Arc<FileRead>,
+    shape: Arc<DecodeShape>,
+    decode: fn(Arc<FileRead>, &[Bytes], &DecodeShape) -> Result<D>,
+    then: impl FnOnce(D) -> Result<T> + Send + 'static,
+) -> Result<T> {
     let ranges = read
         .requested
         .iter()
         .map(|(_, range)| range.clone())
         .collect::<Vec<_>>();
     let buffers = read_ranges(store, path, &ranges).await?;
-    match tokio::task::spawn_blocking(move || then(decode_file(read, &buffers, &shape)?)).await {
+    match tokio::task::spawn_blocking(move || then(decode(read, &buffers, &shape)?)).await {
         Ok(result) => result,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(_) => Err(Error::Cancelled),
@@ -466,16 +486,75 @@ fn decode_file(
     })
 }
 
+/// Decode a file's posting lists into [`FileRows`](super::matching::FileRows): each leaf term's rows, and each
+/// expansion's rows.
+pub(super) fn decode_rows(
+    read: Arc<FileRead>,
+    buffers: &[Bytes],
+    shape: &DecodeShape,
+) -> Result<FileRows> {
+    let mut terms: Vec<Option<RowBits>> = (0..shape.terms).map(|_| None).collect();
+    let mut expansions: Vec<RowBits> = shape
+        .expansions
+        .iter()
+        .map(|_| RowBits::new(read.row_count))
+        .collect();
+    let mut in_expansions: Vec<Vec<usize>> = vec![Vec::new(); shape.terms];
+    for (id, expansion) in shape.expansions.iter().enumerate() {
+        for &term in expansion {
+            in_expansions[term].push(id);
+        }
+    }
+    // One row buffer for every list, so decoding allocates once per file.
+    let mut rows = Vec::new();
+    for ((term, _), bytes) in read.requested.iter().zip(buffers) {
+        let term = *term;
+        rows.clear();
+        walk_postings(bytes, read.row_count, &read.deleted, None, |posting| {
+            rows.push(posting.row);
+        })?;
+        if shape.leaves[term] {
+            let mut bits = RowBits::new(read.row_count);
+            rows.iter().for_each(|&row| bits.insert(row));
+            terms[term] = Some(bits);
+        }
+        for &id in &in_expansions[term] {
+            rows.iter().for_each(|&row| expansions[id].insert(row));
+        }
+    }
+    Ok(FileRows {
+        row_count: read.row_count,
+        deleted: Arc::clone(&read.deleted),
+        terms,
+        expansions,
+    })
+}
+
 /// Decode one posting list of a file with `row_count` rows, without the `deleted` rows.
 /// Appends the positions to `positions` when given, and otherwise skips them.
 fn decode_postings(
     bytes: &[u8],
     row_count: u64,
     deleted: &[u64],
-    mut positions: Option<&mut Vec<u64>>,
+    positions: Option<&mut Vec<u64>>,
 ) -> Result<Vec<Posting>> {
-    let mut input = bytes;
     let mut postings = Vec::new();
+    walk_postings(bytes, row_count, deleted, positions, |posting| {
+        postings.push(posting);
+    })?;
+    Ok(postings)
+}
+
+/// Pass each live posting of one posting list to `emit`, in row order, as
+/// [`decode_postings`] describes.
+fn walk_postings(
+    bytes: &[u8],
+    row_count: u64,
+    deleted: &[u64],
+    mut positions: Option<&mut Vec<u64>>,
+    mut emit: impl FnMut(Posting),
+) -> Result<()> {
+    let mut input = bytes;
     let mut previous: Option<u64> = None;
     while !input.is_empty() {
         let delta = read_varint(&mut input).context(FormatSnafu)?;
@@ -512,14 +591,14 @@ fn decode_postings(
             }
         }
         if live {
-            postings.push(Posting {
+            emit(Posting {
                 row,
                 first_position,
                 frequency,
             });
         }
     }
-    Ok(postings)
+    Ok(())
 }
 
 pub(super) fn candidate_rows<'a>(

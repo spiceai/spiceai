@@ -28,25 +28,23 @@ use super::candidates::{possible_phrase, possible_prefix_phrase};
 use super::phrase_query::{phrase_found, prefix_phrase_count};
 use super::plan::{Leaf, Match, Plan};
 use super::postings::{
-    DecodeShape, FilePostings, FileRead, RowBits, candidate_rows, load_file, plan_reads,
+    DecodeShape, FilePostings, FileRead, RowBits, candidate_rows, decode_rows, load_file,
+    load_with, plan_reads,
 };
 use super::{Error, Result, RunObject, SearchRequest, Snapshot, count_live_rows, plan};
 
 /// The rows of `file` that `expr` matches, by set operations on posting lists, or `None`
 /// when `expr` has a phrase, whose match needs positions. Mirrors [`plan::Expr::matches`].
-fn match_bits(expr: &plan::Expr, file: &FilePostings) -> Option<RowBits> {
+fn match_bits(expr: &plan::Expr, file: &impl RowSource) -> Option<RowBits> {
     use tantivy::query_grammar::Occur;
     match expr {
-        plan::Expr::Leaf(Leaf::All) => Some(RowBits::live(file.row_count, &file.deleted)),
-        plan::Expr::Leaf(Leaf::Term(term)) => Some(RowBits::union(
-            file.row_count,
-            std::iter::once(file.terms[*term].as_slice()),
-        )),
-        plan::Expr::Leaf(Leaf::Expansion(id)) => Some(RowBits(file.expansions[*id].0.clone())),
+        plan::Expr::Leaf(Leaf::All) => Some(RowBits::live(file.row_count(), file.deleted())),
+        plan::Expr::Leaf(Leaf::Term(term)) => Some(file.term_rows(*term)),
+        plan::Expr::Leaf(Leaf::Expansion(id)) => Some(file.expansion_rows(*id).clone()),
         plan::Expr::Leaf(Leaf::Phrase(_) | Leaf::PrefixPhrase(_)) => None,
         plan::Expr::Boost(child, _) => match_bits(child, file),
         plan::Expr::Clause(children) => {
-            let mut required = RowBits::live(file.row_count, &file.deleted);
+            let mut required = RowBits::live(file.row_count(), file.deleted());
             let mut optional: Option<RowBits> = None;
             let mut has_must = false;
             for (occur, child) in children {
@@ -68,6 +66,65 @@ fn match_bits(expr: &plan::Expr, file: &FilePostings) -> Option<RowBits> {
             }
             Some(required)
         }
+    }
+}
+
+/// The live rows of one file's terms and expansions, as [`match_bits`] combines them.
+trait RowSource {
+    fn row_count(&self) -> u64;
+    fn deleted(&self) -> &[u64];
+    /// The live rows with `term`.
+    fn term_rows(&self, term: usize) -> RowBits;
+    /// The live rows with any term of expansion `id`.
+    fn expansion_rows(&self, id: usize) -> &RowBits;
+}
+
+impl RowSource for FilePostings {
+    fn row_count(&self) -> u64 {
+        self.row_count
+    }
+
+    fn deleted(&self) -> &[u64] {
+        &self.deleted
+    }
+
+    fn term_rows(&self, term: usize) -> RowBits {
+        RowBits::union(self.row_count, std::iter::once(self.terms[term].as_slice()))
+    }
+
+    fn expansion_rows(&self, id: usize) -> &RowBits {
+        &self.expansions[id]
+    }
+}
+
+/// One file's live rows per leaf term and per expansion, for a query that matches by rows
+/// alone ([`Plan::matches_by_rows`]). Decoded straight from the posting lists, without
+/// building a posting per row.
+pub(super) struct FileRows {
+    row_count: u64,
+    deleted: Arc<[u64]>,
+    /// Per term id; `None` for a term that is not a leaf of the query.
+    terms: Vec<Option<RowBits>>,
+    expansions: Vec<RowBits>,
+}
+
+impl RowSource for FileRows {
+    fn row_count(&self) -> u64 {
+        self.row_count
+    }
+
+    fn deleted(&self) -> &[u64] {
+        &self.deleted
+    }
+
+    fn term_rows(&self, term: usize) -> RowBits {
+        self.terms[term]
+            .clone()
+            .unwrap_or_else(|| RowBits::new(self.row_count))
+    }
+
+    fn expansion_rows(&self, id: usize) -> &RowBits {
+        &self.expansions[id]
     }
 }
 
@@ -226,10 +283,19 @@ impl MatchPlan {
                             rows: Vec::new(),
                         });
                     }
-                    let rows = load_file(store, path, read, shape, move |file| {
-                        match_file(&file, &plan)
-                    })
-                    .await?;
+                    let rows = if shape.by_rows {
+                        load_with(store, path, read, shape, decode_rows, move |file| {
+                            Ok(match_bits(&plan.expr, &file)
+                                .map(|bits| bits.rows())
+                                .unwrap_or_default())
+                        })
+                        .await?
+                    } else {
+                        load_file(store, path, read, shape, move |file| {
+                            match_file(&file, &plan)
+                        })
+                        .await?
+                    };
                     Ok::<_, Error>(FileMatches { file: name, rows })
                 }
             })
