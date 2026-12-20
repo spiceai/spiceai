@@ -34,6 +34,10 @@ use crate::{Backend, Context, Error, Model, Result, sys};
 /// The RPC protocol's major version this build speaks; a server of another major refuses it.
 pub const RPC_PROTO_MAJOR: u32 = sys::RPC_PROTO_MAJOR_VERSION;
 
+/// `GGML_OP_CUSTOM` as an `rpc_tensor` carries it: the op whose params hold a function and a
+/// userdata pointer of the process that built the graph.
+pub const GGML_OP_CUSTOM: [u8; 4] = sys::ggml_op_GGML_OP_CUSTOM.to_le_bytes();
+
 /// A GGUF metadata value.
 #[derive(Debug, Clone)]
 pub enum Value {

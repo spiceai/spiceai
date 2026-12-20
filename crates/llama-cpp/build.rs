@@ -263,6 +263,8 @@ fn bindings(root: &Path) {
         .allowlist_type("spice_draft_kind")
         .allowlist_type("ggml_log_level")
         .allowlist_type("ggml_backend_dev_type")
+        // For the tests that speak the RPC protocol to a server themselves (`testing`).
+        .allowlist_type("ggml_op")
         .allowlist_var("LLAMA_.*")
         .allowlist_var("RPC_PROTO_MAJOR_VERSION")
         // llama.cpp is C++ behind a C API, and an exception it does not catch would unwind
