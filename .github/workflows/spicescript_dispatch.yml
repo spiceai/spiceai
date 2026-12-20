@@ -59,13 +59,27 @@ jobs:
           RUN_ID: ${{ inputs.run_id }}
         run: |
           set -euo pipefail
-          names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+          names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" --paginate \
             -q '.artifacts[] | select(.expired | not) | .name')
           has() { grep -qx "$1" <<<"$names"; }
-          # An E2E Test CI run holds spice and spiced in one artifact; a release
-          # or nightly build holds each in its own tarball.
+          # An E2E Test CI run holds spiced in build_linux_x86_64 and the spice CLI
+          # in build_linux_x86_64_cli, which its `Build Linux x64 CLI binaries` job
+          # uploads; a run of a workflow file without that job holds both in
+          # build_linux_x86_64. A release or nightly build holds each in its own
+          # tarball.
           if has build_linux_x86_64; then
-            spiced=build_linux_x86_64; spice=build_linux_x86_64
+            spiced=build_linux_x86_64
+            if has build_linux_x86_64_cli; then
+              spice=build_linux_x86_64_cli
+            else
+              jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100&filter=latest" --paginate \
+                -q '.jobs[].name')
+              if grep -qx 'Build Linux x64 CLI binaries' <<<"$jobs"; then
+                echo "::error::Run $RUN_ID built the spice CLI in its own job but holds no unexpired build_linux_x86_64_cli artifact, so its spiced cannot be tested with its own CLI. Rerun that job, or pick a run that holds both."
+                exit 1
+              fi
+              spice=build_linux_x86_64
+            fi
           elif has spiced_linux_x86_64; then
             spiced=spiced_linux_x86_64
             spice=$(has spice_linux_x86_64 && echo spice_linux_x86_64 || true)

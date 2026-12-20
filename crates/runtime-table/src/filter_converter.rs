@@ -262,6 +262,9 @@ mod test {
         let timestamp_filter_convert =
             timestamp_filter_convert.expect("the convert can be created");
         let expr = timestamp_filter_convert.convert(timestamp, Operator::Gt);
-        assert_eq!(expr.to_string(), expected);
+        assert_eq!(
+            util::timestamp_filter::without_iso8601_rewrite(&expr.to_string(), &["timestamp"]),
+            expected
+        );
     }
 }

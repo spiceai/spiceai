@@ -126,7 +126,15 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BUILD_RUN: ${{ inputs.needs_resolve_build_run }}
-        run: gh run download "$BUILD_RUN" -R "$GITHUB_REPOSITORY" -n build_linux_x86_64 -D ./build
+        # build_linux_x86_64 and, from a run that built the CLI in its own job,
+        # build_linux_x86_64_cli (see `holds_build` in trunk_tests.yml). gh extracts each
+        # artifact a pattern matches into a directory of its own, so the binaries are moved up.
+        run: |
+          set -euo pipefail
+          gh run download "$BUILD_RUN" -R "$GITHUB_REPOSITORY" -p 'build_linux_x86_64*' -D "$RUNNER_TEMP/e2e-build"
+          mkdir -p ./build
+          find "$RUNNER_TEMP/e2e-build" -type f \( -name spiced -o -name spice \) -exec mv {} ./build/ \;
+          ls -la ./build
 
       - name: Download this run's build
         if: inputs.needs_resolve_build_run == ''
