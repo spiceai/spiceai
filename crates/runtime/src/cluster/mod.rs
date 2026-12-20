@@ -2779,6 +2779,10 @@ async fn executor_bind_app(
 /// This executor's GPUs, for the schedulers to place models on, with `applied_sequence`: the
 /// sequence up to which it has applied every placement. No GPUs in a build without local
 /// models. Listing them starts the inference engine's backend, which can block.
+#[cfg_attr(
+    not(feature = "models"),
+    expect(clippy::unused_async, reason = "the same signature as with models")
+)]
 pub(crate) async fn local_gpu_inventory(applied_sequence: u64) -> runtime_proto::GpuInventory {
     #[cfg(feature = "models")]
     let gpus = tokio::task::spawn_blocking(llms::chat::engine::gpus)

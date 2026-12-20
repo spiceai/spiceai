@@ -1242,13 +1242,7 @@ impl Runtime {
     ) -> HashMap<String, runtime_api_types::v1::ModelPlacement> {
         #[cfg(feature = "models")]
         if let Some(registry) = self.scheduler_executor_registry() {
-            let forwarded: Vec<String> = self
-                .llm_runtime_stores
-                .forwarded()
-                .read()
-                .iter()
-                .cloned()
-                .collect();
+            let forwarded = self.llm_runtime_stores.forwarded().read().clone();
             return forwarded
                 .into_iter()
                 .filter_map(|model| {

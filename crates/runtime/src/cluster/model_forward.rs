@@ -377,16 +377,20 @@ mod tests {
         }
     }
 
-    fn group(ranks: Vec<GroupRank>) -> Option<ModelGroup> {
-        Some(ModelGroup { sequence: 3, ranks })
+    /// The executor, or the error's kind and message, of `serving_executor`.
+    fn outcome(served: Result<String, ApiError>) -> Result<String, (Option<ApiErrorKind>, String)> {
+        served.map_err(|e| (ApiErrorKind::of(&e), e.message))
     }
 
-    /// The executor, or the error's kind and message, of `serving_executor`.
+    /// `outcome` for a model placed with `ranks`.
     fn serving(
         model: &str,
-        group: Option<ModelGroup>,
+        ranks: Vec<GroupRank>,
     ) -> Result<String, (Option<ApiErrorKind>, String)> {
-        serving_executor(model, group).map_err(|e| (ApiErrorKind::of(&e), e.message))
+        outcome(serving_executor(
+            model,
+            Some(ModelGroup { sequence: 3, ranks }),
+        ))
     }
 
     fn later(message: &str) -> Result<String, (Option<ApiErrorKind>, String)> {
@@ -400,18 +404,13 @@ mod tests {
     #[test]
     fn a_request_before_each_rank_is_ready_says_which_model_rank_and_executor() {
         assert_eq!(
-            serving("qwen", None),
+            outcome(serving_executor("qwen", None)),
             later("Model 'qwen' is not loaded on any executor yet. Retry once it is ready.")
         );
         assert_eq!(
             serving(
                 "qwen",
-                group(vec![rank(
-                    0,
-                    Some("executor-0"),
-                    HeldModelState::Loading,
-                    ""
-                )])
+                vec![rank(0, Some("executor-0"), HeldModelState::Loading, "")]
             ),
             later(
                 "Model 'qwen' is still loading on executor 'executor-0'. Retry once it is ready."
@@ -420,12 +419,12 @@ mod tests {
         assert_eq!(
             serving(
                 "qwen",
-                group(vec![rank(
+                vec![rank(
                     0,
                     Some("executor-0"),
                     HeldModelState::Error,
                     "out of memory"
-                )])
+                )]
             ),
             failed(
                 "Model 'qwen' failed to load on executor 'executor-0', so it cannot serve requests. Cause: out of memory"
@@ -434,7 +433,7 @@ mod tests {
         assert_eq!(
             serving(
                 "qwen",
-                group(vec![rank(0, Some("executor-0"), HeldModelState::Ready, "")])
+                vec![rank(0, Some("executor-0"), HeldModelState::Ready, "")]
             ),
             Ok("executor-0".to_string())
         );
@@ -442,10 +441,10 @@ mod tests {
         assert_eq!(
             serving(
                 "qwen",
-                group(vec![
+                vec![
                     ready.clone(),
                     rank(1, None, HeldModelState::Unspecified, "")
-                ])
+                ]
             ),
             later(
                 "Model 'qwen' has no executor for rank 1 (127.0.0.2), so it cannot serve requests. Retry once the scheduler places it again."
@@ -454,10 +453,10 @@ mod tests {
         assert_eq!(
             serving(
                 "qwen",
-                group(vec![
+                vec![
                     ready.clone(),
                     rank(1, Some("executor-1"), HeldModelState::Loading, "")
-                ])
+                ]
             ),
             later(
                 "Model 'qwen' is still loading rank 1 on executor 'executor-1'. Retry once it is ready."
@@ -466,10 +465,10 @@ mod tests {
         assert_eq!(
             serving(
                 "qwen",
-                group(vec![
+                vec![
                     ready.clone(),
                     rank(1, Some("executor-1"), HeldModelState::Error, "no GPU")
-                ])
+                ]
             ),
             failed(
                 "Model 'qwen' failed to load rank 1 on executor 'executor-1', so it cannot serve requests. Cause: no GPU"
@@ -478,10 +477,10 @@ mod tests {
         assert_eq!(
             serving(
                 "qwen",
-                group(vec![
+                vec![
                     ready,
                     rank(1, Some("executor-1"), HeldModelState::Ready, "")
-                ])
+                ]
             ),
             Ok("executor-0".to_string())
         );

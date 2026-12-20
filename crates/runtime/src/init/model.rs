@@ -495,13 +495,12 @@ impl Runtime {
     }
 
     #[cfg(not(feature = "models"))]
-    #[expect(clippy::unused_async, reason = "the same signature as with models")]
-    async fn cluster_load(
+    fn cluster_load(
         &self,
         _m: &SpicepodModel,
         _params: &HashMap<String, SecretString>,
-    ) -> Result<ClusterLoad, llms::chat::Error> {
-        Ok(ClusterLoad::Local)
+    ) -> impl Future<Output = Result<ClusterLoad, llms::chat::Error>> {
+        std::future::ready(Ok(ClusterLoad::Local))
     }
 
     /// The status, on this scheduler, of model `name` that it forwards: what the executors of
