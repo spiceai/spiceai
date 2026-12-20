@@ -28,9 +28,8 @@ arrow.workspace = true
 async-stream.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
-# The `Tz` clickhouse-rs uses, which is still crates.io 0.8; move both to 0.10
-# together (crates/chrono-tz/README.md).
-chrono-tz = "0.8.6"
+# Same `Tz` as clickhouse-rs; resolves to the vendored crate (crates/chrono-tz).
+chrono-tz = "0.10"
 clickhouse-rs.workspace = true
 data-connector-api = { path = "../../data-connector-api" }
 data_components = { path = "../../data_components" }

@@ -44,11 +44,6 @@ ignore = [
   # 0.14.3 does not. Remove this entry when all forked crates use `object_store`
   # 0.14.3 or later. Owner: data components/runtime.
   "RUSTSEC-2026-0542",
-  # `chrono-tz` 0.8 and `chrono-tz-build` 0.2 are unmaintained. Only the
-  # `clickhouse-rs` fork pulls them. Remove both entries after the fork moves to
-  # `chrono-tz` 0.10 and the pinned rev is bumped. Owner: data connectors.
-  "RUSTSEC-2026-0555",
-  "RUSTSEC-2026-0559",
   # `proc-macro-error2` is unmaintained. Reached through `tabled_derive`, `tabled`,
   # `sideway` and `mistralrs-quant` (local models); `sideway` has no newer release.
   # Owner: llms.
