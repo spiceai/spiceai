@@ -160,8 +160,7 @@ impl CatalogConnector for CayenneCatalogConnector {
             .read()
             .await
             .as_ref()
-            .map(|app| (app.runtime.adaptive_tuning, app.runtime.params.clone()))
-            .unwrap_or_default();
+            .map_or_default(|app| (app.runtime.adaptive_tuning, app.runtime.params.clone()));
         let runtime_env = runtime.datafusion().ctx.runtime_env();
         let Some(engine) = runtime.datafusion().accelerator_engine.clone() else {
             return Err(super::Error::UnableToGetCatalogProvider {

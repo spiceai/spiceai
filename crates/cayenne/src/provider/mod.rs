@@ -126,6 +126,7 @@ pub(crate) mod query_admission;
 pub(crate) mod retention;
 pub(crate) mod runtime_restricted_scan;
 pub(crate) mod scan;
+pub(crate) mod scan_cache_store;
 pub(crate) mod scan_file_statistics;
 #[cfg(test)]
 mod seq_shift_bench;
@@ -194,13 +195,15 @@ pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWrite
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
 pub use table::{
     CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder, FileDeletionHold,
-    IndexPersistence, LastSmallFileCompactPath, LookupIndexSnapshotHold,
+    IndexPersistence, InlineDeletionVectors, LastSmallFileCompactPath, LookupIndexSnapshotHold,
     PreparedAppendSnapshotPublish, ScanViewReuse, SnapshotDirPins, replica_lags,
+    sort_fits_one_merge,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{
     QueryObservations, deregister_query_observations, global_qph, record_global_query,
     record_query_latency, register_query_observations, set_cpu_burstable, set_global_memory_budget,
+    set_scan_cache_budget,
 };
 pub use write_budget::{
     EncodeBudgetSnapshot, cap_global_encode_concurrency, encode_budget_snapshot,
@@ -438,6 +441,21 @@ pub enum Error {
 impl From<CatalogError> for Error {
     fn from(source: CatalogError) -> Self {
         Error::Catalog { source }
+    }
+}
+
+impl Error {
+    /// Whether this is `DataFusion` running out of memory, under whatever context
+    /// wraps it.
+    pub(crate) fn is_resources_exhausted(&self) -> bool {
+        matches!(
+            self,
+            Self::DataFusion { source }
+                if matches!(
+                    source.find_root(),
+                    datafusion_common::DataFusionError::ResourcesExhausted(_)
+                )
+        )
     }
 }
 
@@ -3279,6 +3297,7 @@ mod tests {
                 statistics_blob: vec![1, 2, 3],
                 num_rows: 1,
                 ndv_sketches: None,
+                sketched_files: Vec::new(),
                 num_rows_exact: true,
             })
             .await

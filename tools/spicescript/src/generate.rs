@@ -444,8 +444,7 @@ fn date_text(days: i64) -> String {
 
 fn timestamp_text(micros: i64) -> String {
     chrono::DateTime::from_timestamp_micros(micros)
-        .map(|t| t.naive_utc().format("%Y-%m-%d %H:%M:%S%.6f").to_string())
-        .unwrap_or_default()
+        .map_or_default(|t| t.naive_utc().format("%Y-%m-%d %H:%M:%S%.6f").to_string())
 }
 
 #[cfg(test)]

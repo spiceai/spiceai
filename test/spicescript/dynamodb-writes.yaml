@@ -1,5 +1,5 @@
 name: dynamodb-writes
-duration: 18s
+duration: 42s
 description: >
   DynamoDB through Spice: INSERT (several types) and DELETE (by key, by a
   composite key tuple) write to the table, as a scan of it shows; DELETE and
