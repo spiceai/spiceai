@@ -115,6 +115,7 @@ async fn run_check<F, Fut>(
             .next_duration()
             .unwrap_or_else(|| Duration::from_secs(300));
         tracing::warn!("{}", retry_message(check, &err, delay));
+        check.retrying(err);
         tokio::select! {
             () = tokio::time::sleep(delay) => {}
             () = shutdown.cancelled() => return,

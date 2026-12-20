@@ -36,7 +36,7 @@ use object_store::{
     ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload,
     PutResult, RenameOptions, UpdateVersion,
 };
-use object_store_occ::{Enforcement, probe_conditional_writes};
+use object_store_occ::{Enforcement, probe_conditional_writes_with_error};
 use serde::{Deserialize, Serialize};
 use snafu::prelude::*;
 use tokio::sync::watch;
@@ -122,13 +122,27 @@ pub enum CheckError {
     /// request or could not be reached. Running it again can pass.
     #[snafu(display("{cause}"))]
     Unfinished { cause: String },
+
+    /// Keep the operation in the startup diagnostic and the store's answer for datasets.
+    #[snafu(display("{cause}"))]
+    Store {
+        cause: String,
+        source: Arc<ObjectStoreError>,
+    },
 }
 
 impl CheckError {
     /// Whether running the check again can pass.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Unfinished { .. })
+        matches!(self, Self::Unfinished { .. } | Self::Store { .. })
+    }
+
+    fn store(cause: String, source: ObjectStoreError) -> Self {
+        Self::Store {
+            cause,
+            source: Arc::new(source),
+        }
     }
 
     #[must_use]
@@ -146,7 +160,7 @@ impl CheckError {
 ///
 /// # Errors
 ///
-/// Returns [`CheckError::Unfinished`] when the check could not finish, and
+/// Returns a [retryable error](CheckError::is_retryable) when the check could not finish, and
 /// another variant when the location must not be used.
 pub async fn check_location(
     store: &dyn ObjectStore,
@@ -228,9 +242,10 @@ pub async fn check_location(
             Err(ObjectStoreError::NotFound { .. }) if updating => {}
             Err(err) => {
                 let action = if updating { "update" } else { "create" };
-                return Err(CheckError::unfinished(format!(
-                    "could not {action} '{format_path}': {err}"
-                )));
+                return Err(CheckError::store(
+                    format!("could not {action} '{format_path}': {err}"),
+                    err,
+                ));
             }
         }
     }
@@ -244,7 +259,7 @@ async fn check_conditional_writes(
     prefix: &Path,
     location: &str,
 ) -> Result<(), CheckError> {
-    let support = probe_conditional_writes(store, prefix).await;
+    let (support, error) = probe_conditional_writes_with_error(store, prefix).await;
     if support.update == Enforcement::Ignored {
         return ConditionsIgnoredSnafu {
             location,
@@ -263,7 +278,10 @@ async fn check_conditional_writes(
         return ConditionsUnsupportedSnafu { location }.fail();
     }
     if let Some(reason) = support.inconclusive_reason() {
-        return Err(CheckError::unfinished(reason));
+        return Err(match error {
+            Some(error) => CheckError::store(reason.to_owned(), error),
+            None => CheckError::unfinished(reason),
+        });
     }
 
     Ok(())
@@ -277,9 +295,10 @@ async fn read_format_file(
         Ok(result) => result,
         Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
         Err(err) => {
-            return Err(CheckError::unfinished(format!(
-                "could not read '{path}': {err}"
-            )));
+            return Err(CheckError::store(
+                format!("could not read '{path}': {err}"),
+                err,
+            ));
         }
     };
     let version = UpdateVersion {
@@ -289,7 +308,7 @@ async fn read_format_file(
     let bytes = result
         .bytes()
         .await
-        .map_err(|err| CheckError::unfinished(format!("could not read '{path}': {err}")))?;
+        .map_err(|err| CheckError::store(format!("could not read '{path}': {err}"), err))?;
     Ok(Some((bytes, version)))
 }
 
@@ -340,9 +359,10 @@ fn add_format_address(bytes: &[u8], address: &str, path: &Path) -> Result<PutPay
     Ok(updated.into())
 }
 
+/// The latest completed attempt, retained during backoff and the following attempt.
 #[derive(Debug, Clone)]
-enum Outcome {
-    Pending,
+pub enum CheckAttempt {
+    Retrying(Arc<CheckError>),
     Passed(StateLocationRole),
     Refused(Arc<str>),
 }
@@ -352,7 +372,7 @@ enum Outcome {
 #[derive(Debug)]
 pub struct StateLocationCheck {
     location: String,
-    outcome: watch::Sender<Outcome>,
+    outcome: watch::Sender<Option<CheckAttempt>>,
     features: parking_lot::Mutex<BTreeSet<StateFeature>>,
     guarded: parking_lot::Mutex<BTreeSet<StateFeature>>,
 }
@@ -362,7 +382,7 @@ impl StateLocationCheck {
     pub fn new(location: impl Into<String>) -> Arc<Self> {
         Arc::new(Self {
             location: location.into(),
-            outcome: watch::Sender::new(Outcome::Pending),
+            outcome: watch::Sender::new(None),
             features: parking_lot::Mutex::default(),
             guarded: parking_lot::Mutex::default(),
         })
@@ -409,15 +429,33 @@ impl StateLocationCheck {
     }
 
     pub fn pass(&self, role: StateLocationRole) {
-        self.outcome.send_replace(Outcome::Passed(role));
+        self.outcome.send_replace(Some(CheckAttempt::Passed(role)));
+    }
+
+    pub fn retrying(&self, error: CheckError) {
+        self.outcome
+            .send_replace(Some(CheckAttempt::Retrying(Arc::new(error))));
+    }
+
+    /// Dataset loads retry independently. Only the first attempt can delay a load.
+    pub async fn wait_for_attempt(&self) -> CheckAttempt {
+        let mut outcome = self.outcome.subscribe();
+        loop {
+            if let Some(attempt) = outcome.borrow_and_update().as_ref() {
+                return attempt.clone();
+            }
+            if let Err(err) = outcome.changed().await {
+                return CheckAttempt::Refused(err.to_string().into());
+            }
+        }
     }
 
     /// The role of a location that has passed its check.
     #[must_use]
     pub fn role(&self) -> Option<StateLocationRole> {
         match &*self.outcome.borrow() {
-            Outcome::Passed(role) => Some(role.clone()),
-            Outcome::Pending | Outcome::Refused(_) => None,
+            Some(CheckAttempt::Passed(role)) => Some(role.clone()),
+            None | Some(CheckAttempt::Retrying(_) | CheckAttempt::Refused(_)) => None,
         }
     }
 
@@ -430,9 +468,9 @@ impl StateLocationCheck {
         let mut outcome = self.outcome.subscribe();
         loop {
             match &*outcome.borrow_and_update() {
-                Outcome::Passed(role) => return Ok(role.clone()),
-                Outcome::Refused(reason) => return Err(Arc::clone(reason)),
-                Outcome::Pending => {}
+                Some(CheckAttempt::Passed(role)) => return Ok(role.clone()),
+                Some(CheckAttempt::Refused(reason)) => return Err(Arc::clone(reason)),
+                None | Some(CheckAttempt::Retrying(_)) => {}
             }
             // The sender is held by self while this future is pending.
             outcome
@@ -444,7 +482,8 @@ impl StateLocationCheck {
 
     /// Refuses the location for `reason`: guarded writes fail with it.
     pub fn refuse(&self, reason: impl Into<Arc<str>>) {
-        self.outcome.send_replace(Outcome::Refused(reason.into()));
+        self.outcome
+            .send_replace(Some(CheckAttempt::Refused(reason.into())));
     }
 
     /// Waits until the check has finished. Returns why it refused the
@@ -1140,6 +1179,49 @@ mod tests {
         assert_eq!(
             read_format(&store).await,
             serde_json::json!({"format-version":FORMAT_VERSION,"location":"s3://my-bucket/spice"})
+        );
+    }
+
+    #[tokio::test]
+    async fn retrying_check_reports_the_latest_failure_but_keeps_writes_waiting() {
+        let check = StateLocationCheck::new(LOCATION);
+        let mut role = std::pin::pin!(check.wait_for_role());
+        let mut write = std::pin::pin!(check.wait_until_writable());
+        let mut attempt = std::pin::pin!(check.wait_for_attempt());
+        assert!(futures::poll!(&mut attempt).is_pending());
+        assert!(futures::poll!(&mut role).is_pending());
+        assert!(futures::poll!(&mut write).is_pending());
+
+        let error = check_location(&TestStore::failing_writes(), &prefix(), LOCATION)
+            .await
+            .expect_err("the conditional write probe fails");
+        check.retrying(error);
+        let std::task::Poll::Ready(CheckAttempt::Retrying(error)) = futures::poll!(&mut attempt)
+        else {
+            panic!("a dataset must see the failed check attempt");
+        };
+        assert!(matches!(error.as_ref(), CheckError::Store { source, .. }
+            if matches!(source.as_ref(), ObjectStoreError::PermissionDenied { .. })));
+        check.retrying(CheckError::unfinished("second failure"));
+        assert!(
+            matches!(futures::poll!(std::pin::pin!(check.wait_for_attempt())),
+            std::task::Poll::Ready(CheckAttempt::Retrying(error)) if error.to_string() == "second failure")
+        );
+        assert_eq!(check.role(), None);
+        assert!(futures::poll!(&mut role).is_pending());
+        assert!(futures::poll!(&mut write).is_pending());
+
+        let replica = StateLocationRole::ReadReplica {
+            recorded_address: "s3://writer/spice".into(),
+        };
+        check.pass(replica.clone());
+        assert_eq!(role.await, Ok(replica.clone()));
+        assert!(
+            matches!(check.wait_for_attempt().await, CheckAttempt::Passed(role) if role == replica)
+        );
+        assert!(
+            matches!(write.await, Err(ObjectStoreError::Generic { store: "runtime.state", source })
+            if matches!(source.downcast_ref(), Some(GuardError::ReadReplica { .. })))
         );
     }
 

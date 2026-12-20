@@ -45,7 +45,7 @@ pub mod metrics;
 pub mod scheduler_deprecation;
 
 pub use check::{
-    CheckError, FORMAT_FILE, FORMAT_VERSION, RUNTIME_STATE_DOCS, StateLocationCheck,
+    CheckAttempt, CheckError, FORMAT_FILE, FORMAT_VERSION, RUNTIME_STATE_DOCS, StateLocationCheck,
     StateLocationRole, check_location,
 };
 

@@ -1532,6 +1532,11 @@ impl HttpRateControlRegistry {
     /// the origin keeps its settings until a restart, because the leases
     /// granted to this instance belong to the controller that holds them.
     pub async fn release_dataset(&self, dataset: &TableReference) {
+        // No controller can register before the role is known. Removing a
+        // dataset during startup must not wait for an unreachable store.
+        if self.rate_controllers.read().await.is_empty() {
+            return;
+        }
         if self.writer_persistence().await.is_some() {
             return;
         }
@@ -2398,6 +2403,15 @@ mod tests {
                 refresh,
             ));
             registry.start_persistence_task(Some(Arc::clone(&check)));
+            check.retrying(runtime_state_location::CheckError::unfinished(
+                "store offline",
+            ));
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                registry.release_dataset(&TableReference::bare("never_loaded")),
+            )
+            .await
+            .expect("removing a dataset with no registrations must not wait for a role");
             match outcome {
                 Ok(role) => check.pass(role),
                 Err(reason) => check.refuse(reason),

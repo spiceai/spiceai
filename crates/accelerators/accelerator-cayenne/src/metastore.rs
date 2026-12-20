@@ -34,7 +34,8 @@ use runtime_acceleration::sidecar::{AcceleratorSidecar, OpenOption};
 use runtime_checkpoint_api::CheckpointError;
 use runtime_checkpoint_sqlite::SqliteSidecar;
 use runtime_state_location::{
-    LocationStore, StateFeature, StateLocationCheck, StateLocationRole, canonical_location,
+    CheckAttempt, CheckError, LocationStore, StateFeature, StateLocationCheck, StateLocationRole,
+    canonical_location,
 };
 use snafu::prelude::*;
 use spicepod::component::runtime::{StateLocation, StateSource};
@@ -1166,13 +1167,11 @@ async fn shared_location_replica(
             &location.location,
         ))
     })?;
-    match check
-        .wait_for_role()
-        .await
-        .map_err(|detail| Error::InvalidConfiguration { detail })?
-    {
-        StateLocationRole::Writer => Ok(None),
-        StateLocationRole::ReadReplica { recorded_address } => Ok(Some((
+    match check.wait_for_attempt().await {
+        CheckAttempt::Refused(detail) => Err(Error::InvalidConfiguration { detail }),
+        CheckAttempt::Retrying(error) => Err(check_failure(&location.location, &error)),
+        CheckAttempt::Passed(StateLocationRole::Writer) => Ok(None),
+        CheckAttempt::Passed(StateLocationRole::ReadReplica { recorded_address }) => Ok(Some((
             Arc::clone(check),
             ReplicatedLocation {
                 recorded_address,
@@ -1356,6 +1355,15 @@ fn checkpoint_page_uploads(location: &str) -> usize {
     }
 }
 
+/// Reuse the failed request so a dataset does not spend another client retry
+/// interval trying to diagnose the same outage.
+pub(super) fn check_failure(location: &str, error: &CheckError) -> Error {
+    match error {
+        CheckError::Store { source, .. } => open_failure(location, false, Arc::clone(source)),
+        _ => open_failure(location, false, error.to_string()),
+    }
+}
+
 /// The error of a failure to open the object-native catalog at `location`: one that names
 /// the `runtime.state` setting to fix when [`state_location_problem`] finds one, and
 /// [`Error::AccelerationInitializationFailed`] otherwise. An `instance_local` catalog is in
@@ -1472,7 +1480,11 @@ fn state_location_problem(
         None => text.to_string(),
     };
     std::iter::successors(Some(error), |error| error.source()).find_map(|error| {
-        if let Some(store_error) = error.downcast_ref::<object_store::Error>() {
+        if let Some(store_error) = error.downcast_ref::<object_store::Error>().or_else(|| {
+            error
+                .downcast_ref::<Arc<object_store::Error>>()
+                .map(Arc::as_ref)
+        }) {
             let text = store_error.to_string();
             let answer = std::error::Error::source(store_error).map_or_default(ToString::to_string);
             let problem = match store_error {
@@ -2333,6 +2345,82 @@ mod replica_open_tests {
                 if recorded_address.as_ref() == recorded
                     && configured_address == location.as_str()
         ));
+    }
+
+    fn failed_attempts() -> [(String, object_store::Error); 3] {
+        let missing = object_store::Error::NotFound {
+            path: "state/_spice/probe".into(),
+            source: "404 Not Found: <Code>NoSuchBucket</Code>".into(),
+        };
+        let denied = object_store::Error::PermissionDenied {
+            path: "state/_spice/format.json".into(),
+            source: "403 Forbidden: <Code>SignatureDoesNotMatch</Code>".into(),
+        };
+        let down = object_store::Error::Generic {
+            store: "S3",
+            source: "connection refused".into(),
+        };
+        [
+            (
+                format!(
+                    "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: its bucket 'bucket' does not exist, so datasets accelerated there cannot load. Create the bucket, or set `runtime.state.location` to a location in a bucket that exists. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {missing}"
+                ),
+                missing,
+            ),
+            (
+                format!(
+                    "Failed to open `runtime.state.location` 's3://bucket/state/' for Cayenne: the location rejected the credentials in `runtime.state.params`, so datasets accelerated there cannot load. Correct `s3_key` and `s3_secret` (or the identity `s3_auth` selects) in `runtime.state.params`. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimestate Cause: {denied}"
+                ),
+                denied,
+            ),
+            (
+                "Acceleration initialization failed: Generic S3 error: connection refused"
+                    .to_string(),
+                down,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn stored_replica_table_reports_failed_attempts() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let check = StateLocationCheck::new("s3://bucket/state/");
+        let dataset = source(directory.path(), "orders", &check);
+        let accelerator = CayenneAccelerator::new();
+        for (expected, error) in failed_attempts() {
+            check.retrying(CheckError::Store {
+                cause: format!("failed check: {error}"),
+                source: Arc::new(error),
+            });
+            let result = accelerator
+                .stored_replica_table(&dataset, "sink:")
+                .now_or_never()
+                .expect("a dataset must not wait for another attempt");
+            assert_eq!(result.expect_err("unknown role").to_string(), expected);
+        }
+        check.pass(StateLocationRole::Writer);
+        assert!(matches!(
+            accelerator.stored_replica_table(&dataset, "sink:").await,
+            Ok(data_accelerator_api::StoredReplicaTable::NotReplicated)
+        ));
+    }
+
+    #[tokio::test]
+    async fn shared_location_replica_reports_failed_attempts() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let check = StateLocationCheck::new("s3://bucket/state/");
+        let dataset = source(directory.path(), "orders", &check);
+        let location = object_native_location(&dataset).expect("shared location");
+        for (expected, error) in failed_attempts() {
+            check.retrying(CheckError::Store {
+                cause: format!("failed check: {error}"),
+                source: Arc::new(error),
+            });
+            let result = shared_location_replica(&dataset, &location, false)
+                .now_or_never()
+                .expect("a catalog open must not wait for another attempt");
+            assert_eq!(result.expect_err("unknown role").to_string(), expected);
+        }
     }
 
     #[tokio::test]

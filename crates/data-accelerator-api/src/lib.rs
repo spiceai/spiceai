@@ -590,6 +590,11 @@ pub enum StoredReplicaTable {
 pub enum StoredReplicaTableError {
     #[snafu(display("This accelerator does not support reading a replicated table definition"))]
     Unsupported,
+    /// The state location is still being checked. Retry bootstrap once its role is known.
+    #[snafu(display("{source}"))]
+    StateLocationCheck {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     #[snafu(display("Failed to read the replicated table definition: {source}"))]
     Storage {
         source: Box<dyn std::error::Error + Send + Sync>,

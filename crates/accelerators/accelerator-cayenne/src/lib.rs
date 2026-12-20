@@ -4763,6 +4763,7 @@ impl DataAccelerator for CayenneAccelerator {
         data_accelerator_api::StoredReplicaTableError,
     > {
         use data_accelerator_api::{StoredReplicaTable, StoredReplicaTableError};
+        use runtime_state_location::{CheckAttempt, StateLocationRole};
 
         // Waiting here keeps a copied dataset off the writer load path even
         // when its state-location check has not finished yet.
@@ -4775,14 +4776,19 @@ impl DataAccelerator for CayenneAccelerator {
         let Some(check) = source.state_location_check() else {
             return Ok(StoredReplicaTable::NotReplicated);
         };
-        let recorded_address = match check.wait_for_role().await {
-            Ok(runtime_state_location::StateLocationRole::Writer) => {
+        let recorded_address = match check.wait_for_attempt().await {
+            CheckAttempt::Passed(StateLocationRole::Writer) => {
                 return Ok(StoredReplicaTable::NotReplicated);
             }
-            Ok(runtime_state_location::StateLocationRole::ReadReplica { recorded_address }) => {
+            CheckAttempt::Passed(StateLocationRole::ReadReplica { recorded_address }) => {
                 recorded_address
             }
-            Err(reason) => {
+            CheckAttempt::Retrying(error) => {
+                return Err(StoredReplicaTableError::StateLocationCheck {
+                    source: metastore::check_failure(check.location(), &error).into(),
+                });
+            }
+            CheckAttempt::Refused(reason) => {
                 return Err(StoredReplicaTableError::Storage {
                     source: reason.to_string().into(),
                 });

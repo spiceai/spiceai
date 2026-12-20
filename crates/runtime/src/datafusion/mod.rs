@@ -4494,7 +4494,7 @@ impl DataFusion {
         }
     }
 
-    async fn generation_lock(&self, name: &TableReference) -> Result<GenerationPermit> {
+    pub(crate) fn revoke_accelerator_bootstrap(&self, name: &TableReference) {
         if let Some(owner) = self
             .bootstrap_owners
             .lock()
@@ -4503,6 +4503,10 @@ impl DataFusion {
         {
             owner.revoke();
         }
+    }
+
+    async fn generation_lock(&self, name: &TableReference) -> Result<GenerationPermit> {
+        self.revoke_accelerator_bootstrap(name);
         self.change_generations
             .lock(name)
             .await
