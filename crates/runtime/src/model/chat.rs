@@ -137,19 +137,18 @@ pub async fn try_to_chat_model(
         cluster: rt.df.cluster_config.effective_role().is_some(),
         placement: rt.model_placement(&component.name),
     };
-    let model = match forwarded_chat(&rt, &component.name)? {
-        Some(forwarded) => forwarded,
-        None => {
-            let model = construct_model(
-                component,
-                params,
-                &secrets,
-                rt.token_provider_registry(),
-                &topology,
-            )
-            .await?;
-            sent_to_rank_zero(&rt, &component.name, model)?
-        }
+    let model = if let Some(forwarded) = forwarded_chat(&rt, &component.name)? {
+        forwarded
+    } else {
+        let model = construct_model(
+            component,
+            params,
+            &secrets,
+            rt.token_provider_registry(),
+            &topology,
+        )
+        .await?;
+        sent_to_rank_zero(&rt, &component.name, model)?
     };
 
     // Handle tool usage
