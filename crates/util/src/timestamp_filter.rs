@@ -71,8 +71,12 @@ fn convert_timestamp_expr(
             // Compare the column in its extended spelling, so ISO 8601 basic
             // (compact) values such as `20251220` order the same way as
             // `2025-12-20`. Extended values pass through the rewrite unchanged.
+            // `regexp_replace` returns `Utf8`. A Parquet string column is often
+            // `LargeUtf8`, and comparing that with a `Utf8` literal fails with
+            // `Invalid comparison operation: LargeUtf8 >= Utf8`, so compare both
+            // sides as `Utf8`.
             binary_expr(
-                iso8601_extended_spelling(ident(time_column)),
+                cast(iso8601_extended_spelling(ident(time_column)), DataType::Utf8),
                 op,
                 lit(iso_string),
             )
