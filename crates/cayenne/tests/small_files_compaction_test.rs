@@ -214,29 +214,6 @@ async fn count_rows(ctx: &SessionContext, table_name: &str) -> i64 {
         .value(0)
 }
 
-/// Every `id` the table serves, sorted, each as often as it is served.
-async fn sorted_ids(ctx: &SessionContext, table_name: &str) -> Vec<i64> {
-    let batches = ctx
-        .sql(&format!("SELECT id FROM {table_name} ORDER BY id"))
-        .await
-        .expect("id sql planned")
-        .collect()
-        .await
-        .expect("ids collected");
-    batches
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("id column")
-                .values()
-                .to_vec()
-        })
-        .collect()
-}
-
 async fn count_rows_matching(ctx: &SessionContext, table_name: &str, where_clause: &str) -> i64 {
     let df = ctx
         .sql(&format!(
@@ -1554,37 +1531,29 @@ async fn sorted_small_file_pass_takes_the_runs_one_merge_takes(
     Ok(())
 }
 
-test_on_data_store!(
-    sorted_small_file_pass_leaves_files_with_new_deletes_and_stays_within_one_merge
-);
-/// A pass over an append-only sorted table whose newest position deletes name
-/// some of its files merges files whose deletes have settled, and no more of
-/// them than one merge of sorted runs takes: a file whose deletes are new is
-/// likeliest to be hit again during the encode, so it keeps them for a later
-/// pass, and it takes no run of the merge.
+test_on_data_store!(sorted_small_file_pass_takes_only_the_deleted_files_when_they_fill_the_merge);
+/// When the files position deletion vectors name take every run one merge
+/// takes, the pass takes those files alone: it must retire every vector, and
+/// any other file would push it past one merge into sorting every row.
 ///
 /// The pool gives a merge room for 4 runs. 4 interleaved writes each lose one
-/// row to a delete, so a vector names each, and 8 more writes make the first
-/// pass over the settled files due. The 8 hold more rows than one merge's
-/// memory sorts. The pass merges 4 of them into 1, leaves the other 4 and the
-/// 4 named files as they are, and keeps every vector; the deleted rows stay
-/// gone.
-async fn sorted_small_file_pass_leaves_files_with_new_deletes_and_stays_within_one_merge(
+/// row to a delete, so a vector names each, and 4 more writes make the first
+/// pass due. The 8 files hold more rows than one merge's memory sorts. The pass merges the 4 named files into 1 without the deleted
+/// rows, retires every vector, and leaves the 4 later files as they are.
+async fn sorted_small_file_pass_takes_only_the_deleted_files_when_they_fill_the_merge(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     const RUNS_ONE_MERGE_TAKES: usize = 4;
-    const NAMED: usize = 4;
-    const SETTLED: usize = 8;
-    const WRITES: usize = NAMED + SETTLED;
-    let name = "sorted_pass_new_deletes_one_merge";
+    const WRITES: usize = 8;
+    let name = "sorted_pass_deleted_files_fill_merge";
     let schema = pk_schema();
     let config = VortexConfig {
-        compaction_trigger_files: SETTLED,
+        compaction_trigger_files: WRITES,
         ..sorted_compaction_config_at_8_mib()
     };
     let batch_rows: i64 = 12_000;
     let writes = i64::try_from(WRITES).expect("fits");
-    let named = i64::try_from(NAMED).expect("fits");
+    let named = i64::try_from(RUNS_ONE_MERGE_TAKES).expect("fits");
     let write_ids =
         |write: i64| -> Vec<i64> { (0..batch_rows).map(|row| row * writes + write).collect() };
     let sizes = sorted_write_sizes(
@@ -1597,12 +1566,11 @@ async fn sorted_small_file_pass_leaves_files_with_new_deletes_and_stays_within_o
     .await?;
     assert!(
         sizes.len() == WRITES
-            && !pick_sorts_within_one_merge(sizes[NAMED..].iter().sum(), RUNS_ONE_MERGE_TAKES)
+            && !pick_sorts_within_one_merge(sizes.iter().sum(), RUNS_ONE_MERGE_TAKES)
             && sizes
                 .iter()
                 .all(|size| (128 * 1024..2 * 1024 * 1024).contains(size)),
-        "the writes must be {WRITES} small files, the last {SETTLED} too many bytes to sort \
-         within one merge: {sizes:?}"
+        "the writes must be {WRITES} small files, too many bytes to sort within one merge: {sizes:?}"
     );
     let (table, ctx, table_id) = sorted_table_with_room_for_runs(
         &fixture,
@@ -1629,7 +1597,7 @@ async fn sorted_small_file_pass_leaves_files_with_new_deletes_and_stays_within_o
             .get_table_delete_files(&table_id)
             .await?
             .len(),
-        NAMED,
+        RUNS_ONE_MERGE_TAKES,
         "a position deletion vector names each of the first writes"
     );
     for write in named..writes {
@@ -1645,14 +1613,10 @@ async fn sorted_small_file_pass_leaves_files_with_new_deletes_and_stays_within_o
         table.last_small_file_compact_path(),
         cayenne::LastSmallFileCompactPath::Subset
     );
-    assert_eq!(
-        fixture
-            .catalog
-            .get_table_delete_files(&table_id)
-            .await?
-            .len(),
-        NAMED,
-        "the named files keep their deletion vectors"
+    let left = fixture.catalog.get_table_delete_files(&table_id).await?;
+    assert!(
+        left.is_empty(),
+        "the commit retires every deletion vector: {left:?}"
     );
 
     let file_ids = current_snapshot_file_ids(&fixture, &table).await?;
@@ -1661,19 +1625,21 @@ async fn sorted_small_file_pass_leaves_files_with_new_deletes_and_stays_within_o
     by_rows.sort_by_key(Vec::len);
     let write_rows = usize::try_from(batch_rows).expect("fits");
     let mut expected_rows = vec![write_rows; WRITES - RUNS_ONE_MERGE_TAKES];
-    expected_rows.push(write_rows * RUNS_ONE_MERGE_TAKES);
+    expected_rows.push((write_rows - 1) * RUNS_ONE_MERGE_TAKES);
     assert_eq!(
         by_rows.iter().map(Vec::len).collect::<Vec<_>>(),
         expected_rows,
-        "the pass merged {RUNS_ONE_MERGE_TAKES} of the settled writes into one file"
+        "the pass merged the {RUNS_ONE_MERGE_TAKES} files the vectors name, and no other"
     );
-    assert!(
-        by_rows
-            .last()
-            .expect("a merged file")
-            .iter()
-            .all(|id| id % writes >= named),
-        "the merged file holds no row of a named write"
+    let mut merged_expected: Vec<i64> = (0..named)
+        .flat_map(write_ids)
+        .filter(|id| *id >= named)
+        .collect();
+    merged_expected.sort_unstable();
+    assert_eq!(
+        by_rows.last().expect("a merged file"),
+        &merged_expected,
+        "the merged file holds the named writes' rows, in `id` order, without the deleted ones"
     );
     for (index, ids) in file_ids.iter().enumerate() {
         assert!(ids.is_sorted(), "file {index} is not in `id` order");
@@ -1682,8 +1648,8 @@ async fn sorted_small_file_pass_leaves_files_with_new_deletes_and_stays_within_o
     all.sort_unstable();
     assert_eq!(
         all,
-        (0..batch_rows * writes).collect::<Vec<_>>(),
-        "the files hold every id exactly once"
+        (named..batch_rows * writes).collect::<Vec<_>>(),
+        "the files hold every kept id exactly once"
     );
     assert_eq!(count_rows(&ctx, name).await, batch_rows * writes - named);
     Ok(())
@@ -2096,14 +2062,16 @@ async fn sorted_small_file_pass_qualifies_at_the_files_one_merge_takes(
     Ok(())
 }
 
-test_on_data_store!(subset_rewrite_carries_new_position_deletes);
+test_on_data_store!(subset_rewrite_retires_position_deletes);
 /// A table with no primary key that holds position deletes compacts small files
-/// with the subset rewrite. The deletes land in one large write, whose files are
-/// too big for the small-file picker, and are new, so the pass leaves those files
-/// out until their deletes settle (time-based retention deletes from the same files
-/// at its next run) and carries them with their deletes. The deleted rows stay gone,
-/// also after a reopen.
-async fn subset_rewrite_carries_new_position_deletes(
+/// with the subset rewrite: the pass also reads every file a deletion vector
+/// names, so its files drop the deleted rows, and its commit retires every
+/// vector. The deleted rows stay gone, from the table and from its files, and
+/// after a reopen.
+///
+/// The deletes land in one large write, whose files are too big for the small-file
+/// picker, so only the deletes bring them into the pass.
+async fn subset_rewrite_retires_position_deletes(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     const NAME: &str = "subset_position_deletes";
@@ -2125,9 +2093,12 @@ async fn subset_rewrite_carries_new_position_deletes(
         .delete_from(&ctx.state(), vec![(col("id") % lit(7_i64)).eq(lit(0_i64))])
         .await?;
     datafusion_physical_plan::collect(plan, ctx.task_ctx()).await?;
-    let recorded = delete_file_ids(&fixture, &table_id).await?;
     assert!(
-        !recorded.is_empty(),
+        !fixture
+            .catalog
+            .get_table_delete_files(&table_id)
+            .await?
+            .is_empty(),
         "the delete records position deletion vectors"
     );
 
@@ -2152,20 +2123,27 @@ async fn subset_rewrite_carries_new_position_deletes(
         cayenne::LastSmallFileCompactPath::Subset,
         "a table holding position deletes compacts small files without the full rewrite"
     );
-    assert_eq!(
-        delete_file_ids(&fixture, &table_id).await?,
-        recorded,
-        "the commit keeps the new deletes, carried with their files"
+    let left = fixture.catalog.get_table_delete_files(&table_id).await?;
+    assert!(
+        left.is_empty(),
+        "the commit retires every deletion vector: {left:?}"
     );
 
     let expected: Vec<i64> = (0..seed_rows + batch_rows * batches)
         .filter(|id| id % 7 != 0 || *id >= seed_rows)
         .collect();
+    let mut stored: Vec<i64> = current_snapshot_file_ids(&fixture, &table)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
+    stored.sort_unstable();
     assert_eq!(
-        sorted_ids(&ctx, NAME).await,
-        expected,
-        "every kept row once and no deleted row"
+        stored, expected,
+        "the files hold every kept row once and no deleted row"
     );
+    let expected_rows = i64::try_from(expected.len()).expect("fits");
+    assert_eq!(count_rows(&ctx, NAME).await, expected_rows);
 
     drop(table);
     let reopen_ctx = SessionContext::new();
@@ -2176,28 +2154,18 @@ async fn subset_rewrite_carries_new_position_deletes(
             .await?,
     );
     reopen_ctx.register_table(NAME, reopened as Arc<dyn TableProvider>)?;
+    assert_eq!(count_rows(&reopen_ctx, NAME).await, expected_rows);
     assert_eq!(
-        sorted_ids(&reopen_ctx, NAME).await,
-        expected,
-        "the same rows after a reopen, and no deleted row"
+        count_rows_matching(
+            &reopen_ctx,
+            NAME,
+            &format!("id % 7 = 0 AND id < {seed_rows}")
+        )
+        .await,
+        0,
+        "no deleted row comes back after a reopen"
     );
     Ok(())
-}
-
-/// The ids of the delete-file rows the catalog holds for `table_id`, sorted.
-async fn delete_file_ids(
-    fixture: &common::TestFixture,
-    table_id: &str,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let mut ids: Vec<String> = fixture
-        .catalog
-        .get_table_delete_files(table_id)
-        .await?
-        .into_iter()
-        .map(|row| row.delete_file_id)
-        .collect();
-    ids.sort_unstable();
-    Ok(ids)
 }
 
 /// The `id` column of each data file in `table`'s current snapshot, in the order
