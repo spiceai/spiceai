@@ -2385,7 +2385,9 @@ Replicating data, and the state one way, works with a single writer
 - **Replica lag.** For every replica, `dataset_acceleration_replica_lag_ms`
   reports the time since the writer committed the oldest read commit that is
   waiting to be served. When a commit becomes served, the gauge holds its
-  commit-to-serve delay until another version starts waiting. The gauge starts
+  commit-to-serve delay until another version starts waiting. On a replicated
+  copy, a switch holds the delay of the oldest commit it serves, and switches
+  made in one follow round hold the longest of their delays. The gauge starts
   at zero. For legacy records without a commit time, waiting lag uses the head's
   publication time. Only recorded commit times contribute to the settled delay.
   A newer head that arrives before its log record counts as a waiting version,
