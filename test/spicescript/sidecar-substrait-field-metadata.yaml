@@ -5,11 +5,18 @@
 # sidecar that compared it would refuse these answers with "Remote Substrait
 # result schema differs from the planned schema", most visibly lookups that
 # return the column they filter on.
+#
+# The upstream also writes each plan it decodes back to SQL for PostgreSQL.
+# Substrait carries no table aliases, so the plan reaches the unparser without
+# the names the query gave its derived tables; a reference above one must still
+# bind, and an aggregate it returns must carry a name PostgreSQL can read
+# (spiceai/datafusion#344; issues #17555, #17556 and #17557).
 name: sidecar-substrait-field-metadata
 duration: 5s
 description: >
   Through a sidecar, point lookups and filters that also return the column
-  they filter on answer as PostgreSQL does, as they do on the upstream.
+  they filter on, and grouped, joined and set queries over two tables, answer
+  as PostgreSQL does, as they do on the upstream.
 
 sources:
   src: { kind: postgres }
@@ -20,6 +27,7 @@ spicepod:
   name: sidecar-substrait-field-metadata-upstream
   datasets:
     - { from: 'postgres:public.orders', name: orders, params: '${sources.src.params}' }
+    - { from: 'postgres:public.customers', name: customers, params: '${sources.src.params}' }
 
 sidecar:
   spicepod:
@@ -29,6 +37,9 @@ sidecar:
     datasets:
       - from: spice.ai:orders
         name: orders
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+      - from: spice.ai:customers
+        name: customers
         params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
 
 defaults:
@@ -46,6 +57,16 @@ steps:
           - { name: customer_id, int: [1, 320], nulls: 0.05 }
           - { name: amount, decimal: { range: [0, 1000], scale: 2 } }
           - { name: status, choice: [open, shipped, returned] }
+  - generate:
+      src:
+        table: customers
+        rows: 300
+        seed: 11
+        primary-key: id
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: region, choice: [north, south, east, west], nulls: 0.1 }
+          - { name: tier, int: [1, 3], nulls: 0.2 }
   - start: {}
   # The upstream answers each of them, and so does the sidecar.
   - query: SELECT id, amount FROM orders WHERE id = 1234
@@ -61,3 +82,22 @@ steps:
   # And these, which filter on a column they do not return.
   - query: SELECT amount, status FROM orders WHERE id = 1234
   - query: SELECT id, amount FROM orders WHERE customer_id = 7
+
+  # Plans the upstream writes with derived tables. The sidecar sends each one
+  # upstream as Substrait rather than answering it itself.
+  - explain: SELECT c.id, s.total FROM (SELECT customer_id, sum(amount) AS total FROM orders GROUP BY customer_id) s JOIN customers c ON c.id = s.customer_id
+    contains: SubstraitExec
+  # A sorted aggregate, by its grouping column and by an aggregate: the outer
+  # query reads the aggregate by the name the derived table gives it.
+  - query: SELECT status, count(*) AS n FROM orders GROUP BY status ORDER BY status
+  - query: SELECT status, sum(amount) AS s FROM orders GROUP BY status ORDER BY s DESC
+  # A join with an aggregating subquery, whose columns the join reads through it.
+  - query: SELECT c.id, s.total FROM (SELECT customer_id, sum(amount) AS total FROM orders GROUP BY customer_id) s JOIN customers c ON c.id = s.customer_id
+  # INTERSECT and EXCEPT, with a filter on either side.
+  - query: SELECT customer_id FROM orders INTERSECT SELECT id FROM customers
+  - query: SELECT customer_id FROM orders EXCEPT SELECT id FROM customers
+  - query: SELECT customer_id FROM orders WHERE amount > 500 INTERSECT SELECT id FROM customers
+  - query: SELECT id FROM customers EXCEPT SELECT customer_id FROM orders WHERE amount > 500
+  # A join whose input is a sorted, limited subquery.
+  - query: SELECT o.id, c.region FROM (SELECT id, customer_id FROM orders ORDER BY id LIMIT 20) o JOIN customers c ON o.customer_id = c.id
+  - query: SELECT o.id, c.region FROM (SELECT * FROM orders ORDER BY id LIMIT 20) o JOIN customers c ON o.customer_id = c.id
