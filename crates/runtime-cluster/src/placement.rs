@@ -575,8 +575,7 @@ pub fn adopt<S: BuildHasher, T: BuildHasher, U: BuildHasher>(
             .map(|executor| {
                 hosts
                     .get(*executor)
-                    .map(|at| at.process_id.clone())
-                    .unwrap_or_default()
+                    .map_or_default(|at| at.process_id.clone())
             })
             .collect();
         adopted.insert(
@@ -1035,7 +1034,7 @@ mod tests {
             7,
         );
         assert!(next.regrouped.is_empty());
-        assert!(next.instructions.is_empty());
+        assert_eq!(next.instructions, []);
     }
 
     #[test]
