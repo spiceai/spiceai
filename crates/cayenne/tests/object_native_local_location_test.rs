@@ -1323,4 +1323,18 @@ async fn native_text_match_applies_exact_filters_and_limits() {
         .to_string();
     // The TopK's dynamic filter reaches the match.
     assert!(plan.contains("NativeMatchExec") && plan.contains("pushed=1"), "{plan}");
+    // One partition reads all three files in sort order, so the dynamic filter can rule out
+    // whole files after the first.
+    ctx.sql("SET datafusion.execution.target_partitions = 1")
+        .await
+        .expect("plan set")
+        .collect()
+        .await
+        .expect("set partitions");
+    assert_eq!(top("SELECT id FROM red_notes ORDER BY id DESC LIMIT 2").await, vec![9, 7]);
+    assert_eq!(top("SELECT id FROM red_notes ORDER BY id LIMIT 2").await, vec![1, 3]);
+    assert_eq!(
+        top("SELECT id FROM red_notes WHERE id > 3 ORDER BY id LIMIT 3").await,
+        vec![4, 6, 7]
+    );
 }

@@ -35,14 +35,19 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::config::ConfigOptions;
 use datafusion::execution::TaskContext;
-use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{
+    EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr,
+};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation,
 };
+use datafusion::physical_plan::sort_pushdown::SortOrderPushdownResult;
 use datafusion::physical_plan::stream::RecordBatchReceiverStream;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
@@ -482,15 +487,11 @@ impl NativeTextQuery {
         .await
         .map_err(external)?;
         drop(visibility);
-        let files: Vec<String> = plan.files().map(str::to_owned).collect();
-        let count = state
+        let files: Arc<[String]> = plan.files().map(str::to_owned).collect();
+        let partitions = state
             .config()
             .target_partitions()
             .clamp(1, files.len().max(1));
-        let mut partitions = vec![std::collections::HashSet::new(); count];
-        for (index, name) in files.into_iter().enumerate() {
-            partitions[index % count].insert(name);
-        }
         let inputs = MatchInputs {
             text: self.text.clone(),
             plan,
@@ -506,6 +507,7 @@ impl NativeTextQuery {
         Ok(Arc::new(NativeMatchExec::new(
             Arc::new(inputs),
             schema,
+            files,
             Vec::new(),
         )))
     }
@@ -1070,8 +1072,9 @@ struct MatchInputs {
     _view: Arc<super::ScanView>,
     /// The scan's filters, on `table_schema`.
     predicate: Option<Arc<dyn PhysicalExpr>>,
-    /// The file names of each partition.
-    partitions: Vec<std::collections::HashSet<String>>,
+    /// Partitions of the plan: partition `p` reads files `p`, `p + partitions`, ... of the
+    /// exec's file order.
+    partitions: usize,
     /// Rows each partition returns at most.
     limit: Option<usize>,
 }
@@ -1084,8 +1087,11 @@ struct MatchInputs {
 struct NativeMatchExec {
     inputs: Arc<MatchInputs>,
     schema: SchemaRef,
+    /// The files to read, in the order they are read. A sort pushed down from above orders
+    /// them by their statistics, so that a TopK's dynamic filter is tight early.
+    files: Arc<[String]>,
     /// Filters pushed down from the plan above, on `schema`. They are applied again above,
-    /// so applying them here only skips rows early.
+    /// so applying them here only skips rows and files early.
     pushed: Vec<Arc<dyn PhysicalExpr>>,
     cache: Arc<PlanProperties>,
 }
@@ -1107,21 +1113,105 @@ impl NativeMatchExec {
     fn new(
         inputs: Arc<MatchInputs>,
         schema: SchemaRef,
+        files: Arc<[String]>,
         pushed: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Self {
         let cache = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
-            Partitioning::UnknownPartitioning(inputs.partitions.len().max(1)),
+            Partitioning::UnknownPartitioning(inputs.partitions),
             EmissionType::Incremental,
             Boundedness::Bounded,
         ));
         Self {
             inputs,
             schema,
+            files,
             pushed,
             cache,
         }
     }
+
+    /// The files in the order that best serves `order`: by the first sort column's maximum,
+    /// descending, or minimum, ascending. Files without that bound come first, since they
+    /// can hold any value. `None` when the first sort key is not a table column.
+    fn files_for(&self, order: &[PhysicalSortExpr]) -> Option<Arc<[String]>> {
+        let first = order.first()?;
+        let column = first.expr.downcast_ref::<Column>()?;
+        let name = self.schema.fields().get(column.index())?.name();
+        let index = self.inputs.table_schema.index_of(name).ok()?;
+        let descending = first.options.descending;
+        let bound = |file: &String| -> Option<ScalarValue> {
+            let stats = self.inputs.live.get(file)?.statistics.as_ref()?;
+            let column = stats.column_statistics.get(index)?;
+            let value = if descending {
+                &column.max_value
+            } else {
+                &column.min_value
+            };
+            value.get_value().filter(|value| !value.is_null()).cloned()
+        };
+        let mut keyed: Vec<(Option<ScalarValue>, String)> = self
+            .files
+            .iter()
+            .map(|file| (bound(file), file.clone()))
+            .collect();
+        keyed.sort_by(|(a, _), (b, _)| match (a, b) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(a), Some(b)) => {
+                let ordering = a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+                if descending { ordering.reverse() } else { ordering }
+            }
+        });
+        Some(keyed.into_iter().map(|(_, file)| file).collect())
+    }
+
+    /// Whether a file can hold rows that pass the pushed-down filters, by its statistics.
+    /// Checked as each file's read is due, so a TopK's dynamic filter, tightened by the
+    /// files read before, rules out later files.
+    fn keep_check(&self) -> Arc<dyn Fn(&str) -> bool + Send + Sync> {
+        let table_schema = Arc::clone(&self.inputs.table_schema);
+        let filters: Vec<Arc<dyn PhysicalExpr>> = self
+            .pushed
+            .iter()
+            .filter_map(|expr| on_table(expr, &table_schema))
+            .collect();
+        if filters.is_empty() {
+            return Arc::new(|_| true);
+        }
+        let inputs = Arc::clone(&self.inputs);
+        Arc::new(move |name| {
+            let Some(stats) = inputs
+                .live
+                .get(name)
+                .and_then(|file| file.statistics.as_ref())
+            else {
+                return true;
+            };
+            filters.iter().all(|filter| {
+                crate::provider::file_pruning::statistics_may_match(
+                    &[stats],
+                    &inputs.table_schema,
+                    filter,
+                )
+                .first()
+                .copied()
+                .unwrap_or(true)
+            })
+        })
+    }
+}
+
+/// `expr`, a filter on a plan's output columns, on the table's columns instead; `None` when it
+/// names a column outside the table.
+fn on_table(expr: &Arc<dyn PhysicalExpr>, table_schema: &Schema) -> Option<Arc<dyn PhysicalExpr>> {
+    use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
+    collect_columns(expr)
+        .iter()
+        .all(|column| table_schema.field_with_name(column.name()).is_ok())
+        .then(|| reassign_expr_columns(Arc::clone(expr), table_schema).ok())
+        .flatten()
 }
 
 impl DisplayAs for NativeMatchExec {
@@ -1191,8 +1281,27 @@ impl ExecutionPlan for NativeMatchExec {
         Ok(propagation.with_updated_node(Arc::new(Self::new(
             Arc::clone(&self.inputs),
             Arc::clone(&self.schema),
+            Arc::clone(&self.files),
             pushed,
         ))))
+    }
+
+    /// Orders the files by their statistics for `order`; the rows stay unsorted.
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        Ok(match self.files_for(order) {
+            Some(files) => SortOrderPushdownResult::Inexact {
+                inner: Arc::new(Self::new(
+                    Arc::clone(&self.inputs),
+                    Arc::clone(&self.schema),
+                    files,
+                    self.pushed.clone(),
+                )),
+            },
+            None => SortOrderPushdownResult::Unsupported,
+        })
     }
 
     fn execute(
@@ -1203,9 +1312,19 @@ impl ExecutionPlan for NativeMatchExec {
         let inputs = Arc::clone(&self.inputs);
         let schema = Arc::clone(&self.schema);
         let check = RowCheck::new(&inputs.table_schema, inputs.predicate.as_ref(), &self.pushed)?;
+        let files: Vec<String> = self
+            .files
+            .iter()
+            .skip(partition)
+            .step_by(inputs.partitions)
+            .cloned()
+            .collect();
+        let keep = self.keep_check();
         let mut builder = RecordBatchReceiverStream::builder(Arc::clone(&schema), 2);
         let tx = builder.tx();
-        builder.spawn(async move { match_partition(inputs, partition, schema, check, tx).await });
+        builder.spawn(async move {
+            match_partition(inputs, files, keep, schema, check, tx).await
+        });
         Ok(builder.build())
     }
 }
@@ -1275,19 +1394,18 @@ impl RowCheck {
 /// as they are read. Stops at the limit, or when the receiver is dropped.
 async fn match_partition(
     inputs: Arc<MatchInputs>,
-    partition: usize,
+    names: Vec<String>,
+    keep: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     schema: SchemaRef,
     check: Option<RowCheck>,
     tx: tokio::sync::mpsc::Sender<Result<RecordBatch>>,
 ) -> Result<()> {
-    let Some(names) = inputs.partitions.get(partition) else {
-        return Ok(());
-    };
-    let concurrency = (MATCH_READ_CONCURRENCY / inputs.partitions.len().max(1)).max(2);
+    let concurrency = (MATCH_READ_CONCURRENCY / inputs.partitions.max(1)).max(2);
     let mut files = inputs.plan.stream(
         inputs.data.store.as_ref(),
         &inputs.runs,
-        |name| names.contains(name),
+        names,
+        keep,
         concurrency,
     );
     let mut pending = futures::stream::FuturesOrdered::new();

@@ -17,14 +17,16 @@ limitations under the License.
 //! Unscored matching for `text_match`: the rows of each live file that match
 //! a query, read file by file.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
 use tantivy::tokenizer::TextAnalyzer;
 
-use super::candidates::find_candidates;
-use super::plan::{Leaf, Plan};
+use super::candidates::{possible_phrase, possible_prefix_phrase};
+use super::phrase_query::{phrase_found, prefix_phrase_count};
+use super::plan::{Leaf, Match, Plan};
 use super::postings::{
     DecodeShape, FilePostings, FileRead, RowBits, candidate_rows, load_file, plan_reads,
 };
@@ -129,7 +131,14 @@ pub async fn match_files<'a>(
     request: &SearchRequest<'_>,
 ) -> Result<futures::stream::BoxStream<'a, Result<FileMatches>>> {
     let plan = plan_matches(store, runs, snapshot, analyzer, request).await?;
-    Ok(plan.stream(store, runs, |_| true, request.read_concurrency))
+    let files: Vec<String> = plan.files().map(str::to_owned).collect();
+    Ok(plan.stream(
+        store,
+        runs,
+        files,
+        Arc::new(|_| true),
+        request.read_concurrency,
+    ))
 }
 
 /// A planned `text_match`: the posting reads of every live file, resolved once from the run
@@ -180,32 +189,43 @@ impl MatchPlan {
         self.reads.iter().map(|read| &*read.name)
     }
 
-    /// The matches of the files that `include` selects, as [`match_files`] streams them,
-    /// reading and decoding at most `concurrency` files at once. `runs` must be the runs the
+    /// The matches of `files`, in that order, as [`match_files`] streams them, reading and
+    /// decoding at most `concurrency` files at once. Names without postings to read are
+    /// ignored. A file for which `keep` returns false when its read is due is skipped, so
+    /// `keep` can rule out files with what earlier files matched. `runs` must be the runs the
     /// plan was made from.
-    pub fn stream<'a>(
+    pub fn stream<'a, S: AsRef<str>>(
         &self,
         store: &'a dyn ObjectStore,
         runs: &'a [RunObject],
-        include: impl Fn(&str) -> bool,
+        files: impl IntoIterator<Item = S>,
+        keep: Arc<dyn Fn(&str) -> bool + Send + Sync>,
         concurrency: usize,
     ) -> futures::stream::BoxStream<'a, Result<FileMatches>> {
         let Some((plan, shape)) = &self.plan else {
             return futures::stream::empty().boxed();
         };
+        let by_name: HashMap<&str, &Arc<FileRead>> =
+            self.reads.iter().map(|read| (&*read.name, read)).collect();
         // Futures built up front: a stream whose closure borrows `store` makes callers'
         // futures fail `Send` inside `async_trait`.
-        let loads = self
-            .reads
-            .iter()
-            .filter(|read| include(&read.name))
+        let loads = files
+            .into_iter()
+            .filter_map(|name| by_name.get(name.as_ref()).copied())
             .map(|read| {
                 let read = Arc::clone(read);
                 let path = &runs[read.run_id].path;
                 let plan = Arc::clone(plan);
                 let shape = Arc::clone(shape);
+                let keep = Arc::clone(&keep);
                 async move {
                     let name = Arc::clone(&read.name);
+                    if !keep(&name) {
+                        return Ok(FileMatches {
+                            file: name,
+                            rows: Vec::new(),
+                        });
+                    }
                     let rows = load_file(store, path, read, shape, move |file| {
                         match_file(&file, &plan)
                     })
@@ -234,11 +254,62 @@ fn match_file(file: &FilePostings, plan: &Plan) -> Result<Vec<u64>> {
         if batch.is_empty() {
             break;
         }
-        matched.extend(
-            find_candidates(file, plan, &batch)?
-                .into_iter()
-                .map(|hit| hit.row),
-        );
+        match_candidates(file, plan, &batch, &mut matched)?;
     }
     Ok(matched)
+}
+
+/// Appends the rows of `rows` that `plan` matches to `matched`. Unlike
+/// [`find_candidates`](super::candidates::find_candidates), which counts every phrase of each candidate for scoring, this reads
+/// positions only for rows that the terms alone do not decide, and stops at a phrase's first
+/// occurrence.
+fn match_candidates(
+    file: &FilePostings,
+    plan: &Plan,
+    rows: &[u64],
+    matched: &mut Vec<u64>,
+) -> Result<()> {
+    let mut error = None;
+    for &row in rows {
+        let first = plan.expr.matches(&|leaf| match leaf {
+            Leaf::All => Match::Yes,
+            Leaf::Term(term) if file.posting(row, term).is_some() => Match::Yes,
+            Leaf::Expansion(id) if file.expansions[id].contains(row) => Match::Yes,
+            Leaf::Phrase(id) if possible_phrase(file, row, &plan.phrases[id]) => Match::Maybe,
+            Leaf::PrefixPhrase(id) if possible_prefix_phrase(file, row, plan, id) => Match::Maybe,
+            _ => Match::No,
+        });
+        let yes = match first {
+            Match::No => false,
+            Match::Yes => true,
+            Match::Maybe => {
+                let error = std::cell::RefCell::new(&mut error);
+                let found = |count: Result<bool>| match count {
+                    Ok(true) => Match::Yes,
+                    Ok(false) => Match::No,
+                    Err(e) => {
+                        error.borrow_mut().get_or_insert(e);
+                        Match::No
+                    }
+                };
+                plan.expr.matches(&|leaf| match leaf {
+                    Leaf::All => Match::Yes,
+                    Leaf::Term(term) if file.posting(row, term).is_some() => Match::Yes,
+                    Leaf::Expansion(id) if file.expansions[id].contains(row) => Match::Yes,
+                    Leaf::Phrase(id) => found(phrase_found(file, row, &plan.phrases[id])),
+                    Leaf::PrefixPhrase(id) => found(
+                        prefix_phrase_count(file, row, plan, id).map(|count| count.matched > 0),
+                    ),
+                    _ => Match::No,
+                }) == Match::Yes
+            }
+        };
+        if let Some(error) = error.take() {
+            return Err(error);
+        }
+        if yes {
+            matched.push(row);
+        }
+    }
+    Ok(())
 }

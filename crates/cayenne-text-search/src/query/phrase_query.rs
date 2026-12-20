@@ -35,6 +35,33 @@ use super::plan::{Phrase, Plan};
 use super::postings::FilePostings;
 use super::{InvalidSnapshotSnafu, OverflowSnafu, Result};
 
+/// Whether `phrase` occurs in `row` at least once.
+pub(super) fn phrase_found(file: &FilePostings, row: u64, phrase: &Phrase) -> Result<bool> {
+    if !possible_phrase(file, row, phrase) {
+        return Ok(false);
+    }
+    if phrase.slop > 0 {
+        return phrase_count(file, row, phrase).map(|count| count > 0);
+    }
+    let mut words = Vec::with_capacity(phrase.terms.len());
+    for &(term, offset) in &phrase.terms {
+        let tokens = file.positions_of(row, term).context(InvalidSnapshotSnafu {
+            reason: "missing phrase positions",
+        })?;
+        words.push((tokens, offset));
+    }
+    let Some(((first, _), rest)) = words.split_first() else {
+        return Ok(false);
+    };
+    Ok(first.iter().any(|&start| {
+        rest.iter().all(|(tokens, offset)| {
+            start
+                .checked_add(*offset)
+                .is_some_and(|position| tokens.binary_search(&position).is_ok())
+        })
+    }))
+}
+
 pub(super) fn phrase_count(file: &FilePostings, row: u64, phrase: &Phrase) -> Result<u64> {
     if !possible_phrase(file, row, phrase) {
         return Ok(0);
