@@ -95,6 +95,7 @@ use arrow::datatypes::UInt64Type;
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, FieldRef};
 use async_trait::async_trait;
+use bytes::Bytes;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_common::{ScalarValue, Statistics};
 use datafusion_datasource::{PartitionedFile, file_groups::FileGroup};
@@ -108,7 +109,7 @@ use key_index::tiered::{
     Candidate, IndexRun, IndexView, Prefilled, PreparedFollowed, RunBuilder, TieredIndex,
 };
 use key_index::{KeyEncoder, KeyField};
-use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, WriteMultipart};
 use parking_lot::Mutex;
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
@@ -1572,11 +1573,20 @@ impl LookupIndexState {
     /// `publish_lock`.
     fn repin(&self) {
         let view = LookupIndexView::of(self.shapes.load_full());
+        let view = Arc::new(view);
+        self.index.store(Arc::clone(&view));
         if let Some(persisted_runs) = self.persisted_runs.get() {
             persisted_runs.schedule(view.persisted_views());
         }
-        self.index.store(Arc::new(view));
         self.scan_input_version.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn schedule_persistence(&self) {
+        if let Some(persisted) = self.persisted_runs.get() {
+            // Keep a concurrent publish from scheduling a newer view first.
+            let _publishing = self.publish_lock.lock();
+            persisted.schedule(self.published().persisted_views());
+        }
     }
 
     /// Writes every published run to disk and registers it, then holds off
@@ -2040,7 +2050,15 @@ impl LookupIndexState {
     /// Without it the runs are for a write that is about to become visible.
     /// The runs are dropped, leaving their files uncovered, when the pool
     /// cannot fit them. Returns whether they were published.
-    fn publish_runs(self: &Arc<Self>, runs: Vec<IndexRun>, live: Option<&HashSet<&str>>) -> bool {
+    fn publish_runs(
+        self: &Arc<Self>,
+        runs: Vec<IndexRun>,
+        live: Option<&HashSet<&str>>,
+        remember: impl FnOnce(Vec<WriteLookupRun>),
+    ) -> bool {
+        if runs.is_empty() {
+            return false;
+        }
         let rows = runs.first().map_or(0, IndexRun::len);
         let files = runs.first().map_or(0, |run| run.files().len());
         let added: usize = runs.iter().map(IndexRun::heap_bytes).sum();
@@ -2055,6 +2073,7 @@ impl LookupIndexState {
             .zip(&runs)
             .map(|(shape, run)| shape.index.prefill(std::slice::from_ref(run)))
             .collect();
+        let mut writes = Vec::new();
         {
             let publishing = self.publish_lock.lock();
             if !self.charge(self.run_bytes().saturating_add(added)) {
@@ -2062,12 +2081,23 @@ impl LookupIndexState {
                 self.report_refusal();
                 return false;
             }
-            for ((shape, run), prefilled) in self.shapes.load().iter().zip(runs).zip(&prefilled) {
-                match live {
-                    Some(live) => shape
+            let shapes = self.shapes.load();
+            for ((shape, run), prefilled) in shapes.iter().zip(runs).zip(&prefilled) {
+                if let Some(live) = live {
+                    shape
                         .index
-                        .publish_visible_prefilled(vec![run], live, prefilled),
-                    None => shape.index.publish_prefilled(vec![run], &[], prefilled),
+                        .publish_visible_prefilled(vec![run], live, prefilled);
+                } else {
+                    let run = Arc::new(run);
+                    if run.encoding() == shape.index.encoder().word_identity() {
+                        writes.push(WriteLookupRun {
+                            key: shape.persisted_dir(),
+                            run: Arc::clone(&run),
+                        });
+                    }
+                    shape
+                        .index
+                        .publish_shared_prefilled(vec![run], &[], prefilled);
                 }
             }
             // A run over files that already left the set was dropped, as is a
@@ -2078,6 +2108,7 @@ impl LookupIndexState {
         }
         self.refusal.reset();
         self.write_failure.reset();
+        remember(writes);
         self.report_coverage();
         self.counters
             .builds_published
@@ -2246,42 +2277,39 @@ impl LookupIndexState {
         })
     }
 
-    /// Publishes the runs `observer` built during its write, which has
-    /// returned and is about to become visible. A run missing rows is never
-    /// published: on any failure the write's files stay uncovered and are
-    /// read in full until a background build indexes them.
-    ///
-    /// A write that `replaces` files — a compaction's rewrite, a full refresh
-    /// — always finishes its run here, before its caller makes it visible, so
-    /// the files it swaps in are covered from the moment they are visible and
-    /// no reader falls back to scanning them. An additive write (an append) of
-    /// more than [`DEFER_FINISH_ROWS`] rows is finished in the background
-    /// instead, so the append does not wait while its keys are sorted: its
-    /// files are uncovered, and read in full, until the run is published —
-    /// as a write's run always is, whether or not the write is visible by
-    /// then; reconcile retires the files of a write that never becomes
-    /// visible.
-    pub(crate) async fn finish_write(self: &Arc<Self>, observer: &RunObserver) {
+    /// Finish a write's runs for publication. Pass its key when its data
+    /// commit can carry the runs. An incomplete build leaves its files
+    /// uncovered and available for a read-back build.
+    pub(crate) async fn finish_write(
+        self: &Arc<Self>,
+        observer: &RunObserver,
+        write_key: Option<&str>,
+    ) {
         observer.drain().await;
         let replaces = observer.replaces;
+        let persisted_write = self
+            .persisted_runs
+            .get()
+            .filter(|persisted| persisted.native_catalog().is_some())
+            .zip(write_key);
         let observer = &*observer.shared;
         let builders = observer.builders.lock().take();
         let failure = observer.failure.lock().take();
-        let published = match (failure, builders) {
+        let runs = match (failure, builders) {
             (Some(ObserverFailure::Refused), _) => {
                 self.report_refusal();
-                false
+                Vec::new()
             }
             (Some(ObserverFailure::Failed(cause)), _) => {
                 self.write_unindexed(&cause);
-                false
+                Vec::new()
             }
             (Some(ObserverFailure::Behind), _) => {
                 self.counters
                     .builds_unpublished
                     .fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(table = %self.table_name, "An append outpaced its secondary index, so its files are read in full until they are indexed in the background");
-                false
+                Vec::new()
             }
             (None, Some(builders))
                 if builders
@@ -2289,7 +2317,7 @@ impl LookupIndexState {
                     .is_some_and(|builder| !builder.files().is_empty()) =>
             {
                 let rows = builders.first().map_or(0, RunBuilder::rows);
-                if !replaces && rows > DEFER_FINISH_ROWS {
+                if !replaces && persisted_write.is_none() && rows > DEFER_FINISH_ROWS {
                     self.finish_in_background(builders, observer.reservation.lock().take());
                     return;
                 }
@@ -2310,25 +2338,31 @@ impl LookupIndexState {
                     "Built a write's secondary index runs"
                 );
                 match finished {
-                    Ok(runs) => self.publish_runs(runs, None),
+                    Ok(runs) => runs,
                     Err(cause) => {
                         self.write_unindexed(&cause);
-                        false
+                        Vec::new()
                     }
                 }
             }
-            (None, _) => false,
+            (None, _) => Vec::new(),
         };
-        if !published {
-            tracing::trace!(table = %self.table_name, "A write's secondary index runs were not published");
-        }
-        // Whatever happened, the builders' working memory goes with them.
+        let remembered = |runs: Vec<WriteLookupRun>| {
+            if let Some((persisted, write_key)) = persisted_write {
+                persisted.in_flight.note_lookup_runs(
+                    write_key,
+                    WriteLookupRuns {
+                        runs,
+                        state: Arc::downgrade(self),
+                    },
+                );
+            }
+        };
+        self.publish_runs(runs, None, remembered);
         observer.reservation.lock().free();
     }
 
-    /// [`Self::finish_write`] for a large write, off the write path. The
-    /// write's working memory stays reserved until its run is published or
-    /// dropped.
+    /// Keep the working memory reserved through sorting and publication.
     fn finish_in_background(
         self: &Arc<Self>,
         builders: Vec<RunBuilder>,
@@ -2343,7 +2377,7 @@ impl LookupIndexState {
             let finishing = Instant::now();
             match finish_runs(builders).await {
                 Ok(runs) => {
-                    state.publish_runs(runs, None);
+                    state.publish_runs(runs, None, |_| {});
                 }
                 Err(cause) => state.write_unindexed(&cause),
             }
@@ -2355,6 +2389,135 @@ impl LookupIndexState {
             );
             drop(reservation);
         });
+    }
+
+    // Release coverage so the ordinary read-back path can rebuild this write.
+    fn uncover_write(&self, files: &[&str]) {
+        let _publishing = self.publish_lock.lock();
+        for shape in self.shapes.load().iter() {
+            shape.index.publish(Vec::new(), files);
+        }
+        self.charge(self.run_bytes());
+        self.repin();
+    }
+
+    /// Write the observed runs over the files this commit will actually name.
+    pub(crate) async fn stage_write_runs(
+        &self,
+        write_key: &str,
+        files: &[(String, u64)],
+    ) -> super::Result<Vec<IndexRunRecord>> {
+        let Some(persisted) = self
+            .persisted_runs
+            .get()
+            .filter(|p| p.native_catalog().is_some())
+        else {
+            return Ok(Vec::new());
+        };
+        let names: HashSet<_> = files.iter().map(|(name, _)| name.as_str()).collect();
+        let indexed = persisted.in_flight.lookup_runs(write_key, &names);
+        if indexed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let uncover = || {
+            let files: Vec<&str> = names.iter().copied().collect();
+            self.uncover_write(&files);
+        };
+        let mut owned = Vec::new();
+        let mut records = Vec::new();
+        for group in &indexed {
+            for WriteLookupRun { key, run } in &group.runs {
+                let trim = !run.files().iter().all(|name| names.contains(name.as_ref()));
+                let scratch = self.build_reservation();
+                let run_bytes = run.heap_bytes();
+                if scratch
+                    .try_resize(if trim {
+                        run_bytes.saturating_mul(4)
+                    } else {
+                        run_bytes.saturating_add(64)
+                    })
+                    .is_err()
+                {
+                    // The run is still useful to this writer. With no
+                    // same-record registration, background sync can save it
+                    // after the data commit releases its files.
+                    let dropped_runs = indexed.iter().map(|group| group.runs.len()).sum::<usize>();
+                    tracing::debug!(
+                        table = %self.table_name,
+                        dropped_runs,
+                        "Memory was refused for {dropped_runs} secondary index runs for dataset '{}', so the writer registers them later",
+                        self.table_name
+                    );
+                    return Ok(Vec::new());
+                }
+                let keep = trim.then(|| {
+                    run.files()
+                        .iter()
+                        .filter(|name| names.contains(name.as_ref()))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                });
+                let original = Arc::downgrade(run);
+                let original_name = run_file_name(run);
+                let run = Arc::clone(run);
+                let encoded =
+                    tokio::task::spawn_blocking(move || -> key_index::tiered::Result<_> {
+                        let (name, rows, bytes) = if let Some(keep) = keep {
+                            let keep = keep.iter().map(AsRef::as_ref).collect();
+                            let restricted = run.restrict_to_files(&keep)?;
+                            (
+                                run_file_name(&restricted),
+                                restricted.len(),
+                                restricted.to_bytes(),
+                            )
+                        } else {
+                            (run_file_name(&run), run.len(), run.to_bytes())
+                        };
+                        Ok((name, rows, charge_encoded_run(bytes, scratch)))
+                    })
+                    .await;
+                let (run_name, rows, bytes) = match encoded {
+                    Ok(Ok(encoded)) => encoded,
+                    Ok(Err(cause)) => {
+                        self.write_unindexed(&cause.to_string());
+                        uncover();
+                        return Ok(Vec::new());
+                    }
+                    Err(cause) => {
+                        self.write_unindexed(&format!("index encoding task failed: {cause}"));
+                        uncover();
+                        return Ok(Vec::new());
+                    }
+                };
+                let record = IndexRunRecord {
+                    table_id: persisted.table_id.clone(),
+                    index_key: key.clone(),
+                    run_name,
+                    row_count: rows as u64,
+                    size_bytes: bytes.len() as u64,
+                };
+                let path = persisted.path(key, &record.run_name);
+                persisted.upload_run(&path, bytes).await.map_err(|source| {
+                    super::Error::ObjectStore {
+                        operation: "write a lookup index run",
+                        table: self.table_name.clone(),
+                        source,
+                    }
+                })?;
+                if trim {
+                    owned.push((
+                        (key.clone(), original_name),
+                        std::sync::Weak::clone(&original),
+                    ));
+                }
+                owned.push(((key.clone(), record.run_name.clone()), original));
+                records.push(record);
+            }
+        }
+        let mut write_runs = persisted.write_runs.lock();
+        write_runs.retain(|_, run| run.strong_count() != 0);
+        write_runs.extend(owned);
+        Ok(records)
     }
 
     /// Reports a write whose rows could not be indexed: at `warn` once until
@@ -2841,9 +3004,7 @@ impl vortex_datafusion::VortexWriteObserver for RunObserver {
     }
 }
 
-/// Rows above which an append's run is finished off the write path. Finishing
-/// sorts the write's keys: about 140 ms for 1.2M rows and 3.5 s for 20M,
-/// measured in `spiced`.
+/// Large appends that cannot register runs in their data commit defer sorting.
 const DEFER_FINISH_ROWS: usize = 1 << 20;
 
 /// Serializes persistence for one durable table location across provider opens.
@@ -2867,6 +3028,32 @@ impl PersistenceCoordinator {
         registry.insert(location, Arc::downgrade(&coordinator));
         coordinator
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct WriteLookupRuns {
+    pub(crate) runs: Vec<WriteLookupRun>,
+    state: std::sync::Weak<LookupIndexState>,
+}
+
+impl Drop for WriteLookupRuns {
+    fn drop(&mut self) {
+        // A sync may have deferred a merge while the writer held its files.
+        // Schedule from a fresh view after the file-ledger lock is released.
+        if let Some(state) = self.state.upgrade()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                state.schedule_persistence();
+            });
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct WriteLookupRun {
+    key: String,
+    pub(crate) run: Arc<IndexRun>,
 }
 
 /// Keeps the table's persisted runs exactly as [`LookupIndexState::persist_for_snapshot`]
@@ -2909,10 +3096,11 @@ pub(crate) struct PersistedRuns {
     /// a run over one is not over a gone file, since its commit may still
     /// name it.
     in_flight: Arc<super::uncommitted_files::UncommittedFiles>,
-    /// In the object-native location: the data files each run this process
-    /// registered, loaded or kept covers, by `(key, run name)`. Lock before
-    /// `kept` when holding both.
+    /// In the object-native location: the data files covered by known runs,
+    /// by `(key, run name)`. Lock before `kept` when holding both.
     covering: Mutex<HashMap<RunId, CoveredFiles>>,
+    /// Runs handled by a data commit. A runtime build may later reuse a name.
+    write_runs: Mutex<HashMap<RunId, std::sync::Weak<IndexRun>>>,
     skipped: Mutex<HashMap<RunId, CoveredFiles>>,
     /// In the object-native location: run files kept unregistered because all
     /// the data files they cover can still be read, so the same run may be
@@ -3049,6 +3237,7 @@ impl PersistedRuns {
             pending: Mutex::new(None),
             syncing: AtomicBool::new(false),
             covering: Mutex::new(HashMap::new()),
+            write_runs: Mutex::new(HashMap::new()),
             skipped: Mutex::new(HashMap::new()),
             kept: Mutex::new(HashSet::new()),
         }
@@ -3119,6 +3308,12 @@ impl PersistedRuns {
 
     async fn sync(&self) {
         loop {
+            let generation = self.coordinator.owner.lock().await;
+            if !std::sync::Weak::ptr_eq(&generation, &Arc::downgrade(&self.owner)) {
+                self.pending.lock().take();
+                self.syncing.store(false, Ordering::Release);
+                return;
+            }
             let views = self.pending.lock().take();
             let Some(views) = views else {
                 self.syncing.store(false, Ordering::Release);
@@ -3128,12 +3323,6 @@ impl PersistedRuns {
                 }
                 return;
             };
-            let generation = self.coordinator.owner.lock().await;
-            if !std::sync::Weak::ptr_eq(&generation, &Arc::downgrade(&self.owner)) {
-                self.pending.lock().take();
-                self.syncing.store(false, Ordering::Release);
-                return;
-            }
             if let Err(error) = self.sync_views(&views).await {
                 tracing::debug!(table = %self.table_name, %error, "Persisted secondary index runs were not synced; the next change retries");
             }
@@ -3153,11 +3342,19 @@ impl PersistedRuns {
         if !std::sync::Weak::ptr_eq(&generation, &Arc::downgrade(&self.owner)) {
             return Err("a newer instance of the table persists its runs".to_string());
         }
+        let queued = self.pending.lock().take();
         let views = views();
-        if !distinct_dirs(views.iter().map(|(dir, _)| dir.as_str())) {
-            return Err("two keys share a run directory".to_string());
+        let result = if distinct_dirs(views.iter().map(|(dir, _)| dir.as_str())) {
+            self.sync_views(&views).await
+        } else {
+            Err("two keys share a run directory".to_string())
+        };
+        if let Err(error) = result {
+            if let Some(queued) = queued {
+                self.pending.lock().get_or_insert(queued);
+            }
+            return Err(error);
         }
-        self.sync_views(&views).await?;
         Ok(PersistedRunsHold { _owner: generation })
     }
 
@@ -3165,15 +3362,47 @@ impl PersistedRuns {
         self.root.clone().join(key).join(run_name)
     }
 
+    async fn upload_run(
+        &self,
+        path: &object_store::path::Path,
+        bytes: Bytes,
+    ) -> object_store::Result<()> {
+        let part_bytes = RUN_PART_BYTES;
+        if bytes.len() <= part_bytes {
+            self.store.put(path, bytes.into()).await?;
+            return Ok(());
+        }
+
+        // S3 allows at most 10,000 parts. Slicing Bytes keeps the original
+        // allocation (and its reservation) shared with every in-flight part.
+        let part_bytes = part_bytes.max(bytes.len().div_ceil(10_000));
+        let upload = self.store.put_multipart(path).await?;
+        let mut upload = WriteMultipart::new_with_chunk_size(upload, part_bytes);
+        for start in (0..bytes.len()).step_by(part_bytes) {
+            if let Err(error) = upload.wait_for_capacity(PARALLEL_RUN_RANGES).await {
+                let _ = upload.abort().await;
+                return Err(error);
+            }
+            upload.put(bytes.slice(start..bytes.len().min(start.saturating_add(part_bytes))));
+        }
+        upload.finish().await?;
+        Ok(())
+    }
+
     async fn sync_views(&self, views: &[(String, IndexView)]) -> Result<(), String> {
         if !self.writes.allows() {
             return Ok(());
         }
+        // Capture the writer's intent before reading committed registrations.
+        // A run over a held file can still be part of a data commit in flight.
+        let held = self.native_catalog().map(|_| self.in_flight.held_keys());
         let registered = self
             .catalog
             .list_index_runs(&self.table_id)
             .await
             .map_err(|e| format!("list persisted runs: {e}"))?;
+        let mut waiting_files: HashMap<&str, HashSet<String>> = HashMap::new();
+        let mut registered_files: HashMap<&str, HashSet<String>> = HashMap::new();
         let mut existing: HashSet<(String, String)> = registered
             .into_iter()
             .filter(|record| !crate::full_text_index::owns_index_key(&record.index_key))
@@ -3187,8 +3416,30 @@ impl PersistedRuns {
                 if existing.remove(&id) {
                     // Registered, so no longer kept: an earlier registration
                     // whose outcome was unknown may have committed.
+                    if held.is_some() {
+                        registered_files
+                            .entry(key)
+                            .or_default()
+                            .extend(files.iter().cloned());
+                    }
                     self.covering.lock().insert(id.clone(), files.into());
                     self.kept.lock().remove(&id);
+                    continue;
+                }
+                if held
+                    .as_ref()
+                    .is_some_and(|held| files.iter().any(|file| held.contains(file)))
+                {
+                    waiting_files.entry(key).or_default().extend(files);
+                    continue;
+                }
+                if self
+                    .write_runs
+                    .lock()
+                    .get(&id)
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|write| Arc::ptr_eq(&run, &write))
+                {
                     continue;
                 }
                 let row_count = run.len() as u64;
@@ -3206,8 +3457,7 @@ impl PersistedRuns {
                 if !self.writes.allows() {
                     return Ok(());
                 }
-                self.store
-                    .put(&path, bytes.into())
+                self.upload_run(&path, bytes.into())
                     .await
                     .map_err(|e| format!("write {path}: {e}"))?;
                 if !self.writes.allows() {
@@ -3234,7 +3484,13 @@ impl PersistedRuns {
                         .map_err(|e| format!("register {path}: {e}"))?;
                     true
                 };
-                if self.native_catalog().is_some() {
+                if held.is_some() {
+                    if registered {
+                        registered_files
+                            .entry(key)
+                            .or_default()
+                            .extend(files.iter().cloned());
+                    }
                     self.covering.lock().insert(id.clone(), files.into());
                     if registered {
                         self.kept.lock().remove(&id);
@@ -3246,7 +3502,58 @@ impl PersistedRuns {
         }
         // What is left is registered but no longer wanted: runs merged or
         // retired since, and runs of a key the table no longer has.
-        for (key, name) in existing {
+        for id in existing {
+            // Deduplication can trim a run to the files the write kept.
+            // Keep that registration while the local view still uses its source.
+            let source = self
+                .write_runs
+                .lock()
+                .get(&id)
+                .and_then(std::sync::Weak::upgrade);
+            if held.is_some() {
+                let (key, _) = &id;
+                let waiting = waiting_files.get(key.as_str());
+                // Newer commits may already appear in `existing`. Only retire a
+                // run from a stale view if this sync has registered coverage for
+                // every one of its files.
+                let pending = self.pending.lock().is_some();
+                if pending || waiting.is_some() {
+                    let known = self.covering.lock().get(&id).cloned();
+                    // A run a data commit registered may have merged out
+                    // before sync ever saw it. Read its file list only after
+                    // observing the registration, so aborted writes add no
+                    // entries to the coverage map.
+                    let files = if let Some(files) = known {
+                        files
+                    } else {
+                        let Some(files) = self.describe(&self.path(key, &id.1), &id.1).await else {
+                            continue;
+                        };
+                        let files = CoveredFiles::from(files);
+                        self.covering.lock().insert(id.clone(), Arc::clone(&files));
+                        files
+                    };
+                    if waiting
+                        .is_some_and(|waiting| files.iter().any(|file| waiting.contains(file)))
+                        || (pending
+                            && !registered_files
+                                .get(key.as_str())
+                                .is_some_and(|registered| {
+                                    files.iter().all(|file| registered.contains(file))
+                                }))
+                    {
+                        continue;
+                    }
+                }
+            }
+            let (key, name) = id;
+            if source.is_some_and(|source| {
+                views.iter().any(|(dir, view)| {
+                    dir == &key && view.run_list().iter().any(|run| Arc::ptr_eq(run, &source))
+                })
+            }) {
+                continue;
+            }
             self.remove(&key, &name).await?;
         }
         self.retire_kept().await
@@ -3963,11 +4270,33 @@ const PARALLEL_RUN_READS: usize = 4;
 // Four ranges per large run keep up to 32 MiB of parts in flight.
 const PARALLEL_RUN_RANGES: usize = 4;
 // Amortize request latency while keeping parts small relative to large runs.
-const RUN_RANGE_BYTES: u64 = 8 * 1024 * 1024;
+const RUN_PART_BYTES: usize = 8 * 1024 * 1024;
+const RUN_RANGE_BYTES: u64 = RUN_PART_BYTES as u64;
 
 /// The first read of a run file's start: the file list of a run over a few
 /// hundred files. A longer list is read in reads four times as long.
 const DESCRIBE_FIRST_READ: u64 = 64 * 1024;
+
+/// Keeps serialization memory charged through background encoding and until
+/// the last reference to the upload payload is released.
+fn charge_encoded_run(bytes: Vec<u8>, scratch: MemoryReservation) -> Bytes {
+    struct EncodedRun {
+        bytes: Vec<u8>,
+        _scratch: MemoryReservation,
+    }
+
+    impl AsRef<[u8]> for EncodedRun {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    scratch.shrink(scratch.size().saturating_sub(bytes.capacity()));
+    Bytes::from_owner(EncodedRun {
+        bytes,
+        _scratch: scratch,
+    })
+}
 
 /// A persisted run's name: a digest of the run's files and size, so the same run
 /// always has the same name ([`IndexRun::file_name`]).
@@ -4094,7 +4423,7 @@ pub(crate) fn spawn_build(
                     return;
                 };
                 let live: HashSet<&str> = live.iter().map(|path| file_name(path)).collect();
-                if state.publish_runs(runs, Some(&live)) {
+                if state.publish_runs(runs, Some(&live), |_| {}) {
                     claim.published();
                 } else {
                     // `publish_runs` reported the pool's refusal, which counts it.
@@ -4935,7 +5264,7 @@ mod tests {
         for (file, first, batch) in batches {
             observer.batch_written(&path(file), *first, batch);
         }
-        state.finish_write(&observer).await;
+        state.finish_write(&observer, None).await;
     }
 
     /// With its indexing thread behind and its queue full, an append drops
@@ -4965,7 +5294,7 @@ mod tests {
             }
             go.send(()).expect("release the indexing thread");
             let unpublished = state.counters.builds_unpublished.load(Ordering::Relaxed);
-            state.finish_write(&observer).await;
+            state.finish_write(&observer, None).await;
             let covered: Vec<bool> = files
                 .iter()
                 .map(|file| state.published().covers(&format!("table/snapshot/{file}")))
@@ -5026,7 +5355,7 @@ mod tests {
             );
             observer.batch_written(&path("split.vortex"), 3, &unkeyed);
             let unpublished = state.counters.builds_unpublished.load(Ordering::Relaxed);
-            state.finish_write(&observer).await;
+            state.finish_write(&observer, None).await;
             let covered: Vec<bool> = ["good.vortex", "split.vortex"]
                 .iter()
                 .map(|file| state.published().covers(&format!("table/snapshot/{file}")))
@@ -5121,7 +5450,7 @@ mod tests {
             0,
             &keyed_batch(&[Some(1); 2], &[Some("a"), Some("b")]),
         );
-        state.finish_write(&observer).await;
+        state.finish_write(&observer, None).await;
         observer.batch_written(
             &path("late.vortex"),
             0,
@@ -5155,7 +5484,7 @@ mod tests {
             );
         }
         let unpublished = state.counters.builds_unpublished.load(Ordering::Relaxed);
-        state.finish_write(&observer).await;
+        state.finish_write(&observer, None).await;
         assert_eq!(
             (
                 state.published().covers("table/snapshot/burst.vortex"),
@@ -5166,35 +5495,315 @@ mod tests {
         );
     }
 
-    /// A write too large to finish on the write path has its run published
-    /// from the background even when its files are not yet visible — a
-    /// compaction can still be committing when its run is ready — so its
-    /// files end up covered rather than dropped as already gone.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_large_write_is_covered_even_before_it_is_visible() {
-        use vortex_datafusion::VortexWriteObserver;
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let state = keyed_state(&pool);
-        let rows = DEFER_FINISH_ROWS + 1;
-        let tenants: Vec<Option<i64>> = (0..rows)
-            .map(|row| Some(i64::try_from(row % 1_000).expect("small")))
-            .collect();
-        let names: Vec<String> = (0..rows).map(|row| format!("s{row}")).collect();
-        let services: Vec<Option<&str>> = names.iter().map(|name| Some(name.as_str())).collect();
-        let observer = state.write_observer(false);
-        observer.batch_written(&path("large.vortex"), 0, &keyed_batch(&tenants, &services));
-        // No reconcile ever reports the file visible.
-        state.finish_write(&observer).await;
-        let deadline = Instant::now() + Duration::from_mins(1);
-        while !state.published().covers("table/snapshot/large.vortex") {
-            assert!(
-                Instant::now() < deadline,
-                "a large write's run was never published"
+    #[tokio::test]
+    async fn lookup_index_describes_a_deferred_retirement_once() {
+        use crate::metadata::{CreateTableOptions, VortexConfig};
+        use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+        use object_store::path::Path;
+        use object_store_sim::{Op, fault::FaultStore};
+
+        const TABLE: &str = "deferred_run_retirement";
+        let faults = Arc::new(FaultStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as _;
+        let catalog = Arc::new(
+            ObjectNativeCatalog::open_or_create_at(
+                Arc::clone(&store),
+                Path::from("state/cayenne/v1/catalog"),
+                "s3://bucket/state/cayenne/v1",
+            )
+            .await
+            .expect("open the object-native catalog"),
+        );
+        catalog.init().await.expect("initialize the catalog");
+        let data = catalog
+            .datasets_prefix()
+            .clone()
+            .join(new_dataset_folder(TABLE).as_str())
+            .join("data");
+        let table_id = catalog
+            .create_table(CreateTableOptions {
+                table_name: TABLE.to_owned(),
+                schema: keyed_schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: format!("s3://bucket/{data}"),
+                partition_column: None,
+                vortex_config: VortexConfig::default(),
+            })
+            .await
+            .expect("create the table");
+        let state = keyed_state(&unbounded_pool());
+        write(
+            &state,
+            &[("gone.vortex", 0, keyed_batch(&[Some(1)], &[None]))],
+        )
+        .await;
+        let (key, view) = state
+            .index
+            .load()
+            .persisted_views()
+            .into_iter()
+            .next()
+            .expect("keyed view");
+        let run = view.run_list().into_iter().next().expect("single-file run");
+        let name = run_file_name(&run);
+        let bytes = run.to_bytes();
+        let size_bytes = bytes.len() as u64;
+        let persistence = PersistedRuns::new(
+            TABLE.to_owned(),
+            store,
+            PersistedTable {
+                catalog: Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+                table_id: table_id.clone(),
+                in_flight: Arc::default(),
+                writes: DataWriteGate::open(),
+            },
+            data.join(super::super::constants::LOOKUP_INDEX_DIR_NAME),
+            vec![key.clone()],
+            (
+                PersistenceCoordinator::for_location(TABLE.to_owned()),
+                Arc::new(()),
+            ),
+        );
+        let run_path = persistence.path(&key, &name);
+        persistence
+            .upload_run(&run_path, bytes.into())
+            .await
+            .expect("save the run");
+        catalog
+            .register_index_run(&IndexRunRecord {
+                table_id: table_id.clone(),
+                index_key: key.clone(),
+                run_name: name.clone(),
+                row_count: 1,
+                size_bytes,
+            })
+            .await
+            .expect("register the run outside persistence");
+
+        // A stale view lacks the run while a newer view is queued.
+        *persistence.pending.lock() = Some(vec![(key.clone(), view)]);
+        for _ in 0..2 {
+            persistence
+                .sync_views(&[])
+                .await
+                .expect("sync the stale view");
+            let registered = catalog.list_index_runs(&table_id).await.expect("list runs");
+            assert_eq!(
+                registered
+                    .iter()
+                    .map(|run| run.run_name.as_str())
+                    .collect::<Vec<_>>(),
+                [name.as_str()],
+                "pending work defers retirement"
             );
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let view = state.published();
-        assert_eq!(view.rows, rows, "the run holds every row of the write");
+        let reads = faults
+            .log()
+            .iter()
+            .filter(|request| request.op == Op::Get && request.path == run_path)
+            .count();
+        assert_eq!(reads, 1, "two deferred syncs read the run's file list once");
+
+        persistence.pending.lock().take();
+        persistence
+            .sync_views(&[])
+            .await
+            .expect("retire the run over a gone file");
+        assert_eq!(
+            catalog
+                .list_index_runs(&table_id)
+                .await
+                .expect("list runs")
+                .len(),
+            0
+        );
+        assert_eq!(persistence.covering.lock().get(&(key, name)), None);
+    }
+
+    #[tokio::test]
+    async fn lookup_index_encoding_refusal_logs_all_deferred_runs() {
+        use crate::provider::uncommitted_files::{UncommittedFiles, WrittenFileRecord};
+        use vortex_datafusion::VortexWriteObserver;
+
+        const CAPACITY: usize = 64 << 20;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(CAPACITY));
+        let state = keyed_state(&pool);
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let catalog = crate::metastore::object_native::ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(&store),
+            object_store::path::Path::from("state/catalog"),
+            "s3://bucket/state",
+        )
+        .await
+        .expect("object-native catalog");
+        let in_flight = Arc::new(UncommittedFiles::default());
+        state
+            .open_persisted_runs(
+                store,
+                PersistedTable {
+                    catalog: Arc::new(catalog),
+                    table_id: "keyed".to_owned(),
+                    in_flight: Arc::clone(&in_flight),
+                    writes: DataWriteGate::open(),
+                },
+                &datafusion::datasource::listing::ListingTableUrl::parse("s3://bucket/keyed/")
+                    .expect("run location"),
+                Vec::new(),
+                Some(Vec::new()),
+            )
+            .await;
+
+        let file = "refused.vortex";
+        in_flight.note("snapshot", file, 1, WrittenFileRecord::default());
+        let observer = state.write_observer(false);
+        observer.batch_written(&path(file), 0, &keyed_batch(&[Some(1)], &[Some("a")]));
+        state.finish_write(&observer, Some("snapshot")).await;
+        assert_eq!(state.published().rows, 1);
+        let runs = in_flight.lookup_runs("snapshot", &HashSet::from([file]));
+        assert_eq!(runs.iter().map(|group| group.runs.len()).sum::<usize>(), 2);
+
+        let competing = MemoryConsumer::new("test competing query").register(&pool);
+        competing
+            .try_grow(CAPACITY - pool.reserved())
+            .expect("reserve the remaining pool capacity");
+        let log = tempfile::NamedTempFile::new().expect("log file");
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(Arc::new(log.reopen().expect("open log writer")))
+            .finish();
+        // Registering a dispatcher makes tracing re-check which callsites are enabled,
+        // so the debug event below is not filtered by interest cached earlier.
+        let _callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let records = state
+            .stage_write_runs("snapshot", &[(file.to_owned(), 1)])
+            .await
+            .expect("memory refusal leaves the write eligible to commit");
+        assert_eq!(records.len(), 0);
+        assert_eq!(state.published().rows, 1);
+        let output = std::fs::read_to_string(log.path()).expect("read debug log");
+        let expected = "Memory was refused for 2 secondary index runs for dataset 'keyed', so the writer registers them later";
+        let refusals: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains(expected))
+            .collect();
+        eprintln!("refusal debug events: {refusals:?}");
+        assert_eq!(refusals.len(), 1);
+    }
+
+    /// A large append waits for sorting only when its runs can ride the data commit.
+    #[test]
+    fn lookup_index_large_writes_wait_for_sorting_only_for_the_data_commit() {
+        use vortex_datafusion::VortexWriteObserver;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime with one blocking worker");
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().expect("SQLite catalog directory");
+            let legacy = crate::cayenne_catalog::CayenneCatalog::new(format!(
+                "sqlite://{}/catalog.db",
+                temp.path().display()
+            ))
+            .expect("SQLite catalog");
+            let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            let native = crate::metastore::object_native::ObjectNativeCatalog::open_or_create_at(
+                Arc::clone(&store),
+                object_store::path::Path::from("state/catalog"),
+                "s3://bucket/state",
+            )
+            .await
+            .expect("object-native catalog");
+            let native: Arc<dyn MetadataCatalog> = Arc::new(native);
+            let catalogs: [(_, Option<Arc<dyn MetadataCatalog>>, _); 4] = [
+                ("object-native", Some(Arc::clone(&native)), Some("snapshot")),
+                ("staged", Some(native), None),
+                ("SQLite", Some(Arc::new(legacy)), Some("snapshot")),
+                ("unpersisted", None, Some("snapshot")),
+            ];
+
+            let rows = (1 << 20) + 1;
+            let tenants = vec![Some(1); rows];
+            let services = vec![Some("a"); rows];
+            let batch = keyed_batch(&tenants, &services);
+            let mut returned_while_blocked = Vec::new();
+            for (name, catalog, commit_key) in catalogs {
+                let state = keyed_state(&unbounded_pool());
+                if let Some(catalog) = catalog {
+                    state
+                        .open_persisted_runs(
+                            Arc::clone(&store),
+                            PersistedTable {
+                                catalog,
+                                table_id: name.to_owned(),
+                                in_flight: Arc::default(),
+                                writes: DataWriteGate::open(),
+                            },
+                            &datafusion::datasource::listing::ListingTableUrl::parse(format!(
+                                "s3://bucket/{name}/"
+                            ))
+                            .expect("run location"),
+                            Vec::new(),
+                            Some(Vec::new()),
+                        )
+                        .await;
+                }
+                let observer = state.write_observer(false);
+                observer.batch_written(&path("large.vortex"), 0, &batch);
+                observer.drain().await;
+
+                // Park the only blocking worker so an inline wait cannot
+                // complete while the background path can return immediately.
+                let (parked, entered) = tokio::sync::oneshot::channel();
+                let (release, held) = std::sync::mpsc::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    parked.send(()).expect("signal the worker is parked");
+                    held.recv().expect("release the worker");
+                });
+                entered.await.expect("blocking worker entered");
+                let finish = state.finish_write(&observer, commit_key);
+                tokio::pin!(finish);
+                let ready = futures::poll!(finish.as_mut()).is_ready();
+                let rows_on_return = ready.then(|| state.published().rows);
+                release.send(()).expect("release the worker");
+                blocker.await.expect("join the worker");
+                let rows_on_return = if let Some(published) = rows_on_return {
+                    published
+                } else {
+                    finish.await;
+                    state.published().rows
+                };
+                returned_while_blocked.push((name, ready));
+                let expected = if name == "object-native" { rows } else { 0 };
+                eprintln!("{name}: ready while sorting was blocked={ready}, rows published on return={rows_on_return}");
+                assert_eq!(rows_on_return, expected, "{name}: published rows on return");
+
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while !state.published().covers("table/snapshot/large.vortex") {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the finished run covers the file");
+                assert_eq!(state.published().rows, rows, "{name} indexes every row");
+            }
+            eprintln!("Append returned while sorting was blocked: {returned_while_blocked:?}");
+            assert_eq!(
+                returned_while_blocked,
+                [
+                    ("object-native", false),
+                    ("staged", true),
+                    ("SQLite", true),
+                    ("unpersisted", true)
+                ]
+            );
+        });
     }
 
     fn tenant_values(values: &[i64]) -> impl Fn(&str) -> Option<Vec<ScalarValue>> + '_ {
@@ -5649,7 +6258,7 @@ mod tests {
         )
         .expect("batch");
         observer.batch_written(&path("a.vortex"), 1, &other);
-        state.finish_write(&observer).await;
+        state.finish_write(&observer, None).await;
         assert!(
             !state.published().covers("a.vortex"),
             "a run missing rows is never published"
