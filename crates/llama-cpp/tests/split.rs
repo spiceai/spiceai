@@ -500,11 +500,7 @@ fn bf16_narrowing_is_opt_in() {
 fn loaded_bytes(path: &std::path::Path, env: &[(&str, &str)]) -> u64 {
     let mut command = std::process::Command::new(std::env::current_exe().expect("this test"));
     command
-        .args([
-            "--exact",
-            "split::bf16_narrowing_load",
-            "--nocapture",
-        ])
+        .args(["--exact", "split::bf16_narrowing_load", "--nocapture"])
         .env(NARROWING_MODEL, path)
         .env_remove("LLAMA_KEEP_F32_WEIGHTS")
         .env_remove("LLAMA_NARROW_F32_TO_BF16")
