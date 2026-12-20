@@ -111,6 +111,16 @@ impl Index for ChunkedSearchIndex {
         cols
     }
 
+    fn primary_key_columns(&self) -> Option<Vec<String>> {
+        let mut cols = self.inner.primary_key_columns()?;
+        cols.retain(|s| s != CHUNKED_INDEX_CHUNK_KEY);
+        Some(cols)
+    }
+
+    fn requires_external_sync(&self) -> bool {
+        self.inner.requires_external_sync()
+    }
+
     /// One batch after another, in the order given — not concurrently. A write is an upsert of
     /// the chunks it produced followed by the removal of what it superseded
     /// ([`Self::remove_superseded_chunks`]), and the inner index guards each of those operations
@@ -1277,6 +1287,14 @@ impl Index for ChunkedVectorIndex {
     /// Columns that are required for the index to be computed.
     fn required_columns(&self) -> Vec<String> {
         self.delegate.required_columns()
+    }
+
+    fn primary_key_columns(&self) -> Option<Vec<String>> {
+        self.delegate.primary_key_columns()
+    }
+
+    fn requires_external_sync(&self) -> bool {
+        self.delegate.requires_external_sync()
     }
 
     /// Compute the index - if the index data is represented in the batch itself (i.e. a vector

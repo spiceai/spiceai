@@ -1323,7 +1323,9 @@ async fn sorted_table_compacts_via_sorted_subset_rewrite(
 /// if any (a partition key, so each file holds one key), sorted on `id`, with `vortex_config`, whose memory pool gives one merge
 /// room for `runs` sorted runs (half the pool over 8 MiB a run). The pool holds 1 MiB more,
 /// so the few bytes other consumers keep reserved (a delete's state) leave a
-/// merge its `runs` instead of one fewer.
+/// merge its `runs` instead of one fewer. The returned context plans `runs`
+/// partitions rather than one a core, so how many scan streams share the pool
+/// does not depend on the host.
 async fn sorted_table_with_room_for_runs(
     fixture: &common::TestFixture,
     name: &str,
@@ -1375,7 +1377,7 @@ async fn sorted_table_with_room_for_runs(
     );
     let table_id = fixture.catalog.get_table(name).await?.table_id;
     let ctx = SessionContext::new_with_config_rt(
-        datafusion::prelude::SessionConfig::new(),
+        datafusion::prelude::SessionConfig::new().with_target_partitions(runs),
         Arc::clone(&runtime_env),
     );
     ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)?;
