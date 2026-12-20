@@ -1741,7 +1741,7 @@
                     {
                       "data_source": "metrics",
                       "name": "query1",
-                      "query": "sum:spiceai.llm_prompt_tokens_total.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {model}.as_count()"
+                      "query": "sum:spiceai.llm_prompt_tokens.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {model}.as_count()"
                     }
                   ],
                   "response_format": "timeseries",
@@ -1788,7 +1788,7 @@
                     {
                       "data_source": "metrics",
                       "name": "query1",
-                      "query": "sum:spiceai.llm_completion_tokens_total.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {model}.as_count()"
+                      "query": "sum:spiceai.llm_completion_tokens.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {model}.as_count()"
                     }
                   ],
                   "response_format": "timeseries",

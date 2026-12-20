@@ -2474,7 +2474,7 @@
             "axisPlacement": "auto",
             "barAlignment": 0,
             "barWidthFactor": 0.6,
-            "drawStyle": "bars",
+            "drawStyle": "line",
             "fillOpacity": 80,
             "gradientMode": "none",
             "hideFrom": {
@@ -2509,7 +2509,7 @@
               }
             ]
           },
-          "unit": "short"
+          "unit": "reqps"
         },
         "overrides": []
       },
@@ -2523,7 +2523,9 @@
       "options": {
         "legend": {
           "calcs": [
-            "sum"
+            "mean",
+            "max",
+            "lastNotNull"
           ],
           "displayMode": "table",
           "placement": "bottom",
@@ -2542,15 +2544,15 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model) (increase(llm_requests{instance=~\"($instances)\"}[$__rate_interval]))",
+          "expr": "sum by (model) (rate(llm_requests{instance=~\"($instances)\"}[$__rate_interval]))",
           "legendFormat": "{{model}}",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "LLM Requests by Model",
+      "title": "LLM Requests per Second by Model",
       "type": "timeseries",
-      "description": "Requests sent to each model."
+      "description": "Requests per second sent to each model."
     },
     {
       "datasource": {
@@ -2667,7 +2669,7 @@
             "axisPlacement": "auto",
             "barAlignment": 0,
             "barWidthFactor": 0.6,
-            "drawStyle": "bars",
+            "drawStyle": "line",
             "fillOpacity": 80,
             "gradientMode": "none",
             "hideFrom": {
@@ -2702,7 +2704,7 @@
               }
             ]
           },
-          "unit": "short"
+          "unit": "reqps"
         },
         "overrides": []
       },
@@ -2716,7 +2718,9 @@
       "options": {
         "legend": {
           "calcs": [
-            "sum"
+            "mean",
+            "max",
+            "lastNotNull"
           ],
           "displayMode": "table",
           "placement": "bottom",
@@ -2735,15 +2739,15 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model) (increase(llm_failures{instance=~\"($instances)\"}[$__rate_interval]))",
+          "expr": "sum by (model) (rate(llm_failures{instance=~\"($instances)\"}[$__rate_interval]))",
           "legendFormat": "{{model}}",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "LLM Failures by Model",
+      "title": "LLM Failures per Second by Model",
       "type": "timeseries",
-      "description": "Requests to each model that returned an error."
+      "description": "Failed requests per second, by model. Empty until a model's first failure."
     },
     {
       "datasource": {
@@ -2763,7 +2767,7 @@
             "axisPlacement": "auto",
             "barAlignment": 0,
             "barWidthFactor": 0.6,
-            "drawStyle": "bars",
+            "drawStyle": "line",
             "fillOpacity": 80,
             "gradientMode": "none",
             "hideFrom": {
@@ -2812,7 +2816,9 @@
       "options": {
         "legend": {
           "calcs": [
-            "sum"
+            "mean",
+            "max",
+            "lastNotNull"
           ],
           "displayMode": "table",
           "placement": "bottom",
@@ -2831,15 +2837,15 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model) (increase(llm_prompt_tokens_total{instance=~\"($instances)\"}[$__rate_interval]))",
+          "expr": "sum by (model) (rate(llm_prompt_tokens_total{instance=~\"($instances)\"}[$__rate_interval]))",
           "legendFormat": "{{model}}",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "Prompt Tokens by Model",
+      "title": "Prompt Tokens per Second by Model",
       "type": "timeseries",
-      "description": "Input tokens consumed, as reported by the model provider."
+      "description": "Prompt tokens per second, by model."
     },
     {
       "datasource": {
@@ -2859,7 +2865,7 @@
             "axisPlacement": "auto",
             "barAlignment": 0,
             "barWidthFactor": 0.6,
-            "drawStyle": "bars",
+            "drawStyle": "line",
             "fillOpacity": 80,
             "gradientMode": "none",
             "hideFrom": {
@@ -2908,7 +2914,9 @@
       "options": {
         "legend": {
           "calcs": [
-            "sum"
+            "mean",
+            "max",
+            "lastNotNull"
           ],
           "displayMode": "table",
           "placement": "bottom",
@@ -2927,15 +2935,15 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model) (increase(llm_completion_tokens_total{instance=~\"($instances)\"}[$__rate_interval]))",
+          "expr": "sum by (model) (rate(llm_completion_tokens_total{instance=~\"($instances)\"}[$__rate_interval]))",
           "legendFormat": "{{model}}",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "Completion Tokens by Model",
+      "title": "Completion Tokens per Second by Model",
       "type": "timeseries",
-      "description": "Output tokens produced, as reported by the model provider."
+      "description": "Completion tokens per second, by model."
     },
     {
       "collapsed": true,
