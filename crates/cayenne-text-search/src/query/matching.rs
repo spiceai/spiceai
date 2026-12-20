@@ -28,8 +28,7 @@ use super::candidates::{possible_phrase, possible_prefix_phrase};
 use super::phrase_query::{phrase_found, prefix_phrase_count};
 use super::plan::{Leaf, Match, Plan};
 use super::postings::{
-    DecodeShape, FilePostings, FileRead, RowBits, candidate_rows, decode_rows, load_file,
-    load_with, plan_reads,
+    DecodeShape, FilePostings, FileRead, RowBits, decode_rows, load_file, load_with, plan_reads,
 };
 use super::{Error, Result, RunObject, SearchRequest, Snapshot, count_live_rows, plan};
 
@@ -313,16 +312,104 @@ fn match_file(file: &FilePostings, plan: &Plan) -> Result<Vec<u64>> {
     if let Some(bits) = match_bits(&plan.expr, file) {
         return Ok(bits.rows());
     }
-    let mut rows = candidate_rows(file, plan);
-    let mut matched = Vec::new();
-    loop {
-        let batch = rows.by_ref().take(MATCH_BATCH_SIZE).collect::<Vec<_>>();
-        if batch.is_empty() {
-            break;
-        }
-        match_candidates(file, plan, &batch, &mut matched)?;
+    // Rows the terms decide are matched by set operations; only the rows a phrase may decide
+    // are checked against positions.
+    let Rows3 { yes, possible } = match_rows3(&plan.expr, plan, file);
+    let mut unsure = possible;
+    unsure.and_not(&yes);
+    let mut verified = Vec::new();
+    for batch in unsure.rows().chunks(MATCH_BATCH_SIZE) {
+        match_candidates(file, plan, batch, &mut verified)?;
     }
-    Ok(matched)
+    let mut matched = yes;
+    for row in verified {
+        matched.insert(row);
+    }
+    Ok(matched.rows())
+}
+
+/// The rows an expression matches before positions are read, as [`plan::Expr::matches`]
+/// decides them: `yes` match whatever the positions, `possible` (a superset) may match.
+struct Rows3 {
+    yes: RowBits,
+    possible: RowBits,
+}
+
+impl Rows3 {
+    fn sure(bits: RowBits) -> Self {
+        Self {
+            possible: bits.clone(),
+            yes: bits,
+        }
+    }
+
+    fn unsure(row_count: u64, possible: RowBits) -> Self {
+        Self {
+            yes: RowBits::new(row_count),
+            possible,
+        }
+    }
+}
+
+/// [`Rows3`] of `expr` in `file`: [`plan::Expr::matches`] over row bitmaps, with a phrase
+/// possible wherever all its terms occur.
+fn match_rows3(expr: &plan::Expr, plan: &Plan, file: &FilePostings) -> Rows3 {
+    use tantivy::query_grammar::Occur;
+    let all_terms = |terms: &[(usize, u64)]| {
+        let mut bits = RowBits::live(file.row_count, &file.deleted);
+        for &(term, _) in terms {
+            bits.and(&file.term_rows(term));
+        }
+        bits
+    };
+    match expr {
+        plan::Expr::Leaf(Leaf::All) => Rows3::sure(RowBits::live(file.row_count, &file.deleted)),
+        plan::Expr::Leaf(Leaf::Term(term)) => Rows3::sure(file.term_rows(*term)),
+        plan::Expr::Leaf(Leaf::Expansion(id)) => Rows3::sure(file.expansions[*id].clone()),
+        plan::Expr::Leaf(Leaf::Phrase(id)) => {
+            Rows3::unsure(file.row_count, all_terms(&plan.phrases[*id].terms))
+        }
+        plan::Expr::Leaf(Leaf::PrefixPhrase(id)) => {
+            let prefix = &plan.prefix_phrases[*id];
+            let mut possible = all_terms(&prefix.terms);
+            possible.and(&file.expansions[prefix.suffixes]);
+            Rows3::unsure(file.row_count, possible)
+        }
+        plan::Expr::Boost(child, _) => match_rows3(child, plan, file),
+        plan::Expr::Clause(children) => {
+            let mut required = Rows3::sure(RowBits::live(file.row_count, &file.deleted));
+            let mut optional: Option<Rows3> = None;
+            let mut has_must = false;
+            for (occur, child) in children {
+                let child = match_rows3(child, plan, file);
+                match occur {
+                    Occur::Must => {
+                        has_must = true;
+                        required.yes.and(&child.yes);
+                        required.possible.and(&child.possible);
+                    }
+                    Occur::Should => match optional.as_mut() {
+                        Some(optional) => {
+                            optional.yes.or(&child.yes);
+                            optional.possible.or(&child.possible);
+                        }
+                        None => optional = Some(child),
+                    },
+                    // A row surely passes only where the child cannot match, and may pass
+                    // unless the child surely matches.
+                    Occur::MustNot => {
+                        required.yes.and_not(&child.possible);
+                        required.possible.and_not(&child.yes);
+                    }
+                }
+            }
+            if !has_must && let Some(optional) = optional {
+                required.yes.and(&optional.yes);
+                required.possible.and(&optional.possible);
+            }
+            required
+        }
+    }
 }
 
 /// Appends the rows of `rows` that `plan` matches to `matched`. Unlike
