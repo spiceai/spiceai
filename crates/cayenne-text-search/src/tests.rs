@@ -229,3 +229,25 @@ fn rejects_repeated_positions_for_a_term_in_one_row() {
         })
     );
 }
+
+#[test]
+fn absorbed_single_file_builders_encode_like_one_build() {
+    // Each file is built alone under a placeholder name, then absorbed under its final name.
+    let mut a = RunBuilder::default();
+    a.start_file("tmp/a").expect("start a");
+    a.end_row(0).expect("null row");
+    for (term, position) in [("fox", 0), ("red", 1), ("fox", 3)] {
+        a.add_token(term, position).expect("add token");
+    }
+    a.end_row(14).expect("end row");
+    let mut b = RunBuilder::default();
+    b.start_file("tmp/b").expect("start b");
+    b.add_token("red", 0).expect("add token");
+    b.end_row(3).expect("end row");
+
+    let mut run = RunBuilder::default();
+    run.absorb(b, &["b.vortex"]).expect("absorb b");
+    run.absorb(a, &["a.vortex"]).expect("absorb a");
+    assert_eq!(run.row_count(), 3);
+    assert_eq!(run.finish().expect("encode").bytes, fixture());
+}

@@ -375,8 +375,113 @@ impl TextMatchBackend for NativeTextMatchBackend {
     }
 }
 
+/// A condition every row that matches a query meets, over the query's analyzed terms: a row
+/// that fails it cannot match, so the fallback does not index it. Built from the term,
+/// phrase and Boolean parts of a parsed query; anything else imposes no condition.
+enum Necessary {
+    /// No condition.
+    Anything,
+    /// The row has the analyzed term with this index in [`NecessaryTerms::terms`].
+    Has(usize),
+    All(Vec<Necessary>),
+    AnyOf(Vec<Necessary>),
+}
+
+/// The analyzed terms a [`Necessary`] condition refers to.
+#[derive(Default)]
+struct NecessaryTerms {
+    terms: Vec<String>,
+}
+
+/// Terms a condition may name: each sets one bit of a row's term mask.
+const MAX_NECESSARY_TERMS: usize = 64;
+
+impl NecessaryTerms {
+    fn has(&mut self, term: &tantivy::Term) -> Necessary {
+        let value = term.value();
+        let Some(text) = value.as_str() else {
+            return Necessary::Anything;
+        };
+        let index = match self.terms.iter().position(|known| known == text) {
+            Some(index) => index,
+            None => {
+                self.terms.push(text.to_owned());
+                self.terms.len() - 1
+            }
+        };
+        if index >= MAX_NECESSARY_TERMS {
+            return Necessary::Anything;
+        }
+        Necessary::Has(index)
+    }
+}
+
+impl Necessary {
+    fn of(query: &dyn Query, terms: &mut NecessaryTerms) -> Self {
+        use tantivy::query::{BooleanQuery, Occur, PhraseQuery, TermQuery};
+        if let Some(term) = query.downcast_ref::<TermQuery>() {
+            return terms.has(term.term());
+        }
+        if let Some(phrase) = query.downcast_ref::<PhraseQuery>() {
+            return Self::all(phrase.phrase_terms().iter().map(|term| terms.has(term)).collect());
+        }
+        if let Some(boolean) = query.downcast_ref::<BooleanQuery>() {
+            let musts: Vec<_> = boolean
+                .clauses()
+                .iter()
+                .filter(|(occur, _)| *occur == Occur::Must)
+                .map(|(_, query)| Self::of(query.as_ref(), terms))
+                .collect();
+            if !musts.is_empty() {
+                return Self::all(musts);
+            }
+            // Without a Must clause, a match matches at least one Should clause.
+            let shoulds: Vec<_> = boolean
+                .clauses()
+                .iter()
+                .filter(|(occur, _)| *occur == Occur::Should)
+                .map(|(_, query)| Self::of(query.as_ref(), terms))
+                .collect();
+            return Self::any_of(shoulds);
+        }
+        Self::Anything
+    }
+
+    fn all(children: Vec<Self>) -> Self {
+        let mut children: Vec<_> = children
+            .into_iter()
+            .filter(|child| !matches!(child, Self::Anything))
+            .collect();
+        match children.len() {
+            0 => Self::Anything,
+            1 => children.pop().unwrap_or(Self::Anything),
+            _ => Self::All(children),
+        }
+    }
+
+    fn any_of(children: Vec<Self>) -> Self {
+        if children.is_empty() || children.iter().any(|child| matches!(child, Self::Anything)) {
+            Self::Anything
+        } else {
+            Self::AnyOf(children)
+        }
+    }
+
+    /// Whether a row whose analyzed terms set the bits of `mask` meets the condition.
+    fn holds(&self, mask: u64) -> bool {
+        match self {
+            Self::Anything => true,
+            Self::Has(index) => mask & (1 << index) != 0,
+            Self::All(children) => children.iter().all(|child| child.holds(mask)),
+            Self::AnyOf(children) => children.iter().any(|child| child.holds(mask)),
+        }
+    }
+}
+
 /// Field name the fallback uses when the argument has no usable name.
 const DEFAULT_FIELD_NAME: &str = "text";
+/// The tokenizer of [`tokenized_text_options`], registered by Tantivy's default manager.
+const EN_STEM_TOKENIZER: &str = "en_stem";
 /// Initial memory for the fallback's single-segment writer. Tantivy's minimum writer budget;
 /// the single-segment writer grows past it as needed and never flushes.
 const IN_MEMORY_WRITER_BUDGET: usize = 15_000_000;
@@ -463,9 +568,13 @@ impl InMemoryTextMatcher {
 
         // One segment, documents added in order: a document's `DocId` is its index in
         // `doc_rows`, which maps it back to its row.
+        let candidates = self.candidate_rows(&*query, &rows);
         let mut doc_rows: Vec<usize> = Vec::with_capacity(rows.len());
         for (row, text) in rows.iter().enumerate() {
             let Some(text) = text else { continue };
+            if !candidates.as_ref().is_none_or(|candidates| candidates[row]) {
+                continue;
+            }
             let mut doc = TantivyDocument::new();
             doc.add_text(field, text);
             writer.add_document(doc).map_err(tantivy_err)?;
@@ -502,6 +611,57 @@ impl InMemoryTextMatcher {
             .zip(matched)
             .map(|(value, is_match)| value.map(|_| is_match))
             .collect())
+    }
+
+    /// Which rows can match `query`, or `None` when the query imposes no term condition.
+    /// Analyzes each row as the index does (`en_stem`), stemming each distinct lowercased
+    /// word once: the stemmer is the last filter and works on one token at a time.
+    fn candidate_rows(&self, query: &dyn Query, rows: &[Option<&str>]) -> Option<Vec<bool>> {
+        use tantivy::tokenizer::{LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer, TokenStream};
+        let mut terms = NecessaryTerms::default();
+        let necessary = Necessary::of(query, &mut terms);
+        if matches!(necessary, Necessary::Anything) {
+            return None;
+        }
+        let mut stemmer = self.tokenizers.get(EN_STEM_TOKENIZER)?;
+        // `en_stem` without its stemmer.
+        let mut words = TextAnalyzer::builder(SimpleTokenizer::default())
+            .filter(RemoveLongFilter::limit(40))
+            .filter(LowerCaser)
+            .build();
+        // Required-term bits by lowercased word.
+        let mut bits: HashMap<String, u64> = HashMap::new();
+        let mut stem_bits = |word: &str| -> u64 {
+            let mut mask = 0;
+            let mut stems = stemmer.token_stream(word);
+            while stems.advance() {
+                if let Some(index) = terms.terms.iter().position(|term| *term == stems.token().text) {
+                    mask |= 1 << index;
+                }
+            }
+            mask
+        };
+        Some(
+            rows.iter()
+                .map(|text| {
+                    let Some(text) = text else { return false };
+                    let mut mask = 0_u64;
+                    let mut tokens = words.token_stream(text);
+                    while tokens.advance() {
+                        let word = &tokens.token().text;
+                        mask |= match bits.get(word.as_str()) {
+                            Some(&known) => known,
+                            None => {
+                                let known = stem_bits(word);
+                                bits.insert(word.clone(), known);
+                                known
+                            }
+                        };
+                    }
+                    necessary.holds(mask)
+                })
+                .collect(),
+        )
     }
 
     /// The one-field schema for `field_name`, built once.
@@ -870,6 +1030,90 @@ mod tests {
                 .evaluate("Body", &rows(), "no_such_field:order")
                 .expect_err("a field the index does not have is an error");
             assert!(err.to_string().contains("text_match"), "{err}");
+        }
+
+        /// The rows of `rows` that `query` matches in a Tantivy index of every row, with the
+        /// same tokenizer and query parsing: the reference the prefilter must not change.
+        fn reference(rows: &[&str], query: &str) -> Vec<bool> {
+            use tantivy::{
+                Index, TantivyDocument, collector::DocSetCollector, schema::Schema,
+            };
+            let mut builder = Schema::builder();
+            let field = builder.add_text_field(
+                "Body",
+                crate::generation::text_search::index::tokenized_text_options(),
+            );
+            let index = Index::create_in_ram(builder.build());
+            let mut writer = index.writer(15_000_000).expect("writer");
+            for text in rows {
+                let mut doc = TantivyDocument::new();
+                doc.add_text(field, text);
+                writer.add_document(doc).expect("add document");
+            }
+            writer.commit().expect("commit");
+            let parsed = crate::generation::text_search::parse_text_match(
+                &index.schema(),
+                Some(field),
+                index.tokenizers(),
+                query,
+            )
+            .expect("query parses");
+            let hits = index
+                .reader()
+                .expect("reader")
+                .searcher()
+                .search(&*parsed, &DocSetCollector)
+                .expect("search");
+            let mut matched = vec![false; rows.len()];
+            for hit in hits {
+                matched[hit.doc_id as usize] = true;
+            }
+            matched
+        }
+
+        #[test]
+        fn the_term_prefilter_never_changes_a_result() {
+            // Words whose stems are not substrings of the word (dying -> die, skies -> sky,
+            // happy -> happi), inflections, case, and a non-ASCII character that lowercases to
+            // ASCII (U+212A KELVIN SIGN -> k).
+            let rows = [
+                "The dying birds",
+                "dyed cloth",
+                "skies are clear",
+                "sky blue",
+                "failing orders",
+                "Failed to place an ORDER",
+                "failed to place order",
+                "flies and flying",
+                "happy happiness",
+                "relational relations",
+                "conditional orders",
+                "\u{212A}ey rotated",
+                "key rotated",
+                "",
+            ];
+            let values = StringArray::from(rows.to_vec());
+            for query in [
+                "dying",
+                "sky",
+                "happy",
+                "+fail +order",
+                "\"failed to place\"",
+                "\"failed to place\" condition",
+                "happy OR relation",
+                "+condition -order",
+                "flies",
+                "key",
+                "-order",
+                "Body:/fl.*/",
+                "missing",
+            ] {
+                let expected: Vec<Option<bool>> = reference(&rows, query)
+                    .into_iter()
+                    .map(Some)
+                    .collect();
+                assert_eq!(matches("Body", &values, query), expected, "{query}");
+            }
         }
 
         #[test]

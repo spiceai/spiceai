@@ -170,17 +170,22 @@ pub fn encode_run(files: &[IndexedFile<'_>]) -> Result<EncodedRun> {
     builder.finish()
 }
 
-/// Builds a run one row at a time, so a caller never holds every token of a snapshot at once:
-/// each token is added to its term's posting list as it is analyzed. [`Self::finish`] writes
-/// the same bytes as [`encode_run`] for the same input.
+/// Builds a run one row at a time, so a caller never holds every token of a snapshot at once.
+/// Each term's posting list per file is kept already encoded (the varint stream of
+/// [`ENCODING_V2`]), so the builder holds about as many bytes as the run's postings.
+/// [`Self::finish`] writes the same bytes as [`encode_run`] for the same input.
 #[derive(Default)]
 pub struct RunBuilder {
     /// Files in the order they were started.
     files: Vec<BuilderFile>,
-    /// Each term's posting lists, one per file, in the order the files were started.
-    terms: HashMap<Box<str>, Vec<TermFile>>,
-    /// Whether the current row has a token, to reject tokens in a zero-length field.
-    row_has_tokens: bool,
+    /// Term id by term.
+    ids: HashMap<Box<str>, usize>,
+    /// Terms by id.
+    terms: Vec<BuilderTerm>,
+    /// The current row's tokens as (term id, position), flushed by [`Self::end_row`].
+    row: Vec<(usize, u64)>,
+    /// Bytes of encoded postings held.
+    postings_bytes: usize,
 }
 
 struct BuilderFile {
@@ -189,13 +194,19 @@ struct BuilderFile {
     row_lengths: Vec<u64>,
 }
 
-/// One term's postings in one file.
+struct BuilderTerm {
+    term: Box<str>,
+    /// One posting list per file with the term, in the order the files were started.
+    lists: Vec<TermFile>,
+}
+
+/// One term's encoded postings in one file.
 struct TermFile {
     /// Index into [`RunBuilder::files`].
     file: usize,
-    /// Rows with the term, ascending, each with the end of its positions in `positions`.
-    docs: Vec<(u64, usize)>,
-    positions: Vec<u64>,
+    /// The last row written, for the next row delta.
+    last_row: u64,
+    bytes: Vec<u8>,
 }
 
 impl RunBuilder {
@@ -209,15 +220,14 @@ impl RunBuilder {
             name: name.to_owned(),
             row_lengths: Vec::new(),
         });
-        self.row_has_tokens = false;
+        self.row.clear();
         Ok(())
     }
 
     /// Add a token of the current row. Positions of one term in a row must increase.
     ///
     /// # Errors
-    /// Returns an error for an empty term, a token before any file, or a position that does
-    /// not increase.
+    /// Returns an error for an empty term or a token before any file.
     pub fn add_token(&mut self, term: &str, position: u64) -> Result<()> {
         ensure!(
             !term.is_empty(),
@@ -225,66 +235,161 @@ impl RunBuilder {
                 reason: "empty term"
             }
         );
-        let file = self.files.len().checked_sub(1).context(InvalidRunSnafu {
-            reason: "token before any file",
-        })?;
-        let row = self.files[file].row_lengths.len() as u64;
-        let lists = match self.terms.get_mut(term) {
-            Some(lists) => lists,
-            None => self.terms.entry(term.into()).or_default(),
+        ensure!(
+            !self.files.is_empty(),
+            InvalidRunSnafu {
+                reason: "token before any file"
+            }
+        );
+        let id = match self.ids.get(term) {
+            Some(&id) => id,
+            None => {
+                let id = self.terms.len();
+                self.ids.insert(term.into(), id);
+                self.terms.push(BuilderTerm {
+                    term: term.into(),
+                    lists: Vec::new(),
+                });
+                id
+            }
         };
-        if lists.last().is_none_or(|list| list.file != file) {
-            lists.push(TermFile {
-                file,
-                docs: Vec::new(),
-                positions: Vec::new(),
-            });
-        }
-        let list = lists.last_mut().context(InvalidRunSnafu {
-            reason: "missing posting list",
-        })?;
-        match list.docs.last_mut() {
-            Some((last_row, end)) if *last_row == row => {
-                ensure!(
-                    list.positions
-                        .last()
-                        .is_none_or(|previous| *previous < position),
-                    InvalidRunSnafu {
-                        reason: "positions for a row and term must increase"
-                    }
-                );
-                list.positions.push(position);
-                *end = list.positions.len();
-            }
-            _ => {
-                list.positions.push(position);
-                list.docs.push((row, list.positions.len()));
-            }
-        }
-        self.row_has_tokens = true;
+        self.row.push((id, position));
         Ok(())
     }
 
     /// End the current row: `byte_len` is the UTF-8 byte length of its value, zero for null.
     ///
     /// # Errors
-    /// Returns an error for a row before any file, or tokens in a zero-length field.
+    /// Returns an error for a row before any file, tokens in a zero-length field, or a term
+    /// whose positions in the row do not increase.
     pub fn end_row(&mut self, byte_len: u64) -> Result<()> {
         ensure!(
-            byte_len > 0 || !self.row_has_tokens,
+            byte_len > 0 || self.row.is_empty(),
             InvalidRunSnafu {
                 reason: "tokens in a zero-length field"
             }
         );
-        self.files
-            .last_mut()
-            .context(InvalidRunSnafu {
-                reason: "row before any file",
-            })?
-            .row_lengths
-            .push(byte_len);
-        self.row_has_tokens = false;
+        let file = self.files.len().checked_sub(1).context(InvalidRunSnafu {
+            reason: "row before any file",
+        })?;
+        let row = self.files[file].row_lengths.len() as u64;
+        // Tokens arrive in position order; a stable sort groups them by term in that order.
+        self.row.sort_by_key(|&(id, _)| id);
+        let mut tokens = self.row.as_slice();
+        while let Some(&(id, _)) = tokens.first() {
+            let count = tokens.iter().take_while(|&&(other, _)| other == id).count();
+            let (group, rest) = tokens.split_at(count);
+            tokens = rest;
+            ensure!(
+                group.windows(2).all(|pair| pair[0].1 < pair[1].1),
+                InvalidRunSnafu {
+                    reason: "positions for a row and term must increase"
+                }
+            );
+            let lists = &mut self.terms[id].lists;
+            let list = match lists.last_mut() {
+                Some(list) if list.file == file => list,
+                _ => {
+                    lists.push(TermFile {
+                        file,
+                        last_row: 0,
+                        bytes: Vec::new(),
+                    });
+                    lists.last_mut().context(InvalidRunSnafu {
+                        reason: "missing posting list",
+                    })?
+                }
+            };
+            let before = list.bytes.len();
+            let delta = if list.bytes.is_empty() {
+                row
+            } else {
+                row - list.last_row
+            };
+            write_varint(&mut list.bytes, delta);
+            list.last_row = row;
+            write_varint(&mut list.bytes, group.len() as u64);
+            let mut previous = None;
+            for &(_, position) in group {
+                write_varint(
+                    &mut list.bytes,
+                    previous.map_or(position, |previous| position - previous),
+                );
+                previous = Some(position);
+            }
+            self.postings_bytes += list.bytes.len() - before;
+        }
+        self.row.clear();
+        self.files[file].row_lengths.push(byte_len);
         Ok(())
+    }
+
+    /// Approximate heap bytes held: encoded postings, terms and row lengths.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        self.postings_bytes
+            + self
+                .terms
+                .iter()
+                .map(|term| 2 * term.term.len() + 64 + 40 * term.lists.len())
+                .sum::<usize>()
+            + self
+                .files
+                .iter()
+                .map(|file| 8 * file.row_lengths.len())
+                .sum::<usize>()
+    }
+
+    /// Move every file of `other` into this builder, naming them `names` in order.
+    ///
+    /// # Errors
+    /// Returns an error when `names` does not name each file of `other`, or a name is invalid.
+    pub fn absorb(&mut self, other: RunBuilder, names: &[&str]) -> Result<()> {
+        ensure!(
+            names.len() == other.files.len() && other.row.is_empty(),
+            InvalidRunSnafu {
+                reason: "absorbed builder files do not match their names"
+            }
+        );
+        let offset = self.files.len();
+        for (file, name) in other.files.into_iter().zip(names) {
+            validate_file_name(name)?;
+            self.files.push(BuilderFile {
+                name: (*name).to_owned(),
+                row_lengths: file.row_lengths,
+            });
+        }
+        for term in other.terms {
+            let id = match self.ids.get(&term.term) {
+                Some(&id) => id,
+                None => {
+                    let id = self.terms.len();
+                    self.ids.insert(term.term.clone(), id);
+                    self.terms.push(BuilderTerm {
+                        term: term.term,
+                        lists: Vec::new(),
+                    });
+                    id
+                }
+            };
+            self.terms[id]
+                .lists
+                .extend(term.lists.into_iter().map(|list| TermFile {
+                    file: list.file + offset,
+                    ..list
+                }));
+        }
+        self.postings_bytes += other.postings_bytes;
+        Ok(())
+    }
+
+    /// Physical rows added so far.
+    #[must_use]
+    pub fn row_count(&self) -> u64 {
+        self.files
+            .iter()
+            .map(|file| file.row_lengths.len() as u64)
+            .sum()
     }
 
     /// Encode the run, with files in canonical (path) order.
@@ -307,10 +412,10 @@ impl RunBuilder {
         for (id, &index) in order.iter().enumerate() {
             file_id[index] = id as u64;
         }
-        let mut terms: Vec<(Box<str>, Vec<TermFile>)> = self.terms.into_iter().collect();
-        terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (_, lists) in &mut terms {
-            lists.sort_unstable_by_key(|list| file_id[list.file]);
+        let mut terms = self.terms;
+        terms.sort_unstable_by(|a, b| a.term.cmp(&b.term));
+        for term in &mut terms {
+            term.lists.sort_unstable_by_key(|list| file_id[list.file]);
         }
 
         let mut row_count = 0;
@@ -319,41 +424,20 @@ impl RunBuilder {
             row_count = add(row_count, file.row_lengths.len() as u64)?;
             header_bytes = add(header_bytes, add(3 * WORD, file.name.len() as u64)?)?;
         }
-        for (term, lists) in &terms {
+        let mut postings_bytes = 0;
+        for term in &terms {
             header_bytes = add(
                 header_bytes,
                 add(
-                    add(2 * WORD, term.len() as u64)?,
-                    mul(lists.len() as u64, 3 * WORD)?,
+                    add(2 * WORD, term.term.len() as u64)?,
+                    mul(term.lists.len() as u64, 3 * WORD)?,
                 )?,
             )?;
-        }
-        // Each posting list: per row, the row delta (the first row as is), the frequency,
-        // the first position, then position deltas.
-        let mut postings = Vec::new();
-        let mut list_ranges = Vec::new();
-        for list in terms.iter().flat_map(|(_, lists)| lists) {
-            let begin = postings.len();
-            let mut previous_row = None;
-            let mut start = 0;
-            for &(row, end) in &list.docs {
-                write_varint(&mut postings, previous_row.map_or(row, |previous| row - previous));
-                previous_row = Some(row);
-                let positions = &list.positions[start..end];
-                write_varint(&mut postings, positions.len() as u64);
-                let mut previous_position = None;
-                for &position in positions {
-                    write_varint(
-                        &mut postings,
-                        previous_position.map_or(position, |previous| position - previous),
-                    );
-                    previous_position = Some(position);
-                }
-                start = end;
+            for list in &term.lists {
+                postings_bytes = add(postings_bytes, list.bytes.len() as u64)?;
             }
-            list_ranges.push((begin as u64, (postings.len() - begin) as u64));
         }
-        let row_lengths_start = add(header_bytes, postings.len() as u64)?;
+        let row_lengths_start = add(header_bytes, postings_bytes)?;
         let size_bytes = add(row_lengths_start, mul(row_count, WORD)?)?;
         let capacity = usize::try_from(size_bytes)
             .ok()
@@ -375,21 +459,22 @@ impl RunBuilder {
             row_lengths_offset += file.row_lengths.len() as u64 * WORD;
         }
         write_word(&mut bytes, terms.len() as u64);
-        let mut ranges = list_ranges.iter();
-        for (term, lists) in &terms {
-            write_str(&mut bytes, term);
-            write_word(&mut bytes, lists.len() as u64);
-            for list in lists {
-                let &(offset, len) = ranges.next().context(InvalidRunSnafu {
-                    reason: "missing posting list range",
-                })?;
+        let mut offset = header_bytes;
+        for term in &terms {
+            write_str(&mut bytes, &term.term);
+            write_word(&mut bytes, term.lists.len() as u64);
+            for list in &term.lists {
                 write_word(&mut bytes, file_id[list.file]);
-                write_word(&mut bytes, header_bytes + offset);
-                write_word(&mut bytes, len);
+                write_word(&mut bytes, offset);
+                write_word(&mut bytes, list.bytes.len() as u64);
+                offset += list.bytes.len() as u64;
             }
         }
-        bytes.extend_from_slice(&postings);
-        drop(postings);
+        for term in terms {
+            for list in term.lists {
+                bytes.extend_from_slice(&list.bytes);
+            }
+        }
         for &index in &order {
             for &length in &self.files[index].row_lengths {
                 write_word(&mut bytes, length);
