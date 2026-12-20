@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use cayenne_text_search::query::{
-    Error, FileVisibility, Hit, RunObject, SearchRequest, Snapshot, search,
+    Error, FileVisibility, HeaderCache, Hit, RunObject, SearchRequest, Snapshot, matches, search,
 };
 use cayenne_text_search::{Header, IndexedFile, IndexedRow, Token, encode_run};
 use object_store::{
@@ -201,6 +201,21 @@ async fn query_matches_snapshot() {
         "\"connection retry\"^3 OR timeout",
     ] {
         let hits = execute(&store, &runs, &snapshot, query, 100).await;
+        // `matches` returns the same rows unscored, with or without a header cache, in
+        // file and row order.
+        let cache = HeaderCache::new(1 << 20);
+        for cached in [false, true] {
+            let mut request = SearchRequest::new(query, "body", usize::MAX);
+            if cached {
+                request.with_header_cache(&cache);
+            }
+            let rows = matches(&store, &runs, &snapshot, &mut analyzer(), &request)
+                .await
+                .expect("match query");
+            let rows: Vec<(&str, u64)> =
+                rows.iter().map(|row| (row.file.as_str(), row.row)).collect();
+            assert_eq!(rows, addresses(&hits), "{query:?}, cached header: {cached}");
+        }
         writeln!(matches_by_query, "{query:?} => {:?}", addresses(&hits))
             .expect("format matching row addresses");
     }

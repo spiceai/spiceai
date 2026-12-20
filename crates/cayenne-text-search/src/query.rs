@@ -49,9 +49,11 @@ use tantivy::tokenizer::TextAnalyzer;
 
 use crate::WORD;
 use candidates::{ROW_BATCH_SIZE, find_candidates};
+use headers::HeaderCache;
 use postings::{candidate_rows, read_postings};
 use scoring::Weights;
 
+pub use headers::{HeaderCache, RunIndex};
 pub use matching::{MatchedRow, matches};
 
 /// One immutable run object named by the index metastore.
@@ -90,6 +92,7 @@ pub struct SearchRequest<'a> {
     /// Maximum number of hits to return.
     pub limit: usize,
     regexes_allowed: bool,
+    header_cache: Option<&'a HeaderCache>,
 }
 
 impl<'a> SearchRequest<'a> {
@@ -101,7 +104,13 @@ impl<'a> SearchRequest<'a> {
             column,
             limit,
             regexes_allowed: false,
+            header_cache: None,
         }
+    }
+
+    /// Read run headers through `cache`. See [`HeaderCache`](headers::HeaderCache) for when that is safe.
+    pub fn with_header_cache(&mut self, cache: &'a HeaderCache) {
+        self.header_cache = Some(cache);
     }
 
     /// Evaluate regex clauses such as `body:/fo.*/`.
@@ -209,7 +218,7 @@ pub async fn search(
         return Ok(Vec::new());
     }
     let total_docs = count_live_rows(snapshot)?;
-    let files = read_postings(store, runs, snapshot, &mut plan).await?;
+    let files = read_postings(store, runs, snapshot, &mut plan, request.header_cache).await?;
     if total_docs == 0 {
         return Ok(Vec::new());
     }
@@ -267,6 +276,9 @@ pub async fn search(
         })
         .collect())
 }
+
+/// Object reads in flight at once while a search reads run headers and postings.
+const READ_CONCURRENCY: usize = 16;
 
 // Matches are ordered by row. Read adjacent lengths together without pulling
 // in any rows that did not match.

@@ -1664,7 +1664,7 @@ impl Domain {
         &self,
         table_id: &str,
         files: &[SnapshotFile],
-        full_text_run: Option<&crate::metadata::IndexRunRecord>,
+        full_text_runs: &[crate::metadata::IndexRunRecord],
         groups: &[(&str, &[(String, i64)])],
     ) -> CatalogResult<Option<String>> {
         let mut inner = self.inner.take().await;
@@ -1672,7 +1672,7 @@ impl Domain {
             return Ok(Some(named));
         }
         let mut actions = snapshot_file_actions_with(files, false);
-        if let Some(run) = full_text_run {
+        for run in full_text_runs {
             actions.push(super::publish::full_text_run_action(table_id, run)?);
         }
         for (key, counters) in groups {

@@ -65,7 +65,7 @@ pub async fn matches(
         return Ok(Vec::new());
     }
     count_live_rows(snapshot)?;
-    let files = read_postings(store, runs, snapshot, &mut plan).await?;
+    let files = read_postings(store, runs, snapshot, &mut plan, request.header_cache).await?;
     let mut matched = Vec::new();
     for (name, file) in &files {
         let path = &runs[file.run_id].path;

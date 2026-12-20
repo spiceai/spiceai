@@ -3773,6 +3773,7 @@ version = "2.5.0-unstable"
 dependencies = [
  "blake3",
  "bytes",
+ "futures",
  "insta",
  "moka",
  "object_store 0.13.2",
