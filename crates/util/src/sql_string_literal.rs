@@ -866,6 +866,41 @@ mod tests {
         );
     }
 
+    /// An inner dialect whose typed hook writes the cast input's type, so the
+    /// answer shows whether the wrapper handed `input_type` through.
+    #[derive(Debug)]
+    struct TypedZoneDialect;
+
+    impl Dialect for TypedZoneDialect {
+        fn identifier_quote_style(&self, _: &str) -> Option<char> {
+            None
+        }
+
+        fn timestamp_at_time_zone_to_sql_with_input_type(
+            &self,
+            input: ast::Expr,
+            input_type: Option<&arrow_schema::DataType>,
+            tz: &str,
+        ) -> Option<ast::Expr> {
+            Some(ast::Expr::value(ast::Value::SingleQuotedString(format!(
+                "{input} {input_type:?} {tz}"
+            ))))
+        }
+    }
+
+    #[test]
+    fn the_wrapper_hands_the_cast_input_type_to_its_dialect() {
+        let wrapped = BackslashEscapedStrings::new(TypedZoneDialect, QuoteEscape::Doubled);
+        let input = ast::Expr::Identifier(ast::Ident::new("ts"));
+        let input_type = arrow_schema::DataType::Timestamp(TimeUnit::Microsecond, None);
+        assert_eq!(
+            wrapped
+                .timestamp_at_time_zone_to_sql_with_input_type(input, Some(&input_type), "UTC")
+                .map(|expr| expr.to_string()),
+            Some(format!("'ts {:?} UTC'", Some(&input_type)))
+        );
+    }
+
     #[test]
     fn snowflake_reads_every_value_back() {
         for (value, literal) in VALUES.into_iter().zip(DOUBLED_QUOTE_LITERALS) {

@@ -47,6 +47,11 @@ pub(crate) struct DatasetStateReader {
     /// The URL of the folder the catalog's `datasets/` folder is in: a data path
     /// under it is recorded relative to it, so a copied location keeps working.
     pub(crate) anchor: Option<Arc<str>>,
+    /// The key of the catalog's `datasets/` folder in `store`, for a reader of a
+    /// catalog's log: whether a table's data is in a dataset folder there decides
+    /// where its new blobs go ([`blob_dir`]). `None` for a reader of no catalog's
+    /// log, which names no new blob.
+    pub(crate) datasets: Option<Path>,
 }
 
 /// `path` as the state records it: relative to `anchor` when it is a dataset
@@ -71,10 +76,11 @@ pub(crate) fn resolved_path(anchor: Option<&str>, path: &str, relative: bool) ->
     }
 }
 
-/// The key of table `table_id`'s directory in the location's store, where its
-/// data files and blobs are: `<data path>/<table_id>`, for a data path (as the
-/// state records it, relative to `anchor` when `relative`) that is a URL in the
-/// store. `None` for a plain local path, which is not in the store.
+/// The key of table `table_id`'s directory, `<data path>/<table_id>`, for a data
+/// path (as the state records it, relative to `anchor` when `relative`) that is
+/// a URL: the key of that URL's path, where the table's named blobs are in the
+/// log's store. `None` for a plain local path. A new blob is named there only
+/// when the data path is in the location ([`blob_dir`]).
 pub(crate) fn table_dir(
     anchor: Option<&str>,
     path: &str,
@@ -86,6 +92,32 @@ pub(crate) fn table_dir(
         return None;
     }
     let data = crate::dataset_storage::object_key_of_url(&url::Url::parse(&path).ok()?).ok()?;
+    Some(crate::object_child(&data, table_id))
+}
+
+/// The key of the directory a new blob of table `table_id` is stored under, in
+/// the log's store: [`table_dir`] when the table's data path is a dataset
+/// folder's data in the location whose dataset folders are under `datasets`
+/// ([`ObjectNativeCatalog::holds_data_at`](crate::metastore::object_native::ObjectNativeCatalog::holds_data_at)). The blob
+/// is then one of the table's files there, which a record retires and the
+/// sweeps reclaim as they do its data files, and which goes with the folder
+/// when the dataset is dropped. `None` for any other data path, even a URL: its
+/// key may name a path in another bucket or directory, outside every dataset
+/// folder and, in a local location's store, from the filesystem root. Such a
+/// table's blobs go by digest under its log's `objects/blobs/`.
+pub(crate) fn blob_dir(
+    anchor: Option<&str>,
+    datasets: &Path,
+    path: &str,
+    relative: bool,
+    table_id: &str,
+) -> Option<Path> {
+    let (path, relative) = resolved_path(anchor, path, relative);
+    if relative || !crate::is_object_store_path(&path) {
+        return None;
+    }
+    let url = url::Url::parse(&path).ok()?;
+    let data = crate::metastore::object_native::dataset_data_key(anchor, datasets, &url)?;
     Some(crate::object_child(&data, table_id))
 }
 
@@ -110,6 +142,7 @@ impl DatasetStateReader {
             store,
             prefix,
             anchor: None,
+            datasets: None,
         }
     }
 
@@ -117,6 +150,25 @@ impl DatasetStateReader {
     pub(crate) fn with_anchor(mut self, anchor: Option<Arc<str>>) -> Self {
         self.anchor = anchor;
         self
+    }
+
+    /// This reader of a log of the catalog whose dataset folders are under
+    /// `datasets` in the store.
+    pub(crate) fn with_datasets(mut self, datasets: Path) -> Self {
+        self.datasets = Some(datasets);
+        self
+    }
+
+    /// A reader over `state` of the same log as this one.
+    pub(crate) fn with_state(&self, state: DatasetState) -> Self {
+        Self {
+            state,
+            empty: TableState::default(),
+            store: Arc::clone(&self.store),
+            prefix: self.prefix.clone(),
+            anchor: self.anchor.clone(),
+            datasets: self.datasets.clone(),
+        }
     }
 
     fn table(&self, id: &str) -> CatalogResult<&TableState> {
@@ -137,6 +189,19 @@ impl DatasetStateReader {
         let table = self.state.tables.get(table_id)?;
         table_dir(
             self.anchor.as_deref(),
+            &table.path,
+            table.path_is_relative,
+            table_id,
+        )
+    }
+
+    /// The key of the directory a new blob of table `table_id` is stored under
+    /// ([`blob_dir`]).
+    pub(crate) fn blob_dir(&self, table_id: &str) -> Option<Path> {
+        let table = self.state.tables.get(table_id)?;
+        blob_dir(
+            self.anchor.as_deref(),
+            self.datasets.as_ref()?,
             &table.path,
             table.path_is_relative,
             table_id,
@@ -436,13 +501,12 @@ impl DatasetStateReader {
     ) -> Vec<SnapshotFile> {
         self.rows(table_id)
             .snapshot_manifest(snapshot_id)
-            .map(|manifest| {
+            .map_or_default(|manifest| {
                 manifest
                     .values()
                     .map(|f| snapshot_file(table_id, snapshot_id, f))
                     .collect()
             })
-            .unwrap_or_default()
     }
     pub(crate) async fn list_cold_tier_files(
         &self,

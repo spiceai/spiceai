@@ -2173,7 +2173,9 @@ async fn a_partitioned_topk_keeps_a_sort_key_that_is_constant_in_each_union_arm(
         assert_eq!(
             answer(
                 &ctx,
-                "SELECT 5 AS c0, id AS c1 FROM t                  UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE g = 0                  ORDER BY c0, c1 LIMIT 2",
+                "SELECT 5 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE g = 0 \
+                 ORDER BY c0, c1 LIMIT 2",
             )
             .await,
             Ok(owned(&["1,0", "1,1"])),
@@ -2182,18 +2184,24 @@ async fn a_partitioned_topk_keeps_a_sort_key_that_is_constant_in_each_union_arm(
         assert_eq!(
             answer(
                 &ctx,
-                "SELECT 5 AS c0, id AS c1 FROM t                  UNION ALL SELECT 3 AS c0, id AS c1 FROM t                  UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE g = 0                  ORDER BY c0, c1 LIMIT 2",
+                "SELECT 5 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 3 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE g = 0 \
+                 ORDER BY c0, c1 LIMIT 2",
             )
             .await,
             Ok(owned(&["1,0", "1,1"])),
             "three arms, target_partitions = {target_partitions}"
         );
-        // The query the `sample_distinct_columns` tool runs: every distinct
-        // value first, then the column's other rows.
+        // Every distinct value first, then the column's other rows, each arm
+        // tagged with its own priority.
         assert_eq!(
             answer(
                 &ctx,
-                "SELECT subject, priority FROM (                    SELECT subject, 1 AS priority FROM (SELECT DISTINCT subject FROM subjects)                    UNION ALL SELECT subject, 2 AS priority FROM subjects                  ) combined ORDER BY priority, subject LIMIT 4",
+                "SELECT subject, priority FROM ( \
+                   SELECT subject, 1 AS priority FROM (SELECT DISTINCT subject FROM subjects) \
+                   UNION ALL SELECT subject, 2 AS priority FROM subjects \
+                 ) combined ORDER BY priority, subject LIMIT 4",
             )
             .await,
             Ok(owned(&["art,1", "bio,1", "math,1", "art,2"])),
@@ -2204,16 +2212,18 @@ async fn a_partitioned_topk_keeps_a_sort_key_that_is_constant_in_each_union_arm(
             // constant before the column.
             let plan = answer(
                 &ctx,
-                "EXPLAIN SELECT 5 AS c0, id AS c1 FROM t                  UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE g = 0                  ORDER BY c0, c1 LIMIT 2",
+                "EXPLAIN SELECT 5 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE g = 0 \
+                 ORDER BY c0, c1 LIMIT 2",
             )
             .await
             .expect("the query plans")
-            .join("
-");
+            .join("\n");
             assert!(
-                plan.contains("TopK(fetch=2), expr=[c0@0 ASC NULLS LAST, c1@1 ASC NULLS LAST]"),
-                "the partitioned TopK keeps the per-arm constant in its key:
-{plan}"
+                plan.contains(
+                    "TopK(fetch=2), expr=[c0@0 ASC NULLS LAST, c1@1 ASC NULLS LAST], preserve_partitioning=[true]"
+                ),
+                "the partitioned TopK keeps the per-arm constant in its key:\n{plan}"
             );
         }
     }

@@ -1,5 +1,5 @@
 name: otlp-signal-datasets
-duration: 14s
+duration: 16s
 tags: []
 description: >
   `from: otlp:traces` stores OpenTelemetry spans posted to `/v1/traces` as

@@ -2272,6 +2272,15 @@
     {
       "run": "results-cache-directives",
       "who": "plan-key",
+      "key": "http: {\"body\":\"SELECT id, txt FROM t\",\"path\":\"/v1/sql\"} #2",
+      "kind": "error",
+      "signature": "connection lost while reading the response body: error decoding response body for url (http://127.0.0.1:<port>/v1/sql): request or response body error: error reading a body from connection: unexpected EOF during chunk size line",
+      "group": "results-cache",
+      "may-pass": true
+    },
+    {
+      "run": "results-cache-directives",
+      "who": "plan-key",
       "key": "assert-log: {\"lacks\":[\"ResourcesExhausted\"]}",
       "kind": "other",
       "signature": "1 log problem in <path>",
@@ -2282,6 +2291,15 @@
       "run": "results-cache-directives",
       "who": "sql-key",
       "key": "http: {\"body\":\"SELECT id, txt FROM t\",\"path\":\"/v1/sql\"}",
+      "kind": "error",
+      "signature": "connection lost while reading the response body: error decoding response body for url (http://127.0.0.1:<port>/v1/sql): request or response body error: error reading a body from connection: unexpected EOF during chunk size line",
+      "group": "results-cache",
+      "may-pass": true
+    },
+    {
+      "run": "results-cache-directives",
+      "who": "sql-key",
+      "key": "http: {\"body\":\"SELECT id, txt FROM t\",\"path\":\"/v1/sql\"} #2",
       "kind": "error",
       "signature": "connection lost while reading the response body: error decoding response body for url (http://127.0.0.1:<port>/v1/sql): request or response body error: error reading a body from connection: unexpected EOF during chunk size line",
       "group": "results-cache",

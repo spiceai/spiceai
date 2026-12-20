@@ -781,7 +781,7 @@ async fn route_batch_and_assign_unseen(
             });
         }
 
-        pending_sends.push((executor_id.clone(), sub_batch));
+        pending_sends.push((executor_id, sub_batch));
     }
 
     // Send all pending batches (matched + newly assigned) concurrently.

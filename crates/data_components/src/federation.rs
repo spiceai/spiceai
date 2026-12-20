@@ -1537,9 +1537,10 @@ mod tests {
     /// Regression test for #17396: unparsing is top-down, and each row limit was
     /// written over the one already on the query, so `LIMIT 3 OFFSET 2` over
     /// `LIMIT 5` came out as `LIMIT 5 OFFSET 2` and returned five rows. Stacked
-    /// limits are merged, and a limit that runs before an `ORDER BY` is read from a
-    /// named derived table. Guards the fork's row-limit fixes (spiceai/datafusion#331
-    /// and #269).
+    /// limits are merged, and a limit that runs before another clause reads its
+    /// rows from a named derived table (spiceai/datafusion#269), so the outer
+    /// clause cannot decide which rows the limit keeps. Guards the fork's
+    /// row-limit fixes (spiceai/datafusion#331, spiceai/datafusion#269).
     #[tokio::test]
     async fn stacked_row_limits_return_the_plans_rows() {
         let a: &[&str] = &["1", "2", "3", "4", "5", "6", "7", "8"];
@@ -1566,6 +1567,33 @@ mod tests {
                     .expect("outer sort")
                     .limit(0, Some(2))
                     .expect("limit")
+                    .build()
+                    .expect("build"),
+            ),
+            (
+                // A sort over a limit runs after it. One `SELECT` cannot state that,
+                // because its `ORDER BY` would decide which rows the `LIMIT` keeps,
+                // so the limited rows come from a derived table.
+                "ORDER BY id DESC over LIMIT 3 over ORDER BY id ASC",
+                sorted()
+                    .limit(0, Some(3))
+                    .expect("limit")
+                    .sort(vec![col("a.id").sort(false, false)])
+                    .expect("outer sort")
+                    .build()
+                    .expect("build"),
+            ),
+            (
+                // Rows are compared as sets, so the outer limit is what makes a
+                // lost outer sort visible: it keeps 3 and 2, not 1 and 2.
+                "LIMIT 2 over ORDER BY id DESC over LIMIT 3 over ORDER BY id ASC",
+                sorted()
+                    .limit(0, Some(3))
+                    .expect("limit")
+                    .sort(vec![col("a.id").sort(false, false)])
+                    .expect("outer sort")
+                    .limit(0, Some(2))
+                    .expect("outer limit")
                     .build()
                     .expect("build"),
             ),
@@ -2656,20 +2684,37 @@ mod tests {
         &sql[start..]
     }
 
-    /// The alias attached to the derived table the statement selects from, without
-    /// its quotes, or `None` where the dialect leaves the derived table unnamed.
+    /// The alias the unparser gave a derived table itself (`) AS derived_limit`,
+    /// spiceai/datafusion#269), when that alias is what qualifies `reference`.
     ///
-    /// Read from after the parenthesis that closes the derived table, so it is the
-    /// name the engine gives that table and not a name the table gives a column.
-    fn derived_table_alias(sql: &str) -> Option<&str> {
-        let open = first_offset_of(sql, "FROM (SELECT ") + "FROM (".len();
-        let close = (open..sql.len())
-            .find(|at| sql.as_bytes()[*at] == b')' && paren_depth_at(sql, at + 1) == 0)
-            .unwrap_or_else(|| panic!("expected the derived table to close in: {sql}"));
-        sql[close + 1..]
-            .starts_with(" AS ")
-            .then(|| alias_introduced_at(sql, close + 1))
-            .flatten()
+    /// A shape with no relation alias of its own can still reach the enclosing
+    /// scope through a derived table the unparser named, and then the enclosing
+    /// reference is qualified by that name. The derived table still has to name
+    /// the column half, so the guard strips the qualifier the statement chose.
+    fn derived_alias_qualifying<'a>(sql: &'a str, reference: &str) -> Option<&'a str> {
+        from_clause(sql)
+            .match_indices(") AS ")
+            .find_map(|(at, marker)| {
+                let rest = &from_clause(sql)[at + marker.len()..];
+                let alias = if let Some(quote @ ('"' | '`')) = rest.chars().next() {
+                    let close = rest[1..].find(quote)?;
+                    &rest[1..=close]
+                } else {
+                    let end = rest
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(rest.len());
+                    &rest[..end]
+                };
+                let qualifies = !alias.is_empty()
+                    && [
+                        format!("{alias}."),
+                        format!("\"{alias}\"."),
+                        format!("`{alias}`."),
+                    ]
+                    .iter()
+                    .any(|prefix| reference.starts_with(prefix.as_str()));
+                qualifies.then_some(alias)
+            })
     }
 
     /// The column half of a reference the enclosing scope qualifies by `relation`.
@@ -2761,16 +2806,21 @@ mod tests {
                          this guard is not looking at the shape it is for: {sql}"
                     );
 
-                    // The invariant has two halves. The qualifier has to be the alias
-                    // the derived table was given, because the relations inside its
-                    // parentheses are out of scope here.
-                    if let Some(relation) = relation {
-                        assert_eq!(
-                            derived_table_alias(&sql),
-                            Some(relation),
-                            "{arm}: the enclosing scope qualifies its reference by `{relation}`, \
-                             which is not the derived table's alias, so the remote engine cannot \
-                             bind the statement: {sql}"
+                    // The invariant: the derived table has to expose the name the
+                    // enclosing scope uses. `AS <column>` cannot be satisfied by the
+                    // derived table's own alias — that names the relation, not a column,
+                    // and it is a different identifier (`derived_projection`, `x`).
+                    let relation = match relation {
+                        Some(relation) => Some(relation),
+                        None => derived_alias_qualifying(&sql, reference),
+                    };
+                    let column = column_of(reference, relation);
+                    let binding = format!("AS {column}");
+                    let Some(binding_at) = sql.find(&binding) else {
+                        panic!(
+                            "{arm}: the derived table does not name its output {column}, which is \
+                             the identifier the enclosing scope references, so the remote engine \
+                             cannot bind the statement: {sql}"
                         );
                     }
 

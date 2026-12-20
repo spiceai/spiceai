@@ -143,6 +143,7 @@ impl PreparedOnConflictDeletionPublish {
                 dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
                 files: &[],
                 full_text_run: None,
+                lookup_runs: &[],
             })
     }
 
@@ -635,13 +636,6 @@ impl DeletionSink for PkKeysetInvalidatingDeletionSink {
             if !self.table.upsert_bloom_eligible() {
                 self.table.clear_cached_pk_keyset();
             }
-            // Drop the per-file stats `CayenneTableProvider::collect_scan_file_statistics`
-            // caches. Without this, a follow-up `COUNT(*)` (or any other stats-driven
-            // query) is served the row count we computed *before* this delete added
-            // its rows to the position-based deletion vector, so the count is stale —
-            // see `tests/position_based_deletion_test.rs::test_position_based_sequential_deletes`.
-            // (Independent of the keyset: always invalidate so counts stay fresh.)
-            self.table.invalidate_scan_file_statistics();
         }
         Ok(deleted)
     }
@@ -787,8 +781,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                 .map_or_else(Vec::new, |prepared| prepared.delete_files().to_vec());
             let removed_files = prepared_file_delete
                 .as_ref()
-                .map(|prepared| prepared.removed_data_files().clone())
-                .unwrap_or_default();
+                .map_or_default(|prepared| prepared.removed_data_files().clone());
             // Held from before the commit through the publish when the delete takes
             // data files out of the snapshot (see `lock_delete_publish`).
             let removal_fences = if removed_files.is_empty() {
@@ -943,13 +936,6 @@ impl DeletionSink for InlineAwareDeletionSink {
                 self.table.mark_pk_keyset_occ_degraded();
             } else {
                 self.table.clear_cached_pk_keyset();
-            }
-            // A table with no primary key answers counts from per-file statistics
-            // that a position delete changes; drop them on any delete, as
-            // `PkKeysetInvalidatingDeletionSink` does, since inline and mem-tier rows
-            // count toward the visible total too.
-            if position_based {
-                self.table.clear_scan_file_statistics_cache();
             }
         }
 

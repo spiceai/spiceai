@@ -1,5 +1,5 @@
 name: object-native-otlp-single
-duration: 6s
+duration: 4s
 tags: []
 description: >
   One instance with no shared state location stores the OTLP/HTTP log

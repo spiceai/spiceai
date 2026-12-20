@@ -1,5 +1,5 @@
 name: refresh-schedules-keep-running
-duration: 61s
+duration: 60s
 description: >
   Timed refreshes and cron workers keep running through failures, bursts and
   waits. A `refresh_cron` dataset whose first load failed (the source was down)

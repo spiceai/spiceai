@@ -134,7 +134,7 @@ impl TableSchemaTool {
             search,
         } = req;
         let app = self.app.read().await.clone();
-        let words = search.as_deref().map(search_words).unwrap_or_default();
+        let words = search.as_deref().map_or_default(search_words);
         let detail = match output {
             OutputType::Full => ListingDetail::Full,
             OutputType::Minimal => ListingDetail::Minimal,
