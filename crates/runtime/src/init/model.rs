@@ -206,23 +206,15 @@ impl Runtime {
         );
 
         let params = self.model_params(m).await;
-        let load = match self.cluster_load(m, &params).await {
-            Ok(ClusterLoad::AwaitsPlacement) => {
-                tracing::info!(
-                    "Model [{}] waits for the scheduler to place it on this executor.",
-                    m.name
-                );
-                self.status
-                    .update_model(&m.name, status::ComponentStatus::Disabled);
-                return Ok(());
-            }
-            Ok(load) => Ok(load),
-            Err(e) => Err(Error::FailedToLoadLLM {
+        let load = self
+            .cluster_load(m, &params)
+            .await
+            .map_err(|e| Error::FailedToLoadLLM {
                 name: m.name.clone(),
                 source: Box::new(e),
-            }),
-        };
+            });
         let forwarded = matches!(load, Ok(ClusterLoad::Forwarded));
+        let sends_to_scheduler = forwarded && self.scheduler_executor_registry().is_none();
         if forwarded {
             self.llm_runtime_stores
                 .forwarded()
@@ -238,8 +230,10 @@ impl Runtime {
         }
 
         // A node other than the first of a distributed model never reads the weights: the first
-        // reads them and sends each node its share, so the files need exist only there.
+        // reads them and sends each node its share, so the files need exist only there. Nor does
+        // an executor that sends the model's requests to the scheduler.
         if matches!(source, Some(ModelSource::File))
+            && !sends_to_scheduler
             && self
                 .node_rank(&m.name, &params)
                 .is_none_or(|rank| rank == 0)
@@ -279,10 +273,17 @@ impl Runtime {
                     ],
                 );
                 if forwarded {
-                    tracing::info!(
-                        "Model [{}] forwards its requests to the executor that the scheduler places it on.",
-                        m.name
-                    );
+                    if sends_to_scheduler {
+                        tracing::info!(
+                            "Model [{}] sends its requests to the scheduler, which forwards them to the executor it places the model on.",
+                            m.name
+                        );
+                    } else {
+                        tracing::info!(
+                            "Model [{}] forwards its requests to the executor that the scheduler places it on.",
+                            m.name
+                        );
+                    }
                     self.status
                         .update_model(&model.name, self.forwarded_model_status(&m.name));
                 } else {
@@ -474,9 +475,9 @@ impl Runtime {
     }
 
     /// How this process loads `m`. A cluster executor loads a model that the scheduler places
-    /// (a local GGUF model) only where the scheduler placed it, and a cluster scheduler never
-    /// loads one: it forwards each request to the executor that holds it as rank 0. Every other
-    /// model loads as on a single process.
+    /// (a local GGUF model) only where the scheduler placed it, and elsewhere sends each request
+    /// for it to the scheduler. A cluster scheduler never loads one: it forwards each request to
+    /// the executor that holds it as rank 0. Every other model loads as on a single process.
     #[cfg(feature = "models")]
     async fn cluster_load(
         &self,
@@ -504,13 +505,15 @@ impl Runtime {
         std::future::ready(Ok(ClusterLoad::Local))
     }
 
-    /// The status, on this scheduler, of model `name` that it forwards: what the executors of
-    /// the ranks of its placement report.
+    /// The status of model `name` that this node forwards: on a scheduler, what the executors
+    /// of the ranks of its placement report, and ready on an executor.
     pub(crate) fn forwarded_model_status(&self, name: &str) -> status::ComponentStatus {
-        let group = self
-            .scheduler_executor_registry()
-            .and_then(|registry| registry.model_group(name));
-        forwarded_status(name, group.as_ref(), None)
+        // An executor sends each request to the scheduler, which answers one that rank 0
+        // cannot serve yet with why.
+        let Some(registry) = self.scheduler_executor_registry() else {
+            return status::ComponentStatus::Ready;
+        };
+        forwarded_status(name, registry.model_group(name).as_ref(), None)
     }
 
     /// Reports the models placed on this executor, each with its state, to every scheduler: on
@@ -526,7 +529,12 @@ impl Runtime {
         let _reporting = placements.reporting().await;
         let mut models = Vec::new();
         for (name, placement) in placements.placed() {
-            let status = self.status.get_model_status(&name);
+            // A model this executor still sends to the scheduler has not loaded its placement.
+            let status = if self.forwards_model(&name) {
+                None
+            } else {
+                self.status.get_model_status(&name)
+            };
             let limits = placements.served_limits(&name).await;
             models.push(held_model(&name, &placement, status.as_ref(), limits));
         }
@@ -745,9 +753,9 @@ impl Runtime {
 enum ClusterLoad {
     /// It loads the model's weights.
     Local,
-    /// A cluster executor the scheduler has not placed the model on, or took it off.
-    AwaitsPlacement,
-    /// A cluster scheduler, which forwards each request to the executor that holds it as rank 0.
+    /// It loads no weights and forwards each request: a cluster scheduler to the executor that
+    /// holds the model as rank 0, and an executor the scheduler has not placed the model on, or
+    /// took it off, to the scheduler.
     Forwarded,
 }
 
@@ -761,13 +769,14 @@ fn cluster_load_of(
 ) -> ClusterLoad {
     match role {
         _ if !placed => ClusterLoad::Local,
-        crate::config::ClusterRole::Scheduler => ClusterLoad::Forwarded,
         crate::config::ClusterRole::Executor
             if crate::cluster::model_placement::loads_here(placement) =>
         {
             ClusterLoad::Local
         }
-        crate::config::ClusterRole::Executor => ClusterLoad::AwaitsPlacement,
+        crate::config::ClusterRole::Scheduler | crate::config::ClusterRole::Executor => {
+            ClusterLoad::Forwarded
+        }
     }
 }
 
@@ -1019,12 +1028,12 @@ mod tests {
         };
         assert_eq!(
             cluster_load_of(&Executor, true, None),
-            ClusterLoad::AwaitsPlacement,
-            "an executor does not load a model the scheduler has not placed"
+            ClusterLoad::Forwarded,
+            "an executor does not load a model the scheduler has not placed: it sends its requests to the scheduler"
         );
         assert_eq!(
             cluster_load_of(&Executor, true, Some(&placement(&[]))),
-            ClusterLoad::AwaitsPlacement,
+            ClusterLoad::Forwarded,
             "nor one the scheduler took off it"
         );
         assert_eq!(

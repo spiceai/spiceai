@@ -16,12 +16,16 @@ limitations under the License.
 
 //! A model the scheduler places on the executors runs there, never on the scheduler. The
 //! scheduler forwards each chat request for it to the executor that holds it as rank 0, which
-//! runs it on its local model and streams the answer back.
+//! runs it on its local model and streams the answer back. Every other executor, such as one
+//! that runs the `ai()` function in a stage of a distributed query, sends its requests for the
+//! model to the scheduler, which forwards them the same way.
 //!
-//! The request travels as a Flight `DoAction` to the executor's Flight server: the connection
-//! the scheduler already sends executor-bound scans over, which cluster mTLS secures. The
-//! executor runs it only for the scheduler (see [`may_forward`]). Neither side logs a request
-//! or an answer.
+//! The scheduler's request travels as a Flight `DoAction` to the executor's Flight server: the
+//! connection the scheduler already sends executor-bound scans over, which cluster mTLS secures.
+//! The executor runs it only for the scheduler (see [`may_forward`]). An executor's request
+//! travels on its connection to the scheduler's cluster service, which it resolves secrets over
+//! and which cluster mTLS secures too. The scheduler relays it only for a connected executor
+//! that presents the certificate it registered with. No node logs a request or an answer.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -33,14 +37,16 @@ use async_openai::types::chat::{
     CreateChatCompletionStreamResponse,
 };
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use llms::chat::{ApiErrorKind, Chat, TokenLimits, nsql::SqlGeneration};
 use runtime_cluster::{ExecutorRegistry, ModelGroup, RankState};
+use runtime_proto::ModelChatRequest;
 use runtime_request_context::{AsyncMarker, RequestContext};
 use serde::{Deserialize, Serialize};
 use tonic::{Request, Response, Status};
 
-use super::model_placement::ModelPlacements;
+use super::model_placement::{ModelPlacements, SchedulerLink};
 use super::peer::{ClusterPeerRole, cluster_peer_role};
 
 /// The Flight action that runs a chat request on the model an executor holds as rank 0.
@@ -48,7 +54,10 @@ pub(crate) const CHAT_ACTION: &str = "ClusterModelChat";
 
 type ReplyStream = Pin<Box<dyn Stream<Item = Result<arrow_flight::Result, Status>> + Send>>;
 
-/// What the scheduler sends the executor: the model, the request after the scheduler's own
+/// The messages of an answer, each an encoded [`ForwardedReply`].
+pub(crate) type ReplyBodies = Pin<Box<dyn Stream<Item = Result<Bytes, Status>> + Send>>;
+
+/// What the node that forwards a request sends: the model, the request after that node's own
 /// processing (its defaults and tools), and whether to stream the answer.
 #[derive(Debug, Serialize, Deserialize)]
 struct ForwardedRequest {
@@ -101,7 +110,7 @@ pub(crate) async fn serve(
             forwarded.model
         )));
     };
-    let replies: ReplyStream = if forwarded.stream {
+    let replies: ReplyBodies = if forwarded.stream {
         match model.chat_stream(forwarded.request).await {
             Ok(chunks) => Box::pin(chunks.map(|chunk| {
                 encode(&match chunk {
@@ -118,17 +127,55 @@ pub(crate) async fn serve(
         };
         one(encode(&reply))
     };
+    let replies = replies.map(|body| body.map(|body| arrow_flight::Result { body }));
     Ok(Response::new(Box::pin(context.scope_stream(replies))))
 }
 
-fn one(reply: Result<arrow_flight::Result, Status>) -> ReplyStream {
+/// Relays a request that an executor sent for a model this scheduler places on the executors
+/// to the executor that holds the model as rank 0, and returns that executor's answer as it gave
+/// it. A request this scheduler cannot forward now is answered with why, as one message.
+pub(crate) async fn relay(
+    registry: Arc<ExecutorRegistry>,
+    body: &[u8],
+) -> Result<ReplyBodies, Status> {
+    // The parse error is not quoted: it can hold part of the request.
+    let forwarded: ForwardedRequest = serde_json::from_slice(body)
+        .map_err(|_| Status::invalid_argument("The model request is not a valid chat request."))?;
+    let chat = ForwardedChat::new(forwarded.model, registry);
+    Ok(
+        match chat.forward(forwarded.request, forwarded.stream).await {
+            Ok(replies) => replies,
+            Err(e) => one(encode(&ForwardedReply::Error(api_error_of(e)))),
+        },
+    )
+}
+
+fn one(reply: Result<Bytes, Status>) -> ReplyBodies {
     Box::pin(futures::stream::once(async move { reply }))
 }
 
-fn encode(reply: &ForwardedReply) -> Result<arrow_flight::Result, Status> {
+fn encode(reply: &ForwardedReply) -> Result<Bytes, Status> {
     serde_json::to_vec(reply)
-        .map(|body| arrow_flight::Result { body: body.into() })
+        .map(Bytes::from)
         .map_err(|e| Status::internal(format!("Could not encode the model's answer: {e}")))
+}
+
+/// `request` for `model`, encoded to forward.
+fn encode_request(
+    model: &str,
+    stream: bool,
+    request: CreateChatCompletionRequest,
+) -> Result<Vec<u8>, OpenAIError> {
+    serde_json::to_vec(&ForwardedRequest {
+        model: model.to_string(),
+        stream,
+        request,
+    })
+    .map_err(|e| {
+        OpenAIError::InvalidArgument(format!(
+            "Could not encode the request for model '{model}': {e}"
+        ))
+    })
 }
 
 /// The error a client of the scheduler gets for `error`: the model's own API error as it gave
@@ -177,7 +224,7 @@ impl ForwardedChat {
         &self,
         request: CreateChatCompletionRequest,
         stream: bool,
-    ) -> Result<tonic::Streaming<arrow_flight::Result>, OpenAIError> {
+    ) -> Result<ReplyBodies, OpenAIError> {
         let executor = serving_executor(&self.model, self.registry.model_group(&self.model))
             .map_err(OpenAIError::ApiError)?;
         let client = self
@@ -193,17 +240,7 @@ impl ForwardedChat {
                     self.model
                 )))
             })?;
-        let body = serde_json::to_vec(&ForwardedRequest {
-            model: self.model.clone(),
-            stream,
-            request,
-        })
-        .map_err(|e| {
-            OpenAIError::InvalidArgument(format!(
-                "Could not encode the request for model '{}': {e}",
-                self.model
-            ))
-        })?;
+        let body = encode_request(&self.model, stream, request)?;
         let mut flight = client.inner().clone();
         flight
             .do_action(Action {
@@ -211,7 +248,13 @@ impl ForwardedChat {
                 body: body.into(),
             })
             .await
-            .map(Response::into_inner)
+            .map(|response| -> ReplyBodies {
+                Box::pin(
+                    response
+                        .into_inner()
+                        .map(|reply| reply.map(|reply| reply.body)),
+                )
+            })
             .map_err(|status| {
                 let message = format!(
                     "Executor '{executor}' did not run model '{}': {}",
@@ -264,7 +307,7 @@ fn serving_executor(model: &str, group: Option<ModelGroup>) -> Result<String, Ap
 }
 
 /// The answer in `reply`, or the error it carries.
-fn decode(reply: Result<arrow_flight::Result, Status>) -> Result<ForwardedReply, OpenAIError> {
+fn decode(reply: Result<Bytes, Status>) -> Result<ForwardedReply, OpenAIError> {
     let reply = reply.map_err(|status| {
         OpenAIError::ApiError(api_error(format!(
             "The executor's answer ended early: {}",
@@ -272,11 +315,36 @@ fn decode(reply: Result<arrow_flight::Result, Status>) -> Result<ForwardedReply,
         )))
     })?;
     // The parse error is not quoted: it can hold part of the answer.
-    serde_json::from_slice(&reply.body).map_err(|_| {
+    serde_json::from_slice(&reply).map_err(|_| {
         OpenAIError::ApiError(api_error(
             "The executor's answer could not be read.".to_string(),
         ))
     })
+}
+
+/// The whole response in the first of `replies`, the answer to a request that does not stream.
+async fn whole_answer(
+    model: &str,
+    mut replies: ReplyBodies,
+) -> Result<CreateChatCompletionResponse, OpenAIError> {
+    match replies.next().await.map(decode).transpose()? {
+        Some(ForwardedReply::Response(response)) => Ok(*response),
+        Some(ForwardedReply::Error(error)) => Err(OpenAIError::ApiError(error)),
+        Some(ForwardedReply::Chunk(_)) | None => Err(OpenAIError::ApiError(api_error(format!(
+            "The executor that serves model '{model}' sent no answer."
+        )))),
+    }
+}
+
+/// The chunks in `replies`, the answer to a request that streams.
+fn streamed_answer(replies: ReplyBodies) -> ChatCompletionResponseStream {
+    Box::pin(replies.map(|reply| match decode(reply)? {
+        ForwardedReply::Chunk(chunk) => Ok(*chunk),
+        ForwardedReply::Error(error) => Err(OpenAIError::ApiError(error)),
+        ForwardedReply::Response(_) => Err(OpenAIError::ApiError(api_error(
+            "The executor answered a streamed request with a whole response.".to_string(),
+        ))),
+    }))
 }
 
 #[async_trait]
@@ -304,31 +372,109 @@ impl Chat for ForwardedChat {
         &self,
         req: CreateChatCompletionRequest,
     ) -> Result<CreateChatCompletionResponse, OpenAIError> {
-        let mut replies = self.forward(req, false).await?;
-        match replies.next().await.map(decode).transpose()? {
-            Some(ForwardedReply::Response(response)) => Ok(*response),
-            Some(ForwardedReply::Error(error)) => Err(OpenAIError::ApiError(error)),
-            Some(ForwardedReply::Chunk(_)) | None => {
-                Err(OpenAIError::ApiError(api_error(format!(
-                    "The executor that serves model '{}' sent no answer.",
-                    self.model
-                ))))
-            }
-        }
+        whole_answer(&self.model, self.forward(req, false).await?).await
     }
 
     async fn chat_stream(
         &self,
         req: CreateChatCompletionRequest,
     ) -> Result<ChatCompletionResponseStream, OpenAIError> {
-        let replies = self.forward(req, true).await?;
-        Ok(Box::pin(replies.map(|reply| match decode(reply)? {
-            ForwardedReply::Chunk(chunk) => Ok(*chunk),
-            ForwardedReply::Error(error) => Err(OpenAIError::ApiError(error)),
-            ForwardedReply::Response(_) => Err(OpenAIError::ApiError(api_error(
-                "The executor answered a streamed request with a whole response.".to_string(),
-            ))),
-        })))
+        Ok(streamed_answer(self.forward(req, true).await?))
+    }
+}
+
+/// A chat model on an executor that does not serve it as rank 0: it sends each request to the
+/// scheduler, which forwards it to the executor that does. This executor applies its own
+/// defaults and tools above it, as for any model. On an executor that holds the model as a rank
+/// other than 0, it keeps that rank's share of the model, through which this executor serves
+/// its GPU to rank 0.
+pub(crate) struct SchedulerChat {
+    model: String,
+    link: SchedulerLink,
+    share: Option<Arc<dyn Chat>>,
+}
+
+impl SchedulerChat {
+    pub(crate) fn new(model: impl Into<String>, link: SchedulerLink) -> Self {
+        Self {
+            model: model.into(),
+            link,
+            share: None,
+        }
+    }
+
+    /// Keeps `share`, this executor's share of the model as a rank other than 0, for as long as
+    /// the model is loaded: its health is the model's on this executor.
+    pub(crate) fn holding(self, share: Arc<dyn Chat>) -> Self {
+        Self {
+            share: Some(share),
+            ..self
+        }
+    }
+
+    /// Sends `request` to the scheduler and returns the messages of rank 0's answer.
+    async fn forward(
+        &self,
+        request: CreateChatCompletionRequest,
+        stream: bool,
+    ) -> Result<ReplyBodies, OpenAIError> {
+        let body = encode_request(&self.model, stream, request)?;
+        let mut client = self.link.client.clone();
+        client
+            .model_chat(ModelChatRequest {
+                executor_id: self.link.executor_id.clone(),
+                body,
+            })
+            .await
+            .map(|response| -> ReplyBodies {
+                Box::pin(
+                    response
+                        .into_inner()
+                        .map(|reply| reply.map(|reply| Bytes::from(reply.body))),
+                )
+            })
+            .map_err(|status| {
+                let message = format!(
+                    "The scheduler did not run model '{}': {}",
+                    self.model,
+                    status.message()
+                );
+                OpenAIError::ApiError(if status.code() == tonic::Code::Unavailable {
+                    unavailable(message)
+                } else {
+                    api_error(message)
+                })
+            })
+    }
+}
+
+#[async_trait]
+impl Chat for SchedulerChat {
+    fn as_sql(&self) -> Option<&dyn SqlGeneration> {
+        None
+    }
+
+    /// Healthy without a request: the scheduler answers one with why rank 0 cannot serve it
+    /// yet. On a rank other than 0, healthy while this executor serves its GPU to rank 0.
+    async fn health(&self) -> llms::chat::Result<()> {
+        match &self.share {
+            Some(share) => share.health().await,
+            None => Ok(()),
+        }
+    }
+
+    async fn chat_request(
+        &self,
+        req: CreateChatCompletionRequest,
+    ) -> Result<CreateChatCompletionResponse, OpenAIError> {
+        whole_answer(&self.model, self.forward(req, false).await?).await
+    }
+
+    async fn chat_stream(
+        &self,
+        req: CreateChatCompletionRequest,
+    ) -> Result<ChatCompletionResponseStream, OpenAIError> {
+        Ok(streamed_answer(self.forward(req, true).await?))
     }
 }
 

@@ -1226,9 +1226,8 @@ impl Runtime {
         }
     }
 
-    /// Whether this scheduler forwards `model` to the executor that holds it as rank 0, in place
-    /// of loading its weights.
-    #[cfg(feature = "models")]
+    /// Whether this node forwards each request for `model` in place of loading its weights: a
+    /// scheduler to the executor that holds it as rank 0, and an executor to the scheduler.
     #[must_use]
     pub(crate) fn forwards_model(&self, model: &str) -> bool {
         self.llm_runtime_stores.forwarded().read().contains(model)

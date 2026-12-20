@@ -43,6 +43,12 @@ service ClusterService {
     // to close the TOCTOU window: any DDL committed on the scheduler between the
     // GetAppDefinition snapshot and now is returned so the executor can replay it.
     rpc GetDdlCatchup(GetDdlCatchupRequest) returns (GetDdlCatchupResponse);
+
+    // Run a chat request on a model the scheduler places on the executors, at the
+    // executor that serves it as rank 0, and stream the answer back.
+    // Called by an executor that does not serve the model, such as one that runs
+    // the ai() function in a stage of a distributed query.
+    rpc ModelChat(ModelChatRequest) returns (stream ModelChatReply);
 }
 
 // Internal service of the instance that publishes (writes) a dataset whose
@@ -100,6 +106,20 @@ message ExpandSecretRequest {
 message ExpandSecretResponse {
     string key = 1;
     string value = 2;
+}
+
+// Request message for ModelChat RPC.
+message ModelChatRequest {
+    string executor_id = 1;
+    // The request as JSON: the model, whether to stream the answer, and the chat
+    // completion request.
+    bytes body = 2;
+}
+
+// One message of the answer to a ModelChat request, as JSON: the whole
+// response, one chunk of a streamed one, or the error the model gave.
+message ModelChatReply {
+    bytes body = 1;
 }
 
 // Request message for GetSchedulers RPC.

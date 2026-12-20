@@ -24,7 +24,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use llms::chat::{Chat, TokenLimits};
 use runtime_cluster::{ModelGroup, RankState};
+use runtime_proto::cluster_service_client::ClusterServiceClient;
 use runtime_proto::{HeldModel, HeldModelState, PlaceModel};
+use tonic::transport::Channel;
 
 use crate::status::ComponentStatus;
 
@@ -110,13 +112,24 @@ pub fn loads_here(placement: Option<&ModelPlacement>) -> bool {
     placement.is_some_and(ModelPlacement::is_placed)
 }
 
-/// The placements this executor took, by model name, those it has yet to apply, and the models
-/// it serves as rank 0 to the schedulers that forward their requests.
+/// The connection this executor sends each request for a model it does not serve as rank 0
+/// through: the scheduler's cluster service, which forwards it to the executor that does.
+#[derive(Debug, Clone)]
+pub struct SchedulerLink {
+    /// The id this executor registered with the scheduler under.
+    pub executor_id: String,
+    pub client: ClusterServiceClient<Channel>,
+}
+
+/// The placements this executor took, by model name, those it has yet to apply, the models it
+/// serves as rank 0 to the schedulers that forward their requests, and the link to the scheduler
+/// it sends the requests for the other models through.
 #[derive(Debug, Default)]
 pub struct ModelPlacements {
     taken: parking_lot::RwLock<HashMap<String, ModelPlacement>>,
     applying: parking_lot::Mutex<Applying>,
     served: ServedModels,
+    scheduler: parking_lot::RwLock<Option<SchedulerLink>>,
     /// The version of the last report of the models this executor holds.
     held_version: AtomicU64,
     /// Held while a report is built and sent, so a report never carries an older state than the
@@ -194,6 +207,18 @@ impl ModelPlacements {
     #[must_use]
     pub fn served(&self, model: &str) -> Option<Arc<dyn Chat>> {
         self.served.0.read().get(model).cloned()
+    }
+
+    /// Sends the requests for the models this executor does not serve through `link`.
+    pub fn link_scheduler(&self, link: SchedulerLink) {
+        *self.scheduler.write() = Some(link);
+    }
+
+    /// The link to send a request for a model this executor does not serve through, once the
+    /// executor has the scheduler's app.
+    #[must_use]
+    pub fn scheduler_link(&self) -> Option<SchedulerLink> {
+        self.scheduler.read().clone()
     }
 
     /// The version of the next report of the models this executor holds: greater than every one

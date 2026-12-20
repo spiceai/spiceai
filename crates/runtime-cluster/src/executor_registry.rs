@@ -1075,6 +1075,17 @@ impl ExecutorRegistry {
             .is_some_and(|seen| seen.connection == Some(connection))
     }
 
+    /// Whether a control stream is registered under `executor_id` from the node
+    /// whose certificate gives `identity` (`None` without cluster mTLS): a
+    /// request that names the executor comes from that executor.
+    #[must_use]
+    pub fn is_connected_as(&self, executor_id: &str, identity: Option<&PeerIdentity>) -> bool {
+        self.processes
+            .lock()
+            .get(executor_id)
+            .is_some_and(|seen| seen.connection.is_some() && seen.identity.as_ref() == identity)
+    }
+
     /// The identity `executor_id` is registered to, when a control stream is
     /// registered under it and its certificate gives an identity other than
     /// `identity`: a request naming the executor from another node.
@@ -2482,6 +2493,42 @@ mod tests {
             .register("exec-a".to_string(), "run-3", Some(intruder), tx4)
             .await;
         assert_eq!(takeover.registration, ExecutorRegistration::Restarted);
+    }
+
+    /// A request is from a connected executor only when its certificate is the one the
+    /// executor registered with, and only while that registration lasts.
+    #[tokio::test]
+    async fn a_request_is_from_an_executor_only_under_its_own_certificate() {
+        use crate::peer::test_support::identity;
+
+        let registry = make_registry().await;
+        let executor = identity("executor-a");
+        let other = identity("executor-b");
+        assert!(!registry.is_connected_as("exec-a", Some(&executor)));
+
+        let (tx, _rx) = mpsc::channel(1);
+        let registered = registry
+            .register("exec-a".to_string(), "run-1", Some(executor.clone()), tx)
+            .await;
+        assert!(registry.is_connected_as("exec-a", Some(&executor)));
+        assert!(!registry.is_connected_as("exec-a", Some(&other)));
+        assert!(
+            !registry.is_connected_as("exec-a", None),
+            "a node without a certificate is not the executor"
+        );
+        assert!(!registry.is_connected_as("exec-b", Some(&executor)));
+
+        assert!(registry.unregister("exec-a", registered.connection).await);
+        assert!(!registry.is_connected_as("exec-a", Some(&executor)));
+
+        let (tx, _rx) = mpsc::channel(1);
+        registry
+            .register("exec-c".to_string(), "run-1", None, tx)
+            .await;
+        assert!(
+            registry.is_connected_as("exec-c", None),
+            "without cluster mTLS no node is identified"
+        );
     }
 
     #[tokio::test]

@@ -137,17 +137,18 @@ pub async fn try_to_chat_model(
         cluster: rt.df.cluster_config.effective_role().is_some(),
         placement: rt.model_placement(&component.name),
     };
-    let model = match forwarded_chat(&rt, &component.name) {
+    let model = match forwarded_chat(&rt, &component.name)? {
         Some(forwarded) => forwarded,
         None => {
-            construct_model(
+            let model = construct_model(
                 component,
                 params,
                 &secrets,
                 rt.token_provider_registry(),
                 &topology,
             )
-            .await?
+            .await?;
+            sent_to_rank_zero(&rt, &component.name, model)?
         }
     };
 
@@ -209,23 +210,81 @@ pub async fn try_to_chat_model(
     })
 }
 
-/// On a cluster scheduler, the model that forwards each request for `name` to the executor that
-/// holds it as rank 0, when the scheduler forwards it: the scheduler never loads the weights of a
-/// model it places on the executors.
+/// The model that forwards each request for `name`, on a cluster node that forwards it in place
+/// of loading its weights: a scheduler sends each request to the executor that holds the model
+/// as rank 0, and an executor the scheduler did not place it on sends each to the scheduler.
 #[cfg(feature = "models")]
-fn forwarded_chat(rt: &Runtime, name: &str) -> Option<Arc<dyn Chat>> {
+fn forwarded_chat(rt: &Runtime, name: &str) -> Result<Option<Arc<dyn Chat>>, LlmError> {
     if !rt.forwards_model(name) {
-        return None;
+        return Ok(None);
     }
-    let registry = rt.scheduler_executor_registry()?;
-    Some(Arc::new(crate::cluster::model_forward::ForwardedChat::new(
-        name, registry,
+    if let Some(registry) = rt.scheduler_executor_registry() {
+        return Ok(Some(Arc::new(
+            crate::cluster::model_forward::ForwardedChat::new(name, registry),
+        )));
+    }
+    Ok(Some(Arc::new(
+        crate::cluster::model_forward::SchedulerChat::new(name, scheduler_link(rt, name)?),
     )))
 }
 
 #[cfg(not(feature = "models"))]
-fn forwarded_chat(_rt: &Runtime, _name: &str) -> Option<Arc<dyn Chat>> {
-    None
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as with models"
+)]
+fn forwarded_chat(_rt: &Runtime, _name: &str) -> Result<Option<Arc<dyn Chat>>, LlmError> {
+    Ok(None)
+}
+
+/// `model` as a cluster executor serves it. One that holds it as a rank other than 0 sends each
+/// request to the scheduler, which forwards it to rank 0, and keeps `model`, through which it
+/// serves its GPU to rank 0. Every other node serves `model` itself.
+#[cfg(feature = "models")]
+fn sent_to_rank_zero(
+    rt: &Runtime,
+    name: &str,
+    model: Arc<dyn Chat>,
+) -> Result<Arc<dyn Chat>, LlmError> {
+    if !rt
+        .model_placement(name)
+        .is_some_and(|placement| placement.is_placed() && placement.rank > 0)
+    {
+        return Ok(model);
+    }
+    Ok(Arc::new(
+        crate::cluster::model_forward::SchedulerChat::new(name, scheduler_link(rt, name)?)
+            .holding(model),
+    ))
+}
+
+#[cfg(not(feature = "models"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as with models"
+)]
+fn sent_to_rank_zero(
+    _rt: &Runtime,
+    _name: &str,
+    model: Arc<dyn Chat>,
+) -> Result<Arc<dyn Chat>, LlmError> {
+    Ok(model)
+}
+
+/// The link this cluster executor sends its requests for model `name` to the scheduler over.
+#[cfg(feature = "models")]
+fn scheduler_link(
+    rt: &Runtime,
+    name: &str,
+) -> Result<crate::cluster::model_placement::SchedulerLink, LlmError> {
+    rt.model_placements()
+        .and_then(crate::cluster::model_placement::ModelPlacements::scheduler_link)
+        .ok_or_else(|| LlmError::FailedToLoadModel {
+            source: format!(
+                "Model '{name}' sends its requests to the scheduler, and this executor has no connection to the scheduler yet."
+            )
+            .into(),
+        })
 }
 
 /// The request defaults that `component`'s params set, such as `temperature` or `tool_choice`.

@@ -2722,6 +2722,13 @@ async fn executor_bind_app(
     // settings the app's `cluster_grpc_*` params carry.
     let secrets_cluster_client =
         create_cluster_service_client(scheduler_url, client_tls_config, &grpc_client).await?;
+    // The models load below, and one this executor does not serve sends its requests here.
+    if let Some(placements) = rt.model_placements() {
+        placements.link_scheduler(model_placement::SchedulerLink {
+            executor_id: executor_id.clone(),
+            client: secrets_cluster_client.clone(),
+        });
+    }
 
     let expander = Box::new(ClusterSecretExpanderImpl::new(secrets_cluster_client));
     *rt.secrets.write().await =
