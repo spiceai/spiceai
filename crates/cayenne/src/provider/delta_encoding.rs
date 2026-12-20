@@ -497,6 +497,7 @@ pub(crate) struct WritePolicy {
     pub(crate) routing: ShardRouting,
     /// Capture the physical rows for this write's full-text run.
     pub(crate) observe_full_text: bool,
+    pub(crate) lookup_runs: LookupRunCommit,
     /// Encode shards this write may run at most, whatever the table's write
     /// concurrency asks for. `None` leaves the fan-out to the table.
     pub(crate) max_shards: Option<usize>,
@@ -516,6 +517,15 @@ pub(crate) struct WritePolicy {
     /// A rewrite of rows already sketched marks nothing; the metastore marks
     /// its files when it replaces unsketched ones.
     pub(crate) marks_unsketched: bool,
+}
+
+/// Which commit registers the lookup runs a write observes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LookupRunCommit {
+    /// The caller's data commit carries them.
+    WithData,
+    /// Background sync registers them after the data commit.
+    AfterData,
 }
 
 /// How a sharded write assigns its input to the shard encoders.
@@ -538,6 +548,7 @@ impl WritePolicy {
         encode_budget: EncodeBudgetUse::Shared,
         routing: ShardRouting::Key,
         observe_full_text: true,
+        lookup_runs: LookupRunCommit::WithData,
         max_shards: None,
         sorted_input: false,
         sort_input_bytes: None,
@@ -565,6 +576,7 @@ impl WritePolicy {
         encode_budget: EncodeBudgetUse::Shared,
         routing: ShardRouting::Key,
         observe_full_text: false,
+        lookup_runs: LookupRunCommit::WithData,
         max_shards: None,
         sorted_input: false,
         sort_input_bytes: None,
@@ -579,6 +591,7 @@ impl WritePolicy {
         encode_budget: EncodeBudgetUse::Shared,
         routing: ShardRouting::Key,
         observe_full_text: false,
+        lookup_runs: LookupRunCommit::WithData,
         max_shards: None,
         sorted_input: false,
         sort_input_bytes: None,

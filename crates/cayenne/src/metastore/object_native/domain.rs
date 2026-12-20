@@ -3382,6 +3382,51 @@ mod tests {
             .cloned()
     }
 
+    #[tokio::test]
+    async fn deferred_updates_reuse_the_buffer_in_order() {
+        use crate::catalog::MetadataCatalog;
+        let domain = Domain::create_with_config(
+            Arc::new(InMemory::new()),
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("create the log");
+        crate::catalog::with_deferred_commits(async {
+            domain.set_sidecar_value(KEY, Some(vec![1])).await?;
+            let storage = {
+                let mut inner = domain.inner.take().await;
+                let buffer = &mut inner.pending[0];
+                buffer.actions.reserve(3);
+                buffer.ids.reserve(3);
+                (buffer.actions.as_ptr().addr(), buffer.ids.as_ptr().addr())
+            };
+            for n in 2..=4 {
+                domain.set_sidecar_value(KEY, Some(vec![n])).await?;
+                let inner = domain.inner.take().await;
+                let buffer = &inner.pending[0];
+                assert_eq!(
+                    (buffer.actions.as_ptr().addr(), buffer.ids.as_ptr().addr()),
+                    storage,
+                    "appending within capacity must not copy the group"
+                );
+            }
+            let expected: Vec<_> = (1..=4)
+                .map(|n| super::super::position(KEY, "", Some(vec![n])))
+                .collect();
+            assert_eq!(domain.inner.take().await.pending[0].actions, expected);
+            domain.commit_pending().await
+        })
+        .await
+        .expect("commit the group");
+        let reader = domain.inner.published().expect("committed state");
+        assert_eq!(value(&reader), Some(vec![4]));
+    }
+
     /// A panic while a group commit returns the head writer, after its
     /// outcome is recorded, ends the writer's lending all the same: a write
     /// that needs the writer still commits.

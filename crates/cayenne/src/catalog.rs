@@ -847,6 +847,8 @@ pub struct MemTierDurableCommit {
     pub manifest_files: Vec<SnapshotFile>,
     /// Full-text run for the Vortex files written by this checkpoint.
     pub full_text_run: Option<IndexRunRecord>,
+    /// Lookup runs uploaded for the manifest files in this commit.
+    pub lookup_runs: Vec<IndexRunRecord>,
     /// The snapshot the table must still serve as current for the commit to
     /// land, when it names files in that snapshot's manifest: the commit fails
     /// with [`CatalogError::SnapshotReplaced`], changing nothing, once another
@@ -915,6 +917,8 @@ pub struct CatalogPublication<'a> {
     pub files: &'a [SnapshotFile],
     /// Full-text run covering the newly published data files.
     pub full_text_run: Option<&'a IndexRunRecord>,
+    /// Lookup runs uploaded for the manifest files in this commit.
+    pub lookup_runs: &'a [IndexRunRecord],
 }
 
 /// Fails with [`CatalogError::SnapshotFilesChanged`] when `manifest`, the
@@ -1619,20 +1623,23 @@ pub struct FollowedCommits {
     pub timed_revision: Option<(u64, u64)>,
 }
 
-/// Files and full-text run for a replacement snapshot.
+/// A snapshot's data files and the index runs uploaded for them.
 #[derive(Clone, Copy)]
-pub struct OverwriteManifest<'a> {
+pub struct SnapshotManifest<'a> {
     /// Physical files in the new snapshot.
     pub files: &'a [SnapshotFile],
     /// The uploaded full-text run, when the table indexes text.
     pub full_text_run: Option<&'a IndexRunRecord>,
+    /// Lookup runs uploaded for the manifest files in this commit.
+    pub lookup_runs: &'a [IndexRunRecord],
 }
 
-impl<'a> From<&'a [SnapshotFile]> for OverwriteManifest<'a> {
+impl<'a> From<&'a [SnapshotFile]> for SnapshotManifest<'a> {
     fn from(files: &'a [SnapshotFile]) -> Self {
         Self {
             files,
             full_text_run: None,
+            lookup_runs: &[],
         }
     }
 }
@@ -1804,6 +1811,7 @@ pub trait MetadataCatalog: Send + Sync {
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()>;
 
     /// Increment the table's sequence number and return the new value.
@@ -2170,6 +2178,10 @@ pub trait MetadataCatalog: Send + Sync {
     /// writer that merged or removed it since the rewrite folded it would
     /// otherwise leave the rewritten rows registered twice. `read_files` is
     /// checked as in [`Self::set_current_snapshot`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The replacement manifest is optional and independent of the snapshot and sequence guards"
+    )]
     async fn commit_compaction_fenced(
         &self,
         table_id: &str,
@@ -2178,6 +2190,7 @@ pub trait MetadataCatalog: Send + Sync {
         cutoff: i64,
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()>;
 
     /// Atomically swap a subset of protected snapshots for a single merged
@@ -2207,7 +2220,7 @@ pub trait MetadataCatalog: Send + Sync {
         old_snapshot_ids: &[String],
         new_snapshot_id: &str,
         new_sequence_number: i64,
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<bool>;
 
     /// Atomically commit an overwrite: update the snapshot pointer, clear all
@@ -2251,7 +2264,7 @@ pub trait MetadataCatalog: Send + Sync {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        manifest: Option<OverwriteManifest<'_>>,
+        manifest: Option<SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()>;
 
@@ -2494,33 +2507,33 @@ pub trait MetadataCatalog: Send + Sync {
             .await
     }
 
-    /// Publish a protected snapshot, its files and its uploaded full-text run.
+    /// Publish a protected snapshot, its files and its uploaded index runs.
     ///
     /// Catalog wrappers must forward this method through their write fence.
-    async fn publish_protected_with_full_text_run(
+    async fn publish_protected_with_index_runs(
         &self,
         _snapshot_id: &str,
         _sequence: i64,
-        _files: &[SnapshotFile],
-        _run: &IndexRunRecord,
+        _table_id: &str,
+        _manifest: SnapshotManifest<'_>,
     ) -> CatalogResult<()> {
         Err(CatalogError::InvalidOperationNoSource {
-            message: "Full-text run publication requires the object-native catalog".to_owned(),
+            message: "Index run publication requires the object-native catalog".to_owned(),
         })
     }
 
     /// Name the appended files and their uploaded run in the same mutation.
     ///
     /// Catalog wrappers must forward this method through their write fence.
-    async fn append_with_full_text_run(
+    async fn append_with_index_runs(
         &self,
         _snapshot_id: &str,
-        _files: &[SnapshotFile],
-        _run: &IndexRunRecord,
+        _table_id: &str,
+        _manifest: SnapshotManifest<'_>,
         _requires_current: bool,
     ) -> CatalogResult<()> {
         Err(CatalogError::InvalidOperationNoSource {
-            message: "Full-text run publication requires the object-native catalog".to_owned(),
+            message: "Index run publication requires the object-native catalog".to_owned(),
         })
     }
 

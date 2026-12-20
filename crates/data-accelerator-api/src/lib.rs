@@ -639,6 +639,9 @@ pub struct EngineConfig<'a> {
     pub runtime_params: &'a HashMap<String, String>,
     pub state: Option<&'a spicepod::component::runtime::RuntimeState>,
     pub cluster_role: Option<&'a runtime_component::ClusterRole>,
+    /// Bytes the engine's process-wide scan caches may hold together. The
+    /// runtime counts them in the memory it reserves for the engine.
+    pub scan_cache_budget_bytes: u64,
 }
 
 /// A `DataAccelerator` knows how to read, write and create new tables.

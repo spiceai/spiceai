@@ -374,9 +374,16 @@ impl MetadataCatalog for ObjectNativeCatalog {
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
-            .set_current_snapshot(table_id, replaced_snapshot_id, new_snapshot_id, read_files)
+            .set_current_snapshot(
+                table_id,
+                replaced_snapshot_id,
+                new_snapshot_id,
+                read_files,
+                manifest,
+            )
             .await
     }
     async fn increment_sequence_number(&self, table_id: &str) -> CatalogResult<i64> {
@@ -529,6 +536,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         cutoff: i64,
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
             .commit_compaction_fenced(
@@ -538,6 +546,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 cutoff,
                 protected_snapshot_ids_to_clear,
                 read_files,
+                manifest,
             )
             .await
     }
@@ -547,7 +556,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         old_snapshot_ids: &[String],
         new_snapshot_id: &str,
         new_sequence_number: i64,
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<bool> {
         self.for_table(table_id)
             .swap_protected_snapshots(
@@ -555,7 +564,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 old_snapshot_ids,
                 new_snapshot_id,
                 new_sequence_number,
-                files,
+                manifest,
             )
             .await
     }
@@ -565,7 +574,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        manifest: Option<crate::catalog::OverwriteManifest<'_>>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
@@ -906,27 +915,27 @@ impl MetadataCatalog for ObjectNativeCatalog {
         }
         Ok(())
     }
-    async fn append_with_full_text_run(
+    async fn append_with_index_runs(
         &self,
         snapshot_id: &str,
-        files: &[SnapshotFile],
-        run: &IndexRunRecord,
+        table_id: &str,
+        manifest: crate::catalog::SnapshotManifest<'_>,
         requires_current: bool,
     ) -> CatalogResult<()> {
-        self.for_table(&run.table_id)
-            .append_with_full_text_run(snapshot_id, files, run, requires_current)
+        self.for_table(table_id)
+            .append_with_index_runs(snapshot_id, table_id, manifest, requires_current)
             .await
     }
 
-    async fn publish_protected_with_full_text_run(
+    async fn publish_protected_with_index_runs(
         &self,
         snapshot_id: &str,
         sequence: i64,
-        files: &[SnapshotFile],
-        run: &IndexRunRecord,
+        table_id: &str,
+        manifest: crate::catalog::SnapshotManifest<'_>,
     ) -> CatalogResult<()> {
-        self.for_table(&run.table_id)
-            .publish_protected_with_full_text_run(snapshot_id, sequence, files, run)
+        self.for_table(table_id)
+            .publish_protected_with_index_runs(snapshot_id, sequence, table_id, manifest)
             .await
     }
 
