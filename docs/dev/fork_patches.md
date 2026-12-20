@@ -124,7 +124,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
 | [iceberg-rust](#iceberg-rust) | `e346482a8afec23659874ad51d110332e51facda` | `spiceai-0.11.0-df-55` |
-| [llama.cpp](#llamacpp) | `75f065a6a4942bef1b1bf5bdef459102c98204e1` | `spiceai-v1.1.0` |
+| [llama.cpp](#llamacpp) | `9b06e6ceaa52e51aa7bea39426446f7c5aaaffa3` | `lukim/rpc-lost-rank` (TEMPORARY: spiceai/llama.cpp#56) |
 | [mistral.rs](#mistralrs-and-text-embeddings-inference) | `aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0` | `spiceai` |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
 | [orc-rust](#orc-rust) | `d9632e7ae973456c81c660c04e5f55cc86489bcb` | `spiceai-0.9` |
@@ -960,6 +960,8 @@ gives GGML type 43 to `F8_E4M3`, so the fork's gather-only `MXFP8` type, which h
 Spice serves stores a tensor in it. Since `b11984` the DeepSeek-V4.1 model (`deepseek41`) is upstream's, and the fork
 keeps only its fixes on top; of those, the ones without a row below (a LoRA adapter on `output.weight`,
 `deepseek41v` image preprocessing and the converter's `--remote` Engram reads) are in code Spice does not call.
+Until spiceai/llama.cpp#56 merges, the pin is that pull request's head, `9b06e6ceaa`: four commits on
+`v1.1.0-spiceai.1` that make a lost RPC server fail the work on it instead of the process (rows below).
 `crates/llama-cpp` builds the sources
 with CMake and binds the part of the C API Spice's GGUF engine uses. To move to a new
 release, follow `spiceai/README.md` in the fork.
@@ -969,6 +971,8 @@ release, follow `spiceai/README.md` in the fork.
 | Cargo packaging: a root `Cargo.toml` and `spiceai/` make the release the `llama-cpp-src` git dependency, whose build script reports the source directory and release | Cargo cannot fetch the sources, and `crates/llama-cpp`'s build script has no `DEP_LLAMA_CPP_SRC_ROOT` | build | compile-guarded by `crates/llama-cpp` |
 | Tensor split across nodes over RPC: the head drives every rank's GPU as a device, a full mesh of direct links all-reduces each split layer for any rank count, and each rank pair moves to the fastest link it shares; the mesh's setup is bounded by a deadline, and a link that fails or shuts down ends the mesh instead of hanging a rank or raising `SIGPIPE` (spiceai/llama.cpp#8) | A model split across nodes fails to load, or all-reduces through the head over copies, several times slower; a rank whose link drops hangs or takes `spiced` down | build (and silent perf, crash) | `distributed::a_model_split_across_two_ranks_answers_as_on_one` (`crates/llms-llamacpp/tests/distributed.rs`): Qwen3-0.6B split across two local ranks answers as on one |
 | Decode and prompt levers for a split model: graph slots, backend sampling, sampler reuse, RPC read pipelining and async reads, deferred and stream-queued all-reduce, prompt-sized KV padding (`LLAMA_KV_PROMPT_PAD`), `n_kv` padding past 256 cells (`LLAMA_KV_PAD`) and a BF16 NCCL all-reduce wire (`GGML_NCCL_WIRE_BF16`) (spiceai/llama.cpp#7, #8, #12, #15). Four of them are on by default for a tensor split: two graph slots, one input wait per split, the stream-queued all-reduce and deferred sends (spiceai/llama.cpp#19, carried into `spiceai-b11999` by #22). The rest stay off unless their environment variable is set | Losing a lever only loses its speed. Losing #19's defaults leaves a tensor split without the four, since Spice sets none of them: DeepSeek-V4.1 with its DSpark drafter split across three DGX Sparks decoded at 37.4–38.2 tok/s without them against 40.9–41.1 with them, at 255 RPC synchronize calls per step against 33, with the same replies | silent (perf) | **GAP** — perf-only rows; see [Open gaps](#open-gaps) |
+| An RPC server that stops fails the client's work instead of aborting the client: the dispatcher marks its connection failed, completes every queued command without reaching the server, and reports `GGML_STATUS_FAILED`, so the decode fails; the meta backend returns no buffer when a device returns none; a failed connection stays the endpoint's while anything holds it, so later work fails at once without a connect; `ggml_backend_rpc_connection_failed` reports it (spiceai/llama.cpp#56) | Any other rank of a split model that stops aborts the head's `spiced` process, and every model it serves, at `Remote RPC server crashed or returned malformed response` (`ggml-rpc.cpp`) or at the meta backend's buffer assert. Losing `ggml_backend_rpc_connection_failed` fails the build, since `crates/llama-cpp` calls it | crash | `distributed::a_lost_rank_fails_the_request_and_not_the_head` (`crates/llms-llamacpp/tests/distributed.rs`): rank 1 of Qwen3-0.6B split across two local ranks stops, and the head lives, fails the next request, and names rank 1 in every later request and in `health()`; in the fork, `test-rpc-lost-server` |
+| Every RPC connection, connected or accepted, has TCP keepalive: an idle connection is probed after 60 s and fails after 6 unanswered probes 10 s apart (spiceai/llama.cpp#56) | A rank whose host stops answering without closing the connection (power loss, a network break) leaves the head's request waiting for its reply with no end | hang | **GAP** — see [Open gaps](#open-gaps); in the fork, `test-rpc-transport` checks the setting on both ends |
 | The meta backend's graph-slot state and its device and buffer-type registries take locks, and a freed compute buffer drops the graph split parked under it (spiceai/llama.cpp#9; the same PR's backend-sampling fix is in `llama-server`, which Spice does not run) | Two models split across nodes that load or compute on threads of their own, as each of Spice's models does, race on the registries; with graph slots on, every recreated scheduler leaves a parked split behind | crash (race) / silent (memory) | **GAP** — races, which the fork's `test-meta-graph-slots` catches under ThreadSanitizer; see [Open gaps](#open-gaps) |
 | CUDA `mul_mat_vec_q` guards its last block of rows by the rows of `dst`, so a one-token `MUL_MAT_ID` whose expert row count is not a multiple of the rows per block is computed once (spiceai/llama.cpp#11; the defect is upstream's) | On CUDA, decoding one token of such a mixture-of-experts model reads past an expert's rows and overwrites the next expert's first rows, racing that expert's own block, so its logits are wrong and differ from run to run. The models served from this fork have expert rows that are multiples of four and never reach it | silent (wrong data, CUDA only) | **GAP** — CUDA only; the fork's `test-backend-ops -o MUL_MAT_ID` case (`n_mats` 8, `n_used` 6, `m` 66, `n` 1, `k` 768) covers it; see [Open gaps](#open-gaps) |
 | RPC graphs are serialized on the head and rebuilt on a rank without an allocation per tensor: open-addressing sets and indexes replace per-tensor hash-map nodes, and the tensor vectors are reused across graphs, with the bytes sent unchanged (spiceai/llama.cpp#14) | Each graph a split model has not sent before costs more CPU to serialize on the head and to rebuild on every rank, which a prompt that needs new graphs pays before it computes | silent (perf) | **GAP** — a perf-only row; see [Open gaps](#open-gaps) |
@@ -1080,7 +1084,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**83 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**84 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1184,6 +1188,11 @@ They are not equal in consequence; this is the order to close them in.
    (spiceai/llama.cpp#33) would be an abort with one graph slot if lost, covered by
    the fork's `test-meta-shared-views`; a guard here would need a model split by
    tensor across devices, and Spice's default of two graph slots does not reach it.
+   Its TCP keepalive on RPC connections (spiceai/llama.cpp#56) would leave a request to a
+   split whose rank's host stopped answering, without closing the connection, waiting with
+   no end if lost. The fork's `test-rpc-transport` checks the setting on both ends; a guard
+   here would need a peer that stops answering with its socket open, which needs root to
+   simulate.
 10. `orc-rust` in-codec decode allowance — losing it lets one compressed metadata
    chunk decode in full before the stream is rejected. A guard needs a memory
    measurement around one ORC open; the rejection itself is guarded.
