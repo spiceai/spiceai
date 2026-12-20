@@ -2977,12 +2977,12 @@ async fn subset_compaction_retains_unpicked_compaction_eligible_files() {
     );
 }
 
-/// A pass that splits its pick into merge groups writes each group's merge on its
-/// own writer into the one snapshot it commits: every row the picked files hold,
-/// less the deleted ones, is visible exactly once, now and after a reopen, and the
-/// pass retires the position deletes it applied. Eight files of 50 rows in three
-/// groups write a file per group, where one merge of them writes one file.
-async fn grouped_subset_rewrite_keeps_every_row_once(name: &str, sort_columns: Vec<String>) {
+/// A table whose catalog does not record its files' rows (the `SQLite` metastore)
+/// merges a pass as one group even when groups are asked for, since no row check
+/// could prove the groups' merges complete: eight files of 50 rows become one
+/// file, every row the picked files hold less the deleted ones is visible exactly
+/// once, now and after a reopen, and the pass retires the deletes it applied.
+async fn ungrouped_subset_rewrite_keeps_every_row_once(name: &str, sort_columns: Vec<String>) {
     let schema = id_value_schema();
     let ctx = SessionContext::new();
     let (provider, _temp_dir) = create_cayenne_table_with_config(
@@ -3019,8 +3019,8 @@ async fn grouped_subset_rewrite_keeps_every_row_once(name: &str, sort_columns: V
     assert_eq!(scan_sorted_ids(&provider).await, expected);
     assert_eq!(
         list_current(&provider).await.files.len(),
-        3,
-        "each of the three groups wrote its own file"
+        1,
+        "the pass merged as one group"
     );
     assert_eq!(
         position_vectors(&provider),
@@ -3031,14 +3031,17 @@ async fn grouped_subset_rewrite_keeps_every_row_once(name: &str, sort_columns: V
 }
 
 #[tokio::test]
-async fn a_grouped_pass_keeps_every_row_once() {
-    grouped_subset_rewrite_keeps_every_row_once("grouped_pass_unsorted", Vec::new()).await;
+async fn a_pass_without_recorded_rows_stays_one_group() {
+    ungrouped_subset_rewrite_keeps_every_row_once("ungrouped_pass_unsorted", Vec::new()).await;
 }
 
 #[tokio::test]
-async fn a_grouped_pass_of_sorted_runs_keeps_every_row_once() {
-    grouped_subset_rewrite_keeps_every_row_once("grouped_pass_sorted", vec!["value".to_string()])
-        .await;
+async fn a_pass_of_sorted_runs_without_recorded_rows_stays_one_group() {
+    ungrouped_subset_rewrite_keeps_every_row_once(
+        "ungrouped_pass_sorted",
+        vec!["value".to_string()],
+    )
+    .await;
 }
 
 /// A table with no primary key whose data and metastore are in the object-native
@@ -3123,8 +3126,15 @@ impl PlacedTable {
 
 /// Eight placed files of 50 rows, ids `0..400`, with ids `10..20` and `230..240`
 /// position-deleted, listed for a pass over all of them.
-async fn placed_grouped_fixture(name: &str) -> (PlacedTable, Listed) {
-    let placed = PlacedTable::create(name, one_file_per_append()).await;
+async fn placed_grouped_fixture(name: &str, sort_columns: Vec<String>) -> (PlacedTable, Listed) {
+    let placed = PlacedTable::create(
+        name,
+        VortexConfig {
+            sort_columns,
+            ..one_file_per_append()
+        },
+    )
+    .await;
     let provider = &placed.provider;
     let schema = id_value_schema();
     let ctx = SessionContext::new();
@@ -3148,8 +3158,22 @@ async fn placed_grouped_fixture(name: &str) -> (PlacedTable, Listed) {
 /// passes its row check and commits: every live row once, now and after a reopen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_grouped_pass_on_a_placed_table_accounts_for_every_row() {
-    const NAME: &str = "placed_grouped_pass";
-    let (placed, listed) = placed_grouped_fixture(NAME).await;
+    placed_grouped_pass_accounts_for_every_row("placed_grouped_pass", Vec::new()).await;
+}
+
+/// Sorted runs merge group by group, each group's merge a sorted run, with the
+/// same row accounting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grouped_pass_of_sorted_runs_on_a_placed_table_accounts_for_every_row() {
+    placed_grouped_pass_accounts_for_every_row(
+        "placed_grouped_pass_sorted",
+        vec!["value".to_string()],
+    )
+    .await;
+}
+
+async fn placed_grouped_pass_accounts_for_every_row(name: &str, sort_columns: Vec<String>) {
+    let (placed, listed) = placed_grouped_fixture(name, sort_columns).await;
     let provider = &placed.provider;
 
     provider.test_merge_groups.store(3, Ordering::Release);
@@ -3170,7 +3194,7 @@ async fn a_grouped_pass_on_a_placed_table_accounts_for_every_row() {
         0,
         "the pass retired the deletes it applied"
     );
-    assert_eq!(placed.ids_after_reopen(NAME).await, expected);
+    assert_eq!(placed.ids_after_reopen(name).await, expected);
 }
 
 /// A grouped pass whose last group writes nothing, as a lost group would, writes
@@ -3180,7 +3204,7 @@ async fn a_grouped_pass_on_a_placed_table_accounts_for_every_row() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_grouped_pass_missing_a_group_is_not_committed() {
     const NAME: &str = "placed_grouped_pass_missing_group";
-    let (placed, listed) = placed_grouped_fixture(NAME).await;
+    let (placed, listed) = placed_grouped_fixture(NAME, Vec::new()).await;
     let provider = &placed.provider;
 
     // Eight files of equal size in three groups: files 0..3, 3..6 and 6..8. The

@@ -336,8 +336,13 @@ async fn merges_only_the_keys_that_hold_two_files_in_order(
     name: &str,
     layout: Layout,
     keyed_rows: Rows,
+    merge_groups: usize,
 ) {
     let table = keyed_table(name, layout, keyed_rows).await;
+    table
+        .provider
+        .test_merge_groups
+        .store(merge_groups, Ordering::Release);
     let first = every_key();
     table.insert_and_settle(&first).await;
     let before = table.files().await;
@@ -416,6 +421,7 @@ async fn a_sorted_keyed_table_merges_only_the_keys_that_hold_two_files_and_keeps
         "sorted_keyed_subset",
         Layout::SortedByV,
         Rows::AppendOnly,
+        0,
     )
     .await;
 }
@@ -429,6 +435,7 @@ async fn a_sorted_keyed_table_with_a_primary_key_keeps_its_merged_files_sorted()
         "sorted_keyed_primary_key_subset",
         Layout::SortedByV,
         Rows::PrimaryKey,
+        0,
     )
     .await;
 }
@@ -442,6 +449,7 @@ async fn a_clustered_keyed_table_with_a_primary_key_keeps_its_merged_files_clust
         "clustered_keyed_primary_key_subset",
         Layout::ClusteredByV,
         Rows::PrimaryKey,
+        0,
     )
     .await;
 }
@@ -453,6 +461,21 @@ async fn a_clustered_keyed_table_merges_only_the_keys_that_hold_two_files_and_ke
         "clustered_keyed_subset",
         Layout::ClusteredByV,
         Rows::AppendOnly,
+        0,
+    )
+    .await;
+}
+
+/// A clustered table's merge sorts each key's rows, so asked to split its pass
+/// into merge groups, whose sorts would each size themselves to the same free
+/// memory, it merges as one group: each key still ends with one file in order.
+#[tokio::test]
+async fn a_clustered_keyed_table_asked_for_merge_groups_merges_as_one_group() {
+    merges_only_the_keys_that_hold_two_files_in_order(
+        "clustered_keyed_subset_grouped",
+        Layout::ClusteredByV,
+        Rows::AppendOnly,
+        3,
     )
     .await;
 }

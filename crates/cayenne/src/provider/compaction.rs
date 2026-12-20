@@ -657,11 +657,11 @@ impl CompactionPickerConfig {
 /// encodes side by side: contiguous ranges that together cover every index once.
 ///
 /// At most `max_groups` groups, each at least two files (a group of one merges
-/// nothing), and no more groups than give each `min_group_bytes` on average (a
-/// smaller group's output would land in the tier it merged and qualify again).
-/// Group boundaries fall where the running total first reaches each equal share
-/// of the bytes, so groups hold about the same bytes; a cut that would leave the
-/// groups after it fewer than two files each is not made, so there may be fewer
+/// nothing) and at least `min_group_bytes` (a smaller group's output would land
+/// in the tier it merged and qualify again). Group boundaries fall where the
+/// running total first reaches each equal share of the bytes, so groups hold
+/// about the same bytes; a cut that would leave the groups after it fewer than
+/// two files or `min_group_bytes` each is not made, so there may be fewer
 /// groups. One range covering every file is the pass as a single merge.
 #[must_use]
 pub(crate) fn merge_group_ranges(
@@ -680,21 +680,31 @@ pub(crate) fn merge_group_ranges(
         return std::iter::once(0..sizes.len()).collect();
     }
     let mut ranges = Vec::with_capacity(groups);
+    let floor = u128::from(min_group_bytes);
     let mut start = 0;
     let mut running: u128 = 0;
+    let mut group_bytes: u128 = 0;
     for (index, size) in sizes.iter().enumerate() {
         running += u128::from(*size);
+        group_bytes += u128::from(*size);
         let cut = ranges.len() + 1;
         if cut == groups {
             break;
         }
         // The share of the bytes the groups so far should hold, and room for
-        // two files in each group still to come.
+        // two files and the floor's bytes in each group still to come.
         let share = total * cut as u128 / groups as u128;
         let files_left = sizes.len() - (index + 1);
-        if index + 1 - start >= 2 && running >= share && files_left >= 2 * (groups - cut) {
+        let groups_left = groups - cut;
+        if index + 1 - start >= 2
+            && group_bytes >= floor
+            && running >= share
+            && files_left >= 2 * groups_left
+            && total - running >= floor * groups_left as u128
+        {
             ranges.push(start..index + 1);
             start = index + 1;
+            group_bytes = 0;
         }
     }
     ranges.push(start..sizes.len());
@@ -3222,6 +3232,12 @@ mod tests {
             (&[5, 5, 5, 5], 4, 100, &[0..4]),
             // One large file fills the first share; the rest share the second.
             (&[40, 1, 1, 1, 1, 1], 2, 1, &[0..2, 2..6]),
+            // The same pick under a floor of 20 has 45 bytes, two groups' worth on
+            // average, but no cut leaves both groups 20 bytes, so it stays one merge.
+            (&[40, 1, 1, 1, 1, 1], 2, 20, &[0..6]),
+            // A floor of 10 cuts at the first share, 14 bytes, which leaves the
+            // second group 11.
+            (&[1, 1, 1, 1, 10, 10, 1], 2, 10, &[0..5, 5..7]),
             // A floor of zero leaves the group cap and file counts to decide.
             (&[1, 1, 1, 1, 1], 4, 0, &[0..2, 2..5]),
         ];
@@ -3271,9 +3287,10 @@ mod tests {
                     "a group of one file: {ranges:?}"
                 );
                 assert!(
-                    u64::try_from(ranges.len()).expect("small") <= total / floor.max(1),
-                    "{} groups of {total} bytes under floor {floor}",
-                    ranges.len()
+                    ranges
+                        .iter()
+                        .all(|range| sizes[range.clone()].iter().sum::<u64>() >= floor),
+                    "a group under floor {floor} of {total} bytes: {ranges:?}"
                 );
             }
         }

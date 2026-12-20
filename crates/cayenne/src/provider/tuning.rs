@@ -963,9 +963,20 @@ pub(crate) fn sample_cpu_pressure() {
 pub(crate) fn sample_cpu_pressure() {}
 
 /// Current process CPU busy-fraction (of available cores), or `None` when
-/// unavailable. Read on the background tick into the snapshot.
+/// unavailable. Read on the background tick into the snapshot. On macOS the
+/// tuner's CPU rule stays inert, as it is with no sample: the process's own CPU
+/// time there gates only [`cpu_has_headroom`].
 #[must_use]
 pub(crate) fn cpu_pressure() -> Option<f64> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    sampled_cpu_pressure()
+}
+
+/// The last CPU busy-fraction [`sample_cpu_pressure`] stored, or `None` before
+/// one is.
+fn sampled_cpu_pressure() -> Option<f64> {
     milli_to_pressure(CPU_PRESSURE_MILLI.load(Ordering::Relaxed))
 }
 
@@ -981,7 +992,7 @@ pub(crate) fn cpu_has_headroom() -> bool {
     } else {
         CPU_PRESSURE_OK
     };
-    cpu_pressure().is_none_or(|pressure| pressure < gate)
+    sampled_cpu_pressure().is_none_or(|pressure| pressure < gate)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
