@@ -36,6 +36,10 @@ limitations under the License.
 //! any price; what `max_size` needs is a figure *proportional* to what an entry
 //! holds, and that is what a ratio checks.
 
+// Boxing `load_components` still computes the layout of its future, which nests deeper than
+// rustc's default 128-deep query limit. Matches the `recursion_limit` the `runtime` crate itself
+// and the sibling integration test crates set.
+#![recursion_limit = "256"]
 #![allow(clippy::expect_used)]
 
 use std::alloc::{GlobalAlloc, Layout, System};

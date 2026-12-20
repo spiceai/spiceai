@@ -53,6 +53,11 @@ pub(super) struct StateSlot {
     /// writer's latest commits until the replica follows them. Set before
     /// publishing replica state and cleared after publishing writer state.
     pub(super) replica: std::sync::atomic::AtomicBool,
+    /// The generation this process writes the log at as of the last lease
+    /// returned, or 0 while it does not write it or the log is stopped
+    /// ([`super::Domain::published_writer_generation`]). Read without taking the state, so a
+    /// check of who writes the log never waits for a commit in flight.
+    pub(super) writer_generation: std::sync::atomic::AtomicU64,
     /// Notified whenever a lease is returned to a log that serves reads, so a
     /// read waiting for a stopped log to read its state back checks again.
     pub(super) serving: Notify,
@@ -63,6 +68,10 @@ pub(super) struct StateSlot {
     /// for the state by it, since the recovery holds the state across storage
     /// requests that may hang.
     pub(super) reading_back: Mutex<Option<(Stop, String, std::time::Duration)>>,
+    /// Blobs uploaded without the state, which a commit is still to name: the
+    /// orphan sweep counts them as named ([`super::domain::BlobHolds`]). Kept
+    /// here, not in the state, so a reload of the state keeps them.
+    pub(super) held_blobs: Arc<super::domain::BlobHolds>,
     /// Runs in [`Self::published`] between its reservation check and its load,
     /// so a test can take a reservation there.
     #[cfg(test)]
@@ -85,6 +94,14 @@ pub(super) struct StateLease<'a> {
     inner: Option<Inner>,
 }
 impl StateSlot {
+    /// Whether the log is reading its state back, after a commit whose outcome
+    /// it does not know or another instance's takeover: a read or commit
+    /// through it waits for that, up to
+    /// [`super::NativeCatalogConfig::read_back_wait`]. Waits for nothing.
+    pub(super) fn reads_state_back(&self) -> bool {
+        self.reading_back.lock().is_some()
+    }
+
     /// The state. Inside a deferred scope a caller only buffers, which a
     /// commit in flight allows; any other caller may need the head writer,
     /// and waits until the commit in flight returns it.
@@ -215,6 +232,14 @@ impl StateSlot {
     /// the one already published, and a lease that changed nothing publishes
     /// nothing.
     fn publish(&self, inner: &Inner) {
+        // A writer lent to a commit in flight keeps the generation it had
+        // until the commit returns it.
+        if !matches!(inner.head, Head::Lent) {
+            self.writer_generation.store(
+                inner.writer_generation(),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
         *self.reading_back.lock() = match inner.stop {
             Some(stop @ (Stop::Unresolved | Stop::Fenced)) => {
                 Some((stop, inner.stop_message(stop), inner.config.read_back_wait))
@@ -421,6 +446,7 @@ mod tests {
         let before = reader();
         let resolved = reader();
         let slot = StateSlot {
+            held_blobs: Arc::default(),
             inner: Mutex::new(None),
             available: Notify::new(),
             reserved: AtomicBool::new(false),
@@ -429,6 +455,7 @@ mod tests {
             lending: AtomicBool::new(false),
             immediate: false,
             replica: AtomicBool::new(false),
+            writer_generation: std::sync::atomic::AtomicU64::new(0),
             serving: Notify::new(),
             reading_back: Mutex::new(None),
             before_load: Mutex::new(None),

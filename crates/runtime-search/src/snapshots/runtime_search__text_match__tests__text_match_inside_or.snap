@@ -1,0 +1,7 @@
+---
+source: crates/runtime-search/src/text_match.rs
+expression: plan.display_indent().to_string()
+---
+Projection: logs.id
+  Filter: text_match(logs.body, Utf8("failed")) OR logs.service = Utf8("cart")
+    TableScan: logs

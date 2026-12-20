@@ -19,7 +19,9 @@ limitations under the License.
 //!
 //! The table's data is flat: its data files sit directly under the table's
 //! directory (`<write_id>_<n>.vortex`), its deletion vectors under
-//! `deletions/`, a staged write in `_staging/<id>/`, and the lookup index in
+//! `deletions/`, its metastore blobs (schema, statistics, NDV sketches, PK
+//! index, cold files' statistics and bloom filters) under `blobs/`, a staged
+//! write in `_staging/<id>/`, and the lookup index in
 //! `_lookup_index/`, whose run files follow their own rule: the sweep retires
 //! a run file no run is registered for only once a data file it covers is
 //! gone, since a run's name is derived from the files it covers and the same
@@ -39,13 +41,15 @@ limitations under the License.
 //! A listed object is retired only when all of these hold:
 //!
 //! - no committed entry of the table names it, live or retired: a flat data
-//!   file by its key (the manifest rows of every snapshot, and the retirement
-//!   record, whose files belong to the retirement sweep until it forgets them),
-//!   a deletion vector by its name;
-//! - no write of this process still holds it ([`super::uncommitted_files`]),
-//!   whatever its age, so an upload or a commit still in flight keeps its files
-//!   (a deletion vector is held from before its upload until a commit names it,
-//!   its writer deletes it, or a commit drops it);
+//!   file or a blob by its key (the manifest rows of every snapshot, the
+//!   state's blob references, and the retirement record, whose files belong to
+//!   the retirement sweep until it forgets them), a deletion vector by its
+//!   name;
+//! - no write of this process still holds it ([`super::uncommitted_files`],
+//!   and the blobs the metastore uploaded without its state and has not
+//!   committed yet), whatever its age, so an upload or a commit still in flight
+//!   keeps its files (a deletion vector is held from before its upload until a
+//!   commit names it, its writer deletes it, or a commit drops it);
 //! - it is older than the age floor, measured on the store's clock: its
 //!   `last_modified` against the time the store stamped on the dataset's head
 //!   when it was last written, never the writer's clock or the time in its
@@ -67,8 +71,9 @@ limitations under the License.
 //! retired in batched requests and counts it under `op="orphan_file_sweep"`.
 //!
 //! **Unfinished multipart uploads.** A write that stops mid-upload (a crash, a
-//! kill, or a shutdown that does not wait for the abort a dropped upload
-//! spawns) leaves the parts it sent. They never become an object, so the
+//! kill, or a graceful shutdown whose bounded wait for the aborts of its
+//! stopped writes runs out, see [`crate::dataset_storage::wait_for_open_uploads`])
+//! leaves the parts it sent. They never become an object, so the
 //! listing above does not show them, but they take storage. When the
 //! location's store can list them ([`object_store_occ::UnfinishedUploads`]),
 //! the sweep also aborts each unfinished upload under the table's directory
@@ -113,9 +118,9 @@ pub struct OrphanSweep {
     pub kept_young: usize,
     /// Unnamed objects kept because a write in this process holds them.
     pub kept_in_flight: usize,
-    /// Unfinished multipart uploads aborted, by the keys they would have
-    /// created, relative to the table's directory.
-    pub aborted_uploads: Vec<String>,
+    /// Unfinished multipart uploads aborted. A count, not their keys: a sweep
+    /// of a large backlog holds one page of the listing, not a key per abort.
+    pub aborted_uploads: usize,
     /// Unfinished uploads kept because the store dates them younger than the
     /// floor.
     pub uploads_kept_young: usize,
@@ -135,6 +140,8 @@ pub(crate) enum Placement<'a> {
     Flat { file: &'a str },
     /// `deletions/<file>.arrow`: a deletion vector of a flat table.
     Deletion { file: &'a str },
+    /// `blobs/<file>`: a metastore blob of the table, keyed by `blobs/<file>`.
+    Blob { file: &'a str },
     /// `_staging/<id>/<file>`: `snapshot` is `_staging/<id>`.
     Staging { snapshot: String, file: &'a str },
     /// Anything else: the lookup index's, another sweep's, or not a data file.
@@ -153,6 +160,11 @@ pub(crate) fn placement(relative: &str) -> Placement<'_> {
         }
         (Some(dir), Some(file), None, None) if is_deletion_vector_file(dir, file) => {
             Placement::Deletion { file }
+        }
+        (Some(dir), Some(file), None, None)
+            if dir == crate::metastore::BLOB_DIR && !file.is_empty() =>
+        {
+            Placement::Blob { file }
         }
         (Some(staging), Some(id), Some(file), None)
             if staging == super::constants::STAGING_DIR_NAME =>
@@ -266,6 +278,13 @@ mod tests {
                 file: "delete_01a1.arrow"
             }
         );
+        assert_eq!(
+            placement("blobs/0193c0de-0000-7000-8000-000000000000"),
+            Placement::Blob {
+                file: "0193c0de-0000-7000-8000-000000000000"
+            }
+        );
+        assert_eq!(placement("blobs/x/y"), Placement::Other);
         // The lookup index, a deeper key, another file under `deletions/`, and
         // a reserved name at the top are ignored.
         assert_eq!(placement("_lookup_index/k/run.arrow"), Placement::Other);

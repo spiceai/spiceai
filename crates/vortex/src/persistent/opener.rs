@@ -329,8 +329,7 @@ impl FileOpener for VortexOpener {
             // are not read to evaluate them again.
             let decided = runtime_access_plan
                 .as_deref()
-                .map(VortexAccessPlan::decided_conjuncts)
-                .unwrap_or_default();
+                .map_or_default(VortexAccessPlan::decided_conjuncts);
             let dropped_decided_conjuncts = !decided.is_empty()
                 && runtime_predicate
                     .as_ref()

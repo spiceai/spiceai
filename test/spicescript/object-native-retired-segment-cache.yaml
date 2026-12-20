@@ -1,5 +1,5 @@
 name: object-native-retired-segment-cache
-duration: 40s
+duration: 44s
 description: >
   The decoded Vortex segments of a Cayenne data file that compaction retired
   leave a replica's shared segment cache when the replica follows the head

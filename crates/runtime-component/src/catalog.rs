@@ -138,8 +138,7 @@ impl From<spicepod_catalog::CatalogAcceleration> for CatalogAcceleration {
             params: acceleration
                 .params
                 .as_ref()
-                .map(Params::as_string_map)
-                .unwrap_or_default(),
+                .map_or_default(Params::as_string_map),
         }
     }
 }

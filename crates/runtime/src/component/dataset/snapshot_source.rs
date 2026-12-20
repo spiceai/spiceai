@@ -101,8 +101,7 @@ impl SnapshotSource {
         let params = dataset
             .params
             .as_ref()
-            .map(Params::as_string_map)
-            .unwrap_or_default();
+            .map_or_default(Params::as_string_map);
         if !is_snapshot_format(&params) {
             return Ok(None);
         }

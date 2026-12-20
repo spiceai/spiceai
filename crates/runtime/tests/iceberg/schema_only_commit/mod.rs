@@ -279,16 +279,13 @@ fn readers(table_root: &Path, change: Change) -> anyhow::Result<(Vec<Dataset>, V
 }
 
 fn column_names(batches: &[RecordBatch]) -> Vec<String> {
-    batches
-        .first()
-        .map(|b| {
-            b.schema()
-                .fields()
-                .iter()
-                .map(|f| f.name().clone())
-                .collect()
-        })
-        .unwrap_or_default()
+    batches.first().map_or_default(|b| {
+        b.schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect()
+    })
 }
 
 /// Every row of `batches` (a `SELECT * … ORDER BY id`) is exactly the row

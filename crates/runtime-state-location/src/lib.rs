@@ -988,6 +988,7 @@ mod tests {
     /// builds; another feature's location gets no lister.
     #[tokio::test]
     async fn cayenne_file_location_lists_and_aborts_unfinished_uploads() {
+        use futures::TryStreamExt;
         use object_store::{ObjectStoreExt, PutPayload};
 
         let temp_dir = tempfile::tempdir().expect("create temp dir");
@@ -1014,7 +1015,11 @@ mod tests {
         // Left as a killed writer leaves it: no destructor runs.
         std::mem::forget(upload);
 
-        let listed = uploads.list(&prefix).await.expect("list uploads");
+        let listed: Vec<_> = uploads
+            .list(&prefix)
+            .try_collect()
+            .await
+            .expect("list uploads");
         assert_eq!(
             listed
                 .iter()
@@ -1024,7 +1029,11 @@ mod tests {
         );
         uploads.abort(&listed[0]).await.expect("abort");
         assert_eq!(
-            uploads.list(&prefix).await.expect("list uploads"),
+            uploads
+                .list(&prefix)
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("list uploads"),
             [] as [object_store_occ::UnfinishedUpload; 0]
         );
         assert!(matches!(

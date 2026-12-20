@@ -831,8 +831,7 @@ fn compaction_outcomes(registry: &prometheus::Registry) -> HashMap<(String, Stri
                         .get_label()
                         .iter()
                         .find(|l| l.name() == name)
-                        .map(|l| l.value().to_string())
-                        .unwrap_or_default()
+                        .map_or_default(|l| l.value().to_string())
                 };
                 (
                     (label("table"), label("kind"), label("outcome")),
