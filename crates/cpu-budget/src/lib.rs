@@ -2857,6 +2857,7 @@ mod tests {
                 ("ingest_runtime_worker_threads", 2),
                 ("max_concurrent_queries", 12),
                 ("cayenne_encode_permits", 1),
+                ("cayenne_compaction_merge_groups", 1),
             ],
             "a pool that stops tracking `cores` belongs in this list, and any message \
              saying \"every pool at N cores\" is wrong while the list is non-empty"
