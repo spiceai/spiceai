@@ -788,7 +788,7 @@ pub enum Outcome {
 pub struct Action {
     #[prost(
         oneof = "action::Kind",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42, 43, 44, 45, 46, 47, 48"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 41, 42, 43, 44, 45, 46, 47, 48"
     )]
     pub kind: Option<action::Kind>,
 }
@@ -812,10 +812,13 @@ pub mod action {
         AddFiles(super::AddFiles),
         #[prost(message, tag = "8")]
         RemoveFiles(super::RemoveBySnapshot),
-        // Tags 9 and 10 held per-file statistics saved by scans in earlier
-        // builds; a data file's statistics are recorded with its entry
-        // (`FileEntry::stats`). A record with them decodes with no kind and is
-        // refused.
+        // Reserve tags 9 and 10 for replay only. Both messages carry the
+        // table ID in field 1 for Prepare's footprint check. TableRef skips
+        // the obsolete statistics and snapshot selectors.
+        #[prost(message, tag = "9")]
+        RetiredSetFileStats(super::TableRef),
+        #[prost(message, tag = "10")]
+        RetiredRemoveFileStats(super::TableRef),
         #[prost(message, tag = "11")]
         SetGroup(super::SetGroup),
         #[prost(message, tag = "12")]
@@ -939,6 +942,8 @@ impl Action {
         Some(match self.kind.as_ref()? {
             Kind::CreateTable(a) => &a.table_id,
             Kind::DropTable(a)
+            | Kind::RetiredSetFileStats(a)
+            | Kind::RetiredRemoveFileStats(a)
             | Kind::ClearTableStats(a)
             | Kind::ClearColdFiles(a)
             | Kind::ClearColdStats(a)
@@ -988,6 +993,8 @@ impl Action {
                 Kind::AdvanceSeq(_) => "AdvanceSeq",
                 Kind::AddFiles(_) => "AddFiles",
                 Kind::RemoveFiles(_) => "RemoveFiles",
+                Kind::RetiredSetFileStats(_) => "SetFileStats",
+                Kind::RetiredRemoveFileStats(_) => "RemoveFileStats",
                 Kind::SetGroup(_) => "SetGroup",
                 Kind::RemoveGroups(_) => "RemoveGroups",
                 Kind::AddDeleteFiles(_) => "AddDeleteFiles",
@@ -1055,8 +1062,7 @@ mod tests {
     /// An action's kind decodes at exactly the tags its variants declare: the
     /// oneof field lists each variant's tag and no other. A variant missing
     /// from the list decodes as an empty action and is refused; a listed tag
-    /// with no variant panics the decoder. A record holding a retired or
-    /// unknown tag decodes with no kind.
+    /// with no variant panics the decoder. An unknown tag decodes with no kind.
     #[test]
     fn an_action_decodes_at_exactly_its_variants_tags() {
         let source = include_str!("proto.rs");
