@@ -28,13 +28,13 @@ use bytes::Bytes;
 use object_store::ObjectStore;
 use snafu::{OptionExt, ResultExt, ensure};
 
-use super::headers::{HeaderCache, RunIndex, RunTerm, read_index};
+use super::headers::{HeaderCache, RunIndex, read_index};
 use super::plan::Plan;
 use super::{
     FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, READ_CONCURRENCY, Result,
     RunObject, Snapshot, invalid_payload, read_ranges,
 };
-use crate::read_varint;
+use crate::{PostingList, read_varint};
 
 struct Posting {
     row: u64,
@@ -253,23 +253,18 @@ pub(super) async fn read_postings<'a>(
         let mut selected = vec![BTreeSet::new(); plan.expansions.len()];
         for (_, header, file_ids) in &headers {
             // Count only terms that occur in a file this run owns.
-            let owned_term = |entry: &&RunTerm| {
-                entry
-                    .listings
+            let owned_term = |listings: &[PostingList]| {
+                listings
                     .iter()
                     .any(|list| file_ids.binary_search(&list.file_id).is_ok())
             };
             for (expansion, terms) in plan.expansions.iter().zip(&mut selected) {
                 tokio::task::consume_budget().await;
-                let limit = expansion.pattern.limit();
                 terms.extend(
                     expansion
                         .pattern
-                        .select(&header.terms, |entry| &entry.term)
-                        .into_iter()
-                        .filter(owned_term)
-                        .take(limit)
-                        .map(|entry| entry.term.to_string()),
+                        .select_from(&header.dictionary, owned_term, expansion.pattern.limit())
+                        .context(FormatSnafu)?,
                 );
             }
         }
@@ -282,14 +277,9 @@ pub(super) async fn read_postings<'a>(
         let terms = plan
             .terms
             .iter()
-            .map(|term| {
-                header
-                    .terms
-                    .binary_search_by_key(&term.as_str(), |entry| &*entry.term)
-                    .ok()
-                    .map(|index| &header.terms[index])
-            })
-            .collect::<Vec<_>>();
+            .map(|term| header.dictionary.get(term))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context(FormatSnafu)?;
         for &id in file_ids {
             let file = usize::try_from(id)
                 .ok()
@@ -302,7 +292,7 @@ pub(super) async fn read_postings<'a>(
                 .iter()
                 .enumerate()
                 .filter_map(|(term, entry)| {
-                    let lists = &entry.as_ref()?.listings;
+                    let lists = entry.as_ref()?;
                     let list = lists.binary_search_by_key(&id, |list| list.file_id).ok()?;
                     Some((term, lists[list].bytes.clone()))
                 })

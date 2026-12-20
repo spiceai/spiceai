@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 use std::collections::{BTreeSet, HashMap};
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 
 use snafu::{OptionExt, ensure};
 use tantivy::query_grammar::{
@@ -179,45 +179,71 @@ pub(super) enum Pattern {
 }
 
 impl Pattern {
-    /// The entries of one sorted dictionary that this pattern selects.
-    pub(super) fn select<'d, T>(&self, entries: &'d [T], term: impl Fn(&T) -> &str) -> Vec<&'d T> {
-        let lower_index = |bound: Bound<&str>| match bound {
-            Bound::Included(value) => entries.partition_point(|entry| term(entry) < value),
-            Bound::Excluded(value) => entries.partition_point(|entry| term(entry) <= value),
-            Bound::Unbounded => 0,
-        };
-        let upper_index = |bound: Bound<&str>| match bound {
-            Bound::Included(value) => entries.partition_point(|entry| term(entry) <= value),
-            Bound::Excluded(value) => entries.partition_point(|entry| term(entry) < value),
-            Bound::Unbounded => entries.len(),
+    /// The terms of a run dictionary that this pattern selects and `keep` accepts, in
+    /// order, up to `limit`.
+    pub(super) fn select_from(
+        &self,
+        dictionary: &crate::Dictionary,
+        mut keep: impl FnMut(&[crate::PostingList]) -> bool,
+        limit: usize,
+    ) -> crate::Result<Vec<String>> {
+        let mut selected = Vec::new();
+        if limit == 0 {
+            return Ok(selected);
+        }
+        let mut take = |term: &str, listings: &[crate::PostingList]| {
+            if keep(listings) {
+                selected.push(term.to_owned());
+            }
+            if selected.len() == limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
         };
         match self {
             Self::Range { lower, upper } => {
-                let from = lower_index(lower.as_ref().map(String::as_str));
-                let to = upper_index(upper.as_ref().map(String::as_str));
-                entries.get(from..to).unwrap_or_default().iter().collect()
+                let upper = upper.as_ref().map(String::as_str);
+                dictionary.for_each_from(lower.as_ref().map(String::as_str), |term, listings| {
+                    let below = match upper {
+                        Bound::Included(value) => term <= value,
+                        Bound::Excluded(value) => term < value,
+                        Bound::Unbounded => true,
+                    };
+                    if below {
+                        take(term, listings)
+                    } else {
+                        ControlFlow::Break(())
+                    }
+                })?;
             }
-            Self::Set(elements) => elements
-                .iter()
-                .filter_map(|element| {
-                    let index = lower_index(Bound::Included(element.as_str()));
-                    entries
-                        .get(index)
-                        .filter(|entry| term(entry) == element.as_str())
-                })
-                .collect(),
-            Self::Regex(regex) => entries
-                .iter()
-                .filter(|entry| regex_matches(regex, term(entry)))
-                .collect(),
+            Self::Set(elements) => {
+                for element in elements {
+                    if let Some(listings) = dictionary.get(element)?
+                        && take(element, &listings).is_break()
+                    {
+                        break;
+                    }
+                }
+            }
+            Self::Regex(regex) => dictionary.for_each_from(Bound::Unbounded, |term, listings| {
+                if regex_matches(regex, term) {
+                    take(term, listings)
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })?,
             Self::Prefix(prefix) => {
-                let from = lower_index(Bound::Included(prefix.as_str()));
-                let to = from
-                    + entries[from..]
-                        .partition_point(|entry| term(entry).starts_with(prefix.as_str()));
-                entries[from..to].iter().collect()
+                dictionary.for_each_from(Bound::Included(prefix.as_str()), |term, listings| {
+                    if term.starts_with(prefix.as_str()) {
+                        take(term, listings)
+                    } else {
+                        ControlFlow::Break(())
+                    }
+                })?;
             }
         }
+        Ok(selected)
     }
 
     /// The most terms this pattern may expand to across all dictionaries.

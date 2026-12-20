@@ -877,7 +877,7 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
         header
             .terms
             .iter()
-            .map(|entry| entry.term)
+            .map(|entry| entry.term.as_str())
             .collect::<Vec<_>>(),
         vec!["blue", "red"],
     );

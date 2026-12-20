@@ -16,18 +16,24 @@ limitations under the License.
 
 //! An immutable inverted index over one Vortex column and a set of physical files.
 //!
-//! Every integer is a little-endian u64. Strings are a byte length followed by
-//! UTF-8. Variable-length header arrays begin with an element count. There is
-//! no padding. All offsets are absolute, and all range lengths are bytes.
+//! The header prefix and the row lengths are little-endian u64 words. Every other integer
+//! is an unsigned LEB128 varint. Strings are a varint byte length followed by UTF-8. There
+//! is no padding.
 //!
 //! | Section | Encoding |
 //! |---|---|
 //! | Header prefix | encoding, header bytes (including this prefix) |
-//! | Files | count, then (table-relative object path, physical row count, row lengths offset) |
-//! | Terms | count, then (term, file listing count, [(file ID, listing offset, listing bytes)]) |
-//! | Listings | (physical row number, term frequency, positions offset), ordered by term, file ID, then row number |
-//! | Positions | term frequency u64 token positions per listing entry, in listing order |
+//! | Sizes | postings bytes |
+//! | Files | count, then (table-relative object path, physical row count) |
+//! | Dictionary index | term count, block count, blocks bytes, then per block (first term, block offset in blocks, postings offset in postings) |
+//! | Dictionary blocks | up to [`DICTIONARY_BLOCK_TERMS`] terms each: (shared prefix bytes with the previous term in the block, suffix, listing count, [(file ID delta, listing bytes)]) |
+//! | Postings | one varint stream per (term, file): row delta, term frequency, position deltas; ordered by term, then file ID |
 //! | Row lengths | one UTF-8 byte length per physical row, in file and row order |
+//!
+//! A listing's offset is implied: listings are contiguous in dictionary order. The first
+//! file ID of a term is stored as is, then each as the delta from the previous one. A
+//! reader keeps the small dictionary index in memory and decodes only the blocks that can
+//! hold the terms it looks up.
 //!
 //! File paths and terms sort by UTF-8 bytes. File IDs, physical row numbers,
 //! and analyzer positions are zero-based. Preserve analyzer position gaps.
@@ -40,7 +46,7 @@ limitations under the License.
 pub mod query;
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{Bound, ControlFlow, Range};
 
 use object_store::path::Path;
 use snafu::{OptionExt, Snafu, ensure};
@@ -50,6 +56,11 @@ pub const ENCODING_V1: u64 = 1;
 /// Encoding version 2: each posting list is a varint stream of row deltas, frequencies and
 /// position deltas, with no separate positions section.
 pub const ENCODING_V2: u64 = 2;
+/// Encoding version 3: varint header with a block dictionary of front-coded terms, so a
+/// reader can look up terms without decoding the whole dictionary.
+pub const ENCODING_V3: u64 = 3;
+/// Terms per dictionary block. A lookup decodes at most one block.
+pub const DICTIONARY_BLOCK_TERMS: usize = 32;
 const WORD: u64 = 8;
 const PREFIX_BYTES: u64 = 2 * WORD;
 const INDEX_DIR: &str = "_fts_index";
@@ -68,11 +79,11 @@ impl FullTextColumn<'_> {
     pub fn index_key(&self) -> String {
         let mut digest = blake3::Hasher::new();
         digest.update(b"cayenne:full-text-index");
-        digest.update(&ENCODING_V2.to_le_bytes());
+        digest.update(&ENCODING_V3.to_le_bytes());
         digest.update(&(self.name.len() as u64).to_le_bytes());
         digest.update(self.name.as_bytes());
         digest.update(self.analyzer.as_bytes());
-        format!("fts-v2-{}", digest.finalize().to_hex())
+        format!("fts-v3-{}", digest.finalize().to_hex())
     }
 }
 
@@ -172,7 +183,7 @@ pub fn encode_run(files: &[IndexedFile<'_>]) -> Result<EncodedRun> {
 
 /// Builds a run one row at a time, so a caller never holds every token of a snapshot at once.
 /// Each term's posting list per file is kept already encoded (the varint stream of
-/// [`ENCODING_V2`]), so the builder holds about as many bytes as the run's postings.
+/// [`ENCODING_V3`]), so the builder holds about as many bytes as the run's postings.
 /// [`Self::finish`] writes the same bytes as [`encode_run`] for the same input.
 #[derive(Default)]
 pub struct RunBuilder {
@@ -419,24 +430,58 @@ impl RunBuilder {
         }
 
         let mut row_count = 0;
-        let mut header_bytes = PREFIX_BYTES + 2 * WORD;
-        for file in &self.files {
+        let mut files = Vec::new();
+        write_varint(&mut files, self.files.len() as u64);
+        for &index in &order {
+            let file = &self.files[index];
             row_count = add(row_count, file.row_lengths.len() as u64)?;
-            header_bytes = add(header_bytes, add(3 * WORD, file.name.len() as u64)?)?;
+            write_varint_str(&mut files, &file.name);
+            write_varint(&mut files, file.row_lengths.len() as u64);
         }
-        let mut postings_bytes = 0;
-        for term in &terms {
-            header_bytes = add(
-                header_bytes,
-                add(
-                    add(2 * WORD, term.term.len() as u64)?,
-                    mul(term.lists.len() as u64, 3 * WORD)?,
-                )?,
-            )?;
-            for list in &term.lists {
+        let mut blocks = Vec::new();
+        let mut block_index = Vec::new();
+        let mut postings_bytes = 0_u64;
+        let mut previous: &[u8] = &[];
+        for (position, term) in terms.iter().enumerate() {
+            let term_bytes = term.term.as_bytes();
+            let shared = if position % DICTIONARY_BLOCK_TERMS == 0 {
+                write_varint_str(&mut block_index, &term.term);
+                write_varint(&mut block_index, blocks.len() as u64);
+                write_varint(&mut block_index, postings_bytes);
+                0
+            } else {
+                previous
+                    .iter()
+                    .zip(term_bytes)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            };
+            write_varint(&mut blocks, shared as u64);
+            write_varint(&mut blocks, (term_bytes.len() - shared) as u64);
+            blocks.extend_from_slice(&term_bytes[shared..]);
+            write_varint(&mut blocks, term.lists.len() as u64);
+            let mut last_file = 0;
+            for (n, list) in term.lists.iter().enumerate() {
+                let id = file_id[list.file];
+                write_varint(&mut blocks, if n == 0 { id } else { id - last_file });
+                write_varint(&mut blocks, list.bytes.len() as u64);
+                last_file = id;
                 postings_bytes = add(postings_bytes, list.bytes.len() as u64)?;
             }
+            previous = term_bytes;
         }
+        let mut dictionary = Vec::new();
+        write_varint(&mut dictionary, terms.len() as u64);
+        write_varint(&mut dictionary, terms.len().div_ceil(DICTIONARY_BLOCK_TERMS) as u64);
+        write_varint(&mut dictionary, blocks.len() as u64);
+        dictionary.extend_from_slice(&block_index);
+
+        let mut sizes = Vec::new();
+        write_varint(&mut sizes, postings_bytes);
+        let header_bytes = add(
+            PREFIX_BYTES,
+            (sizes.len() + files.len() + dictionary.len() + blocks.len()) as u64,
+        )?;
         let row_lengths_start = add(header_bytes, postings_bytes)?;
         let size_bytes = add(row_lengths_start, mul(row_count, WORD)?)?;
         let capacity = usize::try_from(size_bytes)
@@ -447,29 +492,12 @@ impl RunBuilder {
             .try_reserve_exact(capacity)
             .ok()
             .context(SizeOverflowSnafu)?;
-        write_word(&mut bytes, ENCODING_V2);
+        write_word(&mut bytes, ENCODING_V3);
         write_word(&mut bytes, header_bytes);
-        write_word(&mut bytes, self.files.len() as u64);
-        let mut row_lengths_offset = row_lengths_start;
-        for &index in &order {
-            let file = &self.files[index];
-            write_str(&mut bytes, &file.name);
-            write_word(&mut bytes, file.row_lengths.len() as u64);
-            write_word(&mut bytes, row_lengths_offset);
-            row_lengths_offset += file.row_lengths.len() as u64 * WORD;
-        }
-        write_word(&mut bytes, terms.len() as u64);
-        let mut offset = header_bytes;
-        for term in &terms {
-            write_str(&mut bytes, &term.term);
-            write_word(&mut bytes, term.lists.len() as u64);
-            for list in &term.lists {
-                write_word(&mut bytes, file_id[list.file]);
-                write_word(&mut bytes, offset);
-                write_word(&mut bytes, list.bytes.len() as u64);
-                offset += list.bytes.len() as u64;
-            }
-        }
+        bytes.extend_from_slice(&sizes);
+        bytes.extend_from_slice(&files);
+        bytes.extend_from_slice(&dictionary);
+        bytes.extend_from_slice(&blocks);
         for term in terms {
             for list in term.lists {
                 bytes.extend_from_slice(&list.bytes);
@@ -527,8 +555,8 @@ fn write_word(bytes: &mut Vec<u8>, word: u64) {
     bytes.extend_from_slice(&word.to_le_bytes());
 }
 
-fn write_str(bytes: &mut Vec<u8>, value: &str) {
-    write_word(bytes, value.len() as u64);
+fn write_varint_str(bytes: &mut Vec<u8>, value: &str) {
+    write_varint(bytes, value.len() as u64);
     bytes.extend_from_slice(value.as_bytes());
 }
 
@@ -553,6 +581,7 @@ pub struct FileEntry<'a> {
 }
 
 /// The posting list for one term in one physical file.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostingList {
     /// Index into the header's file array.
     pub file_id: u64,
@@ -562,21 +591,320 @@ pub struct PostingList {
 }
 
 /// A term and the ranges needed to read its postings.
-pub struct TermEntry<'a> {
+pub struct TermEntry {
     /// UTF-8 term.
-    pub term: &'a str,
+    pub term: String,
     /// File posting lists in file ID order.
     pub listings: Vec<PostingList>,
 }
 
-/// The metadata available from a prefix range read of a run object.
+/// Every term of a run, decoded. For lookups, use [`RunHeader`] and its [`Dictionary`].
 pub struct Header<'a> {
     /// Physical files in file ID order.
     pub files: Vec<FileEntry<'a>>,
     /// Terms in UTF-8 byte order.
-    pub terms: Vec<TermEntry<'a>>,
+    pub terms: Vec<TermEntry>,
     /// Byte range of the entire postings section.
     pub postings: Range<u64>,
+}
+
+/// A run's files and term dictionary. The dictionary stays encoded: a lookup decodes one
+/// block of [`DICTIONARY_BLOCK_TERMS`] terms.
+pub struct RunHeader<'a> {
+    /// Physical files in file ID order.
+    pub files: Vec<FileEntry<'a>>,
+    /// The term dictionary.
+    pub dictionary: Dictionary,
+}
+
+/// One block of a [`Dictionary`].
+struct DictionaryBlock {
+    /// The block's first term.
+    first: Box<str>,
+    /// Offset of the block in [`Dictionary::blocks`].
+    offset: usize,
+    /// Absolute offset of the block's first listing.
+    postings_start: u64,
+}
+
+/// An encoded term dictionary with an in-memory index of its blocks.
+pub struct Dictionary {
+    /// The encoded blocks.
+    blocks: Box<[u8]>,
+    index: Vec<DictionaryBlock>,
+    term_count: u64,
+    file_count: u64,
+    /// Byte range of the entire postings section.
+    postings: Range<u64>,
+}
+
+impl Dictionary {
+    /// Number of terms.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.term_count
+    }
+
+    /// Whether the dictionary has no terms.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.term_count == 0
+    }
+
+    /// Byte range of the entire postings section.
+    #[must_use]
+    pub fn postings(&self) -> Range<u64> {
+        self.postings.clone()
+    }
+
+    /// Bytes this dictionary holds in memory, approximately.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.blocks.len()
+            + self
+                .index
+                .iter()
+                .map(|block| block.first.len() + std::mem::size_of::<DictionaryBlock>())
+                .sum::<usize>()
+    }
+
+    /// The posting lists of `term`, if the run has it.
+    ///
+    /// # Errors
+    /// Returns an error for a malformed dictionary block.
+    pub fn get(&self, term: &str) -> Result<Option<Vec<PostingList>>> {
+        let mut found = None;
+        self.for_each_from(Bound::Included(term), |entry, listings| {
+            if entry == term {
+                found = Some(listings.to_vec());
+            }
+            ControlFlow::Break(())
+        })?;
+        Ok(found)
+    }
+
+    /// Call `visit` with each term at or after `lower`, in order, and its posting lists,
+    /// until it returns [`ControlFlow::Break`].
+    ///
+    /// # Errors
+    /// Returns an error for a malformed dictionary block.
+    pub fn for_each_from(
+        &self,
+        lower: Bound<&str>,
+        mut visit: impl FnMut(&str, &[PostingList]) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let first_block = match lower {
+            Bound::Included(value) | Bound::Excluded(value) => self
+                .index
+                .partition_point(|block| &*block.first <= value)
+                .saturating_sub(1),
+            Bound::Unbounded => 0,
+        };
+        let mut term = Vec::new();
+        let mut listings = Vec::new();
+        for block in first_block..self.index.len() {
+            let start = self.index[block].offset;
+            let end = self
+                .index
+                .get(block + 1)
+                .map_or(self.blocks.len(), |next| next.offset);
+            let mut input = &self.blocks[start..end];
+            let mut postings = self.index[block].postings_start;
+            let terms = (self.term_count - (block * DICTIONARY_BLOCK_TERMS) as u64)
+                .min(DICTIONARY_BLOCK_TERMS as u64);
+            for position in 0..terms {
+                let shared = usize::try_from(read_varint(&mut input)?)
+                    .ok()
+                    .context(SizeOverflowSnafu)?;
+                let suffix = usize::try_from(read_varint(&mut input)?)
+                    .ok()
+                    .context(SizeOverflowSnafu)?;
+                ensure!(
+                    shared <= term.len() && (position > 0 || shared == 0),
+                    InvalidRunSnafu {
+                        reason: "invalid shared term prefix"
+                    }
+                );
+                let (bytes, rest) = input.split_at_checked(suffix).context(InvalidRunSnafu {
+                    reason: "truncated dictionary block",
+                })?;
+                input = rest;
+                // Terms are strictly ascending: after the shared prefix, the new term either
+                // extends the previous one or has a greater next byte.
+                let previous_next = term.get(shared).copied();
+                ensure!(
+                    position == 0
+                        || bytes
+                            .first()
+                            .is_some_and(|&next| previous_next.is_none_or(|old| next > old)),
+                    InvalidRunSnafu {
+                        reason: "terms out of order"
+                    }
+                );
+                term.truncate(shared);
+                term.extend_from_slice(bytes);
+                let entry = std::str::from_utf8(&term).ok().context(InvalidRunSnafu {
+                    reason: "invalid UTF-8 in dictionary",
+                })?;
+                ensure!(
+                    !entry.is_empty()
+                        && (position > 0 || entry == &*self.index[block].first),
+                    InvalidRunSnafu {
+                        reason: "empty term or a block that disagrees with its index"
+                    }
+                );
+                let list_count = read_varint(&mut input)?;
+                ensure!(
+                    list_count > 0,
+                    InvalidRunSnafu {
+                        reason: "term without postings"
+                    }
+                );
+                listings.clear();
+                let mut file_id = 0_u64;
+                for n in 0..list_count {
+                    let delta = read_varint(&mut input)?;
+                    ensure!(
+                        n == 0 || delta > 0,
+                        InvalidRunSnafu {
+                            reason: "posting lists out of file order"
+                        }
+                    );
+                    file_id = add(file_id, delta)?;
+                    let len = read_varint(&mut input)?;
+                    let end = add(postings, len)?;
+                    ensure!(
+                        file_id < self.file_count && len > 0 && end <= self.postings.end,
+                        InvalidRunSnafu {
+                            reason: "invalid posting list"
+                        }
+                    );
+                    listings.push(PostingList {
+                        file_id,
+                        bytes: postings..end,
+                    });
+                    postings = end;
+                }
+                let skip = match lower {
+                    Bound::Included(value) => entry < value,
+                    Bound::Excluded(value) => entry <= value,
+                    Bound::Unbounded => false,
+                };
+                if !skip && visit(entry, &listings).is_break() {
+                    return Ok(());
+                }
+            }
+            let next = self.index.get(block + 1);
+            let next_start = next.map_or(self.postings.end, |next| next.postings_start);
+            ensure!(
+                input.is_empty()
+                    && postings == next_start
+                    && next.is_none_or(|next| term.as_slice() < next.first.as_bytes()),
+                InvalidRunSnafu {
+                    reason: "dictionary block size disagrees with its index"
+                }
+            );
+        }
+        Ok(())
+    }
+}
+
+impl<'a> RunHeader<'a> {
+    /// Decode the files and the dictionary index, and validate the section boundaries
+    /// against the object size. Dictionary blocks are validated as they are read.
+    ///
+    /// # Errors
+    /// Returns an error for truncated or malformed headers and inconsistent section
+    /// boundaries.
+    pub fn decode(bytes: &'a [u8], object_size: u64) -> Result<Self> {
+        let header_bytes = Header::byte_len(bytes, object_size)?;
+        let mut input = Input(bytes);
+        let mut input = Input(input.take(header_bytes)?);
+        input.take(PREFIX_BYTES)?;
+        let postings_bytes = input.varint()?;
+        let postings = header_bytes..add(header_bytes, postings_bytes)?;
+
+        let mut files: Vec<FileEntry<'_>> = Vec::new();
+        let mut row_lengths = postings.end;
+        for _ in 0..input.varint()? {
+            let name = input.string()?;
+            validate_file_name(name)?;
+            ensure!(
+                files.last().is_none_or(|file| file.name < name),
+                InvalidRunSnafu {
+                    reason: "data files out of order"
+                }
+            );
+            let row_count = input.varint()?;
+            let end = add(row_lengths, mul(row_count, WORD)?)?;
+            files.push(FileEntry {
+                name,
+                row_count,
+                row_lengths: row_lengths..end,
+            });
+            row_lengths = end;
+        }
+        ensure!(
+            row_lengths == object_size,
+            InvalidRunSnafu {
+                reason: "row lengths must end at the end of the run"
+            }
+        );
+
+        let term_count = input.varint()?;
+        let block_count = input.varint()?;
+        let blocks_len = input.varint()?;
+        ensure!(
+            block_count == term_count.div_ceil(DICTIONARY_BLOCK_TERMS as u64),
+            InvalidRunSnafu {
+                reason: "dictionary block count disagrees with its term count"
+            }
+        );
+        let mut index: Vec<DictionaryBlock> = Vec::new();
+        for _ in 0..block_count {
+            let first = input.string()?;
+            let offset = usize::try_from(input.varint()?)
+                .ok()
+                .context(SizeOverflowSnafu)?;
+            let postings_start = add(postings.start, input.varint()?)?;
+            ensure!(
+                !first.is_empty()
+                    && index.last().is_none_or(|previous| {
+                        &*previous.first < first
+                            && previous.offset < offset
+                            && previous.postings_start < postings_start
+                    })
+                    && (index.is_empty() == (offset == 0 && postings_start == postings.start))
+                    && (offset as u64) < blocks_len
+                    && postings_start < postings.end,
+                InvalidRunSnafu {
+                    reason: "invalid dictionary index"
+                }
+            );
+            index.push(DictionaryBlock {
+                first: first.into(),
+                offset,
+                postings_start,
+            });
+        }
+        let blocks = input.take(blocks_len)?;
+        ensure!(
+            input.0.is_empty() && (term_count > 0 || postings_bytes == 0),
+            InvalidRunSnafu {
+                reason: "invalid header or postings size"
+            }
+        );
+        Ok(Self {
+            dictionary: Dictionary {
+                blocks: blocks.into(),
+                index,
+                term_count,
+                file_count: files.len() as u64,
+                postings,
+            },
+            files,
+        })
+    }
 }
 
 impl<'a> Header<'a> {
@@ -589,12 +917,12 @@ impl<'a> Header<'a> {
         let mut input = Input(prefix);
         let encoding = input.word()?;
         ensure!(
-            encoding == ENCODING_V2,
+            encoding == ENCODING_V3,
             UnsupportedEncodingSnafu { encoding }
         );
         let header_bytes = input.word()?;
         ensure!(
-            (PREFIX_BYTES + 2 * WORD..=object_size).contains(&header_bytes),
+            (PREFIX_BYTES + 4..=object_size).contains(&header_bytes),
             InvalidRunSnafu {
                 reason: "header size outside the run"
             }
@@ -602,110 +930,26 @@ impl<'a> Header<'a> {
         Ok(header_bytes)
     }
 
-    /// Decode the header and validate its section boundaries against the object
-    /// size. The caller validates the contents of the body ranges it reads.
+    /// Decode the header, with every term, and validate it against the object size. The
+    /// caller validates the contents of the body ranges it reads.
     ///
     /// # Errors
     /// Returns an error for truncated or malformed headers and inconsistent body
     /// section boundaries.
     pub fn decode(bytes: &'a [u8], object_size: u64) -> Result<Self> {
-        let header_bytes = Self::byte_len(bytes, object_size)?;
-        let mut input = Input(bytes);
-        let mut input = Input(input.take(header_bytes)?);
-        input.take(PREFIX_BYTES)?;
-
-        let mut files: Vec<FileEntry<'_>> = Vec::new();
-        let mut row_lengths_start = None;
-        let mut row_lengths_end = None;
-        for _ in 0..input.word()? {
-            let name = input.string()?;
-            validate_file_name(name)?;
-            ensure!(
-                files.last().is_none_or(|file| file.name < name),
-                InvalidRunSnafu {
-                    reason: "data files out of order"
-                }
-            );
-            let row_count = input.word()?;
-            let start = input.word()?;
-            ensure!(
-                row_lengths_end.is_none_or(|end| end == start),
-                InvalidRunSnafu {
-                    reason: "noncontiguous row lengths"
-                }
-            );
-            let end = add(start, mul(row_count, WORD)?)?;
-            row_lengths_start.get_or_insert(start);
-            row_lengths_end = Some(end);
-            files.push(FileEntry {
-                name,
-                row_count,
-                row_lengths: start..end,
+        let RunHeader { files, dictionary } = RunHeader::decode(bytes, object_size)?;
+        let mut terms = Vec::new();
+        dictionary.for_each_from(Bound::Unbounded, |term, listings| {
+            terms.push(TermEntry {
+                term: term.to_owned(),
+                listings: listings.to_vec(),
             });
-        }
-        let positions_end = row_lengths_start.unwrap_or(object_size);
-        ensure!(
-            row_lengths_end.unwrap_or(object_size) == object_size,
-            InvalidRunSnafu {
-                reason: "row lengths must end at the end of the run"
-            }
-        );
-
-        let mut terms: Vec<TermEntry<'_>> = Vec::new();
-        let mut listings_end = header_bytes;
-        for _ in 0..input.word()? {
-            let term = input.string()?;
-            ensure!(
-                !term.is_empty() && terms.last().is_none_or(|previous| previous.term < term),
-                InvalidRunSnafu {
-                    reason: "empty or out-of-order term"
-                }
-            );
-            let list_count = input.word()?;
-            ensure!(
-                list_count > 0,
-                InvalidRunSnafu {
-                    reason: "term without postings"
-                }
-            );
-            let mut listings: Vec<PostingList> = Vec::new();
-            for _ in 0..list_count {
-                let file_id = input.word()?;
-                let start = input.word()?;
-                let len = input.word()?;
-                let file = usize::try_from(file_id)
-                    .ok()
-                    .and_then(|id| files.get(id))
-                    .context(InvalidRunSnafu {
-                        reason: "unknown posting file ID",
-                    })?;
-                ensure!(
-                    listings.last().is_none_or(|list| list.file_id < file_id)
-                        && start == listings_end
-                        && len > 0
-                        && file.row_count > 0,
-                    InvalidRunSnafu {
-                        reason: "invalid posting list"
-                    }
-                );
-                listings_end = add(start, len)?;
-                listings.push(PostingList {
-                    file_id,
-                    bytes: start..listings_end,
-                });
-            }
-            terms.push(TermEntry { term, listings });
-        }
-        ensure!(
-            input.0.is_empty() && listings_end == positions_end,
-            InvalidRunSnafu {
-                reason: "invalid header or postings size"
-            }
-        );
+            ControlFlow::Continue(())
+        })?;
         Ok(Self {
             files,
             terms,
-            postings: header_bytes..listings_end,
+            postings: dictionary.postings(),
         })
     }
 }
@@ -730,8 +974,12 @@ impl<'a> Input<'a> {
         Ok(u64::from_le_bytes(word))
     }
 
+    fn varint(&mut self) -> Result<u64> {
+        read_varint(&mut self.0)
+    }
+
     fn string(&mut self) -> Result<&'a str> {
-        let len = self.word()?;
+        let len = self.varint()?;
         std::str::from_utf8(self.take(len)?)
             .ok()
             .context(InvalidRunSnafu {

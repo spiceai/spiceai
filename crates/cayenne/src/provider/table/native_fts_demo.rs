@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use cayenne_text_search::query::{
     FileVisibility, HeaderCache, RunObject, SearchRequest, Snapshot, matches, search,
 };
-use cayenne_text_search::{Header, object_path};
+use cayenne_text_search::{Header, RunHeader, object_path};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::datasource::TableType;
 use datafusion::datasource::memory::MemorySourceConfig;
@@ -864,7 +864,7 @@ async fn live_field_bytes(
             .get_range(&run.path, 0..size)
             .await
             .map_err(external)?;
-        let header = Header::decode(&bytes, run.size_bytes).map_err(external)?;
+        let header = RunHeader::decode(&bytes, run.size_bytes).map_err(external)?;
         for file in header.files {
             let Some(live) = files.get(file.name) else {
                 continue;

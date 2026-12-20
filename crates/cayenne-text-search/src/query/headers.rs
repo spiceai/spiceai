@@ -25,7 +25,7 @@ use object_store::path::Path;
 use snafu::{OptionExt, ResultExt};
 
 use super::{FormatSnafu, Result, RunObject, read_range};
-use crate::{Header, PREFIX_BYTES};
+use crate::{Dictionary, Header, PREFIX_BYTES, RunHeader};
 
 /// Decoded run headers by object path, kept across searches.
 ///
@@ -36,13 +36,13 @@ use crate::{Header, PREFIX_BYTES};
 pub struct HeaderCache(moka::sync::Cache<Path, Arc<RunIndex>>);
 
 impl HeaderCache {
-    /// A cache of headers that took up to about `max_bytes` encoded.
+    /// A cache of decoded headers that hold up to about `max_bytes` in memory.
     #[must_use]
     pub fn new(max_bytes: u64) -> Self {
         Self(
             moka::sync::Cache::builder()
                 .weigher(|_, index: &Arc<RunIndex>| {
-                    u32::try_from(index.encoded_bytes).unwrap_or(u32::MAX)
+                    u32::try_from(index.memory_bytes).unwrap_or(u32::MAX)
                 })
                 .max_capacity(max_bytes)
                 .build(),
@@ -58,14 +58,14 @@ impl std::fmt::Debug for HeaderCache {
     }
 }
 
-/// A run header, decoded once into owned data so a [`HeaderCache`] can keep it.
+/// A run header, decoded once into owned data so a [`HeaderCache`] can keep it. The term
+/// dictionary stays encoded.
 pub struct RunIndex {
     /// Physical files in file ID order.
     files: Vec<RunFile>,
-    /// Terms in UTF-8 byte order.
-    terms: Vec<RunTerm>,
-    /// Size of the encoded header.
-    encoded_bytes: usize,
+    dictionary: Dictionary,
+    /// Bytes the decoded header holds in memory, approximately.
+    memory_bytes: usize,
 }
 
 struct RunFile {
@@ -74,33 +74,27 @@ struct RunFile {
     row_lengths: Range<u64>,
 }
 
-pub(super) struct RunTerm {
-    term: Box<str>,
-    listings: Vec<crate::PostingList>,
-}
-
 impl RunIndex {
     fn decode(bytes: &[u8], object_size: u64) -> Result<Self> {
-        let header = Header::decode(bytes, object_size).context(FormatSnafu)?;
+        let header = RunHeader::decode(bytes, object_size).context(FormatSnafu)?;
+        let files: Vec<RunFile> = header
+            .files
+            .into_iter()
+            .map(|file| RunFile {
+                name: file.name.into(),
+                row_count: file.row_count,
+                row_lengths: file.row_lengths,
+            })
+            .collect();
+        let memory_bytes = header.dictionary.memory_bytes()
+            + files
+                .iter()
+                .map(|file| file.name.len() + std::mem::size_of::<RunFile>())
+                .sum::<usize>();
         Ok(Self {
-            files: header
-                .files
-                .into_iter()
-                .map(|file| RunFile {
-                    name: file.name.into(),
-                    row_count: file.row_count,
-                    row_lengths: file.row_lengths,
-                })
-                .collect(),
-            terms: header
-                .terms
-                .into_iter()
-                .map(|entry| RunTerm {
-                    term: entry.term.into(),
-                    listings: entry.listings,
-                })
-                .collect(),
-            encoded_bytes: bytes.len(),
+            files,
+            dictionary: header.dictionary,
+            memory_bytes,
         })
     }
 }

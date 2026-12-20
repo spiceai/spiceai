@@ -28,15 +28,25 @@ fn fixture() -> Vec<u8> {
     let words =
         |values: &[u64]| -> Vec<u8> { values.iter().flat_map(|word| word.to_le_bytes()).collect() };
     [
-        &words(&[2, 206, 2, 8])[..],
+        &words(&[3, 65])[..],
+        // Postings bytes; 2 files: name, rows.
+        &[10, 2, 8],
         b"a.vortex",
-        &words(&[2, 216, 8]),
+        &[2, 8],
         b"b.vortex",
-        &words(&[1, 232, 2, 3]),
+        &[1],
+        // 2 terms, 1 block, 18 block bytes; block 0: first term, offset 0, postings 0.
+        &[2, 1, 18, 3],
         b"fox",
-        &words(&[1, 0, 206, 4, 3]),
+        &[0, 0],
+        // fox: no shared prefix, 3 suffix bytes; 1 list: file 0, 4 bytes.
+        &[0, 3],
+        b"fox",
+        &[1, 0, 4],
+        // red: 2 lists: file 0, 3 bytes; file 0 + 1, 3 bytes.
+        &[0, 3],
         b"red",
-        &words(&[2, 0, 210, 3, 1, 213, 3]),
+        &[2, 0, 3, 1, 3],
         // fox in a: row 1, 2 positions: 0, 3.
         &[1, 2, 0, 3],
         // red in a: row 1, 1 position: 1. red in b: row 0, 1 position: 0.
@@ -47,7 +57,7 @@ fn fixture() -> Vec<u8> {
 }
 
 #[test]
-fn encoding_matches_v2_fixture() {
+fn encoding_matches_v3_fixture() {
     let file_a = IndexedFile {
         name: "a.vortex",
         rows: &[
@@ -88,13 +98,13 @@ fn encoding_matches_v2_fixture() {
     let expected = fixture();
     assert_eq!(run.bytes, expected);
     assert_eq!(run.row_count, 3);
-    assert_eq!(run.bytes.len() as u64, 240);
+    assert_eq!(run.bytes.len() as u64, 99);
     let digest = blake3::hash(&expected).to_hex();
     assert_eq!(run.run_name(), format!("{digest}.fts"));
     let key = BODY.index_key();
     let key_bytes =
-        b"cayenne:full-text-index\x02\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0bodytest-analyzer-v1";
-    assert_eq!(key, format!("fts-v2-{}", blake3::hash(key_bytes).to_hex()));
+        b"cayenne:full-text-index\x03\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0bodytest-analyzer-v1";
+    assert_eq!(key, format!("fts-v3-{}", blake3::hash(key_bytes).to_hex()));
     assert_eq!(
         object_path(&Path::from("root/table-id"), &key, &run.run_name()).as_ref(),
         format!("root/table-id/_fts_index/{key}/{digest}.fts")
@@ -120,21 +130,21 @@ fn encoding_matches_v2_fixture() {
 #[test]
 fn header_decodes_from_an_object_store_prefix() {
     let bytes = fixture();
-    assert_eq!(Header::byte_len(&bytes[..16], 240), Ok(206));
-    let header = Header::decode(&bytes[..206], 240).expect("decode header only");
+    assert_eq!(Header::byte_len(&bytes[..16], 99), Ok(65));
+    let header = Header::decode(&bytes[..65], 99).expect("decode header only");
     assert_eq!(
         header
             .files
             .iter()
             .map(|file| (file.name, file.row_count, file.row_lengths.clone()))
             .collect::<Vec<_>>(),
-        [("a.vortex", 2, 216..232), ("b.vortex", 1, 232..240)]
+        [("a.vortex", 2, 75..91), ("b.vortex", 1, 91..99)]
     );
     assert_eq!(
         header
             .terms
             .iter()
-            .map(|entry| entry.term)
+            .map(|entry| entry.term.as_str())
             .collect::<Vec<_>>(),
         ["fox", "red"]
     );
@@ -145,34 +155,41 @@ fn header_decodes_from_an_object_store_prefix() {
             .flat_map(|entry| &entry.listings)
             .map(|list| (list.file_id, list.bytes.clone()))
             .collect::<Vec<_>>(),
-        [(0, 206..210), (0, 210..213), (1, 213..216)]
+        [(0, 65..69), (0, 69..72), (1, 72..75)]
     );
-    assert_eq!(header.postings, 206..216);
+    assert_eq!(header.postings, 65..75);
 }
 
 #[test]
 fn malformed_headers_fail_before_requesting_body_ranges() {
     let mut bytes = fixture();
     assert_eq!(
-        Header::decode(&bytes[..205], 240).err(),
+        Header::decode(&bytes[..64], 99).err(),
         Some(Error::InvalidRun {
             reason: "truncated header"
         })
     );
-    bytes[0] = 1;
-    assert_eq!(
-        Header::decode(&bytes, 240).err(),
-        Some(Error::UnsupportedEncoding { encoding: 1 })
-    );
     bytes[0] = 2;
-    bytes[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
-    assert_eq!(Header::decode(&bytes, 240).err(), Some(Error::SizeOverflow));
-    bytes[40..48].copy_from_slice(&2_u64.to_le_bytes());
-    bytes[123..131].copy_from_slice(&205_u64.to_le_bytes());
     assert_eq!(
-        Header::decode(&bytes, 240).err(),
+        Header::decode(&bytes, 99).err(),
+        Some(Error::UnsupportedEncoding { encoding: 2 })
+    );
+    bytes[0] = 3;
+    // red's second list is longer than the postings section.
+    bytes[64] = 127;
+    assert_eq!(
+        Header::decode(&bytes, 99).err(),
         Some(Error::InvalidRun {
             reason: "invalid posting list"
+        })
+    );
+    bytes[64] = 3;
+    // "red" becomes "aed", which sorts before "fox".
+    bytes[57] = b'a';
+    assert_eq!(
+        Header::decode(&bytes, 99).err(),
+        Some(Error::InvalidRun {
+            reason: "terms out of order"
         })
     );
 }
@@ -195,10 +212,10 @@ fn file_without_tokens_still_has_one_length_per_row() {
     .expect("encode file with no tokens");
     let header = Header::decode(&run.bytes, run.bytes.len() as u64).expect("decode header");
     assert_eq!(header.terms.len(), 0);
-    assert_eq!(header.postings, 64..64);
-    assert_eq!(header.files[0].row_lengths, 64..80);
+    assert_eq!(header.postings, 31..31);
+    assert_eq!(header.files[0].row_lengths, 31..47);
     assert_eq!(
-        &run.bytes[64..80],
+        &run.bytes[31..47],
         &[0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]
     );
 }
@@ -250,4 +267,59 @@ fn absorbed_single_file_builders_encode_like_one_build() {
     run.absorb(a, &["a.vortex"]).expect("absorb a");
     assert_eq!(run.row_count(), 3);
     assert_eq!(run.finish().expect("encode").bytes, fixture());
+}
+
+#[test]
+fn dictionary_lookups_cross_block_boundaries() {
+    // 100 terms in 4 blocks; term i occurs in row i.
+    let words: Vec<String> = (0..100).map(|i| format!("t{i:03}")).collect();
+    let tokens: Vec<[Token<'_>; 1]> = words
+        .iter()
+        .map(|term| [Token { term, position: 0 }])
+        .collect();
+    let rows: Vec<IndexedRow<'_>> = tokens
+        .iter()
+        .map(|tokens| IndexedRow {
+            byte_len: 4,
+            tokens,
+        })
+        .collect();
+    let run = encode_run(&[IndexedFile {
+        name: "a.vortex",
+        rows: &rows,
+    }])
+    .expect("encode run");
+    let header = crate::RunHeader::decode(&run.bytes, run.bytes.len() as u64).expect("decode");
+    let dictionary = &header.dictionary;
+    assert_eq!(dictionary.len(), 100);
+    let mut previous_end = dictionary.postings().start;
+    for word in &words {
+        let lists = dictionary.get(word).expect("lookup").expect("term present");
+        assert_eq!(lists.len(), 1);
+        assert_eq!(lists[0].bytes.start, previous_end, "{word}");
+        previous_end = lists[0].bytes.end;
+    }
+    assert_eq!(previous_end, dictionary.postings().end);
+    for missing in ["a", "t", "t0315", "t099a", "u"] {
+        assert_eq!(dictionary.get(missing).expect("lookup"), None, "{missing}");
+    }
+    // A scan from inside block 1 crosses into blocks 2 and 3.
+    let mut seen = Vec::new();
+    dictionary
+        .for_each_from(std::ops::Bound::Excluded("t040"), |term, _| {
+            seen.push(term.to_owned());
+            if term == "t070" {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        })
+        .expect("scan");
+    assert_eq!(seen, words[41..=70]);
+    // The eager decode lists every term, in order.
+    let all = Header::decode(&run.bytes, run.bytes.len() as u64).expect("decode all");
+    assert_eq!(
+        all.terms.iter().map(|entry| entry.term.as_str()).collect::<Vec<_>>(),
+        words
+    );
 }
