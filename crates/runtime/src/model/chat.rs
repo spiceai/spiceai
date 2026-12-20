@@ -2049,4 +2049,158 @@ mod test {
         };
         assert!(matches!(err, LlmError::FailedToLoadModel { .. }));
     }
+
+    /// A rank's share of a model, healthy as `healthy` says. It is never asked to answer.
+    #[cfg(feature = "models")]
+    struct Share {
+        healthy: bool,
+    }
+
+    #[cfg(feature = "models")]
+    #[async_trait::async_trait]
+    impl Chat for Share {
+        fn as_sql(&self) -> Option<&dyn llms::chat::nsql::SqlGeneration> {
+            None
+        }
+
+        async fn health(&self) -> llms::chat::Result<()> {
+            if self.healthy {
+                Ok(())
+            } else {
+                Err(LlmError::HealthCheckError {
+                    source: "this executor's GPU server stopped".into(),
+                })
+            }
+        }
+    }
+
+    /// A cluster executor, with `qwen` placed on it as `rank` of two when `rank` is given.
+    #[cfg(feature = "models")]
+    async fn executor(rank: Option<usize>) -> Runtime {
+        use clap::Parser;
+        let config = crate::config::ClusterConfig::try_parse_from([
+            "spiced",
+            "--role",
+            "executor",
+            "--scheduler-address",
+            "http://127.0.0.1:9",
+            "--node-advertise-address",
+            "127.0.0.1",
+            "--allow-insecure-connections",
+        ])
+        .expect("the arguments parse");
+        let rt = Runtime::builder()
+            .with_resolved_cluster_config(
+                crate::cluster::ResolvedClusterConfig::try_new(config)
+                    .expect("the executor starts"),
+            )
+            .build()
+            .await;
+        if let Some(rank) = rank {
+            rt.model_placements()
+                .expect("an executor has placements")
+                .take(
+                    "qwen",
+                    crate::cluster::model_placement::ModelPlacement {
+                        rank,
+                        ranks: vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()],
+                        sequence: 1,
+                    },
+                );
+        }
+        rt
+    }
+
+    /// Links `rt` to a scheduler that nothing listens at, so a request sent there fails.
+    #[cfg(feature = "models")]
+    fn link_unreachable_scheduler(rt: &Runtime) {
+        let channel = tonic::transport::Channel::from_static("http://127.0.0.1:9").connect_lazy();
+        rt.model_placements()
+            .expect("an executor has placements")
+            .link_scheduler(crate::cluster::model_placement::SchedulerLink {
+                executor_id: "executor-1".to_string(),
+                client: runtime_proto::cluster_service_client::ClusterServiceClient::new(channel),
+            });
+    }
+
+    /// The message of the error `chat` answers a request with.
+    #[cfg(feature = "models")]
+    async fn refusal(chat: &Arc<dyn Chat>) -> String {
+        let request = serde_json::from_value(serde_json::json!({
+            "model": "qwen",
+            "messages": [{"role": "user", "content": "What is 12 times 12?"}],
+        }))
+        .expect("a chat request");
+        match chat.chat_request(request).await {
+            Err(async_openai::error::OpenAIError::ApiError(error)) => error.message,
+            other => panic!("expected an API error, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "models")]
+    #[tokio::test]
+    async fn an_executor_that_holds_a_later_rank_sends_its_requests_to_the_scheduler() {
+        let rt = executor(Some(1)).await;
+        let share: Arc<dyn Chat> = Arc::new(Share { healthy: false });
+        let Err(unlinked) = sent_to_rank_zero(&rt, "qwen", Arc::clone(&share)) else {
+            panic!("an executor with no link to the scheduler cannot send its requests there");
+        };
+        assert!(
+            unlinked
+                .to_string()
+                .contains("this executor has no connection to the scheduler yet"),
+            "{unlinked}"
+        );
+
+        link_unreachable_scheduler(&rt);
+        let chat = sent_to_rank_zero(&rt, "qwen", share).expect("a linked executor sends");
+        assert!(
+            chat.health().await.is_err(),
+            "the share of the model decides its health on this executor"
+        );
+        let message = refusal(&chat).await;
+        assert!(
+            message.starts_with("The scheduler did not run model 'qwen': "),
+            "{message}"
+        );
+    }
+
+    #[cfg(feature = "models")]
+    #[tokio::test]
+    async fn rank_zero_serves_its_own_model() {
+        let rt = executor(Some(0)).await;
+        link_unreachable_scheduler(&rt);
+        let share: Arc<dyn Chat> = Arc::new(Share { healthy: true });
+        let chat = sent_to_rank_zero(&rt, "qwen", Arc::clone(&share)).expect("rank 0 serves");
+        assert!(std::ptr::addr_eq(Arc::as_ptr(&chat), Arc::as_ptr(&share)));
+    }
+
+    #[cfg(feature = "models")]
+    #[tokio::test]
+    async fn an_executor_without_the_model_sends_its_requests_to_the_scheduler() {
+        let rt = executor(None).await;
+        assert!(
+            forwarded_chat(&rt, "qwen")
+                .expect("a model this executor does not forward loads")
+                .is_none()
+        );
+
+        rt.llm_runtime_stores
+            .forwarded()
+            .write()
+            .insert("qwen".to_string());
+        link_unreachable_scheduler(&rt);
+        let chat = forwarded_chat(&rt, "qwen")
+            .expect("a linked executor sends")
+            .expect("the executor forwards the model");
+        assert!(
+            chat.health().await.is_ok(),
+            "healthy without a request: the scheduler answers why rank 0 cannot serve"
+        );
+        let message = refusal(&chat).await;
+        assert!(
+            message.starts_with("The scheduler did not run model 'qwen': "),
+            "{message}"
+        );
+    }
 }

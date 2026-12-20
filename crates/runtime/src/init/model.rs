@@ -529,12 +529,7 @@ impl Runtime {
         let _reporting = placements.reporting().await;
         let mut models = Vec::new();
         for (name, placement) in placements.placed() {
-            // A model this executor still sends to the scheduler has not loaded its placement.
-            let status = if self.forwards_model(&name) {
-                None
-            } else {
-                self.status.get_model_status(&name)
-            };
+            let status = self.placement_status(&name);
             let limits = placements.served_limits(&name).await;
             models.push(held_model(&name, &placement, status.as_ref(), limits));
         }
@@ -544,6 +539,17 @@ impl Runtime {
                 models,
             })
             .await;
+    }
+
+    /// The status this executor reports for its placement of model `name`: none, which reads
+    /// as loading, while it still sends the model's requests to the scheduler, since it has not
+    /// loaded the placement yet. Otherwise the model's status.
+    fn placement_status(&self, name: &str) -> Option<status::ComponentStatus> {
+        if self.forwards_model(name) {
+            None
+        } else {
+            self.status.get_model_status(name)
+        }
     }
 
     /// This node's rank in model `name` when it is split across several nodes, or `None` when it
@@ -1017,6 +1023,27 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::*;
+
+    /// An executor placed as rank 0 of a model it sends to the scheduler reports the placement
+    /// as loading until the model loads there, though the model it forwards is ready: the
+    /// scheduler would otherwise send requests to a rank 0 without the weights.
+    #[tokio::test]
+    async fn a_placement_reads_as_loading_while_the_executor_still_forwards_the_model() {
+        let rt = crate::Runtime::builder().build().await;
+        rt.status
+            .update_model("qwen", status::ComponentStatus::Ready);
+        rt.llm_runtime_stores
+            .forwarded()
+            .write()
+            .insert("qwen".to_string());
+        assert!(rt.placement_status("qwen").is_none());
+
+        rt.llm_runtime_stores.forwarded().write().remove("qwen");
+        assert!(matches!(
+            rt.placement_status("qwen"),
+            Some(status::ComponentStatus::Ready)
+        ));
+    }
 
     #[test]
     fn a_placed_model_loads_only_on_the_executor_the_scheduler_placed_it_on() {
