@@ -368,14 +368,29 @@ fn string_at(array: &ArrayRef, row: usize) -> Result<&str, String> {
     Err("Full-text index requires a UTF-8 column".to_owned())
 }
 
+/// Runs larger than this upload in parts.
+const MULTIPART_UPLOAD_BYTES: usize = 64 << 20;
+/// Part size of a multipart run upload.
+const MULTIPART_PART_BYTES: usize = 32 << 20;
+
 pub(crate) async fn upload(
     store: &Arc<dyn object_store::ObjectStore>,
     path: &Path,
     bytes: Vec<u8>,
 ) -> object_store::Result<()> {
-    use object_store::{ObjectStoreExt, PutMode, PutOptions};
+    use object_store::{ObjectStoreExt, PutMode, PutOptions, WriteMultipart};
 
     let bytes = bytes::Bytes::from(bytes);
+    if bytes.len() > MULTIPART_UPLOAD_BYTES {
+        // A run's name is the hash of its bytes, so writing over an existing object writes
+        // the same bytes: a large run needs no create-only condition, which multipart
+        // uploads do not support.
+        let mut upload =
+            WriteMultipart::new_with_chunk_size(store.put_multipart(path).await?, MULTIPART_PART_BYTES);
+        upload.put(bytes);
+        upload.finish().await?;
+        return Ok(());
+    }
     match store
         .put_opts(
             path,
