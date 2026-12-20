@@ -247,10 +247,16 @@ steps:
     only: writer
   - query: *all_rows
     only: writer
-  - source-exec: { lake: 'replicate writer copy exclude=/head exclude=/wal/ exclude=/checkpoints/ exclude=/pages/' }
+  # Deliver the writer's state as it is now. A commit the writer makes while
+  # the metadata is held (it deletes replaced files 45 seconds after a refresh,
+  # in a commit of its own) would otherwise be the version the replicas switch
+  # to, and their lag counts from the commit of the version they switch to.
+  - source-exec: { lake: 'replicate writer held' }
+    only: writer
+  - source-exec: { lake: 'replicate held copy exclude=/head exclude=/wal/ exclude=/checkpoints/ exclude=/pages/' }
     only: writer
   # Check that every data file arrived. The writer can publish statistics blobs in the background.
-  - source-query: *writer_data_only
+  - source-query: { lake: 'keys-only-in held copy contains=.vortex' }
     expect: *no_keys
     only: writer
   - background:
@@ -266,7 +272,7 @@ steps:
     except: writer
   - stop-background: data-first
     except: writer
-  - source-exec: *replicate
+  - source-exec: { lake: 'replicate held copy' }
     only: writer
   - query: *all_rows
     eventually: 15s
