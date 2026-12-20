@@ -1590,6 +1590,28 @@ pub struct FollowedCommits {
     pub oldest_unserved_ms: Option<u64>,
 }
 
+/// The tombstones a fenced compaction commit clears
+/// ([`MetadataCatalog::commit_compaction_fenced`]).
+#[derive(Debug, Clone, Copy)]
+pub enum TombstoneClear<'a> {
+    /// Every delete file and insert record whose sequence number is at or below
+    /// this cutoff.
+    Through(i64),
+    /// Exactly the delete files `retire` lists, by id, and no insert record: the
+    /// position deletes a rewrite of some of a table's files applied. Each
+    /// `relink` pair names a delete file that stays, by id, and the path of the
+    /// data file it now applies to: the rewrite's link of the file it named in
+    /// the new snapshot's folder. Only a catalog whose data files live in
+    /// per-snapshot folders takes a relink.
+    DeleteFiles {
+        /// The ids of the delete files the commit removes.
+        retire: &'a [String],
+        /// Delete files the commit keeps, by id, each with the data file path it
+        /// now applies to.
+        relink: &'a [(String, String)],
+    },
+}
+
 /// A snapshot's data files and the index runs uploaded for them.
 #[derive(Clone, Copy)]
 pub struct SnapshotManifest<'a> {
@@ -2124,7 +2146,8 @@ pub trait MetadataCatalog: Send + Sync {
     /// that ran concurrently with writers.
     ///
     /// In one transaction, in this order (matching `commit_compaction`'s
-    /// crash-safety ordering):
+    /// crash-safety ordering), with `clear` as [`TombstoneClear::Through`] a
+    /// `cutoff`:
     /// 1. `DELETE FROM cayenne_delete_file       WHERE table_id = ? AND sequence_number <= cutoff`
     /// 2. `DELETE FROM cayenne_insert_record     WHERE table_id = ? AND sequence_number <= cutoff`
     /// 3. `DELETE FROM cayenne_snapshot_sequence WHERE table_id = ? AND snapshot_id IN (protected_snapshot_ids_to_clear)`
@@ -2145,6 +2168,10 @@ pub trait MetadataCatalog: Send + Sync {
     /// writer that merged or removed it since the rewrite folded it would
     /// otherwise leave the rewritten rows registered twice. `read_files` is
     /// checked as in [`Self::set_current_snapshot`].
+    ///
+    /// With [`TombstoneClear::DeleteFiles`], steps 1 and 2 instead delete exactly
+    /// the listed delete files and no insert record, and point each relinked
+    /// delete file at its new data file path.
     #[expect(
         clippy::too_many_arguments,
         reason = "The replacement manifest is optional and independent of the snapshot and sequence guards"
@@ -2154,7 +2181,7 @@ pub trait MetadataCatalog: Send + Sync {
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
-        cutoff: i64,
+        clear: TombstoneClear<'_>,
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
