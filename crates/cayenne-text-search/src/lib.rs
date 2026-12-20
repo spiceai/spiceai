@@ -157,6 +157,12 @@ pub enum Error {
     /// The encoded size cannot be represented.
     #[snafu(display("Full-text index run size overflow"))]
     SizeOverflow,
+    /// A lookup needed a dictionary block that the caller did not load.
+    #[snafu(display("Dictionary block {block} is not loaded"))]
+    BlockNotLoaded {
+        /// Index of the block.
+        block: usize,
+    },
 }
 
 /// Result of a full-text index run format operation.
@@ -472,7 +478,10 @@ impl RunBuilder {
         }
         let mut dictionary = Vec::new();
         write_varint(&mut dictionary, terms.len() as u64);
-        write_varint(&mut dictionary, terms.len().div_ceil(DICTIONARY_BLOCK_TERMS) as u64);
+        write_varint(
+            &mut dictionary,
+            terms.len().div_ceil(DICTIONARY_BLOCK_TERMS) as u64,
+        );
         write_varint(&mut dictionary, blocks.len() as u64);
         dictionary.extend_from_slice(&block_index);
 
@@ -598,7 +607,7 @@ pub struct TermEntry {
     pub listings: Vec<PostingList>,
 }
 
-/// Every term of a run, decoded. For lookups, use [`RunHeader`] and its [`Dictionary`].
+/// Every term of a run, decoded. For lookups, use [`RunHeader`] and a [`Dictionary`].
 pub struct Header<'a> {
     /// Physical files in file ID order.
     pub files: Vec<FileEntry<'a>>,
@@ -608,37 +617,37 @@ pub struct Header<'a> {
     pub postings: Range<u64>,
 }
 
-/// A run's files and term dictionary. The dictionary stays encoded: a lookup decodes one
-/// block of [`DICTIONARY_BLOCK_TERMS`] terms.
+/// A run's files and the index of its term dictionary. The dictionary blocks stay in the
+/// object; read the ones a lookup needs with [`DictionaryIndex::block_bytes`].
 pub struct RunHeader<'a> {
     /// Physical files in file ID order.
     pub files: Vec<FileEntry<'a>>,
-    /// The term dictionary.
-    pub dictionary: Dictionary,
+    /// The index of the term dictionary.
+    pub dictionary: DictionaryIndex,
 }
 
-/// One block of a [`Dictionary`].
+/// One block of a dictionary index.
 struct DictionaryBlock {
     /// The block's first term.
     first: Box<str>,
-    /// Offset of the block in [`Dictionary::blocks`].
-    offset: usize,
+    /// Offset of the block in the blocks section.
+    offset: u64,
     /// Absolute offset of the block's first listing.
     postings_start: u64,
 }
 
-/// An encoded term dictionary with an in-memory index of its blocks.
-pub struct Dictionary {
-    /// The encoded blocks.
-    blocks: Box<[u8]>,
+/// The in-memory index of a run's dictionary blocks.
+pub struct DictionaryIndex {
     index: Vec<DictionaryBlock>,
     term_count: u64,
     file_count: u64,
+    /// Byte range of the blocks section in the run.
+    blocks: Range<u64>,
     /// Byte range of the entire postings section.
     postings: Range<u64>,
 }
 
-impl Dictionary {
+impl DictionaryIndex {
     /// Number of terms.
     #[must_use]
     pub fn len(&self) -> u64 {
@@ -651,30 +660,107 @@ impl Dictionary {
         self.term_count == 0
     }
 
+    /// Number of blocks.
+    #[must_use]
+    pub fn block_count(&self) -> usize {
+        self.index.len()
+    }
+
     /// Byte range of the entire postings section.
     #[must_use]
     pub fn postings(&self) -> Range<u64> {
         self.postings.clone()
     }
 
-    /// Bytes this dictionary holds in memory, approximately.
+    /// Byte range of the blocks section in the run.
     #[must_use]
-    pub fn memory_bytes(&self) -> usize {
-        self.blocks.len()
-            + self
-                .index
-                .iter()
-                .map(|block| block.first.len() + std::mem::size_of::<DictionaryBlock>())
-                .sum::<usize>()
+    pub fn blocks_section(&self) -> Range<u64> {
+        self.blocks.clone()
     }
 
-    /// The posting lists of `term`, if the run has it.
+    /// Byte range of `block` in the run.
+    ///
+    /// # Panics
+    /// Panics if `block` is out of range.
+    #[must_use]
+    pub fn block_bytes(&self, block: usize) -> Range<u64> {
+        let start = self.blocks.start + self.index[block].offset;
+        let end = self
+            .index
+            .get(block + 1)
+            .map_or(self.blocks.end, |next| self.blocks.start + next.offset);
+        start..end
+    }
+
+    /// The blocks that can hold terms between `lower` and `upper`. Bounds compare UTF-8
+    /// bytes, as terms sort.
+    #[must_use]
+    pub fn blocks_between(&self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Range<usize> {
+        let first = match lower {
+            Bound::Included(value) | Bound::Excluded(value) => self
+                .index
+                .partition_point(|block| block.first.as_bytes() <= value)
+                .saturating_sub(1),
+            Bound::Unbounded => 0,
+        };
+        let end = match upper {
+            Bound::Included(value) => self
+                .index
+                .partition_point(|block| block.first.as_bytes() <= value),
+            Bound::Excluded(value) => self
+                .index
+                .partition_point(|block| block.first.as_bytes() < value),
+            Bound::Unbounded => self.index.len(),
+        };
+        first..end.max(first)
+    }
+
+    /// Bytes this index holds in memory, approximately.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.index
+            .iter()
+            .map(|block| block.first.len() + std::mem::size_of::<DictionaryBlock>())
+            .sum()
+    }
+}
+
+/// Encoded dictionary blocks that a [`Dictionary`] reads.
+pub trait DictionaryBlocks {
+    /// The bytes of `block`, if they are loaded.
+    fn block(&self, index: &DictionaryIndex, block: usize) -> Option<&[u8]>;
+}
+
+/// Every block, as the contiguous blocks section of a run.
+pub struct ContiguousBlocks<'a>(pub &'a [u8]);
+
+impl DictionaryBlocks for ContiguousBlocks<'_> {
+    fn block(&self, index: &DictionaryIndex, block: usize) -> Option<&[u8]> {
+        let range = index.block_bytes(block);
+        let start = usize::try_from(range.start - index.blocks.start).ok()?;
+        let end = usize::try_from(range.end - index.blocks.start).ok()?;
+        self.0.get(start..end)
+    }
+}
+
+/// A term dictionary: an index and the blocks a caller loaded for its lookups.
+pub struct Dictionary<'a, B: ?Sized> {
+    /// The dictionary index.
+    pub index: &'a DictionaryIndex,
+    /// The loaded blocks.
+    pub blocks: &'a B,
+}
+
+impl<B: DictionaryBlocks + ?Sized> Dictionary<'_, B> {
+    /// The posting lists of `term`, if the run has it. Needs the block from
+    /// [`DictionaryIndex::blocks_between`] with `term` as both bounds.
     ///
     /// # Errors
-    /// Returns an error for a malformed dictionary block.
+    /// Returns an error for a malformed or unloaded dictionary block.
     pub fn get(&self, term: &str) -> Result<Option<Vec<PostingList>>> {
         let mut found = None;
-        self.for_each_from(Bound::Included(term), |entry, listings| {
+        let bound = Bound::Included(term.as_bytes());
+        self.for_each_between(bound, bound, |entry, listings| {
             if entry == term {
                 found = Some(listings.to_vec());
             }
@@ -683,34 +769,28 @@ impl Dictionary {
         Ok(found)
     }
 
-    /// Call `visit` with each term at or after `lower`, in order, and its posting lists,
-    /// until it returns [`ControlFlow::Break`].
+    /// Call `visit` with each term between `lower` and `upper`, in order, and its posting
+    /// lists, until it returns [`ControlFlow::Break`]. Needs the blocks from
+    /// [`DictionaryIndex::blocks_between`] with the same bounds.
     ///
     /// # Errors
-    /// Returns an error for a malformed dictionary block.
-    pub fn for_each_from(
+    /// Returns an error for a malformed or unloaded dictionary block.
+    pub fn for_each_between(
         &self,
-        lower: Bound<&str>,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
         mut visit: impl FnMut(&str, &[PostingList]) -> ControlFlow<()>,
     ) -> Result<()> {
-        let first_block = match lower {
-            Bound::Included(value) | Bound::Excluded(value) => self
-                .index
-                .partition_point(|block| &*block.first <= value)
-                .saturating_sub(1),
-            Bound::Unbounded => 0,
-        };
+        let index = self.index;
         let mut term = Vec::new();
         let mut listings = Vec::new();
-        for block in first_block..self.index.len() {
-            let start = self.index[block].offset;
-            let end = self
-                .index
-                .get(block + 1)
-                .map_or(self.blocks.len(), |next| next.offset);
-            let mut input = &self.blocks[start..end];
-            let mut postings = self.index[block].postings_start;
-            let terms = (self.term_count - (block * DICTIONARY_BLOCK_TERMS) as u64)
+        for block in index.blocks_between(lower, upper) {
+            let mut input = self
+                .blocks
+                .block(index, block)
+                .context(BlockNotLoadedSnafu { block })?;
+            let mut postings = index.index[block].postings_start;
+            let terms = (index.term_count - (block * DICTIONARY_BLOCK_TERMS) as u64)
                 .min(DICTIONARY_BLOCK_TERMS as u64);
             for position in 0..terms {
                 let shared = usize::try_from(read_varint(&mut input)?)
@@ -747,8 +827,7 @@ impl Dictionary {
                     reason: "invalid UTF-8 in dictionary",
                 })?;
                 ensure!(
-                    !entry.is_empty()
-                        && (position > 0 || entry == &*self.index[block].first),
+                    !entry.is_empty() && (position > 0 || entry == &*index.index[block].first),
                     InvalidRunSnafu {
                         reason: "empty term or a block that disagrees with its index"
                     }
@@ -774,7 +853,7 @@ impl Dictionary {
                     let len = read_varint(&mut input)?;
                     let end = add(postings, len)?;
                     ensure!(
-                        file_id < self.file_count && len > 0 && end <= self.postings.end,
+                        file_id < index.file_count && len > 0 && end <= index.postings.end,
                         InvalidRunSnafu {
                             reason: "invalid posting list"
                         }
@@ -785,17 +864,25 @@ impl Dictionary {
                     });
                     postings = end;
                 }
-                let skip = match lower {
-                    Bound::Included(value) => entry < value,
-                    Bound::Excluded(value) => entry <= value,
+                let below = match lower {
+                    Bound::Included(value) => term.as_slice() < value,
+                    Bound::Excluded(value) => term.as_slice() <= value,
                     Bound::Unbounded => false,
                 };
-                if !skip && visit(entry, &listings).is_break() {
+                let above = match upper {
+                    Bound::Included(value) => term.as_slice() > value,
+                    Bound::Excluded(value) => term.as_slice() >= value,
+                    Bound::Unbounded => false,
+                };
+                if above {
+                    return Ok(());
+                }
+                if !below && visit(entry, &listings).is_break() {
                     return Ok(());
                 }
             }
-            let next = self.index.get(block + 1);
-            let next_start = next.map_or(self.postings.end, |next| next.postings_start);
+            let next = index.index.get(block + 1);
+            let next_start = next.map_or(index.postings.end, |next| next.postings_start);
             ensure!(
                 input.is_empty()
                     && postings == next_start
@@ -811,15 +898,18 @@ impl Dictionary {
 
 impl<'a> RunHeader<'a> {
     /// Decode the files and the dictionary index, and validate the section boundaries
-    /// against the object size. Dictionary blocks are validated as they are read.
+    /// against the object size. `bytes` starts at the start of the run and holds at least
+    /// [`RunHeader::index_end`] bytes. Dictionary blocks are validated as they are read.
     ///
     /// # Errors
     /// Returns an error for truncated or malformed headers and inconsistent section
     /// boundaries.
     pub fn decode(bytes: &'a [u8], object_size: u64) -> Result<Self> {
         let header_bytes = Header::byte_len(bytes, object_size)?;
-        let mut input = Input(bytes);
-        let mut input = Input(input.take(header_bytes)?);
+        let available = bytes
+            .len()
+            .min(usize::try_from(header_bytes).unwrap_or(usize::MAX));
+        let mut input = Input(&bytes[..available]);
         input.take(PREFIX_BYTES)?;
         let postings_bytes = input.varint()?;
         let postings = header_bytes..add(header_bytes, postings_bytes)?;
@@ -863,9 +953,7 @@ impl<'a> RunHeader<'a> {
         let mut index: Vec<DictionaryBlock> = Vec::new();
         for _ in 0..block_count {
             let first = input.string()?;
-            let offset = usize::try_from(input.varint()?)
-                .ok()
-                .context(SizeOverflowSnafu)?;
+            let offset = input.varint()?;
             let postings_start = add(postings.start, input.varint()?)?;
             ensure!(
                 !first.is_empty()
@@ -875,7 +963,7 @@ impl<'a> RunHeader<'a> {
                             && previous.postings_start < postings_start
                     })
                     && (index.is_empty() == (offset == 0 && postings_start == postings.start))
-                    && (offset as u64) < blocks_len
+                    && offset < blocks_len
                     && postings_start < postings.end,
                 InvalidRunSnafu {
                     reason: "invalid dictionary index"
@@ -887,23 +975,56 @@ impl<'a> RunHeader<'a> {
                 postings_start,
             });
         }
-        let blocks = input.take(blocks_len)?;
+        let index_end = (available - input.0.len()) as u64;
         ensure!(
-            input.0.is_empty() && (term_count > 0 || postings_bytes == 0),
+            add(index_end, blocks_len)? == header_bytes && (term_count > 0 || postings_bytes == 0),
             InvalidRunSnafu {
                 reason: "invalid header or postings size"
             }
         );
         Ok(Self {
-            dictionary: Dictionary {
-                blocks: blocks.into(),
+            dictionary: DictionaryIndex {
                 index,
                 term_count,
                 file_count: files.len() as u64,
+                blocks: index_end..header_bytes,
                 postings,
             },
             files,
         })
+    }
+
+    /// The end of the dictionary index, from the first bytes of a run, or `None` when
+    /// `bytes` is too short to tell. A reader that has this many bytes can decode the
+    /// header without its dictionary blocks.
+    ///
+    /// # Errors
+    /// Returns an error for an unsupported encoding or a malformed prefix.
+    pub fn index_end(bytes: &[u8], object_size: u64) -> Result<Option<u64>> {
+        let header_bytes = Header::byte_len(bytes, object_size)?;
+        let layout = || -> Result<u64> {
+            let mut input = Input(bytes);
+            input.take(PREFIX_BYTES)?;
+            input.varint()?;
+            for _ in 0..input.varint()? {
+                input.string()?;
+                input.varint()?;
+            }
+            input.varint()?;
+            input.varint()?;
+            let blocks_len = input.varint()?;
+            header_bytes
+                .checked_sub(blocks_len)
+                .context(InvalidRunSnafu {
+                    reason: "dictionary blocks larger than the header",
+                })
+        };
+        match layout() {
+            Ok(end) => Ok(Some(end)),
+            // Malformed or truncated: decide only once the whole header is here.
+            Err(error) if bytes.len() as u64 >= header_bytes => Err(error),
+            Err(_) => Ok(None),
+        }
     }
 }
 
@@ -938,8 +1059,20 @@ impl<'a> Header<'a> {
     /// section boundaries.
     pub fn decode(bytes: &'a [u8], object_size: u64) -> Result<Self> {
         let RunHeader { files, dictionary } = RunHeader::decode(bytes, object_size)?;
+        let section = dictionary.blocks_section();
+        let blocks = usize::try_from(section.start)
+            .ok()
+            .zip(usize::try_from(section.end).ok())
+            .and_then(|(start, end)| bytes.get(start..end))
+            .context(InvalidRunSnafu {
+                reason: "truncated header",
+            })?;
         let mut terms = Vec::new();
-        dictionary.for_each_from(Bound::Unbounded, |term, listings| {
+        let view = Dictionary {
+            index: &dictionary,
+            blocks: &ContiguousBlocks(blocks),
+        };
+        view.for_each_between(Bound::Unbounded, Bound::Unbounded, |term, listings| {
             terms.push(TermEntry {
                 term: term.to_owned(),
                 listings: listings.to_vec(),

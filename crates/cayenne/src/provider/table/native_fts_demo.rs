@@ -390,7 +390,9 @@ impl NativeTextQuery {
             // read, and once `limit` rows pass, the rest need not be read. The filters are
             // applied again above this scan.
             LocalTextQuery::Match => {
-                let mut hits = self.filter_hits(state, store, &live, hits, filters, limit).await?;
+                let mut hits = self
+                    .filter_hits(state, store, &live, hits, filters, limit)
+                    .await?;
                 if let Some(limit) = limit {
                     hits.truncate(limit);
                 }
@@ -475,7 +477,9 @@ impl NativeTextQuery {
         let table_schema = self.table.table_schema();
         let mut fields = Vec::new();
         for column in predicate.column_refs() {
-            fields.push(Arc::new(table_schema.field_with_name(&column.name)?.clone()));
+            fields.push(Arc::new(
+                table_schema.field_with_name(&column.name)?.clone(),
+            ));
         }
         fields.sort_by(|a, b| a.name().cmp(b.name()));
         fields.dedup_by(|a, b| a.name() == b.name());
@@ -568,28 +572,38 @@ impl NativeTextQuery {
         };
         // Builds one output batch from hydrated table columns (in `table_columns` order) and
         // the score of `range`.
-        let assemble = |columns: Vec<ArrayRef>, range: std::ops::Range<usize>| -> Result<RecordBatch> {
-            let mut columns = columns.into_iter();
-            let mut out = Vec::with_capacity(projection.len());
-            let len = range.len();
-            for &index in &projection {
-                if index < table_fields.len() {
-                    out.push(columns.next().ok_or_else(|| invalid("Native text hydration lost a column"))?);
-                } else {
-                    out.push(scores(range.clone()));
+        let assemble =
+            |columns: Vec<ArrayRef>, range: std::ops::Range<usize>| -> Result<RecordBatch> {
+                let mut columns = columns.into_iter();
+                let mut out = Vec::with_capacity(projection.len());
+                let len = range.len();
+                for &index in &projection {
+                    if index < table_fields.len() {
+                        out.push(
+                            columns
+                                .next()
+                                .ok_or_else(|| invalid("Native text hydration lost a column"))?,
+                        );
+                    } else {
+                        out.push(scores(range.clone()));
+                    }
                 }
-            }
-            Ok(RecordBatch::try_new_with_options(
-                Arc::clone(&output_schema),
-                out,
-                &RecordBatchOptions::new().with_row_count(Some(len)),
-            )?)
-        };
+                Ok(RecordBatch::try_new_with_options(
+                    Arc::clone(&output_schema),
+                    out,
+                    &RecordBatchOptions::new().with_row_count(Some(len)),
+                )?)
+            };
 
         if table_columns.is_empty() {
             return (0..hits.len())
                 .step_by(OUTPUT_BATCH_ROWS)
-                .map(|start| assemble(Vec::new(), start..(start + OUTPUT_BATCH_ROWS).min(hits.len())))
+                .map(|start| {
+                    assemble(
+                        Vec::new(),
+                        start..(start + OUTPUT_BATCH_ROWS).min(hits.len()),
+                    )
+                })
                 .collect();
         }
 
@@ -668,8 +682,10 @@ impl NativeTextQuery {
                     .step_by(OUTPUT_BATCH_ROWS)
                     .map(|start| {
                         let range = start..(start + OUTPUT_BATCH_ROWS).min(hits.len());
-                        let batch =
-                            arrow::compute::interleave_record_batch(&sources, &order[range.clone()])?;
+                        let batch = arrow::compute::interleave_record_batch(
+                            &sources,
+                            &order[range.clone()],
+                        )?;
                         assemble(batch.columns().to_vec(), range)
                     })
                     .collect()
@@ -782,12 +798,17 @@ impl TableProvider for NativeTextQuery {
     /// `text_match` applies a filter exactly when it reads only table columns and can be
     /// evaluated row by row (no subquery, no volatile function): [`Self::filter_hits`]
     /// evaluates it on the hit rows. `text_search` applies none: its hits are ranked first.
-    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> Result<Vec<TableProviderFilterPushDown>> {
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
         let schema = self.table.table_schema();
         Ok(filters
             .iter()
             .map(|filter| match self.query {
-                LocalTextQuery::Match if row_filter(filter, &schema) => TableProviderFilterPushDown::Exact,
+                LocalTextQuery::Match if row_filter(filter, &schema) => {
+                    TableProviderFilterPushDown::Exact
+                }
                 _ => TableProviderFilterPushDown::Unsupported,
             })
             .collect())
@@ -843,7 +864,11 @@ fn row_filter(filter: &Expr, schema: &Schema) -> bool {
             | Expr::WindowFunction(_) => false,
             _ => true,
         };
-        Ok(if row_only { TreeNodeRecursion::Continue } else { TreeNodeRecursion::Stop })
+        Ok(if row_only {
+            TreeNodeRecursion::Continue
+        } else {
+            TreeNodeRecursion::Stop
+        })
     });
     row_only
 }
@@ -858,12 +883,23 @@ async fn live_field_bytes(
     let mut counted = std::collections::HashSet::new();
     let mut sum = 0_u64;
     for run in runs {
-        let prefix = store.get_range(&run.path, 0..16).await.map_err(external)?;
-        let size = Header::byte_len(&prefix, run.size_bytes).map_err(external)?;
-        let bytes = store
-            .get_range(&run.path, 0..size)
+        // The files section is before the dictionary blocks: read up to the end of the
+        // dictionary index, not the whole header.
+        let mut bytes = store
+            .get_range(&run.path, 0..run.size_bytes.min(1 << 20))
             .await
             .map_err(external)?;
+        let end = match RunHeader::index_end(&bytes, run.size_bytes).map_err(external)? {
+            Some(end) => end,
+            None => Header::byte_len(&bytes, run.size_bytes).map_err(external)?,
+        };
+        if end > bytes.len() as u64 {
+            let rest = store
+                .get_range(&run.path, bytes.len() as u64..end)
+                .await
+                .map_err(external)?;
+            bytes = [bytes, rest].concat().into();
+        }
         let header = RunHeader::decode(&bytes, run.size_bytes).map_err(external)?;
         for file in header.files {
             let Some(live) = files.get(file.name) else {

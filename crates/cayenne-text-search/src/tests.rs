@@ -289,37 +289,107 @@ fn dictionary_lookups_cross_block_boundaries() {
         rows: &rows,
     }])
     .expect("encode run");
-    let header = crate::RunHeader::decode(&run.bytes, run.bytes.len() as u64).expect("decode");
-    let dictionary = &header.dictionary;
-    assert_eq!(dictionary.len(), 100);
-    let mut previous_end = dictionary.postings().start;
+    let size = run.bytes.len() as u64;
+    let header = crate::RunHeader::decode(&run.bytes, size).expect("decode");
+    let index = &header.dictionary;
+    assert_eq!(index.len(), 100);
+    assert_eq!(index.block_count(), 4);
+    // The index ends where the blocks start, and can be found from a short prefix.
+    let index_end = crate::RunHeader::index_end(&run.bytes, size)
+        .expect("index end")
+        .expect("whole run is enough");
+    assert_eq!(index_end, index.blocks_section().start);
+    assert_eq!(
+        crate::RunHeader::index_end(&run.bytes[..20], size).expect("short prefix"),
+        None
+    );
+    // Decoding needs only the bytes up to the end of the index.
+    let short = &run.bytes[..usize::try_from(index_end).expect("fits")];
+    assert_eq!(
+        crate::RunHeader::decode(short, size)
+            .expect("decode without blocks")
+            .dictionary
+            .blocks_section(),
+        index.blocks_section()
+    );
+    let section = index.blocks_section();
+    let all_blocks = crate::ContiguousBlocks(
+        &run.bytes[usize::try_from(section.start).expect("fits")
+            ..usize::try_from(section.end).expect("fits")],
+    );
+    let dictionary = crate::Dictionary {
+        index,
+        blocks: &all_blocks,
+    };
+    let mut previous_end = index.postings().start;
     for word in &words {
         let lists = dictionary.get(word).expect("lookup").expect("term present");
         assert_eq!(lists.len(), 1);
         assert_eq!(lists[0].bytes.start, previous_end, "{word}");
         previous_end = lists[0].bytes.end;
     }
-    assert_eq!(previous_end, dictionary.postings().end);
+    assert_eq!(previous_end, index.postings().end);
     for missing in ["a", "t", "t0315", "t099a", "u"] {
         assert_eq!(dictionary.get(missing).expect("lookup"), None, "{missing}");
     }
-    // A scan from inside block 1 crosses into blocks 2 and 3.
+    // A scan from inside block 1 to inside block 2 needs only those blocks.
+    let lower = std::ops::Bound::Excluded("t040".as_bytes());
+    let upper = std::ops::Bound::Included("t070".as_bytes());
+    assert_eq!(index.blocks_between(lower, upper), 1..3);
     let mut seen = Vec::new();
     dictionary
-        .for_each_from(std::ops::Bound::Excluded("t040"), |term, _| {
+        .for_each_between(lower, upper, |term, _| {
             seen.push(term.to_owned());
-            if term == "t070" {
-                std::ops::ControlFlow::Break(())
-            } else {
-                std::ops::ControlFlow::Continue(())
-            }
+            std::ops::ControlFlow::Continue(())
         })
         .expect("scan");
     assert_eq!(seen, words[41..=70]);
+
+    // With only some blocks loaded, a lookup reads its own block and nothing else.
+    struct Only<'a>(usize, &'a crate::ContiguousBlocks<'a>);
+    impl crate::DictionaryBlocks for Only<'_> {
+        fn block(&self, index: &crate::DictionaryIndex, block: usize) -> Option<&[u8]> {
+            (block == self.0)
+                .then(|| self.1.block(index, block))
+                .flatten()
+        }
+    }
+    for (word, block) in [
+        ("t000", 0),
+        ("t031", 0),
+        ("t032", 1),
+        ("t063", 1),
+        ("t099", 3),
+    ] {
+        let term = std::ops::Bound::Included(word.as_bytes());
+        assert_eq!(index.blocks_between(term, term), block..block + 1, "{word}");
+        let only = Only(block, &all_blocks);
+        let sparse = crate::Dictionary {
+            index,
+            blocks: &only,
+        };
+        assert!(sparse.get(word).expect("lookup").is_some(), "{word}");
+    }
+    // A term between the last term of block 0 and the first of block 1 needs block 0 only.
+    let gap = std::ops::Bound::Included("t031a".as_bytes());
+    assert_eq!(index.blocks_between(gap, gap), 0..1);
+    let only = Only(0, &all_blocks);
+    let sparse = crate::Dictionary {
+        index,
+        blocks: &only,
+    };
+    assert_eq!(sparse.get("t031a").expect("lookup"), None);
+    assert!(matches!(
+        sparse.get("t050"),
+        Err(crate::Error::BlockNotLoaded { block: 1 })
+    ));
     // The eager decode lists every term, in order.
     let all = Header::decode(&run.bytes, run.bytes.len() as u64).expect("decode all");
     assert_eq!(
-        all.terms.iter().map(|entry| entry.term.as_str()).collect::<Vec<_>>(),
+        all.terms
+            .iter()
+            .map(|entry| entry.term.as_str())
+            .collect::<Vec<_>>(),
         words
     );
 }

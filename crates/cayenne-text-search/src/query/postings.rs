@@ -21,20 +21,20 @@ limitations under the License.
 use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
-use std::ops::Range;
+use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use object_store::ObjectStore;
 use snafu::{OptionExt, ResultExt, ensure};
 
-use super::headers::{HeaderCache, RunIndex, read_index};
+use super::headers::{HeaderCache, LoadedBlocks, RunIndex, read_blocks, read_index};
 use super::plan::Plan;
 use super::{
     FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, READ_CONCURRENCY, Result,
     RunObject, Snapshot, invalid_payload, read_ranges,
 };
-use crate::{PostingList, read_varint};
+use crate::{Dictionary, PostingList, read_varint};
 
 struct Posting {
     row: u64,
@@ -249,9 +249,32 @@ pub(super) async fn read_postings<'a>(
         }
     );
 
+    // The dictionary blocks each run needs for the plan's terms and expansions.
+    let mut blocks: Vec<LoadedBlocks> = Vec::with_capacity(headers.len());
+    for chunk in headers.chunks(READ_CONCURRENCY) {
+        let reads = chunk.iter().map(|(run_id, header, _)| {
+            let mut needed = BTreeSet::new();
+            for term in &plan.terms {
+                let term = Bound::Included(term.as_bytes());
+                needed.extend(header.dictionary.blocks_between(term, term));
+            }
+            for expansion in &plan.expansions {
+                for range in expansion.pattern.blocks(&header.dictionary) {
+                    needed.extend(range);
+                }
+            }
+            read_blocks(store, &runs[*run_id], &header.dictionary, needed, cache)
+        });
+        blocks.extend(futures::future::try_join_all(reads).await?);
+    }
+
     if !plan.expansions.is_empty() {
         let mut selected = vec![BTreeSet::new(); plan.expansions.len()];
-        for (_, header, file_ids) in &headers {
+        for ((_, header, file_ids), blocks) in headers.iter().zip(&blocks) {
+            let dictionary = Dictionary {
+                index: &header.dictionary,
+                blocks,
+            };
             // Count only terms that occur in a file this run owns.
             let owned_term = |listings: &[PostingList]| {
                 listings
@@ -263,7 +286,7 @@ pub(super) async fn read_postings<'a>(
                 terms.extend(
                     expansion
                         .pattern
-                        .select_from(&header.dictionary, owned_term, expansion.pattern.limit())
+                        .select_from(&dictionary, owned_term, expansion.pattern.limit())
                         .context(FormatSnafu)?,
                 );
             }
@@ -273,11 +296,15 @@ pub(super) async fn read_postings<'a>(
 
     // The posting ranges of every owned file: (run, file, visibility, [(term, range)]).
     let mut requests = Vec::new();
-    for (run_id, header, file_ids) in &headers {
+    for ((run_id, header, file_ids), blocks) in headers.iter().zip(&blocks) {
+        let dictionary = Dictionary {
+            index: &header.dictionary,
+            blocks,
+        };
         let terms = plan
             .terms
             .iter()
-            .map(|term| header.dictionary.get(term))
+            .map(|term| dictionary.get(term))
             .collect::<std::result::Result<Vec<_>, _>>()
             .context(FormatSnafu)?;
         for &id in file_ids {

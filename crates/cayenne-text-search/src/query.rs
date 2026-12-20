@@ -318,7 +318,7 @@ async fn read_range(store: &dyn ObjectStore, path: &Path, range: Range<u64>) -> 
         .await
         .with_context(|_| ReadSnafu { path: path.clone() })?;
     if bytes.len() as u64 != expected {
-        return Err(invalid_payload("short range read"));
+        return Err(short_read(path));
     }
     Ok(bytes)
 }
@@ -341,9 +341,21 @@ async fn read_ranges(
             .zip(ranges)
             .any(|(bytes, range)| bytes.len() as u64 != range.end - range.start)
     {
-        return Err(invalid_payload("short range read"));
+        return Err(short_read(path));
     }
     Ok(result)
+}
+
+/// A range read that returned fewer bytes than asked: the object is shorter than the size
+/// its record gives, so it is reported as a read failure of that object.
+fn short_read(path: &Path) -> Error {
+    Error::Read {
+        path: path.clone(),
+        source: object_store::Error::Generic {
+            store: "cayenne-text-search",
+            source: "the object is shorter than its recorded size".into(),
+        },
+    }
 }
 
 fn invalid_payload(reason: &'static str) -> Error {
