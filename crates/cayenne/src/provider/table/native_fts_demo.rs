@@ -291,6 +291,7 @@ impl NativeTextQuery {
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
+        limit: Option<usize>,
     ) -> Result<Vec<RecordBatch>> {
         let table = &self.table;
         let catalog = table
@@ -386,8 +387,17 @@ impl NativeTextQuery {
         );
         let hits = match self.query {
             // Unordered and unscored: rows that fail a filter can go before any other column is
-            // read. DataFusion applies the filters again above this scan.
-            LocalTextQuery::Match => self.filter_hits(state, store, &live, hits, filters).await?,
+            // read, and once `limit` rows pass, the rest need not be read. The filters are
+            // applied again above this scan.
+            LocalTextQuery::Match => match self.filter_hits(state, store, &live, hits, filters, limit).await? {
+                FilteredHits::Exact(mut hits) => {
+                    if let Some(limit) = limit {
+                        hits.truncate(limit);
+                    }
+                    hits
+                }
+                FilteredHits::Unfiltered(hits) => hits,
+            },
             LocalTextQuery::Search { .. } => hits,
         };
         let batches = self.hydrate(store, &live, &hits, projection).await?;
@@ -443,7 +453,8 @@ impl NativeTextQuery {
     }
 
     /// The hits whose rows pass `filters`, evaluated on only the columns the filters name,
-    /// read for the hit rows. Keeps every hit when the filters cannot be evaluated here.
+    /// read for the hit rows. With a `limit`, stops reading files once at least `limit` hits
+    /// pass. Keeps every hit when the filters cannot be evaluated here.
     async fn filter_hits(
         &self,
         state: &dyn Session,
@@ -451,20 +462,21 @@ impl NativeTextQuery {
         live: &BTreeMap<String, LiveFile>,
         hits: Vec<(String, u64, Option<f32>)>,
         filters: &[Expr],
-    ) -> Result<Vec<(String, u64, Option<f32>)>> {
+        limit: Option<usize>,
+    ) -> Result<FilteredHits> {
         let Some(predicate) = datafusion::logical_expr::utils::conjunction(filters.iter().cloned())
         else {
-            return Ok(hits);
+            return Ok(FilteredHits::Exact(hits));
         };
         if hits.is_empty() {
-            return Ok(hits);
+            return Ok(FilteredHits::Exact(hits));
         }
         let table_schema = self.table.table_schema();
         let mut fields = Vec::new();
         for column in predicate.column_refs() {
             match table_schema.field_with_name(&column.name) {
                 Ok(field) => fields.push(Arc::new(field.clone())),
-                Err(_) => return Ok(hits),
+                Err(_) => return Ok(FilteredHits::Unfiltered(hits)),
             }
         }
         fields.sort_by(|a, b| a.name().cmp(b.name()));
@@ -473,10 +485,10 @@ impl NativeTextQuery {
         let filter_schema = Arc::new(Schema::new(fields.clone()));
         let Ok(df_schema) = datafusion::common::DFSchema::try_from(filter_schema.as_ref().clone())
         else {
-            return Ok(hits);
+            return Ok(FilteredHits::Unfiltered(hits));
         };
         let Ok(physical) = state.create_physical_expr(predicate, &df_schema) else {
-            return Ok(hits);
+            return Ok(FilteredHits::Unfiltered(hits));
         };
 
         // Hits are in file and row order: one read per file, of the filter columns only.
@@ -496,7 +508,7 @@ impl NativeTextQuery {
                 .clone();
             reads.push((name, location, rows));
         }
-        let kept: Vec<Vec<(String, u64, Option<f32>)>> = futures::stream::iter(reads)
+        let mut files = futures::stream::iter(reads)
             .map(|(name, location, rows)| {
                 let table = Arc::clone(&self.table);
                 let store = Arc::clone(store);
@@ -522,10 +534,15 @@ impl NativeTextQuery {
                     )
                 }
             })
-            .buffered(HYDRATE_CONCURRENCY)
-            .try_collect()
-            .await?;
-        Ok(kept.into_iter().flatten().collect())
+            .buffered(HYDRATE_CONCURRENCY);
+        let mut kept = Vec::new();
+        while let Some(file) = files.try_next().await? {
+            kept.extend::<Vec<_>>(file);
+            if limit.is_some_and(|limit| kept.len() >= limit) {
+                break;
+            }
+        }
+        Ok(FilteredHits::Exact(kept))
     }
 
     /// The output rows for `hits`, in `hits` order, with `projection` of [`Self::schema`].
@@ -668,6 +685,14 @@ impl NativeTextQuery {
     }
 }
 
+/// `text_match` hits after [`NativeTextQuery::filter_hits`].
+enum FilteredHits {
+    /// Exactly the hits whose rows pass the filters.
+    Exact(Vec<(String, u64, Option<f32>)>),
+    /// The filters could not be evaluated here; every hit is kept.
+    Unfiltered(Vec<(String, u64, Option<f32>)>),
+}
+
 /// How key tombstones apply to one snapshot's rows: whether a later insert
 /// of the key keeps the row, and the sequence a delete must be newer than.
 type KeyRule = (InsertRecordHandling, Option<i64>);
@@ -770,7 +795,7 @@ impl TableProvider for NativeTextQuery {
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
-        _limit: Option<usize>,
+        limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let projected = match projection {
             Some(projection) => Arc::new(self.schema.project(projection)?),
@@ -779,7 +804,7 @@ impl TableProvider for NativeTextQuery {
         // `text_match` rows are unordered: spread them over the session's partitions, so the
         // plan above the scan (for example a GROUP BY) runs in parallel. `text_search` keeps
         // its score order in one partition.
-        let batches = self.batches(state, projection, filters).await?;
+        let batches = self.batches(state, projection, filters, limit).await?;
         let partitions = match self.query {
             LocalTextQuery::Match => state
                 .config()
