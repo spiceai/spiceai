@@ -190,8 +190,14 @@ jobs:
   # One build job per platform rather than one matrix job: a job that `needs` a matrix
   # job waits for every leg of it, so a test that runs on one platform would wait for the
   # other platform's build as well. Tests that run only on Linux (spicescript among them)
-  # need `build_linux`, tests that run only on macOS need `build_macos`, and tests whose
-  # matrix covers both platforms need both.
+  # need `build_linux` and `build_linux_cli`, tests that run only on macOS need
+  # `build_macos`, and tests whose matrix covers both platforms need all three.
+  #
+  # On Linux the spice CLI is built in its own job, beside spiced rather than after it:
+  # its dependencies compile with features of their own, which took 4-5 minutes after
+  # spiced finished, and every Linux test job waited for them. The two jobs upload
+  # `build_linux_x86_64` (spiced) and `build_linux_x86_64_cli` (spice); a test job
+  # downloads both with the pattern `build_linux_x86_64*`.
   build_linux:
     name: Build Linux x64 binaries
     runs-on: spiceai-dev-runners
@@ -277,7 +283,8 @@ jobs:
         uses: $/.github/actions/build-spiced
         with:
           features: ${{ env.E2E_SPICED_FEATURES }}
-          build_cli: 'true'
+          # Built in `build_linux_cli`, beside this job (see above).
+          build_cli: 'false'
           upload_artifact: 'true'
           artifact_name: build_linux_x86_64
           # This run's test jobs use the binaries, and so does trunk_tests.yml,
@@ -286,16 +293,25 @@ jobs:
           # late run; at the repository's 30-day default each run kept its two
           # builds (~600 MiB) stored for a month.
           artifact_retention_days: '3'
+          # Every Linux test job waits for this upload. At the default level 6,
+          # spiced and the CLI (1.2 GB, 362 MB zipped) uploaded at a steady 9 MB/s
+          # for 40 s, while the test jobs download it at 36 MB/s: the upload
+          # compresses on one thread, and level 1 compresses faster for a larger
+          # archive.
+          artifact_compression_level: '1'
 
-      # The repository's `make install`, `make install-cli` and `make install-spiced`
-      # targets (CONTRIBUTING.md), run on the binaries just built. Each is the same cargo
-      # command as the build above, with the same features, profile and target directory,
-      # so cargo has nothing to compile; a `Compiling` line means the two invocations have
-      # drifted apart and this step would be paying for a second build, so it fails
-      # instead. `HOME` points at a directory of this job's own, so the install does not
-      # replace the `~/.spice/bin` that other runner instances on a shared host use;
-      # `CARGO_HOME` and `RUSTUP_HOME` are pinned first, since they default to `HOME`.
-      - name: Check the make install targets
+      # The repository's `make install-spiced` target (CONTRIBUTING.md), run on the
+      # binary just built. It is the same cargo command as the build above, with the same
+      # features, profile and target directory, so cargo has nothing to compile; a
+      # `Compiling` line means the two invocations have drifted apart and this step would
+      # be paying for a second build, so it fails instead. `HOME` points at a directory of
+      # this job's own, so the install does not replace the `~/.spice/bin` that other
+      # runner instances on a shared host use; `CARGO_HOME` and `RUSTUP_HOME` are pinned
+      # first, since they default to `HOME`. `build_linux_cli` checks `make install-cli`
+      # the same way. `make install`, which builds both, and the check that the installed
+      # CLI runs the installed spiced, run in `build_macos`, which builds both; on Linux
+      # every test job that runs `spice run` starts the spiced beside the CLI.
+      - name: Check the make install-spiced target
         timeout-minutes: 10
         env:
           CARGO_TARGET_DIR: ${{ steps.build.outputs.target_dir }}
@@ -310,26 +326,86 @@ jobs:
           rm -rf "$HOME"
           mkdir -p "$HOME"
           log="${RUNNER_TEMP}/make-install.log"
-          : > "$log"
-          for target in install install-cli install-spiced; do
-            echo "::group::make $target"
-            make "$target" SPICED_NON_DEFAULT_FEATURES="$E2E_SPICED_FEATURES" 2>&1 | tee -a "$log"
-            echo "::endgroup::"
-          done
+          make install-spiced SPICED_NON_DEFAULT_FEATURES="$E2E_SPICED_FEATURES" 2>&1 | tee "$log"
           if grep -E '^[[:space:]]*Compiling ' "$log"; then
-            echo "::error::make install recompiled the crates above, so its cargo invocation no longer matches the build-spiced action's (features, profile, target directory or environment). Make them match again; otherwise every merge group builds spiced twice."
+            echo "::error::make install-spiced recompiled the crates above, so its cargo invocation no longer matches the build-spiced action's (features, profile, target directory or environment). Make them match again; otherwise every merge group builds spiced twice."
             exit 1
           fi
-          bin="$HOME/.spice/bin"
-          "$bin/spiced" --version
-          "$bin/spice" version --output json | tee "${RUNNER_TEMP}/spice-version.json"
-          python3 - "$bin/spiced" "${RUNNER_TEMP}/spice-version.json" <<'PY'
-          import json, sys
-          want, path = sys.argv[1], sys.argv[2]
-          got = json.load(open(path))
-          if got.get("runtime_path") != want or not got.get("runtime"):
-              sys.exit(f"::error::the installed spice CLI did not find and run the installed spiced at {want}: {got}")
-          PY
+          "$HOME/.spice/bin/spiced" --version
+
+  # The spice CLI for the Linux test jobs, built beside `build_linux` (see the note
+  # above it). Its own rust-cache entry, saved by trunk pushes like the spiced one, holds
+  # the dependencies the CLI compiles with its own features. No `permissions:` block, so
+  # no OIDC token: this job runs every dependency's build script too.
+  build_linux_cli:
+    name: Build Linux x64 CLI binaries
+    runs-on: spiceai-dev-runners
+    environment: ci
+    needs: check_changes
+    if: ${{ needs.check_changes.outputs.relevant_changes == 'true' }}
+    # It stays off the critical path while it finishes before `build_linux`, which
+    # takes 45 minutes or more. The bounds are `build_linux`'s: this job runs beside it,
+    # so they add no time a wedge could hold the queue, and a tighter one could fail a
+    # merge group whose CLI build is cold and contended while spiced still finishes. A
+    # trunk push gets the longer bound for the reason `build_linux` gives: it is the only
+    # run that saves this job's rust-cache entry, and only when it finishes.
+    timeout-minutes: ${{ github.ref == 'refs/heads/trunk' && 260 || 200 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 1
+
+      - name: Set REL_VERSION from version.txt
+        run: python3 ./.github/scripts/get_release_version.py
+
+      - name: Set up Rust
+        uses: $/.github/actions/setup-rust
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: build-cli
+          save-if: ${{ github.ref == 'refs/heads/trunk' }}
+
+      - name: Set up make
+        uses: $/.github/actions/setup-make
+
+      - name: Set up cc
+        uses: $/.github/actions/setup-cc
+
+      - name: Install Protoc
+        uses: $/.github/actions/install-protoc
+
+      # The repository's `make install-cli` target (CONTRIBUTING.md), which is the build:
+      # `build-cli` is the same cargo command the build-spiced action runs for the CLI.
+      # `HOME` points at a directory of this job's own, as in `build_linux`.
+      - name: Build the spice CLI with make install-cli
+        id: build
+        timeout-minutes: ${{ github.ref == 'refs/heads/trunk' && 210 || 150 }}
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          CARGO_INCREMENTAL: 0
+          CARGO_NET_GIT_FETCH_WITH_CLI: true
+        run: |
+          set -euo pipefail
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME="${RUNNER_TEMP:?}/make-install-home"
+          rm -rf "$HOME"
+          mkdir -p "$HOME"
+          make install-cli
+          mkdir -p "$RUNNER_TEMP/cli"
+          cp "$HOME/.spice/bin/spice" "$RUNNER_TEMP/cli/spice"
+          "$RUNNER_TEMP/cli/spice" version
+
+      - name: Upload the spice CLI
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build_linux_x86_64_cli
+          path: ${{ runner.temp }}/cli/spice
+          if-no-files-found: error
+          # As `build_linux_x86_64`, which trunk_tests.yml reads with it.
+          retention-days: 3
 
   build_macos:
     name: Build macOS aarch64 (Apple Silicon) binaries
@@ -638,6 +714,7 @@ jobs:
     runs-on: ${{ matrix.target.runner }}
     needs:
       - build_linux
+      - build_linux_cli
       - setup-model-matrix
       - check_changes
     if: ${{ needs.setup-model-matrix.outputs.matrix != '[]' && needs.check_changes.outputs.merge_queue_passed != 'true' }}
@@ -669,7 +746,8 @@ jobs:
       - name: download artifacts - build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}
+          pattern: build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}*
+          merge-multiple: true
           path: ./build
 
       - name: Install spice
@@ -1050,6 +1128,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
     needs:
       - build_linux
+      - build_linux_cli
       - build_macos
       - setup-matrix
     timeout-minutes: 5
@@ -1064,7 +1143,8 @@ jobs:
       - name: download artifacts - build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}
+          pattern: build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}*
+          merge-multiple: true
           path: ./build
 
       - name: Install spice
@@ -1134,6 +1214,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
     needs:
       - build_linux
+      - build_linux_cli
       - build_macos
       - setup-matrix
     timeout-minutes: 5
@@ -1148,7 +1229,8 @@ jobs:
       - name: download artifacts - build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}
+          pattern: build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}*
+          merge-multiple: true
           path: ./build
 
       - name: Install spice
@@ -1246,6 +1328,7 @@ jobs:
       id-token: write  # RustFS credentials
     needs:
       - build_linux
+      - build_linux_cli
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1253,7 +1336,8 @@ jobs:
       - name: download artifacts - build_linux_x86_64
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: build_linux_x86_64
+          pattern: build_linux_x86_64*
+          merge-multiple: true
           path: ./build
 
       - name: Install spice
@@ -1326,6 +1410,7 @@ jobs:
     runs-on: ${{ matrix.target.runner }}
     needs:
       - build_linux
+      - build_linux_cli
       - setup-matrix
       - check_changes
     if: ${{ needs.check_changes.outputs.merge_queue_passed != 'true' }}
@@ -1360,7 +1445,8 @@ jobs:
       - name: download artifacts - build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}
+          pattern: build_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}*
+          merge-multiple: true
           path: ./build
 
       - name: Install spice
@@ -1468,9 +1554,15 @@ jobs:
   # spice CLI, plus every script this run adds or changes. Every script, the
   # known-failing ledger, the older DuckDB releases and the live providers run
   # after merge, on trunk, in trunk_tests.yml.
+  #
+  # The script shards are the last jobs of a merge-queue run to finish: every
+  # other job ends within minutes of the builds, so the shards' length is the
+  # time this workflow adds after spiced is built. They start as soon as both
+  # Linux builds have uploaded their binaries, and spicescript itself is built
+  # beside them in `build_spicescript`.
   test_spicescript:
     name: ${{ matrix.name }}
-    needs: [build_linux, build_spicescript]
+    needs: [build_linux, build_linux_cli, build_spicescript]
     runs-on: spiceai-dev-runners
     environment: ci
     permissions:
@@ -1483,14 +1575,20 @@ jobs:
         include:
           # Scripts without `tags: [long]`: any failure fails the job. Each
           # shard runs its share of them (--partition), balanced by their
-          # recorded durations.
-          - { name: 'spicescript: scripts (1/2)', partition: 1/2 }
-          - { name: 'spicescript: scripts (2/2)', partition: 2/2 }
+          # recorded durations. Each holds about 27 minutes of recorded
+          # script time; the longest script takes about 6.
+          - { name: 'spicescript: scripts (1/4)', partition: 1/4 }
+          - { name: 'spicescript: scripts (2/4)', partition: 2/4 }
+          - { name: 'spicescript: scripts (3/4)', partition: 3/4 }
+          - { name: 'spicescript: scripts (4/4)', partition: 4/4 }
           # The `long` and known-failing scripts this run adds or changes (the
           # others already run in the shards above): a new regression script
           # runs before it merges, and a fix whose known-failing script now
           # passes learns it here rather than from the next trunk tests run.
-          - { name: 'spicescript: changed scripts', changed: true }
+          # It also checks that the harness rejects incorrect answers. This job
+          # is short, so the check stays off the script shards, whose balance
+          # counts only the scripts' recorded durations.
+          - { name: 'spicescript: changed scripts and harness checks', changed: true }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1560,15 +1658,15 @@ jobs:
             echo "known=$known"
           } >> "$GITHUB_OUTPUT"
 
+      # spiced from `build_linux`, the spice CLI from `build_linux_cli`.
       - name: download artifacts - build_linux_x86_64
-        if: ${{ !matrix.changed || steps.changed.outputs.passing != '' || steps.changed.outputs.known != '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: build_linux_x86_64
+          pattern: build_linux_x86_64*
+          merge-multiple: true
           path: ./build
 
       - name: Install spice
-        if: ${{ !matrix.changed || steps.changed.outputs.passing != '' || steps.changed.outputs.known != '' }}
         uses: $/.github/actions/install-spice
         with:
           build-path: ./build
@@ -1576,7 +1674,6 @@ jobs:
 
       - name: Set up spicescript
         id: spicescript
-        if: ${{ !matrix.changed || steps.changed.outputs.passing != '' || steps.changed.outputs.known != '' }}
         uses: $/.github/actions/setup-spicescript
         with:
           minio-endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
@@ -1585,7 +1682,7 @@ jobs:
           hf-token: ${{ secrets.SPICE_SECRET_HF_TOKEN }}
 
       - name: Check harness rejects incorrect answers
-        if: ${{ matrix.partition == '1/2' }}
+        if: ${{ matrix.changed }}
         run: |
           python3 test/spicescript/check_harness.py \
             --runner "${{ steps.spicescript.outputs.path }}" script \
@@ -1687,6 +1784,7 @@ jobs:
       - check_changes
       - setup-matrix
       - build_linux
+      - build_linux_cli
       - build_macos
       - setup-model-matrix
       - test-bigquery
