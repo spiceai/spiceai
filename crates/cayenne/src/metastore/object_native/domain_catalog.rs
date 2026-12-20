@@ -1915,7 +1915,7 @@ impl Domain {
         inner.ensure_accepting()?;
         Ok((
             inner.blobs(),
-            inner.reader.table_dir(table_id),
+            inner.reader.blob_dir(table_id),
             inner.config.log.spill_above_bytes,
         ))
     }

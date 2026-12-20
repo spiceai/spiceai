@@ -1596,9 +1596,14 @@ and that the store dates older than the age floor is retired by a commit. An
 upload made before the writer takes the state (table statistics, so a commit
 never waits for one) is held in the process from before its upload until its
 commit returns, and counts as named whatever its age. A dropped dataset's
-blobs go with its folder. A table whose data path is not in the store has no
-directory there; its blobs are named by their BLAKE3 digest under the log's
-`objects/blobs/`, as an earlier build named every blob, and are not reclaimed.
+blobs go with its folder. A table whose data path is not a dataset folder's data
+in the location (`holds_data_at`) has no directory in the location's store,
+even when the path is a URL: a key derived from a path in another bucket or
+directory would put the blob outside every dataset folder, where no sweep and
+no drop reaches it, or, in a local location's store, at a path from the
+filesystem root. Its blobs are named by their BLAKE3 digest under its log's
+`objects/blobs/`, as an earlier build named every blob. They are not reclaimed
+while the dataset lives, and go with the log's folder when it is dropped.
 
 A reader reads a blob lazily, on first use, from the state it holds: a replica
 or a query whose state is older than T can find a replaced blob deleted, as it
@@ -2018,7 +2023,7 @@ Model: `window-storage*`.
     records/<commit>-<attempt>             # a record's payload above the spill bound
     checkpoints/<commit>                   # the state at that commit, as pages listed in order, plus attempt evidence
     pages/<commit>-<blake3>                # a checkpoint page, named by the checkpoint that wrote it
-    objects/blobs/<blake3>                 # blobs of a table whose data path is not in the store, by content hash
+    objects/blobs/<blake3>                 # blobs of a table whose data path is not in the location, by content hash
     leases/writer.json                     # the dataset's writer lease, and its -request.json
     consumer.json                          # the change-source consumer the log is written with
     dropped                                # written when the dataset is dropped; its time starts the drop's retention
