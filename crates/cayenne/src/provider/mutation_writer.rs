@@ -1811,6 +1811,27 @@ impl<'a> AppendMutationWriter<'a> {
         rows: u64,
         on_conflict_deletions: super::on_conflict::OnConflictDeletions,
     ) -> Result<()> {
+        // A refused index upload must precede any durable conflict deletion.
+        let files = self.table.uncommitted_files().files(new_snapshot_id);
+        let staged = async {
+            let full_text_run = self
+                .table
+                .stage_full_text_run(new_snapshot_id, new_snapshot_id, &files)
+                .await?;
+            let lookup_runs = self
+                .table
+                .stage_lookup_runs(new_snapshot_id, &files)
+                .await?;
+            Ok((full_text_run, lookup_runs))
+        };
+        let (full_text_run, lookup_runs) = match staged.await {
+            Ok(runs) => runs,
+            Err(error) => {
+                self.table.uncommitted_files().forget(new_snapshot_id);
+                return Err(error);
+            }
+        };
+
         // Acquiring the visibility lock + listing fence serializes this table's
         // commits; under concurrent upserts `publish_lock_wait` is the contention
         // signal (commits queueing). Split it out so it is not hidden inside the
@@ -1858,7 +1879,12 @@ impl<'a> AppendMutationWriter<'a> {
 
         // Durably record the new snapshot's sequence before making it visible.
         self.table
-            .record_written_snapshot_sequence(new_snapshot_id, new_sequence)
+            .record_written_snapshot_sequence(
+                new_snapshot_id,
+                new_sequence,
+                full_text_run.as_ref(),
+                &lookup_runs,
+            )
             .await?;
         record_cayenne_write_phase(self.table.table_name(), "publish_seq", seq_start);
         // Atomically publish the deletion-cache update and the protected snapshot

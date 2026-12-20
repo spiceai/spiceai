@@ -1887,6 +1887,7 @@ impl CayenneTableProvider {
                 None,
                 WritePolicy {
                     fan_out: EncodeFanOut::PerCaller,
+                    lookup_runs: super::delta_encoding::LookupRunCommit::AfterData,
                     sort_input_bytes,
                     ..WritePolicy::DELTA
                 },
@@ -3024,13 +3025,13 @@ impl CayenneTableProvider {
         );
         // The rows of a batch of files are not fed to the maintained
         // aggregates, so a record that holds one leaves them stale.
-        let added_files = published
+        let published_files = published
             .iter()
             .any(|(_, batch, _)| batch.rows > 0 && batch.inline.is_none());
         if publish_locks.is_none() {
             publish_locks = Some(self.staged_publish_locks().await);
         }
-        if added_files {
+        if published_files {
             self.publish_current_snapshot_files_changed_under_held_fence();
             self.mark_maintained_aggregates_stale();
         }
@@ -3041,7 +3042,7 @@ impl CayenneTableProvider {
             .filter_map(|(_, batch, _)| batch.inline.as_mut()?.recorded.take())
             .collect();
         let inline_published = self
-            .publish_inline_appends_under_held_fence(appended, !added_files)
+            .publish_inline_appends_under_held_fence(appended, !published_files)
             .await;
         inline_publish.disarm();
         // As an inline append does: the feed may wait for the applier, so it
@@ -3062,6 +3063,10 @@ impl CayenneTableProvider {
                 );
             }
             recorded.committed.push((reply, batch.id, batch.rows));
+        }
+        if published_files {
+            // A sync that finished while these files were held passed over their runs.
+            self.schedule_lookup_index_persistence();
         }
         if retention {
             self.clear_cached_pk_keyset();

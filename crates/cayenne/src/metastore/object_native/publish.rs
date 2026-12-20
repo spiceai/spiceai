@@ -166,6 +166,54 @@ pub(super) fn full_text_run_action(
     })))
 }
 
+pub(super) fn add_lookup_run_actions(
+    batch: &mut Vec<Action>,
+    table: &str,
+    files: &[crate::metadata::SnapshotFile],
+    runs: &[crate::metadata::IndexRunRecord],
+) -> CatalogResult<()> {
+    for run in runs {
+        if files.is_empty()
+            || run.table_id != table
+            || crate::full_text_index::owns_index_key(&run.index_key)
+        {
+            return Err(invalid(format!(
+                "lookup-index run requires data files of table '{table}'"
+            )));
+        }
+        batch.push(Action::new(Kind::AddIndexRun(proto::IndexRun {
+            table_id: run.table_id.clone(),
+            index_key: run.index_key.clone(),
+            run_name: run.run_name.clone(),
+            rows: run.row_count,
+            size: run.size_bytes,
+        })));
+    }
+    Ok(())
+}
+
+pub(super) fn add_manifest_actions(
+    batch: &mut Vec<Action>,
+    table: &str,
+    snapshot: &str,
+    manifest: crate::catalog::SnapshotManifest<'_>,
+    upsert: bool,
+) -> CatalogResult<()> {
+    batch.push(snapshot_manifest_action(
+        table,
+        snapshot,
+        manifest.files,
+        upsert,
+    )?);
+    if let Some(run) = manifest.full_text_run {
+        if manifest.files.is_empty() {
+            return Err(invalid("full-text run requires data files".to_owned()));
+        }
+        batch.push(full_text_run_action(table, run)?);
+    }
+    add_lookup_run_actions(batch, table, manifest.files, manifest.lookup_runs)
+}
+
 impl Inner {
     /// Buffer an applied record with the buffers it shares a table with, or
     /// commit it now outside a deferred scope.
@@ -528,6 +576,12 @@ impl Inner {
                 }
                 batch.push(full_text_run_action(publication.table_id, run)?);
             }
+            add_lookup_run_actions(
+                &mut batch,
+                publication.table_id,
+                publication.files,
+                publication.lookup_runs,
+            )?;
             batch.extend(self.conflict_batch(
                 publication.delete_files.to_vec(),
                 publication.table_id,

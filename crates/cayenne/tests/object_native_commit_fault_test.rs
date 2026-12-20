@@ -4431,6 +4431,7 @@ fn protected_snapshot<'a>(
         dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
         files: &[],
         full_text_run: None,
+        lookup_runs: &[],
     }
 }
 
