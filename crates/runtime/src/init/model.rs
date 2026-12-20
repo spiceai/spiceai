@@ -430,7 +430,7 @@ impl Runtime {
         if let Some(placements) = self.model_placements() {
             placements.stop_serving(&m.name);
         }
-        self.llm_runtime_stores.forwarded().write().remove(&m.name);
+        let was_forwarded = self.llm_runtime_stores.forwarded().write().remove(&m.name);
 
         let completion_llms = self.completion_llms();
         let mut llm_map = completion_llms.write().await;
@@ -459,11 +459,15 @@ impl Runtime {
 
         self.model_node_ranks().write().await.remove(&m.name);
 
-        // A model that waited for its placement, or failed to load, was never counted.
+        // A model that failed to load was never counted.
         if !was_loaded {
             return;
         }
-        tracing::info!("Model [{}] has been unloaded", m.name);
+        if was_forwarded {
+            tracing::info!("Model [{}] no longer forwards its requests", m.name);
+        } else {
+            tracing::info!("Model [{}] has been unloaded", m.name);
+        }
         let source_str = m.get_source().map_or_default(|s| s.to_string());
         metrics::models::COUNT.add(
             -1,
