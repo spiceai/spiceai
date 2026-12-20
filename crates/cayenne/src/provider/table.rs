@@ -57300,8 +57300,10 @@ impl CayenneTableProvider {
     /// waits for its record's commit publishes first. Every change other than
     /// an append advances the inline structural epoch when it publishes.
     ///
-    /// A file written at its final key must also still target the current
-    /// snapshot: a compaction that ran while it encoded moved the table on.
+    /// A file written at its final key must also be one the current snapshot
+    /// takes ([`Self::inline_flush_file_commits_into`]): a replacement of the
+    /// snapshot it was written into, other than a rewrite the flush follows,
+    /// moved the table on.
     async fn inline_flush_capture_still_holds(
         &self,
         capture: &InlineFlushCapture,
@@ -57313,10 +57315,10 @@ impl CayenneTableProvider {
             StagedInlineFlushFile::Staged {
                 staging_snapshot_id,
                 ..
-            } => self
-                .uncommitted_files
-                .final_key_directory(staging_snapshot_id)
-                .is_some_and(|directory| directory != self.get_current_snapshot_id()),
+            } => !self.inline_flush_file_commits_into(
+                staging_snapshot_id,
+                &self.get_current_snapshot_id(),
+            ),
             StagedInlineFlushFile::ProtectedSnapshot { .. } => false,
         };
         Ok(
@@ -57324,6 +57326,27 @@ impl CayenneTableProvider {
                 && !self.inline_changes_unpublished()
                 && !target_moved,
         )
+    }
+
+    /// Whether the file the flush `staging_snapshot_id` staged may be committed
+    /// into `target_snapshot_id`, the current snapshot. A file staged under
+    /// `_staging/` is moved into whichever snapshot is current. One written at
+    /// its final key commits into the snapshot it was written into, or into one
+    /// a compaction rewrite published in that snapshot's place while the flush
+    /// encoded ([`Self::final_key_write_may_follow`]): the rewrite kept every
+    /// row of the snapshot and none of the inline rows, so the file's rows are
+    /// in the table exactly once either way.
+    fn inline_flush_file_commits_into(
+        &self,
+        staging_snapshot_id: &str,
+        target_snapshot_id: &str,
+    ) -> bool {
+        self.uncommitted_files
+            .final_key_directory(staging_snapshot_id)
+            .is_none_or(|directory| {
+                directory == target_snapshot_id
+                    || self.final_key_write_may_follow(staging_snapshot_id, target_snapshot_id)
+            })
     }
 
     /// Step 2 of [`Self::flush_inline_corpus`]: encode the captured rows into a
@@ -57401,13 +57424,19 @@ impl CayenneTableProvider {
         // with no commit naming it, either way invisible to scans.
         let staging_snapshot_id = Self::new_staging_snapshot_id();
         let registration = InlineFlushStagingRegistration::register(self, &staging_snapshot_id);
-        // Pinned to the snapshot it writes into, whose compaction waits for it;
-        // its publish refuses a snapshot that was replaced meanwhile. The
-        // registration ends the write however the flush ends.
+        // Its publish reads the current snapshot when it applies, so on a table
+        // whose appends may ([`Self::appends_follow_rewrites`]) the write follows
+        // a rewrite of the snapshot it writes into: a compaction that commits
+        // while the file encodes neither yields to the flush nor costs it its
+        // file, and the flush publishes into the compaction's snapshot. On any
+        // other table it is pinned to the snapshot it writes into, whose
+        // compaction yields to it. Either way its publish refuses a snapshot
+        // replaced by anything but such a rewrite. The registration ends the
+        // write however the flush ends.
         let (_, final_key_write) = self
             .begin_append_into_current_snapshot(
                 &staging_snapshot_id,
-                super::uncommitted_files::FinalKeyTarget::Pinned,
+                super::uncommitted_files::FinalKeyTarget::FollowsRewrites,
             )
             .await;
         let final_key = final_key_write
@@ -57739,11 +57768,10 @@ impl CayenneTableProvider {
         // the fence orders this publish with every other one.
         let fence = self.listing_fence.write().await;
         if self.get_current_snapshot_id() != target_snapshot_id
-            || final_key_directory
-                .as_ref()
-                .is_some_and(|directory| *directory != target_snapshot_id)
+            || !self.inline_flush_file_commits_into(staging_snapshot_id, &target_snapshot_id)
         {
-            // The snapshot the file was staged for is no longer current; the
+            // The snapshot the file was staged for is no longer current, and no
+            // rewrite the flush follows put the current one in its place; the
             // corpus is unchanged, and the next flush writes it again.
             self.discard_inline_flush_staging(staging_snapshot_id).await;
             return Err(Error::WriteConflict {
