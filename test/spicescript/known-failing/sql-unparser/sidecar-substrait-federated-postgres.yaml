@@ -2,12 +2,12 @@
 # that federates the dataset to PostgreSQL writes that plan back as
 # PostgreSQL SQL. For some plan shapes that SQL is wrong, although the same
 # query sent to the upstream directly answers right:
-# - an OFFSET under ORDER BY … LIMIT is lost, so the answer has LIMIT + OFFSET
-#   rows, with no error (a wrong answer);
 # - a column alias under ORDER BY … LIMIT: "missing FROM-clause entry for
 #   table";
 # - an ORDER BY over a grouped count: "column "count(Int64(1))" does not
 #   exist".
+# The OFFSET under ORDER BY … LIMIT queries pass now; they stay as regression
+# checks.
 # Random queries through a sidecar find these in about a quarter of their
 # queries, and in every ternary logic partition (sidecar-random-queries.yaml
 # runs them over a Cayenne upstream, where they pass).
@@ -60,8 +60,8 @@ steps:
     on: upstream
   - query: &count_column SELECT t_id, count(label) AS n FROM u GROUP BY t_id ORDER BY t_id
     on: upstream
-  # Through the sidecar each fails: five rows for the two OFFSET queries, an
-  # error from PostgreSQL for the others.
+  # Through the sidecar the two OFFSET queries pass; each of the others fails
+  # with an error from PostgreSQL.
   - query: *offset
   - query: *offset_nested
   - query: *alias

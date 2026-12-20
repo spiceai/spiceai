@@ -44,22 +44,6 @@
     {
       "run": "sidecar-substrait-federated-postgres",
       "who": "default",
-      "key": "query: SELECT id FROM u WHERE id > 40 ORDER BY id LIMIT 3 OFFSET 2 #2",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 3, actual: 5 }",
-      "group": "sql-unparser"
-    },
-    {
-      "run": "sidecar-substrait-federated-postgres",
-      "who": "default",
-      "key": "query: SELECT id FROM (SELECT id FROM u ORDER BY id LIMIT 3 OFFSET 2) AS r #2",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 3, actual: 5 }",
-      "group": "sql-unparser"
-    },
-    {
-      "run": "sidecar-substrait-federated-postgres",
-      "who": "default",
       "key": "query: SELECT id AS c1 FROM u ORDER BY id LIMIT 5 #2",
       "kind": "error",
       "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Query execution failed. Tonic error: code: 'Client specified an invalid argument', message: \\\"Failed to execute query.\\\\nQuery execution failed.\\\\nERROR: missing FROM-clause entry for table \\\\\\\"u\\\\\\\"\\\\nSQL",
