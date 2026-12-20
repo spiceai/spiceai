@@ -49,9 +49,9 @@ use datafusion::physical_plan::{
 use datafusion::prelude::{Expr, SessionContext};
 use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
-use tokio::sync::Mutex as AsyncMutex;
 use runtime_datafusion::extension::request_context::resolve_request_context;
 use spice_table::{Index, WriteWindow, build_key_match_predicate, resolve_keys_matching_predicate};
+use tokio::sync::Mutex as AsyncMutex;
 use util::session_state::{SupersededReason, SupersededRows};
 
 use crate::accelerated::sink::{finalize_indexes, prepare_indexes, rollback_indexes};
