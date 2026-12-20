@@ -160,8 +160,7 @@ impl MistralLlama {
         );
         let model_id = model_weights
             .first()
-            .map(|w| w.to_string_lossy().to_string())
-            .unwrap_or_default();
+            .map_or_default(|w| w.to_string_lossy().to_string());
         let device = Self::get_device();
 
         let extension = model_weights
@@ -232,8 +231,8 @@ impl MistralLlama {
         // chat template embedded in the GGUF metadata. A present `tokenizer_config`
         // (safetensors) is still used as the template source, preserving prior behavior.
         Box::new(LocalModelPaths {
-            tokenizer_filename: tokenizer.map(PathBuf::from).unwrap_or_default(),
-            config_filename: config.map(PathBuf::from).unwrap_or_default(),
+            tokenizer_filename: tokenizer.map_or_default(PathBuf::from),
+            config_filename: config.map_or_default(PathBuf::from),
             template_filename: tokenizer_config.map(PathBuf::from),
             filenames: model_weights.to_vec(),
             adapter_paths: AdapterPaths::None,

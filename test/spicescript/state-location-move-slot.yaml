@@ -1,5 +1,5 @@
 name: state-location-move-slot
-duration: 14s
+duration: 15s
 description: >
   With `runtime.params.cayenne_vnext` enabled, a PostgreSQL change-capture
   dataset's replication slot is named for its state location. Moving the

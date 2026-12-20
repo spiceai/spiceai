@@ -696,7 +696,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             name: "reads-linearizable",
             family: "reads",
-            mode: "reads",
+            mode: "reads-index-load",
             bound: 0,
             seed: None,
             failure: "",
@@ -704,7 +704,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             name: "reads-bounded",
             family: "reads",
-            mode: "reads",
+            mode: "reads-index-load",
             bound: 1,
             seed: None,
             failure: "",
@@ -809,6 +809,22 @@ pub fn runs() -> Vec<Run> {
             name: "standby-no-renew",
             family: "standby",
             mode: "standby-no-renew",
+            bound: 0,
+            seed: None,
+            failure: "healthy holder keeps its lease",
+        },
+        Run {
+            name: "standby-slow-load",
+            family: "standby",
+            mode: "standby-slow-load",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-slow-load-renew-after-load",
+            family: "standby",
+            mode: "standby-slow-load-renew-after-load",
             bound: 0,
             seed: None,
             failure: "healthy holder keeps its lease",
@@ -3653,6 +3669,22 @@ fn additional_runs() -> Vec<Run> {
             2,
             "committed files exist",
         ),
+        // A carried file chosen before the commit is prepared, from an older
+        // head, as Cayenne stages the blobs of table statistics before it
+        // takes the log's state: the choice is checked against the head the
+        // commit is sent on. The control carries it unchecked.
+        (
+            "data-files-retire-lean-staged-carry",
+            "data-files-intent-retire-lean-staged-carry",
+            2,
+            "",
+        ),
+        (
+            "data-files-retire-lean-staged-carry-unchecked",
+            "data-files-intent-retire-lean-staged-carry-carry-unchecked",
+            2,
+            "committed files exist",
+        ),
         // Not a control: the retirement sweep's reservation check is not
         // needed for these properties (see the README).
         (
@@ -3721,6 +3753,10 @@ fn additional_runs() -> Vec<Run> {
     // Persisted lookup-index runs, named for the data files they cover.
     for (name, failure) in [
         ("index-runs", ""),
+        (
+            "index-runs-register-before-files-live",
+            "a data commit's run covers live files",
+        ),
         (
             "index-runs-delete-while-live",
             "registered run's file exists",

@@ -723,7 +723,7 @@ impl Inbox {
                 )
                 .collect();
             for scope_logs in resource.scope_logs {
-                let scope = scope_logs.scope.map(|s| s.name).unwrap_or_default();
+                let scope = scope_logs.scope.map_or_default(|s| s.name);
                 for record in scope_logs.log_records {
                     received.push(Received {
                         scope: scope.clone(),
@@ -782,7 +782,7 @@ impl Inbox {
                 Instant::now() < deadline,
                 "no record {what} within {within:?}; received: {:#?}\n{}",
                 self.all().iter().map(|r| &r.body).collect::<Vec<_>>(),
-                spiced.map(Spiced::report).unwrap_or_default()
+                spiced.map_or_default(Spiced::report)
             );
             std::thread::sleep(Duration::from_millis(50));
         }

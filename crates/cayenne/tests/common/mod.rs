@@ -175,6 +175,9 @@ struct ObjectNativeLocation {
     /// The store's unfinished multipart uploads, as the runtime gives them to
     /// the catalog: `None` for an in-memory store.
     uploads: Option<Arc<dyn object_store_occ::UnfinishedUploads>>,
+    /// The tuning the catalog opens with: [`harness_native_config`], unless a
+    /// test changes it ([`TestFixture::object_native_configured`]).
+    config: NativeCatalogConfig,
 }
 
 impl ObjectNativeLocation {
@@ -191,6 +194,7 @@ impl ObjectNativeLocation {
             state_prefix,
             root_url: format!("s3://{bucket}"),
             uploads: None,
+            config: harness_native_config(),
         }
     }
 
@@ -216,6 +220,7 @@ impl ObjectNativeLocation {
             state_prefix,
             root_url: "file://".to_string(),
             uploads: Some(uploads),
+            config: harness_native_config(),
         })
     }
 
@@ -230,7 +235,7 @@ impl ObjectNativeLocation {
             Arc::clone(&self.store),
             self.catalog_prefix(),
             &format!("{}/cayenne/v1", self.state_url),
-            harness_native_config(),
+            self.config,
         )
         .await?;
         Ok(match &self.uploads {
@@ -942,6 +947,45 @@ impl TestFixture {
         Ok((fixture, raw))
     }
 
+    /// An object-native fixture in the store `CAYENNE_TEST_DATA_STORE` names,
+    /// whose catalog opens, and reopens, with the harness's tuning as `configure`
+    /// changes it (a shorter `dropped_grace`, say). Returns the fixture and the
+    /// location's store, for reading its objects outside Cayenne.
+    pub async fn object_native_configured(
+        configure: impl FnOnce(&mut NativeCatalogConfig),
+    ) -> Result<(Self, Arc<dyn object_store::ObjectStore>), Box<dyn std::error::Error>> {
+        let temp_dir = Arc::new(TempDir::new()?);
+        let mut location = FixtureDataStore::location_from_env(temp_dir.path())?;
+        configure(&mut location.config);
+        let store = Arc::clone(&location.store);
+        let fixture = Self::build(temp_dir, BackendType::ObjectNative, Some(location)).await?;
+        Ok((fixture, store))
+    }
+
+    /// The folder of dataset `dataset`'s log in an object-native fixture's
+    /// location store, as the catalog's registry names it: `None` on the SQLite
+    /// backend, or for a dataset the registry does not name.
+    /// # Errors
+    /// The catalog's registry could not be read.
+    pub async fn object_native_dataset_folder(
+        &self,
+        dataset: &str,
+    ) -> Result<Option<object_store::path::Path>, Box<dyn std::error::Error>> {
+        let Some(location) = OBJECT_NATIVE_LOCATIONS
+            .lock()
+            .get(self.db_path().to_string_lossy().as_ref())
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        Ok(cayenne::metastore::object_native::dataset_log_at(
+            Arc::clone(&location.store),
+            &location.catalog_prefix(),
+            dataset,
+        )
+        .await?)
+    }
+
     async fn build(
         temp_dir: Arc<TempDir>,
         backend: BackendType,
@@ -1361,6 +1405,7 @@ pub fn one_file(table_id: &str, snapshot: &str) -> [cayenne::metadata::SnapshotF
         digest: None,
         recorded_statistics: None,
         partition_values: None,
+        sketch_pending: false,
     }]
 }
 
