@@ -1246,6 +1246,8 @@ const UNPICKED_ROWS: i64 = 8_000;
 /// Rows of each of the four small files a compaction merges: 3:45 of rows, so
 /// the four together span minutes 66:40 to 81:40.
 const MERGED_FILE_ROWS: i64 = 450;
+/// Rows of one write the table keeps in memory: under `merge_config`'s `inline_max_rows`.
+const ROWS_IN_MEMORY: i64 = 60;
 
 /// Small below 256 KiB, settled from 1 MiB; a pass merges four small files.
 fn merge_config() -> VortexConfig {
@@ -1294,6 +1296,15 @@ impl Fixture {
              and the third answers them from the cache: second {second:?}, third {third:?}"
         );
         Ok((table, now, hold))
+    }
+
+    /// The rows the table holds in memory, not in a data file.
+    async fn rows_in_memory(&self, fixture: &TestFixture) -> TestResult<i64> {
+        let entries = fixture
+            .catalog
+            .get_inlined_data(self.table.table_id())
+            .await?;
+        Ok(entries.iter().map(|entry| entry.record_count).sum())
     }
 
     /// Runs small-file compaction until a subset pass has committed.
@@ -1358,6 +1369,59 @@ fn a_compaction_hands_its_output_the_states_of_the_files_it_merged_object_native
     common::run_with_backend_blocking(
         BackendType::ObjectNative,
         a_compaction_hands_its_output_the_states_of_the_files_it_merged,
+    )
+}
+
+/// Rows the table still holds in memory stay there through a compaction: its
+/// output holds the merged files' rows and no others, so it is handed their
+/// states, and the run after it reads the rows in memory beside that file.
+/// Every answer still equals the oracle's.
+async fn a_compaction_beside_rows_in_memory_hands_its_output_the_merged_files_states(
+    fixture: TestFixture,
+) -> TestResult {
+    let (mut table, now, hold) = Fixture::with_cached_small_files(&fixture, Vec::new()).await?;
+    // Fewer rows than `inline_max_rows`, inside the window.
+    let first = UNPICKED_ROWS + 4 * MERGED_FILE_ROWS - 100;
+    table.insert(rows(first..first + ROWS_IN_MEMORY)?).await?;
+    let held_before = table.rows_in_memory(&fixture).await?;
+    table.run(&now, "with rows in memory").await?;
+    let before = table.table.file_aggregate_cache_counters();
+    drop(hold);
+    table.merge_small_files().await?;
+    let carried = table.table.file_aggregate_cache_counters().carried - before.carried;
+    let held_after = table.rows_in_memory(&fixture).await?;
+
+    let after = table.run(&now, "after the compaction").await?;
+    assert_eq!(
+        (held_before, held_after, carried, after.hits, after.fills),
+        (
+            ROWS_IN_MEMORY,
+            ROWS_IN_MEMORY,
+            FIFTEEN_MINUTE_STATEMENTS,
+            FIFTEEN_MINUTE_STATEMENTS,
+            0
+        ),
+        "(rows in memory before and after the compaction, entries it handed its output, hits, \
+         fills) on the run after the compaction: {after:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_compaction_beside_rows_in_memory_hands_its_output_the_merged_files_states_sqlite()
+-> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::Sqlite,
+        a_compaction_beside_rows_in_memory_hands_its_output_the_merged_files_states,
+    )
+}
+
+#[test]
+fn a_compaction_beside_rows_in_memory_hands_its_output_the_merged_files_states_object_native()
+-> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::ObjectNative,
+        a_compaction_beside_rows_in_memory_hands_its_output_the_merged_files_states,
     )
 }
 
