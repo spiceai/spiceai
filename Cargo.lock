@@ -7939,12 +7939,6 @@ dependencies = [
 
 [[package]]
 name = "dotenv"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77c90badedccf4105eca100756a0b1289e191f6fcbdadd3cee1d2f614f97da8f"
-
-[[package]]
-name = "dotenv"
 version = "2.5.0-unstable"
 dependencies = [
  "tempfile",
@@ -11999,7 +11993,7 @@ dependencies = [
  "chat-api",
  "chunking",
  "cudarc",
- "dotenv 2.5.0-unstable",
+ "dotenv",
  "either",
  "embed-api",
  "evaluate-api",
@@ -18972,7 +18966,7 @@ dependencies = [
  "azure_identity",
  "azure_security_keyvault_secrets",
  "base64 0.22.1",
- "dotenv 2.5.0-unstable",
+ "dotenv",
  "futures",
  "indexmap 2.15.0",
  "keyring",
@@ -20775,7 +20769,7 @@ dependencies = [
  "comfy-table",
  "dialoguer",
  "dirs",
- "dotenv 2.5.0-unstable",
+ "dotenv",
  "flate2",
  "fundu",
  "futures",
@@ -20895,8 +20889,9 @@ dependencies = [
 
 [[package]]
 name = "spiceai"
-version = "4.0.0"
-source = "git+https://github.com/spiceai/spice-rs.git?rev=f53c2c1c96791bea14c37cee93cae38626d9cfbc#f53c2c1c96791bea14c37cee93cae38626d9cfbc"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "687a3f40f9810c9c08268f39348b44079df9ee7df4d328dc25713a40b5503162"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -20905,7 +20900,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
- "dotenv 0.15.0",
  "futures",
  "prost 0.14.3",
  "prost-types",
@@ -20913,7 +20907,6 @@ dependencies = [
  "reqwest 0.12.24",
  "rustls",
  "rustls-native-certs",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "snafu",
@@ -23107,9 +23100,9 @@ checksum = "756daf9b1013ebe47a8776667b466417e2d4c5679d441c26230efd9ef78692db"
 
 [[package]]
 name = "tonic"
-version = "0.14.6"
+version = "0.14.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac2a5518c70fa84342385732db33fb3f44bc4cc748936eb5833d2df34d6445ef"
+checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
 dependencies = [
  "async-trait",
  "axum",
@@ -23131,6 +23124,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-stream",
+ "tokio-util",
  "tower 0.5.3",
  "tower-layer",
  "tower-service",

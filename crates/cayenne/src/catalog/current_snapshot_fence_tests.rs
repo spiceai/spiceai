@@ -153,7 +153,7 @@ async fn race(catalog: Arc<dyn MetadataCatalog>, table_id: &str, entry: Entry) -
                 }
                 let mut task = tokio::spawn(async move {
                     catalog
-                        .set_current_snapshot(&table_id, &first, &second, None)
+                        .set_current_snapshot(&table_id, &first, &second, None, None)
                         .await
                 });
                 let ended = match tokio::time::timeout(WINDOW, &mut task).await {
@@ -416,12 +416,20 @@ async fn replace(
     match rewrite {
         Rewrite::Swap => {
             catalog
-                .set_current_snapshot(table_id, replaced, replacement, read)
+                .set_current_snapshot(table_id, replaced, replacement, read, None)
                 .await
         }
         Rewrite::FencedCompaction => {
             catalog
-                .commit_compaction_fenced(table_id, replaced, replacement, i64::MAX, &[], read)
+                .commit_compaction_fenced(
+                    table_id,
+                    replaced,
+                    replacement,
+                    i64::MAX,
+                    &[],
+                    read,
+                    None,
+                )
                 .await
         }
         Rewrite::Datalake => {
