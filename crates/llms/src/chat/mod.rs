@@ -44,6 +44,8 @@ pub mod gguf_files;
 #[cfg(feature = "local_llm")]
 mod gguf_header;
 #[cfg(feature = "local_llm")]
+pub use gguf_header::local_kv_bytes_per_token;
+#[cfg(feature = "local_llm")]
 pub mod hf_files;
 #[cfg(feature = "local_llm")]
 pub mod mistral;
@@ -490,6 +492,10 @@ pub async fn create_hf_model(
 /// and so a caller cannot transpose two of the several optional arguments and still
 /// type-check. Multi-node topology is deliberately not here: it is a side effect applied
 /// before the loader runs, not something the loader reads.
+/// The tokens of context llama.cpp gives a model whose `context_length` is not set, and that a
+/// cluster's scheduler sizes the model's KV cache for when it places the model.
+pub const DEFAULT_CONTEXT_LENGTH: u32 = 8192;
+
 #[cfg(feature = "local_llm")]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalModelOptions<'a> {

@@ -42,9 +42,11 @@ mod tool_use_responses;
 mod util;
 mod wrapper;
 
-pub use chat::{LLMChatCompletionsModelStore, LoadedChatModel, try_to_chat_model};
+#[cfg(all(test, feature = "models"))]
+pub(crate) use chat::sized_gguf_header;
 #[cfg(feature = "models")]
-pub(crate) use chat::{local_gguf_bytes, placed_on_executors};
+pub(crate) use chat::{GgufFootprint, local_gguf_footprint, placed_on_executors};
+pub use chat::{LLMChatCompletionsModelStore, LoadedChatModel, try_to_chat_model};
 pub use embed::{EmbeddingModelStore, try_to_embedding};
 pub use evaluate::{EvaluateModelStore, try_to_evaluate_model};
 pub use messages::{LLMMessagesModelStore, try_to_messages_model};

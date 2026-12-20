@@ -189,9 +189,6 @@ const MIN_FREE_AFTER_CONTEXT: u64 = 2 << 30;
 /// GPU shares its memory, what the cache takes the model's own buffers no longer have.
 const HOST_CACHE_BYTES: u64 = 8 << 30;
 
-/// The context size when the model sets no `context_length`.
-const DEFAULT_CONTEXT: u32 = 8192;
-
 /// How many tokens before a prompt's end a model with a recurrent state saves a checkpoint of
 /// it, as llama.cpp's server does. A chat's next prompt usually differs from this one only from
 /// the generation prompt on, which the template renders differently for an earlier turn, so the
@@ -422,7 +419,7 @@ impl LlamaCpp {
             .context_length
             .and_then(|length| u32::try_from(length).ok())
             .and_then(NonZeroU32::new)
-            .or(NonZeroU32::new(DEFAULT_CONTEXT));
+            .or(NonZeroU32::new(llms::chat::DEFAULT_CONTEXT_LENGTH));
 
         if options.paged_attention == PagedAttentionMode::Disabled {
             tracing::info!("{}", paged_attention_note(options.reasoning.model_name));

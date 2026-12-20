@@ -750,6 +750,119 @@ pub(crate) async fn local_gguf_bytes(
     }
 }
 
+/// What the GGUF weights of a model take in GPU memory, for the cluster scheduler to place it on
+/// the executors' GPUs.
+#[cfg(feature = "models")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GgufFootprint {
+    /// The bytes of the weights every rank of a split loads.
+    pub weights: u64,
+    /// The bytes of the KV cache for `context` tokens; `None` when the model's header does not
+    /// size it.
+    pub kv_cache: Option<u64>,
+    /// The tokens of context the model loads with: its `context_length`, else
+    /// [`llms::chat::DEFAULT_CONTEXT_LENGTH`].
+    pub context: u64,
+    /// The next smaller quantization in the model's repository, and the bytes it takes with the
+    /// same KV cache.
+    pub smaller: Option<(String, u64)>,
+}
+
+#[cfg(feature = "models")]
+impl GgufFootprint {
+    /// The GPU memory the model needs: its weights and its KV cache.
+    pub fn bytes(&self) -> u64 {
+        self.weights.saturating_add(self.kv_cache.unwrap_or(0))
+    }
+}
+
+/// What the GGUF weights of `component` take in GPU memory, with the KV cache of its context, for
+/// the cluster scheduler to place it on the executors' GPUs: `None` for a model that loads no
+/// GGUF weights on the executors ([`local_gguf_bytes`]). A Hugging Face model is read from the
+/// Hub's listing and the first shard's header, without the weights, and loads with the default
+/// context. A file model is read from its files on this host, and loads with its
+/// `context_length`, else the default.
+///
+/// # Errors
+///
+/// Returns an error if the params do not parse, the Hub cannot be read, or a file cannot be
+/// read.
+#[cfg(feature = "models")]
+pub(crate) async fn local_gguf_footprint(
+    component: &Model,
+    params: &HashMap<String, SecretString>,
+    secrets: &Arc<RwLock<Secrets>>,
+) -> Result<Option<GgufFootprint>, LlmError> {
+    let default_context = u64::from(llms::chat::DEFAULT_CONTEXT_LENGTH);
+    let kv_cache = |per_token: Option<u64>, context: u64| {
+        per_token.map(|per_token| per_token.saturating_mul(context))
+    };
+    match component.get_source() {
+        Some(ModelSource::HuggingFace) => {
+            let Some(id) = component.get_model_id() else {
+                return Ok(None);
+            };
+            let p = typed_params::<HuggingFaceModelParams>(
+                component,
+                params,
+                ModelSource::HuggingFace,
+                secrets,
+            )
+            .await?;
+            let hub = llms::hf::HubParams {
+                token: p.hf_token.as_ref(),
+                token_in_spicepod: true,
+                endpoint: p.hf_endpoint.as_deref(),
+            };
+            let files = component.gguf_selectors();
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            let footprint =
+                llms::chat::hf_files::model_footprint(&id, &files, hub, &component.name)
+                    .await
+                    .map_err(|e| LlmError::FailedToLoadModel {
+                        source: Box::new(e),
+                    })?;
+            if footprint.gguf.is_empty() {
+                return Ok(None);
+            }
+            let kv_cache = kv_cache(footprint.kv_bytes_per_token, default_context);
+            Ok(Some(GgufFootprint {
+                weights: footprint.bytes,
+                kv_cache,
+                context: default_context,
+                smaller: footprint.smaller.map(|q| {
+                    (
+                        llms::chat::gguf_files::printable(&q.name),
+                        q.bytes.saturating_add(kv_cache.unwrap_or(0)),
+                    )
+                }),
+            }))
+        }
+        Some(ModelSource::File) => {
+            let Some(weights) = local_gguf_bytes(component, params, secrets).await? else {
+                return Ok(None);
+            };
+            let p = typed_params::<FileModelParams>(component, params, ModelSource::File, secrets)
+                .await?;
+            let context = parse_context_length(&p)?
+                .and_then(|length| u64::try_from(length).ok())
+                .unwrap_or(default_context);
+            let paths: Vec<std::path::PathBuf> = gguf_weight_paths(component)
+                .iter()
+                .map(std::path::PathBuf::from)
+                .collect();
+            let per_token = llms::chat::local_kv_bytes_per_token(&paths).await;
+            Ok(Some(GgufFootprint {
+                weights,
+                kv_cache: kv_cache(per_token, context),
+                context,
+                smaller: None,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
 #[cfg(feature = "models")]
 async fn huggingface(
     model_id: Option<String>,
@@ -1452,6 +1565,37 @@ pub fn get_openai_request_overrides(model: &Model, prefix: &str) -> Vec<(String,
     request_overrides.into_iter().collect()
 }
 
+#[cfg(all(test, feature = "models"))]
+/// For tests: a GGUF header whose keys size its KV cache: `layers` layers of 8 KV heads, each key and
+/// value 128 wide.
+pub(crate) fn sized_gguf_header(layers: u32) -> Vec<u8> {
+    let string = |bytes: &mut Vec<u8>, text: &str| {
+        let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+    };
+    let counts = [
+        ("qwen3.block_count", layers),
+        ("qwen3.attention.head_count", 16),
+        ("qwen3.attention.head_count_kv", 8),
+        ("qwen3.attention.key_length", 128),
+        ("qwen3.attention.value_length", 128),
+    ];
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.extend_from_slice(&6u64.to_le_bytes());
+    string(&mut bytes, "general.architecture");
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    string(&mut bytes, "qwen3");
+    for (key, value) in counts {
+        string(&mut bytes, key);
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -1971,6 +2115,60 @@ mod test {
         local_gguf_bytes(&model, &HashMap::new(), &empty_secrets())
             .await
             .expect_err("a GGUF file that cannot be read is an error, not a size of 0");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "models")]
+    async fn a_file_model_needs_its_weights_and_the_kv_cache_of_its_context() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let weights = dir.path().join("m-Q4_K_M.gguf");
+        let header = super::sized_gguf_header(28);
+        let size = u64::try_from(header.len()).expect("a short header");
+        std::fs::write(&weights, &header).expect("write the weights");
+        let model = Model::new(format!("file:{}", weights.display()), "m");
+        let per_token = 28 * 8 * (128 + 128) * 2;
+
+        let footprint = local_gguf_footprint(&model, &HashMap::new(), &empty_secrets())
+            .await
+            .expect("sized")
+            .expect("a GGUF model");
+        assert_eq!(
+            footprint,
+            GgufFootprint {
+                weights: size,
+                kv_cache: Some(per_token * 8192),
+                context: 8192,
+                smaller: None,
+            },
+            "the default context"
+        );
+        assert_eq!(footprint.bytes(), size + per_token * 8192);
+
+        let params = HashMap::from([(
+            "context_length".to_string(),
+            SecretString::from("32768".to_string()),
+        )]);
+        let footprint = local_gguf_footprint(&model, &params, &empty_secrets())
+            .await
+            .expect("sized")
+            .expect("a GGUF model");
+        assert_eq!(
+            (footprint.kv_cache, footprint.context),
+            (Some(per_token * 32_768), 32_768)
+        );
+
+        let opaque = dir.path().join("o-Q4_K_M.gguf");
+        std::fs::write(&opaque, b"GGUF").expect("write the weights");
+        let model = Model::new(format!("file:{}", opaque.display()), "o");
+        let footprint = local_gguf_footprint(&model, &HashMap::new(), &empty_secrets())
+            .await
+            .expect("sized")
+            .expect("a GGUF model");
+        assert_eq!(
+            (footprint.kv_cache, footprint.bytes()),
+            (None, 4),
+            "a header that does not size the cache counts the weights alone"
+        );
     }
 
     async fn spiceai_params(entries: &[(&str, &str)]) -> SpiceAiModelParams {

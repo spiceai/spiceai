@@ -394,6 +394,24 @@ fn tag(path: &str) -> Option<String> {
     Some(caps.name("tag")?.as_str().to_string())
 }
 
+/// The quantizations of `quantizations` (largest first, as [`quantizations`] lists them) that
+/// are smaller than the one whose files `loaded` holds, largest first: what a model can step
+/// down to when it does not fit. Empty when `loaded` holds no quantization of the list.
+#[must_use]
+pub fn smaller<'q>(quantizations: &'q [Quantization], loaded: &[String]) -> Vec<&'q Quantization> {
+    let Some(current) = quantizations
+        .iter()
+        .filter(|q| !q.files.is_empty() && q.files.iter().all(|file| loaded.contains(file)))
+        .max_by_key(|q| q.bytes)
+    else {
+        return Vec::new();
+    };
+    quantizations
+        .iter()
+        .filter(|q| q.bytes < current.bytes)
+        .collect()
+}
+
 /// The model's complete quantizations in the listing, largest first. Draft heads, drafters,
 /// importance matrices and projectors are not quantizations of the model; a shard series with
 /// a shard missing is not complete and is left out.
@@ -1834,6 +1852,58 @@ mod tests {
             }
             .to_string(),
             format!("'Q1' is a shard of a series the repository lacks part of: {first_forty}")
+        );
+    }
+
+    #[test]
+    fn a_model_steps_down_to_the_quantizations_smaller_than_the_one_it_loads() {
+        let quantization = |name: &str, files: &[&str], bytes| Quantization {
+            name: name.to_string(),
+            files: files.iter().map(ToString::to_string).collect(),
+            bytes,
+        };
+        let all = [
+            quantization("Q8_0", &["m-Q8_0.gguf"], 8),
+            quantization(
+                "Q4_K_M",
+                &[
+                    "m-Q4_K_M-00001-of-00002.gguf",
+                    "m-Q4_K_M-00002-of-00002.gguf",
+                ],
+                4,
+            ),
+            quantization("Q3_K_M", &["m-Q3_K_M.gguf"], 3),
+            quantization("Q2_K", &["m-Q2_K.gguf"], 2),
+        ];
+        let names = |steps: Vec<&Quantization>| -> Vec<String> {
+            steps.into_iter().map(|q| q.name.clone()).collect()
+        };
+        let loaded =
+            |files: &[&str]| -> Vec<String> { files.iter().map(ToString::to_string).collect() };
+        // a draft head loaded beside the weights is no quantization of the list
+        assert_eq!(
+            names(smaller(
+                &all,
+                &loaded(&[
+                    "m-Q4_K_M-00001-of-00002.gguf",
+                    "m-Q4_K_M-00002-of-00002.gguf",
+                    "mtp-m.gguf"
+                ])
+            )),
+            ["Q3_K_M", "Q2_K"]
+        );
+        assert_eq!(
+            names(smaller(&all, &loaded(&["m-Q2_K.gguf"]))),
+            Vec::<String>::new()
+        );
+        // one shard of a series is not the quantization
+        assert_eq!(
+            names(smaller(&all, &loaded(&["m-Q4_K_M-00001-of-00002.gguf"]))),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            names(smaller(&all, &loaded(&["other.gguf"]))),
+            Vec::<String>::new()
         );
     }
 
