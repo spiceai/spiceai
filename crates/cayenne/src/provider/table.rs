@@ -29998,15 +29998,16 @@ impl CayenneTableProvider {
         )
     }
 
-    /// Whether the current snapshot holds enough files a small-file pass could
-    /// merge to be worth listing.
+    /// Whether the current snapshot holds enough files below the mid tier's bound
+    /// to be worth listing. A pass may still find nothing to merge among them:
+    /// files the picker leaves out, such as a key's lone file, count here too.
     ///
     /// Where the catalog counts its committed files by size, that count owes a
     /// pass at `trigger_files` files below the mid tier's bound beyond those
     /// that owe no pass ([`Self::small_files_owing_no_pass`]), in a file set
     /// other than the one a pass last found nothing to merge in under the same
     /// picker settings. The credits this instance's writes add owe a pass too,
-    /// while the count holds at least `trigger_files` files a pass could merge:
+    /// while the count holds at least `trigger_files` files below the mid bound:
     /// the files the last pass wrote are subtracted as a number, which stays
     /// behind when retention removes them in place, and the credits then still
     /// owe a pass once `trigger_files` files arrive. Credits count every file a

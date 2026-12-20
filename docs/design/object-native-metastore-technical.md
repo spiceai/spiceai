@@ -2097,8 +2097,9 @@ H.
   set" is `optional`.
 - **Unknown actions are an error.** A reader refuses the dataset with the
   "upgrade Spice or clear the acceleration" message, the role SQLite's
-  `user_version` gate plays. Retired action tags stay reserved: a record that
-  uses one decodes with no action and is refused.
+  `user_version` gate plays. Retired tags stay reserved. Readers recognize
+  `SetFileStats` (9) and `RemoveFileStats` (10) as no-ops because per-file
+  statistics come from the file entry or its [footer](#statistics).
 - **Upgrade compatibility:** a feature is read by release N and
   written from N+1.
 

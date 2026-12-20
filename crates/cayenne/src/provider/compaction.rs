@@ -494,8 +494,9 @@ const SMALL_MERGE_MAX_SIZE_RATIO: u64 = 2;
 /// leaves out: fewer than one Small file's worth of bytes, in files that each
 /// hold more than twice the bytes of the smaller ones, so a few files per key.
 ///
-/// A prefix of the files one merge takes can break the rule, so every cut of
-/// them to a pick's files or bytes keeps only the prefix this allows again.
+/// A prefix can break the rule, so the picker checks it again after applying
+/// the file and byte limits. A narrow pick can fall back to the smallest files
+/// when no window passes the check (see [`small_merge_window`]).
 fn small_merge_len<P>(files: &[FileEntry<P>], tiers: &CompactionTiers) -> usize {
     let mut before = files
         .iter()
@@ -531,20 +532,25 @@ fn key_merge_files<P>(files: &mut Vec<FileEntry<P>>, tier: Tier, tiers: &Compact
 /// window of at most `max_files` consecutive files, smallest first, whose files
 /// one merge takes ([`small_merge_len`]) number two or more. A window starts
 /// past the smallest file only when the files from it hold no such merge.
+///
+/// A window of five or more Small files always keeps two: the fifth of five
+/// files that each hold more than twice the bytes of the smaller ones would be
+/// past the Small bound. So only a pick of four files or fewer can find no
+/// window, and then its smallest files merge as they are: a tier that
+/// qualifies always merges. `None` when `files` holds fewer than two.
 fn small_merge_window<'a, P>(
     files: &'a mut [FileEntry<P>],
     max_files: usize,
     tiers: &CompactionTiers,
 ) -> Option<&'a [FileEntry<P>]> {
     files.sort_unstable_by_key(|entry| entry.size_bytes);
-    for start in 0..files.len().saturating_sub(1) {
+    let window = (0..files.len().saturating_sub(1)).find_map(|start| {
         let end = start.saturating_add(max_files).min(files.len());
         let len = small_merge_len(&files[start..end], tiers);
-        if len >= 2 {
-            return Some(&files[start..start + len]);
-        }
-    }
-    None
+        (len >= 2).then_some(start..start + len)
+    });
+    let window = window.unwrap_or(0..max_files.min(files.len()));
+    (window.len() >= 2).then(|| &files[window])
 }
 
 /// The files of one key a small-file pass can merge into fewer: in each tier,
@@ -914,12 +920,13 @@ fn pick_from_bucket<P: Clone>(
 /// run); a key's Small files so cut are cut again to what one merge takes
 /// ([`small_merge_len`]). When that leaves fewer than two, the key's window
 /// starts past its smallest file instead, as [`small_merge_window`]'s does, so
-/// a cut that breaks the size rule does not skip a key that holds a merge. As in [`pick_candidates`], the pass's first
-/// `max_files_per_pick` files are taken whatever their bytes, so a key whose
-/// files are larger than the unpartitioned pass's (which merged files that no
-/// key holds two of) still merges; a pass never merges more than the
-/// unpartitioned picker merges at most, `max_files_per_pick` files of the tier,
-/// plus files within `max_bytes`.
+/// a cut that breaks the size rule does not skip a key that holds a merge.
+/// If no key has such a window, the pass takes the first eligible key's
+/// smallest files within the same budget.
+///
+/// The first [`CompactionPickerConfig::pick_files`] files are exempt from
+/// the byte limit. This lets a key merge even when its files are larger than
+/// the unpartitioned pick's. Additional files must fit within `max_bytes`.
 /// A key that would add fewer than two files is skipped. `None` when no key has
 /// two files of `tier`. Pure function — no IO.
 #[must_use]
@@ -946,8 +953,9 @@ pub(crate) fn pick_keyed_candidates<P>(
         .collect();
     groups.sort_by_key(|(bytes, files)| (std::cmp::Reverse(files.len()), *bytes));
     let max_files = max_files.max(2).min(cfg.max_merge_files.max(2));
-    // `max_files_per_pick` is at least two, so the first key always merges.
+    // At least two files of the first eligible key fit regardless of their bytes.
     let unbounded_files = cfg.pick_files().min(max_files);
+    let mut fallback = None;
     let mut paths = Vec::new();
     let mut total_bytes = 0_u64;
     for (_, mut files) in groups {
@@ -982,15 +990,24 @@ pub(crate) fn pick_keyed_candidates<P>(
         };
         // One file of a key merges with nothing: its rows come back unchanged.
         let Some(window) = window.filter(|window| window.len() >= 2) else {
+            if paths.is_empty() && fallback.is_none() {
+                let len = fits(&files);
+                fallback = Some(files.into_iter().take(len));
+            }
             continue;
         };
-        let picked: Vec<FileEntry<P>> = files.drain(window).collect();
-        for entry in picked {
+        for entry in files.drain(window) {
             total_bytes = total_bytes.saturating_add(entry.size_bytes);
             paths.push(entry.path);
         }
     }
-    (!paths.is_empty()).then_some(CompactionCandidate {
+    if paths.is_empty() {
+        for entry in fallback? {
+            total_bytes = total_bytes.saturating_add(entry.size_bytes);
+            paths.push(entry.path);
+        }
+    }
+    Some(CompactionCandidate {
         tier,
         paths,
         total_bytes,
@@ -2140,6 +2157,34 @@ mod tests {
     }
 
     #[test]
+    fn a_two_file_keyed_pick_falls_back_only_when_no_key_has_a_window() {
+        const MIB: u64 = 1024 * 1024;
+        let cfg = CompactionPickerConfig::new(2, 2, 256 * MIB);
+        let key = |sizes: &[u64]| {
+            sizes
+                .iter()
+                .map(|&size| FileEntry {
+                    path: size,
+                    size_bytes: size * MIB,
+                })
+                .collect::<Vec<_>>()
+        };
+        // All three files together reach 64 MiB, but neither adjacent pair
+        // leaves Small or meets the size ratio. A later key's valid pair wins.
+        let first = || key(&[45, 5, 15]);
+        let picked = pick_keyed_candidates([first(), key(&[8, 9])], Tier::Small, 2, u64::MAX, &cfg)
+            .expect("the second key holds a pair");
+        assert_eq!(picked.paths, [8, 9]);
+
+        // Neither key has a valid pair. The key with fewer total bytes goes first.
+        let picked =
+            pick_keyed_candidates([key(&[6, 16, 46]), first()], Tier::Small, 2, u64::MAX, &cfg)
+                .expect("the first key's two smallest files merge");
+        assert_eq!(picked.paths, [5, 15]);
+        assert_eq!(picked.total_bytes, 20 * MIB);
+    }
+
+    #[test]
     fn tiers_derived_from_target_size() {
         let tiers = CompactionTiers::from_target_file_size_bytes(128 * 1024 * 1024);
         assert_eq!(tiers.small_max_bytes, 32 * 1024 * 1024);
@@ -2307,6 +2352,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_two_file_pick_still_merges_a_qualifying_small_tier() {
+        const MIB: u64 = 1024 * 1024;
+        let two = CompactionPickerConfig::new(2, 2, 256 * MIB);
+        let picked = pick_candidates(entries(&[5 * MIB, 15 * MIB, 45 * MIB]), &two)
+            .expect("a qualifying Small tier merges something");
+        assert_eq!(picked.paths, ["file_0000.vortex", "file_0001.vortex"]);
+        assert_eq!(picked.total_bytes, 20 * MIB);
+    }
+
     /// Under sustained writes the Small tier can qualify again by the end of
     /// every pass. Mid goes first once it holds more files than Small, so its
     /// backlog stays bounded.
@@ -2384,11 +2439,11 @@ mod tests {
 
     #[test]
     fn picker_picks_smallest_files_first_within_tier() {
-        // Cap max_files_per_pick = 8 so the picker MUST choose, and pick
-        // sizes that make the smallest 8 exceed small_max — otherwise the picker
-        // correctly skips. Target = 128 MiB → small_max = 32 MiB.
-        // Sizes 17..28 MiB are all in Small (< 32 MiB); smallest 8 sum to
-        // 17+18+19+20+21+22+23+24 = 164 MiB > 32 MiB.
+        // Cap max_files_per_pick = 8 so the picker must choose 8 of 12 files.
+        // Target = 128 MiB → small_max = 32 MiB. Sizes 17..28 MiB are all in
+        // Small (< 32 MiB); the tier qualifies on all 12 files' bytes, and no
+        // file holds more than twice the bytes of the smaller ones, so the pick
+        // is the 8 smallest: 17..24 MiB.
         let cfg = CompactionPickerConfig::new(8, 8, 128 * 1024 * 1024);
         let sizes_mib: [u64; 12] = [25, 17, 27, 19, 28, 21, 23, 18, 26, 20, 22, 24];
         let sizes: Vec<u64> = sizes_mib.iter().map(|m| m * 1024 * 1024).collect();
