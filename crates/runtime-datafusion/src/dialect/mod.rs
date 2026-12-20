@@ -42,6 +42,7 @@ const TO_HEX_NAME: &str = "to_hex";
 const CONCAT_NAME: &str = "concat";
 const SHA256_NAME: &str = "sha256";
 const ENCODE_NAME: &str = "encode";
+const ROUND_NAME: &str = "round";
 
 pub(crate) const REGEXP_LIKE_NAME: &str = "regexp_like";
 pub(crate) const REGEXP_MATCH_NAME: &str = "regexp_match";
@@ -465,6 +466,35 @@ pub(crate) fn divides_a_decimal(expr: &Expr, scope: Option<&DFSchema>) -> bool {
         .any(|operand| operand_type(operand, scope).is_none_or(|data_type| data_type.is_decimal()))
 }
 
+/// Whether `expr` is a `round` whose first argument is not known to be
+/// anything but a float, which `PostgreSQL` rounds differently.
+///
+/// `PostgreSQL`'s `round` of a `double precision` breaks a tie to even, where
+/// `DataFusion`'s breaks it away from zero, so the `PostgreSQL` dialect rounds a
+/// `numeric` instead. But `PostgreSQL` converts a `double precision` to `numeric`
+/// with 15 significant digits, so a double just below a tie rounds as the tie:
+/// `round(0.49999999999999994)` is `0` in `DataFusion` and `1` in `PostgreSQL`.
+/// With the `round` in Spice, a cast to a double inside it runs in Spice too, and
+/// reads text as `DataFusion` does: `'10e-400'` as `0`, where `PostgreSQL` fails
+/// with `out of range for type double precision`.
+///
+/// An argument whose type cannot be read is refused, as in [`divides_a_decimal`].
+/// A `round` of an integer or a decimal is not this check's to refuse:
+/// `PostgreSQL` rounds a `numeric` tie away from zero, as `DataFusion` does.
+fn rounds_a_float(expr: &Expr, scope: Option<&DFSchema>) -> bool {
+    let Expr::ScalarFunction(call) = expr else {
+        return false;
+    };
+    if call.func.name() != ROUND_NAME {
+        return false;
+    }
+    let Some(value) = call.args.first() else {
+        return false;
+    };
+    let scope = scope.unwrap_or_else(|| DFSchema::empty_ref());
+    operand_type(value, scope).is_none_or(|data_type| data_type.is_floating())
+}
+
 /// Whether `PostgreSQL` evaluates this expression node the way `DataFusion`
 /// does. [`integer_cast_is_renderable`] refuses a cast from a fractional value
 /// into an integer, which `PostgreSQL` rounds where `DataFusion` truncates;
@@ -474,15 +504,17 @@ pub(crate) fn divides_a_decimal(expr: &Expr, scope: Option<&DFSchema>) -> bool {
 /// keeps at least 16 significant digits (`dd / e` is `-6.575402` against
 /// `-6.5754026354319180`), and a `/` whose operand types cannot be read;
 /// [`window_distinct_is_renderable`] refuses a window function with
-/// `DISTINCT`; and a `TRY_CAST` is refused, because `PostgreSQL` has none
-/// (`syntax error at or near "AS"`) and its `CAST` fails where `TRY_CAST`
-/// answers `NULL`.
+/// `DISTINCT`; [`rounds_a_float`] refuses a `round` of a float, which
+/// `PostgreSQL` rounds as a 15-digit `numeric`; and a `TRY_CAST` is refused,
+/// because `PostgreSQL` has none (`syntax error at or near "AS"`) and its
+/// `CAST` fails where `TRY_CAST` answers `NULL`.
 #[must_use]
 pub fn postgres_can_evaluate_expression(expr: &Expr, scope: Option<&DFSchema>) -> bool {
     !matches!(expr, Expr::TryCast(_))
         && integer_cast_is_renderable(expr, scope)
         && string_timestamp_cast_is_renderable(expr, scope)
         && !divides_a_decimal(expr, scope)
+        && !rounds_a_float(expr, scope)
         && window_distinct_is_renderable(expr)
 }
 
@@ -1304,6 +1336,59 @@ mod tests {
             &cast(col("n"), DataType::Utf8),
             Some(&scope)
         ));
+    }
+
+    /// `PostgreSQL` rounds a float as a `numeric` of 15 significant digits, so a
+    /// double just below a tie rounds as the tie (`round(0.49999999999999994)` is
+    /// `1` there and `0` in `DataFusion`), and it fails a double cast of text
+    /// out of a double's range that `DataFusion` reads as `0` or infinity. A
+    /// `round` of a float stays in Spice, on its own, with a place count, and
+    /// over a cast or an expression; so does one whose argument's type cannot
+    /// be read. A `round` of an integer or a decimal still federates.
+    #[test]
+    fn postgres_keeps_a_round_of_a_float_in_spice() {
+        use datafusion::functions::math::expr_fn::round;
+        let scope = scope_of(&[
+            ("f", DataType::Float64),
+            ("g", DataType::Float32),
+            ("d", DataType::Decimal128(10, 2)),
+            ("n", DataType::Int64),
+            ("s", DataType::Utf8),
+        ]);
+        for expr in [
+            round(vec![col("f")]),
+            round(vec![col("f"), lit(2_i64)]),
+            round(vec![col("g")]),
+            round(vec![cast(col("s"), DataType::Float64)]),
+            round(vec![cast(col("d"), DataType::Float64), lit(1_i64)]),
+            round(vec![col("f") * lit(2.0_f64)]),
+            round(vec![lit(0.5_f64)]),
+            round(vec![col("t.f")]),
+        ] {
+            assert!(
+                !postgres_can_evaluate_expression(&expr, Some(&scope)),
+                "PostgreSQL rounds {expr} differently, so it must stay in Spice"
+            );
+        }
+        assert!(
+            !postgres_can_evaluate_expression(&round(vec![col("d")]), None),
+            "a round whose argument's type cannot be read must stay in Spice"
+        );
+        for expr in [
+            round(vec![col("d")]),
+            round(vec![col("d"), lit(1_i64)]),
+            round(vec![col("n")]),
+            round(vec![
+                cast(col("f"), DataType::Decimal128(10, 1)),
+                lit(0_i64),
+            ]),
+            col("f").gt(lit(0.5_f64)),
+        ] {
+            assert!(
+                postgres_can_evaluate_expression(&expr, Some(&scope)),
+                "PostgreSQL must still be handed {expr}"
+            );
+        }
     }
 
     /// `MySQL` reads `\` as an escape unless `sql_mode` holds
