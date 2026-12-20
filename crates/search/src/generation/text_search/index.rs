@@ -832,6 +832,7 @@ impl FullTextDatabaseIndex {
         .await
         .map_err(|e| super::Error::InvalidIndexingError {
             source: Box::new(e),
+            context: "The full-text index delete task failed to complete".to_string(),
         })?
     }
 
