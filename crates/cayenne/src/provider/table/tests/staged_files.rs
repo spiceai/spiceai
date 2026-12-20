@@ -150,7 +150,15 @@ impl Fixture {
                 vortex_config: VortexConfig {
                     inline_max_rows: 0,
                     inline_max_bytes: 0,
-                    compaction_background_interval_ms: 3_600_000,
+                    // A background pass runs only in a test that asks for
+                    // one by setting its own interval.
+                    compaction_background_interval_ms: if config.compaction_background_interval_ms
+                        == VortexConfig::default().compaction_background_interval_ms
+                    {
+                        3_600_000
+                    } else {
+                        config.compaction_background_interval_ms
+                    },
                     ..config
                 },
             })
@@ -1291,7 +1299,7 @@ async fn table_statistics(
     let ndv = stats
         .ndv_sketches
         .as_deref()
-        .and_then(crate::hll::NdvSketches::deserialize)
+        .and_then(|bytes| crate::hll::NdvSketches::deserialize(bytes).ok())
         .and_then(|sketches| sketches.estimate(0));
     (stats.num_rows, stats.num_rows_exact, columns, ndv)
 }
@@ -1433,6 +1441,261 @@ async fn an_encoded_batch_commits_on_the_writer_with_its_statistics() {
         merged,
         table_statistics(&local.provider).await,
         "and the table's statistics are still those of the local inserts"
+    );
+}
+
+/// A committed batch's files are unsketched until the statistics record that
+/// publishes its rows' sketches names them, whether this instance staged the
+/// batch or another one did: a publisher stopped between the two leaves them
+/// for the next open to sketch, and once the record lands none is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_batch_is_unsketched_until_its_statistics_record_names_its_files() {
+    for (name, oracle, staged_here) in [
+        ("staged_sketch_here", "staged_sketch_here_oracle", true),
+        ("staged_sketch_wire", "staged_sketch_wire_oracle", false),
+    ] {
+        let ctx = SessionContext::new();
+        let fixture = Fixture::new(name, &ctx).await;
+        let replica_ctx = SessionContext::new();
+        let batch = if staged_here {
+            stage_on(&fixture.provider, &[100, 101, 102, 103]).await
+        } else {
+            let replica = fixture.open_replica(&replica_ctx).await;
+            StagedBatch::decode(&stage_on(&replica, &[100, 101, 102, 103]).await.encode())
+                .expect("decode the replica's batch")
+        };
+        let files = names(&batch);
+        assert!(!files.is_empty(), "precondition: the batch declares files");
+        let unsketched = || async {
+            let mut files = fixture
+                .provider
+                .catalog()
+                .unsketched_files(fixture.provider.table_id())
+                .await
+                .expect("read the unsketched files");
+            files.sort();
+            files
+        };
+
+        fixture
+            .provider
+            .flush_pending_maintenance()
+            .await
+            .expect("drain maintenance");
+        let hold = fixture
+            .provider
+            .hold_post_write_maintenance()
+            .expect("hold maintenance");
+        fixture.commit(batch).await;
+        assert_eq!(
+            unsketched().await,
+            files,
+            "staged here: {staged_here}: the commit records its files as unsketched"
+        );
+
+        drop(hold);
+        fixture
+            .provider
+            .flush_pending_maintenance()
+            .await
+            .expect("record the batch's statistics");
+        assert_eq!(
+            unsketched().await,
+            Vec::<String>::new(),
+            "staged here: {staged_here}: the statistics record names the batch's files"
+        );
+        assert_eq!(
+            collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
+            rows_of(100..104),
+            "staged here: {staged_here}: the writer reads the batch's rows"
+        );
+        // Oracle: the same rows inserted locally into a table of its own.
+        let local = Fixture::new(oracle, &ctx).await;
+        insert_batch(
+            &local.provider,
+            id_value_batch(schema(), &[100, 101, 102, 103], &[1000, 1010, 1020, 1030]),
+        )
+        .await;
+        assert_eq!(
+            table_statistics(&fixture.provider).await,
+            table_statistics(&local.provider).await,
+            "staged here: {staged_here}: the published statistics are those of a local insert"
+        );
+    }
+}
+
+/// A batch that reaches the publisher without NDV sketches, on a dataset
+/// that sketches its columns, commits with its files unsketched and stays so
+/// after its statistics record: nothing shows its rows are in the published
+/// sketches. The next open sketches them, and the count, bounds and distinct
+/// count are then those of local inserts of the same rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_without_sketches_leaves_its_files_for_the_next_open_to_sketch() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_no_sketch", &ctx).await;
+    insert_batch(
+        &fixture.provider,
+        id_value_batch(schema(), &[1, 2, 3], &[10, 20, 30]),
+    )
+    .await;
+    fixture
+        .provider
+        .flush_pending_maintenance()
+        .await
+        .expect("publish the first write's sketches");
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica(&replica_ctx).await;
+    let mut batch = StagedBatch::decode(&stage_on(&replica, &[100, 101, 102, 103]).await.encode())
+        .expect("decode the replica's batch");
+    assert!(
+        batch.ndv_sketches.is_some(),
+        "precondition: the batch was staged with its sketches"
+    );
+    batch.ndv_sketches = None;
+    let files = names(&batch);
+    let unsketched = |provider: &CayenneTableProvider| {
+        let catalog = Arc::clone(provider.catalog());
+        let table_id = provider.table_id().to_string();
+        async move {
+            let mut files = catalog
+                .unsketched_files(&table_id)
+                .await
+                .expect("read the unsketched files");
+            files.sort();
+            files
+        }
+    };
+
+    fixture.commit(batch).await;
+    fixture
+        .provider
+        .flush_pending_maintenance()
+        .await
+        .expect("record the batch's statistics");
+    assert_eq!(
+        unsketched(&fixture.provider).await,
+        files,
+        "the statistics record does not name files whose sketches it never had"
+    );
+
+    let reopened = fixture.reopen(&ctx).await;
+    reopened
+        .sketch_unsketched_files()
+        .await
+        .expect("sketch the unsketched files");
+    reopened
+        .flush_pending_maintenance()
+        .await
+        .expect("record the sketched statistics");
+    assert_eq!(
+        unsketched(&reopened).await,
+        Vec::<String>::new(),
+        "the open sketched the batch's files"
+    );
+
+    // Oracle: the same rows inserted locally into a table of its own.
+    let local = Fixture::new("staged_no_sketch_oracle", &ctx).await;
+    insert_batch(
+        &local.provider,
+        id_value_batch(schema(), &[1, 2, 3], &[10, 20, 30]),
+    )
+    .await;
+    insert_batch(
+        &local.provider,
+        id_value_batch(schema(), &[100, 101, 102, 103], &[1000, 1010, 1020, 1030]),
+    )
+    .await;
+    let (rows, exact, columns, ndv) = table_statistics(&reopened).await;
+    let (local_rows, local_exact, local_columns, local_ndv) =
+        table_statistics(&local.provider).await;
+    assert!(local_exact, "precondition: the local inserts count exactly");
+    assert_eq!(
+        (rows, columns, ndv),
+        (local_rows, local_columns, local_ndv),
+        "the count, bounds and distinct count are those of local inserts of the same rows"
+    );
+    // A re-sketch measures only the unsketched files, so the table no longer
+    // claims its count exact.
+    assert!(!exact, "the re-sketched count is not claimed exact");
+}
+
+/// The writer's periodic background pass sketches the files of a batch that
+/// arrived without sketches, with no further write and no reopen: the files
+/// leave the unsketched set, and the table's statistics are those of local
+/// inserts of the same rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_background_pass_sketches_a_batch_that_arrived_without_sketches() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::with_config(
+        "staged_backfill_pass",
+        &ctx,
+        VortexConfig {
+            compaction_background_interval_ms: 50,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    insert_batch(
+        &fixture.provider,
+        id_value_batch(schema(), &[1, 2, 3], &[10, 20, 30]),
+    )
+    .await;
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+    let mut batch = StagedBatch::decode(&stage_on(&replica, &[100, 101, 102, 103]).await.encode())
+        .expect("decode the replica's batch");
+    batch.ndv_sketches = None;
+    let files = names(&batch);
+    let catalog = Arc::clone(fixture.provider.catalog());
+    let table_id = fixture.provider.table_id().to_string();
+    let unsketched = || {
+        let catalog = Arc::clone(&catalog);
+        let table_id = table_id.clone();
+        async move {
+            let mut files = catalog
+                .unsketched_files(&table_id)
+                .await
+                .expect("read the unsketched files");
+            files.sort();
+            files
+        }
+    };
+
+    // Background compaction, as the accelerator starts it for every table.
+    let periodic = Arc::new(fixture.provider.clone_for_write());
+    assert!(
+        periodic.spawn_background_compaction(Arc::new(tokio::sync::Semaphore::new(1))),
+        "background compaction"
+    );
+    fixture.commit(batch).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut left = unsketched().await;
+    while left.iter().any(|file| files.contains(file)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the background pass sketches the batch's files within 30 s; still unsketched: {left:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        left = unsketched().await;
+    }
+    assert_eq!(left, Vec::<String>::new(), "no file is left unsketched");
+
+    // Oracle: the same rows inserted locally into a table of its own.
+    let local = Fixture::new("staged_backfill_pass_oracle", &ctx).await;
+    insert_batch(
+        &local.provider,
+        id_value_batch(schema(), &[1, 2, 3], &[10, 20, 30]),
+    )
+    .await;
+    insert_batch(
+        &local.provider,
+        id_value_batch(schema(), &[100, 101, 102, 103], &[1000, 1010, 1020, 1030]),
+    )
+    .await;
+    assert_eq!(
+        table_statistics(&fixture.provider).await,
+        table_statistics(&local.provider).await,
+        "the statistics are those of local inserts of the same rows"
     );
 }
 
@@ -2056,6 +2319,194 @@ async fn a_replica_refuses_to_commit_as_not_the_publisher() {
         collect_id_value_pairs(&replica_ctx, &replica, name).await,
         rows_of([1, 7, 8])
     );
+}
+
+/// A writer whose replica tests count statistics collections: one file per
+/// write, and no compaction that would rewrite them.
+async fn listing_statistics_fixture(name: &'static str, ctx: &SessionContext) -> Fixture {
+    Fixture::with_config(
+        name,
+        ctx,
+        VortexConfig {
+            compaction_trigger_files: usize::MAX,
+            compaction_trigger_protected_snapshots: usize::MAX,
+            compaction_trigger_snapshot_age_ms: u64::MAX,
+            ..VortexConfig::default()
+        },
+    )
+    .await
+}
+
+/// How many files' statistics `provider` has collected, from a recorded blob or
+/// a footer, rather than taken from its cache or a previous listing.
+fn statistics_collected(provider: &CayenneTableProvider) -> u64 {
+    let counters = provider.scan_file_statistics_counters();
+    counters.persisted_hits + counters.footer_reads
+}
+
+/// `sql`'s rows on `provider`, as text.
+async fn rows_as_text(
+    ctx: &SessionContext,
+    provider: &CayenneTableProvider,
+    name: &str,
+    sql: &str,
+) -> String {
+    ctx.deregister_table(name).ok();
+    ctx.register_table(name, Arc::new(provider.clone_for_write()))
+        .expect("table registered");
+    let batches = ctx
+        .sql(sql)
+        .await
+        .expect("query planned")
+        .collect()
+        .await
+        .expect("query ran");
+    arrow::util::pretty::pretty_format_batches(&batches)
+        .expect("rows format")
+        .to_string()
+}
+
+/// A replica follows the writer's commits by reloading the table, which
+/// expires its cached listing. The next listing takes the statistics of every
+/// file it already listed from the expired one, so the replica collects only
+/// the files a commit added, however few of the others its statistics cache
+/// still holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_following_an_append_collects_only_the_new_files_statistics() {
+    let ctx = SessionContext::new();
+    let fixture = listing_statistics_fixture("replica_listing_append", &ctx).await;
+    let name = fixture.name;
+    for id in 0..4 {
+        insert_batch(
+            &fixture.provider,
+            id_value_batch(schema(), &[id], &[id * 10]),
+        )
+        .await;
+    }
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&replica_ctx, &replica, name).await,
+        rows_of(0..4)
+    );
+
+    replica.scan_file_statistics.clear();
+    let before = statistics_collected(&replica);
+    insert_batch(&fixture.provider, id_value_batch(schema(), &[4], &[40])).await;
+    assert_eq!(
+        collect_id_value_pairs(&replica_ctx, &replica, name).await,
+        rows_of(0..5),
+        "the replica follows the append"
+    );
+    assert_eq!(
+        statistics_collected(&replica) - before,
+        1,
+        "the replica collects only the appended file's statistics"
+    );
+}
+
+/// A writer's position delete changes the deletion state a replica reloads
+/// when it follows the delete. The statistics the replica holds, in its listing
+/// and its statistics cache, are each file's before deletes, so it collects
+/// none again: it applies the delete to them, they count the live rows, and
+/// what its queries answer from them agrees with the writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_following_a_delete_applies_it_to_the_statistics_it_holds() {
+    use datafusion_common::ScalarValue;
+    use datafusion_common::stats::Precision;
+
+    let ctx = SessionContext::new();
+    let fixture = listing_statistics_fixture("replica_listing_delete", &ctx).await;
+    let name = fixture.name;
+    for k in 0..4 {
+        let ids: Vec<i64> = (k * 10..(k + 1) * 10).collect();
+        let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+        insert_batch(&fixture.provider, id_value_batch(schema(), &ids, &values)).await;
+    }
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&replica_ctx, &replica, name).await,
+        rows_of(0..40)
+    );
+
+    // The table's smallest and largest rows, each its file's bound.
+    let delete = fixture
+        .provider
+        .delete_from(
+            &ctx.state(),
+            vec![col("id").eq(lit_i64(0)).or(col("id").eq(lit_i64(39)))],
+        )
+        .await
+        .expect("delete plan");
+    collect(delete, ctx.task_ctx())
+        .await
+        .expect("execute the delete");
+
+    let before = statistics_collected(&replica);
+    assert_eq!(
+        collect_id_value_pairs(&replica_ctx, &replica, name).await,
+        rows_of(1..39),
+        "the replica follows the delete"
+    );
+    assert_eq!(
+        statistics_collected(&replica) - before,
+        0,
+        "the replica collects no file's statistics again"
+    );
+    // File `k` holds ids `10 * k ..= 10 * k + 9`; its maximum, a bound the
+    // delete keeps, names it. The delete took one row from file 0 and one
+    // from file 3.
+    let listing = replica
+        .unexpired_snapshot_listing()
+        .expect("the replica's scan stored its listing");
+    let mut counted: Vec<(i64, Precision<usize>)> = listing
+        .files
+        .iter()
+        .map(|file| {
+            let statistics = file.statistics.as_ref().expect("the file has statistics");
+            let Some(ScalarValue::Int64(Some(max))) =
+                statistics.column_statistics[0].max_value.get_value()
+            else {
+                panic!("the file has an id maximum");
+            };
+            (max / 10, statistics.num_rows)
+        })
+        .collect();
+    counted.sort_by_key(|(file, _)| *file);
+    assert_eq!(
+        counted,
+        vec![
+            (0, Precision::Exact(9)),
+            (1, Precision::Exact(10)),
+            (2, Precision::Exact(10)),
+            (3, Precision::Exact(9)),
+        ],
+        "each file's row count is its live rows"
+    );
+    assert_eq!(
+        rows_as_text(
+            &replica_ctx,
+            &replica,
+            name,
+            &format!("SELECT COUNT(*) AS n, MIN(id) AS lo, MAX(id) AS hi, SUM(value) AS total FROM {name}"),
+        )
+        .await,
+        "+----+----+----+-------+\n| n  | lo | hi | total |\n+----+----+----+-------+\n| 38 | 1  | 38 | 7410  |\n+----+----+----+-------+",
+        "the replica's aggregates count the live rows"
+    );
+
+    for sql in [
+        format!("SELECT COUNT(*), MIN(id), MAX(id), SUM(value) FROM {name}"),
+        format!("SELECT id FROM {name} WHERE id <= 1 OR id >= 38 ORDER BY id"),
+        format!("SELECT COUNT(*) FROM (SELECT id FROM {name} LIMIT 38)"),
+    ] {
+        assert_eq!(
+            rows_as_text(&replica_ctx, &replica, name, &sql).await,
+            rows_as_text(&ctx, &fixture.provider, name, &sql).await,
+            "the replica answers {sql} as the writer does"
+        );
+    }
 }
 
 /// `batch` declared again as batch `number` of `slice`, as a stager that

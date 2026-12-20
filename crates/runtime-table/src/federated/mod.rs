@@ -390,7 +390,7 @@ impl FederatedTable {
                     tracing::warn!(
                         dataset = %dataset.name,
                         "Schema change detected ({change}), but the '{engine}' acceleration engine does not support in-place schema evolution. Serving the existing acceleration and retrying the source until its schema matches",
-                        engine = engine.map(|e| e.to_string()).unwrap_or_default(),
+                        engine = engine.map_or_default(|e| e.to_string()),
                     );
                     return Self::Deferred(Self::new_deferred_with_schema(
                         Arc::clone(&dataset),

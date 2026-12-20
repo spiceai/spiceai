@@ -14,10 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Guards for upstream `DataFusion` wrong-results fixes that the `spiceai-54` fork
-//! carries as backports (see `docs/dev/fork_patches.md`). Each test runs the
-//! fix's upstream regression query in a session built from the configuration
-//! every Spice session starts from, and fails if the backport is lost when the
+//! Guards for `DataFusion` wrong-results fixes that the `spiceai-55` fork
+//! carries, as backports or as its own patches (see `docs/dev/fork_patches.md`).
+//! Each test runs the fix's regression query in a session built from the
+//! configuration every Spice session starts from, and fails if the fix is lost when the
 //! fork is re-cut.
 //!
 //! It also guards fork patches whose loss changes no answer, only what a query
@@ -404,6 +404,83 @@ async fn a_cast_aggregate_is_not_answered_from_uncast_statistics() {
         )
         .await,
         Ok(owned(&["1,100"]))
+    );
+}
+
+/// spiceai/datafusion#262, for the class apache/datafusion#23095 tracks.
+/// `unwrap_cast` rewrote `CAST(price AS BIGINT) = 173665` over a `DECIMAL(15, 2)`
+/// column into `price = 173665.00`, as if a cast that truncates two fractional
+/// digits kept every value apart; the filter then kept only a row equal to the
+/// literal instead of the four whose truncated value is 173665 (#14969). A cast
+/// to a decimal of smaller scale rounds the same way. The cast to a larger scale
+/// is the control: it is injective, so that filter is still folded onto the
+/// column.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_on_a_decimal_cast_that_drops_digits_keeps_the_cast() {
+    let ctx = spice_session(|_| {});
+    run_statements(
+        &ctx,
+        &[
+            "CREATE TABLE decimal_narrow(k INT, price DECIMAL(15, 2)) AS VALUES \
+          (1, 173664.94), (2, 173665.29), (3, 173665.47), (4, 173665.73), \
+          (5, 173665.91), (6, 173666.04), (7, 205623.50), (8, 193846.25)",
+        ],
+    )
+    .await;
+    let cases: [(&str, &[&str]); 8] = [
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) = 173665 ORDER BY k",
+            &["2", "3", "4", "5"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) > 173664 \
+             AND CAST(price AS BIGINT) < 173666 ORDER BY k",
+            &["2", "3", "4", "5"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) <= 173665 ORDER BY k",
+            &["1", "2", "3", "4", "5"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS BIGINT) <> 173665 ORDER BY k",
+            &["1", "6", "7", "8"],
+        ),
+        // Two members, because the simplifier folds a one-member list into `=`
+        // before the IN-list guard is consulted.
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS INT) IN (173665, 173666) ORDER BY k",
+            &["2", "3", "4", "5", "6"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(15, 0)) = 173665 ORDER BY k",
+            &["1", "2", "3"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(15, 1)) = CAST(173665.5 AS DECIMAL(15, 1)) ORDER BY k",
+            &["3"],
+        ),
+        (
+            "SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(20, 4)) = CAST(173665.29 AS DECIMAL(20, 4)) ORDER BY k",
+            &["2"],
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(answer(&ctx, sql).await, Ok(owned(expected)), "{sql}");
+    }
+    let plan = answer(
+        &ctx,
+        "EXPLAIN SELECT k FROM decimal_narrow WHERE CAST(price AS DECIMAL(20, 4)) = CAST(173665.29 AS DECIMAL(20, 4))",
+    )
+    .await
+    .expect("explain runs")
+    .join("\n");
+    let filter = plan
+        .lines()
+        .find(|line| line.contains("Filter: "))
+        .expect("the logical plan keeps a Filter");
+    assert!(
+        filter.contains("decimal_narrow.price = ") && !filter.contains("CAST("),
+        "the widening cast still folds onto the column:\n{plan}"
     );
 }
 
@@ -2070,6 +2147,84 @@ fn group_values_column_keeps_every_group_after_emitting_its_first_groups() {
                     assert_eq!(got, key, "seed {seed} step {step}: emitted group {row}");
                 }
             }
+        }
+    }
+}
+
+/// spiceai/datafusion#338, a backport of apache/datafusion#26455. A sort key
+/// that is constant within each `UNION ALL` arm but differs between arms was
+/// dropped from the key of the partitioned `TopK` under the merge. All of that
+/// `TopK`'s partitions share one threshold, so the threshold the `c0 = 5` arm
+/// published on `c1` alone discarded rows the `c0 = 1` arm needed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partitioned_topk_keeps_a_sort_key_that_is_constant_in_each_union_arm() {
+    for target_partitions in [1, 4] {
+        let ctx = spice_session(|config| {
+            config.options_mut().execution.target_partitions = target_partitions;
+        });
+        run_statements(
+            &ctx,
+            &[
+                "CREATE TABLE t(id BIGINT, g BIGINT) AS VALUES (0, 0), (1, 0), (2, 1), (3, 1), (4, 1)",
+                "CREATE TABLE subjects(subject VARCHAR) AS VALUES ('math'), ('art'), ('bio'), ('math'), ('art'), ('bio'), ('art')",
+            ],
+        )
+        .await;
+        assert_eq!(
+            answer(
+                &ctx,
+                "SELECT 5 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE g = 0 \
+                 ORDER BY c0, c1 LIMIT 2",
+            )
+            .await,
+            Ok(owned(&["1,0", "1,1"])),
+            "two arms, target_partitions = {target_partitions}"
+        );
+        assert_eq!(
+            answer(
+                &ctx,
+                "SELECT 5 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 3 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE g = 0 \
+                 ORDER BY c0, c1 LIMIT 2",
+            )
+            .await,
+            Ok(owned(&["1,0", "1,1"])),
+            "three arms, target_partitions = {target_partitions}"
+        );
+        // Every distinct value first, then the column's other rows, each arm
+        // tagged with its own priority.
+        assert_eq!(
+            answer(
+                &ctx,
+                "SELECT subject, priority FROM ( \
+                   SELECT subject, 1 AS priority FROM (SELECT DISTINCT subject FROM subjects) \
+                   UNION ALL SELECT subject, 2 AS priority FROM subjects \
+                 ) combined ORDER BY priority, subject LIMIT 4",
+            )
+            .await,
+            Ok(owned(&["art,1", "bio,1", "math,1", "art,2"])),
+            "distinct values first, target_partitions = {target_partitions}"
+        );
+        if target_partitions > 1 {
+            // The key the bug dropped: the partitioned TopK sorts on the arm's
+            // constant before the column.
+            let plan = answer(
+                &ctx,
+                "EXPLAIN SELECT 5 AS c0, id AS c1 FROM t \
+                 UNION ALL SELECT 1 AS c0, id AS c1 FROM t WHERE g = 0 \
+                 ORDER BY c0, c1 LIMIT 2",
+            )
+            .await
+            .expect("the query plans")
+            .join("\n");
+            assert!(
+                plan.contains(
+                    "TopK(fetch=2), expr=[c0@0 ASC NULLS LAST, c1@1 ASC NULLS LAST], preserve_partitioning=[true]"
+                ),
+                "the partitioned TopK keeps the per-arm constant in its key:\n{plan}"
+            );
         }
     }
 }

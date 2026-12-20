@@ -1,5 +1,5 @@
 name: object-native-otlp-metrics
-duration: 90s
+duration: 58s
 tags: []
 description: >
   Three instances share one state location in a RustFS bucket, an OTLP
@@ -46,19 +46,20 @@ spicepod:
         s3_secret: ${sources.lake.secret}
         allow_http: 'true'
   datasets:
-    - from: sink:otel_metrics
+    - from: otlp:metrics
       name: otel_metrics
       access: read_write
-      params: { otlp_metrics: all }
       acceleration:
         enabled: true
         engine: cayenne
         mode: file
         refresh_mode: append
         primary_key: (time_unix_nano, series_hash)
-    - from: sink:otel_logs
+    - from: otlp:logs
       name: otel_logs
-      params: { otlp_logs: all }
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
       acceleration:
         enabled: true
         engine: cayenne

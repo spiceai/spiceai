@@ -525,10 +525,12 @@ fn placed_options(
 /// `settings_change: rebuild`: their files are flat under each table's
 /// directory, so the startup check of stored data files (which compares a
 /// snapshot folder) does not apply and no rebuild is asked for, and the rows
-/// are exact.
+/// are exact. The key delete writes its deletion vector as an object, so the
+/// keyed table's directory holds a `deletions` folder the check must pass over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_compacted_and_key_deleted_local_dataset_reopens_without_a_rebuild() {
     use cayenne::metadata::SettingsChangeAction;
+    use cayenne::provider::InlineDeletionVectors;
     let directory = tempfile::tempdir().expect("temp dir");
     let location = Location::Local(directory.path().join("state"));
     let store = location.store();
@@ -546,6 +548,7 @@ async fn a_compacted_and_key_deleted_local_dataset_reopens_without_a_rebuild() {
                 ctx.runtime_env(),
                 object_store_config(&store, &data_url),
             )
+            .with_inline_deletion_vectors(InlineDeletionVectors::Never)
             .create(placed_options(
                 name,
                 &data_url,
@@ -654,6 +657,7 @@ async fn a_compacted_and_key_deleted_local_dataset_reopens_without_a_rebuild() {
             ctx.runtime_env(),
             object_store_config(&store, &data_url),
         )
+        .with_inline_deletion_vectors(InlineDeletionVectors::Never)
         .create(placed_options(
             name,
             &data_url,
@@ -672,13 +676,18 @@ async fn a_compacted_and_key_deleted_local_dataset_reopens_without_a_rebuild() {
             Err(error) => Err(error.to_string()),
         });
     }
-    let deletions = vec!["deletions".to_string()];
+    // Each table's metastore blobs (its schema, at least) are in its own
+    // directory's `blobs/`, beside its deletion vectors.
+    let blobs = || "blobs".to_string();
     assert_eq!(
         (compacted, deletion_vectors > 0, folders, after),
         (
             true,
             true,
-            vec![("events", Vec::new()), ("orders", deletions)],
+            vec![
+                ("events", vec![blobs()]),
+                ("orders", vec![blobs(), "deletions".to_string()])
+            ],
             vec![Ok(events_rows), Ok(orders_rows)],
         ),
         "compacted, a deletion vector written, each table directory's folders, rows after the reopen"
@@ -1072,4 +1081,100 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
         .expect("reopen with the lookup and FTS indexes");
     assert_eq!(table.table_id(), table_id);
     assert_eq!(runs(catalog).await, after_overwrite);
+}
+
+/// `text_match` on the native index returns every matching row with the table's schema,
+/// across data files, and evaluates regex clauses. `text_search` reads a regex as words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_match_returns_every_match_and_evaluates_regexes() {
+    use arrow::array::AsArray;
+    use cayenne::full_text_index::FullTextWrite;
+    use cayenne::metadata::SettingsChangeAction;
+
+    let directory = tempfile::tempdir().expect("temporary state directory");
+    let location = Location::Local(directory.path().join("state"));
+    let store = location.store();
+    let native = location.open_catalog(&store).await;
+    let (_, root) = location.prefix_and_root();
+    let name = "notes";
+    let data_url = format!(
+        "{root}/{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let mut options = placed_options(name, &data_url, false, SettingsChangeAction::default());
+    options.schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            object_store_config(&store, &data_url),
+        )
+        .with_full_text_write(FullTextWrite::for_local_search("body".to_string()))
+        .create(options)
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register table");
+    // Three appends: three data files, each with its own index run.
+    for sql in [
+        "INSERT INTO notes VALUES (1, 'red apple'), (2, 'blue sky'), (3, 'red car')",
+        "INSERT INTO notes VALUES (4, 'red sun'), (5, 'green leaf'), (6, 'rod iron')",
+        "INSERT INTO notes VALUES (7, 'red wine'), (8, NULL), (9, 'blue brick')",
+    ] {
+        ctx.sql(sql)
+            .await
+            .expect("plan insert")
+            .collect()
+            .await
+            .expect("insert");
+    }
+
+    let ids = |provider: Arc<dyn TableProvider>| {
+        let ctx = &ctx;
+        async move {
+            let batches = ctx
+                .read_table(provider)
+                .expect("read provider")
+                .select_columns(&["id"])
+                .expect("select id")
+                .collect()
+                .await
+                .expect("run query");
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+    };
+
+    let red = table.local_text_match("red").expect("native text match");
+    assert_eq!(red.schema(), table.table_schema(), "no _score column");
+    assert_eq!(ids(red).await, vec![1, 3, 4, 7]);
+    let regex = table.local_text_match("body:/r.d/").expect("regex match");
+    assert_eq!(ids(regex).await, vec![1, 3, 4, 6, 7]);
+    let regex = table
+        .local_text_match("body:/bl.*/")
+        .expect("prefix regex match");
+    assert_eq!(ids(regex).await, vec![2, 9]);
+    // text_search keeps Tantivy's query parser rule: without regexes allowed, the clause is
+    // read as words, and no row contains them.
+    let search = table
+        .local_text_search("body:/bl.*/", None, false)
+        .expect("native text search");
+    assert_eq!(ids(search).await, Vec::<i64>::new());
 }

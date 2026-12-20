@@ -218,6 +218,11 @@ impl AccelerationSource for InternalAccelerationSource {
         None
     }
 
+    fn native_full_text_column(&self) -> Option<&str> {
+        // Internal tables have no Spicepod columns and no full-text search.
+        None
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

@@ -1011,7 +1011,7 @@ mod tests {
             ] {
                 for expr in [
                     cast(operand.clone(), text.clone()),
-                    try_cast(operand.clone(), text.clone()),
+                    try_cast(operand, text.clone()),
                 ] {
                     assert!(
                         !duckdb_can_evaluate_expression(&expr, Some(&scope)),
@@ -1043,7 +1043,7 @@ mod tests {
             for operand in [col("s"), col("a"), col("n"), lit("\\xFF")] {
                 for expr in [
                     cast(operand.clone(), binary.clone()),
-                    try_cast(operand.clone(), binary.clone()),
+                    try_cast(operand, binary.clone()),
                 ] {
                     for scope in [Some(&scope), None] {
                         assert!(

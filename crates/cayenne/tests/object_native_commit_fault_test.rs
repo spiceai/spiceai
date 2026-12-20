@@ -27,8 +27,12 @@ use object_store_sim::{
     fault::{Fault, FaultStore},
 };
 
+/// The catalog's log, beside the `v1/datasets/` folder its datasets are in,
+/// where a data path names a dataset folder's data (`v1/datasets/<folder>/data`).
+const CATALOG: &str = "v1/catalog";
+
 fn is_head(path: &Path) -> bool {
-    path.as_ref() == "catalog/head"
+    path.as_ref() == format!("{CATALOG}/head")
 }
 
 /// Head CAS requests that reached storage and succeeded.
@@ -41,7 +45,7 @@ fn landed_head_writes(store: &FaultStore) -> usize {
 }
 
 async fn head_commit(store: &Arc<dyn ObjectStore>) -> u64 {
-    let (reader, _) = Reader::open(Arc::clone(store), Path::from("catalog"))
+    let (reader, _) = Reader::open(Arc::clone(store), Path::from(CATALOG))
         .await
         .expect("open the head log");
     reader.state().head.commit
@@ -50,7 +54,7 @@ async fn head_commit(store: &Arc<dyn ObjectStore>) -> u64 {
 /// The writer generation the head records: it rises each time a writer takes
 /// the log over, including a writer that reopens it.
 async fn head_lease(store: &Arc<dyn ObjectStore>) -> u64 {
-    let (reader, _) = Reader::open(Arc::clone(store), Path::from("catalog"))
+    let (reader, _) = Reader::open(Arc::clone(store), Path::from(CATALOG))
         .await
         .expect("open the head log");
     reader.state().head.lease
@@ -59,7 +63,7 @@ async fn head_lease(store: &Arc<dyn ObjectStore>) -> u64 {
 async fn setup() -> (Arc<FaultStore>, Arc<dyn ObjectStore>, ObjectNativeCatalog) {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
-    let catalog = ObjectNativeCatalog::create(Arc::clone(&store), Path::from("catalog"))
+    let catalog = ObjectNativeCatalog::create(Arc::clone(&store), Path::from(CATALOG))
         .await
         .expect("create the catalog");
     catalog
@@ -93,7 +97,7 @@ async fn a_lost_response_resolves_to_one_accepted_commit() {
         Some(b"2".to_vec())
     );
     drop(catalog);
-    let reopened = ObjectNativeCatalog::open(Arc::clone(&store), Path::from("catalog"))
+    let reopened = ObjectNativeCatalog::open(Arc::clone(&store), Path::from(CATALOG))
         .await
         .expect("reopen");
     assert_eq!(
@@ -153,7 +157,7 @@ async fn reads_never_see_a_commit_before_it_returns() {
     let catalog = Arc::new(
         ObjectNativeCatalog::create_with_config(
             Arc::clone(&store),
-            Path::from("catalog"),
+            Path::from(CATALOG),
             cayenne::metastore::object_native::NativeCatalogConfig {
                 publish_attempts: 2,
                 retry_delay: std::time::Duration::from_millis(10),
@@ -259,7 +263,7 @@ async fn landed_unconfirmed() -> (Arc<FaultStore>, Arc<InMemory>, Arc<ObjectNati
     let catalog = Arc::new(
         ObjectNativeCatalog::create_with_config(
             store,
-            Path::from("catalog"),
+            Path::from(CATALOG),
             cayenne::metastore::object_native::NativeCatalogConfig {
                 publish_attempts: 2,
                 retry_delay: std::time::Duration::from_millis(10),
@@ -302,7 +306,7 @@ async fn a_landed_unconfirmed_commit_recovers_the_commits_of_a_writer_that_took_
     let (faults, inner, catalog) = landed_unconfirmed().await;
     let successor = ObjectNativeCatalog::open(
         Arc::clone(&inner) as Arc<dyn ObjectStore>,
-        Path::from("catalog"),
+        Path::from(CATALOG),
     )
     .await
     .expect("another instance takes the log over");
@@ -344,7 +348,7 @@ async fn a_landed_unconfirmed_commit_whose_reopen_fails_once_leaves_the_successo
     let (faults, inner, catalog) = landed_unconfirmed().await;
     let successor = ObjectNativeCatalog::open(
         Arc::clone(&inner) as Arc<dyn ObjectStore>,
-        Path::from("catalog"),
+        Path::from(CATALOG),
     )
     .await
     .expect("another instance takes the log over");
@@ -467,7 +471,7 @@ async fn a_read_during_a_hung_recovery_is_bounded_by_the_read_back_wait() {
 async fn committed_value(store: &Arc<dyn ObjectStore>, key: &str) -> Option<Vec<u8>> {
     ObjectNativeCatalog::open_with_config(
         Arc::clone(store),
-        Path::from("catalog"),
+        Path::from(CATALOG),
         cayenne::metastore::object_native::NativeCatalogConfig {
             access: cayenne::metastore::object_native::Access::Replica,
             ..cayenne::metastore::object_native::NativeCatalogConfig::default()
@@ -493,7 +497,7 @@ async fn a_change_buffered_behind_an_unknown_outcome_is_not_committed_after_reco
     let catalog = Arc::new(
         ObjectNativeCatalog::create_with_config(
             Arc::clone(&store),
-            Path::from("catalog"),
+            Path::from(CATALOG),
             cayenne::metastore::object_native::NativeCatalogConfig {
                 publish_attempts: 2,
                 retry_delay: std::time::Duration::from_millis(10),
@@ -622,7 +626,7 @@ async fn a_write_that_waited_across_a_reopen_is_not_acknowledged_by_later_commit
     let catalog = Arc::new(
         ObjectNativeCatalog::create_with_config(
             Arc::clone(&store),
-            Path::from("catalog"),
+            Path::from(CATALOG),
             cayenne::metastore::object_native::NativeCatalogConfig {
                 publish_attempts: 2,
                 retry_delay: std::time::Duration::from_millis(10),
@@ -751,7 +755,7 @@ async fn a_scope_that_flushes_only_after_a_reopen_dropped_its_change_is_not_ackn
     let catalog = Arc::new(
         ObjectNativeCatalog::create_with_config(
             Arc::clone(&store),
-            Path::from("catalog"),
+            Path::from(CATALOG),
             cayenne::metastore::object_native::NativeCatalogConfig {
                 publish_attempts: 2,
                 retry_delay: std::time::Duration::from_millis(10),
@@ -859,7 +863,7 @@ async fn a_same_record_owner_that_commits_after_a_reopen_dropped_its_change_is_n
     let catalog = Arc::new(
         ObjectNativeCatalog::create_with_config(
             Arc::clone(&store),
-            Path::from("catalog"),
+            Path::from(CATALOG),
             cayenne::metastore::object_native::NativeCatalogConfig {
                 publish_attempts: 2,
                 retry_delay: std::time::Duration::from_millis(10),
@@ -950,7 +954,7 @@ async fn a_same_record_owner_that_commits_after_a_reopen_dropped_its_change_is_n
 async fn a_group_commit_of_many_changes_is_acknowledged() {
     use cayenne::MetadataCatalog;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let catalog = ObjectNativeCatalog::create(Arc::clone(&store), Path::from("catalog"))
+    let catalog = ObjectNativeCatalog::create(Arc::clone(&store), Path::from(CATALOG))
         .await
         .expect("create the catalog");
     let orders = create(&catalog, "orders").await;
@@ -985,7 +989,7 @@ async fn a_group_commit_whose_caller_stops_during_its_spill_keeps_reads_on_the_l
     let catalog = Arc::new(
         ObjectNativeCatalog::create_with_config(
             Arc::clone(&store),
-            Path::from("catalog"),
+            Path::from(CATALOG),
             cayenne::metastore::object_native::NativeCatalogConfig {
                 log: object_store_occ::headlog::HeadLogConfig {
                     spill_above_bytes: 64,
@@ -1079,7 +1083,7 @@ async fn head_lease_at(store: &Arc<dyn ObjectStore>, log: Path) -> u64 {
 #[tokio::test]
 async fn a_fenced_catalog_stops_and_its_change_is_absent() {
     let (_faults, store, catalog) = setup().await;
-    let successor = ObjectNativeCatalog::open(Arc::clone(&store), Path::from("catalog"))
+    let successor = ObjectNativeCatalog::open(Arc::clone(&store), Path::from(CATALOG))
         .await
         .expect("take over");
     let before = head_commit(&store).await;
@@ -1138,7 +1142,7 @@ fn record_actions(encoded: &[u8]) -> Vec<cayenne_metastore_actions::Action> {
 async fn committed_positions(store: &Arc<dyn ObjectStore>, dataset: &str) -> Vec<Vec<String>> {
     let log = cayenne::metastore::object_native::dataset_log_at(
         Arc::clone(store),
-        &Path::from("catalog"),
+        &Path::from(CATALOG),
         dataset,
     )
     .await
@@ -1166,9 +1170,13 @@ async fn committed_positions(store: &Arc<dyn ObjectStore>, dataset: &str) -> Vec
         .collect()
 }
 
+/// Create table `name` with its data in its own dataset folder of the catalog's
+/// location, so its blobs are named under its directory, `<data>/<id>/blobs/`,
+/// and retire as its data files do.
 async fn create(catalog: &ObjectNativeCatalog, name: &str) -> String {
     use cayenne::MetadataCatalog;
     use cayenne::metadata::{CreateTableOptions, VortexConfig};
+    use cayenne::metastore::object_native::new_dataset_folder;
     let schema = Arc::new(arrow::datatypes::Schema::new(vec![
         arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
     ]));
@@ -1178,7 +1186,11 @@ async fn create(catalog: &ObjectNativeCatalog, name: &str) -> String {
             schema,
             primary_key: vec!["id".to_string()],
             on_conflict: None,
-            base_path: format!("s3://bucket/v1/datasets/{name}/data"),
+            base_path: format!(
+                "s3://bucket/{}/{}/data",
+                catalog.datasets_prefix(),
+                new_dataset_folder(name)
+            ),
             partition_column: None,
             vortex_config: VortexConfig::default(),
         })
@@ -1252,7 +1264,7 @@ async fn a_name_dropped_in_a_deferred_scope_can_be_created_again() {
     let second = create(&catalog, "orders").await;
     assert_ne!(first, second);
     drop(catalog);
-    let reopened = ObjectNativeCatalog::open(Arc::clone(&store), Path::from("catalog"))
+    let reopened = ObjectNativeCatalog::open(Arc::clone(&store), Path::from(CATALOG))
         .await
         .expect("the log replays");
     assert_eq!(
@@ -1988,6 +2000,97 @@ mod data_path {
             }
             overwrite_with_lost_response(true, inline, true, 100).await;
         }
+    }
+
+    /// A delete that empties one file and keeps five rows of another, so its
+    /// commit takes the first file out and writes a vector for the second,
+    /// whose commit lands, or does not, with its response lost while the head
+    /// cannot be read. The delete is not acknowledged, and the table refuses
+    /// queries until it reloads, then serves what the store holds.
+    async fn file_removing_delete_with_lost_response(landed: bool) {
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let native = Arc::new(catalog(&store).await);
+        let shared: Arc<dyn MetadataCatalog> = Arc::clone(&native) as Arc<dyn MetadataCatalog>;
+        let placed = place_with_config(
+            &store,
+            &shared,
+            "orders",
+            true,
+            None,
+            false,
+            VortexConfig {
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                // Each insert stays its own file.
+                compaction_trigger_files: 1_000,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        insert(&placed.ctx, "orders", 1, 10)
+            .await
+            .expect("first file");
+        insert(&placed.ctx, "orders", 11, 20)
+            .await
+            .expect("second file");
+        let before: Vec<(i64, i64)> = (1..=20).map(|id| (id, id * 10)).collect();
+        assert_eq!(rows(&placed.ctx).await, before);
+        let mut reopens = native.reopen_watch("orders").expect("reopen requests");
+        let head = dataset_head(&native, "orders");
+        let cas_head = head.clone();
+        faults.arm(Op::Cas, move |path: &Path| path == &cas_head, Fault::Hold);
+        let ctx = placed.ctx.clone();
+        let delete = tokio::spawn(async move {
+            ctx.sql("DELETE FROM orders WHERE id <= 15")
+                .await?
+                .collect()
+                .await
+        });
+        let request =
+            tokio::time::timeout(std::time::Duration::from_secs(15), faults.wait_held(None))
+                .await
+                .expect("the delete attempts a head CAS");
+        let get_head = head.clone();
+        faults.fail_while(Op::Get, move |path: &Path| path == &get_head);
+        if landed {
+            faults.deliver(request).await.expect("the delete lands");
+        } else {
+            let retry_head = head.clone();
+            faults.fail_while(Op::Cas, move |path: &Path| path == &retry_head);
+        }
+        faults.drop_response(request).expect("the response is lost");
+        let deleted = tokio::time::timeout(std::time::Duration::from_secs(70), delete)
+            .await
+            .expect("the delete resolves")
+            .expect("the delete task");
+        deleted.expect_err("a delete whose outcome is unknown is not acknowledged");
+        let refused = count(&placed.ctx, "orders")
+            .await
+            .expect_err("a delete whose outcome is unknown refuses queries")
+            .to_string();
+        assert!(
+            refused.contains("writes and queries are refused until the dataset reloads"),
+            "{refused}"
+        );
+        faults.clear_rules();
+        tokio::time::timeout(std::time::Duration::from_secs(30), reopens.changed())
+            .await
+            .expect("the dataset asks to reload once its log serves reads")
+            .expect("the log is open");
+        let placed = place(&store, &shared, "orders", false, Some(placed.data_url)).await;
+        let after: Vec<(i64, i64)> = (16..=20).map(|id| (id, id * 10)).collect();
+        let expected = if landed { after } else { before };
+        assert_eq!(rows(&placed.ctx).await, expected, "landed: {landed}");
+    }
+
+    #[tokio::test]
+    async fn a_file_removing_delete_whose_outcome_is_unknown_refuses_queries_until_reload() {
+        tokio::join!(
+            file_removing_delete_with_lost_response(true),
+            file_removing_delete_with_lost_response(false),
+        );
     }
 
     #[tokio::test]
@@ -3617,10 +3720,21 @@ fn protected_snapshot<'a>(
         dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
         files: &[],
         full_text_run: None,
+        lookup_runs: &[],
     }
 }
 
 use crate::common::one_file;
+
+/// `keys` without the table's blobs (`blobs/<id>`), and how many blobs there
+/// were.
+fn split_blob_keys(
+    keys: std::collections::BTreeSet<String>,
+) -> (std::collections::BTreeSet<String>, usize) {
+    let (blobs, files): (std::collections::BTreeSet<String>, _) =
+        keys.into_iter().partition(|key| key.starts_with("blobs/"));
+    (files, blobs.len())
+}
 
 /// A retirement licenses deleting files only once it is committed. While the
 /// change that takes a protected snapshot's file out of the live set is
@@ -3652,9 +3766,10 @@ async fn retired_files_are_answered_from_committed_state_only() {
         catalog
             .committed_file_keys(&orders)
             .await
-            .expect("read committed keys"),
-        Some(std::collections::BTreeSet::from([first_key.clone()])),
-        "the authoritative key read includes live files"
+            .expect("read committed keys")
+            .map(split_blob_keys),
+        Some((std::collections::BTreeSet::from([first_key.clone()]), 1)),
+        "the authoritative key read includes live files, and the table's schema blob"
     );
 
     cayenne::catalog::with_deferred_commits(async {
@@ -3697,13 +3812,14 @@ async fn retired_files_are_answered_from_committed_state_only() {
         catalog
             .committed_file_keys(&orders)
             .await
-            .expect("read committed keys"),
-        Some(std::collections::BTreeSet::from([first_key.clone()])),
-        "the authoritative key read includes retired files"
+            .expect("read committed keys")
+            .map(split_blob_keys),
+        Some((std::collections::BTreeSet::from([first_key.clone()]), 1)),
+        "the authoritative key read includes retired files, and the table's schema blob"
     );
 
     // A successor reads the record from storage alone, and fences this catalog.
-    let successor = ObjectNativeCatalog::open(Arc::clone(&store), Path::from("catalog"))
+    let successor = ObjectNativeCatalog::open(Arc::clone(&store), Path::from(CATALOG))
         .await
         .expect("take over");
     assert_eq!(
@@ -3735,7 +3851,7 @@ async fn retired_files_are_answered_from_committed_state_only() {
         successor.retired_files(&orders).await.expect("read"),
         Some(vec![])
     );
-    let reopened = ObjectNativeCatalog::open(Arc::clone(&store), Path::from("catalog"))
+    let reopened = ObjectNativeCatalog::open(Arc::clone(&store), Path::from(CATALOG))
         .await
         .expect("reopen");
     assert_eq!(
@@ -3749,7 +3865,7 @@ async fn retired_files_are_answered_from_committed_state_only() {
 async fn dataset_head_commit(store: &Arc<dyn ObjectStore>, dataset: &str) -> u64 {
     let log = cayenne::metastore::object_native::dataset_log_at(
         Arc::clone(store),
-        &Path::from("catalog"),
+        &Path::from(CATALOG),
         dataset,
     )
     .await
@@ -3777,21 +3893,35 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
     let orders = create(&catalog, "orders").await;
     let before = dataset_head_commit(&store, "orders").await;
 
-    let statistics_blob = b"statistics whose upload is held".to_vec();
+    // Column statistics too large to carry in the record (8 KiB at most), so
+    // they upload.
+    let statistics_blob = vec![b's'; 64 * 1024];
     let ndv_sketches = b"ndv sketches uploaded alongside".to_vec();
     // Hold both blob uploads, so a commit waiting on either one shows. A rule
-    // holds one request, so each blob gets its own.
-    for blob in [&statistics_blob, &ndv_sketches] {
-        let digest = blake3::hash(blob).to_hex().to_string();
+    // holds one request, so each blob gets its own. Each is created once under
+    // the table's `blobs/`.
+    let table_blobs = format!("/{orders}/blobs/");
+    for _ in 0..2 {
+        let table_blobs = table_blobs.clone();
         faults.arm(
-            Op::Put,
-            move |path| {
-                path.as_ref().contains("/objects/blobs/")
-                    && path.as_ref().ends_with(digest.as_str())
-            },
+            Op::Create,
+            move |path| path.as_ref().contains(&table_blobs),
             Fault::Hold,
         );
     }
+    let blob_keys = |keys: Option<std::collections::BTreeSet<String>>| {
+        keys.expect("settled state")
+            .into_iter()
+            .filter(|key| key.starts_with("blobs/"))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let schema_only = blob_keys(
+        catalog
+            .committed_file_keys(&orders)
+            .await
+            .expect("read committed keys"),
+    );
+    assert_eq!(schema_only.len(), 1, "the table's schema blob");
     let update = tokio::spawn({
         let catalog = Arc::clone(&catalog);
         let stats = TableStatistics {
@@ -3800,6 +3930,7 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
             num_rows: 7,
             num_rows_exact: true,
             ndv_sketches: Some(ndv_sketches.clone()),
+            sketched_files: Vec::new(),
         };
         async move { catalog.upsert_table_statistics(&stats).await }
     });
@@ -3827,6 +3958,19 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
     let mut still_held = faults.held_ids();
     still_held.sort_unstable();
     assert_eq!(still_held, held, "both uploads are still held");
+    // An upload no commit names yet counts as named, so the orphan sweep
+    // never retires it, whatever its age.
+    let while_held = blob_keys(
+        catalog
+            .committed_file_keys(&orders)
+            .await
+            .expect("read committed keys"),
+    );
+    assert_eq!(
+        (while_held.len(), while_held.is_superset(&schema_only)),
+        (3, true),
+        "the schema blob and both held uploads: {while_held:?}"
+    );
     assert!(
         catalog
             .get_table_statistics(&orders)
@@ -3856,4 +4000,15 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
     assert_eq!(stored.ndv_sketches, Some(ndv_sketches));
     assert_eq!(stored.num_rows, 7);
     assert!(stored.num_rows_exact);
+    // Once committed, the uploads are named by the state, not held.
+    assert_eq!(
+        blob_keys(
+            catalog
+                .committed_file_keys(&orders)
+                .await
+                .expect("read committed keys")
+        ),
+        while_held,
+        "the schema, statistics and NDV blobs, live"
+    );
 }

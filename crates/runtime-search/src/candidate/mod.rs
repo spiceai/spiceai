@@ -15,7 +15,6 @@ limitations under the License.
 */
 
 pub mod text;
-#[cfg(feature = "elasticsearch")]
 pub mod udtf_text;
 pub mod vector;
 pub mod vector_udtf;

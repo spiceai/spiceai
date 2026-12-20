@@ -713,31 +713,21 @@ impl DatasetSpec {
 
     /// Whether Cayenne's own full-text index serves this dataset's search: a
     /// file-mode acceleration whose state is in the object-native metastore
-    /// (`object_native`, from `runtime.params.cayenne_vnext`), with no external
-    /// search engine named at the dataset or on a column. The index lives
-    /// beside the data in `runtime.state.location`, addresses rows by data file
-    /// and row number, and so needs no primary key. The Cayenne accelerator
-    /// makes the same choice when it creates the table, and the two must agree.
-    ///
-    /// The native index covers one column per dataset; a dataset with several
-    /// full-text columns keeps the Tantivy index until it covers more.
+    /// (`object_native`, from `runtime.params.cayenne_vnext`) and a
+    /// [`Self::native_full_text_column`]. The index lives beside the data in
+    /// `runtime.state.location`, addresses rows by data file and row number,
+    /// and so needs no primary key. The Cayenne accelerator makes the same
+    /// choice when it creates the table, and the two must agree.
     #[must_use]
     pub fn uses_native_full_text(&self, object_native: bool) -> bool {
-        let full_text_columns = self
-            .columns
-            .iter()
-            .filter(|c| c.full_text_search.as_ref().is_some_and(|cfg| cfg.enabled))
-            .count();
-        object_native
-            && self.is_file_accelerated()
-            && full_text_columns == 1
-            && self.fts_engine().is_none()
-            && self.columns.iter().all(|column| {
-                column
-                    .full_text_search
-                    .as_ref()
-                    .is_none_or(|config| !config.enabled || config.engine.is_none())
-            })
+        object_native && self.is_file_accelerated() && self.native_full_text_column().is_some()
+    }
+
+    /// The column Cayenne's native full-text index would cover; see
+    /// [`crate::column::native_full_text_column`].
+    #[must_use]
+    pub fn native_full_text_column(&self) -> Option<&str> {
+        crate::column::native_full_text_column(&self.columns, self.fts_engine())
     }
 
     /// Returns the dataset-level FTS engine name if configured and enabled.

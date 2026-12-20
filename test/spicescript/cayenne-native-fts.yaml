@@ -16,7 +16,9 @@ description: >
   answer the same. `/v1/search` returns each match's key, or no
   `primary_key` object without one. An empty table matches
   nothing, without a coverage error. A second dataset of about 15,000 TPC-H
-  order comments checks matches and scores over realistic text.
+  order comments checks matches and scores over realistic text. An
+  accelerated view with full-text search on one column is served by the
+  native index too, with the same matches.
 
 sources:
   src: { kind: files }
@@ -76,6 +78,18 @@ spicepod:
     - from: duckdb:comments
       name: comments
       params: ${sources.duck.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        primary_key: DocId
+      columns:
+        - name: Body
+          full_text_search: { enabled: true, row_id: [DocId] }
+  views:
+    - name: docs_view
+      sql: SELECT "DocId", "Body" FROM docs
       acceleration:
         enabled: true
         engine: cayenne
@@ -183,9 +197,20 @@ steps:
   - query: SELECT "DocId" FROM text_search(docs, 'zucchini')
     oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'zucchini')
     expect-empty: true
+  # The view over `docs` matches the same rows from its own acceleration,
+  # loaded once `docs` was ready.
+  - query: SELECT "DocId" FROM text_search(docs_view, 'apple') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'apple') ORDER BY "DocId"
+  - query: SELECT "DocId" FROM text_search(docs_view, '"apple pie"') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE phrase("Body", 'apple pie') ORDER BY "DocId"
+  - query: SELECT "DocId" FROM text_search(docs_view, 'tart AND NOT apple') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'tart') AND NOT has("Body", 'apple') ORDER BY "DocId"
   # The native index answered: not a fallback to another index.
   - assert-log:
       count: { 'Executed native Cayenne full-text search dataset="docs"': '>=20' }
+    only: [native, partitioned, keyless]
+  - assert-log:
+      count: { 'Executed native Cayenne full-text search dataset="docs_view"': '>=3' }
     only: [native, partitioned, keyless]
   - assert-log: { lacks: ['Executed native Cayenne full-text search'] }
     only: tantivy

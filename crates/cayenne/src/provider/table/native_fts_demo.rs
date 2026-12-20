@@ -14,8 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! `text_search` over a Cayenne table's native full-text index runs, reading
-//! the rows an ordinary scan of the table reads.
+//! `text_search` and `text_match` over a Cayenne table's native full-text index runs,
+//! reading the rows an ordinary scan of the table reads.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -49,9 +49,47 @@ struct NativeTextQuery {
     index_key: String,
     column: String,
     text: String,
-    limit: Option<usize>,
-    include_score: bool,
+    query: LocalTextQuery,
     schema: SchemaRef,
+}
+
+/// The rows a [`NativeTextQuery`] returns.
+#[derive(Debug, Clone, Copy)]
+enum LocalTextQuery {
+    /// `text_search`: the best hits by BM25 score, up to `limit`. Regex clauses are read as
+    /// words, as in Tantivy's query parser.
+    Search {
+        limit: Option<usize>,
+        include_score: bool,
+    },
+    /// `text_match`: every matching row, unscored. Regex clauses are evaluated, as in the
+    /// Tantivy-backed `text_match`.
+    Match,
+}
+
+impl LocalTextQuery {
+    fn include_score(self) -> bool {
+        matches!(
+            self,
+            Self::Search {
+                include_score: true,
+                ..
+            }
+        )
+    }
+
+    fn request<'a>(self, text: &'a str, column: &'a str) -> SearchRequest<'a> {
+        match self {
+            Self::Search { limit, .. } => {
+                SearchRequest::new(text, column, limit.unwrap_or(usize::MAX))
+            }
+            Self::Match => {
+                let mut request = SearchRequest::new(text, column, usize::MAX);
+                request.allow_regexes();
+                request
+            }
+        }
+    }
 }
 
 impl CayenneTableProvider {
@@ -72,6 +110,29 @@ impl CayenneTableProvider {
         limit: Option<usize>,
         include_score: bool,
     ) -> Result<Arc<dyn TableProvider>> {
+        self.local_text_query(
+            text,
+            LocalTextQuery::Search {
+                limit,
+                include_score,
+            },
+        )
+    }
+
+    /// Plan a `text_match` of the local demo index: every row that matches `text`, with the
+    /// table's schema.
+    ///
+    /// # Errors
+    /// Returns an error if the table lacks a local native text index.
+    pub fn local_text_match(self: &Arc<Self>, text: &str) -> Result<Arc<dyn TableProvider>> {
+        self.local_text_query(text, LocalTextQuery::Match)
+    }
+
+    fn local_text_query(
+        self: &Arc<Self>,
+        text: &str,
+        query: LocalTextQuery,
+    ) -> Result<Arc<dyn TableProvider>> {
         let config = self
             .full_text_write
             .as_ref()
@@ -81,7 +142,7 @@ impl CayenneTableProvider {
                 DataFusionError::Plan("This table has no native text index".to_owned())
             })?;
         let schema = self.table_schema();
-        let schema = if include_score {
+        let schema = if query.include_score() {
             let mut fields = schema.fields().to_vec();
             fields.push(Arc::new(Field::new("_score", DataType::Float64, false)));
             Arc::new(Schema::new(fields))
@@ -93,8 +154,7 @@ impl CayenneTableProvider {
             index_key: config.index_key(),
             column: config.name.to_owned(),
             text: text.to_owned(),
-            limit,
-            include_score,
+            query,
             schema,
         }))
     }
@@ -131,7 +191,10 @@ impl NativeTextQuery {
         view: &super::ScanView,
         catalog: &crate::metastore::object_native::ObjectNativeCatalog,
         store: &Arc<dyn ObjectStore>,
-    ) -> Result<(BTreeMap<String, LiveFile>, Vec<crate::metadata::IndexRunRecord>)> {
+    ) -> Result<(
+        BTreeMap<String, LiveFile>,
+        Vec<crate::metadata::IndexRunRecord>,
+    )> {
         let table = &self.table;
         let raw = &view.raw;
         let root = table
@@ -186,8 +249,7 @@ impl NativeTextQuery {
                     .map(|vector| vector.to_bitmap().iter().map(u64::from).collect())
                     .unwrap_or_default();
                 deleted.extend(
-                    key_deleted_rows(table, store, &location, &view.merged_deletions, rule)
-                        .await?,
+                    key_deleted_rows(table, store, &location, &view.merged_deletions, rule).await?,
                 );
                 deleted.sort_unstable();
                 deleted.dedup();
@@ -253,7 +315,7 @@ impl NativeTextQuery {
                 total_field_bytes,
             },
             &mut demo_analyzer(),
-            &SearchRequest::new(&self.text, &self.column, self.limit.unwrap_or(usize::MAX)),
+            &self.query.request(&self.text, &self.column),
         )
         .await
         .map_err(external)?;
@@ -274,7 +336,9 @@ impl NativeTextQuery {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     let location = &live
                         .get(entry.key().as_str())
-                        .ok_or_else(|| invalid("Native text hit names a file the scan does not read"))?
+                        .ok_or_else(|| {
+                            invalid("Native text hit names a file the scan does not read")
+                        })?
                         .location;
                     let rows = read_file(table, store, location, schema.fields()).await?;
                     entry.insert(rows)
@@ -293,7 +357,7 @@ impl NativeTextQuery {
                 })
                 .ok_or_else(|| invalid("Native text hit points outside its Vortex file"))?;
             let mut columns = batch.slice(row, 1).columns().to_vec();
-            if self.include_score {
+            if self.query.include_score() {
                 columns.push(Arc::new(Float64Array::from(vec![f64::from(hit.score)])));
             }
             batches.push(RecordBatch::try_new(Arc::clone(&self.schema), columns)?);
@@ -313,7 +377,10 @@ fn relative_name(root: &Path, location: &Path) -> Result<String> {
     let parts = location
         .prefix_match(root)
         .ok_or_else(|| invalid("Native text search found a data file outside the table"))?;
-    Ok(parts.map(|part| part.as_ref().to_owned()).collect::<Vec<_>>().join("/"))
+    Ok(parts
+        .map(|part| part.as_ref().to_owned())
+        .collect::<Vec<_>>()
+        .join("/"))
 }
 
 /// The physical rows of the file at `location` that the key tombstones in
@@ -335,17 +402,16 @@ async fn key_deleted_rows(
         return Ok(Vec::new());
     }
     let schema = table.table_schema();
-    let key_fields = table
-        .pk_column_indices
-        .iter()
-        .map(|&index| {
-            schema
-                .fields()
-                .get(index)
-                .cloned()
-                .ok_or_else(|| invalid("Native text search found a key column outside the schema"))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let key_fields =
+        table
+            .pk_column_indices
+            .iter()
+            .map(|&index| {
+                schema.fields().get(index).cloned().ok_or_else(|| {
+                    invalid("Native text search found a key column outside the schema")
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
     let batches = read_file(table, store, location, &Fields::from(key_fields)).await?;
     let mut deleted = Vec::new();
     let mut row = 0_u64;
@@ -376,7 +442,7 @@ async fn key_deleted_rows(
                     ),
                 };
                 let keys = converter.convert_columns(batch.columns())?;
-                for key in keys.iter() {
+                for key in &keys {
                     if !is_pk_visible_row_key(key.as_ref(), tombstones, handling, min_sequence) {
                         deleted.push(row);
                     }

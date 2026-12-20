@@ -193,8 +193,7 @@ async fn an_over_deep_refresh_sql_override_is_refused() {
             let (status, body) = send(&routes, method.clone(), &path, &deep).await;
             let message = serde_json::from_str::<Value>(&body).expect("JSON body")["message"]
                 .as_str()
-                .map(ToString::to_string)
-                .unwrap_or_default();
+                .map_or_default(ToString::to_string);
             assert_eq!(status, expected_status, "{method} {path}: {body}");
             assert!(
                 message.contains(rejection.as_str()),

@@ -177,6 +177,11 @@ impl AccelerationSource for IcebergDdlAccelerationSource {
         self.time_column.as_deref()
     }
 
+    fn native_full_text_column(&self) -> Option<&str> {
+        // A table created by DDL declares no full-text search columns.
+        None
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

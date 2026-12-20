@@ -209,8 +209,7 @@ impl<E: TableProviderExplorer> TextSearchTableFunc<E> {
                         requested,
                         all.join(", "),
                         suggest_column(requested, &all)
-                            .map(|s| format!(" Did you mean '{s}'?"))
-                            .unwrap_or_default()
+                            .map_or_default(|s| format!(" Did you mean '{s}'?"))
                     ))
                 })?
         } else if es_indexes.len() == 1 {
@@ -534,8 +533,7 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
                             args.tbl,
                             indexed.join(", "),
                             suggest_column(requested, &indexed)
-                                .map(|s| format!(" Did you mean '{s}'?"))
-                                .unwrap_or_default()
+                                .map_or_default(|s| format!(" Did you mean '{s}'?"))
                         )));
                     }
                     return Err(DataFusionError::Plan(format!(
@@ -637,8 +635,7 @@ impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearc
                     args.tbl,
                     all_search_fields.join(", "),
                     suggest_column(requested, &all_search_fields)
-                        .map(|s| format!(" Did you mean '{s}'?"))
-                        .unwrap_or_default()
+                        .map_or_default(|s| format!(" Did you mean '{s}'?"))
                 )));
             }
         } else if fts_indexes.len() == 1 {

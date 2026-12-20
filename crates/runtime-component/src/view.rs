@@ -30,10 +30,7 @@ pub enum Error {
     InvalidViewName { source: crate::Error },
 
     #[snafu(display(
-        "Dataset names should not include a catalog. Unexpected '{}' in '{}'. Remove '{}' from the dataset name and try again.",
-        catalog,
-        name,
-        catalog,
+        "Dataset names should not include a catalog. Unexpected '{catalog}' in '{name}'. Remove '{catalog}' from the dataset name and try again."
     ))]
     ViewNameIncludesCatalog { catalog: Arc<str>, name: Arc<str> },
 
@@ -178,6 +175,36 @@ impl ViewSpec {
         self.columns
             .iter()
             .any(|c| c.full_text_search.as_ref().is_some_and(|cfg| cfg.enabled))
+    }
+
+    /// Whether the view's acceleration keeps its rows in files (`mode: file` or
+    /// `mode: file_create`).
+    #[must_use]
+    pub fn is_file_accelerated(&self) -> bool {
+        self.acceleration.as_ref().is_some_and(|acceleration| {
+            acceleration.enabled
+                && matches!(
+                    acceleration.mode,
+                    acceleration::Mode::File | acceleration::Mode::FileCreate
+                )
+        })
+    }
+
+    /// Whether Cayenne's own full-text index serves this view's search, as for
+    /// a dataset (`DatasetSpec::uses_native_full_text`): a file-mode
+    /// acceleration in the object-native metastore (`object_native`) and a
+    /// [`Self::native_full_text_column`].
+    #[must_use]
+    pub fn uses_native_full_text(&self, object_native: bool) -> bool {
+        object_native && self.is_file_accelerated() && self.native_full_text_column().is_some()
+    }
+
+    /// The column Cayenne's native full-text index would cover. A view names
+    /// no search engine of its own, only on its columns; see
+    /// [`crate::column::native_full_text_column`].
+    #[must_use]
+    pub fn native_full_text_column(&self) -> Option<&str> {
+        crate::column::native_full_text_column(&self.columns, None)
     }
 }
 
@@ -326,8 +353,7 @@ impl TryFrom<spicepod_view::View> for ViewBuilder {
             params: view
                 .params
                 .as_ref()
-                .map(spicepod::param::Params::as_string_map)
-                .unwrap_or_default(),
+                .map_or_default(spicepod::param::Params::as_string_map),
         })
     }
 }

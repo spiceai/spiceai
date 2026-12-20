@@ -279,8 +279,7 @@ impl ClusterHarness {
         let mut endpoints = self
             .executor_registry
             .as_ref()
-            .map(|registry| registry.ready_executor_addresses_sync())
-            .unwrap_or_default();
+            .map_or_default(|registry| registry.ready_executor_addresses_sync());
         endpoints.sort();
         endpoints
     }
