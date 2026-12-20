@@ -3924,6 +3924,11 @@ pub struct CayenneTableProvider {
     /// bytes, so a test drives the grouped merge on any host and any file size.
     #[cfg(test)]
     test_merge_groups: Arc<AtomicUsize>,
+    /// Test-only: while set, a grouped subset rewrite plans every group but writes
+    /// all but the last, as a lost group would, so a test sees the pass refuse to
+    /// commit a merge missing rows.
+    #[cfg(test)]
+    test_drop_last_merge_group: Arc<AtomicBool>,
     /// Test-only: while set, position deletes close the subset rewrite whatever a
     /// pass picks, as they do on a primary-key table that records them, so a test
     /// can drive the whole-table pass of a table with no primary key.
@@ -17804,6 +17809,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_merge_groups: Arc::default(),
             #[cfg(test)]
+            test_drop_last_merge_group: Arc::default(),
+            #[cfg(test)]
             test_subset_rewrite_closed: Arc::default(),
             #[cfg(test)]
             test_fail_deletion_cache_refresh: Arc::default(),
@@ -20968,6 +20975,8 @@ impl CayenneTableProvider {
             test_fail_subset_rewrite: Arc::clone(&self.test_fail_subset_rewrite),
             #[cfg(test)]
             test_merge_groups: Arc::clone(&self.test_merge_groups),
+            #[cfg(test)]
+            test_drop_last_merge_group: Arc::clone(&self.test_drop_last_merge_group),
             #[cfg(test)]
             test_subset_rewrite_closed: Arc::clone(&self.test_subset_rewrite_closed),
             #[cfg(test)]
@@ -31738,7 +31747,18 @@ impl CayenneTableProvider {
                 .iter()
                 .map(|file| file.object_meta.size)
                 .collect();
-            let max_groups = if super::tuning::cpu_has_headroom() {
+            // A sorted merge reads every run at once and cannot spill, and each group's
+            // scan checks its runs against the pool's free memory on its own, before
+            // any group runs. So groups split only a pick whose runs all fit one
+            // merge's allowance, as the single scan of the whole pick would check;
+            // a larger pick stays one scan, which sorts if it must.
+            let runs_fit_one_merge = !sorted_run_output || {
+                let runtime_env = super::compaction::compaction_runtime_env()
+                    .unwrap_or_else(|| Arc::clone(self.context.runtime_env()));
+                picked_files.files.len()
+                    <= util::stream_utils::max_merge_runs(runtime_env.memory_pool.as_ref())
+            };
+            let max_groups = if runs_fit_one_merge && super::tuning::cpu_has_headroom() {
                 cpu_budget::cpu_budget().cayenne_compaction_merge_groups()
             } else {
                 1
@@ -31752,6 +31772,14 @@ impl CayenneTableProvider {
             };
             let ranges =
                 super::compaction::merge_group_ranges(&sizes, max_groups, min_group_bytes);
+            tracing::debug!(
+                table = %self.table_metadata.table_name,
+                files = sizes.len(),
+                runs_fit_one_merge,
+                max_groups,
+                groups = ranges.len(),
+                "Splitting a small-file compaction pass into merge groups"
+            );
             if ranges.len() > 1 {
                 ranges
                     .into_iter()
@@ -31767,6 +31795,11 @@ impl CayenneTableProvider {
         let pk_indices = self.pk_column_indices.clone();
         let mut to_write: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(groups.len());
         let mut deletion_plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(groups.len());
+        // The groups share the scan parallelism one scan of the pick would use, so
+        // splitting a pass does not multiply the reads it runs at once.
+        let group_scan_config = state.config().clone().with_target_partitions(
+            (state.config().target_partitions() / groups.len()).max(1),
+        );
         for group in &groups {
             let planned = self
                 .create_snapshot_scan_plan_with_config(
@@ -31775,7 +31808,7 @@ impl CayenneTableProvider {
                     None,
                     &[],
                     None,
-                    state.config(),
+                    &group_scan_config,
                     scan_ordering.clone(),
                     None,
                     self.table_schema(),
@@ -31828,6 +31861,10 @@ impl CayenneTableProvider {
                     return Err(e);
                 }
             }
+        }
+        #[cfg(test)]
+        if to_write.len() > 1 && self.test_drop_last_merge_group.load(Ordering::Acquire) {
+            to_write.pop();
         }
 
         let (target_partitions, estimated_bytes, write_policy) = if one_writer {
@@ -32759,10 +32796,12 @@ impl CayenneTableProvider {
             return Ok(None);
         };
         // The rows the catalog records for the picked files, which their merge must
-        // account for; `None` when a row count is missing.
+        // account for; `None` when a count is unknown. A commit records 0 for a file
+        // whose footer statistics it could not read (`Self::file_record_to_commit`),
+        // so 0 is unknown, never an empty file.
         let picked_row_count = picked_rows
             .iter()
-            .map(|file| u64::try_from(file.row_count).ok())
+            .map(|file| u64::try_from(file.row_count).ok().filter(|&rows| rows > 0))
             .try_fold(0_u64, |total, rows| rows.map(|rows| total.saturating_add(rows)));
         let url = Self::snapshot_listing_url(self.data_root(), table_id, source_snapshot_id)
             .map_err(|source| Error::DataFusion { source })?;

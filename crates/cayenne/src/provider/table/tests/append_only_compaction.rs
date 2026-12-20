@@ -3039,3 +3039,173 @@ async fn a_grouped_pass_of_sorted_runs_keeps_every_row_once() {
     )
     .await;
 }
+
+/// A table with no primary key whose data and metastore are in the object-native
+/// location of an in-memory store, as a placed dataset's are, so its subset
+/// rewrite reads the row counts its catalog records for the picked files.
+struct PlacedTable {
+    provider: CayenneTableProvider,
+    bucket: Arc<dyn ObjectStore>,
+    data_url: String,
+}
+
+async fn open_placed_catalog(
+    bucket: &Arc<dyn ObjectStore>,
+) -> crate::metastore::object_native::ObjectNativeCatalog {
+    let catalog = crate::metastore::object_native::ObjectNativeCatalog::open_or_create_at(
+        Arc::clone(bucket),
+        ObjectStorePath::from("state/cayenne/v1/catalog"),
+        "s3://bucket/state/cayenne/v1",
+    )
+    .await
+    .expect("open the object-native catalog");
+    catalog.init().await.expect("init the catalog");
+    catalog
+}
+
+impl PlacedTable {
+    async fn create(name: &str, vortex_config: VortexConfig) -> Self {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let catalog = open_placed_catalog(&bucket).await;
+        let data_url = format!(
+            "s3://bucket/{}/{}/data",
+            catalog.datasets_prefix(),
+            crate::metastore::object_native::new_dataset_folder(name)
+        );
+        let ctx = SessionContext::new();
+        let provider = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
+            .with_object_store(crate::metadata::ObjectStoreConfig {
+                url: url::Url::parse(&data_url).expect("data url"),
+                store: Arc::clone(&bucket),
+            })
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: id_value_schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config,
+            })
+            .await
+            .expect("create the placed table");
+        assert!(
+            provider.data_in_object_native_location(),
+            "precondition: the table is placed"
+        );
+        Self {
+            provider,
+            bucket,
+            data_url,
+        }
+    }
+
+    /// The ids the table holds once reopened from a fresh catalog on its store, as
+    /// after a restart.
+    async fn ids_after_reopen(&self, name: &str) -> Vec<i64> {
+        self.provider.quiesce().await;
+        let ctx = SessionContext::new();
+        let reopened = CayenneTableProviderBuilder::new(
+            Arc::new(open_placed_catalog(&self.bucket).await),
+            ctx.runtime_env(),
+        )
+        .with_object_store(crate::metadata::ObjectStoreConfig {
+            url: url::Url::parse(&self.data_url).expect("data url"),
+            store: Arc::clone(&self.bucket),
+        })
+        .open(name)
+        .await
+        .expect("reopen the placed table");
+        scan_sorted_ids(&reopened).await
+    }
+}
+
+/// Eight placed files of 50 rows, ids `0..400`, with ids `10..20` and `230..240`
+/// position-deleted, listed for a pass over all of them.
+async fn placed_grouped_fixture(name: &str) -> (PlacedTable, Listed) {
+    let placed = PlacedTable::create(name, one_file_per_append()).await;
+    let provider = &placed.provider;
+    let schema = id_value_schema();
+    let ctx = SessionContext::new();
+    for i in 0..8 {
+        insert_batch(provider, id_value_rows(&schema, i * 50, 50)).await;
+    }
+    delete_ids(provider, &ctx, 10, 20).await;
+    delete_ids(provider, &ctx, 230, 240).await;
+    let listed = list_current(provider).await;
+    assert_eq!(listed.files.len(), 8, "fixture: one file per append");
+    assert_eq!(position_vectors(provider), 2, "fixture: two files hold deletes");
+    (placed, listed)
+}
+
+/// On a placed table, whose catalog records each picked file's rows, a grouped
+/// pass's groups together write exactly the rows no delete hides, so the pass
+/// passes its row check and commits: every live row once, now and after a reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grouped_pass_on_a_placed_table_accounts_for_every_row() {
+    const NAME: &str = "placed_grouped_pass";
+    let (placed, listed) = placed_grouped_fixture(NAME).await;
+    let provider = &placed.provider;
+
+    provider.test_merge_groups.store(3, Ordering::Release);
+    assert!(
+        rewrite_subset(provider, &whole_set(&listed.files), &listed).await,
+        "the grouped pass commits"
+    );
+
+    let expected = live_ids(&[0..10, 20..230, 240..400]);
+    assert_eq!(scan_sorted_ids(provider).await, expected);
+    assert_eq!(
+        list_current(provider).await.files.len(),
+        3,
+        "each of the three groups wrote its own file"
+    );
+    assert_eq!(
+        position_vectors(provider),
+        0,
+        "the pass retired the deletes it applied"
+    );
+    assert_eq!(placed.ids_after_reopen(NAME).await, expected);
+}
+
+/// A grouped pass whose last group writes nothing, as a lost group would, writes
+/// fewer rows than its picked files hold less their deletes: the pass refuses to
+/// commit, names every count, and leaves the table's files, deletes and rows as
+/// they were, now and after a reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grouped_pass_missing_a_group_is_not_committed() {
+    const NAME: &str = "placed_grouped_pass_missing_group";
+    let (placed, listed) = placed_grouped_fixture(NAME).await;
+    let provider = &placed.provider;
+
+    // Eight files of equal size in three groups: files 0..3, 3..6 and 6..8. The
+    // last holds ids 300..400, none deleted, so the other two write 400 - 20 - 100.
+    provider.test_merge_groups.store(3, Ordering::Release);
+    provider
+        .test_drop_last_merge_group
+        .store(true, Ordering::Release);
+    let refused = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &whole_set(&listed.files),
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        )
+        .await;
+    let message = match refused {
+        Err(Error::Internal { message, .. }) => message,
+        other => panic!("the pass must refuse with the row check's error, got {other:?}"),
+    };
+    assert_eq!(message, subset_rewrite_row_count_mismatch(280, 400, 20, 0));
+
+    let after = list_current(provider).await;
+    assert_eq!(
+        (after.snapshot_id.as_str(), after.files.clone()),
+        (listed.snapshot_id.as_str(), listed.files.clone()),
+        "the table keeps the snapshot and files it had"
+    );
+    assert_eq!(position_vectors(provider), 2, "the deletes stay");
+    let expected = live_ids(&[0..10, 20..230, 240..400]);
+    assert_eq!(scan_sorted_ids(provider).await, expected);
+    assert_eq!(placed.ids_after_reopen(NAME).await, expected);
+}
