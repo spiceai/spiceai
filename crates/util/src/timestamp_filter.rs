@@ -71,12 +71,13 @@ fn convert_timestamp_expr(
             // Compare the column in its extended spelling, so ISO 8601 basic
             // (compact) values such as `20251220` order the same way as
             // `2025-12-20`. Extended values pass through the rewrite unchanged.
-            // `regexp_replace` returns `Utf8`. A Parquet string column is often
-            // `LargeUtf8`, and comparing that with a `Utf8` literal fails with
-            // `Invalid comparison operation: LargeUtf8 >= Utf8`, so compare both
-            // sides as `Utf8`.
+            // Cast the column to `Utf8` before `regexp_replace` so `LargeUtf8`
+            // and `Utf8View` Parquet/Vortex string columns evaluate `regexp_replace`
+            // and compare against the `Utf8` literal without a type mismatch
+            // (and without an outer `CAST` that `ExprSimplifier` unwraps onto the
+            // literal).
             binary_expr(
-                cast(iso8601_extended_spelling(ident(time_column)), DataType::Utf8),
+                iso8601_extended_spelling(cast(ident(time_column), DataType::Utf8)),
                 op,
                 lit(iso_string),
             )
@@ -176,7 +177,7 @@ fn iso8601_extended_spelling(col: Expr) -> Expr {
 pub fn without_iso8601_rewrite(expr: &str, columns: &[&str]) -> String {
     let mut out = expr.to_string();
     for column in columns {
-        let rewritten = iso8601_extended_spelling(ident(*column)).to_string();
+        let rewritten = iso8601_extended_spelling(cast(ident(*column), DataType::Utf8)).to_string();
         out = out.replace(&rewritten, column);
     }
     out
@@ -1066,12 +1067,14 @@ mod tests {
                 // This branch compares ISO 8601 strings as text, so the
                 // reference is the same filter over the extended spelling.
                 let extended = extended_spellings(&values);
-                let extended: Vec<Option<&str>> =
-                    extended.iter().map(|v| v.as_deref()).collect();
+                let extended: Vec<Option<&str>> = extended.iter().map(|v| v.as_deref()).collect();
                 let exact = surviving_iso_rows(&data_type, &extended, &filter);
+                let actual: Vec<Option<String>> = surviving_iso_rows(&data_type, &values, &filter)
+                    .into_iter()
+                    .map(|v| v.map(|s| iso8601_extended_spelling_str(&s)))
+                    .collect();
                 assert_eq!(
-                    surviving_iso_rows(&data_type, &values, &filter),
-                    exact,
+                    actual, exact,
                     "{op} on {data_type} should select compact dates like their extended spelling"
                 );
             }
@@ -1104,8 +1107,10 @@ mod tests {
         let batch =
             RecordBatch::try_new(Arc::clone(&schema), vec![column]).expect("batch should build");
         let df_schema = DFSchema::try_from(Arc::clone(&schema)).expect("schema converts");
+        let simplified =
+            crate::expr::simplify_expr(filter.clone(), &schema).expect("filter should simplify");
         let physical = create_physical_expr(
-            filter,
+            &simplified,
             &df_schema,
             &ExecutionProps::new(),
             &PhysicalPlanningContext::default(),
@@ -1135,5 +1140,4 @@ mod tests {
         let format = data_type_to_timestamp_format(data_type, None).expect("resolves");
         TimestampFilterConvert::new("ts".to_string(), format, None, None)
     }
-
 }
