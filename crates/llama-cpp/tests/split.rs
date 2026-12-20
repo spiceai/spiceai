@@ -503,7 +503,6 @@ fn loaded_bytes(path: &std::path::Path, env: &[(&str, &str)]) -> u64 {
         .args([
             "--exact",
             "split::bf16_narrowing_load",
-            "--ignored",
             "--nocapture",
         ])
         .env(NARROWING_MODEL, path)
@@ -525,11 +524,11 @@ fn loaded_bytes(path: &std::path::Path, env: &[(&str, &str)]) -> u64 {
         .unwrap_or_else(|| panic!("the load printed no size:\n{stdout}"))
 }
 
-/// Loads the model `bf16_narrowing_is_opt_in` saved on an RPC device, and prints its size.
+/// Loads the model `bf16_narrowing_is_opt_in` saved on an RPC device, and prints its size, run
+/// only by `bf16_narrowing_is_opt_in` in a process of its own. Without `NARROWING_MODEL` it does
+/// nothing.
 #[test]
-#[ignore = "run by bf16_narrowing_is_opt_in, in a process of its own"]
 fn bf16_narrowing_load() {
-    // run on its own, as `--include-ignored` runs it, it has no model to load
     let Some(path) = std::env::var_os(NARROWING_MODEL) else {
         return;
     };
