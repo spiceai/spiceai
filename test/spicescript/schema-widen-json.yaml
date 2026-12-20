@@ -1,5 +1,5 @@
 name: schema-widen-json
-duration: 3s
+duration: 9s
 description: >
   A JSON field that holds only nulls when a dataset loads is typed Null. Once
   the file holds strings in it, a full refresh under sync_all_columns widens

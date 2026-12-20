@@ -1,5 +1,5 @@
 name: results-cache-directives
-duration: 24s
+duration: 32s
 description: >
   The SQL results cache keys a parameterized query by each parameter's type as
   well as its value: a Float64 1.0 and the Int64 with the same bits get their

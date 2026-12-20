@@ -9,8 +9,8 @@
       "clippy"
     ],
     "toolchains": {
-      "1.99.1": {
-        "manifest_sha256": "fb152be80975c194aa5fc684b2aec3a6e14e2b855efe2faa4e5f8ae6e590f463"
+      "1.100.1": {
+        "manifest_sha256": "5b7037aed7436905b9c8ebc5af92554df9e045408a294a8f08f216ff7687d273"
       }
     }
   },
@@ -25,12 +25,12 @@
     }
   },
   "cargo-nextest": {
-    "version": "0.9.89",
+    "version": "0.9.154",
     "url": "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-{version}/cargo-nextest-{version}-{target}.tar.gz",
     "sha256": {
-      "x86_64-unknown-linux-gnu": "d90785677e767a0b8b50fbaffc465f3ab2d67d1f692137898130ae9d338070b9",
-      "aarch64-unknown-linux-gnu": "8f00921063058b650e44246549c476e42e850a4925892b0b1a4f9b2b45bb7035",
-      "universal-apple-darwin": "e7686274224c5e32469cd1da66495663b87620cf2bf800d7b406fb58f4938b82"
+      "x86_64-unknown-linux-gnu": "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31",
+      "aarch64-unknown-linux-gnu": "991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80",
+      "universal-apple-darwin": "0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8"
     }
   },
   "rustup-init": {

@@ -224,7 +224,7 @@ as changing the script.
 | `dynamodb` | LocalStack (`4.9`), with a table-name prefix per instance. Tables are `<namespace>_<table>`, created on first write with a numeric or string HASH key and `NEW_AND_OLD_IMAGES` streams. Connector params include endpoint, region and test credentials. |
 | `rustfs` | An S3-compatible store with conditional writes, with a bucket per instance, managed with the `aws` CLI. `${sources.<name>.params}` holds the `s3_*` parameters. `.bucket`, `.endpoint`, `.key` and `.secret` serve other uses, such as a Cayenne data tier or a state location. `.shared_bucket` is one bucket every instance shares, for two variants that act as replicas over one state location. `latency: 20ms` puts a toxiproxy in front of the store that delays every response by that long; `.endpoint` and `.params` then go through it, while the harness's own requests (`assert-objects`) go to the store directly, as does `.direct_endpoint`. `source-exec` lines `proxy-disable` and `proxy-enable` cut every connection through the toxiproxy and refuse new ones, then allow them again, so an instance given `.endpoint` loses the store while one given `.direct_endpoint` keeps it. `latency: s3-standard` puts an Envoy there instead that delays each request as S3 Standard does: GET and HEAD by 10-30 ms, every other method (PUT, conditional PUT, POST, DELETE) by 40-80 ms. Every delay is inside those ranges, with no tail, so the profile models typical S3 latency, not its worst case; it cannot cut connections. The Envoy writes one JSON line per request to its stdout (the proxy container's log: `t` start time in seconds, `m` method, `p` path, `r` Range, `c` status, `in` and `out` bytes, `d` duration in ms), flushed every second, so the last second of requests can be missing when the container stops. |
 | `files` | A directory per instance (`${sources.<name>.path}`) holding generated Parquet or CSV part files and literal text fixtures written by `source-exec`. |
-| `iceberg` | An Iceberg REST catalog over rustfs. `source-exec` and oracle queries run through the `duckdb` CLI attached to the catalog, so a script writes Iceberg with plain SQL and checks Spice against DuckDB reading the same tables. |
+| `iceberg` | An Iceberg REST catalog over rustfs. `source-exec` and oracle queries run through the `duckdb` CLI attached to the catalog, so a script writes Iceberg with plain SQL and checks Spice against DuckDB reading the same tables. `stop-source`, `start-source`, `pause-source` and `unpause-source` act on the S3 store while the REST catalog stays running. |
 | `sqlite` | A SQLite file per instance, seeded with `source-exec` and queried by the independent `sqlite3` CLI (`-json`, SQLite 3.35+). Install `adbc-driver-sqlite` and set `SPICESCRIPT_SQLITE_DRIVER` to its shared library. `.path` is the file and `.params` / `.adbc_params` hold the SQLite ADBC parameters. The oracle encodes values positionally with SQLite `typeof()` and `hex()`, preserving duplicate aliases, embedded NULs and BLOB bytes. |
 | `duckdb` | A DuckDB file per instance, written before `start` or while Spice is stopped. `${sources.<name>.params}` holds `duckdb_open`; `.path` is the file path and `.adbc_params` holds the DuckDB ADBC parameters. CLI and library are one DuckDB release (see **DuckDB releases**). |
 | `ducklake` | A DuckLake lake with its catalog in PostgreSQL, written with the CLI of one DuckDB release (see **DuckDB releases**). `version` is that release; the catalog runs the default PostgreSQL image. |
@@ -1124,7 +1124,12 @@ handle failures that depend on timing:
   signature to `also`, and any listed one is expected.
 - `pattern: <regex>`: the signature must match it, for a failure whose
   details vary too much to list around a stable core (which reader saw a
-  torn read, which operator ran out of memory).
+  torn read, which operator ran out of memory). It sees the failure's first
+  line whole, normalized as a signature is, and nothing after it but the
+  line on which `assert-status` repeats its first line with a long status
+  message uncut (`uncut: expected status Ready, saw status=Error ready=false
+  message=…`), so a pattern can pin the cause a dataset error ends with
+  together with the status and readiness the step saw.
 
 A fourth ties a failure to the one that causes it, which a signature alone
 cannot do:

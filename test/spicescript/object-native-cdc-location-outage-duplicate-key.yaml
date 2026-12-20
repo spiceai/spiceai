@@ -4,7 +4,7 @@
 # location, so they survived a restart and the instance that took over served
 # them too.
 name: object-native-cdc-location-outage-duplicate-key
-duration: 394s
+duration: 107s
 description: >
   A PostgreSQL CDC dataset (`refresh_mode: changes`, `primary_key: id`) in an
   S3 state location, while the source keeps inserting, updating and deleting

@@ -197,6 +197,15 @@ fn write_any_value_json(f: &mut fmt::Formatter<'_>, value: Option<&AnyValue>) ->
 /// `s` as a JSON string, escaped as `serde_json` escapes it: `"` and `\`, the control
 /// characters with a short escape (`\b`, `\t`, `\n`, `\f`, `\r`) by it, every other control
 /// character as `\u00XX` in lowercase hex, and everything else as is.
+/// A string as a JSON string literal, escaped as the attributes JSON escapes its strings.
+pub(crate) struct JsonString<'a>(pub(crate) &'a str);
+
+impl fmt::Display for JsonString<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_json_string(f, self.0)
+    }
+}
+
 fn write_json_string(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     f.write_char('"')?;

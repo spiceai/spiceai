@@ -210,11 +210,11 @@ yaml = { path = "../yaml" }
 # turns on the `runtime` feature of the same name.
 [features]
 debezium = ["runtime/debezium"]
-dev = ["runtime/dev", "openapi", "mcp"]
+dev = ["runtime/dev", "openapi", "mcp", "dep:utoipa-swagger-ui"]
 http-functions = ["runtime/http-functions"]
 mcp = ["runtime/mcp", "dep:rmcp"]
 models = ["runtime/models", "mcp"]
-openapi = ["runtime/openapi", "dep:utoipa", "dep:utoipa-swagger-ui", "mcp"]
+openapi = ["runtime/openapi", "dep:utoipa", "mcp"]
 # Gate integration tests only: each turns on the `runtime` feature of the same name,
 # which the gated tests exercise. Not forwarded by `spiced`; nothing in `src/` reads them.
 adbc = ["runtime/adbc"]

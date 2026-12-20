@@ -60,8 +60,12 @@ on:
         default: ''
         type: string
 
+# A call runs under its caller's workflow name, ref and commit: trunk_tests.yml's
+# scheduled run and the release-branch run it dispatches both resolve to
+# `Trunk tests`, `trunk` and the same trunk commit. A call therefore keys on its
+# own run, so it never cancels, or is cancelled by, another caller's run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_name }}-${{ github.ref_name == 'trunk' && github.sha || 'any-sha' }}
+  group: ${{ github.workflow }}-${{ github.ref_name }}-${{ github.ref_name == 'trunk' && github.sha || 'any-sha' }}${{ inputs.ref && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 env:
