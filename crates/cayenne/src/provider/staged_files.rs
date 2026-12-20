@@ -1086,16 +1086,15 @@ impl CayenneTableProvider {
     ) -> Result<StagedBatch> {
         self.ensure_stages_files()?;
         let write_key = Self::new_staging_snapshot_id();
-        // Any snapshot's directory is the table's own (the table is flat): the
-        // current one is where its appends write.
-        // The batch commits into the snapshot current at its commit, so its
-        // write follows rewrites rather than holding compaction off.
-        let (_, write) = self
-            .begin_append_into_current_snapshot(
-                &write_key,
-                super::uncommitted_files::FinalKeyTarget::FollowsRewrites,
-            )
-            .await;
+        // Any snapshot's directory is the table's own (the table is flat), and
+        // the batch commits into the snapshot current at its commit, so its
+        // write follows rewrites rather than holding compaction off, and begins
+        // without waiting on the listing fence.
+        let target = self.staged_batch_write_target();
+        // A test acts here, between the snapshot read and the begin.
+        #[cfg(test)]
+        self.run_test_append_target_chosen_hook().await;
+        let write = target.map(|target| self.begin_staged_batch_write(&write_key, target));
         let Some(write) = write else {
             return StagedAppendUnsupportedSnafu {
                 table: self.table_name(),

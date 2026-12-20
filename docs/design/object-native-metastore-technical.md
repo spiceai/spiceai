@@ -1304,6 +1304,12 @@ write, the object-native placement did not show the file. The same test counted
 - **The pipeline stays.** Stage A of burst N+1 runs while burst N's Stage B
   commits. A scan reads committed state only through the snapshot set it
   captured, so the listing fence is held only for the in-memory publish.
+- **Staging a keyless batch takes no table lock**, the listing fence
+  included. Its record names the snapshot current at its commit, not the one
+  current when the batch was staged. The stager's write begins before its
+  first upload, so the orphan sweep keeps each file the write closes by name
+  and each upload still open as open. So neither a compaction's flip nor the
+  orphan sweep needs to order against it.
 - **A staged batch is checked by the table that commits it.** A batch staged
   on another instance arrives with a stamp, a store time no later than its
   files'. The publisher holds the files from arrival, so its own sweeps keep

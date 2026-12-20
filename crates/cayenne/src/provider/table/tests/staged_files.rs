@@ -6046,5 +6046,167 @@ async fn a_batch_checked_before_a_takeover_and_a_take_back_commits_only_held_fil
             }) if *message == expected
         ),
         "the batch is refused by its table's write gate: {answer:?}"
+
+/// Staging takes no table lock: a batch stages while another task holds the
+/// listing fence for writing, as a staged commit round holds it across its
+/// log-head write, and commits once the fence is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_stages_while_the_listing_fence_is_held() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_under_fence", &ctx).await;
+    let fence = fixture.provider.lock_listing_fence_write_owned().await;
+    let staged = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.stage(&[1, 2, 3]),
+    )
+    .await;
+    drop(fence);
+    let batch = staged.expect("the batch stages while the listing fence is held for writing");
+    fixture.commit(batch).await;
+    let expected = rows_of([1, 2, 3]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
+        expected,
+        "the batch's rows, once committed"
+    );
+    let restart_ctx = SessionContext::new();
+    let restarted = fixture.reopen(&restart_ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&restart_ctx, &restarted, fixture.name).await,
+        expected,
+        "a restart reads the same rows"
+    );
+}
+
+/// What replaces the current snapshot while a batch begins staging.
+#[derive(Debug, Clone, Copy)]
+enum ReplacedWhileStaging {
+    FullCompaction,
+    Overwrite,
+}
+
+/// A full compaction, which keeps the table's rows, lands between a stager's
+/// read of the current snapshot and the start of its write: it commits
+/// without waiting for the stager, and the batch, which held its files from
+/// before its first byte, commits into the compaction's snapshot with every
+/// row once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_compaction_between_a_stagers_read_and_its_write_commits_and_keeps_the_batch() {
+    replaced_while_staging(
+        "staged_compaction_in_window",
+        ReplacedWhileStaging::FullCompaction,
+    )
+    .await;
+}
+
+/// An overwrite lands in the same place: the batch commits after it, so it
+/// appends to the overwrite's rows, as a batch staged before an overwrite
+/// always did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overwrite_between_a_stagers_read_and_its_write_keeps_the_batch() {
+    replaced_while_staging(
+        "staged_overwrite_in_window",
+        ReplacedWhileStaging::Overwrite,
+    )
+    .await;
+}
+
+async fn replaced_while_staging(name: &'static str, replacement: ReplacedWhileStaging) {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new(name, &ctx).await;
+    let provider = &fixture.provider;
+    for id in [1, 2] {
+        insert_batch(provider, id_value_batch(schema(), &[id], &[id * 10])).await;
+    }
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    let staged_in = provider.get_current_snapshot_id();
+
+    // Runs the replacement once the stager has read the current snapshot and
+    // before its write begins. A replacement the stager holds off is still
+    // waiting when the window ends.
+    let table = provider.clone_for_write();
+    let overwrite_ctx = SessionContext::new();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    *provider.test_append_target_chosen_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let mut replacing = tokio::spawn(async move {
+                match replacement {
+                    ReplacedWhileStaging::FullCompaction => table
+                        .force_full_compaction()
+                        .await
+                        .expect("run the full compaction"),
+                    ReplacedWhileStaging::Overwrite => {
+                        let source = MemorySourceConfig::try_new_exec(
+                            &[vec![id_value_batch(schema(), &[7], &[70])]],
+                            schema(),
+                            None,
+                        )
+                        .expect("overwrite source");
+                        let plan = table
+                            .insert_into(&overwrite_ctx.state(), source, InsertOp::Overwrite)
+                            .await
+                            .expect("overwrite plan");
+                        collect(plan, overwrite_ctx.task_ctx())
+                            .await
+                            .expect("overwrite");
+                        true
+                    }
+                }
+            });
+            let finished_inside =
+                tokio::time::timeout(std::time::Duration::from_secs(10), &mut replacing)
+                    .await
+                    .ok();
+            let _ = done_tx.send((finished_inside, replacing));
+        })
+    }));
+    let batch = fixture.stage(&[100, 101]).await;
+    let (finished_inside, task) = tokio::time::timeout(std::time::Duration::from_secs(60), done_rx)
+        .await
+        .expect("the stager reached its snapshot choice within a minute")
+        .expect("the stager read its snapshot and the hook ran the replacement");
+    let finished_before_the_write_began = finished_inside.is_some();
+    let committed = match finished_inside {
+        Some(result) => result,
+        None => tokio::time::timeout(std::time::Duration::from_secs(60), task)
+            .await
+            .expect("the replacement ends within a minute once the stager's write began"),
+    }
+    .expect("the replacement task ran");
+    let held = provider.uncommitted_files().held_keys();
+    let batch_names = names(&batch);
+    let held_before_commit = batch_names.iter().all(|name| held.contains(name));
+    let replaced_snapshot = provider.get_current_snapshot_id() != staged_in;
+    assert_eq!(
+        (
+            finished_before_the_write_began,
+            committed,
+            replaced_snapshot,
+            held_before_commit
+        ),
+        (true, true, true, true),
+        "({replacement:?} finished without waiting for the stager, committed, replaced the \
+         snapshot the stager read, and the batch's files are held until it commits)"
+    );
+
+    fixture.commit(batch).await;
+    let expected = match replacement {
+        ReplacedWhileStaging::FullCompaction => rows_of([1, 2, 100, 101]),
+        ReplacedWhileStaging::Overwrite => rows_of([7, 100, 101]),
+    };
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        expected,
+        "after {replacement:?}, the batch's rows join the table's once"
+    );
+    let restart_ctx = SessionContext::new();
+    let restarted = fixture.reopen(&restart_ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&restart_ctx, &restarted, name).await,
+        expected,
+        "a restart reads the same rows"
     );
 }

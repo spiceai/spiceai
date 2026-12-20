@@ -10375,7 +10375,9 @@ impl CayenneTableProvider {
     /// flips the current snapshot inside one `listing_fence.write()`
     /// ([`Self::pinned_final_key_append_open_into`]), so a pinned append that
     /// begins here either begins before that check, which then sees it, or
-    /// after the flip, and writes into the new snapshot.
+    /// after the flip, and writes into the new snapshot. A staged batch, whose
+    /// commit names the snapshot current at its commit, begins without the
+    /// fence instead ([`Self::begin_staged_batch_write`]).
     pub(crate) async fn begin_append_into_current_snapshot(
         &self,
         staging_snapshot_id: &str,
@@ -10404,6 +10406,57 @@ impl CayenneTableProvider {
             follows_rewrites.then_some(lineage),
         );
         (target_snapshot_id, Some(write))
+    }
+
+    /// The snapshot a staged batch's write at final keys begins in, and the
+    /// table's snapshot lineage read with it, for [`Self::begin_staged_batch_write`];
+    /// `None` on a table whose appends do not follow rewrites
+    /// ([`Self::appends_follow_rewrites`]), which cannot stage a batch. Both are
+    /// read under the snapshot id's lock, which every replacement of the current
+    /// snapshot holds while it moves them, so they are read together.
+    pub(crate) fn staged_batch_write_target(
+        &self,
+    ) -> Option<(String, super::uncommitted_files::SnapshotLineageStamp)> {
+        if !self.appends_follow_rewrites() {
+            return None;
+        }
+        let current = self.current_snapshot_id.read();
+        Some((
+            current.clone(),
+            super::uncommitted_files::SnapshotLineageStamp::read(&self.snapshot_lineage),
+        ))
+    }
+
+    /// Begins the write of a staged batch ([`Self::stage_append_files`]) at its
+    /// final keys in the table's directory, following rewrites
+    /// ([`super::uncommitted_files::FinalKeyTarget::FollowsRewrites`]) from
+    /// `target`, read by [`Self::staged_batch_write_target`].
+    ///
+    /// Unlike [`Self::begin_append_into_current_snapshot`] it takes no
+    /// `listing_fence`, so staging never queues behind a commit that holds the
+    /// fence. The fence orders a write's choice of snapshot and its begin
+    /// against a compaction's check for pinned writes and its flip; a staged
+    /// batch needs neither. Its commit names the snapshot current when it
+    /// commits, never the one in `target`, so the directory recorded here only
+    /// names the table's one directory. Its stamp was read with the snapshot id,
+    /// so it counts as pinned only once a replacement other than a rewrite moved
+    /// the current snapshot off that id, and a compaction replaces only the
+    /// current snapshot. The write begins before its first upload, as with the
+    /// fence: from then on the orphan sweep keeps each file it closes by name (a
+    /// flat table's holds are by name), and an upload still open by the
+    /// open-upload record
+    /// ([`super::uncommitted_files::UncommittedFiles::holds_open_upload`]).
+    pub(crate) fn begin_staged_batch_write(
+        &self,
+        write_key: &str,
+        (directory, lineage): (String, super::uncommitted_files::SnapshotLineageStamp),
+    ) -> super::uncommitted_files::FinalKeyWriteGuard {
+        super::uncommitted_files::FinalKeyWriteGuard::begin(
+            Arc::clone(&self.uncommitted_files),
+            write_key,
+            &directory,
+            Some(lineage),
+        )
     }
 
     /// Begins the staged append `staging_snapshot_id` as a write at final keys
@@ -46539,7 +46592,7 @@ impl CayenneTableProvider {
     /// Fire (and consume) the test-only append-target hook, if one is
     /// installed. See [`Self::test_append_target_chosen_hook`].
     #[cfg(test)]
-    async fn run_test_append_target_chosen_hook(&self) {
+    pub(super) async fn run_test_append_target_chosen_hook(&self) {
         let hook = self.test_append_target_chosen_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
