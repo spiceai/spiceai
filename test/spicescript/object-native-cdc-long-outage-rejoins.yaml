@@ -101,9 +101,9 @@ steps:
           INSERT INTO lines VALUES (100000 + ${round}, 100000 + ${round}, ${round} % 9);
           UPDATE lines SET qty = qty + 1 WHERE id = (${round} * 41) % 50000 + 1;
 
-  # Every answer is a state the location committed: one row per key, no
-  # loaded key lost, and every row the source's row for its key or the version
-  # before its one update. While the location does not answer, a query may
+  # Every answer has one row per key, loses no loaded key, and holds for each
+  # row the source's row for its key or the version before its one update.
+  # (These checks bound each row, not which commits an answer includes.) While the location does not answer, a query may
   # fail only as documented, saying so.
   - background:
       id: orders_reads_outage
@@ -139,7 +139,7 @@ steps:
   - stop-background: { id: orders_reads_outage, allow: ["the shared state location '[^']*' did not respond, so the query fails rather than return results"] }
   - stop-background: { id: lines_reads_outage, allow: ["the shared state location '[^']*' did not respond, so the query fails rather than return results"] }
   # Once the location answers, every query answers, through the reload that
-  # follows, and every answer is still a committed state. The longest
+  # follows, and every answer still meets the same row checks. The longest
   # iteration this reader prints is the longest the dataset went without
   # answering.
   - background:
@@ -221,4 +221,4 @@ steps:
     expect: { rows: [[1]] }
     eventually: 60s
   # The drain of the replaced table did not fence the dataset.
-  - assert-log: { lacks: ['remains fenced'] }
+  - assert-log: { lacks: ['remains? fenced'] }
