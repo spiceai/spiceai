@@ -10,7 +10,7 @@
 #
 # The lapse is certain, but whether a change is in flight at that moment is
 # timing, so the data checks below (caught up, Ready, a late insert applied)
-# are what fail on a build without the fix; trunk failed them in 3 of 3 runs.
+# are what fail on a build without the fix, in most runs but not every one.
 #
 # Every key is updated at most once (37 and 41 are coprime with the table
 # sizes, and the run is far shorter than either), so each row has at most two
