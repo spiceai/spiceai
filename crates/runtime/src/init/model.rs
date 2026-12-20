@@ -495,6 +495,7 @@ impl Runtime {
     }
 
     #[cfg(not(feature = "models"))]
+    #[expect(clippy::unused_self, reason = "the same signature as with models")]
     fn cluster_load(
         &self,
         _m: &SpicepodModel,
