@@ -11,6 +11,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use std::sync::Arc;
+
 use snafu::ResultExt;
 
 use crate::chat::{Error as ChatError, FailedToLoadModelSnafu};
@@ -45,6 +47,28 @@ pub enum DistributedBackend {
     Ring,
 }
 
+/// What the node that serves a model split across nodes calls, once, when the model loses one
+/// of its nodes after it loaded: with the error each of the model's requests gets from then on.
+#[derive(Clone)]
+pub struct OnLostRank(Arc<dyn Fn(String) + Send + Sync>);
+
+impl OnLostRank {
+    #[must_use]
+    pub fn new(notify: impl Fn(String) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(notify))
+    }
+
+    pub fn notify(&self, message: String) {
+        (self.0)(message);
+    }
+}
+
+impl std::fmt::Debug for OnLostRank {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnLostRank")
+    }
+}
+
 /// Topology for running one local model across multiple nodes (tensor-parallel).
 ///
 /// The same `nodes` list is given to every node; only `node_rank` differs.
@@ -65,6 +89,8 @@ pub struct DistributedConfig {
     /// the nodes reach each other at, which a client may not reach, so a node other than the head
     /// names this one when it refuses a request.
     pub head_url: Option<String>,
+    /// Told when the model loses a node after it loaded, by an engine that can tell.
+    pub on_lost_rank: Option<OnLostRank>,
 }
 
 impl DistributedConfig {
@@ -237,6 +263,7 @@ mod tests {
             nodes: (0..n).map(|i| format!("10.0.0.{i}")).collect(),
             allow_insecure_connections: false,
             head_url: None,
+            on_lost_rank: None,
         }
     }
 

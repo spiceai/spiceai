@@ -367,6 +367,10 @@ message HeldModel {
     // The model's token limits, once it is ready, where the engine reports them.
     optional uint64 context_window = 7;
     optional uint64 max_output_tokens = 8;
+    // This executor serves the model as rank 0 of a split, and lost the connection to another
+    // rank after the model loaded: the model fails every request until a placement loads it
+    // again.
+    bool lost_rank = 9;
 }
 
 enum HeldModelState {

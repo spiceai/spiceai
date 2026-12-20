@@ -30,7 +30,8 @@ use std::time::Duration;
 
 use async_openai::error::OpenAIError;
 use llms::chat::{
-    Chat, DistributedBackend, DistributedConfig, Error, LocalModelOptions, ReasoningDefault,
+    Chat, DistributedBackend, DistributedConfig, Error, LocalModelOptions, OnLostRank,
+    ReasoningDefault,
 };
 use serde_json::json;
 
@@ -69,6 +70,7 @@ fn topology(node_rank: usize, world: usize) -> DistributedConfig {
         nodes: vec!["127.0.0.1".to_string(); world],
         allow_insecure_connections: true,
         head_url: None,
+        on_lost_rank: None,
     }
 }
 
@@ -661,7 +663,13 @@ async fn head_that_loses_rank_one() {
             .spawn()
             .expect("rank 1 starts"),
     );
-    let cfg = topology(0, 2);
+    let (told, notices) = std::sync::mpsc::channel();
+    let cfg = DistributedConfig {
+        on_lost_rank: Some(OnLostRank::new(move |message| {
+            let _ = told.send((std::time::Instant::now(), message));
+        })),
+        ..topology(0, 2)
+    };
     let split: Arc<dyn Chat> = (engine.load)(&weights, options(Some(&cfg)))
         .await
         .expect("the model loads split across the two ranks");
@@ -669,6 +677,10 @@ async fn head_that_loses_rank_one() {
         .health()
         .await
         .expect("the split is healthy while both ranks serve");
+    assert!(
+        notices.try_recv().is_err(),
+        "no rank is lost while both serve"
+    );
     rank_one.0.kill().expect("rank 1 stops");
     rank_one.0.wait().expect("rank 1 is reaped");
     eprintln!("rank 1 stopped; the head sends a request");
@@ -688,7 +700,19 @@ async fn head_that_loses_rank_one() {
         reply.is_err(),
         "a request answered without rank 1: {reply:?}"
     );
+    let failed_at = std::time::Instant::now();
     eprintln!("the request failed: {:?}", reply.err());
+    let (told_at, notice) = notices
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the head tells of the rank it lost");
+    eprintln!(
+        "the head told of the lost rank {:?} after the request failed: {notice}",
+        told_at.saturating_duration_since(failed_at)
+    );
+    assert!(
+        notice.contains("lost rank 1 at 127.0.0.1:"),
+        "the notice names the rank lost: {notice}"
+    );
     let started = std::time::Instant::now();
     let again = tokio::time::timeout(
         Duration::from_secs(10),
@@ -720,6 +744,10 @@ async fn head_that_loses_rank_one() {
     assert!(
         health.contains("lost rank 1 at 127.0.0.1:"),
         "the health check names the rank lost: {health}"
+    );
+    assert!(
+        notices.recv_timeout(Duration::from_secs(3)).is_err(),
+        "the head tells of a lost rank once"
     );
 }
 

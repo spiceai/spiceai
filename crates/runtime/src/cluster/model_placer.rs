@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runtime_cluster::placement::{ExecutorHost, Instruction, NoFit, Placed, adopt, replan};
-use runtime_cluster::{ExecutorRegistry, RankState, metrics};
+use runtime_cluster::{ExecutorRegistry, ModelGroup, RankState, metrics};
 use runtime_proto::scheduler_control_message::Message;
 use runtime_proto::{GpuInventory, PlaceModel, SchedulerControlMessage};
 use spicepod::component::model::{Model, ModelSource};
@@ -225,11 +225,13 @@ impl ModelPlacer {
             return;
         }
         self.last_sequence = next_sequence(self.last_sequence, unix_millis());
+        let lost_links = lost_links(&self.placed, |model| self.registry.model_group(model));
         let plan = replan(
             &needs,
             &self.placed,
             &reported,
             &hosts,
+            &lost_links,
             llms::chat::gguf_files::weights_budget,
             self.last_sequence,
         );
@@ -373,6 +375,27 @@ where
     instructions
 }
 
+/// The models of `placed` whose rank 0 reports, for the placement in force, that it lost the
+/// connection to another of its ranks, by each model's `group`.
+fn lost_links(
+    placed: &BTreeMap<String, Placed>,
+    group: impl Fn(&str) -> Option<ModelGroup>,
+) -> BTreeSet<String> {
+    placed
+        .iter()
+        .filter(|(model, placed)| {
+            group(model).is_some_and(|group| {
+                group
+                    .ranks
+                    .first()
+                    .and_then(|rank| rank.held.as_ref())
+                    .is_some_and(|held| held.lost_rank && held.sequence == placed.sequence)
+            })
+        })
+        .map(|(model, _)| model.clone())
+        .collect()
+}
+
 /// Whether the scheduler at `local` places models: it has the lowest advertise address of its
 /// `peers`, which may list it too.
 fn places(local: &str, peers: &[String]) -> bool {
@@ -484,9 +507,12 @@ mod tests {
 
     use tokio::sync::RwLock;
 
+    use runtime_cluster::{GroupRank, ModelGroup};
+    use runtime_proto::HeldModel;
+
     use super::{
-        ModelPlacer, describe_placement, next_sequence, no_fit_message, place_model_message,
-        places, with_unsent_take_offs,
+        ModelPlacer, describe_placement, lost_links, next_sequence, no_fit_message,
+        place_model_message, places, with_unsent_take_offs,
     };
 
     const GIB: u64 = 1 << 30;
@@ -532,6 +558,59 @@ mod tests {
         assert_eq!(
             describe_placement("stub", &on_cpu),
             "Placed model 'stub' on executor 'executor-1', to run on its CPU: the cluster's executors have no GPU."
+        );
+    }
+
+    #[test]
+    fn a_link_is_lost_when_rank_zero_reports_it_for_the_placement_in_force() {
+        let placed = BTreeMap::from([("glm".to_string(), placed(&[("a", 60), ("b", 60)]))]);
+        let group = |rank_zero: HeldModel| ModelGroup {
+            sequence: rank_zero.sequence,
+            ranks: vec![
+                GroupRank {
+                    rank: 0,
+                    host: "a".to_string(),
+                    executor: Some("a".to_string()),
+                    held: Some(rank_zero),
+                },
+                GroupRank {
+                    rank: 1,
+                    host: "b".to_string(),
+                    executor: Some("b".to_string()),
+                    held: Some(HeldModel {
+                        model: "glm".to_string(),
+                        sequence: 1,
+                        rank: 1,
+                        ..HeldModel::default()
+                    }),
+                },
+            ],
+        };
+        let rank_zero = |sequence: u64, lost_rank: bool| HeldModel {
+            model: "glm".to_string(),
+            sequence,
+            rank: 0,
+            lost_rank,
+            ..HeldModel::default()
+        };
+        assert_eq!(
+            lost_links(&placed, |_| Some(group(rank_zero(1, true)))),
+            BTreeSet::from(["glm".to_string()])
+        );
+        assert_eq!(
+            lost_links(&placed, |_| Some(group(rank_zero(1, false)))),
+            BTreeSet::new(),
+            "rank 0 serves with every rank"
+        );
+        assert_eq!(
+            lost_links(&placed, |_| Some(group(rank_zero(0, true)))),
+            BTreeSet::new(),
+            "a loss reported for an earlier placement, which the model is placed again after"
+        );
+        assert_eq!(
+            lost_links(&placed, |_| None),
+            BTreeSet::new(),
+            "no rank reports yet"
         );
     }
 

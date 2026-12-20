@@ -54,7 +54,7 @@ pub mod nsql;
 mod template_content;
 #[cfg(feature = "local_llm")]
 pub use crate::chat::distributed::{
-    DistributedBackend, DistributedConfig, ensure_insecure_allowed,
+    DistributedBackend, DistributedConfig, OnLostRank, ensure_insecure_allowed,
 };
 #[cfg(feature = "local_llm")]
 use crate::chat::distributed::{configure_ring_distributed, ensure_distributed_build};

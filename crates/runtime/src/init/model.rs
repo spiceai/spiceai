@@ -520,6 +520,24 @@ impl Runtime {
         forwarded_status(name, registry.model_group(name).as_ref(), None)
     }
 
+    /// Fails model `name`, which this executor serves as rank 0 of a split loaded under
+    /// `generation`, with `message` once the split loses a rank, and reports the loss to every
+    /// scheduler, which places the model again. A loss told by an earlier load of the model is
+    /// ignored.
+    #[cfg(feature = "models")]
+    pub(crate) async fn lost_rank(&self, name: &str, generation: u64, message: String) {
+        let Some(placements) = self.model_placements() else {
+            return;
+        };
+        if !placements.lose(name, generation) {
+            return;
+        }
+        tracing::warn!("{message} The scheduler places it again.");
+        self.status
+            .update_model(name, status::ComponentStatus::error_with_message(message));
+        self.report_held_models().await;
+    }
+
     /// Reports the models placed on this executor, each with its state, to every scheduler: on
     /// each change of a placement or of a load. A process that is no cluster executor reports
     /// nothing.
@@ -531,18 +549,33 @@ impl Runtime {
             return;
         };
         let _reporting = placements.reporting().await;
-        let mut models = Vec::new();
-        for (name, placement) in placements.placed() {
-            let status = self.placement_status(&name);
-            let limits = placements.served_limits(&name).await;
-            models.push(held_model(&name, &placement, status.as_ref(), limits));
-        }
+        let models = self.held_models(placements).await;
         broadcaster
             .announce_held_models(runtime_proto::HeldModels {
                 version: placements.next_held_version(),
                 models,
             })
             .await;
+    }
+
+    /// What this executor reports of each model in `placements`, its own placements.
+    pub(crate) async fn held_models(
+        &self,
+        placements: &crate::cluster::model_placement::ModelPlacements,
+    ) -> Vec<runtime_proto::HeldModel> {
+        let mut models = Vec::new();
+        for (name, placement) in placements.placed() {
+            let status = self.placement_status(&name);
+            let limits = placements.served_limits(&name).await;
+            models.push(held_model(
+                &name,
+                &placement,
+                status.as_ref(),
+                limits,
+                placements.is_lost(&name),
+            ));
+        }
+        models
     }
 
     /// The status this executor reports for its placement of model `name`: none, which reads
@@ -594,13 +627,17 @@ impl Runtime {
             .is_some_and(|before| before.world_size() == 1);
         match placements.take(&name, placement) {
             Taken::Stale => return,
-            Taken::Unchanged => {
+            // A split that lost a rank loads again, on the same executors too.
+            Taken::Unchanged if !placements.is_lost(&name) => {
                 placements.applying(sequence);
                 self.report_held_models().await;
                 self.applied_after_load(name, sequence);
                 return;
             }
-            Taken::Changed => placements.applying(sequence),
+            Taken::Unchanged | Taken::Changed => {
+                placements.reload(&name);
+                placements.applying(sequence);
+            }
         }
         self.report_held_models().await;
         // A model alone on this executor, before and now, loads the same way: nothing to reload.

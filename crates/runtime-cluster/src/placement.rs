@@ -166,6 +166,9 @@ pub enum Regroup {
     DevicesChanged,
     /// Its weights need other bytes than it was placed by.
     ModelChanged,
+    /// Its rank 0 lost the connection to another of its ranks, while every executor it was
+    /// placed on stayed.
+    LinkLost,
 }
 
 impl Regroup {
@@ -177,6 +180,7 @@ impl Regroup {
             Self::ExecutorRestarted => "executor_restarted",
             Self::DevicesChanged => "devices_changed",
             Self::ModelChanged => "model_changed",
+            Self::LinkLost => "link_lost",
         }
     }
 
@@ -188,6 +192,7 @@ impl Regroup {
             Self::ExecutorRestarted => "an executor it was placed on restarted",
             Self::DevicesChanged => "the executors' GPUs changed",
             Self::ModelChanged => "its weights changed size",
+            Self::LinkLost => "its rank 0 lost the connection to another of its ranks",
         }
     }
 }
@@ -209,7 +214,8 @@ pub struct Plan {
 /// placement goes out with `sequence`.
 ///
 /// A placement stays while the model needs the same bytes and each of its executors still
-/// reports from the same host, so models do not move when free memory drops after they load.
+/// reports from the same host, so models do not move when free memory drops after they load. A
+/// model in `lost_links`, whose rank 0 lost the connection to another rank, is placed again.
 ///
 /// When any executor reports a GPU, models run on GPUs only. The rest are placed by [`place`]
 /// on what the executors offer: `budget` of each GPU's reported free memory, less the shares of
@@ -232,6 +238,7 @@ pub fn replan<S: BuildHasher, T: BuildHasher>(
     placed: &BTreeMap<String, Placed>,
     reported: &HashMap<String, GpuInventory, S>,
     hosts: &HashMap<String, ExecutorHost, T>,
+    lost_links: &BTreeSet<String>,
     budget: impl Fn(u64) -> u64,
     sequence: u64,
 ) -> Plan {
@@ -287,7 +294,8 @@ pub fn replan<S: BuildHasher, T: BuildHasher>(
                 .iter()
                 .zip(&before.processes)
                 .any(|(share, process)| process_of(&share.executor) != Some(process.as_str()));
-        let holds = serves && !restarted;
+        let lost_link = lost_links.contains(model.as_str());
+        let holds = serves && !restarted && !lost_link;
         if holds && before.on_cpu == on_cpu && need_of.get(model.as_str()) == Some(&before.bytes) {
             for share in &before.shares {
                 let applied = eligible
@@ -313,6 +321,8 @@ pub fn replan<S: BuildHasher, T: BuildHasher>(
                     Regroup::ExecutorLost
                 } else if restarted {
                     Regroup::ExecutorRestarted
+                } else if lost_link {
+                    Regroup::LinkLost
                 } else if before.on_cpu != on_cpu {
                     Regroup::DevicesChanged
                 } else {
@@ -667,7 +677,7 @@ mod tests {
 
     use runtime_proto::Gpu;
 
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use runtime_proto::GpuInventory;
 
@@ -942,6 +952,7 @@ mod tests {
             &before,
             &reported,
             &hosts,
+            &BTreeSet::new(),
             NO_BUDGET,
             9,
         );
@@ -961,6 +972,7 @@ mod tests {
             &before,
             &reported,
             &hosts,
+            &BTreeSet::new(),
             NO_BUDGET,
             6,
         );
@@ -991,6 +1003,53 @@ mod tests {
     }
 
     #[test]
+    fn a_model_whose_rank_zero_lost_a_link_is_placed_again_on_the_executors_it_held() {
+        // a and b stay, and each holds its 60 of the placement it applied
+        let (reported, hosts) = cluster(&[("a", &[10], 5), ("b", &[10], 5)]);
+        let before = BTreeMap::from([("glm".to_string(), held(&[("a", 60), ("b", 60)], 120, 5))]);
+        let lost = BTreeSet::from(["glm".to_string()]);
+        let plan = replan(
+            &[model("glm", 120)],
+            &before,
+            &reported,
+            &hosts,
+            &lost,
+            NO_BUDGET,
+            6,
+        );
+        assert_eq!(
+            plan.regrouped,
+            BTreeMap::from([("glm".to_string(), Regroup::LinkLost)])
+        );
+        assert_eq!(
+            plan.instructions,
+            [
+                told("a", "glm", 0, &["a", "b"]),
+                told("b", "glm", 1, &["a", "b"])
+            ],
+            "the shares it held are free for it again, and no executor takes it off"
+        );
+        assert_eq!(
+            plan.placed,
+            BTreeMap::from([("glm".to_string(), held(&[("a", 60), ("b", 60)], 120, 6))])
+        );
+        assert!(plan.no_fit.is_empty());
+
+        // the next plan keeps it while no rank 0 reports a lost link for it
+        let next = replan(
+            &[model("glm", 120)],
+            &plan.placed,
+            &reported,
+            &hosts,
+            &BTreeSet::new(),
+            NO_BUDGET,
+            7,
+        );
+        assert!(next.regrouped.is_empty());
+        assert_eq!(next.instructions, []);
+    }
+
+    #[test]
     fn a_model_whose_executor_restarts_is_placed_again_with_the_new_process() {
         // b restarted: its new process holds nothing, offers its 70, and has applied nothing
         let (reported, mut hosts) = cluster(&[("a", &[10], 5), ("b", &[70], 0)]);
@@ -1001,6 +1060,7 @@ mod tests {
             &before,
             &reported,
             &hosts,
+            &BTreeSet::new(),
             NO_BUDGET,
             6,
         );
@@ -1030,6 +1090,7 @@ mod tests {
             &plan.placed,
             &reported,
             &hosts,
+            &BTreeSet::new(),
             NO_BUDGET,
             7,
         );
@@ -1047,6 +1108,7 @@ mod tests {
             &before,
             &reported,
             &hosts,
+            &BTreeSet::new(),
             NO_BUDGET,
             2,
         );
@@ -1069,6 +1131,7 @@ mod tests {
             &before,
             &reported,
             &hosts,
+            &BTreeSet::new(),
             NO_BUDGET,
             6,
         );
@@ -1096,6 +1159,7 @@ mod tests {
             &plan.placed,
             &reported,
             &hosts,
+            &BTreeSet::new(),
             NO_BUDGET,
             7,
         );
@@ -1120,6 +1184,7 @@ mod tests {
             &before,
             &reported,
             &hosts,
+            &BTreeSet::new(),
             NO_BUDGET,
             6,
         );
@@ -1155,6 +1220,7 @@ mod tests {
             &before,
             &reported,
             &hosts,
+            &BTreeSet::new(),
             NO_BUDGET,
             8,
         );
@@ -1174,7 +1240,15 @@ mod tests {
     fn a_model_no_longer_in_the_app_is_taken_off() {
         let (reported, hosts) = cluster(&[("a", &[30], 5)]);
         let before = BTreeMap::from([("qwen".to_string(), held(&[("a", 40)], 40, 5))]);
-        let plan = replan(&[], &before, &reported, &hosts, NO_BUDGET, 6);
+        let plan = replan(
+            &[],
+            &before,
+            &reported,
+            &hosts,
+            &BTreeSet::new(),
+            NO_BUDGET,
+            6,
+        );
         assert_eq!(plan.instructions, [told("a", "qwen", 0, &[])]);
         assert!(plan.placed.is_empty());
         assert!(
@@ -1189,7 +1263,15 @@ mod tests {
         let before = BTreeMap::from([("glm".to_string(), held(&[("a", 40)], 40, 5))]);
         let needs = [model("glm", 40), model("qwen", 35)];
         let (pending, hosts) = cluster(&[("a", &[70], 4), ("b", &[20], 0)]);
-        let plan = replan(&needs, &before, &pending, &hosts, NO_BUDGET, 6);
+        let plan = replan(
+            &needs,
+            &before,
+            &pending,
+            &hosts,
+            &BTreeSet::new(),
+            NO_BUDGET,
+            6,
+        );
         assert_eq!(
             plan.instructions,
             [
@@ -1201,7 +1283,15 @@ mod tests {
 
         // once a applied it, its free memory holds glm already
         let (applied, hosts) = cluster(&[("a", &[30], 5), ("b", &[20], 0)]);
-        let plan = replan(&needs, &before, &applied, &hosts, NO_BUDGET, 6);
+        let plan = replan(
+            &needs,
+            &before,
+            &applied,
+            &hosts,
+            &BTreeSet::new(),
+            NO_BUDGET,
+            6,
+        );
         assert_eq!(
             plan.instructions,
             [
@@ -1220,6 +1310,7 @@ mod tests {
             &BTreeMap::new(),
             &reported,
             &hosts,
+            &BTreeSet::new(),
             NO_BUDGET,
             1,
         );
@@ -1245,7 +1336,15 @@ mod tests {
             model("phi", 2),
             model("gemma", 3),
         ];
-        let plan = replan(&needs, &before, &reported, &hosts, NO_BUDGET, 2);
+        let plan = replan(
+            &needs,
+            &before,
+            &reported,
+            &hosts,
+            &BTreeSet::new(),
+            NO_BUDGET,
+            2,
+        );
         assert_eq!(
             plan.instructions,
             [
@@ -1269,6 +1368,7 @@ mod tests {
             &before,
             &reported,
             &hosts,
+            &BTreeSet::new(),
             NO_BUDGET,
             2,
         );
@@ -1291,6 +1391,7 @@ mod tests {
             &BTreeMap::new(),
             &reported,
             &hosts,
+            &BTreeSet::new(),
             NO_BUDGET,
             1,
         );
@@ -1312,6 +1413,7 @@ mod tests {
             &BTreeMap::new(),
             &reported,
             &HashMap::new(),
+            &BTreeSet::new(),
             NO_BUDGET,
             1,
         );
@@ -1356,7 +1458,15 @@ mod tests {
         assert_eq!(adopted["old"].bytes, 0, "no longer in the app");
 
         // the first plan keeps glm where it is, and takes off what is no longer in the app
-        let plan = replan(&needs, &adopted, &reported, &hosts, NO_BUDGET, 6);
+        let plan = replan(
+            &needs,
+            &adopted,
+            &reported,
+            &hosts,
+            &BTreeSet::new(),
+            NO_BUDGET,
+            6,
+        );
         assert_eq!(plan.placed, BTreeMap::from([("glm".to_string(), glm)]));
         assert_eq!(plan.instructions, [told("a", "old", 0, &[])]);
     }
@@ -1377,7 +1487,15 @@ mod tests {
             ("b", &[70], 0),
             ("d", &[40], 0),
         ]);
-        let first = replan(&needs, &BTreeMap::new(), &reported, &hosts, NO_BUDGET, 1);
+        let first = replan(
+            &needs,
+            &BTreeMap::new(),
+            &reported,
+            &hosts,
+            &BTreeSet::new(),
+            NO_BUDGET,
+            1,
+        );
         for _ in 0..20 {
             let (reported, hosts) = cluster(&[
                 ("d", &[40], 0),
@@ -1386,7 +1504,15 @@ mod tests {
                 ("c", &[30], 0),
             ]);
             assert_eq!(
-                replan(&needs, &BTreeMap::new(), &reported, &hosts, NO_BUDGET, 1),
+                replan(
+                    &needs,
+                    &BTreeMap::new(),
+                    &reported,
+                    &hosts,
+                    &BTreeSet::new(),
+                    NO_BUDGET,
+                    1
+                ),
                 first
             );
         }
@@ -1414,6 +1540,7 @@ mod tests {
             &BTreeMap::new(),
             &reported,
             &hosts,
+            &BTreeSet::new(),
             |free| free.saturating_sub(4 * GIB),
             1,
         );

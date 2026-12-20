@@ -732,6 +732,7 @@ async fn load_split(
             nodes: vec!["127.0.0.1".to_string(), "127.0.0.2".to_string()],
             allow_insecure_connections: true,
             head_url: None,
+            on_lost_rank: None,
         }),
         ReasoningDefault {
             model_name: "test",

@@ -132,11 +132,7 @@ pub async fn try_to_chat_model(
     rt: Arc<Runtime>,
 ) -> Result<LoadedChatModel, LlmError> {
     let secrets = rt.secrets();
-    let topology = LocalTopology {
-        allow_insecure_connections: rt.df.cluster_config.allow_insecure_connections(),
-        cluster: rt.df.cluster_config.effective_role().is_some(),
-        placement: rt.model_placement(&component.name),
-    };
+    let topology = local_topology(&rt, &component.name);
     let model = if let Some(forwarded) = forwarded_chat(&rt, &component.name)? {
         forwarded
     } else {
@@ -329,6 +325,9 @@ pub struct LocalTopology {
     pub cluster: bool,
     /// Where the scheduler placed the model on this executor.
     pub placement: Option<crate::cluster::model_placement::ModelPlacement>,
+    /// What the model, as rank 0 of the split the scheduler placed, calls when it loses a rank.
+    #[cfg(feature = "models")]
+    pub on_lost_rank: Option<llms::chat::OnLostRank>,
 }
 
 #[cfg_attr(
@@ -934,6 +933,40 @@ fn default_reasoning_effort(
         .and_then(|(_, value)| serde_json::from_value(value).ok())
 }
 
+/// Where model `name` runs on this node: in cluster mode, where the scheduler placed it. As rank
+/// 0 of a split, the model is told of a rank it loses ([`lost_rank_notice`]).
+fn local_topology(rt: &Arc<Runtime>, name: &str) -> LocalTopology {
+    let placement = rt.model_placement(name);
+    LocalTopology {
+        allow_insecure_connections: rt.df.cluster_config.allow_insecure_connections(),
+        cluster: rt.df.cluster_config.effective_role().is_some(),
+        #[cfg(feature = "models")]
+        on_lost_rank: placement
+            .as_ref()
+            .filter(|placement| placement.rank == 0 && placement.world_size() > 1)
+            .and_then(|_| lost_rank_notice(rt, name)),
+        placement,
+    }
+}
+
+/// What model `name` calls as rank 0 of a split on this executor when it loses a rank: it fails
+/// the model and reports the loss to the schedulers ([`Runtime::lost_rank`]), under a new load
+/// of the model. `None` on a process that is no cluster executor.
+#[cfg(feature = "models")]
+fn lost_rank_notice(rt: &Arc<Runtime>, name: &str) -> Option<llms::chat::OnLostRank> {
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    let generation = rt.model_placements()?.split_loading(name);
+    let rt = Arc::downgrade(rt);
+    let name = name.to_string();
+    Some(llms::chat::OnLostRank::new(move |message| {
+        let Some(rt) = rt.upgrade() else {
+            return;
+        };
+        let name = name.clone();
+        handle.spawn(async move { rt.lost_rank(&name, generation, message).await });
+    }))
+}
+
 /// The multi-node topology params of a local model, as the Spicepod gives them.
 #[cfg(feature = "models")]
 #[derive(Clone, Copy, Default)]
@@ -973,6 +1006,7 @@ fn distributed_config(
         nodes: placement.ranks.clone(),
         allow_insecure_connections: topology.allow_insecure_connections,
         head_url: None,
+        on_lost_rank: topology.on_lost_rank.clone(),
     };
     config
         .validate()
@@ -1078,6 +1112,7 @@ fn parse_distributed_config(
         nodes,
         allow_insecure_connections,
         head_url,
+        on_lost_rank: None,
     };
     config
         .validate()
@@ -1876,6 +1911,7 @@ mod test {
                 ranks: ranks.iter().map(ToString::to_string).collect(),
                 sequence: 1,
             }),
+            on_lost_rank: None,
         };
         let unplaced = LocalTopology {
             cluster: true,
@@ -1932,6 +1968,22 @@ mod test {
         assert_eq!(split.nodes, vec!["10.0.0.1", "10.0.0.2"]);
         assert!(split.allow_insecure_connections);
         assert_eq!(split.head_url, None);
+        assert!(
+            split.on_lost_rank.is_none(),
+            "a later rank is told of no lost rank"
+        );
+        let told = LocalTopology {
+            on_lost_rank: Some(llms::chat::OnLostRank::new(|_| {})),
+            ..placed(0, &["10.0.0.1", "10.0.0.2"])
+        };
+        assert!(
+            distributed_config("glm", none, params, &told)
+                .expect("a placement across two executors splits the model")
+                .expect("split")
+                .on_lost_rank
+                .is_some(),
+            "rank 0 passes on what it calls when it loses a rank"
+        );
 
         let standalone = LocalTopology {
             cluster: false,
@@ -2306,6 +2358,80 @@ mod test {
                 );
         }
         rt
+    }
+
+    #[cfg(feature = "models")]
+    #[tokio::test]
+    async fn rank_zero_fails_on_a_lost_rank_and_reports_it_until_placed_again() {
+        use runtime_proto::HeldModelState;
+
+        for (rank, why) in [
+            (Some(1), "a later rank serves no requests"),
+            (None, "the model is not split across executors"),
+        ] {
+            let rt = Arc::new(executor(rank).await);
+            assert!(local_topology(&rt, "qwen").on_lost_rank.is_none(), "{why}");
+        }
+        assert!(
+            local_topology(&Arc::new(Runtime::builder().build().await), "qwen")
+                .on_lost_rank
+                .is_none(),
+            "a process that is no cluster executor"
+        );
+
+        let rt = Arc::new(executor(Some(0)).await);
+        let placements = rt.model_placements().expect("an executor has placements");
+        let earlier = local_topology(&rt, "qwen")
+            .on_lost_rank
+            .expect("rank 0 of a split is told of a lost rank");
+        let topology = local_topology(&rt, "qwen");
+        let lost = "Model 'qwen' lost rank 1 at 10.0.0.2:50053, a node it is split across.";
+        earlier.notify(format!("{lost} (told by an earlier load)"));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !placements.is_lost("qwen"),
+            "a loss told by an earlier load of the model is ignored"
+        );
+
+        topology
+            .on_lost_rank
+            .expect("rank 0 of a split is told of a lost rank")
+            .notify(lost.to_string());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !placements.is_lost("qwen") {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the executor records the lost rank");
+        let held = rt.held_models(placements).await;
+        assert_eq!(
+            held.iter()
+                .map(|held| (held.state(), held.lost_rank, held.error.as_str()))
+                .collect::<Vec<_>>(),
+            [(HeldModelState::Error, true, lost)],
+            "the model fails with the error its requests get, and its report names the loss"
+        );
+
+        rt.place_model(runtime_proto::PlaceModel {
+            model: "qwen".to_string(),
+            rank: 0,
+            ranks: vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()],
+            sequence: 2,
+        })
+        .await;
+        assert!(
+            !placements.is_lost("qwen"),
+            "a placement on the same ranks loads the model again"
+        );
+        assert_eq!(
+            rt.held_models(placements)
+                .await
+                .iter()
+                .map(|held| (held.sequence, held.lost_rank))
+                .collect::<Vec<_>>(),
+            [(2, false)]
+        );
     }
 
     /// Links `rt` to a scheduler that nothing listens at, so a request sent there fails.

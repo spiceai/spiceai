@@ -130,11 +130,21 @@ pub struct ModelPlacements {
     applying: parking_lot::Mutex<Applying>,
     served: ServedModels,
     scheduler: parking_lot::RwLock<Option<SchedulerLink>>,
+    /// By model: the load of it as rank 0 of a split in force, and whether that load lost a rank.
+    splits: parking_lot::RwLock<HashMap<String, SplitLoad>>,
+    split_generation: AtomicU64,
     /// The version of the last report of the models this executor holds.
     held_version: AtomicU64,
     /// Held while a report is built and sent, so a report never carries an older state than the
     /// one before it.
     reporting: tokio::sync::Mutex<()>,
+}
+
+/// A load of a model as rank 0 of a split: a rank it loses is told under its `generation`.
+#[derive(Debug, Default, Clone, Copy)]
+struct SplitLoad {
+    generation: u64,
+    lost: bool,
 }
 
 /// Each model this executor loaded as rank 0 of its placement, without the runtime tools and
@@ -227,6 +237,50 @@ impl ModelPlacements {
         self.held_version.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    /// Starts a load of `model` as rank 0 of a split, and returns the generation a rank the
+    /// load loses is told under ([`Self::lose`]).
+    pub fn split_loading(&self, model: &str) -> u64 {
+        let generation = self.split_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        self.splits.write().insert(
+            model.to_string(),
+            SplitLoad {
+                generation,
+                lost: false,
+            },
+        );
+        generation
+    }
+
+    /// Records that the load of `model` under `generation` lost a rank. False when a later load
+    /// of the model started since, or the loss is recorded already.
+    pub fn lose(&self, model: &str, generation: u64) -> bool {
+        let mut splits = self.splits.write();
+        match splits.get_mut(model) {
+            Some(split) if split.generation == generation && !split.lost => {
+                split.lost = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `model`, which this executor serves as rank 0 of a split, lost a rank: it fails
+    /// every request until a placement loads it again.
+    #[must_use]
+    pub fn is_lost(&self, model: &str) -> bool {
+        self.splits
+            .read()
+            .get(model)
+            .is_some_and(|split| split.lost)
+    }
+
+    /// Clears the lost rank of `model` as a placement loads it again.
+    pub fn reload(&self, model: &str) {
+        if let Some(split) = self.splits.write().get_mut(model) {
+            split.lost = false;
+        }
+    }
+
     /// Held while a report of the models this executor holds is built and sent.
     pub async fn reporting(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.reporting.lock().await
@@ -236,13 +290,14 @@ impl ModelPlacements {
 /// What this executor reports of `model`, placed here by `placement`, by its `status` (`None`
 /// before the app that names it loads): ready, failed with the error it gave, or else loading.
 /// A model placed here that is not loaded yet loads soon. `limits` are those of the model
-/// this executor serves as rank 0.
+/// this executor serves as rank 0, and `lost_rank` whether it lost another rank of its split.
 #[must_use]
 pub fn held_model(
     model: &str,
     placement: &ModelPlacement,
     status: Option<&ComponentStatus>,
     limits: Option<TokenLimits>,
+    lost_rank: bool,
 ) -> HeldModel {
     let (state, error) = match status {
         Some(ComponentStatus::Ready) => (HeldModelState::Ready, String::new()),
@@ -262,6 +317,7 @@ pub fn held_model(
         error,
         context_window: limits.and_then(|limits| limits.context_window),
         max_output_tokens: limits.and_then(|limits| limits.max_output_tokens),
+        lost_rank,
         ..HeldModel::default()
     };
     held.set_state(state);
@@ -430,9 +486,31 @@ mod tests {
     }
 
     #[test]
+    fn a_split_loses_a_rank_once_for_its_load_and_loads_again() {
+        let placements = ModelPlacements::default();
+        assert!(!placements.lose("glm", 1), "nothing loads the model yet");
+        let first = placements.split_loading("glm");
+        assert!(!placements.is_lost("glm"));
+        assert!(placements.lose("glm", first));
+        assert!(placements.is_lost("glm"));
+        assert!(!placements.lose("glm", first), "a loss is recorded once");
+
+        placements.reload("glm");
+        assert!(!placements.is_lost("glm"), "a placement loads it again");
+        let second = placements.split_loading("glm");
+        assert_ne!(first, second);
+        assert!(
+            !placements.lose("glm", first),
+            "a loss told by the earlier load does not fail the later one"
+        );
+        assert!(!placements.is_lost("glm"));
+        assert!(placements.lose("glm", second));
+    }
+
+    #[test]
     fn an_executor_reports_each_model_placed_on_it_as_ready_failed_or_loading() {
         let split = placement(1, &["a", "b"], 9);
-        let ready = held_model("glm", &split, Some(&ComponentStatus::Ready), None);
+        let ready = held_model("glm", &split, Some(&ComponentStatus::Ready), None, false);
         assert_eq!(ready.state(), HeldModelState::Ready);
         assert_eq!((ready.sequence, ready.rank), (9, 1));
         assert_eq!(ready.ranks, ["a", "b"]);
@@ -442,9 +520,25 @@ mod tests {
             &split,
             Some(&ComponentStatus::error_with_message("out of memory")),
             None,
+            false,
         );
         assert_eq!(failed.state(), HeldModelState::Error);
         assert_eq!(failed.error, "out of memory");
+        assert!(!failed.lost_rank, "a failed load lost no rank");
+
+        let lost = held_model(
+            "glm",
+            &placement(0, &["a", "b"], 9),
+            Some(&ComponentStatus::error_with_message(
+                "Model 'glm' lost rank 1",
+            )),
+            None,
+            true,
+        );
+        assert_eq!(
+            (lost.state(), lost.lost_rank),
+            (HeldModelState::Error, true)
+        );
 
         for loading in [
             None,
@@ -453,7 +547,7 @@ mod tests {
             Some(ComponentStatus::Disabled),
         ] {
             assert_eq!(
-                held_model("glm", &split, loading.as_ref(), None).state(),
+                held_model("glm", &split, loading.as_ref(), None, false).state(),
                 HeldModelState::Loading,
                 "{loading:?}: placed here, so it loads"
             );
@@ -468,6 +562,7 @@ mod tests {
             &placement(0, &["a"], 3),
             Some(&ComponentStatus::Ready),
             Some(limits),
+            false,
         );
         assert_eq!(served.context_window, Some(40_960));
         assert_eq!(served.max_output_tokens, None);
