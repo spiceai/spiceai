@@ -26,12 +26,13 @@ use std::ops::Range;
 use object_store::ObjectStore;
 use snafu::{OptionExt, ResultExt, ensure};
 
+use super::headers::read_header;
 use super::plan::Plan;
 use super::{
     FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, Result, RunObject, Snapshot,
-    invalid_payload, read_range, read_ranges,
+    invalid_payload, read_ranges,
 };
-use crate::{Header, Input, PREFIX_BYTES, WORD};
+use crate::{Header, Input, WORD};
 
 pub(super) struct Posting {
     pub(super) row: u64,
@@ -77,9 +78,7 @@ pub(super) async fn read_postings<'a>(
         if owned.len() == snapshot.files.len() {
             break;
         }
-        let prefix = read_range(store, &run.path, 0..PREFIX_BYTES).await?;
-        let size = Header::byte_len(&prefix, run.size_bytes).context(FormatSnafu)?;
-        let bytes = read_range(store, &run.path, 0..size).await?;
+        let bytes = read_header(store, run).await?;
         let header = Header::decode(&bytes, run.size_bytes).context(FormatSnafu)?;
         let mut file_ids = Vec::new();
         for (id, file) in header.files.iter().enumerate() {

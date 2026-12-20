@@ -29,6 +29,8 @@ limitations under the License.
 //! Tantivy's scored phrase search does.
 
 mod candidates;
+mod headers;
+mod matching;
 mod phrase_query;
 mod plan;
 mod postings;
@@ -49,6 +51,8 @@ use crate::WORD;
 use candidates::{ROW_BATCH_SIZE, find_candidates};
 use postings::{candidate_rows, read_postings};
 use scoring::Weights;
+
+pub use matching::{MatchedRow, matches};
 
 /// One immutable run object named by the index metastore.
 pub struct RunObject {
