@@ -35,11 +35,7 @@ use super::plan::{Phrase, Plan};
 use super::postings::FilePostings;
 use super::{InvalidSnapshotSnafu, OverflowSnafu, Result};
 
-pub(super) async fn phrase_count(
-    file: &FilePostings<'_>,
-    row: u64,
-    phrase: &Phrase,
-) -> Result<u64> {
+pub(super) fn phrase_count(file: &FilePostings, row: u64, phrase: &Phrase) -> Result<u64> {
     if !possible_phrase(file, row, phrase) {
         return Ok(0);
     }
@@ -56,7 +52,6 @@ pub(super) async fn phrase_count(
     let mut count = 0;
     if let Some(((first, _), rest)) = words.split_first() {
         for &start in *first {
-            tokio::task::consume_budget().await;
             if rest.iter().all(|(tokens, offset)| {
                 start
                     .checked_add(*offset)
@@ -226,7 +221,7 @@ fn carrying_slop_count(
 // Count a prefix phrase the way Tantivy's `PhrasePrefixScorer` does: each
 // expanded suffix term adds the phrase starts that it directly follows.
 pub(super) fn prefix_phrase_count(
-    file: &FilePostings<'_>,
+    file: &FilePostings,
     row: u64,
     plan: &Plan,
     id: usize,

@@ -25,26 +25,31 @@ use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
+use object_store::path::Path;
 use snafu::{OptionExt, ResultExt, ensure};
 
 use super::headers::{HeaderCache, LoadedBlocks, RunIndex, read_blocks, read_index};
 use super::plan::Plan;
 use super::{
-    FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, READ_CONCURRENCY, Result,
-    RunObject, Snapshot, invalid_payload, read_ranges,
+    Error, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, READ_CONCURRENCY, Result, RunObject,
+    Snapshot, invalid_payload, read_ranges,
 };
 use crate::{Dictionary, PostingList, read_varint};
 
 struct Posting {
     row: u64,
-    /// Index range of the row's positions in [`FilePostings::positions`].
-    positions: Range<u64>,
+    /// Index of the row's first position in [`FilePostings::positions`], when the term's
+    /// positions were decoded.
+    first_position: u64,
+    /// Occurrences of the term in the row.
+    frequency: u32,
 }
 
 impl Posting {
     fn frequency(&self) -> u64 {
-        self.positions.end - self.positions.start
+        u64::from(self.frequency)
     }
 }
 
@@ -60,7 +65,7 @@ impl RowBits {
     }
 
     /// The rows of every posting in `lists`.
-    fn union<'p>(row_count: u64, lists: impl IntoIterator<Item = &'p Vec<Posting>>) -> Self {
+    fn union<'p>(row_count: u64, lists: impl IntoIterator<Item = &'p [Posting]>) -> Self {
         let mut bits = Self::new(row_count);
         for list in lists {
             for posting in list {
@@ -141,13 +146,16 @@ impl RowBits {
     }
 }
 
-pub(super) struct FilePostings<'a> {
+/// The decoded postings of one live file. Owned, so a blocking thread can match it.
+pub(super) struct FilePostings {
     run_id: usize,
     row_count: u64,
-    deleted: &'a [u64],
+    deleted: Arc<[u64]>,
     lengths: Range<u64>,
     terms: Vec<Vec<Posting>>,
-    /// Positions of every posting in `terms`, decoded with the postings.
+    /// Per term, whether its positions are in `positions`. Only phrase terms need them.
+    positional: Arc<[bool]>,
+    /// Positions of every posting of a positional term in `terms`.
     positions: Vec<u64>,
     /// Per plan expansion, the rows with any of its terms.
     expansions: Vec<RowBits>,
@@ -156,18 +164,22 @@ pub(super) struct FilePostings<'a> {
     cursors: Vec<std::sync::atomic::AtomicUsize>,
 }
 
-impl FilePostings<'_> {
+impl FilePostings {
     fn new_cursors(terms: usize) -> Vec<std::sync::atomic::AtomicUsize> {
         (0..terms)
             .map(|_| std::sync::atomic::AtomicUsize::new(0))
             .collect()
     }
 
-    /// The positions of `term` in `row`, when the row has the term.
+    /// The positions of `term` in `row`, when the row has the term and its positions were
+    /// decoded.
     fn positions_of(&self, row: u64, term: usize) -> Option<&[u64]> {
+        if !self.positional[term] {
+            return None;
+        }
         let posting = self.posting(row, term)?;
-        let start = usize::try_from(posting.positions.start).ok()?;
-        let end = usize::try_from(posting.positions.end).ok()?;
+        let start = usize::try_from(posting.first_position).ok()?;
+        let end = start.checked_add(usize::try_from(posting.frequency).ok()?)?;
         self.positions.get(start..end)
     }
 
@@ -196,25 +208,59 @@ impl FilePostings<'_> {
     }
 }
 
-// Read the headers of the runs that own live files, resolve the plan's
-// dictionary expansions against them, then read the postings of every term.
-pub(super) async fn read_postings<'a>(
+/// One live file's postings to read: its run, visibility, row lengths, and the byte range
+/// of each plan term's posting list in the run.
+struct FileRead {
+    run_id: usize,
+    name: Arc<str>,
+    row_count: u64,
+    deleted: Arc<[u64]>,
+    lengths: Range<u64>,
+    /// (plan term, byte range in the run), for the terms the file has.
+    requested: Vec<(usize, Range<u64>)>,
+}
+
+/// What [`decode_file`] builds from a file's posting lists, from the expanded plan.
+pub(super) struct DecodeShape {
+    terms: usize,
+    positional: Arc<[bool]>,
+    /// Per plan expansion, its term ids.
+    expansions: Vec<Vec<usize>>,
+}
+
+impl DecodeShape {
+    fn new(plan: &Plan) -> Self {
+        Self {
+            terms: plan.terms.len(),
+            positional: plan.positional_terms().into(),
+            expansions: plan
+                .expansions
+                .iter()
+                .map(|expansion| expansion.terms.clone())
+                .collect(),
+        }
+    }
+}
+
+// Read every run's dictionary index, the dictionary blocks that the plan's terms and
+// expansions need, resolve the expansions, and return the posting reads of every live file.
+pub(super) async fn plan_reads(
     store: &dyn ObjectStore,
     runs: &[RunObject],
-    snapshot: &'a Snapshot<'_>,
+    snapshot: &Snapshot<'_>,
     plan: &mut Plan,
     cache: Option<&HeaderCache>,
-) -> Result<BTreeMap<String, FilePostings<'a>>> {
-    // Every run's decoded header, read concurrently.
-    // Chunks of eagerly built futures: a stream whose closure borrows `store` makes callers'
-    // futures fail `Send` inside `async_trait`.
-    let mut indexes: Vec<Arc<RunIndex>> = Vec::with_capacity(runs.len());
-    for chunk in runs.chunks(READ_CONCURRENCY) {
-        indexes.extend(
-            futures::future::try_join_all(chunk.iter().map(|run| read_index(store, run, cache)))
-                .await?,
-        );
-    }
+) -> Result<Vec<FileRead>> {
+    // Futures built up front: a stream whose closure borrows `store` makes callers' futures
+    // fail `Send` inside `async_trait`.
+    let indexes: Vec<Arc<RunIndex>> = futures::stream::iter(
+        runs.iter()
+            .map(|run| read_index(store, run, cache))
+            .collect::<Vec<_>>(),
+    )
+    .buffered(READ_CONCURRENCY)
+    .try_collect()
+    .await?;
     // The first run that covers a file owns the whole file for this search.
     let mut owned = HashSet::new();
     let mut headers = Vec::new();
@@ -250,9 +296,9 @@ pub(super) async fn read_postings<'a>(
     );
 
     // The dictionary blocks each run needs for the plan's terms and expansions.
-    let mut blocks: Vec<LoadedBlocks> = Vec::with_capacity(headers.len());
-    for chunk in headers.chunks(READ_CONCURRENCY) {
-        let reads = chunk.iter().map(|(run_id, header, _)| {
+    let block_reads = headers
+        .iter()
+        .map(|(run_id, header, _)| {
             let mut needed = BTreeSet::new();
             for term in &plan.terms {
                 let term = Bound::Included(term.as_bytes());
@@ -264,9 +310,12 @@ pub(super) async fn read_postings<'a>(
                 }
             }
             read_blocks(store, &runs[*run_id], &header.dictionary, needed, cache)
-        });
-        blocks.extend(futures::future::try_join_all(reads).await?);
-    }
+        })
+        .collect::<Vec<_>>();
+    let blocks: Vec<LoadedBlocks> = futures::stream::iter(block_reads)
+        .buffered(READ_CONCURRENCY)
+        .try_collect()
+        .await?;
 
     if !plan.expansions.is_empty() {
         let mut selected = vec![BTreeSet::new(); plan.expansions.len()];
@@ -294,8 +343,7 @@ pub(super) async fn read_postings<'a>(
         plan.expand(selected);
     }
 
-    // The posting ranges of every owned file: (run, file, visibility, [(term, range)]).
-    let mut requests = Vec::new();
+    let mut reads = Vec::new();
     for ((run_id, header, file_ids), blocks) in headers.iter().zip(&blocks) {
         let dictionary = Dictionary {
             index: &header.dictionary,
@@ -324,69 +372,112 @@ pub(super) async fn read_postings<'a>(
                     Some((term, lists[list].bytes.clone()))
                 })
                 .collect::<Vec<_>>();
-            requests.push((*run_id, header, file, visible, requested));
-        }
-    }
-    // Read every file's postings, READ_CONCURRENCY files at a time.
-    let mut fetched: Vec<Vec<Bytes>> = Vec::with_capacity(requests.len());
-    for chunk in requests.chunks(READ_CONCURRENCY) {
-        let reads = chunk.iter().map(|(run_id, _, _, _, requested)| {
-            let ranges = requested
-                .iter()
-                .map(|(_, range)| range.clone())
-                .collect::<Vec<_>>();
-            let path = &runs[*run_id].path;
-            async move { read_ranges(store, path, &ranges).await }
-        });
-        fetched.extend(futures::future::try_join_all(reads).await?);
-    }
-
-    let mut files = BTreeMap::new();
-    for ((run_id, _, file, visible, requested), buffers) in requests.into_iter().zip(fetched) {
-        let mut postings = (0..plan.terms.len())
-            .map(|_| Vec::new())
-            .collect::<Vec<_>>();
-        let mut positions = Vec::new();
-        for ((term, _), bytes) in requested.into_iter().zip(buffers) {
-            postings[term] = decode_postings(&bytes, visible, &mut positions).await?;
-        }
-        files.insert(
-            file.name.to_string(),
-            FilePostings {
-                run_id,
+            reads.push(FileRead {
+                run_id: *run_id,
+                name: Arc::from(&*file.name),
                 row_count: file.row_count,
-                deleted: visible.deleted_rows,
+                deleted: visible.deleted_rows.into(),
                 lengths: file.row_lengths.clone(),
-                cursors: FilePostings::new_cursors(postings.len()),
-                expansions: plan
-                    .expansions
-                    .iter()
-                    .map(|expansion| {
-                        RowBits::union(
-                            file.row_count,
-                            expansion.terms.iter().map(|&term| &postings[term]),
-                        )
-                    })
-                    .collect(),
-                terms: postings,
-                positions,
-            },
-        );
+                requested,
+            });
+        }
     }
-    Ok(files)
+    Ok(reads)
 }
 
-/// Decode one posting list, appending each live row's positions to `positions`.
-async fn decode_postings(
+/// Read one file's posting lists from the run at `path`, then decode them and pass them to
+/// `then` on a blocking thread, so decoding and matching use every core.
+pub(super) async fn load_file<T: Send + 'static>(
+    store: &dyn ObjectStore,
+    path: &Path,
+    read: FileRead,
+    shape: Arc<DecodeShape>,
+    then: impl FnOnce(FilePostings) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let ranges = read
+        .requested
+        .iter()
+        .map(|(_, range)| range.clone())
+        .collect::<Vec<_>>();
+    let buffers = read_ranges(store, path, &ranges).await?;
+    match tokio::task::spawn_blocking(move || then(decode_file(read, &buffers, &shape)?)).await {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => Err(Error::Cancelled),
+    }
+}
+
+// Read the postings of every live file, decoded, by file name.
+pub(super) async fn read_postings(
+    store: &dyn ObjectStore,
+    runs: &[RunObject],
+    snapshot: &Snapshot<'_>,
+    plan: &mut Plan,
+    cache: Option<&HeaderCache>,
+) -> Result<BTreeMap<String, FilePostings>> {
+    let reads = plan_reads(store, runs, snapshot, plan, cache).await?;
+    let shape = Arc::new(DecodeShape::new(plan));
+    let loads = reads
+        .into_iter()
+        .map(|read| {
+            let path = &runs[read.run_id].path;
+            let name = read.name.to_string();
+            let shape = Arc::clone(&shape);
+            async move {
+                let file = load_file(store, path, read, shape, Ok).await?;
+                Ok::<_, Error>((name, file))
+            }
+        })
+        .collect::<Vec<_>>();
+    futures::stream::iter(loads)
+        .buffered(READ_CONCURRENCY)
+        .try_collect()
+        .await
+}
+
+/// Decode the posting lists `buffers` (one per `read.requested` entry) of one file.
+fn decode_file(read: FileRead, buffers: &[Bytes], shape: &DecodeShape) -> Result<FilePostings> {
+    let mut postings = (0..shape.terms).map(|_| Vec::new()).collect::<Vec<_>>();
+    let mut positions = Vec::new();
+    for ((term, _), bytes) in read.requested.iter().zip(buffers) {
+        let keep = shape.positional[*term].then_some(&mut positions);
+        postings[*term] = decode_postings(bytes, read.row_count, &read.deleted, keep)?;
+    }
+    let expansions = shape
+        .expansions
+        .iter()
+        .map(|terms| {
+            RowBits::union(
+                read.row_count,
+                terms.iter().map(|&term| postings[term].as_slice()),
+            )
+        })
+        .collect();
+    Ok(FilePostings {
+        run_id: read.run_id,
+        row_count: read.row_count,
+        deleted: read.deleted,
+        lengths: read.lengths,
+        cursors: FilePostings::new_cursors(postings.len()),
+        expansions,
+        terms: postings,
+        positional: Arc::clone(&shape.positional),
+        positions,
+    })
+}
+
+/// Decode one posting list of a file with `row_count` rows, without the `deleted` rows.
+/// Appends the positions to `positions` when given, and otherwise skips them.
+fn decode_postings(
     bytes: &[u8],
-    file: &FileVisibility<'_>,
-    positions: &mut Vec<u64>,
+    row_count: u64,
+    deleted: &[u64],
+    mut positions: Option<&mut Vec<u64>>,
 ) -> Result<Vec<Posting>> {
     let mut input = bytes;
     let mut postings = Vec::new();
     let mut previous: Option<u64> = None;
     while !input.is_empty() {
-        tokio::task::consume_budget().await;
         let delta = read_varint(&mut input).context(FormatSnafu)?;
         let row = match previous {
             None => delta,
@@ -396,12 +487,15 @@ async fn decode_postings(
             Some(last) => last.checked_add(delta).context(OverflowSnafu)?,
         };
         let freq = read_varint(&mut input).context(FormatSnafu)?;
-        if row >= file.row_count || freq == 0 || freq > input.len() as u64 {
+        if row >= row_count || freq == 0 || freq > input.len() as u64 {
             return Err(invalid_payload("invalid row or frequency in posting"));
         }
+        let frequency = u32::try_from(freq).ok().context(OverflowSnafu)?;
         previous = Some(row);
-        let live = file.deleted_rows.binary_search(&row).is_err();
-        let start = positions.len() as u64;
+        let live = deleted.binary_search(&row).is_err();
+        let first_position = positions
+            .as_ref()
+            .map_or(0, |positions| positions.len() as u64);
         let mut position: Option<u64> = None;
         for _ in 0..freq {
             let delta = read_varint(&mut input).context(FormatSnafu)?;
@@ -413,14 +507,15 @@ async fn decode_postings(
                 Some(last) => last.checked_add(delta).context(OverflowSnafu)?,
             };
             position = Some(next);
-            if live {
+            if live && let Some(positions) = positions.as_mut() {
                 positions.push(next);
             }
         }
         if live {
             postings.push(Posting {
                 row,
-                positions: start..positions.len() as u64,
+                first_position,
+                frequency,
             });
         }
     }
@@ -428,7 +523,7 @@ async fn decode_postings(
 }
 
 pub(super) fn candidate_rows<'a>(
-    file: &'a FilePostings<'_>,
+    file: &'a FilePostings,
     plan: &Plan,
 ) -> Box<dyn Iterator<Item = u64> + Send + 'a> {
     if plan.matches_without_terms() {
@@ -436,19 +531,28 @@ pub(super) fn candidate_rows<'a>(
             (0..file.row_count).filter(|row| file.deleted.binary_search(row).is_err()),
         );
     }
-    // Every match contains every required term, so the shortest required posting list holds
-    // every match (a superset; candidates are verified). A phrase of a common word walks
-    // only its rarest word's rows.
-    let required = plan.expr.required_terms(plan);
-    if let Some(&shortest) = required.iter().min_by_key(|&&term| file.terms[term].len()) {
-        return Box::new(file.terms[shortest].iter().map(|posting| posting.row));
+    // Every match contains at least one term of the cover, so the cover's postings hold
+    // every match (a superset; candidates are verified). A phrase walks only its rarest
+    // word's rows, and an optional phrase does not pull in every row of its common words.
+    let Some(cover) = plan.expr.cover(plan, &|term| file.terms[term].len()) else {
+        return Box::new(
+            (0..file.row_count).filter(|row| file.deleted.binary_search(row).is_err()),
+        );
+    };
+    let lists = cover
+        .iter()
+        .map(|&term| file.terms[term].as_slice())
+        .collect::<Vec<_>>();
+    match lists.as_slice() {
+        [] => Box::new(std::iter::empty()),
+        [list] => Box::new(list.iter().map(|posting| posting.row)),
+        _ if lists.len() > HEAP_MERGE_MAX_TERMS => {
+            // Many lists (a regex or prefix expansion): a row bitmap merges them in one pass.
+            let bits = RowBits::union(file.row_count, lists.iter().copied());
+            Box::new(bits.rows().collect::<Vec<_>>().into_iter())
+        }
+        _ => Box::new(PostingRows::new(lists)),
     }
-    if file.terms.len() > HEAP_MERGE_MAX_TERMS {
-        // Many lists (a regex or prefix expansion): a row bitmap merges them in one pass.
-        let bits = RowBits::union(file.row_count, &file.terms);
-        return Box::new(bits.rows().collect::<Vec<_>>().into_iter());
-    }
-    Box::new(PostingRows::new(&file.terms))
 }
 
 /// Posting lists that [`candidate_rows`] merges with a heap; more use a row bitmap.
@@ -456,12 +560,12 @@ const HEAP_MERGE_MAX_TERMS: usize = 8;
 
 /// Merge the ordered postings for candidate generation without copying every row.
 struct PostingRows<'a> {
-    terms: &'a [Vec<Posting>],
+    terms: Vec<&'a [Posting]>,
     next_rows: BinaryHeap<Reverse<(u64, usize, usize)>>,
 }
 
 impl<'a> PostingRows<'a> {
-    fn new(terms: &'a [Vec<Posting>]) -> Self {
+    fn new(terms: Vec<&'a [Posting]>) -> Self {
         let next_rows = terms
             .iter()
             .enumerate()

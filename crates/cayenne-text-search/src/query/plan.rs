@@ -96,46 +96,61 @@ impl Expr {
         }
     }
 
-    /// Term ids that every matching row contains (not necessarily all of them).
-    pub(super) fn required_terms(&self, plan: &Plan) -> BTreeSet<usize> {
+    /// Term ids such that every matching row contains at least one of them, chosen to have
+    /// few postings by `postings` (a term's posting count), or `None` when a row can match
+    /// with none of the query's terms (match-all, or only excluded clauses). An empty cover
+    /// means that no row matches.
+    pub(super) fn cover(&self, plan: &Plan, postings: &impl Fn(usize) -> usize) -> Option<Vec<usize>> {
+        let rarest = |terms: &[(usize, u64)]| {
+            terms
+                .iter()
+                .map(|&(term, _)| term)
+                .min_by_key(|&term| postings(term))
+        };
         match self {
-            Self::Leaf(Leaf::Term(term)) => BTreeSet::from([*term]),
-            Self::Leaf(Leaf::Phrase(id)) => plan.phrases[*id]
-                .terms
-                .iter()
-                .map(|&(term, _)| term)
-                .collect(),
-            Self::Leaf(Leaf::PrefixPhrase(id)) => plan.prefix_phrases[*id]
-                .terms
-                .iter()
-                .map(|&(term, _)| term)
-                .collect(),
-            Self::Leaf(Leaf::All | Leaf::Expansion(_)) => BTreeSet::new(),
-            Self::Boost(child, _) => child.required_terms(plan),
+            Self::Leaf(Leaf::Term(term)) => Some(vec![*term]),
+            Self::Leaf(Leaf::Phrase(id)) => rarest(&plan.phrases[*id].terms).map(|term| vec![term]),
+            Self::Leaf(Leaf::PrefixPhrase(id)) => {
+                let prefix = &plan.prefix_phrases[*id];
+                match rarest(&prefix.terms) {
+                    Some(term) => Some(vec![term]),
+                    None => Some(plan.expansions[prefix.suffixes].terms.clone()),
+                }
+            }
+            Self::Leaf(Leaf::Expansion(id)) => Some(plan.expansions[*id].terms.clone()),
+            Self::Leaf(Leaf::All) => None,
+            Self::Boost(child, _) => child.cover(plan, postings),
             Self::Clause(children) => {
-                let musts: Vec<_> = children
+                let size = |terms: &Vec<usize>| -> usize {
+                    terms.iter().map(|&term| postings(term)).sum()
+                };
+                let musts: Vec<Vec<usize>> = children
                     .iter()
                     .filter(|(occur, _)| *occur == Occur::Must)
+                    .filter_map(|(_, expr)| expr.cover(plan, postings))
                     .collect();
-                if !musts.is_empty() {
-                    // Every Must child matches: each one's required terms are required.
-                    return musts
-                        .iter()
-                        .flat_map(|(_, expr)| expr.required_terms(plan))
-                        .collect();
+                if let Some(best) = musts.into_iter().min_by_key(size) {
+                    // Every Must child matches: any one's cover covers the clause.
+                    return Some(best);
                 }
-                // Without a Must child, at least one Should child matches: only terms that
-                // every Should child requires are required.
-                let mut shoulds = children
-                    .iter()
-                    .filter(|(occur, _)| *occur == Occur::Should)
-                    .map(|(_, expr)| expr.required_terms(plan));
-                let Some(first) = shoulds.next() else {
-                    return BTreeSet::new();
-                };
-                shoulds.fold(first, |common, terms| {
-                    common.intersection(&terms).copied().collect()
-                })
+                if children.iter().any(|(occur, _)| *occur == Occur::Must) {
+                    return None;
+                }
+                // At least one Should child matches: the union of their covers.
+                let mut union = Vec::new();
+                let mut any = false;
+                for (occur, expr) in children {
+                    if *occur == Occur::Should {
+                        any = true;
+                        union.extend(expr.cover(plan, postings)?);
+                    }
+                }
+                if !any {
+                    return None;
+                }
+                union.sort_unstable();
+                union.dedup();
+                Some(union)
             }
         }
     }
@@ -342,6 +357,24 @@ impl Plan {
             Leaf::All => Match::Yes,
             _ => Match::No,
         }) == Match::Yes
+    }
+
+    /// Per term id, whether matching or scoring reads the term's positions: the terms of
+    /// phrases and prefix phrases, and the terms a prefix expands to. Call after
+    /// [`Self::expand`].
+    pub(super) fn positional_terms(&self) -> Vec<bool> {
+        let mut positional = vec![false; self.terms.len()];
+        let phrase_terms = self.phrases.iter().flat_map(|phrase| &phrase.terms);
+        let prefix_terms = self.prefix_phrases.iter().flat_map(|prefix| &prefix.terms);
+        for &(term, _) in phrase_terms.chain(prefix_terms) {
+            positional[term] = true;
+        }
+        for prefix in &self.prefix_phrases {
+            for &term in &self.expansions[prefix.suffixes].terms {
+                positional[term] = true;
+            }
+        }
+        positional
     }
 
     /// Resolve each expansion to term ids, given the terms it selected from

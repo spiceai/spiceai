@@ -38,18 +38,18 @@ pub(super) struct PrefixCount {
     pub(super) phrase: u64,
 }
 
-pub(super) fn possible_phrase(file: &FilePostings<'_>, row: u64, phrase: &Phrase) -> bool {
+pub(super) fn possible_phrase(file: &FilePostings, row: u64, phrase: &Phrase) -> bool {
     has_all(file, row, &phrase.terms)
 }
 
-fn has_all(file: &FilePostings<'_>, row: u64, terms: &[(usize, u64)]) -> bool {
+fn has_all(file: &FilePostings, row: u64, terms: &[(usize, u64)]) -> bool {
     terms
         .iter()
         .all(|&(term, _)| file.posting(row, term).is_some())
 }
 
 pub(super) fn possible_prefix_phrase(
-    file: &FilePostings<'_>,
+    file: &FilePostings,
     row: u64,
     plan: &Plan,
     id: usize,
@@ -61,14 +61,13 @@ pub(super) fn possible_prefix_phrase(
 // Bound the number of candidate rows held while reading positions and lengths.
 pub(super) const ROW_BATCH_SIZE: usize = 128;
 
-pub(super) async fn find_candidates(
-    file: &FilePostings<'_>,
+pub(super) fn find_candidates(
+    file: &FilePostings,
     plan: &Plan,
     rows: &[u64],
 ) -> Result<Vec<Candidate>> {
     let mut hits = Vec::new();
     for &row in rows {
-        tokio::task::consume_budget().await;
         let matched = plan.expr.matches(&|leaf| match leaf {
             Leaf::All => Match::Yes,
             Leaf::Term(term) if file.posting(row, term).is_some() => Match::Yes,
@@ -88,9 +87,8 @@ pub(super) async fn find_candidates(
     }
     let mut matched = Vec::new();
     for mut hit in hits {
-        tokio::task::consume_budget().await;
         for phrase in &plan.phrases {
-            hit.phrases.push(phrase_count(file, hit.row, phrase).await?);
+            hit.phrases.push(phrase_count(file, hit.row, phrase)?);
         }
         for id in 0..plan.prefix_phrases.len() {
             hit.prefix_phrases
@@ -103,7 +101,7 @@ pub(super) async fn find_candidates(
     Ok(matched)
 }
 
-pub(super) fn match_leaf(file: &FilePostings<'_>, hit: &Candidate, leaf: Leaf) -> Match {
+pub(super) fn match_leaf(file: &FilePostings, hit: &Candidate, leaf: Leaf) -> Match {
     match leaf {
         Leaf::All => Match::Yes,
         Leaf::Term(term) if file.posting(hit.row, term).is_some() => Match::Yes,

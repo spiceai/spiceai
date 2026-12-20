@@ -54,7 +54,7 @@ use postings::{candidate_rows, read_postings};
 use scoring::Weights;
 
 pub use headers::{HeaderCache, RunIndex};
-pub use matching::{MatchedRow, matches};
+pub use matching::{FileMatches, match_files, matches};
 
 /// One immutable run object named by the index metastore.
 pub struct RunObject {
@@ -93,6 +93,7 @@ pub struct SearchRequest<'a> {
     pub limit: usize,
     regexes_allowed: bool,
     header_cache: Option<&'a HeaderCache>,
+    read_concurrency: usize,
 }
 
 impl<'a> SearchRequest<'a> {
@@ -105,7 +106,14 @@ impl<'a> SearchRequest<'a> {
             limit,
             regexes_allowed: false,
             header_cache: None,
+            read_concurrency: READ_CONCURRENCY,
         }
+    }
+
+    /// Read and decode at most `files` files' postings at once (at least one). Lower it when
+    /// several searches run side by side, such as the partitions of one scan.
+    pub fn with_read_concurrency(&mut self, files: usize) {
+        self.read_concurrency = files.max(1);
     }
 
     /// Read run headers through `cache`. See [`HeaderCache`](headers::HeaderCache) for when that is safe.
@@ -175,6 +183,9 @@ pub enum Error {
     /// A payload value or aggregate cannot be represented.
     #[snafu(display("Full-text query value overflow"))]
     Overflow,
+    /// The runtime shut down while a search was decoding postings.
+    #[snafu(display("Full-text search was cancelled"))]
+    Cancelled,
 }
 
 /// Result of executing a full-text search.
@@ -252,7 +263,7 @@ pub async fn search(
             if batch.is_empty() {
                 break;
             }
-            let hits = find_candidates(file, &plan, &batch).await?;
+            let hits = find_candidates(file, &plan, &batch)?;
             let ranges = row_length_ranges(file.lengths.start, hits.iter().map(|hit| hit.row));
             let buffers = read_ranges(store, path, &ranges).await?;
             let lengths = buffers
@@ -277,7 +288,9 @@ pub async fn search(
         .collect())
 }
 
-/// Object reads in flight at once while a search reads run headers and postings.
+/// Object reads in flight at once while a search reads run headers and postings. Each file's
+/// postings are decoded on a blocking thread as soon as they arrive, so this also bounds the
+/// files decoded at once.
 const READ_CONCURRENCY: usize = 16;
 
 // Matches are ordered by row. Read adjacent lengths together without pulling
