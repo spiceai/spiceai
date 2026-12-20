@@ -13,9 +13,12 @@ spicepod:
   kind: Spicepod
   name: otlp-metrics-queryable-before-first-export
   datasets:
-    - from: sink:otel_logs
+    - from: otlp:logs
       name: otel_logs
-      params: { otlp_logs: all }
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
     - from: sink:otel_metrics
       name: otel_metrics
       access: read_write

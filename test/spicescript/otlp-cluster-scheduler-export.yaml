@@ -16,9 +16,12 @@ spicepod:
   kind: Spicepod
   name: otlp-cluster-scheduler-export
   datasets:
-    - from: sink:otel_logs
+    - from: otlp:logs
       name: otel_logs
-      params: { otlp_logs: all }
+      access: read_write
+      time_column: timestamp
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append }
 
 steps:
   - start: {}

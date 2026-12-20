@@ -1,0 +1,85 @@
+name: openai-chat-observability
+duration: 11s
+description: >
+  What an `openai:` chat model reports about each completion, streamed or not.
+  The reply carries the provider's usage counts: in the body without
+  streaming, and in the last chunk of a stream that asks for it with
+  `stream_options.include_usage`. Each completion adds one to `llm_requests`
+  and adds the provider's token counts to `llm_prompt_tokens_total` and
+  `llm_completion_tokens_total`. runtime.task_history records each completion
+  as an `ai_completion` task whose parent is the request's `ai_chat` task. A
+  mock server stands in for the provider and answers with token
+  counts no other request uses, so each number traces back to one answer.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: openai-chat-observability
+  models:
+    - from: openai:gpt-4o-mini
+      name: m
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test }
+
+steps:
+  # The health check at load gets this answer too, so it is counted before the mark below.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c-sync","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"sync answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}'
+  - start: {}
+  - mark-metrics: before-sync
+
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "marker-sync"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: sync answer }
+        - { pointer: /usage/prompt_tokens, equals: 11 }
+        - { pointer: /usage/completion_tokens, equals: 7 }
+        - { pointer: /usage/total_tokens, equals: 18 }
+  - wait-metric: { name: llm_requests, labels: { model: m, stream: 'false' }, increased-by: 1, since: before-sync, timeout: 30s }
+  - wait-metric: { name: llm_prompt_tokens_total, labels: { model: m }, increased-by: 11, since: before-sync, timeout: 30s }
+  - wait-metric: { name: llm_completion_tokens_total, labels: { model: m }, increased-by: 7, since: before-sync, timeout: 30s }
+
+  # A streamed answer whose last chunk carries the usage, as OpenAI sends it with include_usage.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c-stream\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"stream \"},\"finish_reason\":null}],\"usage\":null}\n\ndata: {\"id\":\"c-stream\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: {\"id\":\"c-stream\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":5,\"total_tokens\":18}}\n\ndata: [DONE]\n\n"
+  - mark-metrics: before-stream
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "stream_options": {"include_usage": true}, "messages": [{"role": "user", "content": "marker-stream"}]}'
+    expect:
+      status: 200
+      body-contains: '"completion_tokens":5'
+      body-matches: '(?s)"content":"stream ".*"content":"answer".*"prompt_tokens":13'
+  - wait-metric: { name: llm_requests, labels: { model: m, stream: 'true' }, increased-by: 1, since: before-stream, timeout: 30s }
+  - wait-metric: { name: llm_prompt_tokens_total, labels: { model: m }, increased-by: 13, since: before-stream, timeout: 30s }
+  - wait-metric: { name: llm_completion_tokens_total, labels: { model: m }, increased-by: 5, since: before-stream, timeout: 30s }
+
+  # Each completion is an `ai_completion` task whose parent is the request's `ai_chat` task.
+  - query: >-
+      SELECT p.task AS parent, c.labels['stream'] AS stream, strpos(c.input, 'marker-sync') > 0 AS sync_input,
+        strpos(c.input, 'marker-stream') > 0 AS stream_input, c.error_message IS NULL AS ok
+      FROM runtime.task_history c JOIN runtime.task_history p ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id
+      WHERE c.task = 'ai_completion' ORDER BY c.start_time
+    eventually: 30s
+    expect:
+      rows:
+        - ['ai_chat', 'false', 'true', 'false', 'true']
+        - ['ai_chat', 'true', 'false', 'true', 'true']

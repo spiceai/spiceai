@@ -3446,10 +3446,7 @@ impl RefreshTask {
             }
         }
 
-        let refresh_append_value = refresh
-            .append_overlap
-            .map(|f| f.as_nanos())
-            .unwrap_or_default();
+        let refresh_append_value = refresh.append_overlap.map_or_default(|f| f.as_nanos());
 
         if refresh_append_value > value {
             Ok(Some(0))
