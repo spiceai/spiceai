@@ -1532,8 +1532,8 @@ impl HttpRateControlRegistry {
     /// the origin keeps its settings until a restart, because the leases
     /// granted to this instance belong to the controller that holds them.
     pub async fn release_dataset(&self, dataset: &TableReference) {
-        // No controller can register before the role is known. Removing a
-        // dataset during startup must not wait for an unreachable store.
+        // With no registrations there is nothing to release, so removing a
+        // dataset during startup does not wait for an unreachable store.
         if self.rate_controllers.read().await.is_empty() {
             return;
         }

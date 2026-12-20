@@ -1359,8 +1359,27 @@ fn checkpoint_page_uploads(location: &str) -> usize {
 /// interval trying to diagnose the same outage.
 pub(super) fn check_failure(location: &str, error: &CheckError) -> Error {
     match error {
-        CheckError::Store { source, .. } => open_failure(location, false, Arc::clone(source)),
+        CheckError::Store { source, .. } => {
+            open_failure(location, false, CheckedStoreError(Arc::clone(source)))
+        }
         _ => open_failure(location, false, error.to_string()),
+    }
+}
+
+/// The store error of a failed check attempt. Its source is the store error itself, so a
+/// reader of the error chain classifies it as it does a dataset's own failed request.
+#[derive(Debug)]
+struct CheckedStoreError(Arc<object_store::Error>);
+
+impl std::fmt::Display for CheckedStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for CheckedStoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
     }
 }
 
@@ -1480,11 +1499,7 @@ fn state_location_problem(
         None => text.to_string(),
     };
     std::iter::successors(Some(error), |error| error.source()).find_map(|error| {
-        if let Some(store_error) = error.downcast_ref::<object_store::Error>().or_else(|| {
-            error
-                .downcast_ref::<Arc<object_store::Error>>()
-                .map(Arc::as_ref)
-        }) {
+        if let Some(store_error) = error.downcast_ref::<object_store::Error>() {
             let text = store_error.to_string();
             let answer = std::error::Error::source(store_error).map_or_default(ToString::to_string);
             let problem = match store_error {
@@ -2412,14 +2427,23 @@ mod replica_open_tests {
         let dataset = source(directory.path(), "orders", &check);
         let location = object_native_location(&dataset).expect("shared location");
         for (expected, error) in failed_attempts() {
+            let outage = matches!(error, object_store::Error::Generic { .. });
             check.retrying(CheckError::Store {
                 cause: format!("failed check: {error}"),
                 source: Arc::new(error),
             });
-            let result = shared_location_replica(&dataset, &location, false)
+            let error = shared_location_replica(&dataset, &location, false)
                 .now_or_never()
-                .expect("a catalog open must not wait for another attempt");
-            assert_eq!(result.expect_err("unknown role").to_string(), expected);
+                .expect("a catalog open must not wait for another attempt")
+                .expect_err("unknown role");
+            assert_eq!(error.to_string(), expected);
+            // The load retries an outage and reports a refusal at once, as it does when
+            // the dataset's own request fails.
+            assert_eq!(
+                runtime_acceleration::is_transient_object_store_failure(&error),
+                outage,
+                "{expected}"
+            );
         }
     }
 
