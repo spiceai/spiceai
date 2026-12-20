@@ -722,11 +722,22 @@ impl TableProvider for NativeTextQuery {
             Some(projection) => Arc::new(self.schema.project(projection)?),
             None => self.schema(),
         };
-        Ok(MemorySourceConfig::try_new_exec(
-            &[self.batches(state, projection, filters).await?],
-            projected,
-            None,
-        )?)
+        // `text_match` rows are unordered: spread them over the session's partitions, so the
+        // plan above the scan (for example a GROUP BY) runs in parallel. `text_search` keeps
+        // its score order in one partition.
+        let batches = self.batches(state, projection, filters).await?;
+        let partitions = match self.query {
+            LocalTextQuery::Match => state
+                .config()
+                .target_partitions()
+                .clamp(1, batches.len().max(1)),
+            LocalTextQuery::Search { .. } => 1,
+        };
+        let mut split = vec![Vec::new(); partitions];
+        for (index, batch) in batches.into_iter().enumerate() {
+            split[index % partitions].push(batch);
+        }
+        Ok(MemorySourceConfig::try_new_exec(&split, projected, None)?)
     }
 }
 

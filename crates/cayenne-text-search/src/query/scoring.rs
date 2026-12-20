@@ -148,7 +148,7 @@ impl Weights {
         let norm = FieldNormReader::fieldnorm_to_id(u32::try_from(length).unwrap_or(u32::MAX));
         let score = plan
             .expr
-            .score(&|leaf| match_leaf(plan, file, hit, leaf), &|leaf| {
+            .score(&|leaf| match_leaf(file, hit, leaf), &|leaf| {
                 let (weight, frequency) = match leaf {
                     // Tantivy's range, set, regex and match-all queries score 1.
                     Leaf::All | Leaf::Expansion(_) => return Ok(1.0),

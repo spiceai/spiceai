@@ -48,10 +48,6 @@ fn has_all(file: &FilePostings<'_>, row: u64, terms: &[(usize, u64)]) -> bool {
         .all(|&(term, _)| file.posting(row, term).is_some())
 }
 
-fn has_any(file: &FilePostings<'_>, row: u64, terms: &[usize]) -> bool {
-    terms.iter().any(|&term| file.posting(row, term).is_some())
-}
-
 pub(super) fn possible_prefix_phrase(
     file: &FilePostings<'_>,
     row: u64,
@@ -59,7 +55,7 @@ pub(super) fn possible_prefix_phrase(
     id: usize,
 ) -> bool {
     let prefix = &plan.prefix_phrases[id];
-    has_all(file, row, &prefix.terms) && has_any(file, row, &plan.expansions[prefix.suffixes].terms)
+    has_all(file, row, &prefix.terms) && file.expansions[prefix.suffixes].contains(row)
 }
 
 // Bound the number of candidate rows held while reading positions and lengths.
@@ -76,7 +72,7 @@ pub(super) async fn find_candidates(
         let matched = plan.expr.matches(&|leaf| match leaf {
             Leaf::All => Match::Yes,
             Leaf::Term(term) if file.posting(row, term).is_some() => Match::Yes,
-            Leaf::Expansion(id) if has_any(file, row, &plan.expansions[id].terms) => Match::Yes,
+            Leaf::Expansion(id) if file.expansions[id].contains(row) => Match::Yes,
             Leaf::Phrase(id) if possible_phrase(file, row, &plan.phrases[id]) => Match::Maybe,
             Leaf::PrefixPhrase(id) if possible_prefix_phrase(file, row, plan, id) => Match::Maybe,
             _ => Match::No,
@@ -100,28 +96,19 @@ pub(super) async fn find_candidates(
             hit.prefix_phrases
                 .push(prefix_phrase_count(file, hit.row, plan, id)?);
         }
-        if plan
-            .expr
-            .matches(&|leaf| match_leaf(plan, file, &hit, leaf))
-            == Match::Yes
-        {
+        if plan.expr.matches(&|leaf| match_leaf(file, &hit, leaf)) == Match::Yes {
             matched.push(hit);
         }
     }
     Ok(matched)
 }
 
-pub(super) fn match_leaf(
-    plan: &Plan,
-    file: &FilePostings<'_>,
-    hit: &Candidate,
-    leaf: Leaf,
-) -> Match {
+pub(super) fn match_leaf(file: &FilePostings<'_>, hit: &Candidate, leaf: Leaf) -> Match {
     match leaf {
         Leaf::All => Match::Yes,
         Leaf::Term(term) if file.posting(hit.row, term).is_some() => Match::Yes,
         Leaf::Phrase(id) if hit.phrases[id] > 0 => Match::Yes,
-        Leaf::Expansion(id) if has_any(file, hit.row, &plan.expansions[id].terms) => Match::Yes,
+        Leaf::Expansion(id) if file.expansions[id].contains(hit.row) => Match::Yes,
         Leaf::PrefixPhrase(id) if hit.prefix_phrases[id].matched > 0 => Match::Yes,
         _ => Match::No,
     }

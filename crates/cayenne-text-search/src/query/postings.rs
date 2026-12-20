@@ -48,6 +48,99 @@ impl Posting {
     }
 }
 
+/// A set of a file's physical rows, one bit per row.
+pub(super) struct RowBits(Vec<u64>);
+
+impl RowBits {
+    fn new(row_count: u64) -> Self {
+        Self(vec![
+            0;
+            usize::try_from(row_count.div_ceil(64)).unwrap_or(0)
+        ])
+    }
+
+    /// The rows of every posting in `lists`.
+    fn union<'p>(row_count: u64, lists: impl IntoIterator<Item = &'p Vec<Posting>>) -> Self {
+        let mut bits = Self::new(row_count);
+        for list in lists {
+            for posting in list {
+                bits.insert(posting.row);
+            }
+        }
+        bits
+    }
+
+    fn insert(&mut self, row: u64) {
+        if let Some(word) = usize::try_from(row / 64)
+            .ok()
+            .and_then(|i| self.0.get_mut(i))
+        {
+            *word |= 1 << (row % 64);
+        }
+    }
+
+    fn contains(&self, row: u64) -> bool {
+        usize::try_from(row / 64)
+            .ok()
+            .and_then(|i| self.0.get(i))
+            .is_some_and(|word| word & (1 << (row % 64)) != 0)
+    }
+
+    /// Every row of a file with `row_count` rows except `deleted`.
+    fn live(row_count: u64, deleted: &[u64]) -> Self {
+        let mut bits = Self(vec![
+            u64::MAX;
+            usize::try_from(row_count.div_ceil(64)).unwrap_or(0)
+        ]);
+        if row_count % 64 != 0
+            && let Some(last) = bits.0.last_mut()
+        {
+            *last = (1 << (row_count % 64)) - 1;
+        }
+        for &row in deleted {
+            if let Some(word) = usize::try_from(row / 64)
+                .ok()
+                .and_then(|i| bits.0.get_mut(i))
+            {
+                *word &= !(1 << (row % 64));
+            }
+        }
+        bits
+    }
+
+    fn and(&mut self, other: &Self) {
+        for (word, other) in self.0.iter_mut().zip(&other.0) {
+            *word &= other;
+        }
+    }
+
+    fn or(&mut self, other: &Self) {
+        for (word, other) in self.0.iter_mut().zip(&other.0) {
+            *word |= other;
+        }
+    }
+
+    fn and_not(&mut self, other: &Self) {
+        for (word, other) in self.0.iter_mut().zip(&other.0) {
+            *word &= !other;
+        }
+    }
+
+    fn rows(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.iter().enumerate().flat_map(|(index, &word)| {
+            let mut word = word;
+            std::iter::from_fn(move || {
+                if word == 0 {
+                    return None;
+                }
+                let bit = u64::from(word.trailing_zeros());
+                word &= word - 1;
+                Some(index as u64 * 64 + bit)
+            })
+        })
+    }
+}
+
 pub(super) struct FilePostings<'a> {
     run_id: usize,
     row_count: u64,
@@ -56,6 +149,8 @@ pub(super) struct FilePostings<'a> {
     terms: Vec<Vec<Posting>>,
     /// Positions of every posting in `terms`, decoded with the postings.
     positions: Vec<u64>,
+    /// Per plan expansion, the rows with any of its terms.
+    expansions: Vec<RowBits>,
     /// Per term, the index in `terms` where the last lookup ended. Lookups mostly come in
     /// ascending row order, so the next one usually starts at or just after it.
     cursors: Vec<std::sync::atomic::AtomicUsize>,
@@ -246,6 +341,16 @@ pub(super) async fn read_postings<'a>(
                 deleted: visible.deleted_rows,
                 lengths: file.row_lengths.clone(),
                 cursors: FilePostings::new_cursors(postings.len()),
+                expansions: plan
+                    .expansions
+                    .iter()
+                    .map(|expansion| {
+                        RowBits::union(
+                            file.row_count,
+                            expansion.terms.iter().map(|&term| &postings[term]),
+                        )
+                    })
+                    .collect(),
                 terms: postings,
                 positions,
             },
@@ -321,8 +426,16 @@ pub(super) fn candidate_rows<'a>(
     if let Some(&shortest) = required.iter().min_by_key(|&&term| file.terms[term].len()) {
         return Box::new(file.terms[shortest].iter().map(|posting| posting.row));
     }
+    if file.terms.len() > HEAP_MERGE_MAX_TERMS {
+        // Many lists (a regex or prefix expansion): a row bitmap merges them in one pass.
+        let bits = RowBits::union(file.row_count, &file.terms);
+        return Box::new(bits.rows().collect::<Vec<_>>().into_iter());
+    }
     Box::new(PostingRows::new(&file.terms))
 }
+
+/// Posting lists that [`candidate_rows`] merges with a heap; more use a row bitmap.
+const HEAP_MERGE_MAX_TERMS: usize = 8;
 
 /// Merge the ordered postings for candidate generation without copying every row.
 struct PostingRows<'a> {

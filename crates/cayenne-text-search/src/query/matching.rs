@@ -21,10 +21,50 @@ use object_store::ObjectStore;
 use tantivy::tokenizer::TextAnalyzer;
 
 use super::candidates::find_candidates;
-use super::postings::{candidate_rows, read_postings};
+use super::plan::Leaf;
+use super::postings::{FilePostings, RowBits, candidate_rows, read_postings};
 use super::{
     Error, READ_CONCURRENCY, Result, RunObject, SearchRequest, Snapshot, count_live_rows, plan,
 };
+
+/// The rows of `file` that `expr` matches, by set operations on posting lists, or `None`
+/// when `expr` has a phrase, whose match needs positions. Mirrors [`plan::Expr::matches`].
+fn match_bits(expr: &plan::Expr, file: &FilePostings<'_>) -> Option<RowBits> {
+    use tantivy::query_grammar::Occur;
+    match expr {
+        plan::Expr::Leaf(Leaf::All) => Some(RowBits::live(file.row_count, file.deleted)),
+        plan::Expr::Leaf(Leaf::Term(term)) => Some(RowBits::union(
+            file.row_count,
+            std::iter::once(&file.terms[*term]),
+        )),
+        plan::Expr::Leaf(Leaf::Expansion(id)) => Some(RowBits(file.expansions[*id].0.clone())),
+        plan::Expr::Leaf(Leaf::Phrase(_) | Leaf::PrefixPhrase(_)) => None,
+        plan::Expr::Boost(child, _) => match_bits(child, file),
+        plan::Expr::Clause(children) => {
+            let mut required = RowBits::live(file.row_count, file.deleted);
+            let mut optional: Option<RowBits> = None;
+            let mut has_must = false;
+            for (occur, child) in children {
+                let bits = match_bits(child, file)?;
+                match occur {
+                    Occur::Must => {
+                        has_must = true;
+                        required.and(&bits);
+                    }
+                    Occur::Should => match optional.as_mut() {
+                        Some(optional) => optional.or(&bits),
+                        None => optional = Some(bits),
+                    },
+                    Occur::MustNot => required.and_not(&bits),
+                }
+            }
+            if !has_must && let Some(optional) = optional {
+                required.and(&optional);
+            }
+            Some(required)
+        }
+    }
+}
 
 /// A row that matches a query: its table-relative file and physical row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +115,18 @@ pub async fn matches(
     // reads overlap. Results stay in file order.
     for chunk in files.chunks(READ_CONCURRENCY) {
         let per_file = chunk.iter().map(|(name, file)| async move {
+            // A query without phrases matches by set operations on its posting lists.
+            if let Some(bits) = match_bits(&plan.expr, file) {
+                tokio::task::consume_budget().await;
+                return Ok::<_, Error>(
+                    bits.rows()
+                        .map(|row| MatchedRow {
+                            file: (*name).clone(),
+                            row,
+                        })
+                        .collect(),
+                );
+            }
             let mut rows = candidate_rows(file, plan);
             let mut matched = Vec::new();
             loop {
