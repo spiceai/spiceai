@@ -354,16 +354,13 @@ impl TextMatchBackend for NativeTextMatchBackend {
         self.index.matches(query.as_str()).map(|_| ())
     }
 
-    /// The accelerator's provider does not apply filters, so DataFusion keeps them above
-    /// the scan.
+    /// The accelerator may use filters to skip matching rows before it reads them back, but
+    /// DataFusion still applies them above the scan.
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
-        Ok(vec![
-            TableProviderFilterPushDown::Unsupported;
-            filters.len()
-        ])
+        Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
     }
 
     async fn scan(
@@ -373,7 +370,7 @@ impl TextMatchBackend for NativeTextMatchBackend {
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let provider = self.index.matches(request.query.as_str())?;
         provider
-            .scan(state, request.projection, &[], request.limit)
+            .scan(state, request.projection, request.filters, request.limit)
             .await
     }
 }

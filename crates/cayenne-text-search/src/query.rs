@@ -54,7 +54,7 @@ use postings::{candidate_rows, read_postings};
 use scoring::Weights;
 use top_hits::TopHits;
 
-pub use headers::RunHeaderCache;
+pub use headers::{RunFile, RunHeaderCache, RunIndex};
 pub use matching::{MatchedRow, TextSearchConfig, matches};
 
 /// One immutable run object named by the index metastore.
@@ -276,6 +276,9 @@ pub async fn search(
     }
     Ok(top.into_hits())
 }
+
+/// Object reads in flight at once while a search reads run headers and postings.
+const READ_CONCURRENCY: usize = 16;
 
 // Matches are ordered by row. Read adjacent lengths together without pulling
 // in any rows that did not match.

@@ -22,17 +22,19 @@ use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
+use bytes::Bytes;
 use object_store::ObjectStore;
 use snafu::{OptionExt, ResultExt, ensure};
 
-use super::headers::RunHeaderCache;
+use super::headers::{RunHeaderCache, RunIndex, RunTerm};
 use super::plan::Plan;
 use super::{
-    FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, Result, RunObject, Snapshot,
-    invalid_payload, read_ranges,
+    FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, READ_CONCURRENCY, Result,
+    RunObject, Snapshot, invalid_payload, read_ranges,
 };
-use crate::{Header, Input, WORD};
+use crate::{Input, WORD};
 
 pub(super) struct Posting {
     pub(super) row: u64,
@@ -54,15 +56,40 @@ pub(super) struct FilePostings<'a> {
     /// Each queried term is absent or has the same nonzero frequency in every
     /// live document, so query membership and score bounds are uniform here.
     pub(super) uniform_terms: bool,
+    /// Per term, the index in `terms` where the last lookup ended. Lookups mostly come in
+    /// ascending row order, so the next one usually starts at or just after it.
+    cursors: Vec<std::sync::atomic::AtomicUsize>,
 }
 
 impl FilePostings<'_> {
+    fn new_cursors(terms: usize) -> Vec<std::sync::atomic::AtomicUsize> {
+        (0..terms)
+            .map(|_| std::sync::atomic::AtomicUsize::new(0))
+            .collect()
+    }
+
     pub(super) fn posting(&self, row: u64, term: usize) -> Option<&Posting> {
+        use std::sync::atomic::Ordering::Relaxed;
         let postings = &self.terms[term];
-        let index = postings
-            .binary_search_by_key(&row, |posting| posting.row)
-            .ok()?;
-        postings.get(index)
+        let cursor = &self.cursors[term];
+        let mut start = cursor.load(Relaxed).min(postings.len());
+        if start > 0 && postings[start - 1].row >= row {
+            // An earlier row than the last lookup: search from the beginning.
+            start = 0;
+        }
+        // Gallop forward from `start` to bracket `row`, then search the bracket.
+        let mut step = 1;
+        let mut low = start;
+        let mut high = start;
+        while high < postings.len() && postings[high].row < row {
+            low = high + 1;
+            high = start.saturating_add(step);
+            step = step.saturating_mul(2);
+        }
+        let high = high.min(postings.len());
+        let index = low + postings[low..high].partition_point(|posting| posting.row < row);
+        cursor.store(index, Relaxed);
+        postings.get(index).filter(|posting| posting.row == row)
     }
 }
 
@@ -70,26 +97,33 @@ impl FilePostings<'_> {
 // dictionary expansions against them, then read the postings of every term.
 pub(super) async fn read_postings<'a>(
     store: &dyn ObjectStore,
-    headers: &RunHeaderCache,
+    cache: &RunHeaderCache,
     runs: &[RunObject],
     snapshot: &'a Snapshot<'_>,
     plan: &mut Plan,
 ) -> Result<BTreeMap<String, FilePostings<'a>>> {
+    // Every run's decoded header, read concurrently.
+    // Chunks of eagerly built futures: a stream whose closure borrows `store` makes callers'
+    // futures fail `Send` inside `async_trait`.
+    let mut indexes: Vec<Arc<RunIndex>> = Vec::with_capacity(runs.len());
+    for chunk in runs.chunks(READ_CONCURRENCY) {
+        indexes.extend(
+            futures::future::try_join_all(chunk.iter().map(|run| cache.read(store, run))).await?,
+        );
+    }
     // The first run that covers a file owns the whole file for this search.
     let mut owned = HashSet::new();
-    let mut owners = Vec::new();
-    for (run_id, run) in runs.iter().enumerate() {
+    let mut headers = Vec::new();
+    for (run_id, header) in indexes.iter().enumerate() {
         if owned.len() == snapshot.files.len() {
             break;
         }
-        let bytes = headers.read(store, run).await?;
-        let header = Header::decode(&bytes, run.size_bytes).context(FormatSnafu)?;
         let mut file_ids = Vec::new();
         for (id, file) in header.files.iter().enumerate() {
-            let Some(visible) = snapshot.files.get(file.name) else {
+            let Some(visible) = snapshot.files.get(&*file.name) else {
                 continue;
             };
-            if !owned.insert(file.name.to_owned()) {
+            if !owned.insert(file.name.to_string()) {
                 continue;
             }
             ensure!(
@@ -101,7 +135,7 @@ pub(super) async fn read_postings<'a>(
             file_ids.push(id as u64);
         }
         if !file_ids.is_empty() {
-            owners.push((run_id, bytes, file_ids));
+            headers.push((run_id, header, file_ids));
         }
     }
     ensure!(
@@ -110,19 +144,12 @@ pub(super) async fn read_postings<'a>(
             reason: "at least one live file has no index run"
         }
     );
-    let headers = owners
-        .iter()
-        .map(|(run_id, bytes, file_ids)| {
-            let header = Header::decode(bytes, runs[*run_id].size_bytes).context(FormatSnafu)?;
-            Ok((*run_id, header, file_ids))
-        })
-        .collect::<Result<Vec<_>>>()?;
 
     if !plan.expansions.is_empty() {
         let mut selected = vec![BTreeSet::new(); plan.expansions.len()];
         for (_, header, file_ids) in &headers {
             // Count only terms that occur in a file this run owns.
-            let owned_term = |entry: &&crate::TermEntry<'_>| {
+            let owned_term = |entry: &&RunTerm| {
                 entry
                     .listings
                     .iter()
@@ -134,37 +161,37 @@ pub(super) async fn read_postings<'a>(
                 terms.extend(
                     expansion
                         .pattern
-                        .select(&header.terms, |entry| entry.term)
+                        .select(&header.terms, |entry| &entry.term)
                         .into_iter()
                         .filter(owned_term)
                         .take(limit)
-                        .map(|entry| entry.term.to_owned()),
+                        .map(|entry| entry.term.to_string()),
                 );
             }
         }
         plan.expand(selected);
     }
 
-    let mut files = BTreeMap::new();
+    // The posting ranges of every owned file: (run, file, visibility, [(term, range)]).
+    let mut requests = Vec::new();
     for (run_id, header, file_ids) in &headers {
-        let path = &runs[*run_id].path;
         let terms = plan
             .terms
             .iter()
             .map(|term| {
                 header
                     .terms
-                    .binary_search_by_key(&term.as_str(), |entry| entry.term)
+                    .binary_search_by_key(&term.as_str(), |entry| &*entry.term)
                     .ok()
                     .map(|index| &header.terms[index])
             })
             .collect::<Vec<_>>();
-        for &id in *file_ids {
+        for &id in file_ids {
             let file = usize::try_from(id)
                 .ok()
                 .and_then(|index| header.files.get(index))
                 .context(OverflowSnafu)?;
-            let Some(visible) = snapshot.files.get(file.name) else {
+            let Some(visible) = snapshot.files.get(&*file.name) else {
                 continue;
             };
             let requested = terms
@@ -176,35 +203,49 @@ pub(super) async fn read_postings<'a>(
                     Some((term, lists[list].bytes.clone()))
                 })
                 .collect::<Vec<_>>();
+            requests.push((*run_id, header, file, visible, requested));
+        }
+    }
+    // Read every file's postings, READ_CONCURRENCY files at a time.
+    let mut fetched: Vec<Vec<Bytes>> = Vec::with_capacity(requests.len());
+    for chunk in requests.chunks(READ_CONCURRENCY) {
+        let reads = chunk.iter().map(|(run_id, _, _, _, requested)| {
             let ranges = requested
                 .iter()
                 .map(|(_, range)| range.clone())
                 .collect::<Vec<_>>();
-            let mut postings = (0..terms.len()).map(|_| Vec::new()).collect::<Vec<_>>();
-            let live_rows = visible.row_count - visible.deleted_rows.len() as u64;
-            let mut uniform_terms = true;
-            for ((term, _), bytes) in requested
-                .into_iter()
-                .zip(read_ranges(store, path, &ranges).await?)
-            {
-                let (rows, uniform_frequency) =
-                    decode_postings(&bytes, visible, &header.positions).await?;
-                uniform_terms &=
-                    rows.is_empty() || (uniform_frequency && rows.len() as u64 == live_rows);
-                postings[term] = rows;
-            }
-            files.insert(
-                file.name.to_owned(),
-                FilePostings {
-                    run_id: *run_id,
-                    row_count: file.row_count,
-                    deleted: visible.deleted_rows,
-                    lengths: file.row_lengths.clone(),
-                    terms: postings,
-                    uniform_terms,
-                },
-            );
+            let path = &runs[*run_id].path;
+            async move { read_ranges(store, path, &ranges).await }
+        });
+        fetched.extend(futures::future::try_join_all(reads).await?);
+    }
+
+    let mut files = BTreeMap::new();
+    for ((run_id, header, file, visible, requested), buffers) in requests.into_iter().zip(fetched) {
+        let mut postings = (0..plan.terms.len())
+            .map(|_| Vec::new())
+            .collect::<Vec<_>>();
+        let live_rows = visible.row_count - visible.deleted_rows.len() as u64;
+        let mut uniform_terms = true;
+        for ((term, _), bytes) in requested.into_iter().zip(buffers) {
+            let (rows, uniform_frequency) =
+                decode_postings(&bytes, visible, &header.positions).await?;
+            uniform_terms &=
+                rows.is_empty() || (uniform_frequency && rows.len() as u64 == live_rows);
+            postings[term] = rows;
         }
+        files.insert(
+            file.name.to_string(),
+            FilePostings {
+                run_id,
+                row_count: file.row_count,
+                deleted: visible.deleted_rows,
+                lengths: file.row_lengths.clone(),
+                uniform_terms,
+                cursors: FilePostings::new_cursors(postings.len()),
+                terms: postings,
+            },
+        );
     }
     Ok(files)
 }

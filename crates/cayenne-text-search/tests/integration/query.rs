@@ -19,7 +19,8 @@ use std::fmt::Write as _;
 use std::num::NonZeroU64;
 
 use cayenne_text_search::query::{
-    Error, FileVisibility, Hit, RunHeaderCache, RunObject, SearchRequest, Snapshot, search,
+    Error, FileVisibility, Hit, RunHeaderCache, RunObject, SearchRequest, Snapshot,
+    TextSearchConfig, matches, search,
 };
 use cayenne_text_search::{Header, IndexedFile, IndexedRow, Token, encode_run};
 use object_store::{
@@ -207,6 +208,28 @@ async fn query_matches_snapshot() {
         "\"connection retry\"^3 OR timeout",
     ] {
         let hits = execute(&store, &runs, &snapshot, query, 100).await;
+        // `matches` returns the same rows unscored, in file and row order, when the header
+        // cache is empty and when it already holds the headers.
+        let cache = headers();
+        for cached in [false, true] {
+            let request = SearchRequest::new(query, "body", usize::MAX);
+            let rows = matches(
+                &store,
+                &cache,
+                &runs,
+                &snapshot,
+                &mut analyzer(),
+                &request,
+                &TextSearchConfig::default(),
+            )
+            .await
+            .expect("match query");
+            let rows: Vec<(&str, u64)> = rows
+                .iter()
+                .map(|row| (row.file.as_str(), row.row))
+                .collect();
+            assert_eq!(rows, addresses(&hits), "{query:?}, cached header: {cached}");
+        }
         writeln!(matches_by_query, "{query:?} => {:?}", addresses(&hits))
             .expect("format matching row addresses");
     }
