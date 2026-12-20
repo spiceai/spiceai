@@ -228,6 +228,18 @@ fn sibling(prefix: &Path, name: &str) -> Path {
     Path::from_iter(parts).join(name)
 }
 
+/// The key of the `datasets/` folder of the catalog whose log for `dataset` is
+/// at `prefix`: a dataset's log is its folder, `<datasets>/<folder>`, and the
+/// catalog's own log, which is for no dataset (`""`), is beside `datasets/`.
+pub(super) fn datasets_of_log(prefix: &Path, dataset: &str) -> Path {
+    if dataset.is_empty() {
+        return sibling(prefix, "datasets");
+    }
+    let mut parts: Vec<_> = prefix.parts().collect();
+    parts.pop();
+    Path::from_iter(parts)
+}
+
 /// The write units of a catalog at `prefix` opened with `config`: `None`
 /// unless a writer lease decides which instance writes each log. `shown` is
 /// the configured state location the duplicate-identity error names; without
@@ -2209,24 +2221,35 @@ impl ObjectNativeCatalog {
                     !folder.is_empty() && (rest == "data" || rest.starts_with("data/"))
                 });
         };
-        let Ok(key) = object_key_of_url(&url) else {
-            return false;
-        };
-        // Opened at a location URL: the data must be under that URL, not under
-        // the same key prefix of another bucket. Both are compared as encoded
-        // from their keys.
-        if let Some(anchor) = self.anchor.as_deref()
-            && !url_of_object_key(&url, &key).is_some_and(|canonical| {
-                canonical
-                    .as_str()
-                    .strip_prefix(anchor)
-                    .is_some_and(|rest| rest.starts_with('/'))
-            })
-        {
-            return false;
-        }
-        under_dataset_data(&self.datasets, &key).is_some()
+        dataset_data_key(self.anchor.as_deref(), &self.datasets, &url).is_some()
     }
+}
+
+/// The key of `url`, a table's data path, in the store of the location whose
+/// dataset folders are under `datasets`, for a catalog opened at `anchor`, when
+/// it is a dataset folder's data there
+/// ([`ObjectNativeCatalog::holds_data_at`]); `None` otherwise.
+pub(crate) fn dataset_data_key(
+    anchor: Option<&str>,
+    datasets: &Path,
+    url: &url::Url,
+) -> Option<Path> {
+    let key = object_key_of_url(url).ok()?;
+    // Opened at a location URL: the data must be under that URL, not under
+    // the same key prefix of another bucket. Both are compared as encoded
+    // from their keys.
+    if let Some(anchor) = anchor
+        && !url_of_object_key(url, &key).is_some_and(|canonical| {
+            canonical
+                .as_str()
+                .strip_prefix(anchor)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    {
+        return None;
+    }
+    under_dataset_data(datasets, &key)?;
+    Some(key)
 }
 
 /// The part of `key` under a dataset folder's data path,

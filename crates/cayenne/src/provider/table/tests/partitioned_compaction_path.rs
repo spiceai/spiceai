@@ -528,12 +528,12 @@ async fn a_keyed_table_that_must_rewrite_whole_counts_only_the_files_that_can_me
     datafusion::physical_plan::collect(delete, ctx.task_ctx())
         .await
         .expect("run the delete");
-    // As after a subset pass that lost to a delete landing during its encode:
-    // while a deletion vector is pending, every small-file pass rewrites the
-    // table whole ([`CayenneTableProvider::subset_rewrite_closed_by_position_deletes`]).
+    // While the deletion vector is pending, every small-file pass rewrites the table
+    // whole, as on a table whose position deletes close the subset rewrite
+    // ([`CayenneTableProvider::subset_rewrite_closed_by_position_deletes`]).
     table
         .provider
-        .subset_rewrite_lost_to_delete
+        .test_subset_rewrite_closed
         .store(true, Ordering::Release);
     let qualify = files_that_qualify(&table.provider);
     let keys = usize::try_from(KEYS).expect("key count");
