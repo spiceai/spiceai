@@ -959,6 +959,10 @@ impl AppBuilder {
 
     #[must_use]
     pub fn build(mut self) -> App {
+        // Before the first reader of an acceleration's mode, as for an app read from files.
+        for dataset in &mut self.datasets {
+            dataset.fill_unset_acceleration_mode();
+        }
         expand_partition_by_shorthands(
             &mut self.datasets,
             &mut self.views,
@@ -1167,6 +1171,11 @@ impl AppBuilder {
         }
 
         spicepods.push(spicepod);
+        // Before the first reader of an acceleration's mode: the directory check below, and
+        // the runtime, which sizes its memory pools from these datasets before it loads them.
+        for dataset in &mut datasets {
+            dataset.fill_unset_acceleration_mode();
+        }
         if let Some(datasets) = cayenne_metastore_dir_conflict(&datasets) {
             return InvalidCayenneConfigurationSnafu { datasets }.fail();
         }

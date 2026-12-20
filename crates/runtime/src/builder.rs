@@ -2451,6 +2451,44 @@ mod test {
         );
     }
 
+    /// An unset `mode` is filled in by the dataset's connector before the app's
+    /// accelerations are classified. A `from: otlp:<signal>` dataset is stored in files
+    /// when its block names no mode, so it is among the accelerations that compact; read
+    /// as the Spicepod default, `memory`, it would be budgeted no compaction pool.
+    #[test]
+    fn cayenne_workload_honors_connector_unset_mode_defaults() {
+        use spicepod::acceleration::Mode;
+
+        let workload_for = |from: &str, mode: Option<Mode>| {
+            let accel = spicepod::acceleration::Acceleration {
+                mode,
+                ..cayenne_test_accel("cayenne", true)
+            };
+            let ds = cayenne_test_dataset_from(from, "ds", accel);
+            cayenne_workload(Some(&cayenne_test_app(vec![ds], vec![])))
+        };
+
+        for from in ["otlp:logs", "otlp:metrics", "otlp:traces"] {
+            let unset = workload_for(from, None);
+            assert!(
+                !unset.uses_cdc_tier() && unset.needs_compaction(),
+                "{from} with no mode is stored in files, which compact"
+            );
+            assert!(
+                !workload_for(from, Some(Mode::Memory)).needs_compaction(),
+                "{from} keeps an explicit mode: memory, which writes no files"
+            );
+        }
+
+        // Every other connector keeps an unset mode in memory, `sink` included.
+        for from in ["sink", "sink:t", "postgres:public.t"] {
+            assert!(
+                !workload_for(from, None).needs_compaction(),
+                "{from} with no mode is in memory"
+            );
+        }
+    }
+
     /// The dedicated CDC-apply pool is `cores - 1` threads for a loop only
     /// `refresh_mode: changes` runs, and it is engine-agnostic.
     #[test]

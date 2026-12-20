@@ -99,6 +99,30 @@ pub enum Mode {
     FileUpdate,
 }
 
+/// The connector of `from: otlp:<signal>`, whose rows arrive by OpenTelemetry exports.
+pub const OTLP_CONNECTOR: &str = "otlp";
+
+impl Mode {
+    /// The mode an `acceleration` block that sets none runs with, for a dataset of the
+    /// connector named `connector`.
+    ///
+    /// `file` for [`OTLP_CONNECTOR`]: a `from: otlp:<signal>` dataset has no source to
+    /// reload from, so its acceleration is the only copy of every record it has
+    /// acknowledged, and in `memory` a restart would lose them all. `memory` for every
+    /// other connector, `sink` included: its datasets have no source either, but `memory`
+    /// is the mode their Spicepods already run with.
+    ///
+    /// Takes the parsed connector name, not a `from` value.
+    #[must_use]
+    pub fn unset_for_connector(connector: &str) -> Self {
+        if connector == OTLP_CONNECTOR {
+            Mode::File
+        } else {
+            Mode::Memory
+        }
+    }
+}
+
 impl Display for Mode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -503,8 +527,9 @@ pub struct Acceleration {
     pub enabled: bool,
 
     /// Where the acceleration keeps its data. Unset is `memory`, except on a dataset that
-    /// stores OpenTelemetry logs (`otlp_logs: all`), where unset is `file`: that dataset has
-    /// no source to reload from, so the acceleration is the only copy of its records.
+    /// stores an OpenTelemetry signal (`from: otlp:logs`, `otlp:metrics` or `otlp:traces`),
+    /// where unset is `file`: that dataset has no source to reload from, so the acceleration
+    /// is the only copy of its records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schemars", schemars(with = "Mode"))]
     pub mode: Option<Mode>,
@@ -770,8 +795,10 @@ impl Acceleration {
         ignored
     }
 
-    /// The mode this block resolves to on its own: the one it sets, else `memory`. A component
-    /// with another default for an unset `mode` fills `mode` in before anything reads this.
+    /// The mode this block resolves to on its own: the one it sets, else `memory`. A dataset
+    /// whose connector has another default ([`Mode::unset_for_connector`]) has `mode` filled
+    /// in before anything reads this
+    /// ([`Dataset::fill_unset_acceleration_mode`](crate::component::dataset::Dataset::fill_unset_acceleration_mode)).
     #[must_use]
     pub fn mode(&self) -> Mode {
         self.mode.clone().unwrap_or_default()

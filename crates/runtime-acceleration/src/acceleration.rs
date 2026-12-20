@@ -131,7 +131,7 @@ impl From<spicepod_acceleration::RefreshMode> for RefreshMode {
 pub const SINK_CONNECTOR: &str = "sink";
 
 /// The connector of `from: otlp:<signal>`, whose rows arrive by OpenTelemetry exports.
-pub const OTLP_CONNECTOR: &str = "otlp";
+pub const OTLP_CONNECTOR: &str = spicepod_acceleration::OTLP_CONNECTOR;
 
 /// Whether datasets of the connector named `connector` have no source: their rows arrive
 /// only by writes to the acceleration, which therefore holds the whole dataset. Such a
