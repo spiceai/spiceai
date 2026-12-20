@@ -31,7 +31,7 @@ use datafusion::catalog::{Session, TableProvider};
 use datafusion::datasource::TableType;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
@@ -389,15 +389,13 @@ impl NativeTextQuery {
             // Unordered and unscored: rows that fail a filter can go before any other column is
             // read, and once `limit` rows pass, the rest need not be read. The filters are
             // applied again above this scan.
-            LocalTextQuery::Match => match self.filter_hits(state, store, &live, hits, filters, limit).await? {
-                FilteredHits::Exact(mut hits) => {
-                    if let Some(limit) = limit {
-                        hits.truncate(limit);
-                    }
-                    hits
+            LocalTextQuery::Match => {
+                let mut hits = self.filter_hits(state, store, &live, hits, filters, limit).await?;
+                if let Some(limit) = limit {
+                    hits.truncate(limit);
                 }
-                FilteredHits::Unfiltered(hits) => hits,
-            },
+                hits
+            }
             LocalTextQuery::Search { .. } => hits,
         };
         let batches = self.hydrate(store, &live, &hits, projection).await?;
@@ -414,8 +412,9 @@ impl NativeTextQuery {
         mut live: BTreeMap<String, LiveFile>,
         filters: &[Expr],
     ) -> BTreeMap<String, LiveFile> {
-        let Some(predicate) = datafusion::logical_expr::utils::conjunction(filters.iter().cloned())
-        else {
+        let Some(predicate) = datafusion::logical_expr::utils::conjunction(
+            datafusion::logical_expr::expr_rewriter::unnormalize_cols(filters.iter().cloned()),
+        ) else {
             return live;
         };
         let schema = self.table.table_schema();
@@ -454,7 +453,8 @@ impl NativeTextQuery {
 
     /// The hits whose rows pass `filters`, evaluated on only the columns the filters name,
     /// read for the hit rows. With a `limit`, stops reading files once at least `limit` hits
-    /// pass. Keeps every hit when the filters cannot be evaluated here.
+    /// pass. `filters` are the ones [`Self::supports_filters_pushdown`] reported `Exact`, so
+    /// a filter that cannot be evaluated here is an error.
     async fn filter_hits(
         &self,
         state: &dyn Session,
@@ -463,33 +463,26 @@ impl NativeTextQuery {
         hits: Vec<Hit>,
         filters: &[Expr],
         limit: Option<usize>,
-    ) -> Result<FilteredHits> {
-        let Some(predicate) = datafusion::logical_expr::utils::conjunction(filters.iter().cloned())
-        else {
-            return Ok(FilteredHits::Exact(hits));
+    ) -> Result<Vec<Hit>> {
+        let Some(predicate) = datafusion::logical_expr::utils::conjunction(
+            datafusion::logical_expr::expr_rewriter::unnormalize_cols(filters.iter().cloned()),
+        ) else {
+            return Ok(hits);
         };
         if hits.is_empty() {
-            return Ok(FilteredHits::Exact(hits));
+            return Ok(hits);
         }
         let table_schema = self.table.table_schema();
         let mut fields = Vec::new();
         for column in predicate.column_refs() {
-            match table_schema.field_with_name(&column.name) {
-                Ok(field) => fields.push(Arc::new(field.clone())),
-                Err(_) => return Ok(FilteredHits::Unfiltered(hits)),
-            }
+            fields.push(Arc::new(table_schema.field_with_name(&column.name)?.clone()));
         }
         fields.sort_by(|a, b| a.name().cmp(b.name()));
         fields.dedup_by(|a, b| a.name() == b.name());
         let fields = Fields::from(fields);
         let filter_schema = Arc::new(Schema::new(fields.clone()));
-        let Ok(df_schema) = datafusion::common::DFSchema::try_from(filter_schema.as_ref().clone())
-        else {
-            return Ok(FilteredHits::Unfiltered(hits));
-        };
-        let Ok(physical) = state.create_physical_expr(predicate, &df_schema) else {
-            return Ok(FilteredHits::Unfiltered(hits));
-        };
+        let df_schema = datafusion::common::DFSchema::try_from(filter_schema.as_ref().clone())?;
+        let physical = state.create_physical_expr(predicate, &df_schema)?;
 
         // Hits are in file and row order: one read per file, of the filter columns only.
         let mut groups: Vec<(Arc<str>, Vec<u64>)> = Vec::new();
@@ -542,7 +535,7 @@ impl NativeTextQuery {
                 break;
             }
         }
-        Ok(FilteredHits::Exact(kept))
+        Ok(kept)
     }
 
     /// The output rows for `hits`, in `hits` order, with `projection` of [`Self::schema`].
@@ -689,14 +682,6 @@ impl NativeTextQuery {
 /// BM25 score for `text_search`.
 type Hit = (Arc<str>, u64, Option<f32>);
 
-/// `text_match` hits after [`NativeTextQuery::filter_hits`].
-enum FilteredHits {
-    /// Exactly the hits whose rows pass the filters.
-    Exact(Vec<Hit>),
-    /// The filters could not be evaluated here; every hit is kept.
-    Unfiltered(Vec<Hit>),
-}
-
 /// How key tombstones apply to one snapshot's rows: whether a later insert
 /// of the key keeps the row, and the sequence a delete must be newer than.
 type KeyRule = (InsertRecordHandling, Option<i64>);
@@ -794,6 +779,20 @@ impl TableProvider for NativeTextQuery {
         TableType::Base
     }
 
+    /// `text_match` applies a filter exactly when it reads only table columns and can be
+    /// evaluated row by row (no subquery, no volatile function): [`Self::filter_hits`]
+    /// evaluates it on the hit rows. `text_search` applies none: its hits are ranked first.
+    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> Result<Vec<TableProviderFilterPushDown>> {
+        let schema = self.table.table_schema();
+        Ok(filters
+            .iter()
+            .map(|filter| match self.query {
+                LocalTextQuery::Match if row_filter(filter, &schema) => TableProviderFilterPushDown::Exact,
+                _ => TableProviderFilterPushDown::Unsupported,
+            })
+            .collect())
+    }
+
     async fn scan(
         &self,
         state: &dyn Session,
@@ -822,6 +821,31 @@ impl TableProvider for NativeTextQuery {
         }
         Ok(MemorySourceConfig::try_new_exec(&split, projected, None)?)
     }
+}
+
+/// Whether `filter` reads only columns of `schema` and can be evaluated on each row alone.
+fn row_filter(filter: &Expr, schema: &Schema) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    if filter.is_volatile() {
+        return false;
+    }
+    let mut row_only = true;
+    // The closure never fails.
+    let _ = filter.apply(|expr| {
+        row_only &= match expr {
+            Expr::Column(column) => schema.field_with_name(&column.name).is_ok(),
+            Expr::ScalarSubquery(_)
+            | Expr::InSubquery(_)
+            | Expr::Exists(_)
+            | Expr::OuterReferenceColumn(..)
+            | Expr::Placeholder(_)
+            | Expr::AggregateFunction(_)
+            | Expr::WindowFunction(_) => false,
+            _ => true,
+        };
+        Ok(if row_only { TreeNodeRecursion::Continue } else { TreeNodeRecursion::Stop })
+    });
+    row_only
 }
 
 /// The UTF-8 bytes of the indexed column over the live rows of `files`, from

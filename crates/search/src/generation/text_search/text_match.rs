@@ -39,9 +39,7 @@ use datafusion::{
     physical_plan::{
         ExecutionPlan,
         coalesce_partitions::CoalescePartitionsExec,
-        filter::FilterExec,
         joins::{HashJoinExec, PartitionMode},
-        projection::ProjectionExec,
     },
 };
 
@@ -110,9 +108,11 @@ pub trait TextMatchBackend: Debug + Send + Sync {
     /// query fails before any data is read.
     fn validate_query(&self, query: &TextMatchQuery) -> DataFusionResult<()>;
 
-    /// How the backend applies each filter. See [`TableProvider::supports_filters_pushdown`].
+    /// How the backend applies each filter to the rows that match `query`. See
+    /// [`TableProvider::supports_filters_pushdown`].
     fn supports_filters_pushdown(
         &self,
+        query: &TextMatchQuery,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>>;
 
@@ -167,7 +167,7 @@ impl TableProvider for TextMatchProvider {
         &self,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
-        self.backend.supports_filters_pushdown(filters)
+        self.backend.supports_filters_pushdown(&self.query, filters)
     }
 
     async fn scan(
@@ -239,6 +239,7 @@ impl TextMatchBackend for TantivyTextMatchBackend {
     /// Every filter is applied exactly: the plan filters the table before the join.
     fn supports_filters_pushdown(
         &self,
+        _query: &TextMatchQuery,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
         Ok(vec![TableProviderFilterPushDown::Exact; filters.len()])
@@ -356,76 +357,28 @@ impl TextMatchBackend for NativeTextMatchBackend {
         self.index.matches(query.as_str()).map(|_| ())
     }
 
-    /// Every filter is applied exactly: [`Self::scan`] filters the accelerator's rows itself.
-    /// Exact filters let DataFusion push a `LIMIT` into the scan, so the accelerator can stop
-    /// reading rows once enough of them pass the filters.
+    /// The accelerator decides: it reports `Exact` for the filters it evaluates on the matching
+    /// rows, and DataFusion applies the others above the scan. With every filter exact,
+    /// DataFusion pushes a `LIMIT` into the scan.
     fn supports_filters_pushdown(
         &self,
+        query: &TextMatchQuery,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
-        Ok(vec![TableProviderFilterPushDown::Exact; filters.len()])
+        self.index
+            .matches(query.as_str())?
+            .supports_filters_pushdown(filters)
     }
 
-    /// ```text
-    /// [CoalescePartitions with fetch = scan limit]
-    ///   ProjectionExec (scan columns)
-    ///     FilterExec (filters)
-    ///       accelerator scan (scan columns + filter columns, filters, limit)
-    /// ```
-    ///
-    /// The accelerator gets the filters and the limit. It may skip rows that fail the filters,
-    /// and may stop after `limit` rows that pass them.
     async fn scan(
         &self,
         state: &dyn Session,
         request: TextMatchScan<'_>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let provider = self.index.matches(request.query.as_str())?;
-        let filters = unnormalize_cols(request.filters.iter().cloned());
-        let Some(predicate) = conjunction(filters.iter().cloned()) else {
-            return provider
-                .scan(state, request.projection, &[], request.limit)
-                .await;
-        };
-        let output: Vec<usize> = request
-            .projection
-            .cloned()
-            .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
-        let mut scanned = output.clone();
-        for column in predicate.column_refs() {
-            let index = self.schema.index_of(&column.name)?;
-            if !scanned.contains(&index) {
-                scanned.push(index);
-            }
-        }
-        let input = provider
-            .scan(state, Some(&scanned), &filters, request.limit)
-            .await?;
-        let input_schema = input.schema();
-        let predicate = state.create_physical_expr(
-            predicate,
-            &DFSchema::try_from(input_schema.as_ref().clone())?,
-        )?;
-        let filtered: Arc<dyn ExecutionPlan> = Arc::new(FilterExec::try_new(predicate, input)?);
-        // The scanned columns start with the output columns, in output order.
-        let columns = input_schema
-            .fields()
-            .iter()
-            .take(output.len())
-            .enumerate()
-            .map(|(index, field)| {
-                (
-                    Arc::new(PhysicalColumn::new(field.name(), index)) as PhysicalExprRef,
-                    field.name().clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let projected: Arc<dyn ExecutionPlan> =
-            Arc::new(ProjectionExec::try_new(columns, filtered)?);
-        Ok(match request.limit {
-            Some(limit) => Arc::new(CoalescePartitionsExec::new(projected).with_fetch(Some(limit))),
-            None => projected,
-        })
+        provider
+            .scan(state, request.projection, request.filters, request.limit)
+            .await
     }
 }
 
