@@ -119,8 +119,7 @@ pub(super) fn describe(action: &Action) -> String {
             h.path,
             h.body
                 .as_deref()
-                .map(|b| format!(": {}", one_line(b, 60)))
-                .unwrap_or_default()
+                .map_or_default(|b| format!(": {}", one_line(b, 60)))
         ),
         Action::SpiceCli { args, .. } => format!("spice {}", one_line(&args.join(" "), 80)),
         Action::MarkMetrics(m) => format!("mark-metrics {m}"),
@@ -1134,13 +1133,17 @@ async fn run_step(
         Action::StopBackground {
             id,
             allow,
+            known,
             expect_samples,
             writer,
         } => {
             if let Some(outcome) = finish_http_background(instance, id).await {
                 ensure!(
-                    allow.is_empty() && expect_samples.is_none() && writer.is_none(),
-                    "`allow`, `expect-samples` and `writer` apply to a looping background, and '{id}' is an `http` request"
+                    allow.is_empty()
+                        && known.is_empty()
+                        && expect_samples.is_none()
+                        && writer.is_none(),
+                    "`allow`, `known`, `expect-samples` and `writer` apply to a looping background, and '{id}' is an `http` request"
                 );
                 let shown = outcome?;
                 return Ok(format!(
@@ -1152,6 +1155,7 @@ async fn run_step(
                 instance,
                 id,
                 allow,
+                known,
                 expect_samples.as_ref(),
                 writer.as_deref(),
                 sources,

@@ -27,6 +27,7 @@ mod publisher_conflicts;
 mod publisher_retirement;
 mod read_programs;
 mod reads;
+mod registry_create;
 mod replicas;
 mod retention;
 mod schema;
@@ -421,6 +422,22 @@ pub fn runs() -> Vec<Run> {
             failure: "an instance fails only for a different definition",
         },
         Run {
+            name: "registry-create",
+            family: "registry-create",
+            mode: "registry-create",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "registry-create-unconditional",
+            family: "registry-create",
+            mode: "registry-create-unconditional",
+            bound: 0,
+            seed: None,
+            failure: "a registered folder is never replaced",
+        },
+        Run {
             name: "dataset-create-keeps-own-folder",
             family: "dataset-create",
             mode: "dataset-create-keeps-own-folder",
@@ -679,7 +696,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             name: "reads-linearizable",
             family: "reads",
-            mode: "reads",
+            mode: "reads-index-load",
             bound: 0,
             seed: None,
             failure: "",
@@ -687,7 +704,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             name: "reads-bounded",
             family: "reads",
-            mode: "reads",
+            mode: "reads-index-load",
             bound: 1,
             seed: None,
             failure: "",
@@ -792,6 +809,22 @@ pub fn runs() -> Vec<Run> {
             name: "standby-no-renew",
             family: "standby",
             mode: "standby-no-renew",
+            bound: 0,
+            seed: None,
+            failure: "healthy holder keeps its lease",
+        },
+        Run {
+            name: "standby-slow-load",
+            family: "standby",
+            mode: "standby-slow-load",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-slow-load-renew-after-load",
+            family: "standby",
+            mode: "standby-slow-load-renew-after-load",
             bound: 0,
             seed: None,
             failure: "healthy holder keeps its lease",
@@ -1471,6 +1504,22 @@ pub fn runs() -> Vec<Run> {
             name: "delete-coverage-no-cold",
             family: "state-rules",
             mode: "coverage-design-no-cold",
+            bound: 4,
+            seed: None,
+            failure: "I9 coverage equals serial oracle",
+        },
+        Run {
+            name: "delete-coverage-inline",
+            family: "state-rules",
+            mode: "coverage-design-inline",
+            bound: 4,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "delete-coverage-inline-no-inline-floor",
+            family: "state-rules",
+            mode: "coverage-design-inline-no-inline-floor",
             bound: 4,
             seed: None,
             failure: "I9 coverage equals serial oracle",
@@ -3587,6 +3636,21 @@ fn additional_runs() -> Vec<Run> {
             2,
             "committed files exist",
         ),
+        // Aborting unfinished multipart uploads. Any process aborts any
+        // in-flight upload, lease or not, alongside the lease holder's orphan
+        // sweep; the control lets an abort remove an upload that completed.
+        (
+            "data-files-retire-abort-uploads",
+            "data-files-intent-retire-lean-orphan-commits-abort-uploads",
+            2,
+            "",
+        ),
+        (
+            "data-files-retire-abort-removes-object",
+            "data-files-intent-retire-lean-orphan-commits-abort-uploads-abort-removes-object",
+            2,
+            "committed files exist",
+        ),
         (
             "data-files-retire-prepared",
             "data-files-intent-retire-prepared",
@@ -3602,6 +3666,22 @@ fn additional_runs() -> Vec<Run> {
         (
             "data-files-retire-prepared-orphan-ignores-reservation",
             "data-files-intent-retire-prepared-orphan-ignores-reservation",
+            2,
+            "committed files exist",
+        ),
+        // A carried file chosen before the commit is prepared, from an older
+        // head, as Cayenne stages the blobs of table statistics before it
+        // takes the log's state: the choice is checked against the head the
+        // commit is sent on. The control carries it unchecked.
+        (
+            "data-files-retire-lean-staged-carry",
+            "data-files-intent-retire-lean-staged-carry",
+            2,
+            "",
+        ),
+        (
+            "data-files-retire-lean-staged-carry-unchecked",
+            "data-files-intent-retire-lean-staged-carry-carry-unchecked",
             2,
             "committed files exist",
         ),
@@ -3673,6 +3753,10 @@ fn additional_runs() -> Vec<Run> {
     // Persisted lookup-index runs, named for the data files they cover.
     for (name, failure) in [
         ("index-runs", ""),
+        (
+            "index-runs-register-before-files-live",
+            "a data commit's run covers live files",
+        ),
         (
             "index-runs-delete-while-live",
             "registered run's file exists",
@@ -4245,6 +4329,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             && match run.name {
                 "dataset-lifecycle"
                 | "dataset-create"
+                | "registry-create"
                 | "definitions"
                 | "schema"
                 | "source-positions"
@@ -4483,6 +4568,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "dataset-lifecycle" => v.visit(dataset_lifecycle::Protocol::new(r.mode, r.bound), r, None),
         "source-positions" => v.visit(source_positions::Protocol::new(r.mode, r.bound), r, None),
         "dataset-create" => v.visit(dataset_create::Protocol::new(r.mode), r, None),
+        "registry-create" => v.visit(registry_create::Protocol::new(r.mode), r, None),
         "definitions" => v.visit(definitions::Protocol::new(r.mode), r, None),
         "standby" if r.mode.contains("reads") => {
             v.visit(standby::reads::Protocol::new(r.mode), r, None)
@@ -4979,7 +5065,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 39, "{:?}", render.families);
+        assert_eq!(render.families.len(), 40, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

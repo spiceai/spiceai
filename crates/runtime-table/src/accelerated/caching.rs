@@ -5247,7 +5247,7 @@ mod cache_namespace_column_tests {
         ] {
             let key = request_entry_key(&filters).expect("entry key");
             let decoded = decode_request_key(&key).expect("decode");
-            assert_eq!(request_entry_key(&decoded), Some(key.clone()));
+            assert_eq!(request_entry_key(&decoded), Some(key));
             assert_eq!(
                 compute_cache_key_from_filters_and_namespace(&filters, "public"),
                 compute_cache_key_from_filters_and_namespace(&decoded, "public"),

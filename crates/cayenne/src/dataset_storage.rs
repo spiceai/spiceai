@@ -30,6 +30,7 @@ limitations under the License.
 //! registered a store for that bucket, and the session's shared `file://` store
 //! each keep their own entry.
 
+use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -296,6 +297,11 @@ pub struct DatasetStorage {
     /// dataset in the location: its deletion-vector writes hold their files there
     /// until a commit names them (see [`crate::provider::uncommitted_files`]).
     writer_record: Option<Arc<crate::provider::uncommitted_files::UncommittedFiles>>,
+    /// Whether a small deletion vector may be carried in the metastore record
+    /// instead of an object; see [`Self::inline_deletion_vectors`].
+    inline_deletion_vectors: bool,
+    /// The multipart uploads begun through [`Self::store`] and not finished.
+    open_uploads: Arc<OpenUploads>,
     /// The dataset's removal count in this process ([`DATA_REMOVALS`]).
     removals: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -342,6 +348,7 @@ impl DatasetStorage {
             .to_string();
         let dataset: Arc<str> = Arc::from(dataset);
         let table_path: Arc<str> = Arc::from(table_path.trim_end_matches('/'));
+        let open_uploads = Arc::new(OpenUploads::default());
         let removals = removals_at(format!("{recorded_authority}/{prefix}"));
         let scoped: Arc<dyn ObjectStore> = Arc::new(DatasetScopedStore {
             inner: store,
@@ -350,6 +357,7 @@ impl DatasetStorage {
             dataset: Arc::clone(&dataset),
             table_path: Arc::clone(&table_path),
             writes,
+            open_uploads: Arc::clone(&open_uploads),
             removals: Arc::clone(&removals),
         });
         Ok(Self {
@@ -364,7 +372,25 @@ impl DatasetStorage {
             dataset,
             table_path,
             writer_record: None,
+            inline_deletion_vectors: true,
+            open_uploads,
         })
+    }
+
+    /// Whether small deletion vectors may be carried inline (the default); tests
+    /// that exercise deletion-vector objects turn it off.
+    #[must_use]
+    pub(crate) fn with_inline_deletion_vectors(mut self, inline: bool) -> Self {
+        self.inline_deletion_vectors = inline;
+        self
+    }
+
+    /// Whether a small deletion vector of this dataset is carried in its
+    /// metastore commit record instead of an object: for a dataset in the
+    /// object-native location, whose metastore records inline vectors.
+    #[must_use]
+    pub(crate) fn inline_deletion_vectors(&self) -> bool {
+        self.in_location && self.inline_deletion_vectors
     }
 
     /// Gives the dataset's deletion-vector writes the table's record of
@@ -376,6 +402,7 @@ impl DatasetStorage {
         record: Arc<crate::provider::uncommitted_files::UncommittedFiles>,
     ) -> Self {
         if self.in_location {
+            record.add_open_uploads(&self.open_uploads);
             self.writer_record = Some(record);
         }
         self
@@ -603,15 +630,180 @@ pub(crate) async fn delete_in_batches(
     outcome
 }
 
+/// The writes of an object this process has begun through a dataset's store
+/// and not yet finished, by key: its multipart uploads and its single PUTs. A
+/// local directory stages both the same way, as a numbered hidden file beside
+/// the key, which lists as an unfinished upload until the write finishes.
+///
+/// A multipart upload stays open from before its first request until its
+/// handle is dropped, after it completes or aborts, or, dropped before either,
+/// until the abort it starts then ends ([`GatedUpload`]); a PUT, while its
+/// caller awaits it. A caller that drops a PUT before it returns gives up the
+/// write: a local directory may still finish it, and the sweep may abort its
+/// stage once it is older than the floor. A write completes its uploads only
+/// when it publishes them, after the sink has closed every file, so a long
+/// write keeps uploads open, and unnamed by any record of its files, for its
+/// whole duration. The orphan sweep never aborts an upload of a key open here.
+#[derive(Debug, Default)]
+pub struct OpenUploads {
+    keys: parking_lot::Mutex<HashMap<String, usize>>,
+}
+
+impl OpenUploads {
+    /// Records an upload of `location` as open until the returned guard drops.
+    /// Called before the upload's first request, so an upload the store lists
+    /// is open here from before the store dates it.
+    fn begin(self: &Arc<Self>, location: &Path) -> OpenUpload {
+        let key = location.to_string();
+        *self.keys.lock().entry(key.clone()).or_default() += 1;
+        OpenUpload {
+            uploads: Arc::clone(self),
+            key,
+        }
+    }
+
+    /// Whether an upload of `location` is open.
+    #[must_use]
+    pub fn contains(&self, location: &Path) -> bool {
+        self.keys.lock().contains_key(location.as_ref())
+    }
+}
+
+/// One open upload in [`OpenUploads`], closed when dropped.
+#[derive(Debug)]
+struct OpenUpload {
+    uploads: Arc<OpenUploads>,
+    key: String,
+}
+
+impl Drop for OpenUpload {
+    fn drop(&mut self) {
+        let mut keys = self.uploads.keys.lock();
+        if let Some(open) = keys.get_mut(&self.key) {
+            *open = open.saturating_sub(1);
+            if *open == 0 {
+                keys.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// The multipart uploads begun through any dataset's store in this process
+/// that have not ended: neither completed nor aborted, or dropped and their
+/// abort not yet finished ([`GatedUpload`]).
+static UPLOADS_IN_PROCESS: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+/// How long a graceful shutdown waits for the multipart uploads of the writes
+/// it stopped to be aborted ([`wait_for_open_uploads`]). An abort is one
+/// request; the wait is longer only for a write that has not yet noticed it
+/// stopped.
+pub const OPEN_UPLOADS_AT_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One multipart upload counted in [`UPLOADS_IN_PROCESS`] until dropped.
+#[derive(Debug)]
+struct UploadInProcess(());
+
+impl UploadInProcess {
+    fn begin() -> Self {
+        UPLOADS_IN_PROCESS.send_modify(|open| *open += 1);
+        Self(())
+    }
+}
+
+impl Drop for UploadInProcess {
+    fn drop(&mut self) {
+        UPLOADS_IN_PROCESS.send_modify(|open| *open = open.saturating_sub(1));
+    }
+}
+
+/// Waits, for at most `within`, until every multipart upload begun through a
+/// dataset's store in this process has ended, and returns how many have not.
+///
+/// An upload ends when it completes or is aborted. One whose write stopped
+/// (its handle dropped before either, as when a refresh is cancelled) is
+/// aborted by a task on the runtime it was dropped on ([`GatedUpload`]), and
+/// ends when that abort does. A graceful shutdown calls this once the writes
+/// have stopped, so the aborts finish before the process exits instead of
+/// leaving the uploads for the orphan sweep. An upload still open at the bound,
+/// or once the process is gone, stays unfinished until the sweep of the
+/// dataset's writer aborts it once it is older than the age floor
+/// ([`crate::provider::orphan_sweep`]).
+///
+/// It aborts nothing itself, so it never fails an upload a write may still
+/// complete: a write that is still running when this is called keeps its
+/// uploads, and the wait ends when they complete, at the bound, or when the
+/// write stops.
+///
+/// The count is the process's, not one runtime's: a process that runs several
+/// runtimes waits for the uploads of all of them. It counts handles and the
+/// aborts they start, so `0` does not prove every abort reached the store: an
+/// abort spawned on a runtime that is itself shutting down never runs, and a
+/// part still in flight when an abort lands can still be stored (S3 documents
+/// both outcomes for an abort that races a part). The sweep aborts what those
+/// leave once it is older than the floor.
+pub async fn wait_for_open_uploads(within: std::time::Duration) -> usize {
+    let mut open = UPLOADS_IN_PROCESS.subscribe();
+    let _ = tokio::time::timeout(within, open.wait_for(|open| *open == 0)).await;
+    *UPLOADS_IN_PROCESS.borrow()
+}
+
 /// A multipart upload of a dataset's store that sends no further part, and
 /// does not complete, once the instance stops writing the dataset: the upload
 /// then never becomes visible, and its parts are an unfinished upload the
-/// writer's orphan handling reclaims. A part already sent is not recalled.
+/// writer's orphan sweep aborts once it is older than the floor. A part already
+/// sent is not recalled. The upload is open in the store's [`OpenUploads`]
+/// while this handle lives, and counted for [`wait_for_open_uploads`] until it
+/// completes or is aborted.
+///
+/// Dropped before it completed or was aborted, it aborts the upload from a task
+/// on the current runtime, which keeps the upload open and counted until the
+/// abort ends. Its caller gave the upload up without seeing it complete, so no
+/// commit names its object: a write commits a file only once its upload has
+/// completed.
 #[derive(Debug)]
 struct GatedUpload {
-    inner: Box<dyn MultipartUpload>,
+    /// The store's upload; taken only by [`Drop`].
+    inner: Option<Box<dyn MultipartUpload>>,
     writes: crate::catalog::DataWriteGate,
     dataset: Arc<str>,
+    /// Whether the upload completed or was aborted.
+    ended: bool,
+    /// Keeps the orphan sweep off the upload's key while this handle lives;
+    /// taken only by [`Drop`].
+    open: Option<OpenUpload>,
+    /// Counts the upload for [`wait_for_open_uploads`] until it ends: released
+    /// when it completes or is aborted, or by the abort [`Drop`] starts.
+    counted: Option<UploadInProcess>,
+}
+
+impl GatedUpload {
+    fn new(
+        inner: Box<dyn MultipartUpload>,
+        writes: crate::catalog::DataWriteGate,
+        dataset: Arc<str>,
+        open: OpenUpload,
+        counted: UploadInProcess,
+    ) -> Self {
+        Self {
+            inner: Some(inner),
+            writes,
+            dataset,
+            ended: false,
+            open: Some(open),
+            counted: Some(counted),
+        }
+    }
+
+    fn inner(&mut self) -> Result<&mut Box<dyn MultipartUpload>, ObjectStoreError> {
+        let dataset = &self.dataset;
+        self.inner
+            .as_mut()
+            .ok_or_else(|| ObjectStoreError::Generic {
+                store: "cayenne",
+                source: format!("the upload of a file of dataset '{dataset}' has ended").into(),
+            })
+    }
 }
 
 #[async_trait]
@@ -621,18 +813,53 @@ impl MultipartUpload for GatedUpload {
             let refused = replica_write(&self.writes, &self.dataset);
             return Box::pin(async move { Err(refused) });
         }
-        self.inner.put_part(data)
+        match self.inner() {
+            Ok(inner) => inner.put_part(data),
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
     }
 
     async fn complete(&mut self) -> Result<PutResult, ObjectStoreError> {
         if !self.writes.allows() {
             return Err(replica_write(&self.writes, &self.dataset));
         }
-        self.inner.complete().await
+        let completed = self.inner()?.complete().await?;
+        self.ended = true;
+        self.counted = None;
+        Ok(completed)
     }
 
     async fn abort(&mut self) -> Result<(), ObjectStoreError> {
-        self.inner.abort().await
+        self.inner()?.abort().await?;
+        self.ended = true;
+        self.counted = None;
+        Ok(())
+    }
+}
+
+impl Drop for GatedUpload {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        let (Some(mut inner), open, counted) =
+            (self.inner.take(), self.open.take(), self.counted.take())
+        else {
+            return;
+        };
+        // With no runtime, the upload is left for the orphan sweep.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let dataset = Arc::clone(&self.dataset);
+        runtime.spawn(async move {
+            if let Err(error) = inner.abort().await {
+                tracing::debug!(
+                    "Failed to abort the multipart upload of a stopped write of dataset '{dataset}'; the orphan sweep aborts it once it is older than the age floor: {error}"
+                );
+            }
+            drop((open, counted));
+        });
     }
 }
 
@@ -650,6 +877,7 @@ struct CreateOnlyUpload {
     location: Path,
     parts: Vec<Bytes>,
     opts: PutOptions,
+    open_uploads: Arc<OpenUploads>,
 }
 
 #[async_trait]
@@ -661,6 +889,7 @@ impl MultipartUpload for CreateOnlyUpload {
 
     async fn complete(&mut self) -> Result<PutResult, ObjectStoreError> {
         let payload: PutPayload = std::mem::take(&mut self.parts).into_iter().collect();
+        let _open = self.open_uploads.begin(&self.location);
         self.inner
             .put_opts(&self.location, payload, self.opts.clone())
             .await
@@ -782,6 +1011,8 @@ struct DatasetScopedStore {
     /// if the object exists, for the writer to commit. A request already sent
     /// when it closes is not recalled.
     writes: crate::catalog::DataWriteGate,
+    /// The multipart uploads begun through this store and not finished.
+    open_uploads: Arc<OpenUploads>,
     /// The dataset's removal count in this process ([`DATA_REMOVALS`]).
     removals: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -917,6 +1148,7 @@ impl ObjectStore for DatasetScopedStore {
     ) -> Result<PutResult, ObjectStoreError> {
         self.check(location)?;
         let opts = self.put_options(location, opts)?;
+        let _open = self.open_uploads.begin(location);
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -946,14 +1178,19 @@ impl ObjectStore for DatasetScopedStore {
                 location: location.clone(),
                 parts: Vec::new(),
                 opts,
+                open_uploads: Arc::clone(&self.open_uploads),
             }));
         }
+        let open = self.open_uploads.begin(location);
+        let counted = UploadInProcess::begin();
         let upload = self.inner.put_multipart_opts(location, opts).await?;
-        Ok(Box::new(GatedUpload {
-            inner: upload,
-            writes: self.writes.clone(),
-            dataset: Arc::clone(&self.dataset),
-        }))
+        Ok(Box::new(GatedUpload::new(
+            upload,
+            self.writes.clone(),
+            Arc::clone(&self.dataset),
+            open,
+            counted,
+        )))
     }
 
     async fn get_opts(

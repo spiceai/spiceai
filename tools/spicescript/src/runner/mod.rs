@@ -503,10 +503,7 @@ impl std::fmt::Display for Failure {
         } else {
             format!(" {}", self.who)
         };
-        let query = self
-            .query
-            .map(|q| format!(" query {q}"))
-            .unwrap_or_default();
+        let query = self.query.map_or_default(|q| format!(" query {q}"));
         write!(
             f,
             "{}{who} step {} {}{query}\n{}",
@@ -847,8 +844,7 @@ pub async fn run_script(script: &Script, options: &Options, slots: &Slots) -> Re
                 let run_label = script.run_label(&combo);
                 let repetition = options
                     .repetition
-                    .map(|index| format!("-repetition-{index}"))
-                    .unwrap_or_default();
+                    .map_or_default(|index| format!("-repetition-{index}"));
                 let run_id = format!(
                     "{}-{combo_index}{repetition}-{}",
                     sanitize(&script.name),
@@ -1250,8 +1246,7 @@ fn combination_capture_dir(script_dir: &Path, script: &Script, run_label: &str) 
     let dir_name = |label: &str| {
         label
             .strip_prefix(script.name.as_str())
-            .map(|combo| sanitize(combo).trim_matches('_').to_string())
-            .unwrap_or_default()
+            .map_or_default(|combo| sanitize(combo).trim_matches('_').to_string())
     };
     let labels = script.run_labels();
     let names: Vec<String> = labels.iter().map(|label| dir_name(label)).collect();
@@ -1950,8 +1945,7 @@ fn upstream_mirror(upstream: &Value, context: &Value, api_key: Option<&str>) -> 
     let datasets = upstream
         .get("datasets")
         .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+        .map_or_default(Vec::as_slice)
         .iter()
         .map(|dataset| {
             let name = dataset

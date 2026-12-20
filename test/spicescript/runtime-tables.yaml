@@ -1,5 +1,5 @@
 name: runtime-tables
-duration: 69s
+duration: 83s
 description: >
   Spice's own system tables are Cayenne tables held in memory and keep their
   SQL surface. runtime.task_history and
@@ -139,6 +139,38 @@ steps:
     eventually: 60s
   - query: SELECT count(*) - count(DISTINCT span_id) AS duplicates FROM runtime.task_history
     expect: { rows: [['0']] }
+
+  # A W3C `traceparent` joins the caller's trace: two requests under it are
+  # recorded once each, as children of the caller's span. The exporter does not
+  # scan task_history once per pinned task to rewrite rows (each scan would be a
+  # `sql_query` row of its own), and `spice trace` shows the tree of a root task
+  # whose parent is the caller's span.
+  - http:
+      path: /v1/sql
+      headers: { content-type: text/plain, traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 }
+      body: SELECT 2 AS tp_q
+    expect: { status: 200 }
+  - http:
+      path: /v1/sql
+      headers: { content-type: text/plain, traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 }
+      body: SELECT 3 AS tp_q
+    expect: { status: 200 }
+  - query: >-
+      SELECT input, trace_id, parent_span_id FROM runtime.task_history
+      WHERE task = 'sql_query' AND input LIKE 'SELECT % AS tp_q'
+    expect:
+      rows:
+        - ['SELECT 2 AS tp_q', '4bf92f3577b34da6a3ce929d0e0e4736', '00f067aa0ba902b7']
+        - ['SELECT 3 AS tp_q', '4bf92f3577b34da6a3ce929d0e0e4736', '00f067aa0ba902b7']
+    eventually: 60s
+  - query: >-
+      SELECT count(*) AS n FROM runtime.task_history
+      WHERE task = 'sql_query' AND starts_with(input, 'SELECT * FROM runtime.task_history WHERE trace_id')
+    expect: { rows: [['0']] }
+  - spice: [trace, sql_query, --trace-id, 4bf92f3577b34da6a3ce929d0e0e4736, --include-input]
+    output-contains: SELECT 2 AS tp_q
+  - spice: [trace, sql_query, --trace-id, 4bf92f3577b34da6a3ce929d0e0e4736, --include-input]
+    output-contains: SELECT 3 AS tp_q
 
   # Metrics are exported every 30 s.
   - query: SELECT count(*) > 0 AS has_rows FROM runtime.metrics
