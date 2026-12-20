@@ -284,6 +284,7 @@ impl MetadataCatalog for Domain {
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
         let mut inner = self.inner.take().await;
         inner.check_snapshot(table_id, replaced_snapshot_id).await?;
@@ -292,13 +293,21 @@ impl MetadataCatalog for Domain {
                 .check_snapshot_files_read(table_id, replaced_snapshot_id, read)
                 .await?;
         }
-        inner
-            .commit(vec![actions::set_current(
+        let mut batch = vec![actions::set_current(
+            table_id,
+            new_snapshot_id,
+            Some(replaced_snapshot_id),
+        )];
+        if let Some(manifest) = manifest {
+            super::publish::add_manifest_actions(
+                &mut batch,
                 table_id,
                 new_snapshot_id,
-                Some(replaced_snapshot_id),
-            )])
-            .await
+                manifest,
+                false,
+            )?;
+        }
+        inner.commit(batch).await
     }
     async fn increment_sequence_number(&self, table_id: &str) -> CatalogResult<i64> {
         self.reserve_sequence_numbers(table_id, 1).await
@@ -590,6 +599,7 @@ impl MetadataCatalog for Domain {
         clear: crate::catalog::TombstoneClear<'_>,
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
         validate_uuid("table_id", table_id)?;
         validate_uuid("new_snapshot_id", new_snapshot_id)?;
@@ -632,7 +642,7 @@ impl MetadataCatalog for Domain {
                 missing,
             });
         }
-        let mut changes = match clear {
+        let mut batch = match clear {
             crate::catalog::TombstoneClear::Through(cutoff) => vec![
                 actions::remove_delete_files(table_id, proto::Select::All, &[], Some(cutoff)),
                 actions::clear_insert_records(table_id, Some(cutoff)),
@@ -647,7 +657,7 @@ impl MetadataCatalog for Domain {
                 )]
             }
         };
-        changes.extend([
+        batch.extend([
             actions::remove_groups(
                 table_id,
                 proto::Select::Listed,
@@ -656,7 +666,16 @@ impl MetadataCatalog for Domain {
             ),
             actions::set_current(table_id, new_snapshot_id, Some(replaced_snapshot_id)),
         ]);
-        inner.commit(changes).await
+        if let Some(manifest) = manifest {
+            super::publish::add_manifest_actions(
+                &mut batch,
+                table_id,
+                new_snapshot_id,
+                manifest,
+                false,
+            )?;
+        }
+        inner.commit(batch).await
     }
     async fn swap_protected_snapshots(
         &self,
@@ -664,16 +683,13 @@ impl MetadataCatalog for Domain {
         old_snapshot_ids: &[String],
         new_snapshot_id: &str,
         new_sequence_number: i64,
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<bool> {
         validate_uuid("table_id", table_id)?;
         validate_uuid("new_snapshot_id", new_snapshot_id)?;
         for id in old_snapshot_ids {
             validate_uuid("old_snapshot_id", id)?;
         }
-        let manifest = files
-            .map(|files| snapshot_manifest_action(table_id, new_snapshot_id, files, false))
-            .transpose()?;
         let mut inner = self.inner.take().await;
         let table = inner.table(table_id)?;
         let unique: std::collections::BTreeSet<_> = old_snapshot_ids.iter().collect();
@@ -696,7 +712,15 @@ impl MetadataCatalog for Domain {
             actions::remove_groups(table_id, proto::Select::Listed, old_snapshot_ids, true),
             actions::set_group(table_id, new_snapshot_id, new_sequence_number),
         ];
-        batch.extend(manifest);
+        if let Some(manifest) = manifest {
+            super::publish::add_manifest_actions(
+                &mut batch,
+                table_id,
+                new_snapshot_id,
+                manifest,
+                false,
+            )?;
+        }
         inner.commit(batch).await?;
         Ok(true)
     }
@@ -706,7 +730,7 @@ impl MetadataCatalog for Domain {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        manifest: Option<crate::catalog::OverwriteManifest<'_>>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         validate_uuid("table_id", table_id)?;
@@ -716,22 +740,18 @@ impl MetadataCatalog for Domain {
                 "Overwrite statistics must belong to table '{table_id}'"
             )));
         }
-        let full_text_run = manifest.and_then(|manifest| manifest.full_text_run);
-        if manifest
-            .is_some_and(|manifest| manifest.full_text_run.is_some() && manifest.files.is_empty())
-        {
-            return Err(invalid("full-text run requires data files".to_owned()));
-        }
-        let manifest = manifest
-            .map(|manifest| {
-                snapshot_manifest_action(table_id, new_snapshot_id, manifest.files, false)
-            })
-            .transpose()?;
         // Checked before the statistics go up, so a refused run leaves no
         // blob behind.
-        let full_text_run = full_text_run
-            .map(|run| super::publish::full_text_run_action(table_id, run))
-            .transpose()?;
+        let mut manifest_actions = Vec::new();
+        if let Some(manifest) = manifest {
+            super::publish::add_manifest_actions(
+                &mut manifest_actions,
+                table_id,
+                new_snapshot_id,
+                manifest,
+                false,
+            )?;
+        }
         // Stored before taking the log's state, so the commit does not wait
         // for the uploads.
         let statistics = match table_statistics {
@@ -746,8 +766,7 @@ impl MetadataCatalog for Domain {
         let mut batch = actions::overwrite_clear(table_id, new_snapshot_id);
         // After the flip, so the record checks the new snapshot's files against
         // the files it retires.
-        batch.extend(manifest);
-        batch.extend(full_text_run);
+        batch.extend(manifest_actions);
         if let Some(data) = inlined {
             batch.push(actions::add_inlined(
                 table_id,
@@ -1243,6 +1262,7 @@ impl MetadataCatalog for Domain {
             keep_file_statistics_of: _,
             manifest_files,
             full_text_run,
+            lookup_runs,
             requires_current_snapshot,
         } = commit;
         if !insert_pk_bytes.is_empty()
@@ -1303,6 +1323,12 @@ impl MetadataCatalog for Domain {
         let (_, deletes) = inner.delete_batch(&pure_delete_files)?;
         batch.extend(deletes);
         batch.extend(run_action);
+        super::publish::add_lookup_run_actions(
+            &mut batch,
+            &table_id,
+            &manifest_files,
+            &lookup_runs,
+        )?;
         let mut by_snapshot: Vec<(&str, Vec<SnapshotFile>)> = Vec::new();
         for file in &manifest_files {
             match by_snapshot
@@ -1674,43 +1700,32 @@ impl MetadataCatalog for Domain {
             .commit(super::domain::snapshot_file_actions(files))
             .await
     }
-    async fn publish_protected_with_full_text_run(
+    async fn publish_protected_with_index_runs(
         &self,
         snapshot_id: &str,
         sequence: i64,
-        files: &[SnapshotFile],
-        run: &IndexRunRecord,
+        table_id: &str,
+        manifest: crate::catalog::SnapshotManifest<'_>,
     ) -> CatalogResult<()> {
-        let manifest = snapshot_manifest_action(&run.table_id, snapshot_id, files, false)?;
-        self.inner
-            .take()
-            .await
-            .commit(vec![
-                actions::set_group(&run.table_id, snapshot_id, sequence),
-                manifest,
-                super::publish::full_text_run_action(&run.table_id, run)?,
-            ])
-            .await
+        let mut batch = vec![actions::set_group(table_id, snapshot_id, sequence)];
+        super::publish::add_manifest_actions(&mut batch, table_id, snapshot_id, manifest, false)?;
+        self.inner.take().await.commit(batch).await
     }
 
-    async fn append_with_full_text_run(
+    async fn append_with_index_runs(
         &self,
         snapshot_id: &str,
-        files: &[SnapshotFile],
-        run: &IndexRunRecord,
+        table_id: &str,
+        manifest: crate::catalog::SnapshotManifest<'_>,
         requires_current: bool,
     ) -> CatalogResult<()> {
-        let manifest = snapshot_manifest_action(&run.table_id, snapshot_id, files, true)?;
+        let mut batch = Vec::new();
+        super::publish::add_manifest_actions(&mut batch, table_id, snapshot_id, manifest, true)?;
         let mut inner = self.inner.take().await;
         if requires_current {
-            inner.check_snapshot(&run.table_id, snapshot_id).await?;
+            inner.check_snapshot(table_id, snapshot_id).await?;
         }
-        inner
-            .commit(vec![
-                manifest,
-                super::publish::full_text_run_action(&run.table_id, run)?,
-            ])
-            .await
+        inner.commit(batch).await
     }
 
     async fn upsert_current_snapshot_files(
@@ -1789,6 +1804,13 @@ impl Domain {
             || !files.iter().all(|file| readable.contains(file.as_str()))
         {
             return Ok(false);
+        }
+        if table
+            .index_runs
+            .get(&(run.index_key.clone(), run.run_name.clone()))
+            == Some(&(run.row_count, run.size_bytes))
+        {
+            return Ok(true);
         }
         drop(readable);
         inner

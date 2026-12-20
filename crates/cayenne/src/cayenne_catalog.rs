@@ -2985,12 +2985,11 @@ impl MetadataCatalog for CayenneCatalog {
         &self,
         publications: &[crate::catalog::CatalogPublication<'_>],
     ) -> CatalogResult<()> {
-        if publications
-            .iter()
-            .any(|publication| publication.full_text_run.is_some())
-        {
+        if publications.iter().any(|publication| {
+            publication.full_text_run.is_some() || !publication.lookup_runs.is_empty()
+        }) {
             return Err(CatalogError::InvalidOperationNoSource {
-                message: "Full-text run publication requires the object-native catalog".to_owned(),
+                message: "Index run publication requires the object-native catalog".to_owned(),
             });
         }
         if publications.is_empty() {
@@ -3479,7 +3478,13 @@ impl MetadataCatalog for CayenneCatalog {
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
+        if manifest.is_some() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Atomic rewrite manifests require the object-native catalog".to_owned(),
+            });
+        }
         // Same transaction/retry envelope as `commit_compaction`: the pointer and
         // the replaced snapshot's files are read inside the transaction that
         // swaps it, so a replacement or a commit into the snapshot landing in
@@ -3749,9 +3754,9 @@ impl MetadataCatalog for CayenneCatalog {
     }
 
     async fn commit_mem_tier_durable(&self, mut commit: MemTierDurableCommit) -> CatalogResult<()> {
-        if commit.full_text_run.is_some() {
+        if commit.full_text_run.is_some() || !commit.lookup_runs.is_empty() {
             return Err(CatalogError::InvalidOperationNoSource {
-                message: "Full-text run publication requires the object-native catalog".to_owned(),
+                message: "Index run publication requires the object-native catalog".to_owned(),
             });
         }
         commit.ensure_names_only_the_required_snapshot()?;
@@ -4537,7 +4542,13 @@ impl MetadataCatalog for CayenneCatalog {
         clear: crate::catalog::TombstoneClear<'_>,
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
+        if manifest.is_some() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Atomic rewrite manifests require the object-native catalog".to_owned(),
+            });
+        }
         // Same transaction/retry envelope as `commit_compaction`; only the
         // in-txn mutation differs (sequence/id-bounded instead of wholesale).
         let max_attempts = DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
@@ -4615,8 +4626,14 @@ impl MetadataCatalog for CayenneCatalog {
         old_snapshot_ids: &[String],
         new_snapshot_id: &str,
         new_sequence_number: i64,
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<bool> {
+        if manifest.is_some_and(|m| m.full_text_run.is_some() || !m.lookup_runs.is_empty()) {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Index run publication requires the object-native catalog".to_owned(),
+            });
+        }
+        let files = manifest.map(|m| m.files);
         let max_attempts = DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
         if max_attempts == 0 {
             return Err(CatalogError::InvalidOperationNoSource {
@@ -4701,12 +4718,14 @@ impl MetadataCatalog for CayenneCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        manifest: Option<crate::catalog::OverwriteManifest<'_>>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
-        if manifest.is_some_and(|manifest| manifest.full_text_run.is_some()) {
+        if manifest.is_some_and(|manifest| {
+            manifest.full_text_run.is_some() || !manifest.lookup_runs.is_empty()
+        }) {
             return Err(CatalogError::InvalidOperationNoSource {
-                message: "Full-text runs require the object-native catalog".to_owned(),
+                message: "Index run publication requires the object-native catalog".to_owned(),
             });
         }
         let files = manifest.map(|manifest| manifest.files);
@@ -8488,6 +8507,62 @@ mod tests {
     use crate::metadata::DeletionType;
     use std::sync::Arc;
 
+    #[tokio::test]
+    async fn lookup_index_publication_refusal_names_index_runs() {
+        let temp = tempfile::tempdir().expect("SQLite catalog directory");
+        let catalog = CayenneCatalog::new(format!("sqlite://{}/catalog.db", temp.path().display()))
+            .expect("SQLite catalog");
+        let runs = [IndexRunRecord {
+            table_id: "table".to_owned(),
+            index_key: "OrderValue".to_owned(),
+            run_name: "run".to_owned(),
+            row_count: 1,
+            size_bytes: 1,
+        }];
+        let publication = crate::catalog::CatalogPublication {
+            table_id: "table",
+            snapshot_id: "snapshot",
+            snapshot_sequence: 1,
+            insert_sequence: None,
+            delete_files: &[],
+            insert_pk_bytes: &[],
+            inline_tombstone: None,
+            pending_durable_flips: &[],
+            dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
+            files: &[],
+            full_text_run: None,
+            lookup_runs: &runs,
+        };
+        let manifest = crate::catalog::SnapshotManifest {
+            files: &[],
+            full_text_run: None,
+            lookup_runs: &runs,
+        };
+        let results = [
+            catalog.commit_publications(&[publication]).await,
+            catalog
+                .commit_mem_tier_durable(MemTierDurableCommit {
+                    table_id: "table".to_owned(),
+                    lookup_runs: runs.to_vec(),
+                    ..Default::default()
+                })
+                .await,
+            catalog
+                .commit_overwrite("table", "snapshot", None, &[], Some(manifest), None)
+                .await,
+        ];
+        let messages = results.map(
+            |result| match result.expect_err("SQLite refuses index runs") {
+                CatalogError::InvalidOperationNoSource { message } => message,
+                other => panic!("expected an invalid operation error, got {other:?}"),
+            },
+        );
+        assert_eq!(
+            messages,
+            ["Index run publication requires the object-native catalog"; 3]
+        );
+    }
+
     /// The snapshot `table_id` points at, read inside `tx` the way a compaction
     /// commit reads it.
     async fn current_snapshot_id_in(tx: &dyn MetastoreTransaction, table_id: &str) -> String {
@@ -12022,6 +12097,7 @@ mod tests {
                 crate::catalog::TombstoneClear::Through(i64::MAX),
                 &[],
                 None,
+                None,
             )
             .await;
         let pointer_only = catalog
@@ -12029,6 +12105,7 @@ mod tests {
                 &table_id,
                 &compacted_from,
                 &uuid::Uuid::now_v7().to_string(),
+                None,
                 None,
             )
             .await;
@@ -12150,6 +12227,7 @@ mod tests {
                     relink: &[(id_of(&before, "carried"), carried_link.clone())],
                 },
                 &[],
+                None,
                 None,
             )
             .await

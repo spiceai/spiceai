@@ -153,7 +153,7 @@ async fn race(catalog: Arc<dyn MetadataCatalog>, table_id: &str, entry: Entry) -
                 }
                 let mut task = tokio::spawn(async move {
                     catalog
-                        .set_current_snapshot(&table_id, &first, &second, None)
+                        .set_current_snapshot(&table_id, &first, &second, None, None)
                         .await
                 });
                 let ended = match tokio::time::timeout(WINDOW, &mut task).await {
@@ -416,7 +416,7 @@ async fn replace(
     match rewrite {
         Rewrite::Swap => {
             catalog
-                .set_current_snapshot(table_id, replaced, replacement, read)
+                .set_current_snapshot(table_id, replaced, replacement, read, None)
                 .await
         }
         Rewrite::FencedCompaction => {
@@ -428,6 +428,7 @@ async fn replace(
                     crate::catalog::TombstoneClear::Through(i64::MAX),
                     &[],
                     read,
+                    None,
                 )
                 .await
         }
@@ -1118,6 +1119,7 @@ async fn retire_by_id(metastore: Metastore) -> (Vec<String>, bool) {
             },
             &[],
             None,
+            None,
         )
         .await
         .expect("the compaction commits");
@@ -1161,6 +1163,7 @@ async fn object_native_compaction_refuses_to_relink_a_delete_file() {
                 relink: &[(carried, "elsewhere.vortex".to_string())],
             },
             &[],
+            None,
             None,
         )
         .await;
