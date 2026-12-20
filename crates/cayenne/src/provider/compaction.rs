@@ -653,6 +653,54 @@ impl CompactionPickerConfig {
     }
 }
 
+/// Splits a pass's picked files, `sizes` in pick order, into the merge groups it
+/// encodes side by side: contiguous ranges that together cover every index once.
+///
+/// At most `max_groups` groups, each at least two files (a group of one merges
+/// nothing), and no more groups than give each `min_group_bytes` on average (a
+/// smaller group's output would land in the tier it merged and qualify again).
+/// Group boundaries fall where the running total first reaches each equal share
+/// of the bytes, so groups hold about the same bytes; a cut that would leave the
+/// groups after it fewer than two files each is not made, so there may be fewer
+/// groups. One range covering every file is the pass as a single merge.
+#[must_use]
+pub(crate) fn merge_group_ranges(
+    sizes: &[u64],
+    max_groups: usize,
+    min_group_bytes: u64,
+) -> Vec<std::ops::Range<usize>> {
+    let total: u128 = sizes.iter().map(|size| u128::from(*size)).sum();
+    let by_bytes = if min_group_bytes == 0 {
+        usize::MAX
+    } else {
+        usize::try_from(total / u128::from(min_group_bytes)).unwrap_or(usize::MAX)
+    };
+    let groups = max_groups.min(sizes.len() / 2).min(by_bytes).max(1);
+    if groups == 1 {
+        return vec![0..sizes.len()];
+    }
+    let mut ranges = Vec::with_capacity(groups);
+    let mut start = 0;
+    let mut running: u128 = 0;
+    for (index, size) in sizes.iter().enumerate() {
+        running += u128::from(*size);
+        let cut = ranges.len() + 1;
+        if cut == groups {
+            break;
+        }
+        // The share of the bytes the groups so far should hold, and room for
+        // two files in each group still to come.
+        let share = total * cut as u128 / groups as u128;
+        let files_left = sizes.len() - (index + 1);
+        if index + 1 - start >= 2 && running >= share && files_left >= 2 * (groups - cut) {
+            ranges.push(start..index + 1);
+            start = index + 1;
+        }
+    }
+    ranges.push(start..sizes.len());
+    ranges
+}
+
 /// The shortest pause [`CompactionBackoff`] holds the small-file pass for after
 /// it runs out of memory, before the spread.
 pub(crate) const COMPACTION_FAILURE_BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -3149,5 +3197,76 @@ mod tests {
             "a compactor dropped unpolled with its runtime reads as stopped and tells \
              its runner once"
         );
+    }
+
+    /// The groups a pass splits its pick into tile the pick in order, hold two
+    /// files or more each, and stay within the group cap and the bytes floor.
+    #[test]
+    fn merge_groups_tile_the_pick_within_the_caps() {
+        let cases: &[(&[u64], usize, u64, &[std::ops::Range<usize>])] = &[
+            (&[], 3, 10, &[0..0]),
+            (&[5], 3, 1, &[0..1]),
+            (&[5, 5, 5], 3, 1, &[0..3]),
+            (&[5, 5, 5, 5], 1, 1, &[0..4]),
+            (&[5, 5, 5, 5], 2, 1, &[0..2, 2..4]),
+            (&[5, 5, 5, 5, 5, 5], 3, 1, &[0..2, 2..4, 4..6]),
+            // The bytes floor allows two groups of 15 bytes, not three.
+            (&[5, 5, 5, 5, 5, 5], 3, 15, &[0..3, 3..6]),
+            // A floor above the pick's bytes keeps one merge.
+            (&[5, 5, 5, 5], 4, 100, &[0..4]),
+            // One large file fills the first share; the rest share the second.
+            (&[40, 1, 1, 1, 1, 1], 2, 1, &[0..2, 2..6]),
+            // A floor of zero leaves the group cap and file counts to decide.
+            (&[1, 1, 1, 1, 1], 4, 0, &[0..2, 2..5]),
+        ];
+        for (sizes, max_groups, floor, expected) in cases {
+            assert_eq!(
+                merge_group_ranges(sizes, *max_groups, *floor),
+                expected.to_vec(),
+                "sizes {sizes:?}, at most {max_groups} groups, floor {floor}"
+            );
+        }
+    }
+
+    /// Over seeded random picks, every split tiles the pick exactly once, in
+    /// order, with at least two files a group, at most the cap, and at most as
+    /// many groups as the floor allows.
+    #[test]
+    fn merge_groups_seeded_sweep_keeps_every_file_once() {
+        let seed: u64 = 0x5eed_2026_1220;
+        eprintln!("merge_groups_seeded_sweep_keeps_every_file_once seed {seed:#x}");
+        let mut state = seed;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state >> 33
+        };
+        for _ in 0..20_000 {
+            let len = usize::try_from(next() % 300).expect("small");
+            let sizes: Vec<u64> = (0..len).map(|_| 1 + next() % 8_000_000).collect();
+            let max_groups = usize::try_from(1 + next() % 5).expect("small");
+            let floor = next() % 400_000_000;
+            let ranges = merge_group_ranges(&sizes, max_groups, floor);
+            let mut covered = 0;
+            for range in &ranges {
+                assert_eq!(range.start, covered, "ranges are contiguous: {ranges:?}");
+                covered = range.end;
+            }
+            assert_eq!(covered, sizes.len(), "ranges cover the pick: {ranges:?}");
+            assert!(ranges.len() <= max_groups.max(1), "{ranges:?} over cap {max_groups}");
+            if ranges.len() > 1 {
+                let total: u64 = sizes.iter().sum();
+                assert!(
+                    ranges.iter().all(|range| range.len() >= 2),
+                    "a group of one file: {ranges:?}"
+                );
+                assert!(
+                    u64::try_from(ranges.len()).expect("small") <= total / floor.max(1),
+                    "{} groups of {total} bytes under floor {floor}",
+                    ranges.len()
+                );
+            }
+        }
     }
 }

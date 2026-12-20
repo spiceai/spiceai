@@ -2976,3 +2976,66 @@ async fn subset_compaction_retains_unpicked_compaction_eligible_files() {
         "only the 3 unpicked Mid files stay credited (excluding the 2 settled files and the newly written output)"
     );
 }
+
+/// A pass that splits its pick into merge groups writes each group's merge on its
+/// own writer into the one snapshot it commits: every row the picked files hold,
+/// less the deleted ones, is visible exactly once, now and after a reopen, and the
+/// pass retires the position deletes it applied. Eight files of 50 rows in three
+/// groups write a file per group, where one merge of them writes one file.
+async fn grouped_subset_rewrite_keeps_every_row_once(name: &str, sort_columns: Vec<String>) {
+    let schema = id_value_schema();
+    let ctx = SessionContext::new();
+    let (provider, _temp_dir) = create_cayenne_table_with_config(
+        name,
+        Arc::clone(&schema),
+        VortexConfig {
+            sort_columns,
+            ..one_file_per_append()
+        },
+        Vec::new(),
+        ctx.runtime_env(),
+    )
+    .await;
+    for i in 0..8 {
+        insert_batch(&provider, id_value_rows(&schema, i * 50, 50)).await;
+    }
+    delete_ids(&provider, &ctx, 10, 20).await;
+    delete_ids(&provider, &ctx, 230, 240).await;
+    let listed = list_current(&provider).await;
+    assert_eq!(listed.files.len(), 8, "fixture: one file per append");
+    assert_eq!(position_vectors(&provider), 2, "fixture: two files hold deletes");
+
+    provider.test_merge_groups.store(3, Ordering::Release);
+    assert!(
+        rewrite_subset(&provider, &whole_set(&listed.files), &listed).await,
+        "the grouped pass commits"
+    );
+
+    let expected = live_ids(&[0..10, 20..230, 240..400]);
+    assert_eq!(scan_sorted_ids(&provider).await, expected);
+    assert_eq!(
+        list_current(&provider).await.files.len(),
+        3,
+        "each of the three groups wrote its own file"
+    );
+    assert_eq!(
+        position_vectors(&provider),
+        0,
+        "the pass retired the deletes it applied"
+    );
+    assert_eq!(ids_after_reopen(&provider, name).await, expected);
+}
+
+#[tokio::test]
+async fn a_grouped_pass_keeps_every_row_once() {
+    grouped_subset_rewrite_keeps_every_row_once("grouped_pass_unsorted", Vec::new()).await;
+}
+
+#[tokio::test]
+async fn a_grouped_pass_of_sorted_runs_keeps_every_row_once() {
+    grouped_subset_rewrite_keeps_every_row_once(
+        "grouped_pass_sorted",
+        vec!["value".to_string()],
+    )
+    .await;
+}

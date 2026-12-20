@@ -964,6 +964,10 @@ impl CpuBudget {
                 self.cayenne_compaction_permits(),
             ),
             (
+                "cayenne_compaction_merge_groups",
+                self.cayenne_compaction_merge_groups(),
+            ),
+            (
                 "cayenne_upload_concurrency",
                 self.cayenne_upload_concurrency(),
             ),
@@ -1530,6 +1534,27 @@ impl CpuBudget {
         self.cores
     }
 
+    /// Most merge groups one Cayenne compaction pass encodes side by side: a
+    /// sixth of the cores, from 1 to 4.
+    ///
+    /// A pass's merge and encode run on one writer, at about a core's worth of
+    /// input per second whatever the pass picked, so under sustained ingest the
+    /// writer, not the pick, bounds how fast small files are merged. Each group
+    /// costs roughly what a pass costs today, about four cores at peak, so a
+    /// sixth of the cores leaves most of them to ingest and queries; four
+    /// groups already cover a pick of the most files one merge takes.
+    #[must_use]
+    pub const fn cayenne_compaction_merge_groups(&self) -> usize {
+        let groups = self.cores / 6;
+        if groups < 1 {
+            1
+        } else if groups > 4 {
+            4
+        } else {
+            groups
+        }
+    }
+
     /// Default multipart-upload fan-out for a Cayenne table.
     #[must_use]
     pub const fn cayenne_upload_concurrency(&self) -> usize {
@@ -1781,6 +1806,27 @@ mod tests {
             assert_eq!(
                 smt_budget(cores, cores, cores).cayenne_keeps_small_tables_compacted(),
                 keeps,
+                "{cores} cores"
+            );
+        }
+    }
+
+    #[test]
+    fn cayenne_compaction_merge_groups_are_a_sixth_of_the_cores_from_one_to_four() {
+        for (cores, groups) in [
+            (1, 1),
+            (5, 1),
+            (6, 1),
+            (11, 1),
+            (12, 2),
+            (18, 3),
+            (23, 3),
+            (24, 4),
+            (64, 4),
+        ] {
+            assert_eq!(
+                budget(cores).cayenne_compaction_merge_groups(),
+                groups,
                 "{cores} cores"
             );
         }
@@ -3482,6 +3528,7 @@ mod tests {
             "cayenne_encode_permits",
             "cayenne_write_concurrency_ceiling",
             "cayenne_compaction_permits",
+            "cayenne_compaction_merge_groups",
             "cayenne_upload_concurrency",
             "cayenne_max_concurrent_file_scans",
             "metastore_pool_connections",
