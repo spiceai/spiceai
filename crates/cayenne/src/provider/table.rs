@@ -31223,6 +31223,18 @@ impl CayenneTableProvider {
             return Ok(false);
         }
         let retires_position_deletes = !positions_at_capture.is_empty();
+        // The picked files as the per-file aggregate cache names them: a pass
+        // that removes no row hands their cached states to the file it writes.
+        let picked_for_cache: Vec<(String, u64)> = source_picked
+            .files
+            .iter()
+            .map(|file| {
+                (
+                    file_name_of(file.object_meta.location.as_ref()).to_string(),
+                    file.object_meta.size,
+                )
+            })
+            .collect();
         // A non-flat table reads the picked files through links in a staging
         // directory, so a file-based retention delete that unlinks a source file
         // during the encode cannot pull it out from under the scan. A flat table
@@ -31421,6 +31433,30 @@ impl CayenneTableProvider {
             self.evict_compaction_output_pages(&new_snapshot_id).await;
         }
 
+        // The aggregate states the per-file cache holds for the picked files,
+        // merged into the states of a file holding all their rows. Built here,
+        // before the commit holds writers off, and kept at the flip below only
+        // for a pass whose output is that file. A pass that applied position
+        // deletes dropped rows, and one that ran beside a key deletion may have,
+        // so neither has any: a scan offers the cache under the same two rules.
+        let merged_states = if retires_position_deletes
+            || deletion_snapshot.has_deletions()
+            || picked_for_cache.len() != candidate.paths.len()
+        {
+            None
+        } else {
+            let picked: Vec<(&str, u64)> = picked_for_cache
+                .iter()
+                .map(|(name, size)| (name.as_str(), *size))
+                .collect();
+            Some(
+                self.context
+                    .file_aggregate_cache()
+                    .merged_states(&picked, &state.task_ctx())
+                    .await,
+            )
+        };
+
         #[cfg(test)]
         self.run_test_pre_rewrite_commit_hook().await;
 
@@ -31509,6 +31545,8 @@ impl CayenneTableProvider {
         // tier's bound, when the manifest listed them.
         let mut new_snapshot_files = None;
         let mut new_snapshot_eligible = None;
+        // The new snapshot's files with their sizes, when the manifest listed them.
+        let mut new_snapshot_listed = None;
         let manifest_authored = match self
             .upsert_snapshot_manifest_carrying(
                 &new_snapshot_id,
@@ -31531,6 +31569,7 @@ impl CayenneTableProvider {
                         })
                         .count(),
                 );
+                new_snapshot_listed = Some(listed);
                 true
             }
             // A table in the object-native location scans only its manifest, so
@@ -31714,6 +31753,25 @@ impl CayenneTableProvider {
                     return Ok(false);
                 }
                 return Err(Error::Catalog { source: e });
+            }
+
+            // A pass that built merged states dropped no row, so when it wrote one
+            // file it wrote exactly the picked files' rows into it, and their merged
+            // aggregate states are that file's states. They are kept before the
+            // flip, so no scan lists the file without them.
+            if let Some(states) = merged_states
+                && let Some(listed) = &new_snapshot_listed
+            {
+                let read: std::collections::HashSet<&str> =
+                    read_files.iter().map(|path| file_name_of(path)).collect();
+                let mut written = listed
+                    .iter()
+                    .filter(|(path, _)| !read.contains(file_name_of(path)));
+                if let (Some((path, size)), None) = (written.next(), written.next()) {
+                    self.context
+                        .file_aggregate_cache()
+                        .carry(states, file_name_of(path), *size);
+                }
             }
 
             self.listing_table.store(new_listing_table);

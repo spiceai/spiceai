@@ -52,7 +52,6 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow::array::RecordBatch;
-use arrow_schema::SchemaRef;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Operator, Volatility};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
@@ -91,7 +90,7 @@ use vortex_datafusion::{ScanConcurrency, VortexAccessPlan, VortexSource};
 use vortex_scan::selection::Selection;
 
 use super::file_aggregate_cache::{
-    FileAggregateCache, Fill, Lookup, Part, ShapeKey, Tracked, Unprovable, file_name,
+    FileAggregateCache, Fill, Lookup, Part, Reducer, ShapeKey, Tracked, Unprovable, file_name,
 };
 use super::predicate_cache::is_deterministic;
 use super::runtime_restricted_scan::RuntimeRestrictedScanExec;
@@ -198,11 +197,15 @@ impl Admission {
     }
 
     /// The shape this run's files are cached under when it consults the
-    /// cache, for a plan whose output schema is `schema` (see
+    /// cache, for the partial aggregate `aggregate` (see
     /// [`FileAggregateCache::consult`]).
-    fn consult(&self, schema: &SchemaRef) -> Option<Tracked> {
-        self.cache
-            .consult(&self.shape, schema, &self.ranges, |unprovable| {
+    fn consult(&self, aggregate: &Arc<dyn ExecutionPlan>) -> Option<Tracked> {
+        self.cache.consult(
+            &self.shape,
+            &aggregate.schema(),
+            || Reducer::of(aggregate),
+            &self.ranges,
+            |unprovable| {
                 vortex_scan(&self.scan).is_some_and(|(config, _)| {
                     config
                         .file_groups
@@ -215,7 +218,8 @@ impl Admission {
                             )
                         })
                 })
-            })
+            },
+        )
     }
 }
 
@@ -326,7 +330,7 @@ impl ExecutionPlan for CayenneFileAggregateExec {
             .get_or_init(|| {
                 self.admission
                     .as_ref()
-                    .and_then(|admission| admission.consult(&self.input.schema()))
+                    .and_then(|admission| admission.consult(&self.input))
             })
             .clone()
         else {
