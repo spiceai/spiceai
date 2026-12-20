@@ -208,8 +208,12 @@ async fn pk_less_subset_rewrite_carries_an_append_that_raced_it() {
 }
 
 /// Picks leave out a file whose position deletion vector changed within
-/// `settle_time`, as in production, instead of the test default of none.
+/// `settle_time`, as in production with a periodic compactor running, instead of
+/// the test default of none.
 fn settle_position_deletes_after(provider: &CayenneTableProvider, settle_time: Duration) {
+    provider
+        .test_periodic_trigger
+        .store(true, Ordering::Release);
     *provider.test_position_delete_settle_time.lock() = Some(settle_time);
 }
 
@@ -794,6 +798,66 @@ async fn a_merge_deferred_for_unsettled_deletes_runs_once_they_settle() {
         scan_sorted_ids(&provider).await,
         live_ids(&[5..50, 55..250])
     );
+}
+
+/// A table with no periodic compactor, such as one whose refresh replaces it whole,
+/// runs a pass only when a write asks for one, so a merge deferred until its deletes
+/// settle would wait for the next write. Its passes merge at once instead, as with
+/// every delete settled, and retire the deletes with the files they name.
+#[tokio::test]
+async fn a_table_with_no_periodic_compactor_merges_files_whose_deletes_have_not_settled() {
+    const NAME: &str = "no_periodic_compactor_merges_unsettled";
+    let (provider, _temp_dir) = five_files_two_deleted_from(NAME, four_file_count_trigger()).await;
+    assert!(!provider.has_background_compactor());
+    *provider.test_position_delete_settle_time.lock() = Some(Duration::from_secs(3_600));
+    assert!(
+        run_small_file_pass(&provider).await,
+        "the pass merges without waiting for the deletes to settle"
+    );
+    for _ in 0..4 {
+        if !run_small_file_pass(&provider).await {
+            break;
+        }
+    }
+    assert!(list_current(&provider).await.files.len() < 5);
+    assert_eq!(position_vectors(&provider), 0, "every delete retired");
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        live_ids(&[5..50, 55..250])
+    );
+}
+
+/// The same table with a periodic compactor running, whose ticks would run the
+/// merge once the deletes settle, defers it, from a write clone too. The compactor's
+/// only permit is held, so no tick runs a pass meanwhile.
+#[tokio::test]
+async fn a_table_with_a_periodic_compactor_defers_a_merge_of_files_whose_deletes_have_not_settled()
+{
+    const NAME: &str = "periodic_compactor_defers_unsettled";
+    let (provider, _temp_dir) = five_files_two_deleted_from(
+        NAME,
+        VortexConfig {
+            compaction_background_interval_ms: 10,
+            ..four_file_count_trigger()
+        },
+    )
+    .await;
+    let provider = Arc::new(provider);
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+    let _held = Arc::clone(&semaphore)
+        .try_acquire_owned()
+        .expect("the compactor's only permit");
+    assert!(provider.spawn_background_compaction(Arc::clone(&semaphore)));
+    *provider.test_position_delete_settle_time.lock() = Some(Duration::from_secs(3_600));
+    assert!(
+        !run_small_file_pass(&provider).await,
+        "the pass defers the merge"
+    );
+    assert!(
+        !run_small_file_pass(&provider.clone_for_write()).await,
+        "a write clone's pass defers it too"
+    );
+    assert_eq!(list_current(&provider).await.files.len(), 5);
 }
 
 /// After a reopen every delete is new to the picks, so the first trigger, which counts

@@ -223,7 +223,9 @@ const STAGED_WRITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// deletes from the same oldest files run after run, so a file a delete just named is
 /// the likeliest to be named again during the next encode. Retention checking every
 /// few minutes or more often keeps its files out of the picks; a file it stops
-/// naming is merged, and its deletes retired, once this time has passed.
+/// naming is merged, and its deletes retired, once this time has passed. Only a
+/// table with a periodic compactor holds files back: its ticks run the merge once
+/// they settle ([`CayenneTableProvider::a_periodic_trigger_retries_a_deferral`]).
 const POSITION_DELETE_SETTLE_TIME: Duration = Duration::from_secs(300);
 
 /// How many settle times ([`POSITION_DELETE_SETTLE_TIME`]) a file whose position
@@ -3968,6 +3970,12 @@ pub struct CayenneTableProvider {
     /// unless a test sets it.
     #[cfg(test)]
     test_position_delete_settle_time: Arc<ParkingMutex<Option<Duration>>>,
+    /// Test-only: while set, the small-file picks treat the table as one a periodic
+    /// compactor runs for ([`Self::a_periodic_trigger_retries_a_deferral`]), with none
+    /// spawned: they leave out files whose position deletes have not settled, and can
+    /// defer a merge until they do.
+    #[cfg(test)]
+    test_periodic_trigger: Arc<AtomicBool>,
     /// Test-only seam fired by `load_existing_pk_index` after its fenced capture
     /// and before its scans, so a test can run a checkpoint in the window a keyset
     /// rebuild reads the table after that capture. Consumed on first fire.
@@ -17767,6 +17775,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_position_delete_settle_time: Arc::new(ParkingMutex::new(Some(Duration::ZERO))),
             #[cfg(test)]
+            test_periodic_trigger: Arc::default(),
+            #[cfg(test)]
             test_post_keyset_capture_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_post_inline_publish_hook: Arc::new(ParkingMutex::new(None)),
@@ -20935,6 +20945,8 @@ impl CayenneTableProvider {
             test_fail_deletion_cache_refresh: Arc::clone(&self.test_fail_deletion_cache_refresh),
             #[cfg(test)]
             test_position_delete_settle_time: Arc::clone(&self.test_position_delete_settle_time),
+            #[cfg(test)]
+            test_periodic_trigger: Arc::clone(&self.test_periodic_trigger),
             #[cfg(test)]
             test_post_keyset_capture_hook: Arc::clone(&self.test_post_keyset_capture_hook),
             #[cfg(test)]
@@ -30682,10 +30694,17 @@ impl CayenneTableProvider {
         // A file whose position deletes changed lately is the likeliest to lose the pass
         // to a delete during its encode, so the picker chooses among the other files
         // first. A pass that rewrites the whole snapshot holds writers off from its
-        // listing to its commit, so no delete lands meanwhile. Recorded rather than
-        // propagated bare, as the listing's failure is: a partitioned table's
-        // selection reads its files' keys from the catalog.
+        // listing to its commit, so no delete lands meanwhile. A merge deferred until
+        // the deletes settle runs on a later trigger with no write, which only a
+        // periodic compactor runs, so a table without one merges at once. Recorded
+        // rather than propagated bare, as the listing's failure is: a partitioned
+        // table's selection reads its files' keys from the catalog.
         let unsettled = if self.small_file_pass_rewrites_whole_snapshot() {
+            HashSet::new()
+        } else if !self.a_periodic_trigger_retries_a_deferral() {
+            // Nothing reads the vectors' recorded changes while no periodic compactor
+            // runs, so drop them rather than keep the entries of files merged away.
+            self.position_delete_changes.lock().clear();
             HashSet::new()
         } else {
             self.unsettled_position_deleted_files_now()
@@ -31304,8 +31323,9 @@ impl CayenneTableProvider {
     }
 
     /// Records as changed now the vectors of the files a subset pass picked that a
-    /// delete changed during its encode (`live` against `applied`), so the next picks
-    /// leave those files out until they settle ([`Self::with_position_deleted_files`]),
+    /// delete changed during its encode (`live` against `applied`), so the next picks,
+    /// while a periodic compactor runs, leave those files out until they settle
+    /// ([`Self::with_position_deleted_files`]),
     /// or for [`POSITION_DELETE_MAX_UNSETTLED_SETTLE_TIMES`] settle times again.
     fn note_position_deletes_a_pass_lost_to(
         &self,
@@ -31326,6 +31346,19 @@ impl CayenneTableProvider {
                     .or_insert_with(|| PositionDeleteChange::new(length, now));
             }
         }
+    }
+
+    /// Whether a trigger with no new write lists the table again, as a merge the
+    /// small-file pass defers until position deletes settle needs
+    /// ([`Self::settled_first_merge_set`]): only the periodic compactor runs one. A
+    /// table with none, such as one whose refresh replaces it whole, would keep its
+    /// small files and their deletes until its next write.
+    fn a_periodic_trigger_retries_a_deferral(&self) -> bool {
+        #[cfg(test)]
+        if self.test_periodic_trigger.load(Ordering::Acquire) {
+            return true;
+        }
+        self.periodic_compactor_running()
     }
 
     #[cfg_attr(not(test), expect(clippy::unused_self))]

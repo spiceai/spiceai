@@ -707,6 +707,10 @@ async fn a_keyed_table_without_a_primary_key_carries_an_unsettled_position_delet
         Rows::AppendOnly,
     )
     .await;
+    table
+        .provider
+        .test_periodic_trigger
+        .store(true, Ordering::Release);
     *table.provider.test_position_delete_settle_time.lock() =
         Some(std::time::Duration::from_secs(3_600));
     let first = every_key();
@@ -933,6 +937,10 @@ async fn settled_lone_files_do_not_hold_back_a_merge_of_keys_whose_deletes_have_
         Rows::AppendOnly,
     )
     .await;
+    table
+        .provider
+        .test_periodic_trigger
+        .store(true, Ordering::Release);
     *table.provider.test_position_delete_settle_time.lock() =
         Some(std::time::Duration::from_secs(3_600));
     table.insert_and_settle(&every_key()).await;
@@ -1008,6 +1016,10 @@ async fn a_key_whose_other_file_has_an_unsettled_delete_is_left_whole() {
         Rows::AppendOnly,
     )
     .await;
+    table
+        .provider
+        .test_periodic_trigger
+        .store(true, Ordering::Release);
     *table.provider.test_position_delete_settle_time.lock() =
         Some(std::time::Duration::from_secs(3_600));
     table.insert_and_settle(&every_key()).await;
