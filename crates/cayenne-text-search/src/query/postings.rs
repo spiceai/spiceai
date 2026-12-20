@@ -34,16 +34,17 @@ use super::{
     FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, READ_CONCURRENCY, Result,
     RunObject, Snapshot, invalid_payload, read_ranges,
 };
-use crate::{Input, WORD};
+use crate::read_varint;
 
-pub(super) struct Posting {
-    pub(super) row: u64,
-    pub(super) positions: Range<u64>,
+struct Posting {
+    row: u64,
+    /// Index range of the row's positions in [`FilePostings::positions`].
+    positions: Range<u64>,
 }
 
 impl Posting {
-    pub(super) fn frequency(&self) -> u64 {
-        (self.positions.end - self.positions.start) / WORD
+    fn frequency(&self) -> u64 {
+        self.positions.end - self.positions.start
     }
 }
 
@@ -53,6 +54,8 @@ pub(super) struct FilePostings<'a> {
     deleted: &'a [u64],
     lengths: Range<u64>,
     terms: Vec<Vec<Posting>>,
+    /// Positions of every posting in `terms`, decoded with the postings.
+    positions: Vec<u64>,
     /// Per term, the index in `terms` where the last lookup ended. Lookups mostly come in
     /// ascending row order, so the next one usually starts at or just after it.
     cursors: Vec<std::sync::atomic::AtomicUsize>,
@@ -63,6 +66,14 @@ impl FilePostings<'_> {
         (0..terms)
             .map(|_| std::sync::atomic::AtomicUsize::new(0))
             .collect()
+    }
+
+    /// The positions of `term` in `row`, when the row has the term.
+    fn positions_of(&self, row: u64, term: usize) -> Option<&[u64]> {
+        let posting = self.posting(row, term)?;
+        let start = usize::try_from(posting.positions.start).ok()?;
+        let end = usize::try_from(posting.positions.end).ok()?;
+        self.positions.get(start..end)
     }
 
     fn posting(&self, row: u64, term: usize) -> Option<&Posting> {
@@ -219,12 +230,13 @@ pub(super) async fn read_postings<'a>(
     }
 
     let mut files = BTreeMap::new();
-    for ((run_id, header, file, visible, requested), buffers) in requests.into_iter().zip(fetched) {
+    for ((run_id, _, file, visible, requested), buffers) in requests.into_iter().zip(fetched) {
         let mut postings = (0..plan.terms.len())
             .map(|_| Vec::new())
             .collect::<Vec<_>>();
+        let mut positions = Vec::new();
         for ((term, _), bytes) in requested.into_iter().zip(buffers) {
-            postings[term] = decode_postings(&bytes, visible, &header.positions).await?;
+            postings[term] = decode_postings(&bytes, visible, &mut positions).await?;
         }
         files.insert(
             file.name.to_string(),
@@ -235,46 +247,58 @@ pub(super) async fn read_postings<'a>(
                 lengths: file.row_lengths.clone(),
                 cursors: FilePostings::new_cursors(postings.len()),
                 terms: postings,
+                positions,
             },
         );
     }
     Ok(files)
 }
 
+/// Decode one posting list, appending each live row's positions to `positions`.
 async fn decode_postings(
     bytes: &[u8],
     file: &FileVisibility<'_>,
-    position_section: &Range<u64>,
+    positions: &mut Vec<u64>,
 ) -> Result<Vec<Posting>> {
-    let mut entries = Input(bytes);
+    let mut input = bytes;
     let mut postings = Vec::new();
-    let mut previous = None;
-    let mut next_position = None;
-    while !entries.0.is_empty() {
+    let mut previous: Option<u64> = None;
+    while !input.is_empty() {
         tokio::task::consume_budget().await;
-        let row = entries.word().context(FormatSnafu)?;
-        let freq = entries.word().context(FormatSnafu)?;
-        let start = entries.word().context(FormatSnafu)?;
-        let end = freq
-            .checked_mul(WORD)
-            .and_then(|len| start.checked_add(len))
-            .context(OverflowSnafu)?;
-        if row >= file.row_count
-            || previous.is_some_and(|last| last >= row)
-            || freq == 0
-            || start < position_section.start
-            || end > position_section.end
-            || !(start - position_section.start).is_multiple_of(WORD)
-            || next_position.is_some_and(|next| next != start)
-        {
-            return Err(invalid_payload("invalid row or positions range in posting"));
+        let delta = read_varint(&mut input).context(FormatSnafu)?;
+        let row = match previous {
+            None => delta,
+            Some(_) if delta == 0 => {
+                return Err(invalid_payload("rows out of order in posting"));
+            }
+            Some(last) => last.checked_add(delta).context(OverflowSnafu)?,
+        };
+        let freq = read_varint(&mut input).context(FormatSnafu)?;
+        if row >= file.row_count || freq == 0 || freq > input.len() as u64 {
+            return Err(invalid_payload("invalid row or frequency in posting"));
         }
         previous = Some(row);
-        next_position = Some(end);
-        if file.deleted_rows.binary_search(&row).is_err() {
+        let live = file.deleted_rows.binary_search(&row).is_err();
+        let start = positions.len() as u64;
+        let mut position: Option<u64> = None;
+        for _ in 0..freq {
+            let delta = read_varint(&mut input).context(FormatSnafu)?;
+            let next = match position {
+                None => delta,
+                Some(_) if delta == 0 => {
+                    return Err(invalid_payload("positions out of order"));
+                }
+                Some(last) => last.checked_add(delta).context(OverflowSnafu)?,
+            };
+            position = Some(next);
+            if live {
+                positions.push(next);
+            }
+        }
+        if live {
             postings.push(Posting {
                 row,
-                positions: start..end,
+                positions: start..positions.len() as u64,
             });
         }
     }
@@ -286,10 +310,18 @@ pub(super) fn candidate_rows<'a>(
     plan: &Plan,
 ) -> Box<dyn Iterator<Item = u64> + Send + 'a> {
     if plan.matches_without_terms() {
-        Box::new((0..file.row_count).filter(|row| file.deleted.binary_search(row).is_err()))
-    } else {
-        Box::new(PostingRows::new(&file.terms))
+        return Box::new(
+            (0..file.row_count).filter(|row| file.deleted.binary_search(row).is_err()),
+        );
     }
+    // Every match contains every required term, so the shortest required posting list holds
+    // every match (a superset; candidates are verified). A phrase of a common word walks
+    // only its rarest word's rows.
+    let required = plan.expr.required_terms(plan);
+    if let Some(&shortest) = required.iter().min_by_key(|&&term| file.terms[term].len()) {
+        return Box::new(file.terms[shortest].iter().map(|posting| posting.row));
+    }
+    Box::new(PostingRows::new(&file.terms))
 }
 
 /// Merge the ordered postings for candidate generation without copying every row.

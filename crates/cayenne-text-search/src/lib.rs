@@ -47,9 +47,11 @@ use snafu::{OptionExt, Snafu, ensure};
 
 /// Identifier of the binary encoding specified by this module.
 pub const ENCODING_V1: u64 = 1;
+/// Encoding version 2: each posting list is a varint stream of row deltas, frequencies and
+/// position deltas, with no separate positions section.
+pub const ENCODING_V2: u64 = 2;
 const WORD: u64 = 8;
 const PREFIX_BYTES: u64 = 2 * WORD;
-const LISTING_ENTRY_BYTES: u64 = 3 * WORD;
 const INDEX_DIR: &str = "_fts_index";
 
 /// The column and analyzer that give a run's terms and positions their meaning.
@@ -66,11 +68,11 @@ impl FullTextColumn<'_> {
     pub fn index_key(&self) -> String {
         let mut digest = blake3::Hasher::new();
         digest.update(b"cayenne:full-text-index");
-        digest.update(&ENCODING_V1.to_le_bytes());
+        digest.update(&ENCODING_V2.to_le_bytes());
         digest.update(&(self.name.len() as u64).to_le_bytes());
         digest.update(self.name.as_bytes());
         digest.update(self.analyzer.as_bytes());
-        format!("fts-v1-{}", digest.finalize().to_hex())
+        format!("fts-v2-{}", digest.finalize().to_hex())
     }
 }
 
@@ -317,8 +319,6 @@ impl RunBuilder {
             row_count = add(row_count, file.row_lengths.len() as u64)?;
             header_bytes = add(header_bytes, add(3 * WORD, file.name.len() as u64)?)?;
         }
-        let mut listings_bytes = 0;
-        let mut positions_bytes = 0;
         for (term, lists) in &terms {
             header_bytes = add(
                 header_bytes,
@@ -327,16 +327,33 @@ impl RunBuilder {
                     mul(lists.len() as u64, 3 * WORD)?,
                 )?,
             )?;
-            for list in lists {
-                listings_bytes = add(
-                    listings_bytes,
-                    mul(list.docs.len() as u64, LISTING_ENTRY_BYTES)?,
-                )?;
-                positions_bytes = add(positions_bytes, mul(list.positions.len() as u64, WORD)?)?;
-            }
         }
-        let positions_start = add(header_bytes, listings_bytes)?;
-        let row_lengths_start = add(positions_start, positions_bytes)?;
+        // Each posting list: per row, the row delta (the first row as is), the frequency,
+        // the first position, then position deltas.
+        let mut postings = Vec::new();
+        let mut list_ranges = Vec::new();
+        for list in terms.iter().flat_map(|(_, lists)| lists) {
+            let begin = postings.len();
+            let mut previous_row = None;
+            let mut start = 0;
+            for &(row, end) in &list.docs {
+                write_varint(&mut postings, previous_row.map_or(row, |previous| row - previous));
+                previous_row = Some(row);
+                let positions = &list.positions[start..end];
+                write_varint(&mut postings, positions.len() as u64);
+                let mut previous_position = None;
+                for &position in positions {
+                    write_varint(
+                        &mut postings,
+                        previous_position.map_or(position, |previous| position - previous),
+                    );
+                    previous_position = Some(position);
+                }
+                start = end;
+            }
+            list_ranges.push((begin as u64, (postings.len() - begin) as u64));
+        }
+        let row_lengths_start = add(header_bytes, postings.len() as u64)?;
         let size_bytes = add(row_lengths_start, mul(row_count, WORD)?)?;
         let capacity = usize::try_from(size_bytes)
             .ok()
@@ -346,7 +363,7 @@ impl RunBuilder {
             .try_reserve_exact(capacity)
             .ok()
             .context(SizeOverflowSnafu)?;
-        write_word(&mut bytes, ENCODING_V1);
+        write_word(&mut bytes, ENCODING_V2);
         write_word(&mut bytes, header_bytes);
         write_word(&mut bytes, self.files.len() as u64);
         let mut row_lengths_offset = row_lengths_start;
@@ -358,35 +375,21 @@ impl RunBuilder {
             row_lengths_offset += file.row_lengths.len() as u64 * WORD;
         }
         write_word(&mut bytes, terms.len() as u64);
-        let mut listing_offset = header_bytes;
+        let mut ranges = list_ranges.iter();
         for (term, lists) in &terms {
             write_str(&mut bytes, term);
             write_word(&mut bytes, lists.len() as u64);
             for list in lists {
-                let list_len = list.docs.len() as u64 * LISTING_ENTRY_BYTES;
+                let &(offset, len) = ranges.next().context(InvalidRunSnafu {
+                    reason: "missing posting list range",
+                })?;
                 write_word(&mut bytes, file_id[list.file]);
-                write_word(&mut bytes, listing_offset);
-                write_word(&mut bytes, list_len);
-                listing_offset += list_len;
+                write_word(&mut bytes, header_bytes + offset);
+                write_word(&mut bytes, len);
             }
         }
-        let mut positions_offset = positions_start;
-        for list in terms.iter().flat_map(|(_, lists)| lists) {
-            let mut start = 0;
-            for &(row, end) in &list.docs {
-                let count = (end - start) as u64;
-                write_word(&mut bytes, row);
-                write_word(&mut bytes, count);
-                write_word(&mut bytes, positions_offset);
-                positions_offset += count * WORD;
-                start = end;
-            }
-        }
-        for list in terms.iter().flat_map(|(_, lists)| lists) {
-            for &position in &list.positions {
-                write_word(&mut bytes, position);
-            }
-        }
+        bytes.extend_from_slice(&postings);
+        drop(postings);
         for &index in &order {
             for &length in &self.files[index].row_lengths {
                 write_word(&mut bytes, length);
@@ -395,6 +398,36 @@ impl RunBuilder {
         debug_assert_eq!(bytes.len(), capacity);
         Ok(EncodedRun { bytes, row_count })
     }
+}
+
+fn write_varint(bytes: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        bytes.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    bytes.push(value as u8);
+}
+
+/// Read one LEB128 varint from the front of `bytes`.
+///
+/// # Errors
+/// Returns an error for a truncated or over-long varint.
+pub fn read_varint(bytes: &mut &[u8]) -> Result<u64> {
+    let mut value = 0_u64;
+    for shift in (0..64).step_by(7) {
+        let (&byte, rest) = bytes.split_first().context(InvalidRunSnafu {
+            reason: "truncated varint",
+        })?;
+        *bytes = rest;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    InvalidRunSnafu {
+        reason: "varint too long",
+    }
+    .fail()
 }
 
 fn add(left: u64, right: u64) -> Result<u64> {
@@ -438,7 +471,8 @@ pub struct FileEntry<'a> {
 pub struct PostingList {
     /// Index into the header's file array.
     pub file_id: u64,
-    /// Byte range of the listing. Each entry is three u64 words.
+    /// Byte range of the listing: a varint stream of, per row, the row delta, the
+    /// frequency, and the positions as deltas.
     pub bytes: Range<u64>,
 }
 
@@ -456,8 +490,8 @@ pub struct Header<'a> {
     pub files: Vec<FileEntry<'a>>,
     /// Terms in UTF-8 byte order.
     pub terms: Vec<TermEntry<'a>>,
-    /// Byte range of the entire positions section.
-    pub positions: Range<u64>,
+    /// Byte range of the entire postings section.
+    pub postings: Range<u64>,
 }
 
 impl<'a> Header<'a> {
@@ -470,7 +504,7 @@ impl<'a> Header<'a> {
         let mut input = Input(prefix);
         let encoding = input.word()?;
         ensure!(
-            encoding == ENCODING_V1,
+            encoding == ENCODING_V2,
             UnsupportedEncodingSnafu { encoding }
         );
         let header_bytes = input.word()?;
@@ -564,8 +598,7 @@ impl<'a> Header<'a> {
                     listings.last().is_none_or(|list| list.file_id < file_id)
                         && start == listings_end
                         && len > 0
-                        && len.is_multiple_of(LISTING_ENTRY_BYTES)
-                        && len / LISTING_ENTRY_BYTES <= file.row_count,
+                        && file.row_count > 0,
                     InvalidRunSnafu {
                         reason: "invalid posting list"
                     }
@@ -578,24 +611,16 @@ impl<'a> Header<'a> {
             }
             terms.push(TermEntry { term, listings });
         }
-        let positions_bytes = positions_end
-            .checked_sub(listings_end)
-            .context(InvalidRunSnafu {
-                reason: "listings overlap row lengths",
-            })?;
         ensure!(
-            input.0.is_empty()
-                && positions_bytes.is_multiple_of(WORD)
-                && (positions_bytes == 0) == terms.is_empty()
-                && positions_bytes / WORD >= (listings_end - header_bytes) / LISTING_ENTRY_BYTES,
+            input.0.is_empty() && listings_end == positions_end,
             InvalidRunSnafu {
-                reason: "invalid header or positions size"
+                reason: "invalid header or postings size"
             }
         );
         Ok(Self {
             files,
             terms,
-            positions: listings_end..positions_end,
+            postings: header_bytes..listings_end,
         })
     }
 }

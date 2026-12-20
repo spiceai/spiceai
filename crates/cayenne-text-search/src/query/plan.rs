@@ -96,6 +96,50 @@ impl Expr {
         }
     }
 
+    /// Term ids that every matching row contains (not necessarily all of them).
+    pub(super) fn required_terms(&self, plan: &Plan) -> BTreeSet<usize> {
+        match self {
+            Self::Leaf(Leaf::Term(term)) => BTreeSet::from([*term]),
+            Self::Leaf(Leaf::Phrase(id)) => plan.phrases[*id]
+                .terms
+                .iter()
+                .map(|&(term, _)| term)
+                .collect(),
+            Self::Leaf(Leaf::PrefixPhrase(id)) => plan.prefix_phrases[*id]
+                .terms
+                .iter()
+                .map(|&(term, _)| term)
+                .collect(),
+            Self::Leaf(Leaf::All | Leaf::Expansion(_)) => BTreeSet::new(),
+            Self::Boost(child, _) => child.required_terms(plan),
+            Self::Clause(children) => {
+                let musts: Vec<_> = children
+                    .iter()
+                    .filter(|(occur, _)| *occur == Occur::Must)
+                    .collect();
+                if !musts.is_empty() {
+                    // Every Must child matches: each one's required terms are required.
+                    return musts
+                        .iter()
+                        .flat_map(|(_, expr)| expr.required_terms(plan))
+                        .collect();
+                }
+                // Without a Must child, at least one Should child matches: only terms that
+                // every Should child requires are required.
+                let mut shoulds = children
+                    .iter()
+                    .filter(|(occur, _)| *occur == Occur::Should)
+                    .map(|(_, expr)| expr.required_terms(plan));
+                let Some(first) = shoulds.next() else {
+                    return BTreeSet::new();
+                };
+                shoulds.fold(first, |common, terms| {
+                    common.intersection(&terms).copied().collect()
+                })
+            }
+        }
+    }
+
     /// Score the positive children that match in their entirety.
     pub(super) fn score(
         &self,

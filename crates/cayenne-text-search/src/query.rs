@@ -252,7 +252,7 @@ pub async fn search(
             if batch.is_empty() {
                 break;
             }
-            let hits = find_candidates(store, path, file, &plan, &batch).await?;
+            let hits = find_candidates(file, &plan, &batch).await?;
             let ranges = row_length_ranges(file.lengths.start, hits.iter().map(|hit| hit.row));
             let buffers = read_ranges(store, path, &ranges).await?;
             let lengths = buffers

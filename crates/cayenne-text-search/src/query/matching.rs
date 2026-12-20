@@ -22,7 +22,9 @@ use tantivy::tokenizer::TextAnalyzer;
 
 use super::candidates::find_candidates;
 use super::postings::{candidate_rows, read_postings};
-use super::{Result, RunObject, SearchRequest, Snapshot, count_live_rows, plan};
+use super::{
+    Error, READ_CONCURRENCY, Result, RunObject, SearchRequest, Snapshot, count_live_rows, plan,
+};
 
 /// A row that matches a query: its table-relative file and physical row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,23 +68,34 @@ pub async fn matches(
     }
     count_live_rows(snapshot)?;
     let files = read_postings(store, runs, snapshot, &mut plan, request.header_cache).await?;
+    let plan = &plan;
+    let files: Vec<_> = files.iter().collect();
     let mut matched = Vec::new();
-    for (name, file) in &files {
-        let path = &runs[file.run_id].path;
-        let mut rows = candidate_rows(file, &plan);
-        loop {
-            let batch = rows.by_ref().take(MATCH_BATCH_SIZE).collect::<Vec<_>>();
-            if batch.is_empty() {
-                break;
-            }
-            for hit in find_candidates(store, path, file, &plan, &batch).await? {
-                matched.push(MatchedRow {
-                    file: name.clone(),
-                    row: hit.row,
-                });
-                if matched.len() == request.limit {
-                    return Ok(matched);
+    // Files are independent: match READ_CONCURRENCY of them at a time, so their position
+    // reads overlap. Results stay in file order.
+    for chunk in files.chunks(READ_CONCURRENCY) {
+        let per_file = chunk.iter().map(|(name, file)| async move {
+            let mut rows = candidate_rows(file, plan);
+            let mut matched = Vec::new();
+            loop {
+                let batch = rows.by_ref().take(MATCH_BATCH_SIZE).collect::<Vec<_>>();
+                if batch.is_empty() {
+                    break;
                 }
+                for hit in find_candidates(file, plan, &batch).await? {
+                    matched.push(MatchedRow {
+                        file: (*name).clone(),
+                        row: hit.row,
+                    });
+                }
+            }
+            Ok::<_, Error>(matched)
+        });
+        for rows in futures::future::try_join_all(per_file).await? {
+            matched.extend(rows);
+            if matched.len() >= request.limit {
+                matched.truncate(request.limit);
+                return Ok(matched);
             }
         }
     }

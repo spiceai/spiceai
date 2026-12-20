@@ -64,8 +64,6 @@ pub struct RunIndex {
     files: Vec<RunFile>,
     /// Terms in UTF-8 byte order.
     terms: Vec<RunTerm>,
-    /// Byte range of the entire positions section.
-    positions: Range<u64>,
     /// Size of the encoded header.
     encoded_bytes: usize,
 }
@@ -102,7 +100,6 @@ impl RunIndex {
                     listings: entry.listings,
                 })
                 .collect(),
-            positions: header.positions,
             encoded_bytes: bytes.len(),
         })
     }

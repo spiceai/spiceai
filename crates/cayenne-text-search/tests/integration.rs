@@ -83,19 +83,9 @@ async fn analyzed_run_can_be_read_by_object_store_range() {
         .get_range(&path, list.bytes.clone())
         .await
         .expect("read posting");
-    assert_eq!(
-        &listing[..16],
-        &[0_u64.to_le_bytes(), 2_u64.to_le_bytes()].concat()
-    );
-    assert_eq!(&listing[16..], &header.positions.start.to_le_bytes());
-    let positions = store
-        .get_range(&path, header.positions)
-        .await
-        .expect("read positions");
-    assert_eq!(
-        positions.as_ref(),
-        &[0_u64.to_le_bytes(), 1_u64.to_le_bytes()].concat()
-    );
+    // Row 0, two positions: 0, then 1 (a delta of 1).
+    assert_eq!(listing.as_ref(), &[0, 2, 0, 1]);
+    assert_eq!(header.postings.end, header.files[0].row_lengths.start);
     let lengths = store
         .get_range(&path, header.files[0].row_lengths.clone())
         .await

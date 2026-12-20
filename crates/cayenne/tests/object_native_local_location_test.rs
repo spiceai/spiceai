@@ -882,19 +882,10 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
         vec!["blue", "red"],
     );
     let posting = &header.terms[1].listings[0];
-    let offset = posting.bytes.start;
-    let positions = word(offset + 16);
-    assert_eq!(
-        (
-            posting.file_id,
-            posting.bytes.end - offset,
-            word(offset),
-            word(offset + 8),
-            word(positions),
-            word(positions + 8)
-        ),
-        (0, 24, 0, 2, 0, 2)
-    );
+    let listing = usize::try_from(posting.bytes.start).expect("test offset")
+        ..usize::try_from(posting.bytes.end).expect("test offset");
+    // Varints: row 0, frequency 2, position 0, then a delta of 2.
+    assert_eq!((posting.file_id, &bytes[listing]), (0, &[0_u8, 2, 0, 2][..]));
 
     store.fail_while(Op::Create, |path: &Path| {
         path.as_ref().contains("/_fts_index/")

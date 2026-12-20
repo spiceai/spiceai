@@ -21,30 +21,33 @@ const BODY: FullTextColumn<'_> = FullTextColumn {
     analyzer: "test-analyzer-v1",
 };
 
-// Independent v1 fixture for three rows: [NULL, "fox red xx fox"] in a.vortex,
+// Independent v2 fixture for three rows: [NULL, "fox red xx fox"] in a.vortex,
 // and ["red"] in b.vortex. The analyzer drops "xx" and preserves its position.
+// Each posting list is varints: row delta, frequency, first position, position deltas.
 fn fixture() -> Vec<u8> {
     let words =
         |values: &[u64]| -> Vec<u8> { values.iter().flat_map(|word| word.to_le_bytes()).collect() };
     [
-        &words(&[1, 206, 2, 8])[..],
+        &words(&[2, 206, 2, 8])[..],
         b"a.vortex",
-        &words(&[2, 310, 8]),
+        &words(&[2, 216, 8]),
         b"b.vortex",
-        &words(&[1, 326, 2, 3]),
+        &words(&[1, 232, 2, 3]),
         b"fox",
-        &words(&[1, 0, 206, 24, 3]),
+        &words(&[1, 0, 206, 4, 3]),
         b"red",
-        &words(&[2, 0, 230, 24, 1, 254, 24]),
-        &words(&[1, 2, 278, 1, 1, 294, 0, 1, 302]),
-        &words(&[0, 3, 1, 0]),
+        &words(&[2, 0, 210, 3, 1, 213, 3]),
+        // fox in a: row 1, 2 positions: 0, 3.
+        &[1, 2, 0, 3],
+        // red in a: row 1, 1 position: 1. red in b: row 0, 1 position: 0.
+        &[1, 1, 1, 0, 1, 0],
         &words(&[0, 14, 3]),
     ]
     .concat()
 }
 
 #[test]
-fn encoding_matches_v1_fixture() {
+fn encoding_matches_v2_fixture() {
     let file_a = IndexedFile {
         name: "a.vortex",
         rows: &[
@@ -85,13 +88,13 @@ fn encoding_matches_v1_fixture() {
     let expected = fixture();
     assert_eq!(run.bytes, expected);
     assert_eq!(run.row_count, 3);
-    assert_eq!(run.bytes.len() as u64, 334);
+    assert_eq!(run.bytes.len() as u64, 240);
     let digest = blake3::hash(&expected).to_hex();
     assert_eq!(run.run_name(), format!("{digest}.fts"));
     let key = BODY.index_key();
     let key_bytes =
-        b"cayenne:full-text-index\x01\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0bodytest-analyzer-v1";
-    assert_eq!(key, format!("fts-v1-{}", blake3::hash(key_bytes).to_hex()));
+        b"cayenne:full-text-index\x02\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0bodytest-analyzer-v1";
+    assert_eq!(key, format!("fts-v2-{}", blake3::hash(key_bytes).to_hex()));
     assert_eq!(
         object_path(&Path::from("root/table-id"), &key, &run.run_name()).as_ref(),
         format!("root/table-id/_fts_index/{key}/{digest}.fts")
@@ -117,15 +120,15 @@ fn encoding_matches_v1_fixture() {
 #[test]
 fn header_decodes_from_an_object_store_prefix() {
     let bytes = fixture();
-    assert_eq!(Header::byte_len(&bytes[..16], 334), Ok(206));
-    let header = Header::decode(&bytes[..206], 334).expect("decode header only");
+    assert_eq!(Header::byte_len(&bytes[..16], 240), Ok(206));
+    let header = Header::decode(&bytes[..206], 240).expect("decode header only");
     assert_eq!(
         header
             .files
             .iter()
             .map(|file| (file.name, file.row_count, file.row_lengths.clone()))
             .collect::<Vec<_>>(),
-        [("a.vortex", 2, 310..326), ("b.vortex", 1, 326..334)]
+        [("a.vortex", 2, 216..232), ("b.vortex", 1, 232..240)]
     );
     assert_eq!(
         header
@@ -142,32 +145,32 @@ fn header_decodes_from_an_object_store_prefix() {
             .flat_map(|entry| &entry.listings)
             .map(|list| (list.file_id, list.bytes.clone()))
             .collect::<Vec<_>>(),
-        [(0, 206..230), (0, 230..254), (1, 254..278)]
+        [(0, 206..210), (0, 210..213), (1, 213..216)]
     );
-    assert_eq!(header.positions, 278..310);
+    assert_eq!(header.postings, 206..216);
 }
 
 #[test]
 fn malformed_headers_fail_before_requesting_body_ranges() {
     let mut bytes = fixture();
     assert_eq!(
-        Header::decode(&bytes[..205], 334).err(),
+        Header::decode(&bytes[..205], 240).err(),
         Some(Error::InvalidRun {
             reason: "truncated header"
         })
     );
-    bytes[0] = 2;
-    assert_eq!(
-        Header::decode(&bytes, 334).err(),
-        Some(Error::UnsupportedEncoding { encoding: 2 })
-    );
     bytes[0] = 1;
+    assert_eq!(
+        Header::decode(&bytes, 240).err(),
+        Some(Error::UnsupportedEncoding { encoding: 1 })
+    );
+    bytes[0] = 2;
     bytes[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
-    assert_eq!(Header::decode(&bytes, 334).err(), Some(Error::SizeOverflow));
+    assert_eq!(Header::decode(&bytes, 240).err(), Some(Error::SizeOverflow));
     bytes[40..48].copy_from_slice(&2_u64.to_le_bytes());
     bytes[123..131].copy_from_slice(&205_u64.to_le_bytes());
     assert_eq!(
-        Header::decode(&bytes, 334).err(),
+        Header::decode(&bytes, 240).err(),
         Some(Error::InvalidRun {
             reason: "invalid posting list"
         })
@@ -192,7 +195,7 @@ fn file_without_tokens_still_has_one_length_per_row() {
     .expect("encode file with no tokens");
     let header = Header::decode(&run.bytes, run.bytes.len() as u64).expect("decode header");
     assert_eq!(header.terms.len(), 0);
-    assert_eq!(header.positions, 64..64);
+    assert_eq!(header.postings, 64..64);
     assert_eq!(header.files[0].row_lengths, 64..80);
     assert_eq!(
         &run.bytes[64..80],
