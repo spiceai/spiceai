@@ -210,7 +210,7 @@ impl FilePostings {
 
 /// One live file's postings to read: its run, visibility, row lengths, and the byte range
 /// of each plan term's posting list in the run.
-struct FileRead {
+pub(super) struct FileRead {
     run_id: usize,
     name: Arc<str>,
     row_count: u64,
@@ -390,7 +390,7 @@ pub(super) async fn plan_reads(
 pub(super) async fn load_file<T: Send + 'static>(
     store: &dyn ObjectStore,
     path: &Path,
-    read: FileRead,
+    read: Arc<FileRead>,
     shape: Arc<DecodeShape>,
     then: impl FnOnce(FilePostings) -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -424,7 +424,7 @@ pub(super) async fn read_postings(
             let name = read.name.to_string();
             let shape = Arc::clone(&shape);
             async move {
-                let file = load_file(store, path, read, shape, Ok).await?;
+                let file = load_file(store, path, Arc::new(read), shape, Ok).await?;
                 Ok::<_, Error>((name, file))
             }
         })
@@ -436,7 +436,11 @@ pub(super) async fn read_postings(
 }
 
 /// Decode the posting lists `buffers` (one per `read.requested` entry) of one file.
-fn decode_file(read: FileRead, buffers: &[Bytes], shape: &DecodeShape) -> Result<FilePostings> {
+fn decode_file(
+    read: Arc<FileRead>,
+    buffers: &[Bytes],
+    shape: &DecodeShape,
+) -> Result<FilePostings> {
     let mut postings = (0..shape.terms).map(|_| Vec::new()).collect::<Vec<_>>();
     let mut positions = Vec::new();
     for ((term, _), bytes) in read.requested.iter().zip(buffers) {
@@ -456,8 +460,8 @@ fn decode_file(read: FileRead, buffers: &[Bytes], shape: &DecodeShape) -> Result
     Ok(FilePostings {
         run_id: read.run_id,
         row_count: read.row_count,
-        deleted: read.deleted,
-        lengths: read.lengths,
+        deleted: Arc::clone(&read.deleted),
+        lengths: read.lengths.clone(),
         cursors: FilePostings::new_cursors(postings.len()),
         expansions,
         terms: postings,

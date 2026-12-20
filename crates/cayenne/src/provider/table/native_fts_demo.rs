@@ -24,7 +24,8 @@ use arrow::array::{ArrayRef, AsArray, Float64Array, RecordBatch, RecordBatchOpti
 use arrow::datatypes::{DataType, Field, Fields, Int64Type, Schema, SchemaRef};
 use async_trait::async_trait;
 use cayenne_text_search::query::{
-    FileMatches, FileVisibility, HeaderCache, RunObject, SearchRequest, Snapshot, matches, search,
+    FileMatches, FileVisibility, HeaderCache, MatchPlan, RunObject, SearchRequest, Snapshot,
+    plan_matches, search,
 };
 use cayenne_text_search::{Header, RunHeader, object_path};
 use datafusion::catalog::{Session, TableProvider};
@@ -34,7 +35,18 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::config::ConfigOptions;
+use datafusion::execution::TaskContext;
+use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation,
+};
+use datafusion::physical_plan::stream::RecordBatchReceiverStream;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
+};
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
@@ -208,6 +220,15 @@ struct DataFiles {
     url: ObjectStoreUrl,
 }
 
+/// What a native text query reads, from one scan view.
+struct Prepared {
+    data: DataFiles,
+    live: BTreeMap<String, LiveFile>,
+    runs: Vec<RunObject>,
+    /// Pins the files of `live` until it is dropped.
+    view: Arc<super::ScanView>,
+}
+
 impl NativeTextQuery {
     /// The files a scan of the table reads now, by the name the index runs and
     /// the manifest give them, with the rows of each that a scan hides.
@@ -299,13 +320,9 @@ impl NativeTextQuery {
         Ok((live, manifest.runs))
     }
 
-    async fn batches(
-        &self,
-        state: &dyn Session,
-        projection: Option<&Vec<usize>>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> Result<Vec<RecordBatch>> {
+    /// The table's live data files and this query's index runs, from a scan view that pins
+    /// the files until it is dropped.
+    async fn prepare(&self, state: &dyn Session) -> Result<Prepared> {
         let table = &self.table;
         let catalog = table
             .catalog()
@@ -320,20 +337,43 @@ impl NativeTextQuery {
             store: Arc::clone(store),
             url: ObjectStoreUrl::parse(config.url.as_str())?,
         };
-        // The view pins the files it captured until it is dropped, after the
-        // hits are read back.
         let (reuse, confirm_head) = table.prepare_scan(state, &[]).await?;
         let view = table.scan_view_confirming_head(reuse, confirm_head).await?;
         let (live, runs) = self.live_files(&view, catalog, store).await?;
-        let live = match self.query {
-            LocalTextQuery::Match => self.prune_files(state, live, filters),
-            LocalTextQuery::Search { .. } => live,
-        };
         let root = table
             .data_files_prefix(&view.raw.current_snapshot_id)
             .map_err(external)?
             .ok_or_else(|| invalid("Native text search needs object-native file storage"))?;
+        let runs = runs
+            .into_iter()
+            .filter(|run| run.index_key == self.index_key)
+            .map(|run| RunObject {
+                path: object_path(&root, &run.index_key, &run.run_name),
+                size_bytes: run.size_bytes,
+            })
+            .collect();
+        Ok(Prepared {
+            data,
+            live,
+            runs,
+            view,
+        })
+    }
 
+    /// `text_search`: the best hits, read back, in score order.
+    async fn search_batches(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+    ) -> Result<Vec<RecordBatch>> {
+        let table = &self.table;
+        let Prepared {
+            data,
+            live,
+            runs,
+            view,
+        } = self.prepare(state).await?;
+        let store = &data.store;
         let visibility = live
             .iter()
             .map(|(name, file)| {
@@ -346,14 +386,6 @@ impl NativeTextQuery {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        let runs: Vec<_> = runs
-            .into_iter()
-            .filter(|run| run.index_key == self.index_key)
-            .map(|run| RunObject {
-                path: object_path(&root, &run.index_key, &run.run_name),
-                size_bytes: run.size_bytes,
-            })
-            .collect();
         let batches = match self.query {
             LocalTextQuery::Search { .. } => {
                 let total_field_bytes = live_field_bytes(store.as_ref(), &runs, &visibility).await?;
@@ -385,42 +417,97 @@ impl NativeTextQuery {
                 self.hydrate(&data, &live, &hits, projection).await?
             }
             LocalTextQuery::Match => {
-                // Matching needs no field lengths: they only feed BM25.
-                let mut request = self.query.request(&self.text, &self.column);
-                request.with_header_cache(&RUN_HEADERS);
-                let files = matches(
-                    store.as_ref(),
-                    &runs,
-                    &Snapshot {
-                        files: &visibility,
-                        total_field_bytes: 0,
-                    },
-                    &mut demo_analyzer(),
-                    &request,
-                )
-                .await
-                .map_err(external)?;
-                tracing::debug!(
-                    target: "cayenne::native_fts",
-                    dataset = table.table_name(),
-                    runs = runs.len(),
-                    hits = files.iter().map(|file| file.rows.len()).sum::<usize>(),
-                    "Executed native Cayenne full-text match"
-                );
-                // Unordered and unscored: rows that fail a filter can go before any other
-                // column is read, and once `limit` rows pass, the rest need not be read. The
-                // filters are applied again above this scan.
-                let mut files = self
-                    .filter_matches(state, &data, &live, files, filters, limit)
-                    .await?;
-                if let Some(limit) = limit {
-                    truncate_matches(&mut files, limit);
-                }
-                self.hydrate_matches(&data, &live, files, projection).await?
+                return Err(invalid("Native text match runs as NativeMatchExec"));
             }
         };
         drop(view);
         Ok(batches)
+    }
+
+    /// `text_match` as a lazy plan over the files that `filters` do not rule out by their
+    /// statistics.
+    async fn match_exec(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let Prepared {
+            data,
+            live,
+            runs,
+            view,
+        } = self.prepare(state).await?;
+        let live = self.prune_files(state, live, filters);
+        let table_schema = self.table.table_schema();
+        let predicate = match datafusion::logical_expr::utils::conjunction(
+            datafusion::logical_expr::expr_rewriter::unnormalize_cols(filters.iter().cloned()),
+        ) {
+            Some(expr) => {
+                let df_schema =
+                    datafusion::common::DFSchema::try_from(table_schema.as_ref().clone())?;
+                Some(state.create_physical_expr(expr, &df_schema)?)
+            }
+            None => None,
+        };
+        let schema = match projection {
+            Some(projection) => Arc::new(self.schema.project(projection)?),
+            None => self.schema(),
+        };
+        let visibility = live
+            .iter()
+            .map(|(name, file)| {
+                (
+                    name.clone(),
+                    FileVisibility {
+                        row_count: file.row_count,
+                        deleted_rows: &file.deleted,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut request = self.query.request(&self.text, &self.column);
+        request.with_header_cache(&RUN_HEADERS);
+        let plan = plan_matches(
+            data.store.as_ref(),
+            &runs,
+            &Snapshot {
+                files: &visibility,
+                total_field_bytes: 0,
+            },
+            &mut demo_analyzer(),
+            &request,
+        )
+        .await
+        .map_err(external)?;
+        drop(visibility);
+        let files: Vec<String> = plan.files().map(str::to_owned).collect();
+        let count = state
+            .config()
+            .target_partitions()
+            .clamp(1, files.len().max(1));
+        let mut partitions = vec![std::collections::HashSet::new(); count];
+        for (index, name) in files.into_iter().enumerate() {
+            partitions[index % count].insert(name);
+        }
+        let inputs = MatchInputs {
+            text: self.text.clone(),
+            plan,
+            data,
+            table_schema,
+            live,
+            runs,
+            _view: view,
+            predicate,
+            partitions,
+            limit,
+        };
+        Ok(Arc::new(NativeMatchExec::new(
+            Arc::new(inputs),
+            schema,
+            Vec::new(),
+        )))
     }
 
     /// `live` without the files whose statistics prove that no row passes `filters`. Such a
@@ -469,150 +556,6 @@ impl NativeTextQuery {
             live.remove(&name);
         }
         live
-    }
-
-    /// The matched rows that pass `filters`, evaluated on only the columns the filters name,
-    /// read for the matched rows. With a `limit`, stops reading files once at least `limit`
-    /// rows pass. `filters` are the ones [`Self::supports_filters_pushdown`] reported `Exact`,
-    /// so a filter that cannot be evaluated here is an error.
-    async fn filter_matches(
-        &self,
-        state: &dyn Session,
-        data: &DataFiles,
-        live: &BTreeMap<String, LiveFile>,
-        files: Vec<FileMatches>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> Result<Vec<FileMatches>> {
-        let Some(predicate) = datafusion::logical_expr::utils::conjunction(
-            datafusion::logical_expr::expr_rewriter::unnormalize_cols(filters.iter().cloned()),
-        ) else {
-            return Ok(files);
-        };
-        if files.is_empty() {
-            return Ok(files);
-        }
-        let table_schema = self.table.table_schema();
-        let mut fields = Vec::new();
-        for column in predicate.column_refs() {
-            fields.push(Arc::new(
-                table_schema.field_with_name(&column.name)?.clone(),
-            ));
-        }
-        fields.sort_by(|a, b| a.name().cmp(b.name()));
-        fields.dedup_by(|a, b| a.name() == b.name());
-        let fields = Fields::from(fields);
-        let filter_schema = Arc::new(Schema::new(fields.clone()));
-        let df_schema = datafusion::common::DFSchema::try_from(filter_schema.as_ref().clone())?;
-        let physical = state.create_physical_expr(predicate, &df_schema)?;
-
-        // One read per file, of the filter columns only, each on its own task.
-        let mut reads = Vec::with_capacity(files.len());
-        for file in files {
-            let object = live_object(live, &file.file)?;
-            let data = data.clone();
-            let fields = fields.clone();
-            let schema = Arc::clone(&filter_schema);
-            let physical = Arc::clone(&physical);
-            // Lazy: the task is spawned when the stream below first polls it.
-            reads.push(spawn_aborting(async move {
-                let batches = read_file_rows(&data, &object, &fields, &file.rows).await?;
-                let batch = arrow::compute::concat_batches(&schema, &batches)?;
-                if batch.num_rows() != file.rows.len() {
-                    return Err(invalid("Native text hit points outside its Vortex file"));
-                }
-                let mask = physical.evaluate(&batch)?.into_array(batch.num_rows())?;
-                let mask = mask
-                    .as_boolean_opt()
-                    .ok_or_else(|| invalid("Native text filter is not a boolean"))?;
-                let rows = file
-                    .rows
-                    .iter()
-                    .zip(mask.iter())
-                    .filter(|(_, keep)| keep.unwrap_or(false))
-                    .map(|(&row, _)| row)
-                    .collect();
-                Ok::<_, DataFusionError>(FileMatches {
-                    file: file.file,
-                    rows,
-                })
-            }));
-        }
-        let mut files = futures::stream::iter(reads).buffered(HYDRATE_CONCURRENCY);
-        let mut kept = Vec::new();
-        let mut total = 0_usize;
-        while let Some(file) = files.try_next().await? {
-            if file.rows.is_empty() {
-                continue;
-            }
-            total += file.rows.len();
-            kept.push(file);
-            if limit.is_some_and(|limit| total >= limit) {
-                break;
-            }
-        }
-        Ok(kept)
-    }
-
-    /// The output rows for `files`, in file and row order, with `projection` of
-    /// [`Self::schema`]. Reads only the projected columns, and only the matched rows, of each
-    /// file; reads no data file when no column is projected.
-    async fn hydrate_matches(
-        &self,
-        data: &DataFiles,
-        live: &BTreeMap<String, LiveFile>,
-        files: Vec<FileMatches>,
-        projection: Option<&Vec<usize>>,
-    ) -> Result<Vec<RecordBatch>> {
-        let projection: Vec<usize> = projection
-            .cloned()
-            .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
-        let output_schema = Arc::new(self.schema.project(&projection)?);
-        if projection.is_empty() {
-            // Only the row count is needed, as for `count(*)`.
-            let total: usize = files.iter().map(|file| file.rows.len()).sum();
-            return (0..total)
-                .step_by(OUTPUT_BATCH_ROWS)
-                .map(|start| {
-                    Ok(RecordBatch::try_new_with_options(
-                        Arc::clone(&output_schema),
-                        Vec::new(),
-                        &RecordBatchOptions::new()
-                            .with_row_count(Some(OUTPUT_BATCH_ROWS.min(total - start))),
-                    )?)
-                })
-                .collect();
-        }
-        // `text_match` has no score column: every projected column is a table column.
-        let fields = output_schema.fields().clone();
-        let mut reads = Vec::with_capacity(files.len());
-        for file in files {
-            let object = live_object(live, &file.file)?;
-            let data = data.clone();
-            let fields = fields.clone();
-            let schema = Arc::clone(&output_schema);
-            reads.push(spawn_aborting(async move {
-                let batches = read_file_rows(&data, &object, &fields, &file.rows).await?;
-                let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-                if rows != file.rows.len() {
-                    return Err(invalid("Native text hit points outside its Vortex file"));
-                }
-                batches
-                    .into_iter()
-                    .map(|batch| {
-                        Ok(RecordBatch::try_new(
-                            Arc::clone(&schema),
-                            batch.columns().to_vec(),
-                        )?)
-                    })
-                    .collect::<Result<Vec<_>>>()
-            }));
-        }
-        let per_file: Vec<Vec<RecordBatch>> = futures::stream::iter(reads)
-            .buffered(HYDRATE_CONCURRENCY)
-            .try_collect()
-            .await?;
-        Ok(per_file.into_iter().flatten().collect())
     }
 
     /// The output rows for `hits`, in `hits` order, with `projection` of [`Self::schema`].
@@ -770,17 +713,6 @@ fn live_object(live: &BTreeMap<String, LiveFile>, name: &str) -> Result<ObjectMe
         .clone())
 }
 
-/// Keep the first `limit` rows of `files`.
-fn truncate_matches(files: &mut Vec<FileMatches>, limit: usize) {
-    let mut room = limit;
-    files.retain_mut(|file| {
-        let keep = file.rows.len().min(room);
-        file.rows.truncate(keep);
-        room -= keep;
-        keep > 0
-    });
-}
-
 /// Run `task` on the runtime's worker threads, so files are read and decoded in parallel.
 /// The task is aborted if its result is no longer wanted.
 async fn spawn_aborting<T: Send + 'static>(
@@ -929,22 +861,14 @@ impl TableProvider for NativeTextQuery {
             Some(projection) => Arc::new(self.schema.project(projection)?),
             None => self.schema(),
         };
-        // `text_match` rows are unordered: spread them over the session's partitions, so the
+        // `text_match` rows are unordered: they stream from the session's partitions, so the
         // plan above the scan (for example a GROUP BY) runs in parallel. `text_search` keeps
         // its score order in one partition.
-        let batches = self.batches(state, projection, filters, limit).await?;
-        let partitions = match self.query {
-            LocalTextQuery::Match => state
-                .config()
-                .target_partitions()
-                .clamp(1, batches.len().max(1)),
-            LocalTextQuery::Search { .. } => 1,
-        };
-        let mut split = vec![Vec::new(); partitions];
-        for (index, batch) in batches.into_iter().enumerate() {
-            split[index % partitions].push(batch);
+        if self.query == LocalTextQuery::Match {
+            return self.match_exec(state, projection, filters, limit).await;
         }
-        Ok(MemorySourceConfig::try_new_exec(&split, projected, None)?)
+        let batches = self.search_batches(state, projection).await?;
+        Ok(MemorySourceConfig::try_new_exec(&[batches], projected, None)?)
     }
 }
 
@@ -1130,4 +1054,333 @@ async fn read_file(
         batches.push(RecordBatch::from(array.as_struct().clone()));
     }
     Ok(batches)
+}
+
+/// What every partition of a [`NativeMatchExec`] reads: the table's data files and index
+/// runs, pinned by the scan view until the plan is dropped.
+struct MatchInputs {
+    text: String,
+    /// The posting reads of every live file, planned once for all partitions.
+    plan: MatchPlan,
+    data: DataFiles,
+    table_schema: SchemaRef,
+    live: BTreeMap<String, LiveFile>,
+    runs: Vec<RunObject>,
+    /// Pins the files of `live` until the plan is dropped.
+    _view: Arc<super::ScanView>,
+    /// The scan's filters, on `table_schema`.
+    predicate: Option<Arc<dyn PhysicalExpr>>,
+    /// The file names of each partition.
+    partitions: Vec<std::collections::HashSet<String>>,
+    /// Rows each partition returns at most.
+    limit: Option<usize>,
+}
+
+/// `text_match` over a table's native index, run lazily: each partition matches, filters and
+/// reads back the rows of its share of the files, one file at a time, when executed. So a
+/// LIMIT above it stops it early, and a TopK above it (ORDER BY ... LIMIT) narrows the rows it
+/// reads back through the dynamic filter pushed down to it.
+#[derive(Debug)]
+struct NativeMatchExec {
+    inputs: Arc<MatchInputs>,
+    schema: SchemaRef,
+    /// Filters pushed down from the plan above, on `schema`. They are applied again above,
+    /// so applying them here only skips rows early.
+    pushed: Vec<Arc<dyn PhysicalExpr>>,
+    cache: Arc<PlanProperties>,
+}
+
+impl std::fmt::Debug for MatchInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MatchInputs")
+            .field("text", &self.text)
+            .field("files", &self.live.len())
+            .field("runs", &self.runs.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Postings read and decoded at once over all partitions of a [`NativeMatchExec`].
+const MATCH_READ_CONCURRENCY: usize = 16;
+
+impl NativeMatchExec {
+    fn new(
+        inputs: Arc<MatchInputs>,
+        schema: SchemaRef,
+        pushed: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Self {
+        let cache = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(inputs.partitions.len().max(1)),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        Self {
+            inputs,
+            schema,
+            pushed,
+            cache,
+        }
+    }
+}
+
+impl DisplayAs for NativeMatchExec {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "NativeMatchExec: query={:?}, files={}, runs={}, limit={:?}, pushed={}",
+            self.inputs.text,
+            self.inputs.live.len(),
+            self.inputs.runs.len(),
+            self.inputs.limit,
+            self.pushed.len()
+        )
+    }
+}
+
+impl ExecutionPlan for NativeMatchExec {
+    fn name(&self) -> &'static str {
+        "NativeMatchExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.cache
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if children.is_empty() {
+            Ok(self)
+        } else {
+            Err(invalid("NativeMatchExec has no children"))
+        }
+    }
+
+    /// Keeps the filters of the late (`Post`) pushdown phase, such as a TopK's dynamic
+    /// filter, and reports every filter as not pushed down, so the plan above still applies it.
+    fn handle_child_pushdown_result(
+        &self,
+        phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        let filters: Vec<Arc<dyn PhysicalExpr>> = child_pushdown_result
+            .parent_filters
+            .iter()
+            .map(|result| Arc::clone(&result.filter))
+            .collect();
+        let propagation = FilterPushdownPropagation::all_unsupported(child_pushdown_result);
+        if phase != FilterPushdownPhase::Post || filters.is_empty() {
+            return Ok(propagation);
+        }
+        let mut pushed = self.pushed.clone();
+        pushed.extend(filters);
+        Ok(propagation.with_updated_node(Arc::new(Self::new(
+            Arc::clone(&self.inputs),
+            Arc::clone(&self.schema),
+            pushed,
+        ))))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let inputs = Arc::clone(&self.inputs);
+        let schema = Arc::clone(&self.schema);
+        let check = RowCheck::new(&inputs.table_schema, inputs.predicate.as_ref(), &self.pushed)?;
+        let mut builder = RecordBatchReceiverStream::builder(Arc::clone(&schema), 2);
+        let tx = builder.tx();
+        builder.spawn(async move { match_partition(inputs, partition, schema, check, tx).await });
+        Ok(builder.build())
+    }
+}
+
+/// A predicate evaluated on the matched rows of a file before any projected column is read:
+/// the scan's filters and the pushed-down filters, on the columns they name.
+#[derive(Clone)]
+struct RowCheck {
+    fields: Fields,
+    schema: SchemaRef,
+    predicate: Arc<dyn PhysicalExpr>,
+}
+
+impl RowCheck {
+    fn new(
+        table_schema: &Schema,
+        predicate: Option<&Arc<dyn PhysicalExpr>>,
+        pushed: &[Arc<dyn PhysicalExpr>],
+    ) -> Result<Option<Self>> {
+        use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
+        // Pushed filters that name a column outside the table are left to the plan above.
+        let exprs: Vec<&Arc<dyn PhysicalExpr>> = predicate
+            .into_iter()
+            .chain(pushed.iter().filter(|expr| {
+                collect_columns(expr)
+                    .iter()
+                    .all(|column| table_schema.field_with_name(column.name()).is_ok())
+            }))
+            .collect();
+        if exprs.is_empty() {
+            return Ok(None);
+        }
+        let mut names: Vec<String> = exprs
+            .iter()
+            .flat_map(|expr| collect_columns(expr))
+            .map(|column| column.name().to_owned())
+            .collect();
+        names.sort();
+        names.dedup();
+        let fields = names
+            .iter()
+            .map(|name| Ok(Arc::new(table_schema.field_with_name(name)?.clone())))
+            .collect::<Result<Vec<_>>>()?;
+        let fields = Fields::from(fields);
+        let schema = Arc::new(Schema::new(fields.clone()));
+        let mut combined: Option<Arc<dyn PhysicalExpr>> = None;
+        for expr in exprs {
+            let expr = reassign_expr_columns(Arc::clone(expr), &schema)?;
+            combined = Some(match combined {
+                None => expr,
+                Some(left) => Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(
+                    left,
+                    datafusion::logical_expr::Operator::And,
+                    expr,
+                )),
+            });
+        }
+        Ok(combined.map(|predicate| Self {
+            fields,
+            schema,
+            predicate,
+        }))
+    }
+}
+
+/// Match, filter and read back the files of one partition, sending each file's rows as soon
+/// as they are read. Stops at the limit, or when the receiver is dropped.
+async fn match_partition(
+    inputs: Arc<MatchInputs>,
+    partition: usize,
+    schema: SchemaRef,
+    check: Option<RowCheck>,
+    tx: tokio::sync::mpsc::Sender<Result<RecordBatch>>,
+) -> Result<()> {
+    let Some(names) = inputs.partitions.get(partition) else {
+        return Ok(());
+    };
+    let concurrency = (MATCH_READ_CONCURRENCY / inputs.partitions.len().max(1)).max(2);
+    let mut files = inputs.plan.stream(
+        inputs.data.store.as_ref(),
+        &inputs.runs,
+        |name| names.contains(name),
+        concurrency,
+    );
+    let mut pending = futures::stream::FuturesOrdered::new();
+    let mut exhausted = false;
+    let mut sent = 0_usize;
+    loop {
+        while !exhausted && pending.len() < concurrency {
+            match files.try_next().await.map_err(external)? {
+                Some(file) => pending.push_back(spawn_aborting(read_matched(
+                    Arc::clone(&inputs),
+                    file,
+                    check.clone(),
+                    Arc::clone(&schema),
+                ))),
+                None => exhausted = true,
+            }
+        }
+        let Some(batches) = pending.next().await else {
+            return Ok(());
+        };
+        for batch in batches? {
+            let batch = match inputs.limit {
+                Some(limit) => batch.slice(0, batch.num_rows().min(limit - sent)),
+                None => batch,
+            };
+            sent += batch.num_rows();
+            if batch.num_rows() > 0 && tx.send(Ok(batch)).await.is_err() {
+                return Ok(());
+            }
+            if inputs.limit.is_some_and(|limit| sent >= limit) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// The output rows of one file's matches: the rows that pass `check`, with the columns of
+/// `schema`. Reads the check's columns, then the projected columns of the rows that pass.
+async fn read_matched(
+    inputs: Arc<MatchInputs>,
+    file: FileMatches,
+    check: Option<RowCheck>,
+    schema: SchemaRef,
+) -> Result<Vec<RecordBatch>> {
+    let object = live_object(&inputs.live, &file.file)?;
+    let rows = match check {
+        None => file.rows,
+        Some(check) => {
+            let batches = read_file_rows(&inputs.data, &object, &check.fields, &file.rows).await?;
+            let batch = arrow::compute::concat_batches(&check.schema, &batches)?;
+            if batch.num_rows() != file.rows.len() {
+                return Err(invalid("Native text hit points outside its Vortex file"));
+            }
+            let mask = check.predicate.evaluate(&batch)?.into_array(batch.num_rows())?;
+            let mask = mask
+                .as_boolean_opt()
+                .ok_or_else(|| invalid("Native text filter is not a boolean"))?;
+            file.rows
+                .iter()
+                .zip(mask.iter())
+                .filter(|(_, keep)| keep.unwrap_or(false))
+                .map(|(&row, _)| row)
+                .collect()
+        }
+    };
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    if schema.fields().is_empty() {
+        // Only the row count is needed, as for `count(*)`.
+        return (0..rows.len())
+            .step_by(OUTPUT_BATCH_ROWS)
+            .map(|start| {
+                Ok(RecordBatch::try_new_with_options(
+                    Arc::clone(&schema),
+                    Vec::new(),
+                    &RecordBatchOptions::new()
+                        .with_row_count(Some(OUTPUT_BATCH_ROWS.min(rows.len() - start))),
+                )?)
+            })
+            .collect();
+    }
+    let batches = read_file_rows(&inputs.data, &object, schema.fields(), &rows).await?;
+    if batches.iter().map(RecordBatch::num_rows).sum::<usize>() != rows.len() {
+        return Err(invalid("Native text hit points outside its Vortex file"));
+    }
+    batches
+        .into_iter()
+        .map(|batch| {
+            Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                batch.columns().to_vec(),
+            )?)
+        })
+        .collect()
 }

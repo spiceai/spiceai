@@ -25,7 +25,9 @@ use tantivy::tokenizer::TextAnalyzer;
 
 use super::candidates::find_candidates;
 use super::plan::{Leaf, Plan};
-use super::postings::{DecodeShape, FilePostings, RowBits, candidate_rows, load_file, plan_reads};
+use super::postings::{
+    DecodeShape, FilePostings, FileRead, RowBits, candidate_rows, load_file, plan_reads,
+};
 use super::{Error, Result, RunObject, SearchRequest, Snapshot, count_live_rows, plan};
 
 /// The rows of `file` that `expr` matches, by set operations on posting lists, or `None`
@@ -92,6 +94,9 @@ pub async fn matches(
     analyzer: &mut TextAnalyzer,
     request: &SearchRequest<'_>,
 ) -> Result<Vec<FileMatches>> {
+    if request.limit == 0 {
+        return Ok(Vec::new());
+    }
     let mut files = match_files(store, runs, snapshot, analyzer, request).await?;
     let mut matched = Vec::new();
     let mut total = 0_usize;
@@ -123,6 +128,31 @@ pub async fn match_files<'a>(
     analyzer: &mut TextAnalyzer,
     request: &SearchRequest<'_>,
 ) -> Result<futures::stream::BoxStream<'a, Result<FileMatches>>> {
+    let plan = plan_matches(store, runs, snapshot, analyzer, request).await?;
+    Ok(plan.stream(store, runs, |_| true, request.read_concurrency))
+}
+
+/// A planned `text_match`: the posting reads of every live file, resolved once from the run
+/// headers and dictionaries, so several streams (such as the partitions of one scan) can
+/// match disjoint sets of files without reading the headers again.
+pub struct MatchPlan {
+    /// `None` when the query matches nothing.
+    plan: Option<(Arc<Plan>, Arc<DecodeShape>)>,
+    reads: Vec<Arc<FileRead>>,
+}
+
+/// Plan [`matches`] over `snapshot`: read the run headers and the dictionary blocks the query
+/// needs. The limit of `request` is not applied.
+///
+/// # Errors
+/// As for [`search`](super::search).
+pub async fn plan_matches(
+    store: &dyn ObjectStore,
+    runs: &[RunObject],
+    snapshot: &Snapshot<'_>,
+    analyzer: &mut TextAnalyzer,
+    request: &SearchRequest<'_>,
+) -> Result<MatchPlan> {
     let Some(mut plan) = plan::plan(
         request.query,
         request.column,
@@ -130,37 +160,65 @@ pub async fn match_files<'a>(
         analyzer,
     )?
     else {
-        return Ok(futures::stream::empty().boxed());
+        return Ok(MatchPlan {
+            plan: None,
+            reads: Vec::new(),
+        });
     };
-    if request.limit == 0 {
-        return Ok(futures::stream::empty().boxed());
-    }
     count_live_rows(snapshot)?;
     let reads = plan_reads(store, runs, snapshot, &mut plan, request.header_cache).await?;
     let shape = Arc::new(DecodeShape::new(&plan));
-    let plan = Arc::new(plan);
-    // Futures built up front: a stream whose closure borrows `store` makes callers' futures
-    // fail `Send` inside `async_trait`.
-    let loads = reads
-        .into_iter()
-        .map(|read| {
-            let path = &runs[read.run_id].path;
-            let name = Arc::clone(&read.name);
-            let plan = Arc::clone(&plan);
-            let shape = Arc::clone(&shape);
-            async move {
-                let rows = load_file(store, path, read, shape, move |file| {
-                    match_file(&file, &plan)
-                })
-                .await?;
-                Ok::<_, Error>(FileMatches { file: name, rows })
-            }
-        })
-        .collect::<Vec<_>>();
-    Ok(futures::stream::iter(loads)
-        .buffered(request.read_concurrency)
-        .try_filter(|file| std::future::ready(!file.rows.is_empty()))
-        .boxed())
+    Ok(MatchPlan {
+        plan: Some((Arc::new(plan), shape)),
+        reads: reads.into_iter().map(Arc::new).collect(),
+    })
+}
+
+impl MatchPlan {
+    /// The names of the files with postings to read, in file order.
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        self.reads.iter().map(|read| &*read.name)
+    }
+
+    /// The matches of the files that `include` selects, as [`match_files`] streams them,
+    /// reading and decoding at most `concurrency` files at once. `runs` must be the runs the
+    /// plan was made from.
+    pub fn stream<'a>(
+        &self,
+        store: &'a dyn ObjectStore,
+        runs: &'a [RunObject],
+        include: impl Fn(&str) -> bool,
+        concurrency: usize,
+    ) -> futures::stream::BoxStream<'a, Result<FileMatches>> {
+        let Some((plan, shape)) = &self.plan else {
+            return futures::stream::empty().boxed();
+        };
+        // Futures built up front: a stream whose closure borrows `store` makes callers'
+        // futures fail `Send` inside `async_trait`.
+        let loads = self
+            .reads
+            .iter()
+            .filter(|read| include(&read.name))
+            .map(|read| {
+                let read = Arc::clone(read);
+                let path = &runs[read.run_id].path;
+                let plan = Arc::clone(plan);
+                let shape = Arc::clone(shape);
+                async move {
+                    let name = Arc::clone(&read.name);
+                    let rows = load_file(store, path, read, shape, move |file| {
+                        match_file(&file, &plan)
+                    })
+                    .await?;
+                    Ok::<_, Error>(FileMatches { file: name, rows })
+                }
+            })
+            .collect::<Vec<_>>();
+        futures::stream::iter(loads)
+            .buffered(concurrency.max(1))
+            .try_filter(|file| std::future::ready(!file.rows.is_empty()))
+            .boxed()
+    }
 }
 
 /// The rows of `file` that `plan` matches, ascending.

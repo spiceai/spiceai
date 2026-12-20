@@ -54,7 +54,7 @@ use postings::{candidate_rows, read_postings};
 use scoring::Weights;
 
 pub use headers::{HeaderCache, RunIndex};
-pub use matching::{FileMatches, match_files, matches};
+pub use matching::{FileMatches, MatchPlan, match_files, matches, plan_matches};
 
 /// One immutable run object named by the index metastore.
 pub struct RunObject {

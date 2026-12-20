@@ -1274,4 +1274,53 @@ async fn native_text_match_applies_exact_filters_and_limits() {
         count[0].column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0),
         4
     );
+    let count = ctx
+        .sql("SELECT count(*) FROM red_notes")
+        .await
+        .expect("plan count")
+        .collect()
+        .await
+        .expect("run count");
+    assert_eq!(
+        count[0].column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0),
+        6
+    );
+    // A TopK above the match: its dynamic filter may skip rows early, never the top ones.
+    let top = |sql: &'static str| {
+        let ctx = &ctx;
+        async move {
+            ctx.sql(sql)
+                .await
+                .expect("plan query")
+                .collect()
+                .await
+                .expect("run query")
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect::<Vec<i64>>()
+        }
+    };
+    assert_eq!(top("SELECT id FROM red_notes ORDER BY id DESC LIMIT 2").await, vec![9, 7]);
+    assert_eq!(
+        top("SELECT id FROM red_notes WHERE id < 7 ORDER BY id LIMIT 3").await,
+        vec![1, 3, 4]
+    );
+    let plan = ctx
+        .sql("EXPLAIN SELECT id FROM red_notes ORDER BY id DESC LIMIT 2")
+        .await
+        .expect("plan explain")
+        .collect()
+        .await
+        .expect("run explain");
+    let plan = arrow::util::pretty::pretty_format_batches(&plan)
+        .expect("format plan")
+        .to_string();
+    // The TopK's dynamic filter reaches the match.
+    assert!(plan.contains("NativeMatchExec") && plan.contains("pushed=1"), "{plan}");
 }
