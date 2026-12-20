@@ -150,6 +150,9 @@ pub enum CloudCommands {
     /// Show resource usage for a project's instances
     Metrics(MetricsArgs),
 
+    // `about`/`long_about` live on `ApiArgs`.
+    Api(ApiArgs),
+
     // ── Superseded spellings ────────────────────────────────────────────────
     // Hidden from help but still parsed, so scripts written against the old
     // surface keep working for one release. Each warns and delegates to its
@@ -216,7 +219,9 @@ impl CloudCommands {
             Self::Instance(InstanceCommands::List(a)) => Some(&mut a.output),
             Self::Instance(InstanceCommands::Status(a)) => Some(&mut a.output),
             Self::Instance(InstanceCommands::Datasets(a)) => Some(&mut a.output),
-            Self::Login(_)
+            // The response body is printed as the API sent it.
+            Self::Api(_)
+            | Self::Login(_)
             | Self::Logout(_)
             | Self::Link(_)
             | Self::Unlink
@@ -750,6 +755,82 @@ pub struct MetricsArgs {
     pub output: OutputFormat,
 }
 
+/// Send a request to the Spice Cloud Management API, signed with your sign-in.
+#[derive(Args, Debug)]
+#[command(
+    about = "Send a request to the Spice Cloud Management API, signed with your sign-in",
+    long_about = r#"Send a request to the Spice Cloud Management API and print the response
+body, like `gh api`.
+
+The request carries your Spice Cloud sign-in (`spice cloud login`) and acts on
+the organization in effect (`--org`, `SPICE_CLOUD_ORG`, or the active org), so
+a script can reach any Management API route without reading or passing a
+token. PATH must be a Management API path that starts with /v1/: the
+credential is never sent anywhere else, and it is redacted from the output.
+
+The exit status is 0 for a 2xx response. For any other status the response
+body is still printed, and the command fails with an error that names the
+status (with --machine, a JSON error on stderr).
+
+Routes, scopes, and bodies: https://spice.ai/docs/cloud/api"#,
+    after_help = r#"EXAMPLES
+  spice cloud api /v1/projects
+  spice cloud api /v1/projects/123/monitors --org acme
+  spice cloud api -X POST /v1/projects/123/monitors --input monitor.json
+  echo '{"enabled":false}' | spice cloud api -X PATCH /v1/projects/123/monitors/4 --input -
+  spice cloud api -i /v1/limits        # status line and headers, then the body"#
+)]
+pub struct ApiArgs {
+    /// Management API path and query, starting with /v1/ (e.g. /v1/projects?limit=5)
+    #[arg(value_name = "PATH")]
+    pub path: String,
+
+    /// HTTP method (default: GET, or POST with --input)
+    #[arg(
+        long,
+        short = 'X',
+        value_enum,
+        ignore_case = true,
+        value_name = "METHOD"
+    )]
+    pub method: Option<ApiMethod>,
+
+    /// Read a JSON request body from FILE, or from standard input with `-`
+    #[arg(long, value_name = "FILE")]
+    pub input: Option<String>,
+
+    /// Print the HTTP status line and response headers before the body
+    #[arg(long, short = 'i')]
+    pub include: bool,
+
+    /// Seconds to wait for the response (default 30)
+    #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..=600))]
+    pub timeout: Option<u64>,
+}
+
+/// The methods `spice cloud api` sends.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[value(rename_all = "UPPER")]
+pub enum ApiMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl From<ApiMethod> for reqwest::Method {
+    fn from(method: ApiMethod) -> Self {
+        match method {
+            ApiMethod::Get => reqwest::Method::GET,
+            ApiMethod::Post => reqwest::Method::POST,
+            ApiMethod::Put => reqwest::Method::PUT,
+            ApiMethod::Patch => reqwest::Method::PATCH,
+            ApiMethod::Delete => reqwest::Method::DELETE,
+        }
+    }
+}
+
 // ============================================================================
 // Secrets subcommands
 // ============================================================================
@@ -790,8 +871,10 @@ pub struct SecretsSetArgs {
     /// Secret name
     pub name: String,
 
-    /// Secret value
-    pub value: String,
+    /// Secret value. Omit it to type it at a hidden prompt, or pass `-` to read
+    /// it from standard input, which keeps it out of shell history and the
+    /// process list
+    pub value: Option<String>,
 
     /// Output format
     #[arg(long, short = 'o', default_value = "table")]
@@ -1085,6 +1168,7 @@ pub async fn execute(ctx: &RuntimeContext, args: &CloudArgs) -> Result<()> {
         CloudCommands::Datasets(datasets_args) => execute_datasets(ctx, datasets_args, org).await,
         CloudCommands::ApiKeys(api_keys_args) => execute_api_keys(api_keys_args, org).await,
         CloudCommands::Metrics(metrics_args) => execute_metrics(metrics_args, org).await,
+        CloudCommands::Api(api_args) => execute_api(api_args, org).await,
 
         // Superseded spellings: warn, then delegate to the replacement.
         CloudCommands::Create(create_cmd) => match create_cmd {
@@ -3900,6 +3984,55 @@ async fn execute_images(args: &ImagesArgs, flag_org: Option<&str>) -> Result<()>
     Ok(())
 }
 
+/// The value `spice cloud secrets set` stores: the argument, standard input for
+/// `-` (one trailing line break dropped), or a hidden prompt when the argument
+/// is omitted and standard input is a terminal.
+fn secret_value(
+    value: Option<&str>,
+    name: &str,
+    interactive: bool,
+    stdin: &mut impl std::io::Read,
+) -> Result<String> {
+    let value = match value {
+        Some("-") => {
+            let mut text = String::new();
+            stdin
+                .read_to_string(&mut text)
+                .context(crate::error::ConfigIoSnafu {
+                    operation: "read",
+                    path: std::path::PathBuf::from("stdin"),
+                })?;
+            let trimmed = text
+                .strip_suffix("\r\n")
+                .or_else(|| text.strip_suffix('\n'))
+                .unwrap_or(&text);
+            trimmed.to_string()
+        }
+        Some(value) => value.to_string(),
+        None if interactive => Password::with_theme(&ColorfulTheme::default())
+            .with_prompt(format!("Value for {name}"))
+            .interact()
+            .map_err(|err| Error::InvalidArgument {
+                message: format!("Failed to read the value for {name}: {err}"),
+            })?,
+        None => {
+            return InvalidArgumentSnafu {
+                message: format!(
+                    "No value for {name}: pass `-` to read it from standard input, or run in a terminal to be prompted"
+                ),
+            }
+            .fail();
+        }
+    };
+    if value.is_empty() {
+        return InvalidArgumentSnafu {
+            message: format!("The value for {name} is empty"),
+        }
+        .fail();
+    }
+    Ok(value)
+}
+
 async fn execute_secrets(cmd: &SecretsCommands, flag_org: Option<&str>) -> Result<()> {
     match cmd {
         SecretsCommands::List(args) => {
@@ -3928,9 +4061,17 @@ async fn execute_secrets(cmd: &SecretsCommands, flag_org: Option<&str>) -> Resul
         SecretsCommands::Set(args) => {
             let (target, org_source) =
                 resolve_project_target_with_source(args.project.as_deref(), flag_org).await?;
+            // Read the value before signing in, so a prompt is not kept waiting
+            // on a network round trip and a missing value fails fast.
+            let value = secret_value(
+                args.value.as_deref(),
+                &args.name,
+                std::io::stdin().is_terminal(),
+                &mut std::io::stdin(),
+            )?;
             announce_target("Setting secret on", &target, org_source, args.output);
             let client = connect_for_target(&target).await?;
-            client.set_secret(&target, &args.name, &args.value).await?;
+            client.set_secret(&target, &args.name, &value).await?;
             if args.output == OutputFormat::Json {
                 return write_json(&serde_json::json!({"name": args.name, "status": "set"}));
             }
@@ -4865,6 +5006,105 @@ async fn execute_api_keys(args: &ApiKeysArgs, flag_org: Option<&str>) -> Result<
     Ok(())
 }
 
+async fn execute_api(args: &ApiArgs, flag_org: Option<&str>) -> Result<()> {
+    // Refuse a bad path or body before any credential is loaded or org probed.
+    client::check_management_path(&args.path)?;
+    let body = read_api_input(args.input.as_deref())?;
+    let method = api_method(args.method, body.is_some())?;
+
+    let mut client = connect(flag_org).await?;
+    if let Some(secs) = args.timeout {
+        client = client.with_timeout(std::time::Duration::from_secs(secs))?;
+    }
+    let method = reqwest::Method::from(method);
+    let response = client
+        .request(method.clone(), &args.path, body.as_ref())
+        .await?;
+
+    write_api_response(&response, args.include)?;
+    if response.status.is_success() {
+        Ok(())
+    } else {
+        Err(client.status_error(response.status, &format!("{method} {}", args.path)))
+    }
+}
+
+/// The method a `spice cloud api` call sends: the one named, else POST with a
+/// body and GET without. A GET never carries a body.
+fn api_method(named: Option<ApiMethod>, has_body: bool) -> Result<ApiMethod> {
+    match (named, has_body) {
+        (Some(ApiMethod::Get), true) => InvalidArgumentSnafu {
+            message: "A GET request takes no --input; pass -X POST, PUT, PATCH, or DELETE",
+        }
+        .fail(),
+        (Some(method), _) => Ok(method),
+        (None, true) => Ok(ApiMethod::Post),
+        (None, false) => Ok(ApiMethod::Get),
+    }
+}
+
+/// The JSON body `--input` names: a file, or standard input for `-`.
+fn read_api_input(input: Option<&str>) -> Result<Option<serde_json::Value>> {
+    use std::io::Read as _;
+
+    let Some(input) = input else {
+        return Ok(None);
+    };
+    let mut text = String::new();
+    if input == "-" {
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .context(crate::error::ConfigIoSnafu {
+                operation: "read",
+                path: std::path::PathBuf::from("stdin"),
+            })?;
+    } else {
+        text = std::fs::read_to_string(input).context(crate::error::ConfigIoSnafu {
+            operation: "read",
+            path: std::path::PathBuf::from(input),
+        })?;
+    }
+    serde_json::from_str(&text).map(Some).map_err(|e| {
+        InvalidArgumentSnafu {
+            message: format!("--input {input} is not a JSON document: {e}"),
+        }
+        .build()
+    })
+}
+
+/// Print a passthrough response: with `include`, the status line and headers
+/// first, then the body exactly as the API sent it (credential redacted).
+fn write_api_response(response: &spice_cloud_client::RawResponse, include: bool) -> Result<()> {
+    use std::io::Write as _;
+
+    let stdout = std::io::stdout();
+    let interactive = stdout.is_terminal();
+    let mut out = stdout.lock();
+    let mut write = || -> std::io::Result<()> {
+        if include {
+            writeln!(out, "{:?} {}", response.version, response.status)?;
+            for (name, value) in &response.headers {
+                writeln!(out, "{name}: {}", String::from_utf8_lossy(value.as_bytes()))?;
+            }
+            writeln!(out)?;
+        }
+        out.write_all(&response.body)?;
+        // A terminal gets a final newline; a pipe gets exactly the body.
+        if interactive && !response.body.is_empty() && !response.body.ends_with(b"\n") {
+            writeln!(out)?;
+        }
+        out.flush()
+    };
+    match write() {
+        // The reader went away (`| head`): nothing is left to report to.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.context(crate::error::ConfigIoSnafu {
+            operation: "write",
+            path: std::path::PathBuf::from("stdout"),
+        }),
+    }
+}
+
 async fn execute_metrics(args: &MetricsArgs, flag_org: Option<&str>) -> Result<()> {
     let target = resolve_project_target(args.project.as_deref(), flag_org).await?;
     let client = connect_for_target(&target).await?;
@@ -5381,6 +5621,88 @@ fn dataset_needs_attention(status: Option<&str>) -> bool {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn a_secret_value_comes_from_the_argument_stdin_or_nowhere() {
+        let mut empty = std::io::empty();
+        assert_eq!(
+            secret_value(Some("v1"), "TOKEN", false, &mut empty).expect("argument"),
+            "v1"
+        );
+        let mut piped = "s3cr3t\n".as_bytes();
+        assert_eq!(
+            secret_value(Some("-"), "TOKEN", false, &mut piped).expect("stdin"),
+            "s3cr3t"
+        );
+        let mut crlf = "line one\nline two\r\n".as_bytes();
+        assert_eq!(
+            secret_value(Some("-"), "PEM", false, &mut crlf).expect("multi-line stdin"),
+            "line one\nline two"
+        );
+        assert!(matches!(
+            secret_value(None, "TOKEN", false, &mut std::io::empty()),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            secret_value(Some("-"), "TOKEN", false, &mut "\n".as_bytes()),
+            Err(Error::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
+    fn cloud_api_sends_get_without_a_body_and_post_with_one() {
+        assert_eq!(api_method(None, false).expect("get"), ApiMethod::Get);
+        assert_eq!(api_method(None, true).expect("post"), ApiMethod::Post);
+        assert_eq!(
+            api_method(Some(ApiMethod::Delete), true).expect("delete"),
+            ApiMethod::Delete
+        );
+        assert!(matches!(
+            api_method(Some(ApiMethod::Get), true),
+            Err(Error::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
+    fn cloud_api_refuses_a_path_off_the_management_api_before_signing_in() {
+        for path in [
+            "/projects",
+            "https://api.spice.ai/v1/projects",
+            "//x/v1/projects",
+        ] {
+            let error = client::check_management_path(path).expect_err(path);
+            assert_eq!(
+                error.cloud_code(),
+                Some(CloudErrorCode::InvalidRequest),
+                "{path}: {error}"
+            );
+        }
+        client::check_management_path("/v1/projects?limit=5").expect("a /v1/ path passes");
+    }
+
+    #[test]
+    fn cloud_api_input_must_be_json() {
+        let dir = std::env::temp_dir().join(format!("spice-cloud-api-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create a temp dir");
+        let good = dir.join("good.json");
+        let bad = dir.join("bad.json");
+        std::fs::write(&good, r#"{"enabled": false}"#).expect("write good.json");
+        std::fs::write(&bad, "enabled=false").expect("write bad.json");
+
+        let body = read_api_input(good.to_str()).expect("a JSON file reads");
+        assert_eq!(body, Some(serde_json::json!({"enabled": false})));
+        assert!(matches!(
+            read_api_input(bad.to_str()),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            read_api_input(dir.join("missing.json").to_str()),
+            Err(Error::ConfigIo { .. })
+        ));
+        assert_eq!(read_api_input(None).expect("no input"), None);
+
+        std::fs::remove_dir_all(&dir).expect("remove the temp dir");
+    }
 
     #[test]
     fn only_a_501_carries_a_health_refusal_reason() {

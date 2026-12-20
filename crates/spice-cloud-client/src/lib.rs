@@ -29,4 +29,4 @@ pub mod redirect;
 mod test_support;
 pub mod types;
 
-pub use client::CloudClient;
+pub use client::{CloudClient, RawResponse, check_management_path};

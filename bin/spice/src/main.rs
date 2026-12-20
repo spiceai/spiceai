@@ -1492,6 +1492,43 @@ mod tests {
     }
 
     #[test]
+    fn cloud_api_takes_a_method_in_any_case_and_a_body() {
+        let cli = parse(&[
+            "spice",
+            "cloud",
+            "api",
+            "-X",
+            "patch",
+            "/v1/projects/1/monitors/2",
+            "--input",
+            "-",
+            "-i",
+            "--timeout",
+            "60",
+        ]);
+        let Commands::Cloud(cloud::CloudArgs {
+            command: cloud::CloudCommands::Api(args),
+            ..
+        }) = cli.command
+        else {
+            panic!("expected cloud api command");
+        };
+        assert_eq!(args.path, "/v1/projects/1/monitors/2");
+        assert_eq!(args.method, Some(cloud::ApiMethod::Patch));
+        assert_eq!(args.input.as_deref(), Some("-"));
+        assert!(args.include);
+        assert_eq!(args.timeout, Some(60));
+    }
+
+    #[test]
+    fn machine_mode_passes_the_cloud_api_body_through() {
+        // The body is the API's own document; there is no table to switch off.
+        let mut cli = parse_with_machine_mode(&["spice", "--machine", "cloud", "api", "/v1/orgs"]);
+        assert!(cli.machine);
+        assert!(!is_json_output(&mut cli.command));
+    }
+
+    #[test]
     fn machine_flag_is_global_after_subcommands() {
         let cli = parse_with_machine_mode(&["spice", "status", "--machine"]);
         assert!(cli.machine);
