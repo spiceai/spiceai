@@ -300,10 +300,14 @@ message FlightEndpoint {
     string executor_url = 1;
 }
 
-// The executor's GPUs, sent on every control stream once the executor has listed them. The
-// scheduler places models that run on GPUs by them. An executor without a GPU sends none.
+// The executor's GPUs, sent on every control stream once the executor has listed them, and again
+// after it applies a placement. The scheduler places models that run on GPUs by them. An executor
+// without a GPU sends none.
 message GpuInventory {
     repeated Gpu gpus = 1;
+    // The highest `PlaceModel.sequence` up to which this executor has applied every placement it
+    // received, so the free memory of `gpus` already holds their models. 0 before the first.
+    uint64 applied_sequence = 2;
 }
 
 // One GPU of an executor, as the inference engine reports it.

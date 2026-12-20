@@ -131,6 +131,8 @@ pub struct Resolved {
     pub gguf: Vec<String>,
     /// The architecture the first shard's header names; `None` when no header names one.
     pub architecture: Option<String>,
+    /// The size of `gguf` together, by the listing: what the weights take in memory.
+    pub bytes: u64,
 }
 
 /// The GGUF files the model `model_id` (`org/name[:revision]`) loads, resolved from `files` and
@@ -169,7 +171,16 @@ pub async fn model_architecture(
         async move { snapshot.read_prefix(&file, len).await }
     })
     .await?;
-    Ok(Resolved { gguf, architecture })
+    let bytes = snapshot
+        .files()
+        .filter(|file| gguf.contains(&file.path))
+        .map(|file| file.size)
+        .fold(0, u64::saturating_add);
+    Ok(Resolved {
+        gguf,
+        architecture,
+        bytes,
+    })
 }
 
 /// The repository `model_id` (`org/name[:revision]`) names.

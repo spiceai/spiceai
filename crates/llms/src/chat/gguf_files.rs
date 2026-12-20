@@ -330,6 +330,16 @@ fn shard_path(stem: &str, i: u32, n: u32) -> String {
     format!("{stem}-{i:05}-of-{n:05}.gguf")
 }
 
+/// The files a GGUF model at `path` loads, by name: `path`, or every shard of the series it is a
+/// shard of.
+#[must_use]
+pub fn shard_series(path: &str) -> Vec<String> {
+    match shard(path) {
+        Some((stem, _, n)) => (1..=n).map(|i| shard_path(&stem, i, n)).collect(),
+        None => vec![path.to_string()],
+    }
+}
+
 /// The files `path` loads: itself, or every shard of the series it is a shard of.
 ///
 /// # Errors
@@ -1086,6 +1096,22 @@ mod tests {
             .expect("names files");
         assert_eq!(flat.weights, vec!["Qwen3-0.6B-Q8_0.gguf"]);
         assert_eq!(flat.draft, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_shard_names_every_file_of_its_series() {
+        assert_eq!(
+            shard_series("/models/glm/GLM-Q4_K_M-00002-of-00003.gguf"),
+            vec![
+                "/models/glm/GLM-Q4_K_M-00001-of-00003.gguf",
+                "/models/glm/GLM-Q4_K_M-00002-of-00003.gguf",
+                "/models/glm/GLM-Q4_K_M-00003-of-00003.gguf",
+            ]
+        );
+        assert_eq!(
+            shard_series("/models/qwen.Q8_0.gguf"),
+            vec!["/models/qwen.Q8_0.gguf"]
+        );
     }
 
     #[test]

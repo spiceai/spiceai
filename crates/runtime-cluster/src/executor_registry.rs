@@ -38,11 +38,11 @@ use flight_client::cookie::CookieStore;
 use runtime_datafusion::analyzer_rule::{PartitionProviders, TablePartitionProvider};
 use runtime_datafusion::error::SpiceExternalError;
 use runtime_proto::{
-    Ack, BytesArray, Gpu, MetricsRequest, MetricsResponse, SchedulerControlMessage,
+    Ack, BytesArray, GpuInventory, MetricsRequest, MetricsResponse, SchedulerControlMessage,
     UpdatePartitions,
 };
 use snafu::prelude::*;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{Notify, RwLock, mpsc};
 use tokio::time::Instant;
 
 use crate::cluster_state::now_ms;
@@ -467,9 +467,10 @@ impl ExecutorTableStatistics {
 /// What [`ExecutorRegistry::record_gpus`] did with an executor's report of its GPUs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuReport {
-    /// The first report since the executor registered, or GPUs other than those reported last.
+    /// The first report since the executor registered, or GPUs or an applied placement other
+    /// than those reported last.
     Changed,
-    /// The GPUs reported last, sent again on a new control stream.
+    /// The report sent last, sent again on a new control stream.
     Unchanged,
     /// A process replaced under the executor's id reported them, so they are not recorded.
     Refused,
@@ -535,9 +536,14 @@ pub struct ExecutorRegistry {
     /// executors have reported loaded. Queries route by it.
     coverage: Arc<parking_lot::RwLock<HashMap<String, TableCoverage>>>,
 
-    /// Map of `executor_id` -> the GPUs its current process reported. Models
-    /// that run on GPUs are placed by them.
-    gpus: Arc<parking_lot::RwLock<HashMap<String, Vec<Gpu>>>>,
+    /// Map of `executor_id` -> the GPUs its current process reported, with the
+    /// sequence up to which it applied every placement. Models that run on GPUs
+    /// are placed by them.
+    gpus: Arc<parking_lot::RwLock<HashMap<String, GpuInventory>>>,
+
+    /// Woken when what models are placed by changes: an executor's GPUs, its
+    /// Flight endpoint, or its leaving.
+    model_placer_wakeups: Arc<Notify>,
 
     /// Append-only log of DDL SQL statements applied to the cluster.
     ddl_log: Arc<RwLock<DdlLog>>,
@@ -591,6 +597,7 @@ impl ExecutorRegistry {
             executor_statistics: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             coverage: Arc::default(),
             gpus: Arc::default(),
+            model_placer_wakeups: Arc::default(),
             ddl_log: Arc::new(RwLock::new(DdlLog::default())),
             process_order,
             node_id,
@@ -657,27 +664,57 @@ impl ExecutorRegistry {
     /// one registered under the id has replaced is refused: it must not report
     /// GPUs its successor holds.
     #[must_use]
-    pub fn record_gpus(&self, executor_id: &str, process_id: &str, gpus: Vec<Gpu>) -> GpuReport {
+    pub fn record_gpus(
+        &self,
+        executor_id: &str,
+        process_id: &str,
+        inventory: GpuInventory,
+    ) -> GpuReport {
         let current = self.current_process(executor_id);
         if !process_id.is_empty() && !current.is_empty() && current != process_id {
             return GpuReport::Refused;
         }
         let mut reported = self.gpus.write();
-        let unchanged = reported
+        if reported
             .get(executor_id)
-            .is_some_and(|before| *before == gpus);
-        reported.insert(executor_id.to_string(), gpus);
-        if unchanged {
-            GpuReport::Unchanged
-        } else {
-            GpuReport::Changed
+            .is_some_and(|before| *before == inventory)
+        {
+            return GpuReport::Unchanged;
         }
+        reported.insert(executor_id.to_string(), inventory);
+        drop(reported);
+        self.wake_model_placer();
+        GpuReport::Changed
     }
 
-    /// The GPUs of each executor that reported them, by executor id.
+    /// The GPUs of each executor that reported them, with the sequence up to
+    /// which it applied every placement, by executor id.
     #[must_use]
-    pub fn gpus_snapshot(&self) -> HashMap<String, Vec<Gpu>> {
+    pub fn gpus_snapshot(&self) -> HashMap<String, GpuInventory> {
         self.gpus.read().clone()
+    }
+
+    /// The host of each executor's Flight endpoint, without the port, by
+    /// executor id: where the ranks of a model split across executors reach
+    /// each other. An executor without an endpoint yet has none.
+    #[must_use]
+    pub fn executor_hosts_snapshot(&self) -> HashMap<String, String> {
+        self.flight_sql_endpoints
+            .read()
+            .iter()
+            .map(|(executor, endpoint)| (executor.clone(), host_of(&endpoint.address)))
+            .collect()
+    }
+
+    /// Wakes the scheduler's model placer, to place models again.
+    pub fn wake_model_placer(&self) {
+        self.model_placer_wakeups.notify_one();
+    }
+
+    /// What wakes the scheduler's model placer.
+    #[must_use]
+    pub fn model_placer_wakeups(&self) -> Arc<Notify> {
+        Arc::clone(&self.model_placer_wakeups)
     }
 
     /// Returns the scheduler's `node_id` if one was provided at construction.
@@ -1010,6 +1047,7 @@ impl ExecutorRegistry {
         }
         self.partitions.write().await.remove(executor_id);
         self.gpus.write().remove(executor_id);
+        self.wake_model_placer();
 
         // Drop the disconnected executor's reported statistics across all tables
         // so a departed executor's stale row counts don't linger in planning.
@@ -1088,6 +1126,8 @@ impl ExecutorRegistry {
             },
         );
         clients.insert(executor_id, client);
+        drop(clients);
+        self.wake_model_placer();
         true
     }
 
@@ -1496,6 +1536,20 @@ struct Routed {
 }
 
 /// A routing failure a later retry can overcome.
+/// The host of `address` (`host:port`, or `[v6]:port`), without the port.
+fn host_of(address: &str) -> String {
+    match address.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() && !host.contains(':') => {
+            host.to_string()
+        }
+        Some((host, port)) if port.parse::<u16>().is_ok() && host.starts_with('[') => host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string(),
+        _ => address.to_string(),
+    }
+}
+
 fn partitions_unavailable(message: String) -> DataFusionError {
     DataFusionError::External(SpiceExternalError::partitions_unavailable(message))
 }
@@ -1970,10 +2024,13 @@ mod tests {
     /// executor unregisters.
     #[tokio::test]
     async fn an_executors_gpus_are_its_current_processs() {
-        let gpu = |description: &str| Gpu {
-            description: description.to_string(),
-            total_bytes: 80 << 30,
-            free_bytes: 79 << 30,
+        let gpu = |description: &str| GpuInventory {
+            gpus: vec![runtime_proto::Gpu {
+                description: description.to_string(),
+                total_bytes: 80 << 30,
+                free_bytes: 79 << 30,
+            }],
+            applied_sequence: 0,
         };
         let registry = make_registry().await;
         let (tx1, _rx1) = mpsc::channel(1);
@@ -1981,11 +2038,11 @@ mod tests {
             .register("exec-a".to_string(), "run-1", None, tx1)
             .await;
         assert_eq!(
-            registry.record_gpus("exec-a", "run-1", vec![gpu("H100 0")]),
+            registry.record_gpus("exec-a", "run-1", gpu("H100 0")),
             GpuReport::Changed
         );
         assert_eq!(
-            registry.record_gpus("exec-a", "run-1", vec![gpu("H100 0")]),
+            registry.record_gpus("exec-a", "run-1", gpu("H100 0")),
             GpuReport::Unchanged,
             "the same GPUs again, as a reconnected stream replays them"
         );
@@ -1995,18 +2052,28 @@ mod tests {
             .register("exec-a".to_string(), "run-2", None, tx2)
             .await;
         assert_eq!(
-            registry.record_gpus("exec-a", "run-2", vec![gpu("H100 1")]),
+            registry.record_gpus("exec-a", "run-2", gpu("H100 1")),
             GpuReport::Changed
         );
         assert_eq!(
-            registry.record_gpus("exec-a", "run-1", vec![gpu("H100 0")]),
+            registry.record_gpus("exec-a", "run-1", gpu("H100 0")),
             GpuReport::Refused,
             "the replaced process reports late"
         );
         assert_eq!(
             registry.gpus_snapshot(),
-            HashMap::from([("exec-a".to_string(), vec![gpu("H100 1")])])
+            HashMap::from([("exec-a".to_string(), gpu("H100 1"))])
         );
+        let applied = GpuInventory {
+            applied_sequence: 7,
+            ..gpu("H100 1")
+        };
+        assert_eq!(
+            registry.record_gpus("exec-a", "run-2", applied.clone()),
+            GpuReport::Changed,
+            "a newer applied placement is news, though the GPUs are the same"
+        );
+        assert_eq!(registry.gpus_snapshot()["exec-a"], applied);
 
         assert!(registry.unregister("exec-a", restart.connection).await);
         assert!(registry.gpus_snapshot().is_empty());
@@ -2124,6 +2191,56 @@ mod tests {
     /// is not ready until the new process registers its own. An endpoint the new
     /// process registered before its control stream connected is kept. Broadcast
     /// joins reach executors at these endpoints, not at their identity.
+    #[test]
+    fn a_rank_is_reached_at_the_host_of_its_endpoint() {
+        assert_eq!(host_of("10.0.0.7:50051"), "10.0.0.7");
+        assert_eq!(host_of("executor-0.spiced:50051"), "executor-0.spiced");
+        assert_eq!(host_of("[fd00::7]:50051"), "fd00::7");
+        assert_eq!(host_of("10.0.0.7"), "10.0.0.7");
+    }
+
+    /// The placer wakes for each input it places models by: an executor's
+    /// GPUs, its Flight endpoint, and its leaving. A report sent again does not
+    /// wake it.
+    #[tokio::test]
+    async fn the_model_placer_wakes_when_what_it_places_by_changes() {
+        let woken = |wakeups: &Notify| {
+            let notified = wakeups.notified();
+            futures::pin_mut!(notified);
+            futures::FutureExt::now_or_never(notified).is_some()
+        };
+        let registry = make_registry().await;
+        let wakeups = registry.model_placer_wakeups();
+        let (tx, _rx) = mpsc::channel(1);
+        let registration = registry
+            .register("exec-a".to_string(), "run-1", None, tx)
+            .await;
+        assert!(!woken(&wakeups));
+
+        registry
+            .insert_flight_sql_client(
+                "exec-a".to_string(),
+                "10.0.0.7:50051".to_string(),
+                "run-1",
+                dummy_flight_sql_client(),
+            )
+            .await;
+        assert!(woken(&wakeups), "a Flight endpoint");
+        assert_eq!(
+            registry.executor_hosts_snapshot(),
+            HashMap::from([("exec-a".to_string(), "10.0.0.7".to_string())])
+        );
+
+        let _ = registry.record_gpus("exec-a", "run-1", GpuInventory::default());
+        assert!(woken(&wakeups), "the GPUs");
+        let _ = registry.record_gpus("exec-a", "run-1", GpuInventory::default());
+        assert!(!woken(&wakeups), "the same GPUs again");
+
+        assert!(registry.unregister("exec-a", registration.connection).await);
+        assert!(woken(&wakeups), "the executor leaves");
+        assert!(registry.executor_hosts_snapshot().is_empty());
+    }
+
     #[tokio::test]
     async fn a_restart_drops_the_endpoint_of_the_earlier_run() {
         let registry = make_registry().await;

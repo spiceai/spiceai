@@ -864,6 +864,7 @@ mod tests {
                 total_bytes: 85_029_158_912,
                 free_bytes: 84_399_521_792,
             }],
+            applied_sequence: 0,
         };
         let broadcaster = ExecutorOutboundBroadcaster::new("exec-1".to_string());
         let (tx1, mut rx1) = mpsc::channel(8);

@@ -39,6 +39,8 @@ mod tool_use_responses;
 mod util;
 mod wrapper;
 
+#[cfg(feature = "models")]
+pub(crate) use chat::local_gguf_bytes;
 pub use chat::{LLMChatCompletionsModelStore, LoadedChatModel, try_to_chat_model};
 pub use embed::{EmbeddingModelStore, try_to_embedding};
 pub use evaluate::{EvaluateModelStore, try_to_evaluate_model};

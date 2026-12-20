@@ -18,7 +18,7 @@ limitations under the License.
 //! every rank serves its GPUs. A model's loader reads its placement in place of the
 //! `node_rank` and `nodes` params, which cluster mode refuses.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use runtime_proto::PlaceModel;
 
@@ -45,6 +45,13 @@ impl ModelPlacement {
     #[must_use]
     pub fn is_placed(&self) -> bool {
         !self.ranks.is_empty()
+    }
+
+    /// Whether the model is split across executors, so that it loads as one rank of several.
+    /// A model placed on this executor alone, or not placed here, loads on its own.
+    #[must_use]
+    pub fn is_split(&self) -> bool {
+        self.world_size() > 1
     }
 
     /// The placement a scheduler's `PlaceModel` gives, with the model's name. A message with no
@@ -89,15 +96,26 @@ pub enum Taken {
     Stale,
 }
 
-/// The placements this executor took, by model name.
+/// The placements this executor took, by model name, and those it has yet to apply.
 #[derive(Debug, Default)]
-pub struct ModelPlacements(parking_lot::RwLock<HashMap<String, ModelPlacement>>);
+pub struct ModelPlacements {
+    taken: parking_lot::RwLock<HashMap<String, ModelPlacement>>,
+    applying: parking_lot::Mutex<Applying>,
+}
+
+/// The sequences of the placements in progress, each with how many there are (one round sends
+/// all its placements with one sequence), and the highest sequence received.
+#[derive(Debug, Default)]
+struct Applying {
+    in_progress: BTreeMap<u64, usize>,
+    received: u64,
+}
 
 impl ModelPlacements {
     /// Takes `placement` for `model` unless the placement taken last is newer: placements can
     /// arrive out of order on several schedulers' streams.
     pub fn take(&self, model: &str, placement: ModelPlacement) -> Taken {
-        let mut placements = self.0.write();
+        let mut placements = self.taken.write();
         match placements.get(model) {
             Some(last) if last.sequence > placement.sequence => Taken::Stale,
             Some(last) if last.rank == placement.rank && last.ranks == placement.ranks => {
@@ -116,7 +134,39 @@ impl ModelPlacements {
     /// The placement of `model` taken last, if any.
     #[must_use]
     pub fn get(&self, model: &str) -> Option<ModelPlacement> {
-        self.0.read().get(model).cloned()
+        self.taken.read().get(model).cloned()
+    }
+
+    /// Records that a placement sent with `sequence` is being applied. Each call is ended by
+    /// one call to [`Self::applied`].
+    pub fn applying(&self, sequence: u64) {
+        let mut applying = self.applying.lock();
+        *applying.in_progress.entry(sequence).or_default() += 1;
+        applying.received = applying.received.max(sequence);
+    }
+
+    /// Records that a placement sent with `sequence` is applied: its model loaded, or was taken
+    /// off, or needed neither.
+    pub fn applied(&self, sequence: u64) {
+        let mut applying = self.applying.lock();
+        if let Some(count) = applying.in_progress.get_mut(&sequence) {
+            *count -= 1;
+            if *count == 0 {
+                applying.in_progress.remove(&sequence);
+            }
+        }
+    }
+
+    /// The highest sequence up to which every placement this executor received is applied: 0
+    /// before the first. The schedulers count the memory of a placement sent with a higher
+    /// sequence as taken, though this executor's GPUs may not show it yet.
+    #[must_use]
+    pub fn applied_sequence(&self) -> u64 {
+        let applying = self.applying.lock();
+        applying
+            .in_progress
+            .first_key_value()
+            .map_or(applying.received, |(oldest, _)| oldest.saturating_sub(1))
     }
 }
 
@@ -182,5 +232,32 @@ mod tests {
         );
         assert_eq!(placements.get("glm"), Some(placement(0, &["a", "c"], 4)));
         assert_eq!(placements.get("qwen"), None);
+    }
+
+    #[test]
+    fn a_sequence_is_applied_once_every_placement_up_to_it_is() {
+        let placements = ModelPlacements::default();
+        assert_eq!(placements.applied_sequence(), 0);
+        // Two models placed in one round, and a third in the next.
+        placements.applying(5);
+        placements.applying(5);
+        placements.applying(9);
+        placements.applied(9);
+        assert_eq!(
+            placements.applied_sequence(),
+            4,
+            "a load that ends first does not count one still in progress as applied"
+        );
+        placements.applied(5);
+        assert_eq!(placements.applied_sequence(), 4);
+        placements.applied(5);
+        assert_eq!(placements.applied_sequence(), 9);
+    }
+
+    #[test]
+    fn only_a_model_across_several_executors_is_split() {
+        assert!(placement(1, &["a", "b"], 1).is_split());
+        assert!(!placement(0, &["a"], 1).is_split());
+        assert!(!placement(0, &[], 1).is_split());
     }
 }

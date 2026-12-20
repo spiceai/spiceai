@@ -525,6 +525,88 @@ async fn google(
     Ok(Arc::new(Google::from_client(client, model_id)) as Arc<dyn Chat>)
 }
 
+/// The bytes the GGUF weights of `component` take, for the cluster scheduler to place it on the
+/// executors' GPUs: `None` for a model that loads no GGUF weights on the executors, such as a
+/// hosted model or one mistral.rs loads from safetensors. A Hugging Face model is sized from
+/// the Hub's listing of the files every rank of a split loads (`Budget::Split`), without the
+/// weights. A file model is sized from its GGUF files on this host, every shard of a series.
+///
+/// # Errors
+///
+/// Returns an error if the params do not parse, the Hub cannot be read, or a file cannot be
+/// read.
+#[cfg(feature = "models")]
+pub(crate) async fn local_gguf_bytes(
+    component: &Model,
+    params: &HashMap<String, SecretString>,
+    secrets: &Arc<RwLock<Secrets>>,
+) -> Result<Option<u64>, LlmError> {
+    let failed =
+        |source: Box<dyn std::error::Error + Send + Sync>| LlmError::FailedToLoadModel { source };
+    match component.get_source() {
+        Some(ModelSource::HuggingFace) => {
+            let Some(id) = component.get_model_id() else {
+                return Ok(None);
+            };
+            let p = typed_params::<HuggingFaceModelParams>(
+                component,
+                params,
+                ModelSource::HuggingFace,
+                secrets,
+            )
+            .await?;
+            let hub = llms::hf::HubParams {
+                token: p.hf_token.as_ref(),
+                token_in_spicepod: true,
+                endpoint: p.hf_endpoint.as_deref(),
+            };
+            let files = component.gguf_selectors();
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            let resolved = llms::chat::hf_files::model_architecture(
+                &id,
+                &files,
+                llms::chat::hf_files::Budget::Split,
+                hub,
+                &component.name,
+            )
+            .await
+            .map_err(|e| failed(Box::new(e)))?;
+            Ok((!resolved.gguf.is_empty()).then_some(resolved.bytes))
+        }
+        Some(ModelSource::File) => {
+            let gguf: Vec<String> = component
+                .find_all_file_path(ModelFileType::Weights)
+                .into_iter()
+                .filter(|path| {
+                    std::path::Path::new(path)
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+                })
+                .collect();
+            if gguf.is_empty() {
+                return Ok(None);
+            }
+            // Two shards of one series each name the whole series.
+            let mut series: Vec<String> = gguf
+                .iter()
+                .flat_map(|path| llms::chat::gguf_files::shard_series(path))
+                .collect();
+            series.sort_unstable();
+            series.dedup();
+            let mut bytes: u64 = 0;
+            for path in series {
+                let size = tokio::fs::metadata(&path)
+                    .await
+                    .map_err(|e| failed(format!("Could not read '{path}': {e}").into()))?
+                    .len();
+                bytes = bytes.saturating_add(size);
+            }
+            Ok(Some(bytes))
+        }
+        _ => Ok(None),
+    }
+}
+
 #[cfg(feature = "models")]
 async fn huggingface(
     model_id: Option<String>,
@@ -1694,6 +1776,46 @@ mod test {
 
     fn empty_secrets() -> Arc<RwLock<Secrets>> {
         Arc::new(RwLock::new(Secrets::new()))
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "models")]
+    async fn a_file_model_is_sized_by_each_file_of_its_gguf_series_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let first = dir.path().join("m-00001-of-00002.gguf");
+        let second = dir.path().join("m-00002-of-00002.gguf");
+        std::fs::write(&first, [0_u8; 3]).expect("write the first shard");
+        std::fs::write(&second, [0_u8; 5]).expect("write the second shard");
+        let mut model = Model::new(format!("file:{}", first.display()), "m");
+        model
+            .files
+            .push(spicepod::component::model::ModelFile::from_path(&second));
+        assert_eq!(
+            local_gguf_bytes(&model, &HashMap::new(), &empty_secrets())
+                .await
+                .expect("sized"),
+            Some(8),
+            "both shards, each counted once, though each names the series"
+        );
+
+        let safetensors = dir.path().join("model.safetensors");
+        std::fs::write(&safetensors, [0_u8; 7]).expect("write the safetensors");
+        let model = Model::new(format!("file:{}", safetensors.display()), "s");
+        assert_eq!(
+            local_gguf_bytes(&model, &HashMap::new(), &empty_secrets())
+                .await
+                .expect("sized"),
+            None,
+            "a model without GGUF weights is not placed"
+        );
+
+        let model = Model::new(
+            format!("file:{}", dir.path().join("gone-Q4_K_M.gguf").display()),
+            "gone",
+        );
+        local_gguf_bytes(&model, &HashMap::new(), &empty_secrets())
+            .await
+            .expect_err("a GGUF file that cannot be read is an error, not a size of 0");
     }
 
     async fn spiceai_params(entries: &[(&str, &str)]) -> SpiceAiModelParams {

@@ -809,7 +809,7 @@ impl ClusterService for ClusterServiceImpl {
                                                 &executor_registry,
                                                 &executor_id,
                                                 &process_id,
-                                                inventory.gpus.clone(),
+                                                inventory.clone(),
                                             );
                                         }
                                         ExecutorMessage::Shutdown(_) => {
@@ -1156,10 +1156,10 @@ fn record_executor_gpus(
     executor_registry: &ExecutorRegistry,
     executor_id: &str,
     process_id: &str,
-    gpus: Vec<runtime_proto::Gpu>,
+    inventory: runtime_proto::GpuInventory,
 ) {
-    let listed = describe_gpus(&gpus);
-    match executor_registry.record_gpus(executor_id, process_id, gpus) {
+    let listed = describe_gpus(&inventory.gpus);
+    match executor_registry.record_gpus(executor_id, process_id, inventory) {
         GpuReport::Changed => tracing::info!("Executor '{executor_id}' has {listed}."),
         GpuReport::Unchanged => {
             tracing::debug!("Executor '{executor_id}' still has {listed}.");

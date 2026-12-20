@@ -1,0 +1,43 @@
+name: cluster-model-placement-no-gpu
+duration: 60s
+description: >
+  The scheduler places each local GGUF model on the executors' GPUs, sized
+  from its files. In a cluster whose executors have no GPU it places
+  nothing, and says once what the model needs and that the executors offer
+  nothing. Each executor still loads the model on its own, as before. A
+  spiced built without a GPU backend (no `cuda` or `metal` feature) lists
+  no GPU, on any host.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-model-placement-no-gpu
+  models:
+    - name: stub
+      from: 'file:${sources.lake.path}/stub-Q4_K_M.gguf'
+
+defaults:
+  cluster: { executors: 2 }
+
+steps:
+  - source-exec:
+      lake: |
+        stub-Q4_K_M.gguf: |
+          GGUF
+  # The stub is no model the engine loads, so spiced does not become ready.
+  - start: { ready: false }
+  - assert-log:
+      contains:
+        - "WARN .*Model 'stub' needs 0\\.0 GiB of GPU memory for its weights, and the cluster's executors offer 0\\.0 GiB\\. Add executors with GPUs, or load a smaller quantization of the model\\."
+    eventually: 30s
+  # Each executor that joins and each report of its GPUs places the model again: the
+  # warning is not repeated while what the model needs and what is offered stay the same.
+  - sleep: 10s
+  - assert-log:
+      count:
+        "Model 'stub' needs .* of GPU memory for its weights": 1
+      lacks:
+        - "Placed model 'stub'"

@@ -602,9 +602,11 @@ async fn only_the_node_that_loads_the_weights_says_what_the_model_loads() {
         "test",
     ))
     .await;
+    let resolved = resolved.expect("the cached Q8_0 is read");
+    assert_eq!(resolved.gguf, ["Model-Q8_0.gguf"]);
     assert_eq!(
-        resolved.expect("the cached Q8_0 is read").gguf,
-        ["Model-Q8_0.gguf"]
+        resolved.bytes, 4,
+        "the size of the one file the model loads"
     );
     assert_eq!(resolution_lines(&log), [format!("DEBUG {line}")], "{log}");
 }

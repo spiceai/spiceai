@@ -656,6 +656,8 @@ mod composite_flight_service;
 pub mod datafusion;
 mod heartbeat;
 pub mod model_placement;
+#[cfg(feature = "models")]
+mod model_placer;
 pub mod partition;
 pub(crate) mod peer;
 mod reaper;
@@ -1330,6 +1332,26 @@ pub(crate) async fn initialize_cluster_scheduler_future(
                 )
                 .await,
         )];
+
+    #[cfg(feature = "models")]
+    {
+        let placer_shutdown = CancellationToken::new();
+        let placer = model_placer::ModelPlacer::new(
+            Arc::clone(rt),
+            Arc::clone(&scheduler_executor_registry),
+            Arc::clone(&scheduler_peers),
+        );
+        let placer_cancel = placer_shutdown.clone();
+        futures.push(Box::pin(
+            self_for_task
+                .start_runtime_task(
+                    crate::CLUSTER_MODEL_PLACER,
+                    Some(placer_shutdown),
+                    placer.run(placer_cancel),
+                )
+                .await,
+        ));
+    }
 
     let Some(app) = rt.read_app().await else {
         tracing::warn!(
@@ -2082,8 +2104,11 @@ pub async fn initialize_cluster_executor(
             broadcaster
                 .announce_flight_endpoint(flight_url.clone())
                 .await;
+            let applied = rt
+                .model_placements()
+                .map_or(0, model_placement::ModelPlacements::applied_sequence);
             broadcaster
-                .announce_gpu_inventory(local_gpu_inventory().await)
+                .announce_gpu_inventory(local_gpu_inventory(applied).await)
                 .await;
         }
         rt.set_partition_assignments(initial_partitions).await;
@@ -2749,9 +2774,10 @@ async fn executor_bind_app(
     Ok(())
 }
 
-/// This executor's GPUs, for the schedulers to place models on: none in a build without local
+/// This executor's GPUs, for the schedulers to place models on, with `applied_sequence`: the
+/// sequence up to which it has applied every placement. No GPUs in a build without local
 /// models. Listing them starts the inference engine's backend, which can block.
-async fn local_gpu_inventory() -> runtime_proto::GpuInventory {
+pub(crate) async fn local_gpu_inventory(applied_sequence: u64) -> runtime_proto::GpuInventory {
     #[cfg(feature = "models")]
     let gpus = tokio::task::spawn_blocking(llms::chat::engine::gpus)
         .await
@@ -2770,7 +2796,10 @@ async fn local_gpu_inventory() -> runtime_proto::GpuInventory {
         .collect();
     #[cfg(not(feature = "models"))]
     let gpus = Vec::new();
-    runtime_proto::GpuInventory { gpus }
+    runtime_proto::GpuInventory {
+        gpus,
+        applied_sequence,
+    }
 }
 
 /// Replays DDL SQL statements on the executor's local `DataFusion` context.

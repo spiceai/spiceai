@@ -1,0 +1,480 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! The scheduler places the app's local GGUF models on the executors' GPUs, and tells each
+//! executor its rank of each model it holds. One scheduler places: the one with the lowest
+//! advertise address, so two schedulers never send competing placements.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use runtime_cluster::ExecutorRegistry;
+use runtime_cluster::placement::{Instruction, NoFit, Placed, replan};
+use runtime_proto::scheduler_control_message::Message;
+use runtime_proto::{PlaceModel, SchedulerControlMessage};
+use spicepod::component::model::{Model, ModelSource};
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
+
+use super::SchedulerPeers;
+use crate::Runtime;
+
+/// How long the placer waits after a change for the changes that come with it, such as the
+/// other executors of a cluster that starts.
+const DEBOUNCE: Duration = Duration::from_secs(1);
+
+pub(crate) struct ModelPlacer {
+    rt: Arc<Runtime>,
+    registry: Arc<ExecutorRegistry>,
+    peers: Arc<RwLock<SchedulerPeers>>,
+    /// This scheduler's advertise address, as its peers list it.
+    local_address: String,
+    placed: BTreeMap<String, Placed>,
+    no_fit: BTreeMap<String, NoFit>,
+    /// The size of each Hugging Face model read from the Hub, by its `from` and `files`, so a
+    /// replan does not read the Hub again.
+    hub_sizes: HashMap<(String, Vec<String>), Option<u64>>,
+    /// The models whose size could not be read, warned about once.
+    size_warned: HashSet<String>,
+    /// The take-offs, by model and executor, that could not be sent: sent again each round
+    /// until one is sent or the model is placed on the executor again.
+    unsent_take_offs: BTreeSet<(String, String)>,
+    last_sequence: u64,
+}
+
+impl ModelPlacer {
+    pub(crate) fn new(
+        rt: Arc<Runtime>,
+        registry: Arc<ExecutorRegistry>,
+        peers: Arc<RwLock<SchedulerPeers>>,
+    ) -> Self {
+        let cluster = &rt.df.cluster_config;
+        let local_address = cluster
+            .node_advertise_address()
+            .map_or_else(String::new, |host| {
+                format!("{host}:{}", cluster.node_bind_address().port())
+            });
+        Self {
+            rt,
+            registry,
+            peers,
+            local_address,
+            placed: BTreeMap::new(),
+            no_fit: BTreeMap::new(),
+            hub_sizes: HashMap::new(),
+            size_warned: HashSet::new(),
+            unsent_take_offs: BTreeSet::new(),
+            last_sequence: 0,
+        }
+    }
+
+    /// Places the models again each time what they are placed by changes, until `cancel`.
+    pub(crate) async fn run(mut self, cancel: CancellationToken) -> Result<(), crate::Error> {
+        let wakeups = self.registry.model_placer_wakeups();
+        loop {
+            tokio::select! {
+                () = wakeups.notified() => {}
+                () = cancel.cancelled() => return Ok(()),
+            }
+            tokio::select! {
+                () = tokio::time::sleep(DEBOUNCE) => {}
+                () = cancel.cancelled() => return Ok(()),
+            }
+            let peers: Vec<String> = self
+                .peers
+                .read()
+                .await
+                .values()
+                .map(|peer| peer.advertise_address.clone())
+                .collect();
+            if !places(&self.local_address, &peers) {
+                self.placed.clear();
+                self.no_fit.clear();
+                self.unsent_take_offs.clear();
+                continue;
+            }
+            self.place().await;
+        }
+    }
+
+    async fn place(&mut self) {
+        let reported = self.registry.gpus_snapshot();
+        if reported.is_empty() {
+            return;
+        }
+        let Some(app) = self.rt.read_app().await else {
+            return;
+        };
+        let needs = self.needs(&app.models).await;
+        if needs.is_empty() && self.placed.is_empty() && self.unsent_take_offs.is_empty() {
+            return;
+        }
+        let hosts = self.registry.executor_hosts_snapshot();
+        self.last_sequence = next_sequence(self.last_sequence, unix_millis());
+        let plan = replan(
+            &needs,
+            &self.placed,
+            &reported,
+            &hosts,
+            llms::chat::gguf_files::weights_budget,
+            self.last_sequence,
+        );
+
+        let mut placed = plan.placed;
+        let instructions = with_unsent_take_offs(
+            plan.instructions,
+            std::mem::take(&mut self.unsent_take_offs),
+            &placed,
+            &reported,
+        );
+        for instruction in &instructions {
+            let message = place_model_message(instruction, self.last_sequence);
+            match self
+                .registry
+                .send_command(&instruction.executor, message)
+                .await
+            {
+                Ok(()) if instruction.ranks.is_empty() => tracing::info!(
+                    "Took model '{}' off executor '{}'.",
+                    instruction.model,
+                    instruction.executor
+                ),
+                Ok(()) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        "Could not send executor '{}' its placement of model '{}': {e}",
+                        instruction.executor,
+                        instruction.model
+                    );
+                    if instruction.ranks.is_empty() {
+                        self.unsent_take_offs
+                            .insert((instruction.model.clone(), instruction.executor.clone()));
+                    } else {
+                        // Placed again on the next change, so every rank hears of it.
+                        placed.remove(&instruction.model);
+                    }
+                }
+            }
+        }
+
+        for (model, now) in &placed {
+            if self.placed.get(model) != Some(now) {
+                tracing::info!("{}", describe_placement(model, now));
+            }
+        }
+        for (model, no_fit) in &plan.no_fit {
+            if self.no_fit.get(model) != Some(no_fit) {
+                tracing::warn!("{}", no_fit_message(model, *no_fit));
+            }
+        }
+        self.placed = placed;
+        self.no_fit = plan.no_fit;
+    }
+
+    /// Each of `models` that loads GGUF weights on the executors, with the bytes they take. A
+    /// placed model whose size cannot be read again keeps the size it was placed by.
+    async fn needs(&mut self, models: &[Model]) -> Vec<(String, u64)> {
+        let mut needs = Vec::new();
+        for model in models {
+            match self.size(model).await {
+                Ok(Some(bytes)) => {
+                    self.size_warned.remove(&model.name);
+                    needs.push((model.name.clone(), bytes));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if self.size_warned.insert(model.name.clone()) {
+                        tracing::warn!(
+                            "Could not read the size of model '{}' to place it on the executors' GPUs: {e}",
+                            model.name
+                        );
+                    }
+                    if let Some(placed) = self.placed.get(&model.name) {
+                        needs.push((model.name.clone(), placed.bytes));
+                    }
+                }
+            }
+        }
+        needs
+    }
+
+    async fn size(&mut self, model: &Model) -> Result<Option<u64>, llms::chat::Error> {
+        let hub_key = matches!(model.get_source(), Some(ModelSource::HuggingFace))
+            .then(|| (model.from.clone(), model.gguf_selectors()));
+        if let Some(key) = &hub_key
+            && let Some(size) = self.hub_sizes.get(key)
+        {
+            return Ok(*size);
+        }
+        let params = self.rt.model_params(model).await;
+        let size = crate::model::local_gguf_bytes(model, &params, &self.rt.secrets()).await?;
+        if let Some(key) = hub_key {
+            self.hub_sizes.insert(key, size);
+        }
+        Ok(size)
+    }
+}
+
+/// `instructions` and a take-off for each of `unsent` that is still owed: its executor is
+/// reported, and does not hold the model in `placed` or get an instruction for it.
+fn with_unsent_take_offs<S>(
+    mut instructions: Vec<Instruction>,
+    unsent: BTreeSet<(String, String)>,
+    placed: &BTreeMap<String, Placed>,
+    reported: &HashMap<String, runtime_proto::GpuInventory, S>,
+) -> Vec<Instruction>
+where
+    S: std::hash::BuildHasher,
+{
+    for (model, executor) in unsent {
+        let holds = placed
+            .get(&model)
+            .is_some_and(|placed| placed.shares.iter().any(|s| s.executor == executor));
+        let instructed = instructions
+            .iter()
+            .any(|i| i.model == model && i.executor == executor);
+        if !holds && !instructed && reported.contains_key(&executor) {
+            instructions.push(Instruction {
+                executor,
+                model,
+                rank: 0,
+                ranks: Vec::new(),
+            });
+        }
+    }
+    instructions
+}
+
+/// Whether the scheduler at `local` places models: it has the lowest advertise address of its
+/// `peers`, which may list it too.
+fn places(local: &str, peers: &[String]) -> bool {
+    peers.iter().all(|peer| peer.as_str() >= local)
+}
+
+/// The sequence of the next placement: after the `last`, and at least the time, so a scheduler
+/// that starts again sends placements newer than those it sent before.
+fn next_sequence(last: u64, now_millis: u64) -> u64 {
+    last.saturating_add(1).max(now_millis)
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn place_model_message(instruction: &Instruction, sequence: u64) -> SchedulerControlMessage {
+    SchedulerControlMessage {
+        message: Some(Message::PlaceModel(PlaceModel {
+            model: instruction.model.clone(),
+            rank: instruction.rank,
+            ranks: instruction.ranks.clone(),
+            sequence,
+        })),
+    }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "a size shown to one decimal")]
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / f64::from(1_u32 << 30))
+}
+
+/// `Placed model 'glm' on 2 executors: 'a' (rank 0, 40.0 GiB) and 'b' (rank 1, 30.0 GiB).`
+fn describe_placement(model: &str, placed: &Placed) -> String {
+    if let [only] = placed.shares.as_slice() {
+        return format!(
+            "Placed model '{model}' on executor '{}' ({}).",
+            only.executor,
+            gib(only.bytes)
+        );
+    }
+    let ranks: Vec<String> = placed
+        .shares
+        .iter()
+        .enumerate()
+        .map(|(rank, share)| format!("'{}' (rank {rank}, {})", share.executor, gib(share.bytes)))
+        .collect();
+    let listed = match ranks.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    };
+    format!(
+        "Placed model '{model}' on {} executors: {listed}.",
+        placed.shares.len()
+    )
+}
+
+fn no_fit_message(model: &str, no_fit: NoFit) -> String {
+    format!(
+        "Model '{model}' needs {} of GPU memory for its weights, and the cluster's executors offer {}. Add executors with GPUs, or load a smaller quantization of the model.",
+        gib(no_fit.need),
+        gib(no_fit.available)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use runtime_cluster::placement::{Instruction, NoFit, Placed, Share};
+    use runtime_proto::scheduler_control_message::Message;
+
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+    use super::{
+        describe_placement, next_sequence, no_fit_message, place_model_message, places,
+        with_unsent_take_offs,
+    };
+
+    const GIB: u64 = 1 << 30;
+
+    fn placed(shares: &[(&str, u64)]) -> Placed {
+        Placed {
+            shares: shares
+                .iter()
+                .map(|&(executor, gib)| Share {
+                    executor: executor.to_string(),
+                    bytes: gib * GIB,
+                })
+                .collect(),
+            hosts: shares
+                .iter()
+                .map(|(executor, _)| (*executor).to_string())
+                .collect(),
+            bytes: shares.iter().map(|(_, gib)| gib * GIB).sum(),
+            sequence: 1,
+        }
+    }
+
+    #[test]
+    fn a_placement_is_logged_with_each_ranks_share() {
+        assert_eq!(
+            describe_placement("qwen", &placed(&[("executor-0", 40)])),
+            "Placed model 'qwen' on executor 'executor-0' (40.0 GiB)."
+        );
+        assert_eq!(
+            describe_placement("glm", &placed(&[("a", 40), ("b", 30)])),
+            "Placed model 'glm' on 2 executors: 'a' (rank 0, 40.0 GiB) and 'b' (rank 1, 30.0 GiB)."
+        );
+        assert_eq!(
+            describe_placement("deepseek", &placed(&[("a", 70), ("b", 70), ("c", 60)])),
+            "Placed model 'deepseek' on 3 executors: 'a' (rank 0, 70.0 GiB), 'b' (rank 1, 70.0 GiB) and 'c' (rank 2, 60.0 GiB)."
+        );
+    }
+
+    #[test]
+    fn a_model_that_fits_nowhere_says_what_it_needs_and_what_is_offered() {
+        assert_eq!(
+            no_fit_message(
+                "glm",
+                NoFit {
+                    need: 120 * GIB,
+                    available: 70 * GIB
+                }
+            ),
+            "Model 'glm' needs 120.0 GiB of GPU memory for its weights, and the cluster's executors offer 70.0 GiB. Add executors with GPUs, or load a smaller quantization of the model."
+        );
+    }
+
+    #[test]
+    fn a_take_off_not_sent_is_sent_again_while_it_is_owed() {
+        let take_off = |model: &str, executor: &str| Instruction {
+            executor: executor.to_string(),
+            model: model.to_string(),
+            rank: 0,
+            ranks: Vec::new(),
+        };
+        let unsent: BTreeSet<(String, String)> = [
+            ("glm", "gone"),
+            ("glm", "held"),
+            ("glm", "instructed"),
+            ("glm", "owed"),
+        ]
+        .iter()
+        .map(|&(model, executor)| (model.to_string(), executor.to_string()))
+        .collect();
+        let reported: HashMap<String, runtime_proto::GpuInventory> = ["held", "instructed", "owed"]
+            .iter()
+            .map(|executor| {
+                (
+                    (*executor).to_string(),
+                    runtime_proto::GpuInventory::default(),
+                )
+            })
+            .collect();
+        let placed = BTreeMap::from([("glm".to_string(), placed(&[("held", 40)]))]);
+        let instructions = with_unsent_take_offs(
+            vec![take_off("glm", "instructed")],
+            unsent,
+            &placed,
+            &reported,
+        );
+        assert_eq!(
+            instructions,
+            [take_off("glm", "instructed"), take_off("glm", "owed")],
+            "not to an executor that left, holds the model again, or has an instruction for it"
+        );
+    }
+
+    #[test]
+    fn the_scheduler_with_the_lowest_address_places() {
+        let peers = |addresses: &[&str]| -> Vec<String> {
+            addresses.iter().map(ToString::to_string).collect()
+        };
+        assert!(places("10.0.0.1:50051", &peers(&[])), "a scheduler alone");
+        assert!(places(
+            "10.0.0.1:50051",
+            &peers(&["10.0.0.1:50051", "10.0.0.2:50051"])
+        ));
+        assert!(!places(
+            "10.0.0.2:50051",
+            &peers(&["10.0.0.1:50051", "10.0.0.2:50051"])
+        ));
+    }
+
+    #[test]
+    fn a_sequence_grows_and_starts_from_the_time() {
+        assert_eq!(next_sequence(0, 1_000), 1_000);
+        assert_eq!(next_sequence(1_000, 1_000), 1_001);
+        assert_eq!(
+            next_sequence(5_000, 1_000),
+            5_001,
+            "a clock that steps back does not reuse a sequence"
+        );
+    }
+
+    #[test]
+    fn a_placement_goes_out_with_its_rank_and_sequence() {
+        let message = place_model_message(
+            &Instruction {
+                executor: "b".to_string(),
+                model: "glm".to_string(),
+                rank: 1,
+                ranks: vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()],
+            },
+            42,
+        );
+        let Some(Message::PlaceModel(place)) = message.message else {
+            panic!("a PlaceModel message");
+        };
+        assert_eq!(place.model, "glm");
+        assert_eq!(place.rank, 1);
+        assert_eq!(place.ranks, ["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(place.sequence, 42);
+    }
+}

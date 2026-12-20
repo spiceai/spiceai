@@ -122,6 +122,7 @@ impl Runtime {
         }
 
         if let Some(app) = app.as_ref() {
+            self.wake_model_placer();
             for model in &app.models {
                 self.status
                     .update_model(&model.name, status::ComponentStatus::Initializing);
@@ -168,6 +169,27 @@ impl Runtime {
         }
     }
 
+    /// The params of `m` with their secrets, as its loader reads them.
+    pub(crate) async fn model_params(
+        &self,
+        m: &SpicepodModel,
+    ) -> HashMap<String, secrecy::SecretString> {
+        // TODO: Have downstream code using model parameters to accept `Hashmap<String, Value>`.
+        // This will require handling secrets with `Value` type.
+        let p = m
+            .params
+            .iter()
+            .map(|(k, v)| {
+                let k = k.clone();
+                match v.as_str() {
+                    Some(s) => (k, s.to_string()),
+                    None => (k, v.to_string()),
+                }
+            })
+            .collect::<HashMap<_, _>>();
+        get_params_with_secrets(self.secrets(), &p).await
+    }
+
     /// One attempt to load `m`, reported in its status, metrics and logs.
     async fn try_load_model(&self, m: &SpicepodModel) -> Result<(), Error> {
         let source = m.get_source();
@@ -187,21 +209,7 @@ impl Runtime {
             redact::redact_source_credentials(&m.from)
         );
 
-        // TODO: Have downstream code using model parameters to accept `Hashmap<String, Value>`.
-        // This will require handling secrets with `Value` type.
-        let p = m
-            .params
-            .clone()
-            .iter()
-            .map(|(k, v)| {
-                let k = k.clone();
-                match v.as_str() {
-                    Some(s) => (k, s.to_string()),
-                    None => (k, v.to_string()),
-                }
-            })
-            .collect::<HashMap<_, _>>();
-        let params = get_params_with_secrets(self.secrets(), &p).await;
+        let params = self.model_params(m).await;
 
         // A node other than the first of a distributed model never reads the weights: the first
         // reads them and sends each node its share, so the files need exist only there.
@@ -444,8 +452,24 @@ impl Runtime {
                 return;
             }
         };
+        let sequence = placement.sequence;
         let (rank, world) = (placement.rank, placement.world_size());
-        if placements.take(&name, placement) != Taken::Changed {
+        let was_split = placements
+            .get(&name)
+            .is_some_and(|before| before.is_split());
+        let is_split = placement.is_split();
+        match placements.take(&name, placement) {
+            Taken::Stale => return,
+            Taken::Unchanged => {
+                placements.applying(sequence);
+                self.applied_after_load(name, sequence);
+                return;
+            }
+            Taken::Changed => placements.applying(sequence),
+        }
+        // A model alone on this executor, before and now, loads the same way: nothing to reload.
+        if !was_split && !is_split {
+            self.applied_after_load(name, sequence);
             return;
         }
         let model = self
@@ -456,6 +480,7 @@ impl Runtime {
             .and_then(|app| app.models.iter().find(|m| m.name == name).cloned());
         let Some(model) = model else {
             tracing::debug!("Placed model '{name}' before the app that names it loaded.");
+            self.applied_placement(sequence).await;
             return;
         };
         if world == 0 {
@@ -467,7 +492,40 @@ impl Runtime {
                 "Loading model '{name}' as rank {rank} of {world}, where the scheduler placed it."
             );
         }
-        self.update_model(&model).await;
+        // A load can take minutes: the control stream that brought the placement keeps serving.
+        let rt = Arc::clone(self);
+        tokio::spawn(async move {
+            rt.update_model(&model).await;
+            rt.applied_placement(sequence).await;
+        });
+    }
+
+    /// Records the placement sent with `sequence` as applied once the load of `name` in
+    /// progress, if any, ends: until then its GPUs do not show the memory the model takes.
+    fn applied_after_load(self: &Arc<Self>, name: String, sequence: u64) {
+        let rt = Arc::clone(self);
+        tokio::spawn(async move {
+            while rt.model_loads.is_running(&name) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            rt.applied_placement(sequence).await;
+        });
+    }
+
+    /// Records that this executor applied a placement sent with `sequence`, and reports its GPUs
+    /// again, so the schedulers place by the memory its models now take.
+    async fn applied_placement(&self, sequence: u64) {
+        let Some(placements) = self.model_placements() else {
+            return;
+        };
+        placements.applied(sequence);
+        if let Some(broadcaster) = self.executor_outbound_broadcaster() {
+            broadcaster
+                .announce_gpu_inventory(
+                    crate::cluster::local_gpu_inventory(placements.applied_sequence()).await,
+                )
+                .await;
+        }
     }
 
     async fn update_model(self: &Arc<Self>, m: &SpicepodModel) {
@@ -509,6 +567,7 @@ impl Runtime {
                 self.remove_model(model).await;
             }
         }
+        self.wake_model_placer();
         loaded
     }
 
@@ -616,7 +675,6 @@ impl LoadTasks {
     }
 
     /// Whether a load of `name` is running.
-    #[cfg(test)]
     pub(crate) fn is_running(&self, name: &str) -> bool {
         self.tasks
             .lock()

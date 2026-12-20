@@ -715,6 +715,8 @@ const CLUSTER_INTERNAL_SERVER: &str = "cluster_internal_server";
 const PUBLISHER_SERVER: &str = "publisher_server";
 const CLUSTER_SCHEDULER_REGISTRY: &str = "cluster_scheduler_registry";
 const CLUSTER_PARTITION_ASSIGNMENT_TASK: &str = "cluster_partition_assignment_task";
+#[cfg(feature = "models")]
+const CLUSTER_MODEL_PLACER: &str = "cluster_model_placer";
 const HTTP_SERVER: &str = "http_server";
 const METRICS_SERVER: &str = "metrics_server";
 const FLIGHT_SERVER: &str = "flight_server";
@@ -1144,6 +1146,16 @@ impl Runtime {
     #[must_use]
     pub fn schedulers(&self) -> Arc<ScheduleRegistry> {
         Arc::clone(&self.schedulers)
+    }
+
+    /// Wakes the model placer of a scheduler, to place the app's models again.
+    pub(crate) fn wake_model_placer(&self) {
+        if let Some(DistributedNode::Scheduler {
+            executor_registry, ..
+        }) = self.distributed.as_ref()
+        {
+            executor_registry.wake_model_placer();
+        }
     }
 
     #[must_use]
