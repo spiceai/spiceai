@@ -1,27 +1,27 @@
 # Regression test for #17514: the state location's store stops (its container
-# is stopped, so connections are refused) for 15 s while CDC changes flow, then
-# starts again. Stopped for less than the 30 s writer lease on the wall clock,
-# it still lets a lease lapse: the store takes a few seconds to come back, and
-# the last renewal can be up to a third of a lease old. A change in flight when
-# a dataset's lease lapses fails to store; the dataset must reopen from what
-# the location committed and resume its slot once the lease renews, rather
-# than stop applying changes until a restart.
+# is stopped, so connections are refused) while CDC changes flow, and stays
+# stopped until both datasets log that their writer lease lapsed, then starts
+# again. Writes stop 27.5 s after a lease's last renewal, so the store is down
+# for at most about 28 s, less than the 30 s writer lease. A change in flight
+# when a dataset's lease lapses fails to store; the dataset must reopen from
+# what the location committed and resume its slot once the lease renews,
+# rather than stop applying changes until a restart.
 #
-# Whether a change is in flight at the lapse is timing: on trunk this failed
-# in 2 of 3 runs. A run with no such change still checks the reads during and
-# after the outage, and that the stream runs afterwards.
+# The lapse is certain, but whether a change is in flight at that moment is
+# timing, so the data checks below (caught up, Ready, a late insert applied)
+# are what fail on a build without the fix; trunk failed them in 3 of 3 runs.
 #
 # Every key is updated at most once (37 and 41 are coprime with the table
 # sizes, and the run is far shorter than either), so each row has at most two
 # legal versions, which the source's final row determines.
 name: object-native-cdc-storage-stop-rejoins
-duration: 54s
+duration: 56s
 description: >
   One object-native instance applies PostgreSQL CDC changes to two datasets
-  while the state location's store is stopped for 15 s, long enough that a
-  writer lease lapses. Once the store is back and the source stops changing, each dataset
-  holds exactly the rows the source holds, without a restart, and its status
-  is Ready.
+  while the state location's store is stopped until both datasets' writer
+  leases lapse, at most about 28 s. Once the store is back and the source
+  stops changing, each dataset holds exactly the rows the source holds,
+  without a restart, and its status is Ready.
 
 sources:
   src: { kind: postgres }
@@ -130,14 +130,14 @@ steps:
       expect: { extra_rows: 0, loaded: 50000, illegal_rows: 0 }
   - sleep: 5s
 
-  # The store stops for 15 s.
+  # The store stops until both datasets' writer leases lapse, then starts
+  # again.
   - stop-source: lake
-  - sleep: 15s
+  - assert-log: { contains: ["Dataset 'orders' \\(cayenne\\) could not renew its writer lease before it could lapse"] }
+    eventually: 40s
+  - assert-log: { contains: ["Dataset 'lines' \\(cayenne\\) could not renew its writer lease before it could lapse"] }
+    eventually: 40s
   - start-source: lake
-  # The outage reached a lease: some writer lease lapsed. This is the
-  # precondition, not proof that a change failed to store.
-  - assert-log: { contains: ["could not renew its writer lease before it could lapse"] }
-    eventually: 30s
   - stop-background: { id: orders_reads_outage, allow: ["the shared state location '[^']*' did not respond, so the query fails rather than return results"] }
   - stop-background: { id: lines_reads_outage, allow: ["the shared state location '[^']*' did not respond, so the query fails rather than return results"] }
   # Once the location answers, every query answers, through the reload that
