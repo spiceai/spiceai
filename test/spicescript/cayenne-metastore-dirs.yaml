@@ -1,5 +1,5 @@
 name: cayenne-metastore-dirs
-duration: 23s
+duration: 13s
 description: >
   One `spiced` process keeps one Cayenne catalog, so every file-mode Cayenne
   dataset must resolve to the same metastore directory. Datasets that resolve

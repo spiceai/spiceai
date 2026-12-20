@@ -56,6 +56,7 @@ impl WarmTable {
                 available: 1 << 40,
             }),
             in_container: false,
+            file_bytes: None,
         })
         .await
         .expect("open the warm tier");

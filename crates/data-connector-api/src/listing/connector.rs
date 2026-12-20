@@ -2820,8 +2820,7 @@ fn empty_file_format_message(dataset: &DatasetSpec, params: &Parameters) -> Stri
     let dataset_name = dataset.name.to_string();
     let source_clause = params
         .secret_source("file_format")
-        .map(|source| format!(" (it came from {source})"))
-        .unwrap_or_default();
+        .map_or_default(|source| format!(" (it came from {source})"));
     format!(
         "The `file_format` parameter for dataset '{dataset_name}' is empty{source_clause}. Set it to one of: {valid_list}, or remove it to infer the format from the file extension. See: https://spiceai.org/docs/components/data-connectors#object-store-file-formats"
     )
@@ -2838,8 +2837,7 @@ fn unknown_file_format_message(dataset: &DatasetSpec, params: &Parameters, forma
     };
     let suggestion = if suggest {
         closest_file_format(format, &structured_file_formats())
-            .map(|hint| format!(" Did you mean `{hint}`?"))
-            .unwrap_or_default()
+            .map_or_default(|hint| format!(" Did you mean `{hint}`?"))
     } else {
         String::new()
     };
@@ -2863,8 +2861,7 @@ fn unknown_file_format_fallback_warning(
         None => (String::new(), false),
     };
     let suggestion = if suggest {
-        hint.map(|hint| format!(" Did you mean `{hint}`?"))
-            .unwrap_or_default()
+        hint.map_or_default(|hint| format!(" Did you mean `{hint}`?"))
     } else {
         String::new()
     };
@@ -2934,7 +2931,7 @@ async fn get_last_modified(
         }
 
         if let Some(file_ext) = detect_file_extension_from_path(file.location.as_ref()) {
-            found_extensions.insert(file_ext.file_extension.clone());
+            found_extensions.insert(file_ext.file_extension);
         } else if !found_extensions.contains(NO_EXTENSION_SENTINEL) {
             // Hive `_committed_*` / `000000_0` objects share one sentinel so
             // the mismatch-error summary stays bounded on large tables.

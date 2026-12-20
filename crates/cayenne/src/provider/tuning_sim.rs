@@ -1011,7 +1011,7 @@ fn evaluate(sc: &Scenario) -> Eval {
                     let rb = (b.old as f64 - b.new as f64) / b.old as f64;
                     ra.partial_cmp(&rb).expect("finite")
                 })
-                .map(|m| {
+                .map_or_default(|m| {
                     format!(
                         "{} {} -> {} ({})",
                         m.actuator.as_str(),
@@ -1019,8 +1019,7 @@ fn evaluate(sc: &Scenario) -> Eval {
                         m.new,
                         m.reason
                     )
-                })
-                .unwrap_or_default();
+                });
             violations.push(format!(
                 "I4b phase={pi}({}) max relative shrink {:.2} > {MAX_RELATIVE_SHRINK}: {worst}",
                 phase.name, pa.max_relative_shrink
