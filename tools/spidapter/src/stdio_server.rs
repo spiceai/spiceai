@@ -2264,8 +2264,7 @@ mod tests {
         let refusal = |tag: Option<&str>, digest: Option<&str>| {
             scp_image_tag(tag, digest, true)
                 .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default()
+                .map_or_default(|e| e.to_string())
         };
         let digest = format!("sha256:{}", "a".repeat(64));
         for bad in [
