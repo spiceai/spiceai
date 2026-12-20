@@ -769,6 +769,58 @@ impl<B: DictionaryBlocks + ?Sized> Dictionary<'_, B> {
         Ok(found)
     }
 
+    /// [`Self::get`] for each of `terms`, in `terms` order. Walks each block once for all
+    /// the terms it can hold, where `get` walks a block from its start for every term.
+    ///
+    /// # Errors
+    /// As for [`Self::get`].
+    pub fn get_many<S: AsRef<str>>(&self, terms: &[S]) -> Result<Vec<Option<Vec<PostingList>>>> {
+        let bytes = |index: usize| terms[index].as_ref().as_bytes();
+        let mut order: Vec<usize> = (0..terms.len()).collect();
+        order.sort_by(|&a, &b| bytes(a).cmp(bytes(b)));
+        let mut found = vec![None; terms.len()];
+        let mut next = 0;
+        while next < order.len() {
+            let first = bytes(order[next]);
+            let blocks = self
+                .index
+                .blocks_between(Bound::Included(first), Bound::Included(first));
+            // The terms this block can hold: those before the next block's first term.
+            let limit = self
+                .index
+                .index
+                .get(blocks.start + 1)
+                .map(|block| block.first.as_bytes());
+            let end = next
+                + order[next..]
+                    .partition_point(|&index| limit.is_none_or(|limit| bytes(index) < limit));
+            if blocks.is_empty() {
+                // Before the first block: only this term is absent.
+                next += 1;
+                continue;
+            }
+            let last = bytes(order[end - 1]);
+            let mut cursor = next;
+            self.for_each_between(Bound::Included(first), Bound::Included(last), |entry, listings| {
+                let entry = entry.as_bytes();
+                while cursor < end && bytes(order[cursor]) < entry {
+                    cursor += 1;
+                }
+                while cursor < end && bytes(order[cursor]) == entry {
+                    found[order[cursor]] = Some(listings.to_vec());
+                    cursor += 1;
+                }
+                if cursor < end {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
+            })?;
+            next = end;
+        }
+        Ok(found)
+    }
+
     /// Call `visit` with each term between `lower` and `upper`, in order, and its posting
     /// lists, until it returns [`ControlFlow::Break`]. Needs the blocks from
     /// [`DictionaryIndex::blocks_between`] with the same bounds.

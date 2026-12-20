@@ -350,12 +350,7 @@ pub(super) async fn plan_reads(
             index: &header.dictionary,
             blocks,
         };
-        let terms = plan
-            .terms
-            .iter()
-            .map(|term| dictionary.get(term))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context(FormatSnafu)?;
+        let terms = dictionary.get_many(&plan.terms).context(FormatSnafu)?;
         for &id in file_ids {
             let file = usize::try_from(id)
                 .ok()

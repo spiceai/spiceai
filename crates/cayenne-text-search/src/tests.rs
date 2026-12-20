@@ -332,6 +332,15 @@ fn dictionary_lookups_cross_block_boundaries() {
     for missing in ["a", "t", "t0315", "t099a", "u"] {
         assert_eq!(dictionary.get(missing).expect("lookup"), None, "{missing}");
     }
+    // A batch lookup over several blocks, unsorted, with misses and a repeated term, agrees
+    // with one lookup per term.
+    let mut batch: Vec<String> = words.iter().rev().step_by(3).cloned().collect();
+    batch.extend(["a", "t", "t0315", "t099a", "u", "t050", "t050"].map(str::to_owned));
+    let many = dictionary.get_many(&batch).expect("batch lookup");
+    for (term, lists) in batch.iter().zip(&many) {
+        assert_eq!(*lists, dictionary.get(term).expect("lookup"), "{term}");
+    }
+    assert!(many.iter().filter(|lists| lists.is_some()).count() > 30);
     // A scan from inside block 1 to inside block 2 needs only those blocks.
     let lower = std::ops::Bound::Excluded("t040".as_bytes());
     let upper = std::ops::Bound::Included("t070".as_bytes());
