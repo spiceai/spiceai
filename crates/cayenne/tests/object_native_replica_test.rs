@@ -2459,8 +2459,7 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
             true
         }
     });
-    // One switch serves both commits, so its delay is the older one's.
-    let minimum_delay = delay_since_commit(waiting_commit_ms);
+    let minimum_delay = delay_since_commit(latest_commit_ms);
     replicate(third_data[0].clone()).await;
     tokio::time::timeout(Duration::from_secs(5), head_failed.notified())
         .await
@@ -2505,7 +2504,7 @@ async fn a_copy_serves_complete_commits_as_objects_arrive() {
         .await
         .expect("restore the latest head");
     let settled = provider.replica_lag().expect("served lag");
-    let maximum_delay = delay_since_commit(waiting_commit_ms);
+    let maximum_delay = delay_since_commit(latest_commit_ms);
     assert!(
         (minimum_delay..=maximum_delay).contains(&settled),
         "commit-to-serve delay {settled:?} outside {minimum_delay:?}..={maximum_delay:?}"

@@ -45,7 +45,7 @@ pub(super) struct LateArrivalFollower {
 
 #[derive(Clone, Copy)]
 pub(crate) struct LateArrivalLag {
-    /// Commit-to-serve delay of the oldest commit served by the last round of switches.
+    /// Delay from commit to publication of the last version the follower published.
     pub(crate) settled_ms: u64,
     /// Unix timestamp of the oldest waiting commit or the start of a failed read streak.
     pub(crate) waiting_ms: Option<u64>,
@@ -370,8 +370,6 @@ impl LateArrivalFollower {
         follower: &mut Follower,
         now: impl Fn() -> u64,
     ) -> CatalogResult<usize> {
-        // Targets served in one round reach queries together.
-        let mut round_delay = None;
         loop {
             let check_at = now();
             // A dataset's first served version has a table; the registry's may be empty.
@@ -395,7 +393,7 @@ impl LateArrivalFollower {
             if missing > 0 {
                 return Ok(missing);
             }
-            self.publish(domain, follower, &now, &mut round_delay).await;
+            self.publish(domain, follower, &now).await;
         }
     }
 
@@ -442,22 +440,11 @@ impl LateArrivalFollower {
     }
 
     /// Switches queries to the target, whose objects the caller found present.
-    /// `round_delay` is the longest commit-to-serve delay settled in this round.
-    async fn publish(
-        &self,
-        domain: &Domain,
-        follower: &mut Follower,
-        now: impl Fn() -> u64,
-        round_delay: &mut Option<u64>,
-    ) {
+    async fn publish(&self, domain: &Domain, follower: &mut Follower, now: impl Fn() -> u64) {
         let Some(target) = follower.target.take() else {
             return;
         };
-        // A switch can serve several commits; its delay is the oldest one's.
-        let committed_ms = follower
-            .oldest_unserved
-            .and_then(|time| time.committed_ms)
-            .or(target.commit.time.committed_ms);
+        let committed_ms = target.commit.time.committed_ms;
         let _publish = self.publication.write().await;
         let mut inner = domain.inner.take().await;
         let switched_at = now();
@@ -475,11 +462,7 @@ impl LateArrivalFollower {
         follower.waiting_warning = None;
         let mut lag = self.lag.lock();
         if was_ready && let Some(ms) = committed_ms {
-            let delay = switched_at
-                .saturating_sub(ms)
-                .max(round_delay.unwrap_or_default());
-            *round_delay = Some(delay);
-            lag.settled_ms = delay;
+            lag.settled_ms = switched_at.saturating_sub(ms);
         }
         lag.waiting_ms = follower.waiting().map(|time| time.waiting_since_ms);
     }
@@ -874,7 +857,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn settled_lag_uses_the_oldest_commit_served_by_one_switch() {
+    async fn a_switch_over_several_commits_holds_the_delay_of_the_version_it_serves() {
         let (store, prefix, mut writer) = new_log().await;
         let now = 1_800_000_000_000;
         commit(&mut writer, now - 14_000, vec![create_table()]).await;
@@ -926,88 +909,11 @@ mod tests {
             ["newest.vortex", "oldest.vortex"]
         );
         assert_eq!(copy.lag().waiting_ms, None);
-        assert_eq!(copy.lag_at(switched_at), Duration::from_secs(14));
-        assert_eq!(copy.lag_at(switched_at + 10_000), Duration::from_secs(14));
-        // A table that adopts the switch later measures from the same commit.
+        // The served version is the newest commit, made 4 seconds before the switch.
+        assert_eq!(copy.lag_at(switched_at), Duration::from_secs(4));
+        assert_eq!(copy.lag_at(switched_at + 10_000), Duration::from_secs(4));
         let followed = domain.inner.take().await.followed(0);
-        assert_eq!(followed.oldest_unserved_ms, Some(now - 13_000));
-        assert_eq!(followed.timed_revision, Some((1, now - 13_000)));
-    }
-
-    #[tokio::test]
-    async fn settled_lag_keeps_the_longest_delay_of_switches_in_one_round() {
-        let (store, prefix, mut writer) = new_log().await;
-        let now = 1_800_000_000_000;
-        commit(&mut writer, now - 41_000, vec![create_table()]).await;
-        let domain = open_domain(Arc::clone(&store), prefix).await;
-        let copy = copy(&domain);
-
-        commit(
-            &mut writer,
-            now - 40_000,
-            vec![add_data_file("waiting.vortex")],
-        )
-        .await;
-        assert_eq!(
-            copy.advance(&domain, 0, || now - 30_000)
-                .await
-                .expect("wait for the target's file")
-                .revision,
-            0
-        );
-        // A later commit that adds no file arrives while the target waits.
-        commit(
-            &mut writer,
-            now - 20_000,
-            vec![Action::new(Kind::AdvanceSeq(proto::AdvanceSeq {
-                table_id: TABLE_ID.to_string(),
-                to: 5,
-            }))],
-        )
-        .await;
-        assert_eq!(
-            copy.advance(&domain, 0, || now - 10_000)
-                .await
-                .expect("read the later commit and keep waiting")
-                .revision,
-            0
-        );
-        assert_eq!(copy.lag_at(now - 10_000), Duration::from_secs(30));
-
-        store
-            .put(&data_file_key("waiting.vortex"), "file".into())
-            .await
-            .expect("deliver the target's file");
-        assert_eq!(
-            copy.advance(&domain, 0, || now)
-                .await
-                .expect("serve the target and then the later commit")
-                .revision,
-            2
-        );
-        assert_eq!(copy.follower.lock().await.served, 3);
-        assert_eq!(copy.lag().waiting_ms, None);
-        assert_eq!(copy.lag_at(now), Duration::from_secs(40));
-        assert_eq!(copy.lag_at(now + 10_000), Duration::from_secs(40));
-
-        // The next round starts again from its own commit.
-        commit(
-            &mut writer,
-            now + 58_000,
-            vec![Action::new(Kind::AdvanceSeq(proto::AdvanceSeq {
-                table_id: TABLE_ID.to_string(),
-                to: 6,
-            }))],
-        )
-        .await;
-        assert_eq!(
-            copy.advance(&domain, 0, || now + 60_000)
-                .await
-                .expect("serve the next commit")
-                .revision,
-            3
-        );
-        assert_eq!(copy.lag_at(now + 60_000), Duration::from_secs(2));
+        assert_eq!(followed.timed_revision, Some((1, now - 3_000)));
     }
 
     fn add_data_file(name: &str) -> Action {
@@ -1940,10 +1846,9 @@ mod tests {
         );
         assert_eq!(copy.follower.lock().await.served, 3);
         assert_eq!(served_files(&domain).await, ["next.vortex"]);
-        // Both switches reach queries in one round, which keeps the longer delay.
         assert_eq!(
             copy.lag_at(delivered),
-            Duration::from_millis(delivered - start)
+            Duration::from_millis(delivered - next)
         );
     }
 
@@ -2006,7 +1911,7 @@ mod tests {
             follower.target.as_ref().map(|target| target.commit.number),
             None
         );
-        assert_eq!(copy.lag_at(served_at), Duration::from_secs(2));
+        assert_eq!(copy.lag_at(served_at), Duration::from_millis(1_001));
     }
 
     #[tokio::test]
