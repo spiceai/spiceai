@@ -151,7 +151,7 @@ fn load_weights<'a>(
 ) -> futures::future::BoxFuture<'a, Result<std::sync::Arc<dyn Chat>>> {
     Box::pin(async move {
         if let Some(cfg) = options.distributed {
-            distributed::ensure_insecure_allowed(cfg, options.reasoning.model_name)?;
+            llms::chat::ensure_insecure_allowed(cfg, options.reasoning.model_name)?;
             // A rank other than 0 lends its GPU and never reads the weights: the head sends each
             // rank its share.
             if cfg.node_rank > 0 {

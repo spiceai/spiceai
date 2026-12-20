@@ -117,6 +117,20 @@ pub(crate) fn ensure_distributed_build() -> Result<(), ChatError> {
     Ok(())
 }
 
+/// Refuses to split the model `name` across nodes unless spiced runs with
+/// `--allow-insecure-connections`: the connections between the nodes, llama.cpp's RPC or the
+/// mistral.rs ring, are neither authenticated nor encrypted, so any host that reaches a node
+/// can read and change what the nodes send each other.
+pub fn ensure_insecure_allowed(cfg: &DistributedConfig, name: &str) -> Result<(), ChatError> {
+    if cfg.allow_insecure_connections {
+        Ok(())
+    } else {
+        Err(ChatError::InsecureConnectionsNotAllowed {
+            model: name.to_string(),
+        })
+    }
+}
+
 /// Translate a [`DistributedConfig`] into a per-node mistral.rs ring topology,
 /// write it to a temp `RING_CONFIG` file, and point the `RING_CONFIG` env var at
 /// it. mistral.rs reads that env var while building the pipeline (there is no
@@ -124,6 +138,7 @@ pub(crate) fn ensure_distributed_build() -> Result<(), ChatError> {
 /// Returns the temp-file guard, which must outlive the model.
 pub(crate) fn configure_ring_distributed(
     cfg: &DistributedConfig,
+    model: &str,
 ) -> Result<tempfile::TempPath, ChatError> {
     match cfg.backend {
         DistributedBackend::Ring => {}
@@ -137,6 +152,7 @@ pub(crate) fn configure_ring_distributed(
             message,
         });
     }
+    ensure_insecure_allowed(cfg, model)?;
 
     let world_size = cfg.world_size();
     let rank = cfg.node_rank;
@@ -261,5 +277,18 @@ mod tests {
             // The error must be attributed to `node_rank`, not `nodes`.
             assert_eq!(err.0, "node_rank", "world size {world_size}");
         }
+    }
+
+    /// A ring sends activations and partial sums between the nodes over plain TCP, so it needs
+    /// `--allow-insecure-connections`, as a llama.cpp split does.
+    #[cfg(feature = "distributed")]
+    #[test]
+    fn a_ring_split_without_insecure_connections_is_refused() {
+        let err = configure_ring_distributed(&ring_cfg(0, 2), "qwen")
+            .expect_err("a ring over plain TCP needs --allow-insecure-connections");
+        assert!(
+            matches!(&err, ChatError::InsecureConnectionsNotAllowed { model } if model == "qwen"),
+            "{err}"
+        );
     }
 }

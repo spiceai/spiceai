@@ -207,7 +207,7 @@ pub enum Error {
     ToolNotFound { tool: String },
 
     #[snafu(display(
-        "Model '{model}' is split across nodes over connections that are neither authenticated nor encrypted, so it loads only when spiced runs with `--allow-insecure-connections`. Start spiced with `--allow-insecure-connections` on every node in `nodes`, and only on a trusted private network: any host that reaches a node's GPU server can use that GPU."
+        "Model '{model}' is split across nodes over connections that are neither authenticated nor encrypted, so it loads only when spiced runs with `--allow-insecure-connections`. Start spiced with `--allow-insecure-connections` on every node in `nodes`, and only on a trusted private network: any host that reaches a node can read and change what the nodes send each other, and with llama.cpp, use the node's GPU."
     ))]
     InsecureConnectionsNotAllowed { model: String },
 

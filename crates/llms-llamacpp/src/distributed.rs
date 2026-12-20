@@ -34,7 +34,7 @@ use async_trait::async_trait;
 use llama_cpp::Backend;
 use llama_cpp::rpc::{self, Device};
 use llms::chat::nsql::SqlGeneration;
-use llms::chat::{Chat, DistributedConfig, Error as ChatError, Result};
+use llms::chat::{Chat, DistributedConfig, Error as ChatError, Result, ensure_insecure_allowed};
 
 /// Rank `r` serves its GPU on this port plus `r`; llama.cpp's pairwise connections between the
 /// ranks use the ports 1000 above.
@@ -224,19 +224,6 @@ fn serve_gpus(name: &str, endpoint: &str) -> Result<Arc<AtomicBool>> {
         running: Arc::clone(&running),
     });
     Ok(running)
-}
-
-/// Refuses to split the model `name` across nodes unless spiced runs with
-/// `--allow-insecure-connections`: llama.cpp's RPC connections between the nodes are neither
-/// authenticated nor encrypted, so a node's GPU server would serve any host that reaches it.
-pub(crate) fn ensure_insecure_allowed(cfg: &DistributedConfig, name: &str) -> Result<()> {
-    if cfg.allow_insecure_connections {
-        Ok(())
-    } else {
-        Err(ChatError::InsecureConnectionsNotAllowed {
-            model: name.to_string(),
-        })
-    }
 }
 
 /// A rank other than 0 lends its GPU to the head and holds its share of the model there. Its

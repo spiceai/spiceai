@@ -51,7 +51,9 @@ pub mod nsql;
 #[cfg(feature = "local_llm")]
 mod template_content;
 #[cfg(feature = "local_llm")]
-pub use crate::chat::distributed::{DistributedBackend, DistributedConfig};
+pub use crate::chat::distributed::{
+    DistributedBackend, DistributedConfig, ensure_insecure_allowed,
+};
 #[cfg(feature = "local_llm")]
 use crate::chat::distributed::{configure_ring_distributed, ensure_distributed_build};
 #[cfg(feature = "local_llm")]
@@ -462,7 +464,7 @@ pub async fn create_hf_model(
     // loader reads `RING_CONFIG` from the environment while building the
     // pipeline. The returned guard keeps the temp file alive for the model.
     let ring_config = if let Some(cfg) = distributed {
-        Some(configure_ring_distributed(&cfg)?)
+        Some(configure_ring_distributed(&cfg, reasoning.model_name)?)
     } else {
         // Defensive: clear any `RING_CONFIG` left set by a prior distributed
         // load in this process, so this single-node load can't accidentally
@@ -559,7 +561,10 @@ pub async fn create_local_model(
     // loader reads `RING_CONFIG` from the environment while building the
     // pipeline. The returned guard keeps the temp file alive for the model.
     let ring_config = if let Some(cfg) = distributed {
-        Some(configure_ring_distributed(&cfg)?)
+        Some(configure_ring_distributed(
+            &cfg,
+            options.reasoning.model_name,
+        )?)
     } else {
         // Defensive: clear any `RING_CONFIG` left set by a prior distributed
         // load in this process, so this single-node load can't accidentally

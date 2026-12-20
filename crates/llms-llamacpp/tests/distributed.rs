@@ -226,7 +226,7 @@ async fn a_split_model_needs_insecure_connections_allowed() {
         );
         assert_eq!(
             error.to_string(),
-            "Model 'qwen3-0.6b' is split across nodes over connections that are neither authenticated nor encrypted, so it loads only when spiced runs with `--allow-insecure-connections`. Start spiced with `--allow-insecure-connections` on every node in `nodes`, and only on a trusted private network: any host that reaches a node's GPU server can use that GPU.",
+            "Model 'qwen3-0.6b' is split across nodes over connections that are neither authenticated nor encrypted, so it loads only when spiced runs with `--allow-insecure-connections`. Start spiced with `--allow-insecure-connections` on every node in `nodes`, and only on a trusted private network: any host that reaches a node can read and change what the nodes send each other, and with llama.cpp, use the node's GPU.",
             "rank {rank}"
         );
         // only restarting spiced with the flag clears it, so the runtime does not retry it
