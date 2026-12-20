@@ -514,6 +514,55 @@ async fn run_small_file_pass(provider: &CayenneTableProvider) -> bool {
         .expect("the pass runs")
 }
 
+/// Retention changes the same file during two consecutive encodes. The second pass
+/// must still be able to merge the other four files and carry the new deletes.
+#[tokio::test]
+async fn repeated_deletes_on_one_file_leave_the_other_files_free_to_merge() {
+    const NAME: &str = "repeated_deletes_during_subset_encode";
+    let (provider, _temp_dir) = five_files_two_deleted_from(NAME, four_file_count_trigger()).await;
+    for first in [5, 10] {
+        let racer = provider.clone_for_write();
+        during_the_next_encode(&provider, async move {
+            delete_ids(&racer, &SessionContext::new(), first, first + 5).await;
+        });
+        let merged = run_small_file_pass(&provider).await;
+        assert!(provider.test_pre_rewrite_commit_hook.lock().is_none());
+        assert_eq!(merged, first == 10, "only the first pass loses to a delete");
+        wait_out_maintenance(&provider).await;
+    }
+    assert!(list_current(&provider).await.files.len() < 5);
+    assert_eq!(
+        position_vectors(&provider),
+        1,
+        "only the raced file remains"
+    );
+    let expected = live_ids(&[15..50, 55..250]);
+    assert_eq!(scan_sorted_ids(&provider).await, expected);
+    assert_eq!(ids_after_reopen(&provider, NAME).await, expected);
+}
+
+/// Three untouched files fall short of the four-file trigger. A collision must
+/// not defer the next pass on a table with no periodic compactor.
+#[tokio::test]
+async fn a_pick_that_needs_the_files_with_racing_deletes_still_merges_them() {
+    const NAME: &str = "retry_needs_deleted_files";
+    let (provider, _temp_dir) = five_files_two_deleted_from(NAME, four_file_count_trigger()).await;
+    let racer = provider.clone_for_write();
+    during_the_next_encode(&provider, async move {
+        let ctx = SessionContext::new();
+        delete_ids(&racer, &ctx, 5, 10).await;
+        delete_ids(&racer, &ctx, 55, 60).await;
+    });
+    assert!(!run_small_file_pass(&provider).await);
+    assert!(provider.test_pre_rewrite_commit_hook.lock().is_none());
+    wait_out_maintenance(&provider).await;
+    assert!(run_small_file_pass(&provider.clone_for_write()).await);
+    assert_eq!(position_vectors(&provider), 0);
+    let expected = live_ids(&[10..50, 60..250]);
+    assert_eq!(scan_sorted_ids(&provider).await, expected);
+    assert_eq!(ids_after_reopen(&provider, NAME).await, expected);
+}
+
 #[tokio::test]
 async fn a_table_without_a_periodic_compactor_retires_position_deletes_on_the_first_pass() {
     const NAME: &str = "no_periodic_compactor_retires_deletes";

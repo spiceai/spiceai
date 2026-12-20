@@ -4668,6 +4668,9 @@ pub struct CayenneTableProvider {
     /// one at once, so a merge that cannot shrink its tier does not repeat back
     /// to back.
     subset_pass_shrank: Arc<AtomicBool>,
+    /// Files whose position deletes changed during the last subset encode. The next
+    /// pick tries the other files once, so repeated deletes cannot block their merge.
+    subset_delete_collisions: Arc<ParkingMutex<HashSet<String>>>,
     /// Last successful current-snapshot small-file compact path
     /// ([`LastSmallFileCompactPath`] as `u8`). Shared across writer clones so
     /// benches/tests can assert subset vs full after any compact entry point.
@@ -17984,6 +17987,7 @@ impl CayenneTableProvider {
             small_file_pass_declined_at: Arc::new(AtomicU64::new(0)),
             small_files_owing_no_pass: Arc::new(AtomicUsize::new(0)),
             subset_pass_shrank: Arc::new(AtomicBool::new(false)),
+            subset_delete_collisions: Arc::default(),
             last_small_file_compact_path: Arc::new(AtomicU8::new(
                 LastSmallFileCompactPath::None as u8,
             )),
@@ -21040,6 +21044,7 @@ impl CayenneTableProvider {
             small_file_pass_declined_at: Arc::clone(&self.small_file_pass_declined_at),
             small_files_owing_no_pass: Arc::clone(&self.small_files_owing_no_pass),
             subset_pass_shrank: Arc::clone(&self.subset_pass_shrank),
+            subset_delete_collisions: Arc::clone(&self.subset_delete_collisions),
             last_small_file_compact_path: Arc::clone(&self.last_small_file_compact_path),
             compaction_backoff: Arc::clone(&self.compaction_backoff),
             current_dir_generation: Arc::clone(&self.current_dir_generation),
@@ -30601,13 +30606,35 @@ impl CayenneTableProvider {
             }
             return Ok(false);
         }
-        // Recorded rather than propagated bare, as the listing's failure is: a
-        // partitioned table's selection reads its files' keys from the catalog.
-        let merge_set = match self.small_file_merge_set(&snapshot_id, &files, &cfg).await {
-            // A backlog a pass limited to one merge left may be too few files for a
-            // full pick, but enough for one merge.
-            Ok(None) => self.one_merge_backlog_set(&snapshot_id, &files, &cfg).await,
-            selected => selected,
+        // Only the pick excludes files that lost the last pass to a delete. The
+        // rewrite still needs the full listing to carry them and their deletes.
+        // If the others cannot merge, use the ordinary pick on this same trigger.
+        let collisions = std::mem::take(&mut *self.subset_delete_collisions.lock());
+        let others = (!collisions.is_empty()).then(|| {
+            files
+                .iter()
+                .filter(|(path, _)| !collisions.contains(file_name_of(path)))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        let mut pick_from = others.as_deref().unwrap_or(&files);
+        let merge_set = loop {
+            let selected = match self
+                .small_file_merge_set(&snapshot_id, pick_from, &cfg)
+                .await
+            {
+                // A backlog left by a pass limited to one merge may still qualify.
+                Ok(None) => {
+                    self.one_merge_backlog_set(&snapshot_id, pick_from, &cfg)
+                        .await
+                }
+                selected => selected,
+            };
+            if matches!(selected, Ok(None)) && pick_from.len() < files.len() {
+                pick_from = &files;
+            } else {
+                break selected;
+            }
         };
         let merge_set = match merge_set {
             Ok(merge_set) => merge_set,
@@ -30645,7 +30672,7 @@ impl CayenneTableProvider {
 
         // Recorded as the first selection's failure is.
         let candidate = match self
-            .repick_within_one_merge(&snapshot_id, &files, &cfg, candidate)
+            .repick_within_one_merge(&snapshot_id, pick_from, &cfg, candidate)
             .await
         {
             Ok(candidate) => candidate,
@@ -30663,8 +30690,8 @@ impl CayenneTableProvider {
             number_picker_candidate_files: picked_files,
             compaction_trigger_files: cfg.trigger_files,
         });
-        let candidate = self.with_position_deleted_files(candidate, &files);
-        let candidate = self.pick_within_one_merge(candidate, &files);
+        let candidate = self.with_position_deleted_files(candidate, pick_from);
+        let candidate = self.pick_within_one_merge(candidate, pick_from);
 
         let total_bytes: u64 = files.iter().map(|(_, sz)| *sz).sum();
         let write_amp_x100 = subset_write_amp_x100(total_bytes, candidate.total_bytes);
@@ -32315,7 +32342,15 @@ impl CayenneTableProvider {
         // the only deletes it holds.
         let positions_now = self.pk_deletion_strategy.position_cache().load_full();
         let picked_now = picked_position_delete_lengths(&positions_now, picked);
-        if picked_now != *applied_lengths || self.get_current_snapshot_id() != source_snapshot_id {
+        let replaced = self.get_current_snapshot_id() != source_snapshot_id;
+        if replaced || picked_now != *applied_lengths {
+            if !replaced {
+                *self.subset_delete_collisions.lock() = picked_now
+                    .into_iter()
+                    .filter(|(name, length)| applied_lengths.get(*name) != Some(length))
+                    .map(|(name, _)| name.to_owned())
+                    .collect();
+            }
             tracing::debug!(
                 target: "cayenne::compaction",
                 table,
