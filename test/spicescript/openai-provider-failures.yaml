@@ -26,7 +26,7 @@ spicepod:
 steps:
   - source-exec:
       api:
-        - &healthy |
+        - |
           path: /v1/chat/completions
           headers: { content-type: application/json }
           body: '{"id":"c-ok","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"healthy answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}'

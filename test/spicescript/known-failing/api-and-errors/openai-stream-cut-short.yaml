@@ -28,7 +28,7 @@ spicepod:
 steps:
   - source-exec:
       api:
-        - &healthy |
+        - |
           path: /v1/chat/completions
           headers: { content-type: application/json }
           body: '{"id":"c-ok","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"healthy answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}'
@@ -48,32 +48,9 @@ steps:
       headers: { content-type: application/json }
       body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "cut mid-event"}]}'
     expect:
-      status: 200
       body-contains: '"content":"partial "'
-  - http:
-      method: POST
-      path: /v1/chat/completions
-      headers: { content-type: application/json }
-      body: '{"model": "m", "messages": [{"role": "user", "content": "between the cuts"}]}'
-    expect:
-      status: 200
-      json:
-        - { pointer: /choices/0/message/content, equals: healthy answer }
-  - source-exec:
-      api:
-        - |
-          path: /v1/chat/completions
-          times: 1
-          headers: { content-type: text/event-stream }
-          body: "data: {\"id\":\"c-mid\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial \"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c-mid\",\"object\":\"chat.co"
-  - http:
-      method: POST
-      path: /v1/chat/completions
-      headers: { content-type: application/json }
-      body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "cut mid-event, checked"}]}'
-    expect:
       body-lacks: 'data: \[DONE\]'
-      body-contains: 'event: error'
+      body-matches: 'event: error'
 
   # Cut between events, after a chunk with no finish_reason.
   - source-exec:

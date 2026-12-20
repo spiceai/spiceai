@@ -117,9 +117,9 @@
     {
       "run": "openai-stream-cut-short",
       "who": "default",
-      "key": "http: {\"body\":\"{\\\"model\\\": \\\"m\\\", \\\"stream\\\": true, \\\"messages\\\": [{\\\"role\\\": \\\"user\\\", \\\"content\\\": \\\"cut mid-event, checked\\\"}]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/chat/completions\"}",
+      "key": "http: {\"body\":\"{\\\"model\\\": \\\"m\\\", \\\"stream\\\": true, \\\"messages\\\": [{\\\"role\\\": \\\"user\\\", \\\"content\\\": \\\"cut mid-event\\\"}]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/chat/completions\"}",
       "kind": "error",
-      "signature": "body lacks 'event: error': data: {\"id\":\"c-mid\",\"choices\":[{\"delta\":{\"content\":\"partial \",\"function_call\":null,\"refusal\":null,\"role\":\"assistant\",\"tool_calls\":null},\"index\":0}],\"created\":1,\"model\":\"m\",\"service_tier\":null,\"system_…; body matches /data: \\[DONE\\]/ at 'data: [DONE]'",
+      "signature": "body does not match /event: error/: data: {\"choices\":[{\"delta\":{\"content\":\"partial \",\"function_call\":null,\"refusal\":null,\"role\":\"assistant\",\"tool_calls\":null},\"index\":0}],\"created\":1,\"id\":\"c-mid\",\"model\":\"m\",\"object\":\"chat.completion.chunk\",\"service_tier\":null,\"system_fingerprint\":null,\"usage\":null}",
       "group": "api-and-errors"
     },
     {
