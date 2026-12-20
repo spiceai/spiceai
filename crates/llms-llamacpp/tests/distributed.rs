@@ -57,6 +57,9 @@ const PORT_TAKEN: &str = "SPICE_LLAMACPP_TEST_PORT_TAKEN";
 /// Set in the environment of the process `head_of_two_ranks_decoding_together` runs in.
 const HEAD_TOGETHER: &str = "SPICE_LLAMACPP_TEST_HEAD_TOGETHER";
 
+/// Set in the environment of the process `head_that_loses_rank_one` runs in.
+const LOSES_RANK: &str = "SPICE_LLAMACPP_TEST_LOSES_RANK";
+
 /// `world` nodes on this machine, as spiced sees them with `--allow-insecure-connections`,
 /// which a model split over llama.cpp RPC needs.
 fn topology(node_rank: usize, world: usize) -> DistributedConfig {
@@ -639,6 +642,93 @@ async fn head_with_a_silent_rank() {
         eprintln!("the head never noted what it waits for; its log: {log}");
     }
     std::process::exit(i32::from(!noted));
+}
+
+/// The head of two ranks whose rank 1 stops after the model loads, run only by
+/// `a_lost_rank_fails_the_request_and_not_the_head` in a process of its own. Without `LOSES_RANK`
+/// it does nothing.
+#[tokio::test]
+async fn head_that_loses_rank_one() {
+    if std::env::var_os(LOSES_RANK).is_none() {
+        return;
+    }
+    let weights = [local_gguf().await];
+    let engine = llms::chat::engine::engine_for(&weights).expect("a .gguf goes to llama.cpp");
+    let mut rank_one = RankOne(
+        Command::new(std::env::current_exe().expect("the test binary's path"))
+            .args(["--exact", "distributed::rank_one", "--nocapture"])
+            .env(RANK_ONE, "1")
+            .spawn()
+            .expect("rank 1 starts"),
+    );
+    let cfg = topology(0, 2);
+    let split: Arc<dyn Chat> = (engine.load)(&weights, options(Some(&cfg)))
+        .await
+        .expect("the model loads split across the two ranks");
+    split
+        .health()
+        .await
+        .expect("the split is healthy while both ranks serve");
+    rank_one.0.kill().expect("rank 1 stops");
+    rank_one.0.wait().expect("rank 1 is reaped");
+    eprintln!("rank 1 stopped; the head sends a request");
+    let reply = tokio::time::timeout(
+        Duration::from_secs(60),
+        split.chat_request(request(json!({
+            "model": "qwen3",
+            "messages": [{ "role": "user", "content": PROMPTS[0] }],
+            "temperature": 0,
+            "reasoning_effort": "none",
+            "max_tokens": 8,
+        }))),
+    )
+    .await
+    .expect("the request ends once rank 1 is gone");
+    assert!(
+        reply.is_err(),
+        "a request answered without rank 1: {reply:?}"
+    );
+    eprintln!("the request failed: {:?}", reply.err());
+    let started = std::time::Instant::now();
+    let again = tokio::time::timeout(
+        Duration::from_secs(10),
+        split.chat_request(request(json!({
+            "model": "qwen3",
+            "messages": [{ "role": "user", "content": PROMPTS[1] }],
+            "temperature": 0,
+            "reasoning_effort": "none",
+            "max_tokens": 8,
+        }))),
+    )
+    .await
+    .expect("a later request ends at once");
+    let elapsed = started.elapsed();
+    let again = again
+        .expect_err("a later request answered without rank 1")
+        .to_string();
+    eprintln!("a later request failed after {elapsed:?}: {again}");
+    assert!(
+        again.contains("lost rank 1 at 127.0.0.1:"),
+        "a later request's error names the rank lost: {again}"
+    );
+    let health = split
+        .health()
+        .await
+        .expect_err("the split is not healthy without rank 1")
+        .to_string();
+    eprintln!("health after rank 1 stopped: {health}");
+    assert!(
+        health.contains("lost rank 1 at 127.0.0.1:"),
+        "the health check names the rank lost: {health}"
+    );
+}
+
+/// A rank that stops while the model is loaded fails the head's next request, and the head's
+/// process lives on, so its executor can load the model again once the scheduler places it.
+#[tokio::test]
+async fn a_lost_rank_fails_the_request_and_not_the_head() {
+    let status = run_head("distributed::head_that_loses_rank_one", LOSES_RANK);
+    assert!(status.success(), "the head's checks failed: {status}");
 }
 
 /// A rank whose port accepts connections and never answers llama.cpp's handshake does not stop

@@ -13,7 +13,7 @@ autotests = false
 
 [dependencies]
 aho-corasick = "1.1.4"
-llama-cpp-src = { git = "https://github.com/spiceai/llama.cpp", rev = "75f065a6a4942bef1b1bf5bdef459102c98204e1" } # branch: spiceai-v1.1.0 (tag v1.1.0-spiceai.1, the merge of spiceai/llama.cpp#49: upstream v1.1.0)
+llama-cpp-src = { git = "https://github.com/spiceai/llama.cpp", rev = "9b06e6ceaa52e51aa7bea39426446f7c5aaaffa3" } # branch: lukim/rpc-lost-rank (spiceai/llama.cpp#56, on spiceai-v1.1.0: a lost RPC server fails the work on it, not the process); pin its merge commit once it merges
 snafu.workspace = true
 tracing.workspace = true
 

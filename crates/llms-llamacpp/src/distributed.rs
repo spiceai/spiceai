@@ -338,9 +338,40 @@ fn head_gpu_address(cfg: &DistributedConfig) -> Result<String> {
     ipv4(&cfg.nodes[0])
 }
 
+/// The endpoints of a split's ranks, in rank order, which the head reaches their GPUs at.
+#[derive(Debug, Clone)]
+pub(crate) struct Ranks(Vec<String>);
+
+impl Ranks {
+    /// A rank whose connection failed, and its endpoint.
+    pub(crate) fn lost(&self) -> Option<(usize, &str)> {
+        lost_rank(&self.0, rpc::connection_failed).map(|rank| (rank, self.0[rank].as_str()))
+    }
+}
+
+/// The first rank after the head's own GPU (rank 0) whose connection `failed`, else rank 0 if
+/// its connection failed. A rank lost during an all-reduce also makes the head's own GPU server
+/// drop the head, so rank 0's connection fails too, and the rank that stopped is the one to name.
+fn lost_rank(endpoints: &[String], failed: impl Fn(&str) -> bool) -> Option<usize> {
+    (1..endpoints.len())
+        .chain(0..endpoints.len().min(1))
+        .find(|&rank| failed(&endpoints[rank]))
+}
+
+/// The error of each request to a split that lost `rank`, and of its health check.
+pub(crate) fn lost(name: &str, rank: usize, endpoint: &str) -> String {
+    format!(
+        "Model '{name}' lost rank {rank} at {endpoint}, a node it is split across: that node stopped, or the connection to it broke. The model fails every request until it loads again with every rank serving."
+    )
+}
+
 /// The head serves its own GPU at its own `nodes` address, waits for every other rank
-/// to serve theirs, and returns all of them in rank order, for the model to be split across.
-pub(crate) async fn reach_ranks(cfg: &DistributedConfig, name: &str) -> Result<Vec<Device>> {
+/// to serve theirs, and returns all of them in rank order, for the model to be split across,
+/// with the ranks' endpoints.
+pub(crate) async fn reach_ranks(
+    cfg: &DistributedConfig,
+    name: &str,
+) -> Result<(Vec<Device>, Ranks)> {
     ensure_insecure_allowed(cfg, name)?;
     let world = cfg.world_size();
     let head_gpu = {
@@ -432,7 +463,7 @@ pub(crate) async fn reach_ranks(cfg: &DistributedConfig, name: &str) -> Result<V
             .collect::<Vec<_>>()
             .join(", ")
     );
-    Ok(devices)
+    Ok((devices, Ranks(endpoints)))
 }
 
 /// Where the ranks reach each other for the all-reduce: the split's device `i` first reaches device
@@ -468,7 +499,10 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use super::{PROBE_TIMEOUT, head_gpu_address, host, listening, served_by_head, took_probe};
+    use super::{
+        PROBE_TIMEOUT, head_gpu_address, host, listening, lost, lost_rank, served_by_head,
+        took_probe,
+    };
     use llms::chat::{DistributedBackend, DistributedConfig};
 
     #[test]
@@ -500,6 +534,22 @@ mod tests {
         assert_eq!(
             served_by_head("glm", "10.42.9.100", Some("http://192.168.1.100:8090")),
             "Model 'glm' is served by the head at http://192.168.1.100:8090; this machine holds part of it, so send requests there."
+        );
+    }
+
+    #[test]
+    fn a_lost_rank_is_named_before_the_heads_own_gpu() {
+        let endpoints: Vec<String> = ["10.0.0.1:50052", "10.0.0.2:50053", "10.0.0.3:50054"]
+            .map(String::from)
+            .into();
+        assert_eq!(lost_rank(&endpoints, |_| false), None);
+        assert_eq!(lost_rank(&endpoints, |at| at == "10.0.0.1:50052"), Some(0));
+        assert_eq!(lost_rank(&endpoints, |at| at != "10.0.0.2:50053"), Some(2));
+        assert_eq!(lost_rank(&endpoints, |_| true), Some(1));
+        assert_eq!(lost_rank(&[], |_| true), None);
+        assert_eq!(
+            lost("glm", 2, "10.0.0.3:50054"),
+            "Model 'glm' lost rank 2 at 10.0.0.3:50054, a node it is split across: that node stopped, or the connection to it broke. The model fails every request until it loads again with every rank serving."
         );
     }
 

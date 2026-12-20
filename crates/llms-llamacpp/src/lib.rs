@@ -289,6 +289,9 @@ pub struct LlamaCpp {
     /// How many requests read their prompt's end in a step beside other requests, which the
     /// decode thread counts.
     prompt_ends_in_steps: Arc<AtomicUsize>,
+    /// The ranks of a model split across nodes, which fails every request once it loses one.
+    /// `None` for a model on this node only.
+    ranks: Option<distributed::Ranks>,
 }
 
 /// A model's chat template: one, or named ones from a `tokenizer_config.json`, which a request
@@ -432,9 +435,13 @@ impl LlamaCpp {
         };
         // A distributed model: the head reaches every rank's GPU and splits the model across
         // them.
-        let devices = match options.distributed {
-            None => Vec::new(),
-            Some(cfg) => distributed::reach_ranks(cfg, options.reasoning.model_name).await?,
+        let (devices, ranks) = match options.distributed {
+            None => (Vec::new(), None),
+            Some(cfg) => {
+                let (devices, ranks) =
+                    distributed::reach_ranks(cfg, options.reasoning.model_name).await?;
+                (devices, Some(ranks))
+            }
         };
         let (ready_tx, ready_rx) = oneshot::channel();
         let name = options.reasoning.model_name.to_string();
@@ -564,7 +571,14 @@ impl LlamaCpp {
             context_window: loaded.context_window,
             reused_prompt_tokens: loaded.reused_prompt_tokens,
             prompt_ends_in_steps: loaded.prompt_ends_in_steps,
+            ranks,
         })
+    }
+
+    /// The error of every request while the model, split across nodes, has lost one of them.
+    fn lost_rank(&self) -> Option<String> {
+        let (rank, endpoint) = self.ranks.as_ref()?.lost()?;
+        Some(distributed::lost(&self.model_name, rank, endpoint))
     }
 
     /// How many prompt tokens the last request read from the KV cache the request before it
@@ -665,6 +679,9 @@ impl LlamaCpp {
         req: &CreateChatCompletionRequest,
         namespace: &CacheNamespace,
     ) -> std::result::Result<Vec<mpsc::Receiver<Event>>, OpenAIError> {
+        if let Some(message) = self.lost_rank() {
+            return Err(api_error(&message));
+        }
         let choices = choice_count(req)?;
         let reasoning = reasoning_controls(
             req.reasoning_effort.as_ref(),
@@ -829,8 +846,14 @@ impl Chat for LlamaCpp {
     }
 
     async fn health(&self) -> Result<()> {
-        // A model that loaded is healthy; the decode thread lives as long as `self`.
-        Ok(())
+        // A model that loaded is healthy until it loses a node it is split across; the decode
+        // thread lives as long as `self`.
+        match self.lost_rank() {
+            Some(message) => Err(ChatError::HealthCheckError {
+                source: message.into(),
+            }),
+            None => Ok(()),
+        }
     }
 
     async fn chat_stream(
@@ -4739,6 +4762,7 @@ mod tests {
             context_window: 0,
             reused_prompt_tokens: Arc::default(),
             prompt_ends_in_steps: Arc::default(),
+            ranks: None,
         };
         (llama, queued)
     }
@@ -6096,6 +6120,7 @@ mod tests {
             context_window: 0,
             reused_prompt_tokens: Arc::default(),
             prompt_ends_in_steps: Arc::default(),
+            ranks: None,
         };
         let mut req = serde_json::json!({
             "model": "inkling",
