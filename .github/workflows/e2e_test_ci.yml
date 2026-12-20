@@ -356,6 +356,16 @@ jobs:
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 1
 
+      # The check the build-spiced action runs before spiced, before the cache restore
+      # writes anything: a volume without room for the build refuses it here, by name,
+      # rather than failing mid-compile on `No space left on device` (#12794).
+      - name: Preflight disk space
+        run: |
+          bash scripts/preflight_build_disk.sh \
+            "$GITHUB_WORKSPACE/target" \
+            "${RUNNER_TEMP:-}" \
+            "${TMPDIR:-}"
+
       - name: Set REL_VERSION from version.txt
         run: python3 ./.github/scripts/get_release_version.py
 
