@@ -25,7 +25,8 @@ name: Trunk tests
 # the configuration `make install` builds and no merge-queue job compiles.
 #
 # It tests the binaries the merge queue already built for that commit (E2E Test
-# CI's build_linux_x86_64), and builds them only when no run still holds them.
+# CI's build_linux_x86_64 and build_linux_x86_64_cli), and builds them only when
+# no run still holds them.
 # It retests HEAD even when an earlier run already tested it: a repeat that
 # fails points at a flake or the environment rather than a commit.
 #
@@ -108,13 +109,24 @@ jobs:
             # and an arbitrary release/* branch may not be protected.
             [[ "$BRANCH" =~ ^release/[0-9]+\.[0-9]+(\.[0-9]+)?(-rc\.?[0-9]+)?$ ]] || { echo "::error::branch must be a versioned release branch (release/X.Y), not '$BRANCH'"; exit 1; }
           fi
+          # A run holds spiced in build_linux_x86_64 and the spice CLI in
+          # build_linux_x86_64_cli, which its `Build Linux x64 CLI binaries` job
+          # uploads. A run of a workflow file without that job (an older trunk
+          # commit, a release branch) holds both in build_linux_x86_64.
           holds_build() {
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1/artifacts" \
-              -q '.artifacts[] | select(.expired | not) | .name' | grep -qx build_linux_x86_64
+            local names
+            names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1/artifacts?per_page=100" --paginate \
+              -q '.artifacts[] | select(.expired | not) | .name')
+            grep -qx build_linux_x86_64 <<<"$names" || return 1
+            grep -qx build_linux_x86_64_cli <<<"$names" && return 0
+            local jobs
+            jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1/jobs?per_page=100&filter=latest" --paginate \
+              -q '.jobs[].name') || return 1
+            ! grep -qx 'Build Linux x64 CLI binaries' <<<"$jobs"
           }
           if [ -n "$RUN_ID" ]; then
             [ "$GIVEN_WORKFLOW" = "E2E Test CI" ] || { echo "::error::Run $RUN_ID is a $GIVEN_WORKFLOW run, not E2E Test CI"; exit 1; }
-            holds_build "$RUN_ID" || { echo "::error::Run $RUN_ID no longer holds build_linux_x86_64"; exit 1; }
+            holds_build "$RUN_ID" || { echo "::error::Run $RUN_ID no longer holds build_linux_x86_64, or holds it without build_linux_x86_64_cli"; exit 1; }
             run="$RUN_ID"
             sha=$(gh run view "$RUN_ID" -R "$GITHUB_REPOSITORY" --json headSha -q .headSha)
           else
@@ -307,7 +319,15 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BUILD_RUN: ${{ needs.resolve.outputs.build_run }}
-        run: gh run download "$BUILD_RUN" -R "$GITHUB_REPOSITORY" -n build_linux_x86_64 -D ./build
+        # build_linux_x86_64 and, from a run that built the CLI in its own job,
+        # build_linux_x86_64_cli (see `holds_build` above). gh extracts each artifact
+        # a pattern matches into a directory of its own, so the binaries are moved up.
+        run: |
+          set -euo pipefail
+          gh run download "$BUILD_RUN" -R "$GITHUB_REPOSITORY" -p 'build_linux_x86_64*' -D "$RUNNER_TEMP/e2e-build"
+          mkdir -p ./build
+          find "$RUNNER_TEMP/e2e-build" -type f \( -name spiced -o -name spice \) -exec mv {} ./build/ \;
+          ls -la ./build
 
       - name: Download this run's build
         if: needs.resolve.outputs.build_run == ''

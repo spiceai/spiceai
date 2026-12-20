@@ -696,7 +696,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             name: "reads-linearizable",
             family: "reads",
-            mode: "reads",
+            mode: "reads-index-load",
             bound: 0,
             seed: None,
             failure: "",
@@ -704,7 +704,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             name: "reads-bounded",
             family: "reads",
-            mode: "reads",
+            mode: "reads-index-load",
             bound: 1,
             seed: None,
             failure: "",
@@ -3753,6 +3753,10 @@ fn additional_runs() -> Vec<Run> {
     // Persisted lookup-index runs, named for the data files they cover.
     for (name, failure) in [
         ("index-runs", ""),
+        (
+            "index-runs-register-before-files-live",
+            "a data commit's run covers live files",
+        ),
         (
             "index-runs-delete-while-live",
             "registered run's file exists",

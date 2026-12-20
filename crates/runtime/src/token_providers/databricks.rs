@@ -158,7 +158,7 @@ impl DatabricksM2MTokenProvider {
                     }) => {
                         backoff.reset();
                         tracing::debug!("M2M token refreshed; expires in {}", expires_in);
-                        let _ = cloned_tx.send(access_token.clone());
+                        let _ = cloned_tx.send(access_token);
                         next_wait = next_token_refresh_wait(expires_in);
                     }
                     Err(e) => {
@@ -956,7 +956,8 @@ pub async fn get_u2m_token_provider(
     client_id: &str,
     token_provider_registry: &Arc<TokenProviderRegistry>,
 ) -> Result<Arc<dyn TokenProvider>, Error> {
-    token_provider_registry
+    // Building a U2M provider cannot fail, so neither can the lookup.
+    let Ok(provider) = token_provider_registry
         .get_or_create_provider::<DatabricksU2MTokenProvider, std::convert::Infallible, _, _>(
             format!("databricks_u2m_{endpoint}_{client_id}"),
             || async {
@@ -966,10 +967,8 @@ pub async fn get_u2m_token_provider(
                 ))
             },
         )
-        .await
-        .map_err(|err| Error::UnableToGetToken {
-            source: Box::new(err),
-        })
+        .await;
+    Ok(provider)
 }
 
 #[cfg(all(test, feature = "databricks"))]

@@ -1083,12 +1083,14 @@ pub struct VortexConfig {
     /// When unset, writes use the current `DataFusion` session target partition count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_concurrency: Option<usize>,
-    /// Minimum number of "small" Vortex files that must accumulate in the current
-    /// snapshot before tiered compaction is eligible to run. Files are classified
-    /// as "small" when their size is below `target_vortex_file_size_mb / 4`. The
-    /// compactor also requires that the eligible tier's total size meets the
-    /// per-tier target before rewriting the current snapshot (see
-    /// [`crate::provider::compaction`]).
+    /// Minimum number of files a compaction tier must hold before tiered
+    /// compaction rewrites it: the Small tier holds files below
+    /// `target_vortex_file_size_mb / 4`, the Mid tier files below half the
+    /// target. On a partitioned table only files that can merge within their
+    /// partition count. The tier's total size must also reach its byte target
+    /// (see [`crate::provider::compaction`]), except that a table with no
+    /// primary key also qualifies its Small tier by file count alone when
+    /// it meets both the trigger and the effective pick size.
     ///
     /// Defaults to 8.
     #[serde(default = "default_compaction_trigger_files")]

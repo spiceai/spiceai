@@ -169,8 +169,8 @@ Internal constants, not head fields and not user settings:
 | Checkpoint page uploads | Pages of one checkpoint uploaded at once | 32 to an object store, 2 to a local directory |
 | Log retention | How long log objects stay after the floor passes them | 10 minutes |
 | T | Retention of data files and deletion vectors | 1 hour |
-| S | Replica view lag: a replica query serves every commit acknowledged at least S before it started | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
-| G | Head-read deadline: how long a query waits for its confirming GET's response | 10 s, counted from the GET's send |
+| S | Replica view lag: a replica query serves every commit acknowledged at least S before it started, except during a version switch that loads lookup indexes | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
+| G | Head-read deadline: how long a query waits for its confirming GET | 10 s, counted from the GET's send |
 | Evidence horizon | Retention of attempt ids in checkpoints, measured on the store time of the batch each checkpoint ends at | 1 hour |
 | Lease duration | How long a writer lease lasts without renewal; renewed every third of it | 30 s |
 
@@ -572,8 +572,18 @@ same way; see
 ## Readers
 
 - **A replica confirms the head when a query needs it.** Every query serves at
-  least each commit acknowledged S (the view lag) before it started: it reuses
-  a scan view whose head read was sent at most S before the query arrived, or
+  least each commit acknowledged S (the view lag) before it started, except
+  during a version switch that loads lookup indexes. The switch publishes the
+  index together with the file list, schema, and statistics. A bounded replica
+  serves the previous version until the switch completes, even past S, and
+  `dataset_acceleration_replica_lag_ms` reports the gap. The previous version
+  keeps its original confirmation time. A run that cannot load leaves its
+  files readable in full at the new version. A load with no bytes received or
+  run decoded for G drops its unfinished runs. S = 0 waits for the switch to
+  the confirmed version, even if a newer version is already loading. G limits
+  the confirming GET and serves as the run's idle window.
+  Bounding the switch by the freshness target is a possible follow-up.
+  A query reuses a scan view whose head read was sent at most S before the query arrived, or
   else waits for the first view whose head read was sent after it arrived, and
   shares that read with the queries around it. S is the lag a read-only
   `changes` dataset's writer reuses a view for, and it applies to every
@@ -596,8 +606,9 @@ same way; see
   `reads-response-time`, and with S = 0 so does serving a GET sent before the
   query started: `reads-tick-only`.
 - **A replica's query stops at its read deadline:** T after the confirming
-  GET's send, on its own clock. A read error after that is reported as the
-  query having outlived its files
+  GET's send, on its own clock. While serving the previous version during an
+  index load, it keeps that version's deadline. A read error after that is
+  reported as the query having outlived its files
   ([Data files: retirement and orphans](#data-files-retirement-and-orphans)).
 - **Cost.** An unchanged head costs one GET with no body. Readers outnumber
   writers, which is why a poll is one GET. Every system surveyed (SlateDB, Lance,
@@ -855,7 +866,20 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
 - **The cold tier:** its file list, inline in the state (`AddColdFiles`,
   `ClearColdFiles`, `ClearColdStats`).
 - **Index runs and partitions:** `AddIndexRun`, `RemoveIndexRun` and
-  `AddPartition`.
+  `AddPartition`. A write can upload its lookup-index run before publishing
+  the data. The record that makes the files live then carries `AddIndexRun`
+  for the uploaded run, alongside any full-text run. A replica can load those
+  runs as soon as it follows the data commit. Read-back builds and background
+  merges register their runs in a separate record. A run up to 8 MiB uses one
+  PUT, and larger runs use multipart upload with at most four parts in flight.
+  If the upload for the data commit fails, the record is not published.
+  If the lookup build cannot complete, the data can commit without coverage
+  and uncovered files are read in full. If memory is refused during upload,
+  the writer retains its coverage and registers the runs later. Until then,
+  replicas read the files in full. The model checks that a registered run's
+  object exists and that every file covered by a data commit's run is live in
+  that record. Its control registers a run before its files go live
+  (model: `index-runs`, `index-runs-register-before-files-live`).
 - **Small writes:** the inline tier's rows and deletes, and the insert records
   that track re-inserted keys (`AddInlinedData`, `UpdateInlinedData`,
   `RemoveInlinedData`, `AddInlinedDelete`, `SetInlinedDeletesPublished`,
@@ -1203,8 +1227,8 @@ matters only for a production local mode, which is not planned.
   (about one copy per file in the table), copy its picked files into a scratch
   folder, and copy late appends while writers wait. On S3 the copies run one at
   a time, and the copied files' caches go cold. Position deletes name their
-  file, so they do not survive a copy: the folder blocks subset compaction of
-  tables with position deletes
+  file, so a subset commit must point each carried file's deletes at its copy;
+  a flat table keeps them as they are
   ([decision D1](object-native-metastore.md#data-files)).
 
 ### The live set is committed state
@@ -1572,9 +1596,14 @@ and that the store dates older than the age floor is retired by a commit. An
 upload made before the writer takes the state (table statistics, so a commit
 never waits for one) is held in the process from before its upload until its
 commit returns, and counts as named whatever its age. A dropped dataset's
-blobs go with its folder. A table whose data path is not in the store has no
-directory there; its blobs are named by their BLAKE3 digest under the log's
-`objects/blobs/`, as an earlier build named every blob, and are not reclaimed.
+blobs go with its folder. A table whose data path is not a dataset folder's data
+in the location (`holds_data_at`) has no directory in the location's store,
+even when the path is a URL: a key derived from a path in another bucket or
+directory would put the blob outside every dataset folder, where no sweep and
+no drop reaches it, or, in a local location's store, at a path from the
+filesystem root. Its blobs are named by their BLAKE3 digest under its log's
+`objects/blobs/`, as an earlier build named every blob. They are not reclaimed
+while the dataset lives, and go with the log's folder when it is dropped.
 
 A reader reads a blob lazily, on first use, from the state it holds: a replica
 or a query whose state is older than T can find a replaced blob deleted, as it
@@ -1584,13 +1613,16 @@ Model: blob retirement is the data-file retirement the `data-files-retire*` runs
 
 ### What a query is guaranteed
 
-A query starts from a state confirmed current within max(S, G), **counted from
-when the confirming GET was sent**: a reused view's GET was sent at most S
+A query normally starts from a state confirmed current within max(S, G),
+**counted from when the confirming GET was sent**. A reused view's GET was sent at most S
 before the query arrived, and a query that waits for a GET is answered within
 G of its send. Every data file that state references was live at the
 confirmation, so the sweep deletes it no earlier than T after a later removal,
-and the query can read for at least T − max(S, G). After that it gets its rows
-or an error, never other rows ([Readers](#readers)). A query that outlives the
+and the query can read for at least T − max(S, G). During a switch that
+loads lookup indexes, a bounded query keeps the previous version's
+confirmation time. A strict query's wait for the switch counts against
+retention from the confirming GET's send. After its deadline a query gets its rows or an error,
+never other rows ([Readers](#readers)). A query that outlives the
 retention may fail with an error saying to rerun it, on every node alike.
 Compaction is never blocked; the retention only delays deleting its inputs.
 
@@ -1991,7 +2023,7 @@ Model: `window-storage*`.
     records/<commit>-<attempt>             # a record's payload above the spill bound
     checkpoints/<commit>                   # the state at that commit, as pages listed in order, plus attempt evidence
     pages/<commit>-<blake3>                # a checkpoint page, named by the checkpoint that wrote it
-    objects/blobs/<blake3>                 # blobs of a table whose data path is not in the store, by content hash
+    objects/blobs/<blake3>                 # blobs of a table whose data path is not in the location, by content hash
     leases/writer.json                     # the dataset's writer lease, and its -request.json
     consumer.json                          # the change-source consumer the log is written with
     dropped                                # written when the dataset is dropped; its time starts the drop's retention
@@ -2083,8 +2115,9 @@ H.
   set" is `optional`.
 - **Unknown actions are an error.** A reader refuses the dataset with the
   "upgrade Spice or clear the acceleration" message, the role SQLite's
-  `user_version` gate plays. Retired action tags stay reserved: a record that
-  uses one decodes with no action and is refused.
+  `user_version` gate plays. Retired tags stay reserved. Readers recognize
+  `SetFileStats` (9) and `RemoveFileStats` (10) as no-ops because per-file
+  statistics come from the file entry or its [footer](#statistics).
 - **Upgrade compatibility:** a feature is read by release N and
   written from N+1.
 

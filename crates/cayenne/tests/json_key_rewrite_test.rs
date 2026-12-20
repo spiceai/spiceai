@@ -2651,8 +2651,7 @@ async fn assert_stored_columns_exact(dir: &Path) -> TestResult<StoredColumns> {
         stored.files += 1;
         let file = path
             .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default();
+            .map_or_default(|name| name.to_string_lossy().to_string());
         assert_stored_column_encodings(&file, &column_chunks(&path).await?, &batch, &mut stored)?;
         let schema = batch.schema();
         let mut keys = BTreeSet::new();
@@ -2777,8 +2776,7 @@ async fn assert_served_scan_reads_stored_values(
     for (name, _) in &current {
         let name = Path::new(name)
             .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default();
+            .map_or_default(|name| name.to_string_lossy().to_string());
         for (key, function) in queried {
             let text = stored.stores(&name, "attributes", key);
             texts += u64::from(text);

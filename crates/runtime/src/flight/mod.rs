@@ -907,7 +907,7 @@ pub(crate) fn transaction_outcome_to_flight_stream(
         result,
         reservation,
     } = outcome;
-    let batches = result.map(|(batches, _)| batches).unwrap_or_default();
+    let batches = result.map_or_default(|(batches, _)| batches);
     record_batches_to_flight_stream(batches).map(move |item| {
         let _held = &reservation;
         item
