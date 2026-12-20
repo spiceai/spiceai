@@ -184,17 +184,6 @@ impl DatasetStateReader {
         self.state.tables.get(id).unwrap_or(&self.empty)
     }
 
-    /// The key of table `table_id`'s directory in the store ([`table_dir`]).
-    pub(crate) fn table_dir(&self, table_id: &str) -> Option<Path> {
-        let table = self.state.tables.get(table_id)?;
-        table_dir(
-            self.anchor.as_deref(),
-            &table.path,
-            table.path_is_relative,
-            table_id,
-        )
-    }
-
     /// The key of the directory a new blob of table `table_id` is stored under
     /// ([`blob_dir`]).
     pub(crate) fn blob_dir(&self, table_id: &str) -> Option<Path> {
