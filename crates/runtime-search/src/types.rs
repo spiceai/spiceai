@@ -16,7 +16,7 @@ limitations under the License.
 
 #![allow(clippy::missing_errors_doc)]
 
-use std::{collections::BTreeMap, collections::HashMap, fmt::Display};
+use std::{collections::BTreeMap, collections::HashMap};
 
 use arrow::error::ArrowError;
 use arrow_tools::format::to_markdown_documents;
@@ -90,7 +90,7 @@ impl Match {
     }
 }
 
-pub async fn to_pretty(agg: AggregationResult) -> Result<impl Display, ArrowError> {
+pub async fn to_pretty(agg: AggregationResult) -> Result<String, ArrowError> {
     // Add primary keys, 'score' & additional data columns to the document header.
     let header_fields = [
         vec![SEARCH_SCORE_COLUMN_NAME.to_string()],

@@ -39,11 +39,12 @@ use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
 use snafu::{ResultExt, ensure};
 use spice_table::{Index, WriteWindow};
 use tantivy::merge_policy::LogMergePolicy;
+use tantivy::query::{ConstScorer, EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::schema::{
-    DocParsingError, FieldEntry, IndexRecordOption, Schema, SchemaBuilder, TextFieldIndexing,
-    TextOptions, Type,
+    DocParsingError, FieldEntry, IndexRecordOption, NumericOptions, Schema, SchemaBuilder,
+    TextFieldIndexing, TextOptions, Type,
 };
-use tantivy::{TantivyDocument, TantivyError};
+use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, TantivyDocument, TantivyError};
 use tantivy_datafusion_filter::{
     array_to_terms, is_tokenized, set_document_values, text_tokenizer,
 };
@@ -81,7 +82,8 @@ fn needs_unique_field(primary_key: &[String], search_fields: &[String]) -> bool 
 }
 
 /// A [`TextOptions`] for [`tantivy::schema::TEXT`] with [`EN_STEM_TOKENIZER_NAME`] tokenization.
-fn tokenized_text_options() -> TextOptions {
+/// The `text_match` in-memory fallback uses the same options, so both tokenize alike.
+pub(crate) fn tokenized_text_options() -> TextOptions {
     TextOptions::default().set_indexing_options(
         TextFieldIndexing::default()
             .set_index_option(IndexRecordOption::WithFreqsAndPositions)
@@ -212,6 +214,116 @@ fn rollback_writer(writer: &mut tantivy::IndexWriter) -> Result<(), TantivyError
     Ok(())
 }
 
+/// Matches every document with no value in its field: the documents of rows whose single-column
+/// key is NULL. A NULL key has no term, so [`tantivy::IndexWriter::delete_term`] cannot address
+/// these documents. This query reads the field's norm, the count of values indexed in the field
+/// for each document, which is zero for no value, and confirms each document with a zero norm
+/// in the document store: a key longer than tantivy's maximum token length is stored but not
+/// indexed, so its norm is zero too. Every key field records norms (`STRING` and `INDEXED` both
+/// do); for a segment that does not, every document is read from the store. A write window
+/// issues the query once, at its commit, and a write outside a window once per batch that
+/// holds such a row.
+#[derive(Clone, Debug)]
+struct DocumentsWithoutKey {
+    key_field: tantivy::schema::Field,
+}
+
+impl DocumentsWithoutKey {
+    /// The documents of `reader`'s segment with no value in the key field, in ascending order.
+    fn matching(&self, reader: &SegmentReader) -> Result<Vec<DocId>, TantivyError> {
+        // A document already deleted needs no second delete.
+        let alive = |doc: DocId| {
+            reader
+                .alive_bitset()
+                .is_none_or(|alive| alive.is_alive(doc))
+        };
+        let candidates: Vec<DocId> = if reader
+            .schema()
+            .get_field_entry(self.key_field)
+            .has_fieldnorms()
+        {
+            let norms = reader.get_fieldnorms_reader(self.key_field)?;
+            (0..reader.max_doc())
+                .filter(|&doc| norms.fieldnorm_id(doc) == 0 && alive(doc))
+                .collect()
+        } else {
+            (0..reader.max_doc()).filter(|&doc| alive(doc)).collect()
+        };
+        if candidates.is_empty() {
+            return Ok(candidates);
+        }
+        let store = reader.get_store_reader(1)?;
+        let mut docs = Vec::with_capacity(candidates.len());
+        for doc in candidates {
+            if store
+                .get::<TantivyDocument>(doc)?
+                .get_first(self.key_field)
+                .is_none()
+            {
+                docs.push(doc);
+            }
+        }
+        Ok(docs)
+    }
+}
+
+impl Query for DocumentsWithoutKey {
+    fn weight(&self, _: EnableScoring<'_>) -> Result<Box<dyn Weight>, TantivyError> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl Weight for DocumentsWithoutKey {
+    fn scorer(
+        &self,
+        reader: &SegmentReader,
+        boost: Score,
+    ) -> Result<Box<dyn Scorer>, TantivyError> {
+        Ok(Box::new(ConstScorer::new(
+            AscendingDocs {
+                docs: self.matching(reader)?,
+                cursor: 0,
+            },
+            boost,
+        )))
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> Result<Explanation, TantivyError> {
+        if self.matching(reader)?.binary_search(&doc).is_ok() {
+            Ok(Explanation::new("no value in the key field", 1.0))
+        } else {
+            Err(TantivyError::InvalidArgument(format!(
+                "document {doc} has a value in the key field"
+            )))
+        }
+    }
+}
+
+/// Document ids in ascending order, as a [`DocSet`].
+struct AscendingDocs {
+    docs: Vec<DocId>,
+    cursor: usize,
+}
+
+impl DocSet for AscendingDocs {
+    fn advance(&mut self) -> DocId {
+        self.cursor = (self.cursor + 1).min(self.docs.len());
+        self.doc()
+    }
+
+    fn doc(&self) -> DocId {
+        self.docs.get(self.cursor).copied().unwrap_or(TERMINATED)
+    }
+
+    fn size_hint(&self) -> u32 {
+        u32::try_from(self.docs.len()).unwrap_or(u32::MAX)
+    }
+}
+
+/// The document of the last row with a NULL single-column key written in an open write window,
+/// with the key field it leaves unset. See [`FullTextDatabaseIndex::pending_null_key_doc`].
+type PendingNullKeyDoc = Option<(tantivy::schema::Field, TantivyDocument)>;
+
 /// `batches` with only the last row for each primary key, in order: the row an upsert or a
 /// CDC change keeps, and the rule the index already follows across writes. A tantivy delete
 /// removes only the documents added before it, so two rows for one key in one write would
@@ -299,6 +411,14 @@ pub struct FullTextDatabaseIndex {
     /// stream-attached index therefore defers only the windows its stream cannot write
     /// during (see `on_write_start`).
     stream_attached: Arc<AtomicBool>,
+
+    /// The document of the last row with a NULL single-column key that an open write window
+    /// wrote, held back until `on_write_complete`. Such a document can only be deleted with
+    /// [`DocumentsWithoutKey`], which reads every document's norm, so a window deletes the
+    /// earlier ones and adds this one once, at its commit, rather than once per batch. Read and
+    /// written only while holding [`Self::writer`]'s lock (lock order: `writer`, then this), and
+    /// shared with every handle `with_new_base` derives.
+    pending_null_key_doc: Arc<parking_lot::Mutex<PendingNullKeyDoc>>,
 }
 
 impl std::fmt::Debug for FullTextDatabaseIndex {
@@ -322,11 +442,29 @@ impl Index for FullTextDatabaseIndex {
     }
 
     fn required_columns(&self) -> Vec<String> {
-        // Return both the primary key and search fields, deduplicated.
+        // Return primary key, search fields, and any stored metadata columns
+        // present in both the Tantivy schema and the base table, deduplicated.
+        let base_schema = self.base_table.schema();
         let mut required_columns = HashSet::new();
         required_columns.extend(self.primary_key.iter().cloned());
         required_columns.extend(self.search_fields.iter().cloned());
+        let searcher = self.reader.searcher();
+        let tantivy_schema = searcher.schema();
+        for (_, entry) in tantivy_schema.fields() {
+            let name = entry.name();
+            if base_schema.index_of(name).is_ok() {
+                required_columns.insert(name.to_string());
+            }
+        }
         required_columns.into_iter().collect()
+    }
+
+    fn primary_key_columns(&self) -> Option<Vec<String>> {
+        Some(self.primary_key.clone())
+    }
+
+    fn requires_external_sync(&self) -> bool {
+        true
     }
 
     async fn compute_index(
@@ -430,10 +568,13 @@ impl Index for FullTextDatabaseIndex {
         // before.
         let writer = Arc::clone(&self.writer);
         let defer_commit = Arc::clone(&self.defer_commit);
+        let pending_null_key_doc = Arc::clone(&self.pending_null_key_doc);
         let is_replace_all = window == WriteWindow::ReplaceAll;
         tokio::task::spawn_blocking(move || -> Result<(), super::Error> {
             let mut index_writer = writer.blocking_lock();
             rollback_writer(&mut index_writer).context(TextSearchIndexingSnafu)?;
+            // The abandoned window's held-back document goes with the rest of what it staged.
+            pending_null_key_doc.lock().take();
 
             // A replacing write reproduces the table's whole contents, so every document this
             // index already holds is either re-sent by this window or belongs to a row the source
@@ -471,15 +612,22 @@ impl Index for FullTextDatabaseIndex {
         // ordering guarantee w.r.t. a concurrent `compute_index`.
         let writer = Arc::clone(&self.writer);
         let defer_commit = Arc::clone(&self.defer_commit);
+        let pending_null_key_doc = Arc::clone(&self.pending_null_key_doc);
         let reader = self.reader.clone();
         tokio::task::spawn_blocking(move || -> Result<(), super::Error> {
             let mut index_writer = writer.blocking_lock();
             defer_commit.store(false, Ordering::Release);
 
-            let commit_result = index_writer
-                .commit()
-                .map(|_| ())
-                .context(FailedToInsertDataIntoIndexSnafu);
+            // The window's last document for a NULL key replaces the one committed before.
+            let pending = pending_null_key_doc.lock().take();
+            let commit_result = (|| {
+                if let Some((key_field, doc)) = pending {
+                    index_writer.delete_query(Box::new(DocumentsWithoutKey { key_field }))?;
+                    index_writer.add_document(doc)?;
+                }
+                index_writer.commit().map(|_| ())
+            })()
+            .context(FailedToInsertDataIntoIndexSnafu);
             if let Err(e) = &commit_result {
                 tracing::warn!("Rolling back full-text index writer after failed commit: {e}");
                 if let Err(rb_err) = rollback_writer(&mut index_writer) {
@@ -512,9 +660,11 @@ impl Index for FullTextDatabaseIndex {
         // preserving the ordering guarantee w.r.t. a concurrent `compute_index`.
         let writer = Arc::clone(&self.writer);
         let defer_commit = Arc::clone(&self.defer_commit);
+        let pending_null_key_doc = Arc::clone(&self.pending_null_key_doc);
         tokio::task::spawn_blocking(move || -> Result<(), super::Error> {
             let mut index_writer = writer.blocking_lock();
             defer_commit.store(false, Ordering::Release);
+            pending_null_key_doc.lock().take();
 
             // A rollback failure must reach the caller: staged operations that could not
             // be discarded may leak into a later commit and make a partial refresh
@@ -572,6 +722,7 @@ impl FullTextDatabaseIndex {
             reader,
             defer_commit: Arc::new(AtomicBool::new(false)),
             stream_attached: Arc::new(AtomicBool::new(stream_attached)),
+            pending_null_key_doc: Arc::new(parking_lot::Mutex::new(None)),
         })
     }
 
@@ -609,6 +760,20 @@ impl FullTextDatabaseIndex {
         )?;
         search_index.add_type_hints(&self.underlying_table().schema());
         Ok(search_index)
+    }
+
+    /// The key field that the document of a row with a NULL key leaves unset, when the key is
+    /// one untokenized column: [`Self::existing_terms_to_delete`] has no term for such a row,
+    /// so its documents are deleted with [`DocumentsWithoutKey`]. `None` when the key is
+    /// addressed through `INDEX_UNIQUE_FIELD_NAME`, which holds a term for a NULL component too.
+    fn null_key_field(&self, index_schema: &Schema) -> Option<tantivy::schema::Field> {
+        if needs_unique_field(&self.primary_key, &self.search_fields) {
+            return None;
+        }
+        let [key] = self.primary_key.as_slice() else {
+            return None;
+        };
+        index_schema.find_field(key).map(|(field, _)| field)
     }
 
     /// Given a [`RecordBatch`] of new data, find all [`Term`]s we need to delete. These terms are
@@ -690,6 +855,7 @@ impl FullTextDatabaseIndex {
         // Prepare documents to insert/delete with read lock.
         let index_schema = self.reader.searcher().schema().clone();
         let terms_to_delete = self.existing_terms_to_delete(&index_schema, &rb)?;
+        let null_key_field = self.null_key_field(&index_schema);
 
         // Convert to tantivy documents one record batch at a time. Encoding all
         // batches into a single JSON string and parsing it into one Vec<Map> held
@@ -705,6 +871,9 @@ impl FullTextDatabaseIndex {
         // term, so an update on those types could delete nothing (stale duplicate) or
         // fail to parse at all (#12235).
         let mut docs = Vec::new();
+        // The document of the row whose single-column key is NULL. `last_row_per_key` left at
+        // most one such row, and it has no term to delete its earlier documents by.
+        let mut null_key_doc = None;
         for batch in &rb {
             let non_pk_batch = without_columns(batch, &self.primary_key).map_err(|e| {
                 super::Error::FailedToRetrieveDataFromSource {
@@ -735,6 +904,24 @@ impl FullTextDatabaseIndex {
                 }
             }
 
+            if let Some(key_field) = null_key_field
+                && let Some(keys) = self
+                    .primary_key
+                    .first()
+                    .and_then(|key| batch.column_by_name(key))
+                && keys.null_count() > 0
+            {
+                let mut keyed = Vec::with_capacity(batch_docs.len());
+                for (row, doc) in batch_docs.into_iter().enumerate() {
+                    if keys.is_null(row) {
+                        null_key_doc = Some((key_field, doc));
+                    } else {
+                        keyed.push(doc);
+                    }
+                }
+                batch_docs = keyed;
+            }
+
             docs.append(&mut batch_docs);
         }
 
@@ -745,6 +932,7 @@ impl FullTextDatabaseIndex {
         // serialized with `on_write_complete`/`on_write_failed` closing the window.
         let writer = Arc::clone(&self.writer);
         let defer_commit_flag = Arc::clone(&self.defer_commit);
+        let pending_null_key_doc = Arc::clone(&self.pending_null_key_doc);
         let reader = self.reader.clone();
         tokio::task::spawn_blocking(move || -> Result<(), super::Error> {
             let mut index_writer = writer.blocking_lock();
@@ -753,6 +941,16 @@ impl FullTextDatabaseIndex {
             for t in terms_to_delete {
                 index_writer.delete_term(t);
             }
+            // An open window holds the NULL-key document back and writes only its last one, at
+            // its commit (see `pending_null_key_doc`); a write that commits now deletes the
+            // earlier ones itself.
+            let null_key_doc = match null_key_doc {
+                Some(pending) if defer_commit => {
+                    *pending_null_key_doc.lock() = Some(pending);
+                    None
+                }
+                other => other,
+            };
             // Insertion. In a sink-driven full refresh or append, `on_write_start` has
             // set `defer_commit`, so documents are staged and the single commit happens
             // once in `on_write_complete` — one fsync barrier per refresh instead of one
@@ -760,6 +958,12 @@ impl FullTextDatabaseIndex {
             // directly without the lifecycle hooks) commit immediately. On failure,
             // rollback to discard staged operations so they don't leak into a later commit.
             let write_result = (|| {
+                if let Some((key_field, doc)) = null_key_doc {
+                    index_writer
+                        .delete_query(Box::new(DocumentsWithoutKey { key_field }))
+                        .context(FailedToInsertDataIntoIndexSnafu)?;
+                    index_writer.add_document(doc).context(IndexCreationSnafu)?;
+                }
                 for doc in docs {
                     index_writer.add_document(doc).context(IndexCreationSnafu)?;
                 }
@@ -774,6 +978,9 @@ impl FullTextDatabaseIndex {
             })();
             if let Err(e) = &write_result {
                 tracing::warn!("Rolling back index writer after failed write: {e}");
+                // The rollback discards everything staged since the last commit, so the
+                // held-back NULL-key document goes with it.
+                pending_null_key_doc.lock().take();
                 if let Err(rb_err) = rollback_writer(&mut index_writer) {
                     tracing::error!("Failed to rollback index writer: {rb_err}");
                 }
@@ -825,13 +1032,26 @@ impl FullTextDatabaseIndex {
 
         let index_schema = self.reader.searcher().schema().clone();
         let terms_to_delete = self.existing_terms_to_delete(&index_schema, &rb)?;
-        if terms_to_delete.is_empty() {
+        // A NULL key has no term: its documents, and one an open window holds back, are
+        // deleted by the absence of a key.
+        let null_key_field = self.null_key_field(&index_schema).filter(|_| {
+            self.primary_key
+                .first()
+                .and_then(|key| keys.column_by_name(key))
+                .is_some_and(|keys| keys.null_count() > 0)
+        });
+        if terms_to_delete.is_empty() && null_key_field.is_none() {
             return Ok(());
         }
 
+        let pending_null_key_doc = Arc::clone(&self.pending_null_key_doc);
         self.commit_delete(move |index_writer| {
             for t in terms_to_delete {
                 index_writer.delete_term(t);
+            }
+            if let Some(key_field) = null_key_field {
+                pending_null_key_doc.lock().take();
+                index_writer.delete_query(Box::new(DocumentsWithoutKey { key_field }))?;
             }
             Ok(())
         })
@@ -840,8 +1060,12 @@ impl FullTextDatabaseIndex {
 
     /// Deletes every document (a CDC truncate).
     async fn delete_all(&self) -> Result<(), super::Error> {
-        self.commit_delete(|index_writer| index_writer.delete_all_documents().map(|_| ()))
-            .await
+        let pending_null_key_doc = Arc::clone(&self.pending_null_key_doc);
+        self.commit_delete(move |index_writer| {
+            pending_null_key_doc.lock().take();
+            index_writer.delete_all_documents().map(|_| ())
+        })
+        .await
     }
 
     /// Stages `delete` on the writer and commits it, unless a sink write window is open.
@@ -920,6 +1144,8 @@ impl FullTextDatabaseIndex {
             // Shared for the same reason as `defer_commit`: both handles drive the
             // same tantivy writer and must agree on whether deferral is allowed.
             stream_attached: Arc::clone(&self.stream_attached),
+            // Shared for the same reason: it holds what this writer's open window staged.
+            pending_null_key_doc: Arc::clone(&self.pending_null_key_doc),
         }
     }
 
@@ -954,39 +1180,41 @@ impl FullTextDatabaseIndex {
         )
     }
 
-    // Adds the Arrow [`Field`] as a stored and indexed field.
+    // Adds the Arrow [`Field`] as a stored and indexed field. With `fast`, a numeric or boolean
+    // field is also a columnar fast field, so matches can read it without decoding stored
+    // documents.
     //
     // Note: for Utf8, does not tokenize.
     fn add_to_tantivy_schema(
         schema_builder: &mut SchemaBuilder,
         field: &Field,
+        fast: bool,
     ) -> Result<(), super::Error> {
+        let numeric = |opts: NumericOptions| {
+            if fast {
+                opts | tantivy::schema::FAST
+            } else {
+                opts
+            }
+        };
+        let stored_indexed =
+            || NumericOptions::default() | tantivy::schema::STORED | tantivy::schema::INDEXED;
         match field.data_type() {
             DataType::Float16 | DataType::Float32 | DataType::Float64 => {
-                schema_builder.add_f64_field(
-                    field.name().as_str(),
-                    tantivy::schema::STORED | tantivy::schema::INDEXED,
-                );
+                schema_builder.add_f64_field(field.name().as_str(), numeric(stored_indexed()));
             }
             DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-                schema_builder.add_u64_field(
-                    field.name().as_str(),
-                    tantivy::schema::STORED | tantivy::schema::INDEXED,
-                );
+                schema_builder.add_u64_field(field.name().as_str(), numeric(stored_indexed()));
             }
             DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-                schema_builder.add_i64_field(
-                    field.name().as_str(),
-                    tantivy::schema::STORED | tantivy::schema::INDEXED,
-                );
+                schema_builder.add_i64_field(field.name().as_str(), numeric(stored_indexed()));
             }
             DataType::Boolean => {
-                schema_builder.add_bool_field(
-                    field.name().as_str(),
-                    tantivy::schema::STORED | tantivy::schema::INDEXED,
-                );
+                schema_builder.add_bool_field(field.name().as_str(), numeric(stored_indexed()));
             }
 
+            // Text and bytes fast fields store dictionary ordinals, which `text_match` does not
+            // read (it reads stored values instead), so these never get `fast`.
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
                 // [`tantivy::schema::STRING`] means we won't tokenize, important for primary key lookup via [`TermQuery`].
                 schema_builder.add_text_field(
@@ -1026,7 +1254,8 @@ impl FullTextDatabaseIndex {
             let Some((_, field)) = schema.column_with_name(p) else {
                 return Err(super::Error::PrimaryKeyNotFound { column: p.clone() });
             };
-            Self::add_to_tantivy_schema(&mut schema_builder, field)?;
+            // Primary keys are fast fields, so `text_match` reads them without stored documents.
+            Self::add_to_tantivy_schema(&mut schema_builder, field, true)?;
         }
 
         // If we need `INDEX_UNIQUE_FIELD_NAME`, add to schema.
@@ -1047,7 +1276,7 @@ impl FullTextDatabaseIndex {
                 && !search_fields.contains(f)
                 && let Some((_, field)) = schema.column_with_name(f)
             {
-                Self::add_to_tantivy_schema(&mut schema_builder, field)?;
+                Self::add_to_tantivy_schema(&mut schema_builder, field, false)?;
             }
         }
 
@@ -1136,7 +1365,10 @@ mod tests {
 
     use super::*;
     use arrow::{
-        array::{Array, StringArray, record_batch},
+        array::{
+            Array, BinaryArray, BooleanArray, Float64Array, Int64Array, StringArray, UInt64Array,
+            new_null_array, record_batch,
+        },
         util::pretty::pretty_format_batches,
     };
     use arrow_schema::{ArrowError, Schema};
@@ -3162,5 +3394,789 @@ mod tests {
             file_backed_index(directory.path(), &["content"], &["id"])
                 .expect("a tokenizer-only difference must not reject the persisted index"),
         );
+    }
+
+    /// A full-text index keyed on a nullable `Utf8` column `k`, searching `content`.
+    fn null_key_index() -> FullTextDatabaseIndex {
+        null_key_index_fed_by_a_stream(false)
+    }
+
+    /// [`null_key_index`], also fed by a change or append stream when `stream_attached`.
+    fn null_key_index_fed_by_a_stream(stream_attached: bool) -> FullTextDatabaseIndex {
+        let batch = record_batch!(("k", Utf8, [Some("a")]), ("content", Utf8, ["seed"]))
+            .expect("Failed to create test batch");
+        let table = Arc::new(
+            MemTable::try_new(batch.schema(), vec![vec![batch]])
+                .expect("Failed to create test table"),
+        );
+        FullTextDatabaseIndex::try_new(
+            table,
+            vec!["content".to_string()],
+            Some(vec!["k".to_string()]),
+            None,
+            &["content".to_string()],
+            stream_attached,
+        )
+        .expect("Failed to create FullTextDatabaseIndex")
+    }
+
+    fn keyed_rows(rows: &[(Option<&str>, &str)]) -> RecordBatch {
+        let keys: Vec<Option<&str>> = rows.iter().map(|(k, _)| *k).collect();
+        let contents: Vec<&str> = rows.iter().map(|(_, c)| *c).collect();
+        RecordBatch::try_from_iter(vec![
+            ("k", Arc::new(StringArray::from(keys)) as ArrayRef),
+            ("content", Arc::new(StringArray::from(contents)) as ArrayRef),
+        ])
+        .expect("Failed to create test batch")
+    }
+
+    /// A full-text index over `contents`, keyed on `id` (1-based row number), with every
+    /// document indexed and visible to the reader.
+    async fn text_match_index(contents: &[&str]) -> FullTextDatabaseIndex {
+        let ids: Vec<i32> = (1..=i32::try_from(contents.len()).expect("few rows")).collect();
+        let rb = batch(&ids, contents);
+        let index = FullTextDatabaseIndex::try_new(
+            Arc::new(
+                MemTable::try_new(rb.schema(), vec![vec![rb.clone()]])
+                    .expect("Failed to create test table"),
+            ),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &[],
+            false,
+        )
+        .expect("Failed to create FullTextDatabaseIndex");
+        index
+            .compute_index(vec![rb])
+            .await
+            .expect("failed to compute_index");
+        index.reader.reload().expect("failed to reload the reader");
+        index
+    }
+
+    /// The sorted `id`s `text_match` returns for `query` on `content`.
+    async fn text_match_ids(
+        index: &FullTextDatabaseIndex,
+        query: &str,
+    ) -> Result<Vec<i32>, DataFusionError> {
+        let search_index = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex");
+        let batches: Vec<RecordBatch> = search_index
+            .text_match(query.to_string())
+            .try_collect()
+            .await?;
+        assert!(
+            batches
+                .iter()
+                .all(|b| b.num_rows() <= super::super::TEXT_MATCH_BATCH_SIZE),
+            "text_match batches are bounded"
+        );
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                assert_eq!(batch.num_columns(), 1, "text_match returns only the key");
+                batch
+                    .column_by_name("id")
+                    .expect("results carry the id column")
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int32Array>()
+                    .expect("id keeps the table's Int32 type")
+                    .iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    /// The key of every document matching `query`, sorted with NULL first: one entry per
+    /// document, so a key that appears twice has two documents.
+    async fn search_keys(index: &FullTextDatabaseIndex, query: &str) -> Vec<Option<String>> {
+        index.reader.reload().expect("failed to reload the reader");
+        let batches: Vec<RecordBatch> = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex")
+            .search(query.to_string(), vec![], 1000)
+            .expect("Failed to search")
+            .try_collect()
+            .await
+            .expect("Failed to collect search results");
+        let mut keys: Vec<Option<String>> = batches
+            .iter()
+            .flat_map(|batch| {
+                let keys = arrow::compute::cast(
+                    batch
+                        .column_by_name("k")
+                        .expect("results carry the key column"),
+                    &DataType::Utf8,
+                )
+                .expect("the key casts to Utf8");
+                keys.as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("Utf8 key")
+                    .iter()
+                    .map(|k| k.map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// A NULL key has no term to delete its document by, so a write deletes the documents with
+    /// no key value before it adds the row's: the row keeps one document, and matches only the
+    /// text it holds, as a row with any other key does.
+    #[tokio::test]
+    async fn a_null_key_keeps_one_document_across_writes() {
+        let index = null_key_index();
+        for rows in [
+            vec![(Some("a"), "apple a"), (None, "apple first")],
+            vec![(None, "apple second")],
+            vec![(None, "pear third")],
+        ] {
+            index
+                .compute_index(vec![keyed_rows(&rows)])
+                .await
+                .expect("compute_index failed");
+        }
+
+        assert_eq!(
+            search_keys(&index, "apple").await,
+            vec![Some("a".to_string())]
+        );
+        assert_eq!(search_keys(&index, "pear").await, vec![None]);
+    }
+
+    /// An empty string is a key value, not a missing one: writing a NULL-key row leaves the
+    /// document keyed `''` in place.
+    #[tokio::test]
+    async fn an_empty_string_key_is_not_a_null_key() {
+        let index = null_key_index();
+        index
+            .compute_index(vec![keyed_rows(&[
+                (Some(""), "apple empty"),
+                (None, "apple null"),
+            ])])
+            .await
+            .expect("compute_index failed");
+        index
+            .compute_index(vec![keyed_rows(&[(None, "pear null")])])
+            .await
+            .expect("compute_index failed");
+
+        assert_eq!(
+            search_keys(&index, "apple").await,
+            vec![Some(String::new())]
+        );
+        assert_eq!(search_keys(&index, "pear").await, vec![None]);
+    }
+
+    /// A zero, `false` or empty key of every key type indexes a value, so writing the NULL-key
+    /// row again replaces only the NULL key's document.
+    #[tokio::test]
+    async fn a_zero_false_or_empty_key_is_not_a_null_key() {
+        let keys: [ArrayRef; 5] = [
+            Arc::new(Int64Array::from(vec![Some(0), None])),
+            Arc::new(UInt64Array::from(vec![Some(0), None])),
+            Arc::new(Float64Array::from(vec![Some(0.0), None])),
+            Arc::new(BooleanArray::from(vec![Some(false), None])),
+            Arc::new(BinaryArray::from(vec![Some(&b""[..]), None])),
+        ];
+        for keys in keys {
+            let data_type = keys.data_type().clone();
+            let rows = |keys: ArrayRef, contents: Vec<&str>| {
+                RecordBatch::try_from_iter(vec![
+                    ("k", keys),
+                    ("content", Arc::new(StringArray::from(contents)) as ArrayRef),
+                ])
+                .expect("Failed to create test batch")
+            };
+            let first = rows(Arc::clone(&keys), vec!["apple zero", "apple null"]);
+            let table = Arc::new(
+                MemTable::try_new(first.schema(), vec![vec![first.clone()]])
+                    .expect("Failed to create test table"),
+            );
+            let index = FullTextDatabaseIndex::try_new(
+                table,
+                vec!["content".to_string()],
+                Some(vec!["k".to_string()]),
+                None,
+                &["content".to_string()],
+                false,
+            )
+            .expect("Failed to create FullTextDatabaseIndex");
+            index
+                .compute_index(vec![first])
+                .await
+                .expect("compute_index failed");
+            index
+                .compute_index(vec![rows(new_null_array(&data_type, 1), vec!["pear null"])])
+                .await
+                .expect("compute_index failed");
+
+            let zero = arrow::compute::cast(&keys.slice(0, 1), &DataType::Utf8)
+                .expect("the key casts to Utf8");
+            let zero = zero
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("Utf8 key")
+                .value(0)
+                .to_string();
+            assert_eq!(
+                search_keys(&index, "apple").await,
+                vec![Some(zero)],
+                "{data_type}"
+            );
+            assert_eq!(search_keys(&index, "pear").await, vec![None], "{data_type}");
+        }
+    }
+
+    /// In a write window, each batch with a NULL-key row replaces the document of the batch
+    /// before it, and the window's last one replaces the document committed before the window.
+    #[tokio::test]
+    async fn a_window_keeps_its_last_null_key_document() {
+        let index = null_key_index();
+        index
+            .compute_index(vec![keyed_rows(&[(None, "apple zero")])])
+            .await
+            .expect("compute_index failed");
+
+        index
+            .on_write_start(WriteWindow::Append)
+            .await
+            .expect("on_write_start failed");
+        for rows in [
+            vec![(None, "apple first")],
+            vec![(None, "apple second"), (Some(""), "apple empty")],
+        ] {
+            index
+                .compute_index(vec![keyed_rows(&rows)])
+                .await
+                .expect("compute_index failed");
+        }
+        index
+            .on_write_complete()
+            .await
+            .expect("on_write_complete failed");
+
+        assert_eq!(
+            search_keys(&index, "apple").await,
+            vec![None, Some(String::new())]
+        );
+        assert_eq!(search_keys(&index, "second").await, vec![None]);
+        assert_eq!(
+            search_keys(&index, "zero").await,
+            Vec::<Option<String>>::new()
+        );
+        assert_eq!(
+            search_keys(&index, "first").await,
+            Vec::<Option<String>>::new()
+        );
+    }
+
+    /// A failed window writes nothing it was given, its NULL-key row included, and the document
+    /// committed before it stays.
+    #[tokio::test]
+    async fn a_failed_window_keeps_the_committed_null_key_document() {
+        let index = null_key_index();
+        index
+            .compute_index(vec![keyed_rows(&[(None, "apple zero")])])
+            .await
+            .expect("compute_index failed");
+
+        index
+            .on_write_start(WriteWindow::Append)
+            .await
+            .expect("on_write_start failed");
+        index
+            .compute_index(vec![keyed_rows(&[(None, "apple failed")])])
+            .await
+            .expect("compute_index failed");
+        index
+            .on_write_failed()
+            .await
+            .expect("on_write_failed failed");
+        // The next window commits without the failed one's row.
+        write_window(
+            &index,
+            WriteWindow::Append,
+            keyed_rows(&[(Some("b"), "apple b")]),
+        )
+        .await;
+
+        assert_eq!(
+            search_keys(&index, "apple").await,
+            vec![None, Some("b".to_string())]
+        );
+        assert_eq!(search_keys(&index, "zero").await, vec![None]);
+    }
+
+    /// A change-stream delete of a NULL-key row removes its document, and one a window holds
+    /// back, and no other.
+    #[tokio::test]
+    async fn delete_by_keys_removes_the_null_key_document() {
+        let index = null_key_index();
+        index
+            .compute_index(vec![keyed_rows(&[
+                (Some("a"), "apple a"),
+                (None, "apple null"),
+            ])])
+            .await
+            .expect("compute_index failed");
+        index
+            .delete_by_keys(keyed_rows(&[(None, "")]))
+            .await
+            .expect("delete_by_keys failed");
+        assert_eq!(
+            search_keys(&index, "apple").await,
+            vec![Some("a".to_string())]
+        );
+
+        index
+            .on_write_start(WriteWindow::Append)
+            .await
+            .expect("on_write_start failed");
+        index
+            .compute_index(vec![keyed_rows(&[(None, "apple again")])])
+            .await
+            .expect("compute_index failed");
+        index
+            .delete_by_keys(keyed_rows(&[(None, "")]))
+            .await
+            .expect("delete_by_keys failed");
+        index
+            .on_write_complete()
+            .await
+            .expect("on_write_complete failed");
+        assert_eq!(
+            search_keys(&index, "apple").await,
+            vec![Some("a".to_string())]
+        );
+    }
+
+    /// The held-back NULL-key document of a window that neither completed nor failed shares the
+    /// fate of the other documents that window staged. The next window's start rolls them all
+    /// back on an index no stream feeds. On a stream-attached index an append window's start
+    /// rolls nothing back, and its commit publishes them all.
+    #[tokio::test]
+    async fn an_abandoned_window_s_null_key_document_shares_its_siblings_fate() {
+        for stream_attached in [false, true] {
+            let index = null_key_index_fed_by_a_stream(stream_attached);
+            index
+                .compute_index(vec![keyed_rows(&[
+                    (None, "apple null before"),
+                    (Some("b"), "apple b before"),
+                ])])
+                .await
+                .expect("compute_index failed");
+
+            // Neither `on_write_complete` nor `on_write_failed` runs for this window.
+            index
+                .on_write_start(WriteWindow::Rebuild)
+                .await
+                .expect("on_write_start failed");
+            index
+                .compute_index(vec![keyed_rows(&[
+                    (None, "apple null abandoned"),
+                    (Some("b"), "apple b abandoned"),
+                ])])
+                .await
+                .expect("compute_index failed");
+
+            write_window(
+                &index,
+                WriteWindow::Append,
+                keyed_rows(&[(Some("c"), "apple c")]),
+            )
+            .await;
+
+            let (published, discarded) = if stream_attached {
+                ("abandoned", "before")
+            } else {
+                ("before", "abandoned")
+            };
+            assert_eq!(
+                search_keys(&index, published).await,
+                vec![None, Some("b".to_string())],
+                "stream_attached={stream_attached}"
+            );
+            assert_eq!(
+                search_keys(&index, discarded).await,
+                Vec::<Option<String>>::new(),
+                "stream_attached={stream_attached}"
+            );
+            assert_eq!(
+                search_keys(&index, "apple").await,
+                vec![None, Some("b".to_string()), Some("c".to_string())],
+                "stream_attached={stream_attached}"
+            );
+        }
+    }
+
+    /// On a stream-attached index, a change stream's write for a NULL-key row decides the row's
+    /// document even while an abandoned window holds one back. A delete leaves the row with no
+    /// document, and an upsert's document replaces the held-back one. The next append window's
+    /// commit publishes that outcome with the rest of what the abandoned window staged.
+    #[tokio::test]
+    async fn a_stream_write_during_an_abandoned_window_decides_the_null_key_document() {
+        for delete in [true, false] {
+            let index = null_key_index_fed_by_a_stream(true);
+            index
+                .compute_index(vec![keyed_rows(&[(None, "apple null committed")])])
+                .await
+                .expect("compute_index failed");
+
+            // Neither `on_write_complete` nor `on_write_failed` runs for this window.
+            index
+                .on_write_start(WriteWindow::Rebuild)
+                .await
+                .expect("on_write_start failed");
+            index
+                .compute_index(vec![keyed_rows(&[
+                    (None, "apple null abandoned"),
+                    (Some("b"), "apple b abandoned"),
+                ])])
+                .await
+                .expect("compute_index failed");
+
+            // The change stream writes outside the window lifecycle.
+            if delete {
+                index
+                    .delete_by_keys(keyed_rows(&[(None, "")]))
+                    .await
+                    .expect("delete_by_keys failed");
+            } else {
+                index
+                    .compute_index(vec![keyed_rows(&[(None, "apple null streamed")])])
+                    .await
+                    .expect("compute_index failed");
+            }
+
+            write_window(
+                &index,
+                WriteWindow::Append,
+                keyed_rows(&[(Some("c"), "apple c")]),
+            )
+            .await;
+
+            let (apple, streamed) = if delete {
+                (vec![Some("b".to_string()), Some("c".to_string())], vec![])
+            } else {
+                (
+                    vec![None, Some("b".to_string()), Some("c".to_string())],
+                    vec![None],
+                )
+            };
+            assert_eq!(search_keys(&index, "apple").await, apple, "delete={delete}");
+            assert_eq!(
+                search_keys(&index, "streamed").await,
+                streamed,
+                "delete={delete}"
+            );
+            assert_eq!(
+                search_keys(&index, "abandoned").await,
+                vec![Some("b".to_string())],
+                "delete={delete}"
+            );
+            assert_eq!(
+                search_keys(&index, "committed").await,
+                Vec::<Option<String>>::new(),
+                "delete={delete}"
+            );
+        }
+    }
+
+    /// tantivy drops a term longer than its maximum token length, so the document of a key that
+    /// long has no key term and a zero norm, as a NULL key's has. It still stores the key, and
+    /// writing the NULL-key row again leaves it in place.
+    #[tokio::test]
+    async fn a_key_too_long_to_index_is_not_a_null_key() {
+        let index = null_key_index();
+        let long_key = "k".repeat(tantivy::tokenizer::MAX_TOKEN_LEN + 1);
+        index
+            .compute_index(vec![keyed_rows(&[
+                (Some(long_key.as_str()), "apple long"),
+                (None, "apple null"),
+            ])])
+            .await
+            .expect("compute_index failed");
+        index
+            .compute_index(vec![keyed_rows(&[(None, "pear null")])])
+            .await
+            .expect("compute_index failed");
+
+        assert_eq!(search_keys(&index, "apple").await, vec![Some(long_key)]);
+        assert_eq!(search_keys(&index, "pear").await, vec![None]);
+    }
+
+    /// Primary keys are fast fields, so `text_match` reads ids without stored documents.
+    #[tokio::test]
+    async fn text_match_index_keeps_the_primary_key_as_a_fast_field() {
+        let index = text_match_index(&["alpha"]).await;
+        let schema = index.reader.searcher().schema().clone();
+        let id = schema.get_field("id").expect("id is in the index");
+        assert!(schema.get_field_entry(id).is_fast());
+    }
+
+    /// Backward compatibility: an index that an earlier version wrote, where the primary key is
+    /// not a fast field, opens without a rebuild. `text_match` reads its rows from the stored
+    /// primary keys, and later writes go into the same index.
+    #[tokio::test]
+    async fn text_match_reads_an_index_written_before_primary_keys_were_fast_fields() {
+        let contents = [
+            "error in payment",
+            "all good",
+            "payment error again",
+            "noise",
+        ];
+        let directory = tempfile::tempdir().expect("failed to create a temporary directory");
+
+        // Write the documents with the schema and the field values that earlier versions used:
+        // `id` is stored and indexed, not fast.
+        {
+            let mut schema_builder = tantivy::schema::Schema::builder();
+            let id = schema_builder
+                .add_i64_field("id", tantivy::schema::STORED | tantivy::schema::INDEXED);
+            let content = schema_builder.add_text_field("content", tokenized_text_options());
+            let old = tantivy::Index::create_in_dir(directory.path(), schema_builder.build())
+                .expect("failed to create an index without fast fields");
+            let mut writer: tantivy::IndexWriter = old
+                .writer_with_num_threads(1, MEMORY_BUDGET_FOR_INDEX_WRITER)
+                .expect("failed to create a writer");
+            for (row, text) in (1_i64..).zip(contents) {
+                writer
+                    .add_document(tantivy::doc!(id => row, content => text))
+                    .expect("failed to add a document");
+            }
+            writer.commit().expect("failed to commit");
+        }
+
+        let table_rows = batch(&[1, 2, 3, 4], &contents);
+        let index = FullTextDatabaseIndex::try_new(
+            Arc::new(
+                MemTable::try_new(table_rows.schema(), vec![vec![table_rows]])
+                    .expect("Failed to create test table"),
+            ),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            Some(directory.path().to_path_buf()),
+            &[],
+            false,
+        )
+        .expect("an index without fast fields still opens");
+        index.reader.reload().expect("failed to reload the reader");
+
+        let id_is_fast = |index: &FullTextDatabaseIndex| {
+            let schema = index.reader.searcher().schema().clone();
+            schema
+                .get_field_entry(schema.get_field("id").expect("id is in the index"))
+                .is_fast()
+        };
+        assert!(!id_is_fast(&index), "the persisted schema is kept");
+        assert!(
+            !index.requires_rebuild(),
+            "the old documents are used, not replayed"
+        );
+        assert_eq!(
+            text_match_ids(&index, "error").await.expect("query runs"),
+            vec![1, 3],
+            "documents written by an earlier version are read from stored ids"
+        );
+        assert_eq!(
+            text_match_ids(&text_match_index(&contents).await, "error")
+                .await
+                .expect("query runs"),
+            vec![1, 3],
+            "a new index with fast-field ids gives the same result"
+        );
+
+        // Writes after the upgrade: replace row 2 and add row 5.
+        index
+            .compute_index(vec![batch(&[2, 5], &["error resolved", "new error"])])
+            .await
+            .expect("failed to compute_index");
+        index.reader.reload().expect("failed to reload the reader");
+        assert!(!id_is_fast(&index), "writes keep the persisted schema");
+        assert_eq!(
+            text_match_ids(&index, "error").await.expect("query runs"),
+            vec![1, 2, 3, 5]
+        );
+        assert_eq!(
+            text_match_ids(&index, "good").await.expect("query runs"),
+            Vec::<i32>::new(),
+            "the replaced document is deleted"
+        );
+    }
+
+    /// `text_match` is not capped like `text_search`: every matching row is returned.
+    #[tokio::test]
+    async fn text_match_returns_every_match_beyond_the_search_limit() {
+        const ROWS: usize = 12_345;
+        let contents: Vec<String> = (0..ROWS)
+            .map(|i| {
+                if i % 5 == 0 {
+                    format!("rare event {i}")
+                } else {
+                    format!("common event {i}")
+                }
+            })
+            .collect();
+        let contents: Vec<&str> = contents.iter().map(String::as_str).collect();
+        let index = text_match_index(&contents).await;
+
+        let all = text_match_ids(&index, "event").await.expect("query runs");
+        assert_eq!(all.len(), ROWS, "every document matches 'event'");
+        assert_eq!(
+            all,
+            (1..=i32::try_from(ROWS).expect("fits")).collect::<Vec<_>>()
+        );
+
+        let common = text_match_ids(&index, "common").await.expect("query runs");
+        assert_eq!(common.len(), ROWS - ROWS.div_ceil(5));
+    }
+
+    #[tokio::test]
+    async fn text_match_supports_required_and_excluded_terms() {
+        let index = text_match_index(&[
+            "dolphins play",
+            "dolphins furiously",
+            "pearls and dolphins",
+            "pearls furiously",
+        ])
+        .await;
+        assert_eq!(
+            text_match_ids(&index, "+dolphins -furiously")
+                .await
+                .expect("query runs"),
+            vec![1, 3]
+        );
+        assert_eq!(
+            text_match_ids(&index, "dolphins AND NOT furiously")
+                .await
+                .expect("query runs"),
+            vec![1, 3]
+        );
+        assert_eq!(
+            text_match_ids(&index, "-dolphins")
+                .await
+                .expect("query runs"),
+            vec![4],
+            "a query of only excluded terms matches every other document"
+        );
+    }
+
+    #[tokio::test]
+    async fn text_match_supports_phrases() {
+        let index = text_match_index(&[
+            "failed to place order",
+            "order failed to place",
+            "place order",
+        ])
+        .await;
+        assert_eq!(
+            text_match_ids(&index, "\"failed to place order\"")
+                .await
+                .expect("query runs"),
+            vec![1]
+        );
+        assert_eq!(
+            text_match_ids(&index, "\"place order\"")
+                .await
+                .expect("query runs"),
+            vec![1, 3]
+        );
+    }
+
+    #[tokio::test]
+    async fn text_match_supports_regexes() {
+        let index = text_match_index(&[
+            "connection refused",
+            "reconnecting now",
+            "cache miss",
+            "order placed",
+        ])
+        .await;
+        assert_eq!(
+            text_match_ids(&index, "content:/conn.*/")
+                .await
+                .expect("query runs"),
+            vec![1],
+            "a regex matches whole indexed terms, so 'reconnecting' does not match 'conn.*'"
+        );
+        assert_eq!(
+            text_match_ids(&index, "content:/.*nnec.*/")
+                .await
+                .expect("query runs"),
+            vec![1, 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn text_match_rejects_an_invalid_query() {
+        let index = text_match_index(&["connection refused"]).await;
+        let search_index = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex");
+
+        // `text_search` falls back to a bag-of-words match; `text_match` must not.
+        let err = search_index
+            .parse_text_match_query("no_such_field:refused")
+            .expect_err("a field the index does not have is an error");
+        assert!(
+            matches!(
+                err,
+                crate::generation::text_search::Error::InvalidTextSearchQueryError { .. }
+            ),
+            "{err}"
+        );
+        assert!(
+            text_match_ids(&index, "no_such_field:refused")
+                .await
+                .is_err(),
+            "the stream fails too"
+        );
+    }
+
+    /// The in-memory fallback and the full-text index return the same rows for a query.
+    #[tokio::test]
+    async fn text_match_fallback_agrees_with_the_index() {
+        let contents = [
+            "failed to place order",
+            "order placed",
+            "failed to load cart",
+            "cart loaded",
+            "connection refused",
+            "reconnecting to orders service",
+        ];
+        let index = text_match_index(&contents).await;
+        let matcher = crate::generation::text_search::text_match::InMemoryTextMatcher::new();
+        let values = StringArray::from(contents.to_vec());
+
+        for query in [
+            "failed",
+            "+failed +order",
+            "failed -cart",
+            "\"place order\"",
+            "content:/conn.*/",
+            "content:/.*nnec.*/",
+            "orders",
+            "-cart",
+            "failed OR cart",
+        ] {
+            let indexed = text_match_ids(&index, query).await.expect("query runs");
+            let scanned = matcher
+                .evaluate("content", &values, query)
+                .expect("query runs");
+            let fallback: Vec<i32> = scanned
+                .iter()
+                .enumerate()
+                .filter(|(_, hit)| *hit == Some(true))
+                .map(|(row, _)| i32::try_from(row + 1).expect("few rows"))
+                .collect();
+            assert_eq!(indexed, fallback, "query {query}");
+        }
     }
 }

@@ -958,6 +958,24 @@ STUB
     chmod +x "$stubs/$client"
 }
 
+# Makes the curl stub in directory $1 exit 0 after an HTTP error (22) or a refused connection (7)
+# whenever --retry is set, as curl 8.14.1 does for a failure it does not retry, such as a 404. An
+# installer that trusts curl's exit code then reads a file that was never written.
+mask_curl_http_errors_under_retry() {
+    local stubs="$1"
+    mv "$stubs/curl" "$stubs/curl-unmasked"
+    cat > "$stubs/curl" <<STUB
+#!/bin/sh
+"$stubs/curl-unmasked" "\$@"
+rc=\$?
+case " \$* " in
+    *" --retry "*) { [ "\$rc" -eq 22 ] || [ "\$rc" -eq 7 ]; } && exit 0 ;;
+esac
+exit "\$rc"
+STUB
+    chmod +x "$stubs/curl"
+}
+
 # Runs an installer end to end, piped into bash as the README one-liner does, with no TTY and no
 # network: the real curl or wget fetches the release from the fake GitHub, which serves a local
 # archive holding a stub binary, and SHA256SUMS and the API's release when they exist. Stubs stand
@@ -978,6 +996,8 @@ STUB
 # and how the install runs from these:
 #   OFFLINE_VERSION       the version to install (default 0.0.0), or latest to pass none
 #   OFFLINE_CLIENT        curl (default) or wget, the only one of them on PATH
+#   OFFLINE_CURL_EXITS_ZERO  when set, curl exits 0 after an HTTP error under --retry, as
+#                         curl 8.14.1 does (see mask_curl_http_errors_under_retry)
 #   OFFLINE_RATE_LIMITED  latest or tags: that API request gets a rate limit error
 #   OFFLINE_RATE_LIMIT_STATUS  the status of that error, 403 (default) or 429
 #   OFFLINE_SHELL         the shell the script is piped into (default /bin/bash)
@@ -1047,6 +1067,9 @@ run_installer_offline() {
         fake_github_status "$name" dl/releases/latest 302 "" "location: https://github.com/spiceai/spiceai/releases/tag/v0.0.0"
     fi
     write_client_shim "$stubs" "${OFFLINE_CLIENT:-curl}" "$name" || { echo "no ${OFFLINE_CLIENT:-curl} installed"; return 1; }
+    if [ -n "${OFFLINE_CURL_EXITS_ZERO:-}" ] && [ "${OFFLINE_CLIENT:-curl}" = curl ]; then
+        mask_curl_http_errors_under_retry "$stubs"
+    fi
     if [ -n "${OFFLINE_UNAME_S:-}${OFFLINE_UNAME_M:-}" ]; then
         cat > "$stubs/uname" <<STUB
 #!/bin/sh
@@ -1351,6 +1374,33 @@ test_verify_fetch_does_not_retry_a_404() {
     check_verify_fetch "$1" "vf-missing-$1" fail 1
 }
 
+# A curl that exits 0 after the 404 must not make verifyFetch report the fetch as done.
+test_verify_fetch_fails_a_404_when_curl_exits_zero() {
+    local stubs="$TEST_TMP_DIR/vf-exit-zero.stubs"
+    rm -rf "$stubs"
+    mkdir -p "$stubs"
+    printf '#!/bin/sh\nexec %s "$@"\n' "$(command -v curl)" > "$stubs/curl"
+    chmod +x "$stubs/curl"
+    mask_curl_http_errors_under_retry "$stubs"
+    verify_fetch_case vf-missing-exit-zero 404 ""
+    PATH="$stubs:$PATH" check_verify_fetch curl vf-missing-exit-zero fail 1 &&
+        [[ ! -e "$TEST_TMP_DIR/vf-missing-exit-zero.out" ]]
+}
+
+# Nor must a refused connection, after which curl reports status 000.
+test_verify_fetch_fails_a_refused_connection_when_curl_exits_zero() {
+    local stubs="$TEST_TMP_DIR/vf-refused.stubs" port rc out="$TEST_TMP_DIR/vf-refused.out"
+    rm -rf "$stubs" "$out"
+    mkdir -p "$stubs"
+    printf '#!/bin/sh\nexec %s "$@"\n' "$(command -v curl)" > "$stubs/curl"
+    chmod +x "$stubs/curl"
+    mask_curl_http_errors_under_retry "$stubs"
+    # A port that was free a moment ago: nothing listens on it.
+    port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    rc=$(PATH="$stubs:$PATH" run_verify_fetch curl "http://127.0.0.1:$port/x" "$out")
+    [[ "$rc" != 0 && ! -e "$out" ]] || { echo "exit $rc"; return 1; }
+}
+
 # GitHub answers an exhausted API rate limit with a 403 or a 429. Retrying a 403 a second later
 # cannot succeed, so it is not retried.
 test_verify_fetch_does_not_retry_a_rate_limit_403() {
@@ -1597,6 +1647,32 @@ test_install_spiced_sh_falls_back_to_the_github_digest() {
     mkdir -p "$home"
     OFFLINE_SUMS=none run_install_spiced_offline "$home" || { cat "$home.log"; return 1; }
     [[ -x "$home/bin/spiced" ]] && log_has "$home" "against the sha256 GitHub recorded for spiced_"
+}
+
+# A release without SHA256SUMS installs through the sha256 GitHub recorded even when curl exits 0
+# after the SHA256SUMS 404, as curl 8.14.1 does under --retry.
+test_falls_back_to_the_github_digest_when_curl_exits_zero() {
+    local installer="$1" home
+    home=$(test_home "digest-exit-zero-$installer")
+    OFFLINE_SUMS=none OFFLINE_CURL_EXITS_ZERO=1 run_named_installer_offline "$installer" "$home" ||
+        { cat "$home.log"; return 1; }
+    installed_by "$installer" "$home" &&
+        log_has "$home" "against the sha256 GitHub recorded for" &&
+        log_lacks "$home" "does not list it"
+}
+
+# A rate-limited sha256 lookup still stops the install with the token hint when curl exits 0
+# after the 403.
+test_stops_on_a_rate_limited_lookup_when_curl_exits_zero() {
+    local installer="$1" home
+    home=$(test_home "limited-exit-zero-$installer")
+    if OFFLINE_SUMS=none OFFLINE_RATE_LIMITED=tags OFFLINE_CURL_EXITS_ZERO=1 \
+        run_named_installer_offline "$installer" "$home"; then
+        cat "$home.log"
+        return 1
+    fi
+    ! installed_by "$installer" "$home" &&
+        log_has "$home" "the GitHub API request for its asset sha256 failed (set GITHUB_TOKEN if the API rate limit was exceeded)"
 }
 
 # =============================================================================
@@ -2575,6 +2651,12 @@ run_all_tests() {
     run_test "install-spiced.sh: verifies against SHA256SUMS" test_install_spiced_sh_verifies_against_sha256sums
     run_test "install-spiced.sh: rejects a checksum mismatch" test_install_spiced_sh_rejects_a_checksum_mismatch
     run_test "install-spiced.sh: falls back to the GitHub asset digest" test_install_spiced_sh_falls_back_to_the_github_digest
+    run_test "verifyFetch fails a 404 when curl exits 0" test_verify_fetch_fails_a_404_when_curl_exits_zero
+    run_test "verifyFetch fails a refused connection when curl exits 0" test_verify_fetch_fails_a_refused_connection_when_curl_exits_zero
+    for installer in install.sh install-spiced.sh; do
+        run_test "$installer: falls back to the GitHub digest when curl exits 0 after a 404" "test_falls_back_to_the_github_digest_when_curl_exits_zero $installer"
+        run_test "$installer: stops on a rate-limited lookup when curl exits 0" "test_stops_on_a_rate_limited_lookup_when_curl_exits_zero $installer"
+    done
     run_test "sha256 falls back to openssl" test_sha256_falls_back_to_openssl
     run_test "sha256 fails without a hash tool" test_sha256_fails_without_a_tool
     run_test "install.sh: opt-out without a hash tool does not install an unlisted asset" test_install_sh_opt_out_without_a_hash_tool_does_not_install_an_unlisted_asset

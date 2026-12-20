@@ -108,6 +108,7 @@ use tower_http::limit::RequestBodyLimitLayer;
         v1::cdc::post,
         v1::otlp::post_metrics,
         v1::otlp::post_logs,
+        v1::otlp::post_traces,
         v1::catalogs::get,
         v1::ready::get,
         v1::status::get,
@@ -444,6 +445,7 @@ pub(crate) fn routes(
         // OTLP/HTTP receivers; same handlers as the gRPC receivers on the Flight port.
         .route(v1::otlp::METRICS_PATH, post(v1::otlp::post_metrics))
         .route(v1::otlp::LOGS_PATH, post(v1::otlp::post_logs))
+        .route(v1::otlp::TRACES_PATH, post(v1::otlp::post_traces))
         .route(
             "/v1/datasets/{name}/acceleration/refresh",
             post(v1::datasets::refresh),
@@ -464,6 +466,13 @@ pub(crate) fn routes(
         .route("/v1/datasets", get(v1::datasets::get))
         .route("/v1/spicepods", get(v1::spicepods::get))
         .merge(write_router);
+    if runtime::staged_ingest::test_hook_enabled() {
+        authenticated_router = authenticated_router.route(
+            runtime::staged_ingest::TEST_HOOK_PATH,
+            post(runtime::staged_ingest::test_hook)
+                .route_layer(middleware::from_fn(v1::require_write_access)),
+        );
+    }
 
     let iceberg_router = Router::new()
         .route("/v1/config", get(v1::iceberg::get_config))
@@ -654,9 +663,14 @@ pub(crate) fn routes(
         rt.datafusion(),
         Some(Arc::downgrade(rt)),
     ));
+    let otlp_traces_service = Arc::new(runtime::opentelemetry_traces::build_traces_service(
+        rt.datafusion(),
+        Some(Arc::downgrade(rt)),
+    ));
     authenticated_router = authenticated_router
         .layer(Extension(otlp_metrics_service))
         .layer(Extension(otlp_logs_service))
+        .layer(Extension(otlp_traces_service))
         .layer(Extension(Arc::clone(rt)))
         // Handlers that report a model's load state take the status on its own, so they can be
         // exercised without building a `Runtime`.
@@ -706,9 +720,9 @@ pub(crate) fn routes(
     authenticated_router = authenticated_router
         .route_layer(middleware::from_fn(super::mtls::require_channel_identity));
 
-    // OTLP/HTTP needs every `/v1/metrics` and `/v1/logs` error as a `google.rpc.Status` in the
-    // request's encoding, including the auth, mTLS, and body-limit rejections above, so this
-    // wraps them.
+    // OTLP/HTTP needs every `/v1/metrics`, `/v1/logs` and `/v1/traces` error as a
+    // `google.rpc.Status` in the request's encoding, including the auth, mTLS, and body-limit
+    // rejections above, so this wraps them.
     authenticated_router =
         authenticated_router.route_layer(middleware::from_fn(v1::otlp::encode_layer_errors));
 

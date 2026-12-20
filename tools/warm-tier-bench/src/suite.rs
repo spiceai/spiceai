@@ -80,7 +80,7 @@ pub struct Suite {
 #[serde(deny_unknown_fields)]
 pub struct Arm {
     pub name: String,
-    /// `workload` arguments of this arm (`--slab-mib 16`, `--canary slow-read`).
+    /// `workload` arguments of this arm (`--slab-mib 64`, `--canary slow-read`).
     #[serde(default)]
     pub args: Vec<String>,
     /// Another build of `warm-tier-bench` to run this arm with; default: this one.
