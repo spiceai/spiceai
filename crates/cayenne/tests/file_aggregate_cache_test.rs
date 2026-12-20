@@ -1432,11 +1432,13 @@ async fn a_compaction_that_drops_deleted_rows_hands_its_output_no_state(
     fixture: TestFixture,
 ) -> TestResult {
     let (mut table, now, hold) = Fixture::with_cached_small_files(&fixture, Vec::new()).await?;
-    drop(hold);
-    // DEBUG rows after minute 70: rows of the small files only.
+    // DEBUG rows after minute 70: rows of the small files only. Deleted while
+    // no compaction runs, so the pass below is the one that meets the delete:
+    // a pass the delete overtook would give way to a full rewrite instead.
     table.delete_debug_after(70).await?;
     table.run(&now, "after the delete").await?;
     let before = table.table.file_aggregate_cache_counters();
+    drop(hold);
     table.merge_small_files().await?;
     let carried = table.table.file_aggregate_cache_counters().carried - before.carried;
 
@@ -1478,11 +1480,12 @@ async fn a_compaction_beside_a_key_deletion_hands_its_output_no_state(
     // Every row has its own timestamp.
     let key = vec!["timestamp".to_string()];
     let (mut table, now, hold) = Fixture::with_cached_small_files(&fixture, key).await?;
-    drop(hold);
-    // DEBUG rows after minute 70: rows of the small files only.
+    // DEBUG rows after minute 70: rows of the small files only. Deleted while
+    // no compaction runs, so the pass below is the one that meets the delete.
     table.delete_debug_after(70).await?;
     table.run(&now, "after the delete").await?;
     let before = table.table.file_aggregate_cache_counters();
+    drop(hold);
     table.merge_small_files().await?;
     let carried = table.table.file_aggregate_cache_counters().carried - before.carried;
 
