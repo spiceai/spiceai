@@ -250,8 +250,7 @@ impl NativeTextQuery {
                 let mut deleted: Vec<u64> = files
                     .positions
                     .get(&location.to_string())
-                    .map(|vector| vector.to_bitmap().iter().map(u64::from).collect())
-                    .unwrap_or_default();
+                    .map_or_default(|vector| vector.to_bitmap().iter().map(u64::from).collect());
                 deleted.extend(
                     key_deleted_rows(table, store, &location, &view.merged_deletions, rule).await?,
                 );

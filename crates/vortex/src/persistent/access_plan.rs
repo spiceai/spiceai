@@ -122,6 +122,17 @@ impl VortexAccessPlan {
         self.selection.as_ref()
     }
 
+    /// Whether this plan explicitly includes the row positions to scan.
+    pub(super) fn names_rows(&self) -> bool {
+        match self.selection() {
+            Some(Selection::IncludeByIndex(_) | Selection::IncludeRoaring(_)) => true,
+            None
+            | Some(Selection::All | Selection::ExcludeByIndex(_) | Selection::ExcludeRoaring(_)) => {
+                false
+            }
+        }
+    }
+
     /// The conjuncts this plan's selection already decides.
     #[must_use]
     pub fn decided_conjuncts(&self) -> &[PhysicalExprRef] {
