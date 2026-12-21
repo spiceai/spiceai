@@ -38,8 +38,11 @@ limitations under the License.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::num::NonZeroU64;
 
-use cayenne_text_search::query::{FileVisibility, RunObject, SearchRequest, Snapshot, search};
+use cayenne_text_search::query::{
+    FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, search,
+};
 use cayenne_text_search::{IndexedFile, IndexedRow, Token, encode_run};
 use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
 use tantivy::collector::TopDocs;
@@ -304,10 +307,19 @@ async fn compare(regexes_allowed: bool) -> String {
         if regexes_allowed {
             request.allow_regexes();
         }
-        let actual: Outcome = search(&store, &runs, &snapshot, &mut analyzer(), &request)
-            .await
-            .map(|hits| hits.into_iter().map(|hit| hit.row).collect())
-            .map_err(|error| error.to_string());
+        // A fresh cache per query keeps each comparison independent.
+        let headers = RunHeaderCache::new(NonZeroU64::new(1 << 20).expect("nonzero cache size"));
+        let actual: Outcome = search(
+            &store,
+            &headers,
+            &runs,
+            &snapshot,
+            &mut analyzer(),
+            &request,
+        )
+        .await
+        .map(|hits| hits.into_iter().map(|hit| hit.row).collect())
+        .map_err(|error| error.to_string());
         match (&expected, &actual) {
             (Ok(want), Ok(got)) if want == got => {}
             (Err(_), Err(_)) => {}

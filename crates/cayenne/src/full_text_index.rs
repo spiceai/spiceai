@@ -29,6 +29,7 @@ limitations under the License.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, LargeStringArray, RecordBatch, StringArray, StringViewArray};
@@ -36,6 +37,7 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use parking_lot::Mutex;
 
 use crate::provider::uncommitted_files::UncommittedFiles;
+use cayenne_text_search::query::{RunHeaderCache, TextSearchConfig};
 use cayenne_text_search::{EncodedRun, FullTextColumn};
 use object_store::path::Path;
 
@@ -54,6 +56,139 @@ pub struct FullTextWrite {
     column: String,
     analyzer_id: String,
     analyze: Arc<Analyzer>,
+    search: NativeTextSearchConfig,
+}
+
+/// A nonzero `usize` known at compile time.
+const fn nonzero(value: usize) -> NonZeroUsize {
+    match NonZeroUsize::new(value) {
+        Some(value) => value,
+        None => panic!("value must be nonzero"),
+    }
+}
+
+/// Full-text index state shared by every table on one [`CayenneContext`](crate::CayenneContext).
+#[derive(Debug)]
+pub(crate) struct FullTextIndexState {
+    run_headers: RunHeaderCache,
+}
+
+impl FullTextIndexState {
+    pub(crate) fn new(config: FullTextIndexConfig) -> Self {
+        Self {
+            run_headers: RunHeaderCache::new(config.run_header_cache_bytes),
+        }
+    }
+
+    /// Decoded run headers kept between native searches.
+    pub(crate) fn run_headers(&self) -> &RunHeaderCache {
+        &self.run_headers
+    }
+}
+
+const DEFAULT_RUN_HEADER_CACHE_BYTES: NonZeroU64 = match NonZeroU64::new(1 << 30) {
+    Some(bytes) => bytes,
+    None => panic!("the default run header cache size is nonzero"),
+};
+
+/// Sizes of the full-text index state that a [`CayenneContext`](crate::CayenneContext) holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullTextIndexConfig {
+    /// Bytes of encoded run headers kept in memory between searches.
+    pub run_header_cache_bytes: NonZeroU64,
+}
+
+impl Default for FullTextIndexConfig {
+    fn default() -> Self {
+        Self {
+            run_header_cache_bytes: DEFAULT_RUN_HEADER_CACHE_BYTES,
+        }
+    }
+}
+
+/// Tuning for the native full-text index: how runs upload, and how `text_search` and
+/// `text_match` read them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeTextSearchConfig {
+    /// Tuning passed to the run reader.
+    pub text_search: TextSearchConfig,
+    /// Data files read at the same time when matching rows are read back.
+    pub hydrate_concurrency: NonZeroUsize,
+    /// Rows per output batch when no data file is read.
+    pub output_batch_rows: NonZeroUsize,
+    /// When and how a run uploads in parts.
+    pub multipart: MultipartUpload,
+}
+
+impl Default for NativeTextSearchConfig {
+    fn default() -> Self {
+        Self {
+            text_search: TextSearchConfig::default(),
+            hydrate_concurrency: nonzero(8),
+            output_batch_rows: nonzero(8192),
+            multipart: MultipartUpload::default(),
+        }
+    }
+}
+
+/// Multipart upload sizes for index runs. A part is never larger than the threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultipartUpload {
+    threshold_bytes: NonZeroUsize,
+    part_bytes: NonZeroUsize,
+}
+
+/// A multipart part size that is larger than its threshold.
+#[derive(Debug, snafu::Snafu)]
+#[snafu(display(
+    "Multipart part size {part_bytes} bytes is larger than the multipart threshold {threshold_bytes} bytes"
+))]
+pub struct PartLargerThanThreshold {
+    part_bytes: usize,
+    threshold_bytes: usize,
+}
+
+impl MultipartUpload {
+    /// Runs larger than `threshold_bytes` upload in parts of `part_bytes`.
+    ///
+    /// # Errors
+    /// Returns an error if `part_bytes` is larger than `threshold_bytes`.
+    pub fn new(
+        threshold_bytes: NonZeroUsize,
+        part_bytes: NonZeroUsize,
+    ) -> Result<Self, PartLargerThanThreshold> {
+        if part_bytes > threshold_bytes {
+            return Err(PartLargerThanThreshold {
+                part_bytes: part_bytes.get(),
+                threshold_bytes: threshold_bytes.get(),
+            });
+        }
+        Ok(Self {
+            threshold_bytes,
+            part_bytes,
+        })
+    }
+
+    /// Runs larger than this upload in parts.
+    #[must_use]
+    pub fn threshold_bytes(self) -> NonZeroUsize {
+        self.threshold_bytes
+    }
+
+    /// Part size of a multipart run upload.
+    #[must_use]
+    pub fn part_bytes(self) -> NonZeroUsize {
+        self.part_bytes
+    }
+}
+
+impl Default for MultipartUpload {
+    fn default() -> Self {
+        Self {
+            threshold_bytes: nonzero(64 << 20),
+            part_bytes: nonzero(32 << 20),
+        }
+    }
 }
 
 pub(crate) const SIMPLE_ANALYZER: &str = "tantivy-simple-lowercase-v1";
@@ -94,7 +229,19 @@ impl FullTextWrite {
             column,
             analyzer_id,
             analyze: Arc::new(analyze),
+            search: NativeTextSearchConfig::default(),
         }
+    }
+
+    /// Replace the default tuning of index uploads and native searches.
+    #[must_use]
+    pub fn with_search_config(mut self, search: NativeTextSearchConfig) -> Self {
+        self.search = search;
+        self
+    }
+
+    pub(crate) fn search_config(&self) -> NativeTextSearchConfig {
+        self.search
     }
 
     pub(crate) fn validate(
@@ -372,10 +519,23 @@ pub(crate) async fn upload(
     store: &Arc<dyn object_store::ObjectStore>,
     path: &Path,
     bytes: Vec<u8>,
+    multipart: MultipartUpload,
 ) -> object_store::Result<()> {
-    use object_store::{ObjectStoreExt, PutMode, PutOptions};
+    use object_store::{ObjectStoreExt, PutMode, PutOptions, WriteMultipart};
 
     let bytes = bytes::Bytes::from(bytes);
+    if bytes.len() > multipart.threshold_bytes().get() {
+        // A run's name is the hash of its bytes, so writing over an existing object writes
+        // the same bytes: a large run needs no create-only condition, which multipart
+        // uploads do not support.
+        let mut upload = WriteMultipart::new_with_chunk_size(
+            store.put_multipart(path).await?,
+            multipart.part_bytes().get(),
+        );
+        upload.put(bytes);
+        upload.finish().await?;
+        return Ok(());
+    }
     match store
         .put_opts(
             path,
@@ -429,6 +589,26 @@ mod tests {
     use cayenne_text_search::{IndexedFile, IndexedRow, encode_run};
 
     use super::*;
+
+    #[test]
+    fn multipart_part_cannot_exceed_threshold() {
+        let default = MultipartUpload::default();
+        assert!(default.part_bytes() <= default.threshold_bytes());
+        assert_eq!(
+            MultipartUpload::new(nonzero(10), nonzero(10)).ok(),
+            Some(MultipartUpload {
+                threshold_bytes: nonzero(10),
+                part_bytes: nonzero(10),
+            })
+        );
+        assert!(matches!(
+            MultipartUpload::new(nonzero(10), nonzero(11)),
+            Err(PartLargerThanThreshold {
+                part_bytes: 11,
+                threshold_bytes: 10,
+            })
+        ));
+    }
 
     #[test]
     fn metastore_record_names_the_encoded_run() {

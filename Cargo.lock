@@ -3775,6 +3775,7 @@ dependencies = [
  "bytes",
  "futures",
  "insta",
+ "moka",
  "object_store 0.13.2",
  "snafu",
  "tantivy",

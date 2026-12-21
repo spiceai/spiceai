@@ -753,7 +753,9 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     use arrow::array::{AsArray, RecordBatch};
     use cayenne::full_text_index::{FullTextWrite, object_path};
     use cayenne::metadata::SettingsChangeAction;
-    use cayenne_text_search::query::{FileVisibility, RunObject, SearchRequest, Snapshot, search};
+    use cayenne_text_search::query::{
+        FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, search,
+    };
     use cayenne_text_search::{FullTextColumn, Header};
     use futures::StreamExt;
     use object_store::ObjectStoreExt;
@@ -975,6 +977,7 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
         .collect();
     let hits = search(
         store.as_ref(),
+        &RunHeaderCache::new(std::num::NonZeroU64::new(1 << 20).expect("nonzero cache size")),
         &run_objects,
         &Snapshot {
             files: &visible_files,

@@ -14056,7 +14056,7 @@ impl CayenneTableProvider {
         ))?;
         let store = self.context.runtime_env().object_store(&url)?;
         let path = crate::full_text_index::object_path(url.prefix(), &record);
-        crate::full_text_index::upload(&store, &path, run.bytes)
+        crate::full_text_index::upload(&store, &path, run.bytes, config.search_config().multipart)
             .await
             .map_err(|source| Error::ObjectStore {
                 operation: "write a full-text run",
