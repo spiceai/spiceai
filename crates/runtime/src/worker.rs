@@ -19,7 +19,7 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 use async_trait::async_trait;
 use llms::chat::Chat;
 use serde_json::Value;
-use spicepod::component::worker::Worker as WorkerComponent;
+use spicepod::component::{route::ModelRoute, worker::Worker as WorkerComponent};
 use tokio::sync::RwLock;
 use workers::RouterModel;
 
@@ -115,9 +115,15 @@ pub fn try_construct_worker(worker: &WorkerComponent, rt: &Runtime) -> Result<Ar
                 }
             };
 
+            let route = ModelRoute::from_load_balance(load_balance.routing.as_slice());
+            tracing::warn!(
+                "Worker '{}' sets load_balance, which is deprecated. Define the route as a model instead, with the same name:\n{}",
+                worker.name,
+                route.models_entry(&worker.name),
+            );
             let model = RouterModel::new(
                 worker.name.clone(),
-                load_balance.routing.as_slice(),
+                &route,
                 rt.completion_llms(),
                 rt.model_capabilities(),
             );

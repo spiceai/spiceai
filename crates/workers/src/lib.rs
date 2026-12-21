@@ -18,5 +18,6 @@ limitations under the License.
 #![allow(clippy::missing_panics_doc)]
 #![allow(clippy::doc_markdown)]
 
+mod metrics;
 pub mod router;
 pub use router::RouterModel;

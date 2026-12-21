@@ -100,7 +100,7 @@ steps:
       headers: { content-type: application/json }
       body: '{"model": "only-local", "messages": [{"role": "user", "content": "hi"}]}'
     expect:
-      body-contains: "All models in model router 'only-local' failed"
+      body-contains: "No model in model router 'only-local' is loaded"
 
   - source-exec:
       api:

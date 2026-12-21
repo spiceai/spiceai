@@ -27,8 +27,9 @@ use axum::{
 };
 use csv::Writer;
 use http::StatusCode;
-use runtime_api_types::v1::ModelMetadata;
+use runtime_api_types::v1::{ComponentStatus, ModelMetadata, ModelRouteInfo, ModelRouteTarget};
 use serde::{Deserialize, Serialize};
+use spicepod::component::route::{ModelRoute, RouteStrategy};
 use tokio::sync::RwLock;
 
 use runtime::Runtime;
@@ -187,7 +188,8 @@ pub(crate) async fn get(
 
     let limits = chat_token_limits(&rt).await;
     let node_ranks = rt.model_node_ranks().read().await.clone();
-    let mut models = match app.read().await.as_ref() {
+    let app = app.read().await.clone();
+    let mut models = match app.as_ref() {
         Some(a) => a
             .models
             .iter()
@@ -216,7 +218,11 @@ pub(crate) async fn get(
                 OpenAIModel {
                     id: m.name.clone(),
                     object: "model".to_string(),
-                    owned_by: super::redact_source_credentials(&m.from),
+                    owned_by: if m.route.is_some() {
+                        "spiceai".to_string()
+                    } else {
+                        super::redact_source_credentials(&m.from)
+                    },
                     datasets: d,
                     status,
                     error,
@@ -229,6 +235,7 @@ pub(crate) async fn get(
                     node_rank: node_ranks
                         .get(&m.name)
                         .and_then(|&rank| u64::try_from(rank).ok()),
+                    route: m.route.as_ref().map(|route| route_info(route, &statuses)),
                 }
             })
             .collect::<Vec<OpenAIModel>>(),
@@ -281,6 +288,16 @@ pub(crate) async fn get(
             context_window: limits.context_window,
             max_output_tokens: limits.max_output_tokens,
             node_rank: None,
+            route: app
+                .as_ref()
+                .and_then(|app| app.workers.iter().find(|worker| &worker.name == name))
+                .and_then(|worker| worker.load_balance.as_ref())
+                .map(|load_balance| {
+                    route_info(
+                        &ModelRoute::from_load_balance(&load_balance.routing),
+                        &statuses,
+                    )
+                }),
         }
     }));
 
@@ -327,16 +344,34 @@ pub(crate) async fn token_limits_of(
     .await
 }
 
+/// What `/v1/models` reports of `route`: its strategy, and its targets, each with its status
+/// when `statuses` has one.
+fn route_info(route: &ModelRoute, statuses: &HashMap<String, ComponentStatus>) -> ModelRouteInfo {
+    ModelRouteInfo {
+        strategy: route.strategy.as_str().to_string(),
+        targets: route
+            .targets
+            .iter()
+            .map(|target| ModelRouteTarget {
+                model: target.model.clone(),
+                weight: (route.strategy == RouteStrategy::Weighted).then(|| target.weight()),
+                status: statuses.get(&target.model).cloned(),
+            })
+            .collect(),
+    }
+}
+
 fn convert_details_to_csv(models: &[OpenAIModel]) -> Result<String, Box<dyn std::error::Error>> {
     let mut w = Writer::from_writer(vec![]);
     for d in models {
-        // The token limits and the node rank are reported in JSON only: CSV takes its columns
-        // from the first row, so a field some models have and others lack would misalign the
-        // rest.
+        // The token limits, the node rank and the route are reported in JSON only: CSV takes
+        // its columns from the first row, so a field some models have and others lack would
+        // misalign the rest.
         let mut row = d.clone();
         row.context_window = None;
         row.max_output_tokens = None;
         row.node_rank = None;
+        row.route = None;
         let _ = w.serialize(row);
     }
     w.flush()?;

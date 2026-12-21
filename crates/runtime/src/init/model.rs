@@ -36,6 +36,7 @@ use runtime_tools::options::SpiceToolsOptions;
 use secrecy::{ExposeSecret, SecretString};
 use snafu::prelude::*;
 use spicepod::component::model::{Model as SpicepodModel, ModelSource};
+use spicepod::component::route::ModelRoute;
 use telemetry::timing::TimeMeasurement;
 use tokio::{sync::oneshot, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -60,6 +61,9 @@ pub enum Error {
         param: &'static str,
         source: http_egress::RedirectRefused,
     },
+
+    #[snafu(display("Failed to load model '{name}'. {problems}"))]
+    InvalidRoute { name: String, problems: String },
 }
 
 /// The message for a model or embedding model named `name` that failed to load because its
@@ -169,6 +173,9 @@ impl Runtime {
 
     /// One attempt to load `m`, reported in its status, metrics and logs.
     async fn try_load_model(&self, m: &SpicepodModel) -> Result<(), Error> {
+        if let Some(route) = &m.route {
+            return self.try_load_route(m, route).await;
+        }
         let source = m.get_source();
         let source_str = source.clone().map_or_default(|s| s.to_string());
         let model = m.clone();
@@ -270,6 +277,69 @@ impl Runtime {
                 Err(e)
             }
         }
+    }
+
+    /// Loads `m`, whose `route` is `route`: a model that sends each request to one of the
+    /// Spicepod's other models. The route checks which of its targets are loaded on each
+    /// request, so it loads at once, before or after its targets.
+    async fn try_load_route(&self, m: &SpicepodModel, route: &ModelRoute) -> Result<(), Error> {
+        let _guard = TimeMeasurement::new(
+            &metrics::models::LOAD_DURATION_MS,
+            &[
+                KeyValue::new("model", m.name.clone()),
+                KeyValue::new("source", source_label(m)),
+            ],
+        );
+        tracing::info!(
+            "Loading model [{}], a route over {}...",
+            m.name,
+            route
+                .targets
+                .iter()
+                .map(|target| format!("[{}]", target.model))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let models = self
+            .read_app()
+            .await
+            .map(|app| app.models.clone())
+            .unwrap_or_default();
+        let problems = route_problems(m, route, &models);
+        if !problems.is_empty() {
+            let err = Error::InvalidRoute {
+                name: m.name.clone(),
+                problems: problems.join(" "),
+            };
+            metrics::models::LOAD_ERROR.add(1, &[]);
+            self.status.update_model(
+                &m.name,
+                status::ComponentStatus::error_with_message(err.to_string()),
+            );
+            tracing::warn!("{err}");
+            return Err(err);
+        }
+        let router = workers::RouterModel::new(
+            m.name.clone(),
+            route,
+            self.completion_llms(),
+            self.model_capabilities(),
+        );
+        self.completion_llms()
+            .write()
+            .await
+            .insert(m.name.clone(), Arc::new(router));
+        tracing::info!("Model [{}] deployed, ready for inferencing", m.name);
+        metrics::models::COUNT.add(
+            1,
+            &[
+                KeyValue::new("model", m.name.clone()),
+                KeyValue::new("source", source_label(m)),
+            ],
+        );
+        self.status
+            .update_model(&m.name, status::ComponentStatus::Ready);
+        Ok(())
     }
 
     /// Builds a handler for each capability the model has and registers them, then the
@@ -400,12 +470,11 @@ impl Runtime {
         self.model_node_ranks().write().await.remove(&m.name);
 
         tracing::info!("Model [{}] has been unloaded", m.name);
-        let source_str = m.get_source().map_or_default(|s| s.to_string());
         metrics::models::COUNT.add(
             -1,
             &[
                 KeyValue::new("model", m.name.clone()),
-                KeyValue::new("source", source_str),
+                KeyValue::new("source", source_label(m)),
             ],
         );
     }
@@ -619,6 +688,92 @@ impl LoadTasks {
     }
 }
 
+/// The `source` label of `m`'s metrics: its provider, or `route` for a route.
+fn source_label(m: &SpicepodModel) -> String {
+    if m.route.is_some() {
+        "route".to_string()
+    } else {
+        m.get_source().map_or_default(|s| s.to_string())
+    }
+}
+
+/// Each problem with `route`, the route of `m`, as a sentence that says what to change: the
+/// route's own problems, a `from` beside it, a target that is not one of `models`, and a chain
+/// of routes that leads back to `m`.
+fn route_problems(m: &SpicepodModel, route: &ModelRoute, models: &[SpicepodModel]) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !m.from.trim().is_empty() {
+        problems.push(format!(
+            "Model '{}' sets both from and route. Remove one of them.",
+            m.name
+        ));
+    }
+    problems.extend(route.problems(&m.name));
+    for target in &route.targets {
+        let name = target.model.trim();
+        if name.is_empty() || name == m.name {
+            // `ModelRoute::problems` reports these.
+            continue;
+        }
+        if !models.iter().any(|model| model.name == name) {
+            problems.push(format!(
+                "Route '{}' lists '{name}', which is not a model in this Spicepod. Set the target to the name of a model under models.",
+                m.name
+            ));
+        }
+    }
+    if let Some(path) = route_loop(&m.name, models) {
+        problems.push(format!(
+            "Route '{}' leads back to itself through other routes: {}. Remove a target so that no route reaches itself.",
+            m.name,
+            path.join(" -> ")
+        ));
+    }
+    problems
+}
+
+/// A chain of routes from `start` through at least one other route back to `start`, if there
+/// is one. A route that lists itself is not reported here: `ModelRoute::problems` reports it.
+fn route_loop(start: &str, models: &[SpicepodModel]) -> Option<Vec<String>> {
+    let targets_of = |name: &str| -> Vec<String> {
+        models
+            .iter()
+            .find(|model| model.name == name)
+            .and_then(|model| model.route.as_ref())
+            .map(|route| {
+                route
+                    .targets
+                    .iter()
+                    .map(|target| target.model.trim().to_string())
+                    .filter(|target| target != name)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut visited = HashSet::new();
+    let mut stack: Vec<Vec<String>> = targets_of(start)
+        .into_iter()
+        .map(|target| vec![start.to_string(), target])
+        .collect();
+    while let Some(path) = stack.pop() {
+        let Some(last) = path.last() else {
+            continue;
+        };
+        if last == start {
+            return Some(path);
+        }
+        if !visited.insert(last.clone()) {
+            continue;
+        }
+        for next in targets_of(last) {
+            let mut longer = path.clone();
+            longer.push(next);
+            stack.push(longer);
+        }
+    }
+    None
+}
+
 fn needs_retry(attempt: &Result<(), Error>) -> bool {
     attempt
         .as_ref()
@@ -631,7 +786,9 @@ fn is_permanent_model_failure(err: &Error) -> bool {
     match err {
         // Only a new endpoint clears a refused redirect, and a Spicepod change loads the model
         // again.
-        Error::ReferencedPathDoesNotExist { .. } | Error::EndpointRedirectRefused { .. } => true,
+        Error::ReferencedPathDoesNotExist { .. }
+        | Error::EndpointRedirectRefused { .. }
+        | Error::InvalidRoute { .. } => true,
         Error::FailedToLoadLLM { source, .. } => {
             model_error(source.as_ref()).is_some_and(llms::chat::Error::is_configuration_error)
         }
@@ -1077,6 +1234,105 @@ mod tests {
             "{rejected}"
         );
         assert!(is_permanent_model_failure(&rejected), "{rejected}");
+    }
+
+    /// A model named `name` that routes to `targets`, in order.
+    fn route_model(name: &str, targets: &[&str]) -> SpicepodModel {
+        let mut model = SpicepodModel::new("", name);
+        model.route = Some(ModelRoute {
+            strategy: spicepod::component::route::RouteStrategy::Fallback,
+            timeout: None,
+            targets: targets
+                .iter()
+                .map(|target| spicepod::component::route::RouteTarget {
+                    model: (*target).to_string(),
+                    weight: None,
+                })
+                .collect(),
+        });
+        model
+    }
+
+    fn problems_of(m: &SpicepodModel, models: &[SpicepodModel]) -> Vec<String> {
+        route_problems(m, m.route.as_ref().expect("a route"), models)
+    }
+
+    #[test]
+    fn a_route_over_models_of_the_spicepod_has_no_problems() {
+        let models = [
+            SpicepodModel::new("openai:gpt-4o-mini", "local"),
+            SpicepodModel::new("openai:gpt-4o-mini", "hosted"),
+            route_model("chat", &["local", "hosted"]),
+            // A route over another route, which leads nowhere back.
+            route_model("outer", &["chat", "local"]),
+        ];
+        for m in &models[2..] {
+            assert_eq!(problems_of(m, &models), Vec::<String>::new(), "{}", m.name);
+        }
+    }
+
+    #[test]
+    fn each_problem_of_a_route_is_named() {
+        let mut both = route_model("both", &["local"]);
+        both.from = "openai:gpt-4o-mini".to_string();
+        let models = [
+            SpicepodModel::new("openai:gpt-4o-mini", "local"),
+            both,
+            route_model("typo", &["missing"]),
+            route_model("a", &["b"]),
+            route_model("b", &["c"]),
+            route_model("c", &["local", "a"]),
+            route_model("itself", &["itself"]),
+        ];
+        let one = |name: &str| -> String {
+            let m = models
+                .iter()
+                .find(|m| m.name == name)
+                .expect("a model of the fixture");
+            let problems = problems_of(m, &models);
+            assert_eq!(problems.len(), 1, "{name}: {problems:#?}");
+            problems[0].clone()
+        };
+        assert!(one("both").contains("sets both from and route"));
+        assert!(one("typo").contains("lists 'missing', which is not a model in this Spicepod"));
+        assert!(one("a").contains("a -> b -> c -> a"), "{}", one("a"));
+        assert!(one("c").contains("c -> a -> b -> c"), "{}", one("c"));
+        // A route that lists itself is named once, as a target, not again as a loop.
+        assert!(one("itself").contains("lists itself as a target"));
+    }
+
+    #[tokio::test]
+    async fn a_route_loads_as_a_chat_model_before_its_targets() {
+        let chat = route_model("chat", &["local"]);
+        let rt = runtime_with(chat.clone()).await;
+        rt.try_load_model(&chat)
+            .await
+            .expect_err("`local` is not a model of this Spicepod");
+        assert!(!rt.completion_llms().read().await.contains_key("chat"));
+
+        let app = AppBuilder::new("routes")
+            .with_model(SpicepodModel::new("openai:gpt-4o-mini", "local"))
+            .with_model(chat.clone())
+            .build();
+        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+        rt.try_load_model(&chat).await.expect("the route loads");
+        assert!(rt.completion_llms().read().await.contains_key("chat"));
+        assert!(
+            !rt.completion_llms().read().await.contains_key("local"),
+            "the route loaded before its target"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_route_with_a_problem_is_not_retried() {
+        let typo = route_model("typo", &["missing"]);
+        let rt = runtime_with(typo.clone()).await;
+        let err = rt.try_load_model(&typo).await.expect_err("no such target");
+        assert!(is_permanent_model_failure(&err), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "Failed to load model 'typo'. Route 'typo' lists 'missing', which is not a model in this Spicepod. Set the target to the name of a model under models."
+        );
     }
 
     /// The rank `/v1/models` reports, which also decides whether this node reads the weights,

@@ -95,4 +95,38 @@ pub struct ModelInfo {
     /// one node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_rank: Option<u64>,
+
+    /// For a model that routes each request to one of its targets: how it picks a target, and
+    /// its targets. Absent for a model that is not a route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<ModelRouteInfo>,
+}
+
+/// How a route picks a target, and its targets.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct ModelRouteInfo {
+    /// How the route picks a target: `fallback`, `weighted` or `round_robin`.
+    pub strategy: String,
+
+    /// The route's targets, in the order the Spicepod lists them.
+    pub targets: Vec<ModelRouteTarget>,
+}
+
+/// One model a route sends requests to.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct ModelRouteTarget {
+    /// The name of the target model.
+    pub model: String,
+
+    /// The target's weight. Present for the `weighted` strategy only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u32>,
+
+    /// The status of the target model. Present only when `status=true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ComponentStatus>,
 }
