@@ -112,8 +112,10 @@ The design needs two conditional primitives, which `object_store` and
   `probe_conditional_writes` refuses a store that accepts conditions but ignores
   them.
 
-Blobs (schemas, statistics, PK-index objects) are named by the BLAKE3 hash of
-their bytes, so a plain put is idempotent and needs no condition.
+Blobs (schemas, statistics, NDV sketches, PK-index objects, cold files'
+statistics and bloom filters) are stored under their table's directory with a
+name unique to the upload, `blobs/<uuidv7>`, and created once
+(`put_immutable`), like a data file.
 
 **A version never repeats.** Once the head moves from version V, no later write
 may produce V's ETag again, or a delayed CAS conditioned on V could apply. The
@@ -147,7 +149,7 @@ bounded by the byte budget H:
 
 Each record holds the attempt id, the writer's lease generation, and its
 payload: the Cayenne actions, with their guards, and the BLAKE3 digest and
-length of every blob they reference. A record above a size bound stores its
+length of every blob they reference, and its key under the table's directory. A record above a size bound stores its
 payload as an object, `records/<commit>-<attempt>`, verified by its digest.
 Per-table `seq` high-water marks, unresolved `Prepare` reservations and source
 positions live in the dataset state, so the head does not grow with tables,
@@ -167,8 +169,8 @@ Internal constants, not head fields and not user settings:
 | Checkpoint page uploads | Pages of one checkpoint uploaded at once | 32 to an object store, 2 to a local directory |
 | Log retention | How long log objects stay after the floor passes them | 10 minutes |
 | T | Retention of data files and deletion vectors | 1 hour |
-| S | Replica view lag: a replica query serves every commit acknowledged at least S before it started | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
-| G | Head-read deadline: how long a query waits for its confirming GET's response | 10 s, counted from the GET's send |
+| S | Replica view lag: a replica query serves every commit acknowledged at least S before it started, except during a version switch that loads lookup indexes | The dataset's scan view lag (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the freshness goal the tuner runs toward when shorter), counted from the confirming GET's send; 0 is strict |
+| G | Head-read deadline: how long a query waits for its confirming GET | 10 s, counted from the GET's send |
 | Evidence horizon | Retention of attempt ids in checkpoints, measured on the store time of the batch each checkpoint ends at | 1 hour |
 | Lease duration | How long a writer lease lasts without renewal; renewed every third of it | 30 s |
 
@@ -187,8 +189,7 @@ A buffered write is queryable on the writing node once applied; other nodes see
 it once the commit succeeds and they confirm the head. A writer holds the state
 at commit n, the head version V that carries it, and V's ETag. A commit:
 
-1. Uploads new objects in parallel. Data files go to fresh keys; blobs go to
-   their content hash.
+1. Uploads new objects in parallel. Data files and blobs go to fresh keys.
 2. Evaluates the record's guards locally against the state at V, including the
    `seq` rule. The CAS succeeds only on V, so this is exactly the state before
    the record.
@@ -257,7 +258,7 @@ sequenceDiagram
         Note over M: queryable on this node, not yet committed
     end
     Note over W: commit trigger: a CDC position to acknowledge, a SQL COMMIT, a refresh or maintenance step finishing. Nothing is acknowledged yet
-    W->>S: PUT data/<table_id>/<write_id>_<n>.vortex and objects/blobs/<blake3> (parallel)
+    W->>S: PUT data/<table_id>/<write_id>_<n>.vortex and data/<table_id>/blobs/<uuidv7> (parallel)
     W->>W: guards against the state at head version V
     opt window full
         W->>S: ensure wal/<first commit> exists (usually already sealed)
@@ -403,7 +404,20 @@ checked at replay, and the old writer's unacknowledged buffer is discarded.
   twelfth of the lease duration early to cover clock-rate differences
   (direction document, decision G1). Past the gate, writes are refused with
   an error naming the writer. The runtime is told this instance stopped
-  writing only if no renewal lands within one more lease duration.
+  writing only if no renewal lands within one more lease duration. The holder
+  renews from the moment it takes the lease, while its logs still load at
+  startup or as it takes them over from another instance, so a load that
+  outlasts the lease does not lapse it (`standby-slow-load`; the
+  `standby-slow-load-renew-after-load` control renews only after the takeover,
+  and a healthy holder loses its lease). Each renewal is due a renewal period
+  after the previous one started, however long that one took, and at once when
+  it leaves less than a period; an open that finds a renewal due makes it
+  first. A renewal moves the gate's deadline only once the unit's lease and
+  every member's own lease are renewed, and the keeper's pass moves writes
+  already open to it as it lands. A standby that takes members over renews the
+  lease while each log loads again, under the same lock as every other change
+  to the lease state. No renewal waits for a commit in flight: each log
+  publishes the generation it is written at whenever its state is returned.
 - **With several writers,** the head's `lease` stays the
   ingest writer's generation. Each other unit, a maintenance unit or a source
   partition, has its own lease and its generation in the dataset state; a
@@ -456,10 +470,13 @@ checked at replay, and the old writer's unacknowledged buffer is discarded.
 - **Lease timing affects availability only.** A standby that takes the lease
   early, while the holder still renews, makes two instances ingest briefly, but
   the generation in the head fences the old one, and no safety property breaks.
-  After the holder fails, some instance is ingesting again within the lease
-  duration.
+  After the holder fails, a standby takes the lease once it has seen the lease
+  unchanged for the lease duration, which starts at most a renewal period after
+  the failure, and ingests once its logs load. A holder whose logs load for
+  longer than the lease keeps the lease meanwhile, so no standby takes over a
+  slow load.
 
-Model: `commit-no-lease`, `commits-commit*`; standbys: `standby`, `standby-three`, `standby-early-safety` (early acquisition stays safe), `standby-no-generation` (fencing by the lease object alone accepts a stale commit), `standby-restart`, `standby-restart-dup`, `standby-restart-dup-no-generation` (restart takeover, above), `standby-early-acquire`, `standby-no-renew`.
+Model: `commit-no-lease`, `commits-commit*`; standbys: `standby`, `standby-three`, `standby-early-safety` (early acquisition stays safe), `standby-no-generation` (fencing by the lease object alone accepts a stale commit), `standby-restart`, `standby-restart-dup`, `standby-restart-dup-no-generation` (restart takeover, above), `standby-early-acquire`, `standby-no-renew`, `standby-slow-load`, `standby-slow-load-renew-after-load` (renewal while the logs load, above).
 
 ### Instances sharing a location
 
@@ -555,8 +572,18 @@ same way; see
 ## Readers
 
 - **A replica confirms the head when a query needs it.** Every query serves at
-  least each commit acknowledged S (the view lag) before it started: it reuses
-  a scan view whose head read was sent at most S before the query arrived, or
+  least each commit acknowledged S (the view lag) before it started, except
+  during a version switch that loads lookup indexes. The switch publishes the
+  index together with the file list, schema, and statistics. A bounded replica
+  serves the previous version until the switch completes, even past S, and
+  `dataset_acceleration_replica_lag_ms` reports the gap. The previous version
+  keeps its original confirmation time. A run that cannot load leaves its
+  files readable in full at the new version. A load with no bytes received or
+  run decoded for G drops its unfinished runs. S = 0 waits for the switch to
+  the confirmed version, even if a newer version is already loading. G limits
+  the confirming GET and serves as the run's idle window.
+  Bounding the switch by the freshness target is a possible follow-up.
+  A query reuses a scan view whose head read was sent at most S before the query arrived, or
   else waits for the first view whose head read was sent after it arrived, and
   shares that read with the queries around it. S is the lag a read-only
   `changes` dataset's writer reuses a view for, and it applies to every
@@ -570,7 +597,10 @@ same way; see
   own acknowledged writes. A confirmation is a conditional GET
   (`If-None-Match`); a 304 means nothing changed, and a 200 carries the window. A
   node further behind fetches the listed batches it needs, in parallel. The
-  writer never polls its own datasets.
+  writer never polls its own datasets. On a replicated copy, only the
+  follower reads the dataset head. Queries use the version it last published.
+  Freshness on the copy depends on the follow period. Lag behind the writer
+  can be longer while objects replicate ([Future: multi-region](#future-multi-region)).
 - **Freshness counts from when the GET was sent,** not when the response arrived,
   so a stalled response cannot make an old head look fresh. A query whose
   confirming read has not returned within G of its send fails rather than answer
@@ -579,8 +609,9 @@ same way; see
   `reads-response-time`, and with S = 0 so does serving a GET sent before the
   query started: `reads-tick-only`.
 - **A replica's query stops at its read deadline:** T after the confirming
-  GET's send, on its own clock. A read error after that is reported as the
-  query having outlived its files
+  GET's send, on its own clock. While serving the previous version during an
+  index load, it keeps that version's deadline. A read error after that is
+  reported as the query having outlived its files
   ([Data files: retirement and orphans](#data-files-retirement-and-orphans)).
 - **Cost.** An unchanged head costs one GET with no body. Readers outnumber
   writers, which is why a poll is one GET. Every system surveyed (SlateDB, Lance,
@@ -588,13 +619,20 @@ same way; see
 - **Cold open: two dependent steps,** whatever the tail length: GET the head;
   then, in parallel with bounded concurrency, the checkpoint the floor names and
   the batches above it (Diagram 3). Then apply the window. The checkpoint
-  cadence keeps the batch count small.
+  cadence keeps the batch count small. On a replicated copy, the dataset
+  remains unready until cold open finds a read commit whose whole state is
+  present. It serves the newest such commit.
 - **The state lives in memory.** Queries never fetch from the metastore's
   storage; they read data files.
 - **A referenced object that is missing is an error, never an empty result**
   (I4). A listed batch missing above the floor is an error, never an empty
   range. A cold open that finds a listed object gone while the floor has moved
   starts over from the newer head; it returns that head's state, never a mix.
+  A replica on a replicated copy treats a missing listed batch, spilled
+  record or checkpoint page as pending replication. It retries at the gap,
+  leaving the read position at the last commit it has read. It ignores a
+  head with a lower commit or floor in the same
+  incarnation, and handles incarnation changes as in the shared location.
 - **A data file the committed state names and the store cannot serve fails the
   query** with a typed error: `DataFileError::Missing` for a data file or
   deletion vector that is not in the store, `DataFileError::Unreadable` for one
@@ -606,7 +644,8 @@ same way; see
   folder. Spice does not reload on its own: a reload re-reads the whole source
   and replaces the copy, which the user decides. The scenario
   `object-native-data.yaml` truncates a data file, then deletes it, and checks
-  the error each time.
+  the error each time. A replicated copy reports missing files with the same
+  error as any instance.
 - **Readers consult only the head and what it lists,** so a late write elsewhere,
   such as a stale batch create, cannot change what they read.
 - **A record whose guards fail on apply** is a corruption error that refuses the
@@ -654,7 +693,7 @@ flowchart LR
     HEAD["head<br/>floor = 40 · batches [42] · window [43–44]"]
     CKPT["checkpoints/40<br/>root: the state at 40 as one record<br/>attempt evidence"]
     B41["wal/41<br/>records 41–42"]
-    BLOB["objects/blobs/&lt;blake3&gt;<br/>schemas · statistics · PK index"]
+    BLOB["data/&lt;table_id&gt;/blobs/&lt;uuidv7&gt;<br/>schemas · statistics · PK index"]
     VX["data/&lt;table_id&gt;/&lt;write_id&gt;_&lt;n&gt;.vortex<br/>data/&lt;table_id&gt;/deletions/delete_&lt;uuidv7&gt;.arrow"]
 
     HEAD -->|"1 · GET head"| APPLY
@@ -761,13 +800,17 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
 - **Live files,** keyed by (snapshot, path): path, rows, bytes, min/max `seq`,
   digest, and the footer statistics its writer recorded (`FileEntry`).
   `AddFiles` adds them under a snapshot, and `RemoveFiles` removes a snapshot's
-  files. The SQLite catalog's per-file statistics rows are carried beside them
-  (`SetFileStats`, `RemoveFileStats`).
+  files. A file's statistics live only in its entry: no scan saves any apart
+  from it, so they leave with the entry. A file recorded without them (its
+  statistics failed to serialize, or a rebuild listed a file this process did
+  not write) reads its footer.
 - **File groups** (protected snapshots): each group's delete fence, set by
   `SetGroup` and removed by `RemoveGroups`.
 - **Deletion vectors:** path, kind (key or position), the target file of a
   position delete, `seq`, reinsert `seq`, count and size. `AddDeleteFiles` adds
-  them; `RemoveDeleteFiles` removes them by id or at and below a `seq` cutoff.
+  vectors stored as objects, and `AddInlineDeleteFiles` adds small vectors whose
+  deletes the entry carries itself ([Deletion vectors under CDC](#deletion-vectors-under-cdc));
+  `RemoveDeleteFiles` removes either by id or at and below a `seq` cutoff.
   A cutoff clear is safe only under **coverage**: every live file, cold files
   included, that could hold a row the deletes hide has applied them, and no
   inline row with a `seq` at or below the cutoff remains. `apply` does not
@@ -778,6 +821,28 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
     read the key twice. The clear waits for the checkpoint that moves the shadow
     into a file. The engine's bake prunes at the lowest of the delete fence, the
     highest `seq` it folds and its cold-tier cap, which keeps the delete.
+  - *A key-list delete hides inline rows without rewriting them.* A delete whose
+    key vectors name every key of its filter (a change stream's `pk IN (...)`)
+    leaves the small writes' inline entries as they were; the vectors hide
+    those keys' inline rows, and the writer takes them out of its cached inline
+    view when it publishes the delete. Rewriting each entry that held a deleted
+    row instead copied those entries whole into the record: about 38 entries
+    per commit in a CDC churn, and in the churn measured under
+    [Deletion vectors under CDC](#deletion-vectors-under-cdc), leaving them
+    cut the bytes a commit uploads from 239 KB to 125 KB and change lag P99.9
+    from about 436 ms to about 337 ms. So the orphaned-vector sweep, the bake
+    and the cold tier's clear each cap their cutoff one below the lowest `seq`
+    of an inline row (`inline_rows_floor`), and a flush writes only the rows
+    the vectors leave visible. Inside a same-record scope the delete publishes
+    only after the scope's record commits, so the scope's later writes read its
+    unpublished key deletes as applied at their sequence, as readers will: a
+    later exact `DELETE` of a key the scope already deleted counts nothing. A
+    delete found by scanning the data files, a position-based table, and an
+    `on_conflict: do nothing` table still rewrite the entries: the scan does
+    not see inline rows, positions cannot address them, and that table's key
+    set must stay exact. Model:
+    `delete-coverage-inline` holds; `delete-coverage-inline-no-inline-floor`
+    finds a cleared delete bringing an inline row back.
   - *A merge's cutoff counts deletes it no longer holds in memory.* A bake
     drops the deletes it applied from the in-memory index, while their vectors
     stay until a clear or the deletion-vector sweep removes them. A later merge
@@ -794,15 +859,38 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
 - **Write-back markers:** keys written but not yet delivered to the source.
   `MarkDirty` is in **the same record** as the write it tracks; `ClearDelivered`
   removes a marker only if no newer one exists for that key ("latest wins").
-- **Table statistics:** blob references to the statistics and NDV sketches, the
+- **Table statistics:** the column statistics (carried in the record up to
+  8 KiB, else a blob reference), a blob reference to the NDV sketches, the
   row count and an exact flag (`SetTableStats`, `ClearTableStats`). See
   [Statistics](#statistics).
+- **Unsketched files:** the keys of the data files whose rows are in no
+  published NDV sketch. A new file's entry marks its key
+  (`FileEntry.sketch_pending`); a `SetTableStats` whose sketches hold its rows
+  names it (`sketched`) and clears it; it leaves with its file. A record that
+  retires an unsketched file marks the data files it makes live, which may hold
+  that file's rows: the files it adds, and the files of a snapshot an earlier
+  record added and this one makes current, as a compaction commits. A
+  `ClearTableStats` marks every live data file, since no published sketch is
+  left. A checkpoint states the set (`MarkUnsketched`).
 - **The PK index:** a blob reference recorded with the snapshot it describes
   (`SetPkIndex`, `ClearPkIndex`).
 - **The cold tier:** its file list, inline in the state (`AddColdFiles`,
   `ClearColdFiles`, `ClearColdStats`).
 - **Index runs and partitions:** `AddIndexRun`, `RemoveIndexRun` and
-  `AddPartition`.
+  `AddPartition`. A write can upload its lookup-index run before publishing
+  the data. The record that makes the files live then carries `AddIndexRun`
+  for the uploaded run, alongside any full-text run. A replica can load those
+  runs as soon as it follows the data commit. Read-back builds and background
+  merges register their runs in a separate record. A run up to 8 MiB uses one
+  PUT, and larger runs use multipart upload with at most four parts in flight.
+  If the upload for the data commit fails, the record is not published.
+  If the lookup build cannot complete, the data can commit without coverage
+  and uncovered files are read in full. If memory is refused during upload,
+  the writer retains its coverage and registers the runs later. Until then,
+  replicas read the files in full. The model checks that a registered run's
+  object exists and that every file covered by a data commit's run is live in
+  that record. Its control registers a run before its files go live
+  (model: `index-runs`, `index-runs-register-before-files-live`).
 - **Small writes:** the inline tier's rows and deletes, and the insert records
   that track re-inserted keys (`AddInlinedData`, `UpdateInlinedData`,
   `RemoveInlinedData`, `AddInlinedDelete`, `SetInlinedDeletesPublished`,
@@ -1150,8 +1238,8 @@ matters only for a production local mode, which is not planned.
   (about one copy per file in the table), copy its picked files into a scratch
   folder, and copy late appends while writers wait. On S3 the copies run one at
   a time, and the copied files' caches go cold. Position deletes name their
-  file, so they do not survive a copy: the folder blocks subset compaction of
-  tables with position deletes
+  file, so a subset commit must point each carried file's deletes at its copy;
+  a flat table keeps them as they are
   ([decision D1](object-native-metastore.md#data-files)).
 
 ### The live set is committed state
@@ -1263,6 +1351,31 @@ their count, not their bytes, sets the cost of commits and of opening a table.
   A reader without the `delete_sequence` column would read every key at the
   file's highest sequence, so the merged file is written only for data with a
   dataset store, which no release without the flag reads.
+- **Small sets inline in the record.** A set whose encoding is at most 4 KiB
+  (`INLINE_DELETES_MAX_BYTES`) has no object: its `DvEntry` carries the deletes
+  (`InlineDeletes`, an encoding and a payload), and a reader decodes them
+  instead of fetching. Keys are encoded sorted and distinct, each as a varint
+  length and its bytes; positions as varint deltas. A decoder refuses a payload
+  that is not exactly that, and a set whose keys carry their own sequences is
+  always an object. An inline vector's path (`inline:<uuid>`) names it but
+  locates nothing, so it is never a live key, never retired, and never deleted:
+  removing its entry is its reclamation. Only the object-native metastore
+  records one; the SQLite metastore refuses it.
+  - *Its own action.* An inline vector is added by `AddInlineDeleteFiles`, never
+    by `AddDeleteFiles`, and `apply` refuses an entry in the other form's action
+    or an encoding it does not know. A build that predates inline vectors
+    refuses the unknown action ([Encoding](#encoding)) instead
+    of reading the path as an object it cannot find.
+  - *Why inline.* Under CDC most sets are small: in a churn of 20,000 rows, 363
+    of 365 sets held at most 256 keys, with a median of 34. As objects, each
+    cost a PUT at commit and a GET at every cold open. Measured with a
+    PostgreSQL source into a state location behind S3 Standard latency, 300 s
+    of churn at 4 rounds/s (about 1,400 commits, 245,000 changed rows per run,
+    four interleaved runs per arm): change lag P99 680 to 698 ms as objects,
+    302 to 332 ms inline, and P99.9 771 to 818 ms against 336 to 387 ms; PUTs
+    per commit 3.27 to 3.29 against 2.33 to 2.35; the head's P99 size 103 KB
+    against 8.8 KB; and a cold open made 2,561 to 2,726 requests against 1,214
+    to 1,382.
 - **Read concurrently at open.** A table with a dataset store fetches up to 64
   deletion vectors at a time from an object store, and 8 from local disk, and
   decodes them in catalog order (`read_deletion_vectors`,
@@ -1339,9 +1452,71 @@ hint (`statistics_to_inexact`).
   read from its footer, and nothing is written back.
 - **Per table:** the aggregated min and max, the live row count with an exact
   flag, and NDV sketches (HyperLogLog) that the writer builds from the rows it
-  writes, stored as blobs (`SetTableStats`). They describe the latest state
+  writes (`SetTableStats`). The NDV sketches (4 KiB per sketched column) are
+  a blob. The min and max and the null counts change with nearly every
+  record, so the record carries them itself (`ObjRef.inline`) up to 8 KiB
+  (`INLINE_TABLE_STATS_MAX_BYTES`, at most half the head log's spill
+  threshold, so a record of one statistics update usually stays in the log's
+  window; one that also names many files its NDV sketches newly cover can
+  still spill), and a record that replaces them leaves no object; a table
+  too wide for that
+  stores them as a blob. They describe the latest state
   only, as DuckLake's do; a scan of an older snapshot uses per-file statistics.
   A schema change that invalidates them clears them in the same record.
+- **Publishing NDV sketches.** A record republishes the published sketches
+  until some column's estimate moves by 10%, or the oldest unpublished write is
+  ten minutes old; the writer carries the merged sketches in memory meanwhile,
+  and publishes them when it quiesces, unless another statistics record is
+  being written or the dataset's log is reading its state back as it
+  quiesces: the quiesce does not wait for either, and the next open sketches
+  the files. HyperLogLog merges are idempotent
+  unions, so a skipped or repeated merge changes nothing. The files a write
+  adds stay unsketched until the record that publishes their sketches names
+  them, so a writer that stops without publishing loses nothing for good: the
+  writer that opens the table next reads its unsketched files, sketches them
+  again and publishes the result. A re-sketch adds the files' sketches and
+  widens the bounds, and leaves the row and null counts as they are: the
+  record that left the files unsketched already counted their rows, and a
+  writer that stopped before any record left the count marked not exact (see
+  below). An inline flush's file is a write's: the
+  record that adds the flushed rows' sketches to the published ones names it.
+  A batch staged on any instance and committed by the table's publisher is a
+  write too: the record that publishes the batch's sketches names its files.
+  A batch that arrives without sketches, on a table that sketches a column,
+  leaves its files unsketched, since its sender may have failed to serialize
+  them.
+  The writer does not wait for a write or an open to converge: each background
+  wake (the compaction interval, 30 s by default) publishes sketches carried
+  for ten minutes, then sketches the unsketched files whose rows a record it
+  wrote counts and no carried sketch holds (a staged batch that arrived
+  without sketches), so the statistics reach a steady state with no further
+  write or restart. It sketches no file whose count it does not know: a
+  write's files whose record has not landed are named only by that record,
+  and naming them sooner would leave a short count exact for the next open
+  to trust; files left by an earlier instance are the next open's, which
+  distrusts the count first. A wake skips this while a write's statistics
+  are queued, while another record is being written, or while the log reads
+  its state back, and stops reading files once the table quiesces; the next
+  wake tries again. A table whose compaction interval is 0 has no
+  background wake, and converges only on its next write or open.
+  A compaction marks none of its own files; a subset compaction records no
+  statistics. A full compaction replaces the
+  statistics: it sketches every row it rewrites, plus the rows of any write
+  that lands during it (inline rows and file groups, read again), and
+  publishes the result, which names every file it read or wrote. If it cannot
+  read those late writes, it merges onto the existing record instead, and
+  it reads them after releasing the listing fence, so writes are not held
+  behind the read. A staged append (dual-write, partitioned) records its rows'
+  statistics once they are visible, as a direct write does. Carrying sketches
+  in memory needs the open at the next start to find the unsketched files, so
+  a table outside the object-native location publishes every change. The
+  sketch at open records nothing if an overwrite or full rewrite recorded its
+  count while it read (the counted statistics epoch moved), however early that
+  rewrite began. A write's files are unsketched until a statistics record
+  names them, so an instance that opens a table with unsketched files cannot
+  trust that the record counts their rows: it stops serving the count as
+  exact before serving a query, and the writer records that, until a
+  compaction or overwrite sets an authoritative count.
 - **Deletes.** A scan lowers each file's row count by its position deletes and
   makes its bounds inexact. A key delete hides rows by key, not by position, so
   no per-file count can know which rows it hides: the delete filter above the
@@ -1409,20 +1584,56 @@ list:
 
 Model: `window-storage-7-exhaust` (deletion, a reader of an older head, a collector restart) and the `window-storage-gc-early-5-exhaust` control, which deletes without waiting and fails I7. Their traces replay against the collector. Pages: `checkpoint-pages`, which collects at any recorded floor up to the current one, and its controls ([Paged checkpoints](#paged-checkpoints)).
 
-**Blobs are not reclaimed yet.** A schema, statistics or PK-index blob that no
-state references any more stays in `objects/blobs/`. They follow decision G1
-once reclaimed: removed a retention after the removal is observed, never by a
-listing of what is live.
+**Blobs retire as data files do.** A table's blobs (its schema, statistics
+too large to carry in the record, NDV sketches, PK index, and each cold
+file's statistics and bloom filter) are
+objects under its directory, `blobs/<uuidv7>`, each written once under a name
+unique to the upload, and the state's reference to each carries that key. The
+table's live keys (`TableState::live_keys`) include every blob key the state
+references, so the record that replaces or drops a reference (`SetSchema`,
+`SetTableStats`, `ClearTableStats`, `SetPkIndex`, `ClearPkIndex`,
+`AddColdFiles`, `ClearColdFiles`, `ClearColdStats`) retires the key in that
+record (a record that changes no data file's liveness compares only the
+table's blob keys, so a statistics record costs nothing per file), and the retirement sweep deletes it once T has passed, as it does a
+data file (decision G1): never by a listing of what is live. A reference
+that carries its bytes has no key, so no record retires it and no object
+is left behind. A record that names the same bytes again (statistics republishing unchanged NDV sketches)
+reuses the stored reference instead of uploading, and keeps it live. A reuse
+decided before the writer takes the log's state is decided again on that
+state, since a commit in between may have retired the blob; naming a retired
+key again is refused. The orphan sweep treats a blob as it does a data file:
+an object under `blobs/` that no committed reference names, live or retired,
+and that the store dates older than the age floor is retired by a commit. An
+upload made before the writer takes the state (table statistics, so a commit
+never waits for one) is held in the process from before its upload until its
+commit returns, and counts as named whatever its age. A dropped dataset's
+blobs go with its folder. A table whose data path is not a dataset folder's data
+in the location (`holds_data_at`) has no directory in the location's store,
+even when the path is a URL: a key derived from a path in another bucket or
+directory would put the blob outside every dataset folder, where no sweep and
+no drop reaches it, or, in a local location's store, at a path from the
+filesystem root. Its blobs are named by their BLAKE3 digest under its log's
+`objects/blobs/`, as an earlier build named every blob. They are not reclaimed
+while the dataset lives, and go with the log's folder when it is dropped.
+
+A reader reads a blob lazily, on first use, from the state it holds: a replica
+or a query whose state is older than T can find a replaced blob deleted, as it
+can a replaced data file, and reads its state again.
+
+Model: blob retirement is the data-file retirement the `data-files-retire*` runs check, a blob reference being a file key. A reuse decided from an older state and checked on the state the commit is sent on: `data-files-retire-lean-staged-carry`, and its control `data-files-retire-lean-staged-carry-unchecked`, which carries the reused file unchecked and names a file the sweep deletes.
 
 ### What a query is guaranteed
 
-A query starts from a state confirmed current within max(S, G), **counted from
-when the confirming GET was sent**: a reused view's GET was sent at most S
+A query normally starts from a state confirmed current within max(S, G),
+**counted from when the confirming GET was sent**. A reused view's GET was sent at most S
 before the query arrived, and a query that waits for a GET is answered within
 G of its send. Every data file that state references was live at the
 confirmation, so the sweep deletes it no earlier than T after a later removal,
-and the query can read for at least T − max(S, G). After that it gets its rows
-or an error, never other rows ([Readers](#readers)). A query that outlives the
+and the query can read for at least T − max(S, G). During a switch that
+loads lookup indexes, a bounded query keeps the previous version's
+confirmation time. A strict query's wait for the switch counts against
+retention from the confirming GET's send. After its deadline a query gets its rows or an error,
+never other rows ([Readers](#readers)). A query that outlives the
 retention may fail with an error saying to rerun it, on every node alike.
 Compaction is never blocked; the retention only delays deleting its inputs.
 
@@ -1549,13 +1760,8 @@ nothing ever forgot a replaced snapshot's entries for files still live.
   snapshot that resolves through a forgotten one, so no delta names a missing
   snapshot; with one timer per pass that cascade never fires, because a
   snapshot that resolves through S was replaced before S. Forgetting a retired
-  file removes it from every delta's `own`. Per-snapshot file statistics are
-  a cache kept only for snapshots that are live or hold rows: a replaced
-  snapshot keeps none, `SetFileStats` for one is dropped (the catalog skips
-  its upload), removing a snapshot's rows drops its statistics, and a record
-  that stores statistics for a snapshot it leaves neither live nor holding
-  rows (one it made live and took out again) drops them. A replaced
-  snapshot also keeps its own entries (the files only it names) without their
+  file removes it from every delta's `own`. A replaced
+  snapshot keeps its own entries (the files only it names) without their
   recorded statistics, which were most of a checkpoint's bytes: the files it
   shares with its successor resolve with the successor's. A scan plans on a
   live snapshot, so one of a replaced snapshot is rare; it reads those files'
@@ -1676,7 +1882,11 @@ the cascade is not required).
   slower than the floor keeps its uploads. A single PUT is registered too,
   while its caller awaits it, because a local directory stages it the same way
   as a multipart upload, under a `<key>#<n>` name the listing returns. A
-  caller that drops a PUT or an upload's handle unfinished gives the write up,
+  metastore blob's PUT is not registered there: one made without the log's
+  state is held from before its PUT until the commit that names it, and the
+  sweep keeps the upload of a held key, read after the committed keys; one made
+  under the state has finished before the sweep can read the committed keys,
+  or begins after them and is younger than the floor. A caller that drops a PUT or an upload's handle unfinished gives the write up,
   and the sweep may abort what it left once that is older than the floor. Only
   the instance that writes the table aborts: its write gate must be open
   before each abort, and before its first, one read of the dataset's head must
@@ -1754,8 +1964,8 @@ day) minus a margin past the upload's, and GC deletes an unreferenced object
 once the head's `LastModified` is T_O past it, making an empty commit on an
 idle head so ages advance. It needs no head move or recheck, and no machine's
 clock. Nothing needs it today: data files use the orphan sweep under the lease,
-log objects are created by name from the commit they hold, and blobs are named
-by content. It applies to GC on a node other than the writer.
+log objects are created by name from the commit they hold, and blobs, like
+data files, are retired by the commit that drops them. It applies to GC on a node other than the writer.
 
 Model: `retention-remote-gc`, `retention-readers-remote-gc`, `retention-remote-gc-blind-commit` (an unconditional empty commit resurrects a removed object); pending removals rebuilt from a checkpoint: `retention-readers-checkpoint`, `retention-readers-remote-gc-checkpoint`, `retention-readers-checkpoint-root-omits`, `retention-readers-checkpoint-tail-only`, `retention-readers-remote-gc-keep-timestamps`; and `retention-writer-clock`, `retention-list-date`, `retention-reref-published`, `retention-readers-volatile-removals`, `retention-readers-sweep-removed`, `retention-readers-keep-timestamps`, `retention-no-age-check`, `retention-no-margin`, `retention-reuse-found`, `commits-storage-no-published-2-exhaust`.
 
@@ -1769,7 +1979,8 @@ Model: `retention-remote-gc`, `retention-readers-remote-gc`, `retention-remote-g
   bucket, so a merge drops acknowledged commits, a replica's head may name
   objects that never arrived, and a lease cannot fence across buckets.
 - **On a versioned bucket, GC deletes without a version id,** so the delete
-  marker replicates and removes the replica's copy. That leaves noncurrent
+  marker removes the replica's copy when it replicates. A copy that serves
+  read replicas requires delete-marker replication. That leaves noncurrent
   versions and delete markers in the bucket; removing them is not built, and
   how is an [open decision](#open-decisions).
 
@@ -1824,13 +2035,14 @@ Model: `window-storage*`.
     records/<commit>-<attempt>             # a record's payload above the spill bound
     checkpoints/<commit>                   # the state at that commit, as pages listed in order, plus attempt evidence
     pages/<commit>-<blake3>                # a checkpoint page, named by the checkpoint that wrote it
-    objects/blobs/<blake3>                 # schemas, statistics, PK index, by content hash
+    objects/blobs/<blake3>                 # blobs of a table whose data path is not in the location, by content hash
     leases/writer.json                     # the dataset's writer lease, and its -request.json
     consumer.json                          # the change-source consumer the log is written with
     dropped                                # written when the dataset is dropped; its time starts the drop's retention
     data/                                  # the data path, recorded relative to the location
       <table_id>/<write_id>_<n>.vortex     # flat per table; manifest rows store table-relative paths
       <table_id>/deletions/delete_<uuidv7>.arrow
+      <table_id>/blobs/<uuidv7>            # schema, statistics, NDV sketches, PK index, cold statistics and blooms
       <table_id>/_lookup_index/…           # lookup-index runs
 ```
 
@@ -1838,10 +2050,11 @@ Model: `window-storage*`.
   so lexical order is numeric order. A batch or checkpoint name is a commit
   number, and the commit's bytes are fixed by the time it is written, so every
   write of a name carries identical bytes. A spilled payload adds the attempt
-  id, a blob is named by its content, and a data file by a write id. Names
+  id, a blob by an id unique to its upload, and a data file by a write id. Names
   never contain instance, host, disk or source identifiers.
 - **References check their bytes.** A blob reference and a spilled payload
-  carry the object's BLAKE3 digest and length.
+  carry the object's BLAKE3 digest and length; a reader refuses bytes that do
+  not match.
 - **Data files keep their names.** They are not content-addressed: hashing a
   large file means reading it back, and the names are already unique. The
   dataset folder starts with a slug of the dataset's name, so datasets are
@@ -1870,7 +2083,7 @@ flowchart LR
     W2["spiced instance<br/>(leased writer)"]
     subgraph DEST["location: s3:// · file:// · mem://"]
         D2["data/&lt;table_id&gt;/&lt;write_id&gt;_&lt;n&gt;.vortex<br/>data/&lt;table_id&gt;/deletions/delete_&lt;uuidv7&gt;.arrow"]
-        OBJ["objects/blobs/&lt;blake3&gt;"]
+        OBJ["data/&lt;table_id&gt;/blobs/&lt;uuidv7&gt;"]
         HEAD["head<br/>window, batch index, floor"]
         WAL["wal/&lt;first commit&gt;<br/>batches"]
         CK["checkpoints/&lt;commit&gt;"]
@@ -1914,8 +2127,9 @@ H.
   set" is `optional`.
 - **Unknown actions are an error.** A reader refuses the dataset with the
   "upgrade Spice or clear the acceleration" message, the role SQLite's
-  `user_version` gate plays. Retired action tags stay reserved: a record that
-  uses one decodes with no action and is refused.
+  `user_version` gate plays. Retired tags stay reserved. Readers recognize
+  `SetFileStats` (9) and `RemoveFileStats` (10) as no-ops because per-file
+  statistics come from the file entry or its [footer](#statistics).
 - **Upgrade compatibility:** a feature is read by release N and
   written from N+1.
 
@@ -2137,32 +2351,102 @@ Model: `seq-order*`, `seq-order-no-shift`, `seq-order-non-uniform`, `read-rule2-
 
 ## Future: multi-region
 
-Not planned. Regional read-only replicas are a separate Enhancement,
-and these rules change code when it is built. Replicating data, and the state one
-way, is already supported
+Replicating data, and the state one way, works with a single writer
 ([Versioned buckets and replication](#versioned-buckets-and-replication)).
 
 - **Regional readers of replicated data** confirm the source head and read files
   from the nearest replica. Retention is unchanged. A file missing from both is
   an error.
-- **Regional readers of one-way replicated state** expose a **readable
-  frontier**, adopting a head only once its newly referenced objects are present,
-  and never a lower commit number than they hold; they read the highest head
-  version that has arrived, because replication can deliver head versions out of
-  order. The replica cannot show its lag, so a reader confirms its head with a
-  conditional GET on the source head, timed from the request; only a confirmed
-  head serves queries, and every object a confirmed head references is present.
-  Lag does not shorten a query's protection (T − S from its start); it delays
-  confirmation. A missing object is an error.
-- **Reclaiming the replica:** one replica instance, under a lease, deletes a copy
-  T after the replicated records show it removed, or once the source returns 404
-  for it (names are never reused, so a 404 is permanent). An unreferenced copy
-  is never deleted by the replica's age alone: on an idle head the writer may
-  still commit that upload. No delete-marker replication or lifecycle rule is
-  needed (model: `replicas`, `replicas-readers` and their controls).
+- **Regional readers of one-way replicated state.** The writer records the
+  state location's address in `_spice/format.json`. At startup, an instance
+  whose configured address differs from the recorded one opens the location
+  as a read replica. A location without a recorded address opens normally,
+  and the writer fills in the address. Replication must deliver the format
+  file with its recorded address before the replica starts. The replica uses only
+  the copy and does not connect to the datasets' sources. It creates or
+  deletes nothing, takes no lease, and runs no recovery or collector.
+  A replica opens a dataset's log on its first lookup. A dataset whose head
+  has not arrived stays unready while other datasets open. A copy holds no
+  cold-tier files because the writer refuses `cayenne_datalake_location` with
+  a state location.
+- **Read and served positions.** The read position is the newest commit whose
+  log records the replica has read. The served position is the state queries
+  use. On each poll the follower reads up to the newest available commit,
+  stops at a missing log object and retries it, and ignores lower heads.
+  When it has no target, it selects the newest read commit ahead of the served
+  position. Queries keep using the served state while the target waits.
+  The follower checks the target's whole state because it can skip commits.
+  The check includes data files, deletion vectors, index runs, and metadata
+  blobs stored by digest or under the table's directory. Inline payloads
+  arrive with their records. The follower serves the target when its objects
+  are present and selects the newest read commit if one is still ahead.
+  A target is never given up: the follower waits for it however long its
+  objects take, and a long wait only logs the warning described under lag.
+  It checks presence on every poll during the first minute of a wait and at
+  most once every 10 seconds after that, and can serve the target on any poll
+  once its objects are confirmed.
+  On cold open or after the log floor passes the served position, the follower
+  loads the checkpoint and the records after it, and retries while a listed
+  log object is missing. A later record can retire a checkpoint file that the
+  writer has already deleted.
+  A target chosen before the floor moved is kept. Otherwise the newest read
+  commit in that window becomes the target and is served as soon as its whole
+  state is present. Until then the dataset stays unready at cold open, and
+  queries keep the old state after the floor passes the served position.
+  A dataset that commits more often than the copy's delay can trail by up to
+  about twice that delay. A replica that starts while the newest version is
+  still arriving stays unready until it can serve its target, and a complete
+  commit behind an incomplete target waits until that target is served.
+  A target with an object that never arrives, because the writer deleted it
+  before it was copied, is never served: the replica keeps its served state,
+  warns, and reports growing lag until it restarts and selects the newest
+  commit.
+- **Replica lag.** For every replica, `dataset_acceleration_replica_lag_ms`
+  reports the time since the writer committed the oldest read commit that is
+  waiting to be served. When a commit becomes served, the gauge holds its
+  commit-to-serve delay until another version starts waiting. A switch that
+  serves several commits holds the delay of the newest, the version it
+  serves. The gauge starts
+  at zero. For legacy records without a commit time, waiting lag uses the head's
+  publication time. Only recorded commit times contribute to the settled delay.
+  A newer head that arrives before its log record counts as a waiting version,
+  so lag grows from its publication time if no newer commit has been read and
+  the same 15-minute warning applies. Lag keeps growing if following fails
+  while a version is waiting. On a replicated copy, when the head cannot be
+  read and no version is waiting, lag grows from the first failed read until a
+  read succeeds. The follower logs one warning per error streak.
+  It also warns once when the target's commit is 15 minutes old and objects
+  are still missing, and can warn again after the served position advances.
+- **Retention.** The writer can delete a replaced file after T, and replicated
+  deletes can reach a copy that still serves a state using that file. The
+  follower checks each object once and remembers it, so an adopted state can
+  hold a file that a replicated delete hid after the check: one carried
+  forward from the served state, or one of the target found present while
+  the target waited for the rest. A query that finds a missing
+  file fails with the same error as any instance, without returning partial rows.
+  From query start, protection lasts for the writer's retention minus the
+  copy's lag, if positive. A query that pins an old state can outlive its
+  files even if the follower catches up within T. An older head version
+  shown last can hide unread final commits until the writer commits again.
+- **Reclaiming the replica.** The source collector deletes from the source.
+  Delete-marker replication removes the corresponding object from the copy,
+  without a replica collector or a source check by the reader.
 - **Writers in several regions** over disjoint keys use one bucket and pay
   cross-region latency; overlapping keys need key ownership; one atomic commit
   across regions is out of scope.
+
+Model: `replicated-copy` checks the background follower, read-only access,
+rows or an error, and catch-up when the final head remains visible or was read.
+The `replicated-copy-retired-tail` run checks the same rule when the checkpoint
+contains a deleted file and a later record leaves a complete state. Both runs
+reach a target that waits for an object a replicated delete has hidden, the
+one case catch-up excludes.
+The controls test the object checks, monotonic serving, and missing reads
+(model: `replicated-copy-no-frontier`, `replicated-copy-adopt-lower`,
+`replicated-copy-missing-as-empty`, `replicated-copy-unchecked-checkpoint`).
+The limits on all-object presence at adoption and catch-up after mere delivery
+have counterexamples (model: `replicated-copy-adoption-all-present`,
+`replicated-copy-every-final-head`).
 
 ## Open decisions
 
@@ -2184,8 +2468,7 @@ The direction document links here; this is the one list.
 | Clusters under shared state: the cluster acceleration flow, which keeps SQLite today | Mapping the current flow |
 | Source-version ordering (deferred, decision C4) | A use case: backfill alongside CDC, unpartitioned latest-state ingest, active-active upstreams |
 | Atomic CDC transactions across datasets: two-phase commit per checkpoint, an exclusive-writer roll-forward fast path (two head writes, no decision object), or one log for the datasets a CDC stream feeds (atomic reads too, at the cost of sharing one head's throughput) | Needed only once CDC transactions across tables are supported; the fast path, single-writer and per-partition, is verified in the model under its preconditions (model: `intent-roll-forward*`, `intent-roll-forward-partitioned*`) |
-| Multi-region: how an instance is declared a regional reader (for example `runtime.state.replica_of`); readers wait for replication by default, and reading from the source is out of scope | The regional read-only replicas Enhancement |
-| Multi-region: whether replicated objects keep their ETags under every encryption mode, or the head carries its commit number for the source check | Measurement per mode |
+| Multi-region readers of replicated data: whether replicated objects keep their ETags under every encryption mode, or the head carries its commit number for the source check | Measurement per mode |
 | Storage tiers (decision D4): when data moves between tiers, the sweep of files outside the location, whether footprint digests count as data for residency, and the surface | A design for storage tiers, with its protocol model |
 | Model coverage gaps | The model README's Limits |
 

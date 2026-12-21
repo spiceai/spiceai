@@ -2358,13 +2358,12 @@ mod tests {
         let names: Vec<&str> = json
             .pointer("/result/tools")
             .and_then(Value::as_array)
-            .map(|tools| {
+            .map_or_default(|tools| {
                 tools
                     .iter()
                     .filter_map(|tool| tool.get("name").and_then(Value::as_str))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         assert!(
             names.contains(&exposed.as_str()),
             "Streamable HTTP tools/list must include the async-only catalog tool {exposed}, got {names:?} from {json}"

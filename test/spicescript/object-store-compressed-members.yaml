@@ -1,5 +1,5 @@
 name: object-store-compressed-members
-duration: 2s
+duration: 5s
 description: >
   A CSV or JSONL file compressed with gzip, bzip2, xz or zstd and made of two
   concatenated compressed members (rows 1-5, then rows 6-10, as `cat a.zst

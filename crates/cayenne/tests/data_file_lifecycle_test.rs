@@ -47,6 +47,7 @@ use cayenne::metadata::{
 use cayenne::metastore::object_native::{
     NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
 };
+use cayenne::provider::InlineDeletionVectors;
 use cayenne::{CayenneContext, CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::datasource::TableProvider;
 use datafusion::execution::SessionStateBuilder;
@@ -515,6 +516,9 @@ struct Location {
     probe: Arc<Probe>,
     data_url: String,
     data_prefix: String,
+    /// Whether the table's small deletion vectors are carried inline; tests of
+    /// deletion-vector objects write every one as an object.
+    deletion_vectors: InlineDeletionVectors,
 }
 
 /// One process: its store stack, catalog, table and session.
@@ -604,6 +608,7 @@ impl Location {
                 probe,
                 data_url: format!("s3://bucket/{data_prefix}"),
                 data_prefix,
+                deletion_vectors: InlineDeletionVectors::default(),
             },
             catalog,
             instance,
@@ -635,6 +640,7 @@ impl Location {
             },
         )
         .with_context(CayenneContext::new(config, ctx.runtime_env(), name))
+        .with_inline_deletion_vectors(self.deletion_vectors)
     }
 
     /// Create `name` in a new location; `keyed` upserts on `id`.
@@ -677,8 +683,31 @@ impl Location {
         vortex: &VortexConfig,
         catalog_config: NativeCatalogConfig,
     ) -> (Self, Process) {
-        let (location, catalog, instance, faults) =
+        Self::create_with_deletion_vectors(
+            name,
+            keys,
+            config,
+            vortex,
+            catalog_config,
+            InlineDeletionVectors::default(),
+        )
+        .await
+    }
+
+    /// [`Self::create_with_keys`], with every deletion vector an object when
+    /// `deletion_vectors` is [`InlineDeletionVectors::Never`], here and in every
+    /// process [`Self::open`] starts.
+    async fn create_with_deletion_vectors(
+        name: &str,
+        keys: Keys,
+        config: SessionConfig,
+        vortex: &VortexConfig,
+        catalog_config: NativeCatalogConfig,
+        deletion_vectors: InlineDeletionVectors,
+    ) -> (Self, Process) {
+        let (mut location, catalog, instance, faults) =
             Self::new_with_catalog_config(name, catalog_config).await;
+        location.deletion_vectors = deletion_vectors;
         let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
         let ctx = session(config);
         let table = Arc::new(
@@ -828,13 +857,15 @@ impl Process {
         named
     }
 
-    /// The deletion vectors the committed state names, by object key.
+    /// The deletion vectors the committed state names, by object key. A vector
+    /// carried inline in the record names no object, so it has none.
     async fn deletion_vector_keys(&self) -> BTreeSet<String> {
         self.catalog
             .get_table_delete_files(self.table.table_id())
             .await
             .expect("read the deletion vectors")
             .into_iter()
+            .filter(|dv| dv.inline.is_none())
             .map(|dv| dv.path.trim_start_matches("s3://bucket/").to_string())
             .collect()
     }
@@ -993,7 +1024,50 @@ async fn keyed_table_reopened_with(
     session: SessionConfig,
     config: &VortexConfig,
 ) -> (Location, Process) {
-    let (location, process) = Location::create(name, true, session.clone()).await;
+    keyed_table_with_deletion_vectors(
+        name,
+        upserts,
+        keys,
+        session,
+        config,
+        InlineDeletionVectors::default(),
+    )
+    .await
+}
+
+/// [`keyed_with_protected_snapshots`] whose deletion vectors are all objects:
+/// for the tests of what happens to a deletion-vector object.
+async fn keyed_with_deletion_vector_objects(name: &str, upserts: usize) -> (Location, Process) {
+    keyed_table_with_deletion_vectors(
+        name,
+        upserts,
+        KEYS,
+        SessionConfig::new(),
+        &armed(),
+        InlineDeletionVectors::Never,
+    )
+    .await
+}
+
+/// [`keyed_table_reopened_with`], with the table's deletion vectors as
+/// `deletion_vectors` says.
+async fn keyed_table_with_deletion_vectors(
+    name: &str,
+    upserts: usize,
+    keys: i64,
+    session: SessionConfig,
+    config: &VortexConfig,
+    deletion_vectors: InlineDeletionVectors,
+) -> (Location, Process) {
+    let (location, process) = Location::create_with_deletion_vectors(
+        name,
+        Keys::Upsert,
+        session.clone(),
+        &parked(),
+        NativeCatalogConfig::default(),
+        deletion_vectors,
+    )
+    .await;
     for round in 0..upserts {
         let round = i64::try_from(round).expect("round");
         common::insert_batch(&process.table, batch(0..keys, |id| id * 1000 + round))
@@ -1049,7 +1123,7 @@ async fn eventually<T: fmt::Debug>(
 /// too.
 #[tokio::test(flavor = "multi_thread")]
 async fn retired_files_are_deleted_in_batched_requests_after_the_retiring_commit() {
-    let (location, process) = keyed_with_protected_snapshots("orders", UPSERTS).await;
+    let (location, process) = keyed_with_deletion_vector_objects("orders", UPSERTS).await;
     let table_id = process.table.table_id().to_string();
     assert_eq!(process.retired().await, Some(vec![]));
 
@@ -1438,7 +1512,7 @@ async fn a_retired_file_is_kept_until_the_retention_elapses() {
 /// them in one batched request and forgets them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cleared_deletion_vector_is_kept_until_the_retention_elapses() {
-    let (location, process) = keyed_with_protected_snapshots("orders", UPSERTS).await;
+    let (location, process) = keyed_with_deletion_vector_objects("orders", UPSERTS).await;
     let named_dvs = process.deletion_vector_keys().await;
     let dvs_before = location.arrow_objects().await;
     assert!(
@@ -1518,8 +1592,15 @@ async fn a_superseded_deletion_vector_is_kept_until_the_retention_elapses() {
         deletion_mode: DeletionMode::Position,
         ..parked()
     };
-    let (location, process) =
-        Location::create_with("events", false, SessionConfig::new(), &position).await;
+    let (location, process) = Location::create_with_deletion_vectors(
+        "events",
+        Keys::None,
+        SessionConfig::new(),
+        &position,
+        NativeCatalogConfig::default(),
+        InlineDeletionVectors::Never,
+    )
+    .await;
     common::insert_batch(&process.table, batch(0..KEYS, |id| id))
         .await
         .expect("load");
@@ -1599,8 +1680,15 @@ async fn a_superseded_deletion_vector_of_an_idle_table_is_deleted_after_the_rete
         compaction_background_interval_ms: 100,
         ..parked()
     };
-    let (location, process) =
-        Location::create_with("events", false, SessionConfig::new(), &position).await;
+    let (location, process) = Location::create_with_deletion_vectors(
+        "events",
+        Keys::None,
+        SessionConfig::new(),
+        &position,
+        NativeCatalogConfig::default(),
+        InlineDeletionVectors::Never,
+    )
+    .await;
     common::insert_batch(&process.table, batch(0..KEYS, |id| id))
         .await
         .expect("load");
@@ -1875,8 +1963,15 @@ async fn a_rolled_back_overwrite_deletes_its_files_and_deletion_vectors() {
         deletion_mode: DeletionMode::Position,
         ..parked()
     };
-    let (location, process) =
-        Location::create_with("orders", true, SessionConfig::new(), &position).await;
+    let (location, process) = Location::create_with_deletion_vectors(
+        "orders",
+        Keys::Upsert,
+        SessionConfig::new(),
+        &position,
+        NativeCatalogConfig::default(),
+        InlineDeletionVectors::Never,
+    )
+    .await;
     common::insert_batch(&process.table, batch(0..KEYS, |id| id))
         .await
         .expect("load");
@@ -2632,10 +2727,18 @@ async fn kill_at_every_request(step: Step) {
             1,
             "{step:?}: one record holds the write, the rest only reserve sequences: {written:?}"
         );
-        for kind in ["AddFiles", "AddDeleteFiles", "SetGroup"] {
+        // Its deletes are in either form: vectors carried inline in the record
+        // (`AddInlineDeleteFiles`) or objects (`AddDeleteFiles`).
+        for kinds in [
+            &["AddFiles"][..],
+            &["AddDeleteFiles", "AddInlineDeleteFiles"],
+            &["SetGroup"],
+        ] {
             assert!(
-                with_data[0].iter().any(|action| action == kind),
-                "{step:?}: the write's record has no {kind}: {:?}",
+                with_data[0]
+                    .iter()
+                    .any(|action| kinds.contains(&action.as_str())),
+                "{step:?}: the write's record has none of {kinds:?}: {:?}",
                 with_data[0]
             );
         }

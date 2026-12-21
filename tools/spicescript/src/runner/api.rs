@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
 
-use crate::script::{HttpStep, Tier, Timing};
+use crate::script::{HttpStep, SourceQueryExpectation, Tier, Timing};
 
 use super::{
     Instance, Sources, container_host, max_wait, metric_value, namespace, one_line, settled,
@@ -646,33 +646,42 @@ pub(super) async fn source_query(
     sources: &Sources,
     source: &str,
     sql: &str,
-    expected: &[Vec<Value>],
+    expected: &SourceQueryExpectation,
     timing: &Timing,
 ) -> Result<String> {
     let namespace = namespace(instance, source)?;
     let src = sources.get(source)?;
     let sql = instance.sql(sql)?;
-    let expected: Vec<Vec<Option<String>>> = expected
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|v| match v {
-                    Value::Null => None,
-                    Value::String(s) => Some(s.clone()),
-                    other => Some(other.to_string()),
-                })
-                .collect()
-        })
-        .collect();
     let started = Instant::now();
     loop {
         let result = async {
             let answer = src.query(&namespace, &sql).await?;
-            ensure!(
-                answer.rows == expected,
-                "the source answered {:?}, expected {expected:?}",
-                answer.rows
-            );
+            match expected {
+                SourceQueryExpectation::Rows(rows) => {
+                    let expected: Vec<Vec<Option<String>>> = rows
+                        .iter()
+                        .map(|row| {
+                            row.iter()
+                                .map(|v| match v {
+                                    Value::Null => None,
+                                    Value::String(s) => Some(s.clone()),
+                                    other => Some(other.to_string()),
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    ensure!(
+                        answer.rows == expected,
+                        "the source answered {:?}, expected {expected:?}",
+                        answer.rows
+                    );
+                }
+                SourceQueryExpectation::Count(count) => ensure!(
+                    count.holds(answer.rows.len()),
+                    "the source answered {} rows, expected {count}",
+                    answer.rows.len()
+                ),
+            }
             Ok(format!("{} rows", answer.rows.len()))
         }
         .await;

@@ -1186,6 +1186,7 @@ impl DataFusionBuilder {
             ddl_enabled_catalogs,
             ddl_extension_store,
             datafusion_ref,
+            state_location_check: None,
             caching,
             plans_generation: TokioRwLock::new(0),
             federated_templates: super::federated_template::FederatedTemplates::default(),
@@ -3504,8 +3505,7 @@ mod tests {
             let lent: BTreeSet<&str> = SPARK_SCALAR_NAMES_LENT_TO_BUILT_IN
                 .iter()
                 .find(|(name, _)| *name == udf.name())
-                .map(|(_, lent)| lent.iter().copied().collect())
-                .unwrap_or_default();
+                .map_or_default(|(_, lent)| lent.iter().copied().collect());
             assert_eq!(
                 spare,
                 lent,

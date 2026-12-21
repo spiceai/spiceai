@@ -119,9 +119,6 @@ struct HeldUploads {
     inner: Arc<dyn ObjectStore>,
     /// Which uploads an armed store holds, by location.
     holds: fn(&ObjectStorePath) -> bool,
-    /// How many of those uploads an armed store lets through before it holds
-    /// the next.
-    skip: std::sync::atomic::AtomicUsize,
     armed: tokio::sync::watch::Sender<bool>,
     /// How many uploads have been held, ever.
     held: tokio::sync::watch::Sender<usize>,
@@ -134,15 +131,6 @@ impl HeldUploads {
         }
         let mut armed = self.armed.subscribe();
         if !*armed.borrow_and_update() {
-            return;
-        }
-        if self
-            .skip
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |skip| {
-                skip.checked_sub(1)
-            })
-            .is_ok()
-        {
             return;
         }
         self.held.send_modify(|held| *held += 1);
@@ -299,10 +287,44 @@ async fn table_and_catalog_in(
     Arc<HeldUploads>,
     Arc<ObjectNativeCatalog>,
 ) {
+    table_and_catalog_with_deletion_vectors_in(
+        name,
+        primary_key,
+        vortex_config,
+        bucket,
+        catalog_store,
+        catalog_config,
+        on_conflict,
+        holds,
+        InlineDeletionVectors::default(),
+    )
+    .await
+}
+
+/// [`table_and_catalog_in`], with the table's deletion vectors as
+/// `deletion_vectors` says.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one part of the table a test builds"
+)]
+async fn table_and_catalog_with_deletion_vectors_in(
+    name: &str,
+    primary_key: Vec<String>,
+    vortex_config: VortexConfig,
+    bucket: Arc<dyn ObjectStore>,
+    catalog_store: Arc<dyn ObjectStore>,
+    catalog_config: NativeCatalogConfig,
+    on_conflict: Option<OnConflict>,
+    holds: fn(&ObjectStorePath) -> bool,
+    deletion_vectors: InlineDeletionVectors,
+) -> (
+    CayenneTableProvider,
+    Arc<HeldUploads>,
+    Arc<ObjectNativeCatalog>,
+) {
     let uploads = Arc::new(HeldUploads {
         inner: bucket,
         holds,
-        skip: std::sync::atomic::AtomicUsize::new(0),
         armed: tokio::sync::watch::Sender::new(false),
         held: tokio::sync::watch::Sender::new(0),
     });
@@ -328,6 +350,7 @@ async fn table_and_catalog_in(
             url: url::Url::parse(&data_url).expect("data url"),
             store: Arc::clone(&uploads) as Arc<dyn ObjectStore>,
         })
+        .with_inline_deletion_vectors(deletion_vectors)
         .create(CreateTableOptions {
             table_name: name.to_string(),
             schema: schema(),
@@ -1309,7 +1332,6 @@ async fn table_checkpointing_each_commit(
     let checkpoints = Arc::new(HeldUploads {
         inner: Arc::clone(&bucket),
         holds: |location| location.as_ref().contains("/checkpoints/"),
-        skip: std::sync::atomic::AtomicUsize::new(0),
         armed: tokio::sync::watch::Sender::new(false),
         held: tokio::sync::watch::Sender::new(0),
     });
@@ -1553,16 +1575,10 @@ async fn cancel_a_compaction_after_its_commit_is_accepted(
     let held_before = *checkpoints.held.borrow();
     let mut held = checkpoints.held.subscribe();
     // Armed once the rewrite is about to commit, so the upload it holds is the
-    // checkpoint of the commit that makes the rewrite's snapshot current. A
-    // subset rewrite first commits the new snapshot's manifest on its own.
-    let skip = match rewrite {
-        Rewrite::Full => 0,
-        Rewrite::Subset => 1,
-    };
+    // checkpoint of the commit that makes the rewrite's snapshot current.
     let arm = Arc::clone(checkpoints);
     *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
         Box::pin(async move {
-            arm.skip.store(skip, Ordering::Release);
             arm.armed.send_replace(true);
         })
     }));
@@ -3114,12 +3130,13 @@ async fn write_into_the_mem_tier(
 /// 100..150 and adds ids 200..250: its next checkpoint writes delete vectors,
 /// nets 50 superseded rows out of its row count, and writes a snapshot. Its
 /// catalog holds back the uploads `holds` names while `uploads.armed` is set.
+/// Its delete vectors are objects, so an upload of one can be held.
 async fn table_whose_next_checkpoint_writes_delete_vectors(
     name: &str,
     holds: fn(&ObjectStorePath) -> bool,
 ) -> (CayenneTableProvider, Arc<HeldUploads>) {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let (provider, uploads, _) = table_and_catalog_in(
+    let (provider, uploads, _) = table_and_catalog_with_deletion_vectors_in(
         name,
         vec!["id".to_string()],
         VortexConfig {
@@ -3137,6 +3154,7 @@ async fn table_whose_next_checkpoint_writes_delete_vectors(
         // In-memory deletes need an upserting table.
         Some(OnConflict::Upsert(ColumnReference::new(vec!["id".into()]))),
         holds,
+        InlineDeletionVectors::Never,
     )
     .await;
     hold_off_scheduled_compaction(&provider);
@@ -6247,7 +6265,7 @@ async fn an_inline_flush_into_a_snapshot_another_writer_replaced_conflicts_and_k
     );
     let replacement = uuid::Uuid::now_v7().to_string();
     catalog
-        .set_current_snapshot(&table_id, &served, &replacement, None)
+        .set_current_snapshot(&table_id, &served, &replacement, None, None)
         .await
         .expect("another writer replaces the snapshot");
 

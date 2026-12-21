@@ -53,12 +53,18 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
 use crate::datafusion::resolve_table_reference;
+use crate::otlp_datasets::OtlpSignal;
 
 pub(crate) struct DatasetLoads {
     loads: parking_lot::Mutex<HashMap<ResolvedTableReference, Entry>>,
     // Only needed until startup takes its app snapshot. Applies after that
     // point are serialized with startup dispatch by the runtime's apply lock.
     before_startup: parking_lot::Mutex<Option<HashSet<ResolvedTableReference>>>,
+    /// Datasets whose configuration was refused ([`DatasetLoads::refuse`]).
+    refused: parking_lot::Mutex<HashSet<ResolvedTableReference>>,
+    /// The spicepod names of the datasets whose definition was rejected before any load
+    /// ([`DatasetLoads::reject_definitions`]).
+    rejected: parking_lot::Mutex<HashSet<String>>,
 }
 
 impl Default for DatasetLoads {
@@ -66,6 +72,8 @@ impl Default for DatasetLoads {
         Self {
             loads: parking_lot::Mutex::new(HashMap::new()),
             before_startup: parking_lot::Mutex::new(Some(HashSet::new())),
+            refused: parking_lot::Mutex::new(HashSet::new()),
+            rejected: parking_lot::Mutex::new(HashSet::new()),
         }
     }
 }
@@ -80,6 +88,12 @@ struct Entry {
     /// Loads holding a [`DatasetLoad`] for this dataset; the entry is removed
     /// when the last one ends.
     active: usize,
+    /// The OpenTelemetry signal each of those loads would register a table
+    /// storing, by load, with the token that load was superseded through: a
+    /// superseded load registers nothing, even before it is dropped.
+    storing: HashMap<u64, (OtlpSignal, CancellationToken)>,
+    /// The id of the next load of this dataset.
+    next_load: u64,
 }
 
 /// One running load of a dataset, from [`DatasetLoads::begin`] until it is
@@ -87,6 +101,8 @@ struct Entry {
 pub(crate) struct DatasetLoad {
     loads: Arc<DatasetLoads>,
     name: ResolvedTableReference,
+    /// This load's id among the dataset's loads ([`Entry::storing`]).
+    id: u64,
     attempt_lock: Arc<Mutex<()>>,
     token: CancellationToken,
     /// An apply kept the previous dataset's registration until this load can
@@ -95,23 +111,37 @@ pub(crate) struct DatasetLoad {
 }
 
 impl DatasetLoads {
-    /// Registers a load of `name`. A load that begins after an earlier one was
-    /// superseded is not itself superseded.
-    pub(crate) fn begin(self: &Arc<Self>, name: &TableReference) -> DatasetLoad {
+    /// Registers a load of `name`, whose table stores the OpenTelemetry signal
+    /// `stores`, if any. A load that begins after an earlier one was superseded
+    /// is not itself superseded.
+    pub(crate) fn begin(
+        self: &Arc<Self>,
+        name: &TableReference,
+        stores: Option<OtlpSignal>,
+    ) -> DatasetLoad {
         let name = resolve_table_reference(name.clone());
+        self.refused.lock().remove(&name);
         let mut loads = self.loads.lock();
         let entry = loads.entry(name.clone()).or_insert_with(|| Entry {
             attempt_lock: Arc::new(Mutex::new(())),
             token: CancellationToken::new(),
             active: 0,
+            storing: HashMap::new(),
+            next_load: 0,
         });
         if entry.token.is_cancelled() {
             entry.token = CancellationToken::new();
         }
         entry.active += 1;
+        let id = entry.next_load;
+        entry.next_load += 1;
+        if let Some(signal) = stores {
+            entry.storing.insert(id, (signal, entry.token.clone()));
+        }
         DatasetLoad {
             loads: Arc::clone(self),
             name,
+            id,
             attempt_lock: Arc::clone(&entry.attempt_lock),
             token: entry.token.clone(),
             retains_registration: false,
@@ -119,8 +149,12 @@ impl DatasetLoads {
     }
 
     /// Queues a replacement for a registered dataset from the previous app.
-    pub(crate) fn begin_replacing(self: &Arc<Self>, name: &TableReference) -> DatasetLoad {
-        let mut load = self.begin(name);
+    pub(crate) fn begin_replacing(
+        self: &Arc<Self>,
+        name: &TableReference,
+        stores: Option<OtlpSignal>,
+    ) -> DatasetLoad {
+        let mut load = self.begin(name, stores);
         load.retains_registration = true;
         load
     }
@@ -129,6 +163,69 @@ impl DatasetLoads {
     /// The caller holds that lock through startup initialization and dispatch.
     pub(crate) fn take_before_startup(&self) -> HashSet<ResolvedTableReference> {
         self.before_startup.lock().take().unwrap_or_default()
+    }
+
+    /// Records that the configuration the spicepod gives `name` was refused: no attempt to
+    /// load it can succeed, so none is retried. It holds until a load of `name` begins
+    /// ([`Self::begin`]) or attempts it again ([`Self::attempting`]), which is how a
+    /// configuration that changed is loaded. An edit that changes nothing a load reads loads
+    /// nothing, so the configuration it leaves stays refused.
+    pub(crate) fn refuse(&self, name: &TableReference) {
+        self.refused
+            .lock()
+            .insert(resolve_table_reference(name.clone()));
+    }
+
+    /// Notes that an attempt to load `name` started, so whatever refusal an earlier attempt
+    /// recorded no longer describes the configuration being loaded.
+    pub(crate) fn attempting(&self, name: &TableReference) {
+        self.refused
+            .lock()
+            .remove(&resolve_table_reference(name.clone()));
+    }
+
+    /// Whether the configuration the spicepod gives `name` was refused ([`Self::refuse`]).
+    pub(crate) fn is_refused(&self, name: &TableReference) -> bool {
+        self.refused
+            .lock()
+            .contains(&resolve_table_reference(name.clone()))
+    }
+
+    /// Whether `name` was refused and no load of it is running, so nothing will register a
+    /// table for it until its configuration changes. A refusal while a load runs is not
+    /// trusted: it may come from the configuration that load replaces (a deferred dataset
+    /// whose first query fails after an edit), and the load decides the configuration's
+    /// outcome itself.
+    pub(crate) fn refuses(&self, name: &TableReference) -> bool {
+        !self.is_active(name) && self.is_refused(name)
+    }
+
+    /// Records `names`, the spicepod names of the datasets the app being applied defines but
+    /// that are rejected before any load (an invalid setting, a name the runtime does not
+    /// take), in place of the previous app's. Such a definition never loads, whatever an
+    /// earlier definition's load does, until the spicepod changes it.
+    pub(crate) fn reject_definitions(&self, names: HashSet<String>) {
+        *self.rejected.lock() = names;
+    }
+
+    /// Whether the dataset the spicepod names `name` has a definition that was rejected
+    /// before any load ([`Self::reject_definitions`]).
+    pub(crate) fn rejects(&self, name: &str) -> bool {
+        self.rejected.lock().contains(name)
+    }
+
+    /// Whether a load of `name` that has not been superseded may still register a table that
+    /// stores `signal`: one queued, attempting, or still retrying.
+    pub(crate) fn may_register_store(&self, name: &TableReference, signal: OtlpSignal) -> bool {
+        self.loads
+            .lock()
+            .get(&resolve_table_reference(name.clone()))
+            .is_some_and(|entry| {
+                entry
+                    .storing
+                    .values()
+                    .any(|(stores, token)| *stores == signal && !token.is_cancelled())
+            })
     }
 
     /// Whether a load has already been queued, including one still retrying.
@@ -190,6 +287,7 @@ impl Drop for DatasetLoad {
         let mut loads = self.loads.loads.lock();
         if let Some(entry) = loads.get_mut(&self.name) {
             entry.active = entry.active.saturating_sub(1);
+            entry.storing.remove(&self.id);
             if entry.active == 0 {
                 loads.remove(&self.name);
             }
@@ -206,10 +304,156 @@ mod tests {
         TableReference::bare(table)
     }
 
+    /// OpenTelemetry routing skips a refused dataset and waits for any other that is not
+    /// loaded, so a refusal left in place while a new configuration loads would acknowledge
+    /// exports that dataset never stores.
+    #[test]
+    fn a_refusal_lasts_until_the_dataset_is_loaded_again() {
+        let loads = Arc::new(DatasetLoads::default());
+        let spans = name("spans");
+        let qualified = TableReference::partial("public", "spans");
+        assert!(!loads.is_refused(&spans), "nothing is refused at first");
+
+        loads.refuse(&spans);
+        assert!(
+            loads.is_refused(&qualified),
+            "a refusal holds for every way of naming the dataset"
+        );
+        assert!(
+            !loads.is_refused(&name("logs")),
+            "a refusal holds for its dataset only"
+        );
+        assert!(
+            loads.is_refused(&spans),
+            "reading a refusal does not clear it"
+        );
+
+        let load = loads.begin(&spans, None);
+        assert!(
+            !loads.is_refused(&spans),
+            "a load that begins clears the refusal"
+        );
+        loads.refuse(&spans);
+        drop(load);
+        assert!(
+            loads.is_refused(&spans),
+            "a refusal recorded by a load outlives the load"
+        );
+
+        loads.attempting(&qualified);
+        assert!(
+            !loads.is_refused(&spans),
+            "another attempt to load the dataset clears the refusal"
+        );
+    }
+
+    /// A refusal is trusted only once no load of the dataset runs: one recorded while a load
+    /// runs may come from the configuration that load replaces, and that load decides.
+    #[test]
+    fn a_refusal_is_trusted_only_while_no_load_runs() {
+        let loads = Arc::new(DatasetLoads::default());
+        let spans = name("spans");
+        let load = loads.begin(&spans, None);
+        loads.refuse(&spans);
+        assert!(loads.is_refused(&spans));
+        assert!(
+            !loads.refuses(&spans),
+            "a refusal recorded while a load runs is not trusted"
+        );
+        drop(load);
+        assert!(
+            loads.refuses(&spans),
+            "once no load runs, the refusal stands"
+        );
+        assert!(!loads.refuses(&name("logs")));
+    }
+
+    /// Whether a running load may register a table storing a signal, which holds that signal's
+    /// exports back while the definition the spicepod now gives the dataset was rejected.
+    #[test]
+    fn a_load_may_register_a_store_only_of_its_signal_until_it_ends_or_is_superseded() {
+        let loads = Arc::new(DatasetLoads::default());
+        let spans = name("spans");
+        assert!(
+            !loads.may_register_store(&spans, OtlpSignal::Traces),
+            "no load runs at first"
+        );
+        let other = loads.begin(&spans, None);
+        assert!(
+            !loads.may_register_store(&spans, OtlpSignal::Traces),
+            "a load whose table stores no signal registers no store"
+        );
+        let traces = loads.begin(&spans, Some(OtlpSignal::Traces));
+        assert!(loads.may_register_store(&spans, OtlpSignal::Traces));
+        assert!(
+            loads.may_register_store(
+                &TableReference::full("spice", "public", "spans"),
+                OtlpSignal::Traces
+            ),
+            "a qualified name is the same dataset"
+        );
+        assert!(!loads.may_register_store(&spans, OtlpSignal::Logs));
+        assert!(!loads.may_register_store(&name("logs"), OtlpSignal::Traces));
+        drop(traces);
+        assert!(
+            !loads.may_register_store(&spans, OtlpSignal::Traces),
+            "a load that ended registers nothing more"
+        );
+        let traces = loads.begin(&spans, Some(OtlpSignal::Traces));
+        assert!(loads.may_register_store(&spans, OtlpSignal::Traces));
+        drop(other);
+        drop(traces);
+        assert!(!loads.is_active(&spans));
+    }
+
+    #[tokio::test]
+    async fn a_superseded_load_registers_no_store() {
+        let loads = Arc::new(DatasetLoads::default());
+        let spans = name("spans");
+        let load = loads.begin(&spans, Some(OtlpSignal::Traces));
+        assert!(loads.may_register_store(&spans, OtlpSignal::Traces));
+        assert!(loads.supersede(&spans).await, "the load was running");
+        assert!(
+            !loads.may_register_store(&spans, OtlpSignal::Traces),
+            "a superseded load registers nothing, even before it is dropped"
+        );
+        let logs = loads.begin(&spans, Some(OtlpSignal::Logs));
+        assert!(loads.may_register_store(&spans, OtlpSignal::Logs));
+        assert!(
+            !loads.may_register_store(&spans, OtlpSignal::Traces),
+            "a load that begins after a superseded one does not revive its signal"
+        );
+        drop(load);
+        assert!(loads.may_register_store(&spans, OtlpSignal::Logs));
+        drop(logs);
+        assert!(!loads.is_active(&spans));
+    }
+
+    /// A rejected definition is named as the spicepod names it, so one whose name is not a
+    /// dataset name is rejected too, and each app's rejections replace the previous app's.
+    #[test]
+    fn an_app_s_rejected_definitions_replace_the_previous_app_s() {
+        let loads = DatasetLoads::default();
+        assert!(!loads.rejects("spans"), "nothing is rejected at first");
+        loads.reject_definitions(HashSet::from([
+            "spans".to_string(),
+            "spice.public.qualified".to_string(),
+        ]));
+        assert!(loads.rejects("spans"));
+        assert!(loads.rejects("spice.public.qualified"));
+        assert!(!loads.rejects("logs"));
+        loads.reject_definitions(HashSet::from(["logs".to_string()]));
+        assert!(
+            !loads.rejects("spans"),
+            "a definition the next app accepts is no longer rejected"
+        );
+        assert!(loads.rejects("logs"));
+    }
+
     #[tokio::test]
     async fn a_superseded_load_attempts_no_more() {
         let loads = Arc::new(DatasetLoads::default());
-        let load = loads.begin(&name("t"));
+        let load = loads.begin(&name("t"), None);
         drop(
             load.start_attempt()
                 .await
@@ -256,7 +500,7 @@ mod tests {
     #[tokio::test]
     async fn supersede_drops_an_attempt_that_never_returns() {
         let loads = Arc::new(DatasetLoads::default());
-        let load = spawn_load(loads.begin(&name("t")), std::future::pending());
+        let load = spawn_load(loads.begin(&name("t"), None), std::future::pending());
         tokio::task::yield_now().await;
 
         tokio::time::timeout(Duration::from_secs(5), loads.supersede(&name("t")))
@@ -275,7 +519,7 @@ mod tests {
         let loads = Arc::new(DatasetLoads::default());
         let registered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (release, released) = tokio::sync::oneshot::channel::<()>();
-        let load = spawn_load(loads.begin(&name("t")), {
+        let load = spawn_load(loads.begin(&name("t"), None), {
             let registered = Arc::clone(&registered);
             async move {
                 let _ = released.await;
@@ -297,10 +541,10 @@ mod tests {
     #[tokio::test]
     async fn a_load_begun_after_supersede_runs() {
         let loads = Arc::new(DatasetLoads::default());
-        let old = loads.begin(&name("t"));
+        let old = loads.begin(&name("t"), None);
         loads.supersede(&name("t")).await;
 
-        let new = loads.begin(&name("t"));
+        let new = loads.begin(&name("t"), None);
         assert!(
             new.start_attempt().await.is_some(),
             "the load of the new configuration must not inherit the old one's cancellation"
@@ -311,9 +555,9 @@ mod tests {
     #[tokio::test]
     async fn supersede_reaches_every_running_load_and_only_that_dataset() {
         let loads = Arc::new(DatasetLoads::default());
-        let first = loads.begin(&name("t"));
-        let second = loads.begin(&name("t"));
-        let other = loads.begin(&name("u"));
+        let first = loads.begin(&name("t"), None);
+        let second = loads.begin(&name("t"), None);
+        let other = loads.begin(&name("u"), None);
 
         loads.supersede(&name("t")).await;
 
@@ -328,7 +572,7 @@ mod tests {
     #[tokio::test]
     async fn names_are_resolved_before_they_are_compared() {
         let loads = Arc::new(DatasetLoads::default());
-        let load = loads.begin(&name("t"));
+        let load = loads.begin(&name("t"), None);
 
         loads
             .supersede(&TableReference::full("spice", "public", "t"))
@@ -340,8 +584,8 @@ mod tests {
     #[tokio::test]
     async fn the_entry_is_removed_when_the_last_load_ends() {
         let loads = Arc::new(DatasetLoads::default());
-        let first = loads.begin(&name("t"));
-        let second = loads.begin(&name("t"));
+        let first = loads.begin(&name("t"), None);
+        let second = loads.begin(&name("t"), None);
         drop(first);
         assert_eq!(loads.loads.lock().len(), 1);
         drop(second);
@@ -352,7 +596,7 @@ mod tests {
             !loads.supersede(&name("t")).await,
             "with no load running there is nothing to stop"
         );
-        let later = loads.begin(&name("t"));
+        let later = loads.begin(&name("t"), None);
         assert!(later.start_attempt().await.is_some());
     }
 }

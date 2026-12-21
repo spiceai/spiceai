@@ -669,11 +669,11 @@ pub enum Action {
         scale: f64,
         sources: Vec<String>,
     },
-    /// Asks a source directly and compares its text answer with literal rows.
+    /// Asks a source directly and checks its text answer.
     SourceQuery {
         source: String,
         sql: String,
-        rows: Vec<Vec<Value>>,
+        expect: SourceQueryExpectation,
         timing: Timing,
     },
     /// Deletes what `spiced` wrote in the instance's directory (its data,
@@ -761,6 +761,12 @@ pub enum Action {
     /// applied while they run.
     Load(LoadStep),
     Sleep(Duration),
+}
+
+#[derive(Debug, Clone)]
+pub enum SourceQueryExpectation {
+    Rows(Vec<Vec<Value>>),
+    Count(LineCount),
 }
 
 /// A fault the partition proxy injects; see `tools/spicescript/README.md`.
@@ -1310,8 +1316,7 @@ impl Script {
         script.dir = base.to_path_buf();
         script.file_stem = path
             .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|s| s.to_string_lossy().into_owned());
         script.path = path.to_path_buf();
         if let Some(duration) = script.duration {
             check_duration_line(&text, duration)
@@ -1966,7 +1971,7 @@ fn corpus_text_and_files(
         .and_then(|n| n.split_once('*'))
         .map(|(a, b)| (a.to_string(), b.to_string()));
     if pattern.is_some() {
-        path = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        path = path.parent().map_or_default(Path::to_path_buf);
     }
     let mut names = Vec::new();
     let text = if path.is_dir() {
@@ -1986,8 +1991,7 @@ fn corpus_text_and_files(
             .iter()
             .map(|f| {
                 f.file_stem()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+                    .map_or_default(|n| n.to_string_lossy().into_owned())
             })
             .collect();
         let mut text = String::new();
@@ -2650,22 +2654,22 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let Value::String(sql) = sql else {
                 bail!("`source-query` SQL must be a string");
             };
-            let rows = match opts.take("expect") {
-                Some(Value::Object(mut e)) => {
-                    let rows = e.remove("rows").context("`source-query` expects `rows`")?;
-                    ensure!(
-                        e.is_empty(),
-                        "`source-query` takes only `expect: {{ rows }}`"
-                    );
-                    serde_json::from_value(rows).context("`rows` must be a list of rows")?
-                }
-                _ => bail!("`source-query` needs `expect: {{ rows: [...] }}`"),
+            let Some(Value::Object(expect)) = opts.take("expect") else {
+                bail!("`source-query` needs `expect: {{ rows }}` or `expect: {{ count }}`");
+            };
+            let (key, value) = single_entry(expect, "`source-query` expects `rows` or `count`")?;
+            let expect = match key.as_str() {
+                "rows" => SourceQueryExpectation::Rows(
+                    serde_json::from_value(value).context("`rows` must be a list of rows")?,
+                ),
+                "count" => SourceQueryExpectation::Count(LineCount::parse(&value)?),
+                _ => bail!("`source-query` expects `rows` or `count`"),
             };
             let timing = opts.timing("a check")?;
             Action::SourceQuery {
                 source,
                 sql,
-                rows,
+                expect,
                 timing,
             }
         }

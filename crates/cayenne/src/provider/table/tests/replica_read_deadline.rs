@@ -845,3 +845,136 @@ async fn plan_and_run(replica: &SessionContext) -> datafusion_common::Result<usi
         .await?;
     run(replica, &plan).await
 }
+
+async fn mirror_copy_objects(source: &Arc<dyn ObjectStore>, copy: &Arc<dyn ObjectStore>) {
+    let keys: Vec<_> = source
+        .list(None)
+        .map_ok(|meta| meta.location)
+        .try_collect()
+        .await
+        .expect("list writer objects");
+    for key in keys {
+        let bytes = source
+            .get(&key)
+            .await
+            .expect("read writer object")
+            .bytes()
+            .await
+            .expect("read writer bytes");
+        copy.put(&key, bytes.into())
+            .await
+            .expect("replicate object");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_confirms_the_published_revision_after_a_query_arrives() {
+    use crate::metastore::object_native::ReplicatedLocation;
+
+    let (writer_store, _, writer, _) = writer().await;
+    let copy_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    mirror_copy_objects(&writer_store, &copy_store).await;
+    let replica = SessionContext::new();
+    let catalog = ObjectNativeCatalog::open_read_replica_at(
+        Arc::clone(&copy_store),
+        ObjectStorePath::from(CATALOG_PREFIX),
+        ReplicatedLocation {
+            recorded_address: Arc::from("s3://bucket/state"),
+            configured_address: Arc::from("s3://copy/state"),
+        },
+        NativeCatalogConfig::default(),
+    )
+    .await
+    .expect("open the copy's catalog");
+    let data_url = catalog.get_table(TABLE).await.expect("copy metadata").path;
+    let table = Arc::new(
+        builder(&copy_store, &data_url, catalog, &replica)
+            .open(TABLE)
+            .await
+            .expect("open the copy's table"),
+    );
+    assert!(table.follows_late_arrival());
+    assert!(table.replica_catalog_view.load().is_none());
+    replica
+        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register the copy's table");
+    table.set_replica_view_lag(Duration::ZERO);
+    assert_eq!(
+        run(&replica, &plan_scan(&replica).await)
+            .await
+            .expect("read the first published version"),
+        ROWS
+    );
+    let first = table.loaded_revision.load(Ordering::Acquire);
+    let arrival = Instant::now();
+    {
+        let _write = table.write_lock.lock().await;
+        let _build = table.scan_view_cache.build_lock.lock().await;
+        let _publication = table
+            .read_late_arrival_publication()
+            .await
+            .expect("lock the copy's publication");
+        assert!(matches!(
+            table.confirm_head(Some(Instant::now())).await,
+            Ok(HeadConfirmation::Current)
+        ));
+    }
+
+    writer
+        .sql(&format!("INSERT INTO {TABLE} VALUES (101, 1010)"))
+        .await
+        .expect("plan the second write")
+        .collect()
+        .await
+        .expect("commit the second write");
+    let table_id = &table.table_metadata.table_id;
+    // The copy advances its own revision once when it publishes the new version.
+    let expected = first + 1;
+    mirror_copy_objects(&writer_store, &copy_store).await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let published = table
+                .catalog
+                .follow_commits(table_id, first)
+                .await
+                .expect("read the copy's published revision")
+                .revision;
+            if published == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the follower publishes the second revision");
+
+    let catalog = table
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("the copy uses the object-native catalog");
+    {
+        let _write = table.write_lock.lock().await;
+        let _build = table.scan_view_cache.build_lock.lock().await;
+        let _publication = table
+            .read_late_arrival_publication()
+            .await
+            .expect("lock the copy's publication");
+        let published = catalog
+            .published_late_arrival_commits(table_id, first)
+            .await
+            .revision;
+        assert_eq!(published, expected);
+        assert_eq!(table.loaded_revision.load(Ordering::Acquire), first);
+        assert!(matches!(
+            table.confirm_head(Some(arrival)).await,
+            Ok(HeadConfirmation::Current)
+        ));
+        assert_eq!(
+            table.loaded_revision.load(Ordering::Acquire),
+            published,
+            "the query's caches must match the follower's published revision"
+        );
+    }
+}

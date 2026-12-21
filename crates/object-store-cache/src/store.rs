@@ -252,7 +252,7 @@ impl CachedObjectStore {
         // fails every later check.
         let stamp = self.cache.stamp(&self.ns, location);
         let record = self.record(location);
-        let pin = record.as_deref().map(Pin::of_stored).unwrap_or_default();
+        let pin = record.as_deref().map_or_default(Pin::of_stored);
         let mut read = self.pinned(location, pin, stamp);
         let (size, range, first, served) = if let Some(size) = read.size {
             let range = match &options.range {
@@ -385,8 +385,7 @@ impl CachedObjectStore {
         let pin = self
             .record(location)
             .as_deref()
-            .map(Pin::of_stored)
-            .unwrap_or_default();
+            .map_or_default(Pin::of_stored);
         let mut read = self.pinned(location, pin, stamp);
         // No size known: the first range's GET tells it.
         let mut probed = None;
