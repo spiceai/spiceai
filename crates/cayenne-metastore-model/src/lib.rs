@@ -3059,8 +3059,20 @@ fn concurrent_maintenance_runs() -> Vec<Run> {
             "I9 position delete exact target",
         ),
         ("replace-in-place", "replace-in-place", "base", 1, ""),
-        ("replace-in-place-overwrite", "replace-in-place", "overwrite", 1, ""),
-        ("replace-in-place-two-passes", "replace-in-place", "two-passes", 1, ""),
+        (
+            "replace-in-place-overwrite",
+            "replace-in-place",
+            "overwrite",
+            1,
+            "",
+        ),
+        (
+            "replace-in-place-two-passes",
+            "replace-in-place",
+            "two-passes",
+            1,
+            "",
+        ),
         (
             "replace-in-place-two-passes-no-input-guard",
             "replace-in-place",
@@ -3096,7 +3108,13 @@ fn concurrent_maintenance_runs() -> Vec<Run> {
             1,
             "",
         ),
-        ("replace-in-place-carry-switch", "replace-in-place", "carry-switch", 1, ""),
+        (
+            "replace-in-place-carry-switch",
+            "replace-in-place",
+            "carry-switch",
+            1,
+            "",
+        ),
         (
             "replace-in-place-carry-switch-no-snapshot-guard",
             "replace-in-place",
@@ -4455,9 +4473,10 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             ("replace-in-place", "replace refused after a carrying switch") => {
                 run.mode.contains("carry-switch") && !run.mode.contains("no-snapshot-guard")
             }
-            ("replace-in-place", "a log with an older build's delete on a retired file replays") => {
-                run.mode.contains("legacy-log")
-            }
+            (
+                "replace-in-place",
+                "a log with an older build's delete on a retired file replays",
+            ) => run.mode.contains("legacy-log"),
             ("replace-in-place", "an unknown outcome reads back as landed") => {
                 !run.mode.contains("readback-ignores-head")
             }

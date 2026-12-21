@@ -6516,12 +6516,8 @@ async fn a_scan_between_a_compaction_in_place_and_its_publish_keeps_order_by_cor
     }));
     let committed = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        provider.rewrite_current_snapshot_small_file_subset(
-            &candidate,
-            &files,
-            &snapshot,
-            generation,
-        ),
+        provider
+            .rewrite_current_snapshot_small_file_subset(&candidate, &files, &snapshot, generation),
     )
     .await
     .expect("the pass commits within a minute while a scan reads in its window")

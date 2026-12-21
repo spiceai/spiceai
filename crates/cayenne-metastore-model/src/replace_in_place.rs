@@ -125,7 +125,10 @@ enum Logged {
     Record(Record),
     /// A deletion vector an older build committed on a file a replace had
     /// already retired: no check refused it when it was written.
-    Legacy { file: u8, row: u8 },
+    Legacy {
+        file: u8,
+        row: u8,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -476,7 +479,12 @@ impl Protocol {
         )?;
         writeln!(out, "IN FLIGHT")?;
         for (i, r) in state.requests.iter().enumerate() {
-            writeln!(out, "  {i}. {} {:?}", Self::record_label(&r.record), r.outcome)?;
+            writeln!(
+                out,
+                "  {i}. {} {:?}",
+                Self::record_label(&r.record),
+                r.outcome
+            )?;
         }
         writeln!(out, "COMPACTORS {:?}", state.compactors)?;
         writeln!(out, "DELETER {:?}", state.deleter)?;
@@ -833,7 +841,8 @@ impl Model for Protocol {
                     Record::Delete { .. } => true,
                 }
         });
-        if next.log != s.log && self.replay(&next.log) != Some(Self::visible(&next.files, &next.dvs))
+        if next.log != s.log
+            && self.replay(&next.log) != Some(Self::visible(&next.files, &next.dvs))
         {
             next.replay_diverged = true;
         }
@@ -848,7 +857,9 @@ impl Model for Protocol {
             Action::PlanPass(c, mask) => {
                 format!("pass {c} captures the head and sends ReplaceFiles (inputs mask {mask:b})")
             }
-            Action::PlanDelete(file, row) => format!("plan and send a delete of row {row} in file {file}"),
+            Action::PlanDelete(file, row) => {
+                format!("plan and send a delete of row {row} in file {file}")
+            }
             Action::Land(i) => format!("request {i} lands"),
             Action::Respond(i) => format!("request {i}'s response arrives"),
             Action::LoseResponse(i) => format!("request {i}'s response is lost"),
@@ -867,18 +878,16 @@ impl Model for Protocol {
 
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
-            Property::always(
-                "visible rows match the serial history",
-                |_, s: &State| !s.broken,
-            ),
+            Property::always("visible rows match the serial history", |_, s: &State| {
+                !s.broken
+            }),
             Property::always(
                 "an accepted replace's output is live or retired",
                 |_, s: &State| !s.stranded,
             ),
-            Property::always(
-                "no pass deletes a file the head names",
-                |_, s: &State| !s.named_deleted,
-            ),
+            Property::always("no pass deletes a file the head names", |_, s: &State| {
+                !s.named_deleted
+            }),
             Property::always(
                 "every committed log replays to the writer's state",
                 |_, s: &State| !s.replay_diverged,
@@ -891,30 +900,25 @@ impl Model for Protocol {
                 "replace lands over an append committed after its capture",
                 |_, s: &State| s.replaced_over_append,
             ),
-            Property::sometimes(
-                "a refused delete plans again and lands",
-                |_, s: &State| s.delete_replanned_and_landed,
-            ),
-            Property::sometimes(
-                "replace refused by a delete on an input",
-                |_, s: &State| s.replace_refused_by_delete,
-            ),
-            Property::sometimes(
-                "replace refused after an overwrite",
-                |_, s: &State| s.replace_refused_by_overwrite,
-            ),
+            Property::sometimes("a refused delete plans again and lands", |_, s: &State| {
+                s.delete_replanned_and_landed
+            }),
+            Property::sometimes("replace refused by a delete on an input", |_, s: &State| {
+                s.replace_refused_by_delete
+            }),
+            Property::sometimes("replace refused after an overwrite", |_, s: &State| {
+                s.replace_refused_by_overwrite
+            }),
             Property::sometimes(
                 "a resent replace is refused after its first copy landed",
                 |_, s: &State| s.resend_refused,
             ),
-            Property::sometimes(
-                "replace refused after a carrying switch",
-                |_, s: &State| s.replace_refused_by_switch,
-            ),
-            Property::sometimes(
-                "an unknown outcome reads back as landed",
-                |_, s: &State| s.readback_landed,
-            ),
+            Property::sometimes("replace refused after a carrying switch", |_, s: &State| {
+                s.replace_refused_by_switch
+            }),
+            Property::sometimes("an unknown outcome reads back as landed", |_, s: &State| {
+                s.readback_landed
+            }),
         ]
     }
 }

@@ -3391,9 +3391,10 @@ struct InPlaceFixture {
 impl InPlaceFixture {
     async fn new(name: &'static str) -> Self {
         use crate::metastore::object_native::{NativeCatalogConfig, ObjectNativeCatalog};
-        let faults = Arc::new(object_store_sim::fault::FaultStore::new(
-            Arc::new(object_store::memory::InMemory::new()) as Arc<dyn ObjectStore>,
-        ));
+        let faults = Arc::new(object_store_sim::fault::FaultStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )
+            as Arc<dyn ObjectStore>));
         let bucket: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
         let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
             Arc::clone(&bucket),
@@ -3524,9 +3525,7 @@ async fn a_compaction_in_place_whose_answer_is_lost_reads_back_that_it_landed() 
     let before = fixture.named().await;
 
     let seen = fixture.faults.log().len();
-    fixture
-        .faults
-        .arm(Op::Cas, is_head, Fault::DropResponse);
+    fixture.faults.arm(Op::Cas, is_head, Fault::DropResponse);
     fixture.faults.arm(Op::Get, is_head, Fault::Fail);
     let committed = rewrite_subset(provider, &candidate, &listed).await;
     let lost_answer = fixture.faults.log()[seen..]
@@ -3548,7 +3547,16 @@ async fn a_compaction_in_place_whose_answer_is_lost_reads_back_that_it_landed() 
             provider.refuses_work_until_reload(),
             scan_sorted_ids(provider).await,
         ),
-        (true, Some(true), true, 0, 1, true, false, (0..400).collect()),
+        (
+            true,
+            Some(true),
+            true,
+            0,
+            1,
+            true,
+            false,
+            (0..400).collect()
+        ),
         "committed, the record applied with its answer lost, the snapshot kept, the picked files named, outputs named, outputs stored, refusing work, rows"
     );
     assert_eq!(fixture.reopened_ids().await, (0..400).collect::<Vec<i64>>());
@@ -3674,8 +3682,123 @@ async fn a_delete_during_a_compaction_in_place_aborts_it_only_on_a_picked_file()
             (committed, !committed, live.clone()),
             "{name}: committed, the manifest unchanged, rows"
         );
-        assert_eq!(fixture.reopened_ids().await, live, "{name}: rows after a reopen");
+        assert_eq!(
+            fixture.reopened_ids().await,
+            live,
+            "{name}: rows after a reopen"
+        );
     }
+}
+
+/// A compaction committed in place that another writer on the same catalog
+/// overtakes, with a delete in a picked file after the pass's own checks and
+/// before its record is buffered, changes nothing: the catalog answers that
+/// the change was overtaken, the pass deletes the outputs it wrote and keeps
+/// taking work, and the snapshot still names every input with the delete on
+/// it. A pass retried from a reopened table then lands over the delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_in_place_overtaken_by_another_writer_leaves_no_half() {
+    let fixture = InPlaceFixture::new("in_place_overtaken").await;
+    let provider = &fixture.provider;
+    let listed = list_current(provider).await;
+    let candidate = subset_candidate_of_first_two(&listed.files);
+    let picked: BTreeSet<String> = candidate.paths.iter().map(|p| (*p).to_string()).collect();
+    let named_before = fixture.named().await;
+    let objects_before = fixture.data_objects().await;
+    assert_eq!(objects_before.len(), 4, "fixture: one object per append");
+
+    // A second writer on the same catalog, whose locks the pass does not hold.
+    let other_ctx = SessionContext::new();
+    let other =
+        CayenneTableProviderBuilder::new(Arc::clone(provider.catalog()), other_ctx.runtime_env())
+            .with_object_store(PlacedFourFiles::store_config(
+                &fixture.bucket,
+                &fixture.data_url,
+            ))
+            .open(fixture.name)
+            .await
+            .expect("open a second writer on the same catalog");
+    other
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    let deleter = other.clone_for_write();
+    *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move { delete_ids(&deleter, &other_ctx, 10, 20).await })
+    }));
+    let outcome = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        )
+        .await;
+    assert!(
+        provider.test_in_place_before_buffer_hook.lock().is_none(),
+        "the pass reached the point where it buffers its record"
+    );
+    let live: Vec<i64> = (0..10).chain(20..400).collect();
+    assert_eq!(
+        (
+            outcome.as_ref().ok().copied(),
+            fixture.named().await == named_before,
+            fixture.data_objects().await == objects_before,
+            provider.refuses_work_until_reload(),
+        ),
+        (Some(false), true, true, false),
+        "outcome ({outcome:?}), the manifest unchanged, only the inputs' objects, refusing work"
+    );
+    drop(other);
+    assert_eq!(fixture.reopened_ids().await, live, "rows after a reopen");
+
+    // The retry, from a table that reads the delete back.
+    let ctx = SessionContext::new();
+    let reopened = CayenneTableProviderBuilder::new(
+        Arc::new(PlacedFourFiles::open_catalog(&fixture.bucket).await),
+        ctx.runtime_env(),
+    )
+    .with_object_store(PlacedFourFiles::store_config(
+        &fixture.bucket,
+        &fixture.data_url,
+    ))
+    .open(fixture.name)
+    .await
+    .expect("reopen the placed table");
+    reopened
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    let listed = list_current(&reopened).await;
+    let candidate = subset_candidate_of_first_two(&listed.files);
+    assert_eq!(
+        candidate
+            .paths
+            .iter()
+            .map(|p| (*p).to_string())
+            .collect::<BTreeSet<_>>(),
+        picked,
+        "the retry picks the same files"
+    );
+    assert!(
+        rewrite_subset(&reopened, &candidate, &listed).await,
+        "the retry lands"
+    );
+    let named: BTreeSet<String> = reopened
+        .catalog()
+        .get_snapshot_files(reopened.table_id(), &reopened.get_current_snapshot_id())
+        .await
+        .expect("the current snapshot's manifest")
+        .into_iter()
+        .map(|file| file.file_path)
+        .collect();
+    assert_eq!(
+        (
+            picked.intersection(&named).count(),
+            named.len(),
+            scan_sorted_ids(&reopened).await
+        ),
+        (0, 3, live),
+        "picked files named, files named, rows"
+    );
 }
 
 /// A pass whose merged rows were all deleted writes no file, so its read-back
@@ -3734,6 +3857,10 @@ async fn a_compaction_in_place_that_writes_no_file_reads_back_by_its_inputs() {
             ),
             "{name}: outcome ({outcome:?}), the manifest unchanged, the picked files named, refusing work, rows"
         );
-        assert_eq!(fixture.reopened_ids().await, live, "{name}: rows after a reopen");
+        assert_eq!(
+            fixture.reopened_ids().await,
+            live,
+            "{name}: rows after a reopen"
+        );
     }
 }

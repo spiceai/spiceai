@@ -4023,6 +4023,12 @@ pub struct CayenneTableProvider {
     /// first fire.
     #[cfg(test)]
     test_in_place_committed_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after a compaction committed in place passed its
+    /// own checks, with writers held, and before it buffers its record, so a
+    /// test can commit another writer's change the checks never saw. Consumed
+    /// on first fire.
+    #[cfg(test)]
+    test_in_place_before_buffer_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after the open-time sketch of unsketched files
     /// has read them and before it records their statistics, so a test can
     /// land an overwrite in between. Consumed on first fire.
@@ -18024,6 +18030,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_in_place_committed_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_in_place_before_buffer_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_pre_unsketched_persist_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_rewrite_survivors_read_hook: Arc::new(ParkingMutex::new(None)),
@@ -21211,6 +21219,8 @@ impl CayenneTableProvider {
             test_pre_rewrite_commit_hook: Arc::clone(&self.test_pre_rewrite_commit_hook),
             #[cfg(test)]
             test_in_place_committed_hook: Arc::clone(&self.test_in_place_committed_hook),
+            #[cfg(test)]
+            test_in_place_before_buffer_hook: Arc::clone(&self.test_in_place_before_buffer_hook),
             #[cfg(test)]
             test_pre_unsketched_persist_hook: Arc::clone(&self.test_pre_unsketched_persist_hook),
             #[cfg(test)]
@@ -32727,7 +32737,11 @@ impl CayenneTableProvider {
             rows_deleted_by_filters,
         } = pass;
         let table = self.table_metadata.table_name.as_str();
-        let picked: Vec<String> = candidate.paths.iter().map(|path| (*path).to_string()).collect();
+        let picked: Vec<String> = candidate
+            .paths
+            .iter()
+            .map(|path| (*path).to_string())
+            .collect();
 
         // The outputs' manifest rows and lookup runs, before writers are held. The
         // outputs take the sequence range the picked files span, which a range
@@ -32735,7 +32749,8 @@ impl CayenneTableProvider {
         let source_rows = match self.snapshot_rows_by_name(source_snapshot_id).await {
             Ok(rows) => rows,
             Err(error) => {
-                self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                    .await;
                 return Err(error);
             }
         };
@@ -32755,7 +32770,8 @@ impl CayenneTableProvider {
                 table,
                 "Aborting subset small-file rewrite: the snapshot no longer names a file it merged"
             );
-            self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+            self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                .await;
             return Ok(false);
         };
         drop(source_rows);
@@ -32772,7 +32788,8 @@ impl CayenneTableProvider {
         {
             Ok((written, Some(outputs))) => (written, outputs),
             Ok((_, None)) => {
-                self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                    .await;
                 return Err(Error::Internal {
                     table: self.table_metadata.table_name.clone(),
                     message: "a compaction committed in place found no manifest rows for the \
@@ -32781,7 +32798,8 @@ impl CayenneTableProvider {
                 });
             }
             Err(source) => {
-                self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                    .await;
                 return Err(Error::Catalog { source });
             }
         };
@@ -32810,7 +32828,8 @@ impl CayenneTableProvider {
         if self.get_current_snapshot_id() != source_snapshot_id {
             lost("a replacement of the snapshot landed during the encode");
             drop((visibility, write));
-            self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+            self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                .await;
             return Ok(false);
         }
         // The catalog may hold a commit this pass did not read: the table
@@ -32820,7 +32839,8 @@ impl CayenneTableProvider {
         {
             lost("an earlier commit's outcome is unknown");
             drop((visibility, write));
-            self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+            self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                .await;
             return Ok(false);
         }
         // The picked files' vectors must be the ones the scan applied.
@@ -32834,14 +32854,19 @@ impl CayenneTableProvider {
                 .collect();
             lost("a delete of a file it picked landed during the encode");
             drop((visibility, write));
-            self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+            self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                .await;
             return Ok(false);
         }
-        let listed_now = match self.list_snapshot_files_with_sizes(source_snapshot_id).await {
+        let listed_now = match self
+            .list_snapshot_files_with_sizes(source_snapshot_id)
+            .await
+        {
             Ok(listed) => listed,
             Err(error) => {
                 drop((visibility, write));
-                self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                    .await;
                 return Err(error);
             }
         };
@@ -32849,7 +32874,8 @@ impl CayenneTableProvider {
         if picked.iter().any(|name| !present.contains(name.as_str())) {
             lost("a file it merged was removed during the encode");
             drop((visibility, write));
-            self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+            self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                .await;
             return Ok(false);
         }
         // The catalog's delete rows of the picked files, which the record retires:
@@ -32862,7 +32888,8 @@ impl CayenneTableProvider {
             Ok(rows) => rows,
             Err(source) => {
                 drop((visibility, write));
-                self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                    .await;
                 return Err(Error::Catalog { source });
             }
         };
@@ -32879,7 +32906,8 @@ impl CayenneTableProvider {
             Ok(split) => split.retired,
             Err(_) => {
                 lost("the catalog holds a delete of a file it picked that it did not read");
-                self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                    .await;
                 return self
                     .reload_deletes_unless_sealed(
                         PositionRewriteGuards {
@@ -32898,6 +32926,13 @@ impl CayenneTableProvider {
             .map(|row| row.delete_file_id.clone())
             .collect();
 
+        #[cfg(test)]
+        {
+            let hook = self.test_in_place_before_buffer_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
         // Before the record is buffered: once buffered, any commit of the log may
         // carry it, and a scan may then list the outputs.
         self.withdraw_file_set_claims_before_files_added();
@@ -32921,7 +32956,10 @@ impl CayenneTableProvider {
         let committed = match buffered {
             Ok(()) => {
                 receipts
-                    .within(self.catalog.commit_pending_for(&self.table_metadata.table_id))
+                    .within(
+                        self.catalog
+                            .commit_pending_for(&self.table_metadata.table_id),
+                    )
                     .await
             }
             Err(error) => Err(error),
@@ -32957,10 +32995,12 @@ impl CayenneTableProvider {
                         "Aborting subset small-file rewrite committed in place: a concurrent \
                          change took one of its inputs"
                     );
-                    self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                    self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                        .await;
                     return Ok(false);
                 }
-                self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                    .await;
                 return Err(Error::Catalog { source: error });
             }
         }
@@ -33109,15 +33149,13 @@ impl CayenneTableProvider {
         carried_names: &HashSet<&str>,
     ) -> Result<bool> {
         let PositionRewriteGuards {
-_write: write,
-_visibility: visibility,
+            _write: write,
+            _visibility: visibility,
         } = guards;
         drop(visibility);
         self.wait_for_sealed_publishes().await;
         let _visibility = self.visibility_lock_arc().lock_owned().await;
-        if self.inline_changes_unpublished_by_others()
-            || self.refuses_work_until_reload()
-        {
+        if self.inline_changes_unpublished_by_others() || self.refuses_work_until_reload() {
             return Ok(false);
         }
         let positions_now = self.pk_deletion_strategy.position_cache().load_full();

@@ -3357,7 +3357,10 @@ mod tests {
                 .await
                 .expect("open the log from storage");
             let replayed = replay_state(opened).expect("replay the log").state;
-            assert_eq!(replayed, written.state, "inline {inline}: replays as written");
+            assert_eq!(
+                replayed, written.state,
+                "inline {inline}: replays as written"
+            );
 
             // The delete first: the replace that did not apply it loses, and
             // one that applied it lands.
@@ -3379,12 +3382,7 @@ mod tests {
                 current_files(&domain, &table).await,
                 ["data/a.vortex", "data/b.vortex", "data/c.vortex"]
             );
-            let applied: Vec<String> = domain
-                .read()
-                .await
-                .expect("state")
-                .state
-                .tables[&table]
+            let applied: Vec<String> = domain.read().await.expect("state").state.tables[&table]
                 .delete_files
                 .keys()
                 .cloned()
@@ -3396,9 +3394,7 @@ mod tests {
             let state = domain.read().await.expect("state");
             assert!(state.state.tables[&table].delete_files.is_empty());
             assert!(
-                state.state.tables[&table]
-                    .retired
-                    .contains("data/b.vortex"),
+                state.state.tables[&table].retired.contains("data/b.vortex"),
                 "the input retires"
             );
         }
@@ -3440,6 +3436,46 @@ mod tests {
             .add_delete_files(Vec::new())
             .await
             .expect("the log still accepts changes");
+    }
+
+    /// Only a replace's race guards answer that the change was overtaken: a
+    /// replace that breaks any other guard is a defect of the writer's own
+    /// checks, so the log stops as for any other refused record, and later
+    /// changes are refused until the process restarts.
+    #[tokio::test]
+    async fn a_compaction_in_place_that_breaks_a_guard_other_than_a_race_stops_the_log() {
+        use crate::catalog::{CatalogError, MetadataCatalog};
+        let inputs = ["data/a.vortex".to_string(), "data/b.vortex".to_string()];
+        // An output that names an input, and a replace that names no input.
+        let mut names_an_input = compaction_output("", "m");
+        names_an_input.file_path = "data/a.vortex".to_string();
+        for (inputs, case) in [
+            (&inputs[..], "an output is an input"),
+            (&[][..], "no input"),
+        ] {
+            let (_, domain, table, snapshot) = compaction_in_place_fixture().await;
+            let mut output = names_an_input.clone();
+            output.table_id.clone_from(&table);
+            let refused = domain
+                .commit_replace_files(&table, &snapshot, inputs, &[], [output][..].into())
+                .await;
+            assert!(
+                matches!(&refused, Err(CatalogError::InvalidOperationNoSource { message })
+                    if message.contains("ReplaceFiles")),
+                "{case}: {refused:?}"
+            );
+            let next = domain.add_delete_files(Vec::new()).await;
+            assert!(
+                matches!(&next, Err(CatalogError::InvalidOperationNoSource { message })
+                    if message.contains("see the earlier error")),
+                "{case}: the log stops: {next:?}"
+            );
+            assert_eq!(
+                current_files(&domain, &table).await,
+                ["data/a.vortex", "data/b.vortex", "data/c.vortex"],
+                "{case}: nothing changed"
+            );
+        }
     }
 
     /// A registration commits only while the dataset is unregistered and its
