@@ -753,8 +753,12 @@ mod tests {
         ])
         .await
         .expect("the route loads");
-        fixture.embed().await.expect("local answers");
-        fixture.embed().await.expect("local answers");
+        // Each request is followed by more time than a check takes, so a check it started runs
+        // and ends before the count.
+        for _ in 0..2 {
+            fixture.embed().await.expect("local answers");
+            tokio::time::sleep(Duration::from_secs(6)).await;
+        }
         assert_eq!(checks.load(Ordering::Relaxed), 1, "checked on each request");
 
         tokio::time::advance(CHECK_RETRY_AFTER).await;
