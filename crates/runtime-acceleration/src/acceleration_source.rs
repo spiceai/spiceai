@@ -76,6 +76,9 @@ pub trait AccelerationSource: Send + Sync {
     /// Returns the application associated with this source
     fn app(&self) -> Arc<app::App>;
 
+    /// The runtime's check of its configured shared state location.
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>>;
+
     /// Returns the secrets store associated with this source
     fn secrets(&self) -> Arc<RwLock<Secrets>>;
 

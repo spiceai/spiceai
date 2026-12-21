@@ -31,6 +31,12 @@ use snafu::Snafu;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+fn catalog_not_arrived_message(location: &str) -> String {
+    format!(
+        "The accelerated datasets have not arrived in '{location}' yet. Check that replication into this location is running; the instance retries."
+    )
+}
+
 /// Error type for catalog operations.
 #[expect(missing_docs)]
 #[derive(Debug, Snafu)]
@@ -45,6 +51,17 @@ pub enum CatalogError {
         /// location from one that refused the request.
         source: object_store::Error,
     },
+
+    /// The copy has received the location's format record but no catalog head.
+    #[snafu(display("{}", catalog_not_arrived_message(location)))]
+    CatalogNotArrived { location: Arc<str> },
+
+    /// The copy does not hold a complete version of this dataset yet: its
+    /// log head or some of its files have not arrived.
+    #[snafu(display(
+        "Dataset '{dataset}' (cayenne) has no complete version in '{location}' yet. Check that replication into this location is running; the instance retries."
+    ))]
+    DatasetNotArrived { dataset: String, location: Arc<str> },
 
     /// Database error
     #[snafu(display("Database error: {message}"))]
@@ -492,6 +509,7 @@ pub struct DataWriteGate {
     state: std::sync::Arc<GateState>,
     /// The generation a table's gate was bound at; `None` for the log's own.
     bound: Option<u64>,
+    read_only: bool,
 }
 
 #[derive(Debug)]
@@ -533,6 +551,7 @@ impl DataWriteGate {
                 names: std::sync::OnceLock::new(),
             }),
             bound: None,
+            read_only: false,
         }
     }
 
@@ -548,6 +567,17 @@ impl DataWriteGate {
         Self::with(false)
     }
 
+    pub(crate) fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// This instance never writes the table. A closed gate can open when
+    /// the instance becomes the writer.
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// This gate for a table opening now: it allows writes only while the
     /// instance stays the writer it is at this generation.
     #[must_use]
@@ -559,6 +589,7 @@ impl DataWriteGate {
                     .generation
                     .load(std::sync::atomic::Ordering::Acquire),
             ),
+            read_only: self.read_only,
         }
     }
 
@@ -1588,6 +1619,8 @@ pub struct FollowedCommits {
     /// when the caller serves every commit read (or this instance alone
     /// writes the metastore).
     pub oldest_unserved_ms: Option<u64>,
+    /// The latest served revision with a recorded commit time, and that time.
+    pub timed_revision: Option<(u64, u64)>,
 }
 
 /// The tombstones a fenced compaction commit clears
