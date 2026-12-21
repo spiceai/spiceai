@@ -83,10 +83,11 @@ pub enum Error {
 }
 
 /// Prepares a new connection before anything else uses it. A connection to `PostgreSQL` runs
-/// [`SET_SESSION_TIME_ZONE`]; the first one of a pool also reads [`SERVER_SQL`], checks that
-/// the session is in UTC, and sets `rule` to the rule of the server's version. A connection to
-/// another server sets `rule` to `None`. Returns whether the server is `PostgreSQL`, whose
-/// session now runs in UTC.
+/// [`SET_SESSION_TIME_ZONE`], then reads [`SERVER_SQL`] and checks that the session is in UTC:
+/// each connection, since a proxy in front of the server may keep the time zone for one and
+/// not another. The first one of a pool sets `rule` to the rule of the server's version. A
+/// connection to another server sets `rule` to `None`. Returns whether the server is
+/// `PostgreSQL`, whose session now runs in UTC.
 ///
 /// # Errors
 ///
@@ -104,11 +105,9 @@ pub(crate) fn prepare_connection(
     if postgres {
         cxn.execute(SET_SESSION_TIME_ZONE, (), None)
             .context(SetTimeZoneSnafu)?;
-        if rule.get().is_none() {
-            let (version, time_zone) = read_server(cxn)?;
-            ensure!(is_utc(&time_zone), SessionNotUtcSnafu { time_zone });
-            rule.get_or_init(|| Some(ZonedTimestamps::for_server(&version)));
-        }
+        let (version, time_zone) = read_server(cxn)?;
+        ensure!(is_utc(&time_zone), SessionNotUtcSnafu { time_zone });
+        rule.get_or_init(|| Some(ZonedTimestamps::for_server(&version)));
     } else {
         rule.get_or_init(|| None);
     }
