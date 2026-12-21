@@ -7439,7 +7439,7 @@
               "string",
               "null"
             ],
-            "description": "An optional error message describing why the dataset entered an error state.\nOnly populated when `status=true`, the dataset status is `Error`, and an error message was recorded.\nThis value is intended for user-visible display."
+            "description": "An optional message explaining a dataset error or why a replicated dataset is still loading.\nOnly populated when `status=true` and a message was recorded.\nThis value is intended for user-visible display."
           },
           "from": {
             "type": "string",
@@ -7491,7 +7491,7 @@
               "string",
               "null"
             ],
-            "description": "The instance that writes the dataset's acceleration, by its instance ID\n(`SPICE_INSTANCE_ID`, which defaults to the host name). With several\ninstances on one state location this is the one instance writing the\ndataset; otherwise it is this instance. Only included when\n`status=true`, for an accelerated dataset whose writer is known."
+            "description": "The instance that writes the dataset's acceleration, by its instance ID\n(`SPICE_INSTANCE_ID`, which defaults to the host name). With several\ninstances on one state location this is the one instance writing the\ndataset; otherwise it is this instance. Only included when\n`status=true`, for an accelerated dataset whose writer is known.\nOmitted on a read replica."
           }
         }
       },
