@@ -1654,6 +1654,12 @@ impl CayenneTableProvider {
                 }
             }
         };
+        // Between the gate's check (the reservation above) and the first
+        // change buffered below.
+        #[cfg(test)]
+        if with_rows > 0 {
+            self.run_test_staged_round_checked_hook().await;
+        }
         // Read under the write lock and the listing fence, so the snapshot
         // named here stays current until this record is published: an
         // overwrite or a reload replaces it under the write lock, and a

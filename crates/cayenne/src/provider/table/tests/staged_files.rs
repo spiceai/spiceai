@@ -5929,3 +5929,122 @@ async fn a_cancelled_stage_leaves_no_write_behind() {
         rows_of([3])
     );
 }
+
+/// A batch the writer checked and reserved a sequence for, then recorded after
+/// another instance took the dataset over, swept its files away, and this
+/// process took the dataset back, is not acknowledged with files the store no
+/// longer holds: its table's write gate, checked again under the log when the
+/// files are recorded, refuses the write, as it does at the reservation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_checked_before_a_takeover_and_a_take_back_commits_only_held_files() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_checked_across_takeovers", &ctx).await;
+    let provider = &fixture.provider;
+    // Every instance sweeps with one floor; a zero floor lets the test's
+    // sweep retire the batch's files at once.
+    provider.set_orphan_age_floor(std::time::Duration::ZERO);
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+    let batch = stage_as(&replica, &[20, 21], "a", 1).await;
+    assert!(
+        batch.written_not_before_ms.is_some(),
+        "precondition: the replica stamps its batch"
+    );
+    let files = batch.files.clone();
+    let bytes = batch.encode();
+
+    let (checked, checked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (resume, resume_rx) = tokio::sync::oneshot::channel::<()>();
+    *provider.test_staged_round_checked_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = checked.send(());
+            let _ = resume_rx.await;
+        })
+    }));
+    let committing = {
+        let table = provider.clone_for_write();
+        tokio::spawn(async move {
+            table
+                .commit_staged_files(StagedBatch::decode(&bytes).expect("decode the batch"))
+                .await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), checked_rx)
+        .await
+        .expect("the round checks the batch")
+        .expect("the hook ran");
+
+    // Another instance takes the dataset over and sweeps the files no commit
+    // names: the batch's, which only the first process holds.
+    let next_ctx = SessionContext::new();
+    let next = CayenneTableProviderBuilder::new(
+        Arc::new(open_catalog(&fixture.bucket).await),
+        next_ctx.runtime_env(),
+    )
+    .with_object_store(Fixture::store_config(&fixture.bucket, &fixture.data_url))
+    .with_partition_key(fixture.key.clone())
+    .open(fixture.name)
+    .await
+    .expect("another instance takes the dataset over");
+    next.set_orphan_age_floor(std::time::Duration::ZERO);
+    let sweep = next
+        .sweep_orphan_files_now()
+        .await
+        .expect("the other instance's orphan sweep");
+    assert_eq!(sweep.skipped, None, "precondition: the sweep ran");
+    for file in &files {
+        assert!(
+            sweep.retired.iter().any(|key| key.ends_with(&file.name)),
+            "precondition: the sweep retired '{}': {:?}",
+            file.name,
+            sweep.retired
+        );
+    }
+    next.reclaim_retired_snapshots_now().await;
+    assert!(
+        fixture
+            .stored_file_sizes(&files)
+            .await
+            .iter()
+            .all(|(_, size)| size.is_none()),
+        "precondition: the retirement sweep deleted the batch's files"
+    );
+    next.quiesce().await;
+
+    // The first process takes the dataset back in place, as its lease loop
+    // does, while its round still holds the checked batch.
+    let native = provider
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("an object-native catalog");
+    native
+        .take_over_again_for_test(provider.table_id())
+        .await
+        .expect("the first process takes the dataset back");
+    resume.send(()).expect("the round waits in its hook");
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(60), committing)
+        .await
+        .expect("the round ends")
+        .expect("the commit task ran");
+
+    let stored = fixture.stored_file_sizes(&files).await;
+    let acknowledged = matches!(answer, Ok(StagedCommit::Committed { .. }));
+    assert!(
+        !acknowledged || stored.iter().all(|(_, size)| size.is_some()),
+        "the batch was acknowledged as committed with files the store no longer holds: {answer:?}, stored: {stored:?}"
+    );
+    let expected = runtime_status::write_stopped_unconfirmed_writer_message(
+        "staged_checked_across_takeovers",
+    );
+    assert!(
+        matches!(
+            &answer,
+            Err(Error::Catalog {
+                source: crate::catalog::CatalogError::InvalidOperationNoSource { message },
+            }) if *message == expected
+        ),
+        "the batch is refused by its table's write gate: {answer:?}"
+    );
+}

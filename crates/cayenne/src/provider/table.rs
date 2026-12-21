@@ -4046,6 +4046,11 @@ pub struct CayenneTableProvider {
     /// compaction in between. Consumed on first fire.
     #[cfg(test)]
     test_append_target_chosen_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after a staged round has checked its batches and
+    /// reserved their sequences, and before it records any of them, so a test
+    /// can move the dataset's writer in between. Consumed on first fire.
+    #[cfg(test)]
+    test_staged_round_checked_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after the small-file subset rewrite has captured the
     /// files it picked and before its scan opens them, so a test can unlink one of
     /// them in that window. Consumed on first fire.
@@ -17770,6 +17775,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_append_target_chosen_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_staged_round_checked_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_subset_rewrite_pre_scan_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_after_small_file_list_hook: Arc::new(ParkingMutex::new(None)),
@@ -20938,6 +20945,8 @@ impl CayenneTableProvider {
             test_inline_flush_post_write_hook: Arc::clone(&self.test_inline_flush_post_write_hook),
             #[cfg(test)]
             test_append_target_chosen_hook: Arc::clone(&self.test_append_target_chosen_hook),
+            #[cfg(test)]
+            test_staged_round_checked_hook: Arc::clone(&self.test_staged_round_checked_hook),
             #[cfg(test)]
             test_subset_rewrite_pre_scan_hook: Arc::clone(&self.test_subset_rewrite_pre_scan_hook),
             #[cfg(test)]
@@ -46532,6 +46541,16 @@ impl CayenneTableProvider {
     #[cfg(test)]
     async fn run_test_append_target_chosen_hook(&self) {
         let hook = self.test_append_target_chosen_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only checked-round hook, if one is
+    /// installed. See [`Self::test_staged_round_checked_hook`].
+    #[cfg(test)]
+    pub(super) async fn run_test_staged_round_checked_hook(&self) {
+        let hook = self.test_staged_round_checked_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }
