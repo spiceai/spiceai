@@ -301,6 +301,10 @@ struct Inner {
     /// Drawn when the state was last read back, so a table with no change
     /// since then gets a number no earlier state had.
     table_changes_base: u64,
+    /// While a one-change scope's task holds the state, the state without the
+    /// scope's held change, which [`Self::reader`] serves the scope instead;
+    /// put back when the lease drops, by a cancelled or panicking holder too.
+    held_base: Option<Arc<DatasetStateReader>>,
     /// Deletes the log's objects below its floor, off the commit path: at
     /// most one collection runs at a time, started after a checkpoint.
     collector: Arc<tokio::sync::Mutex<Collector>>,
@@ -676,6 +680,9 @@ pub(crate) fn replica_schema_unservable_message(dataset: &str, reason: &str) -> 
         "Failed to query dataset '{dataset}' (cayenne): its writer stored a schema this instance cannot widen to ({reason}), so the query fails rather than return columns that do not match it. Restart this instance to load the dataset with the stored schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     )
 }
+
+#[cfg(test)]
+mod held_view_tests;
 
 #[cfg(test)]
 mod dropped_grace_tests {

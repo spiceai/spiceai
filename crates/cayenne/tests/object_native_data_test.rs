@@ -6636,6 +6636,8 @@ async fn a_keyless_update_is_one_head_write_and_readers_never_see_it_in_part() {
     );
     let cases: Vec<(&str, Vec<&str>, Option<OnConflict>, VortexConfig, &str, _)> = vec![
         ("keyless files", vec![], None, vortex_config(), set_v, changed),
+        // Rows 1..=10 are spread over three files, one per INSERT.
+        ("keyless files, matched rows in three files", vec![], None, vortex_config(), "UPDATE ledger SET v = v + 1 WHERE id % 10 = 0", changed),
         ("keyless inline", vec![], None, VortexConfig::default(), set_v, changed),
         ("keyed keep-first files", vec!["id"], None, vortex_config(), set_v, changed),
         ("keyed upsert, key assigned, files", vec!["id"], upsert(), vortex_config(), move_key, changed),
@@ -6646,11 +6648,21 @@ async fn a_keyless_update_is_one_head_write_and_readers_never_see_it_in_part() {
     for (label, key, on_conflict, config, update_sql, after) in cases {
         let (setup, _catalog, _table, ctx) =
             create_keyed_with_config("ledger", &key, on_conflict, config).await;
-        run(
-            &ctx,
-            "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
-        )
-        .await;
+        if label.contains("three files") {
+            for (first, last) in [(1, 33), (34, 66), (67, 100)] {
+                run(
+                    &ctx,
+                    &format!("INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"),
+                )
+                .await;
+            }
+        } else {
+            run(
+                &ctx,
+                "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+            )
+            .await;
+        }
         let before = (100, expected_sum(1, 100));
         assert_eq!(count_and_sum(&ctx, "ledger").await, before);
 
@@ -6680,16 +6692,22 @@ async fn a_keyless_update_is_one_head_write_and_readers_never_see_it_in_part() {
                 Ok(held) => held,
                 Err(_) => break,
             };
-            let reader = tokio::spawn({
+            // A scan may wait behind the UPDATE's publish fences while its
+            // head write is in flight; it then reads once the write lands.
+            let mut reader = tokio::spawn({
                 let ctx = ctx.clone();
                 async move { count_and_sum(&ctx, "ledger").await }
             });
-            let read = tokio::time::timeout(wait, reader).await;
-            eprintln!("{label}: held head write {held}; reader {read:?}");
-            seen.push(read.ok().map(|joined| joined.expect("reader task")));
+            let early = tokio::time::timeout(std::time::Duration::from_secs(1), &mut reader).await;
             setup.faults.arm(Op::Cas, is_head.clone(), Fault::Hold);
             let delivered = tokio::time::timeout(wait, setup.faults.deliver(held)).await;
             let responded = setup.faults.respond(held);
+            let read = match early {
+                Ok(read) => Some(read),
+                Err(_) => tokio::time::timeout(wait, reader).await.ok(),
+            };
+            eprintln!("{label}: held head write {held}; reader {read:?}");
+            seen.push(read.map(|joined| joined.expect("reader task")));
             let between = tokio::time::timeout(wait, tokio::spawn({
                 let ctx = ctx.clone();
                 async move { count_and_sum(&ctx, "ledger").await }
@@ -6718,7 +6736,10 @@ async fn a_keyless_update_is_one_head_write_and_readers_never_see_it_in_part() {
         if final_state != after {
             failures.push(format!("{label}: final {final_state:?} != {after:?}"));
         }
-        if !seen.iter().all(|seen| *seen == Some(before)) {
+        if seen.is_empty() {
+            failures.push(format!("{label}: no head write was held, so no reader ran during one"));
+        }
+        if !seen.iter().all(|seen| *seen == Some(before) || *seen == Some(after)) {
             failures.push(format!("{label}: a reader during a held head write saw {seen:?}"));
         }
         eprintln!("{label}: readers after each delivered head write saw {between_reads:?}");
@@ -6733,4 +6754,140 @@ async fn a_keyless_update_is_one_head_write_and_readers_never_see_it_in_part() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Seeded `splitmix64`, so a failing run can be repeated with its seed.
+fn next_random(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// While keyless UPDATEs repeat, some cancelled at a random point (a client
+/// that disconnects), readers in other tasks only ever see the table before
+/// or after a whole UPDATE: 100 rows, whose sum moves by 10 per UPDATE that
+/// committed. An UPDATE's held change served to another task, or half of one
+/// committed, shows as 90 or 110 rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn readers_never_see_part_of_a_keyless_update_even_when_updates_are_cancelled() {
+    let seed = std::env::var("KEYLESS_UPDATE_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or_else(|| {
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock after epoch")
+                    .as_nanos()
+                    % u128::from(u64::MAX),
+            )
+            .expect("fits")
+        });
+    eprintln!("KEYLESS_UPDATE_SEED={seed}");
+    let iterations: usize = std::env::var("KEYLESS_UPDATE_ITERATIONS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(60);
+    let mut random = seed;
+    for (label, config) in [
+        ("keyless inline", VortexConfig::default()),
+        ("keyless files", vortex_config()),
+    ] {
+        let (_setup, _catalog, _table, ctx) =
+            create_keyed_with_config("ledger", &[], None, config).await;
+        run(
+            &ctx,
+            "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+        )
+        .await;
+        let base = expected_sum(1, 100);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let ctx = ctx.clone();
+                let stop = Arc::clone(&stop);
+                tokio::spawn(async move {
+                    let mut polls = 0_u64;
+                    let mut bad = Vec::new();
+                    let mut last = base;
+                    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                        let (count, sum) = count_and_sum(&ctx, "ledger").await;
+                        polls += 1;
+                        if count != 100 || (sum - base) % 10 != 0 || sum < last {
+                            bad.push((count, sum));
+                        }
+                        last = sum;
+                    }
+                    (polls, bad)
+                })
+            })
+            .collect();
+        let (mut succeeded, mut cancelled, mut failed) = (0_i64, 0_u64, Vec::new());
+        for _ in 0..iterations {
+            let update = tokio::spawn({
+                let ctx = ctx.clone();
+                async move {
+                    ctx.sql("UPDATE ledger SET v = v + 1 WHERE id <= 10")
+                        .await?
+                        .collect()
+                        .await
+                }
+            });
+            if next_random(&mut random) % 3 == 0 {
+                succeeded_or_failed(update.await.expect("update task"), &mut succeeded, &mut failed);
+                continue;
+            }
+            let delay = next_random(&mut random) % 40;
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            if update.is_finished() {
+                succeeded_or_failed(update.await.expect("update task"), &mut succeeded, &mut failed);
+            } else {
+                update.abort();
+                let _ = update.await;
+                cancelled += 1;
+            }
+        }
+        // Let cancelled UPDATEs' detached work settle before the last reads.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let mut polls = 0;
+        let mut bad = Vec::new();
+        for reader in readers {
+            let (reader_polls, reader_bad) = reader.await.expect("reader task");
+            polls += reader_polls;
+            bad.extend(reader_bad);
+        }
+        let (count, sum) = count_and_sum(&ctx, "ledger").await;
+        let committed = (sum - base) / 10;
+        eprintln!(
+            "{label}: seed {seed}, {iterations} UPDATEs: {succeeded} succeeded, {cancelled} cancelled, {} failed {failed:?}; {committed} committed; {polls} reader polls, {} bad {bad:?}",
+            failed.len(),
+            bad.len()
+        );
+        assert!(bad.is_empty(), "{label}: readers saw part of an UPDATE: {bad:?} (seed {seed})");
+        assert!(failed.is_empty(), "{label}: UPDATEs failed: {failed:?} (seed {seed})");
+        assert_eq!(count, 100, "{label}: final row count (seed {seed})");
+        assert_eq!((sum - base) % 10, 0, "{label}: final sum (seed {seed})");
+        assert!(
+            committed >= succeeded && committed <= i64::try_from(iterations).expect("fits"),
+            "{label}: {committed} committed, {succeeded} succeeded (seed {seed})"
+        );
+        assert!(polls > 0 && cancelled > 0 && succeeded > 0, "{label}: the run exercised readers, cancellations and successes (seed {seed})");
+        // The log still accepts changes after the cancellations.
+        run(&ctx, "UPDATE ledger SET v = v + 1 WHERE id <= 10").await;
+        assert_eq!(count_and_sum(&ctx, "ledger").await, (100, sum + 10), "{label}: an UPDATE after the cancellations (seed {seed})");
+    }
+}
+
+fn succeeded_or_failed(
+    result: datafusion::error::Result<Vec<arrow::record_batch::RecordBatch>>,
+    succeeded: &mut i64,
+    failed: &mut Vec<String>,
+) {
+    match result {
+        Ok(_) => *succeeded += 1,
+        Err(error) => failed.push(error.to_string()),
+    }
 }

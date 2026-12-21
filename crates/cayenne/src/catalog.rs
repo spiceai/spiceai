@@ -1519,13 +1519,19 @@ impl AfterCommit {
         catalog: &dyn MetadataCatalog,
         table_id: &str,
         base: u64,
-        held: &HeldChanges,
+        held: &Arc<HeldChanges>,
     ) -> CatalogResult<bool> {
+        // Inside the scope, so the commit can check it against what the
+        // scope read.
+        let commit = HELD_CHANGES.scope(Arc::clone(held), async {
+            match held.take() {
+                Some((_, actions)) => catalog.commit_held(table_id, base, actions).await,
+                None => Ok(true),
+            }
+        });
         SCOPE_CHANGES
             .scope(Arc::clone(&self.changes), async {
-                if let Some((_, actions)) = held.take()
-                    && !catalog.commit_held(table_id, base, actions).await?
-                {
+                if held.is_stale() || !commit.await? {
                     return Ok(false);
                 }
                 catalog.commit_pending_for(table_id).await?;
@@ -1691,12 +1697,29 @@ tokio::task_local! {
 
 /// The metastore changes of a [`with_one_change_commits`] scope, which its
 /// writes hand to this instead of the dataset's log, so none of them is
-/// applied or buffered until the scope's owner hands them over together
+/// buffered or committed until the scope's owner hands them over together
 /// ([`MetadataCatalog::commit_held`]). Dropped unhanded, they never reach the
-/// log.
+/// log. The scope's own reads see them: the catalog keeps here the state with
+/// them applied ([`Self::view`]), which only the scope's tasks are served.
 #[derive(Debug, Default)]
 pub struct HeldChanges {
     held: parking_lot::Mutex<Option<(String, Vec<cayenne_metastore_actions::Action>)>>,
+    view: parking_lot::Mutex<Option<HeldView>>,
+    stale: std::sync::atomic::AtomicBool,
+}
+
+/// A catalog's state before and after the held changes apply, kept opaque so
+/// each catalog keeps its own state type.
+#[derive(Clone)]
+pub(crate) struct HeldView {
+    pub(crate) base: Arc<dyn std::any::Any + Send + Sync>,
+    pub(crate) overlay: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl std::fmt::Debug for HeldView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldView").finish_non_exhaustive()
+    }
 }
 
 impl HeldChanges {
@@ -1731,9 +1754,38 @@ impl HeldChanges {
         }
     }
 
-    /// Take the held change: its dataset and its actions, oldest first.
+    /// The actions held for `dataset`, oldest first, or `None` when the scope
+    /// holds no change to it.
+    pub(crate) fn actions_for(&self, dataset: &str) -> Option<Vec<cayenne_metastore_actions::Action>> {
+        self.held
+            .lock()
+            .as_ref()
+            .filter(|(held_dataset, _)| held_dataset == dataset)
+            .map(|(_, actions)| actions.clone())
+    }
+
+    /// Take the held change: its dataset and its actions, oldest first. The
+    /// view the scope read stays, for its commit to check.
     pub(crate) fn take(&self) -> Option<(String, Vec<cayenne_metastore_actions::Action>)> {
         self.held.lock().take()
+    }
+
+    pub(crate) fn view(&self) -> Option<HeldView> {
+        self.view.lock().clone()
+    }
+
+    pub(crate) fn set_view(&self, view: Option<HeldView>) {
+        *self.view.lock() = view;
+    }
+
+    /// The held change no longer applies to the catalog's state, so it
+    /// cannot commit: the owner reports a write conflict.
+    pub(crate) fn mark_stale(&self) {
+        self.stale.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn is_stale(&self) -> bool {
+        self.stale.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -1748,9 +1800,7 @@ pub(crate) fn held_changes() -> Option<Arc<HeldChanges>> {
 /// being applied and buffered as they are made. The owner hands them over as
 /// one change with [`AfterCommit::commit_held`], so no other writer's flush
 /// can commit part of them, and dropping the scope's result unhanded drops
-/// them without anything reaching the log. A later write of `work` therefore
-/// reads the catalog without the earlier writes' changes: use it only where
-/// each write's catalog reads do not depend on another's change.
+/// them without anything reaching the log. The scope's own reads see them.
 pub async fn with_one_change_commits<F: std::future::Future>(
     work: F,
 ) -> (F::Output, AfterCommit, Arc<HeldChanges>) {
