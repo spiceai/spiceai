@@ -1,0 +1,73 @@
+name: schema-zone-gained
+duration: 4s
+description: >
+  A PostgreSQL column changed from timestamp to timestamptz is a schema
+  change, though DataFusion takes the two types as the same. The database's
+  sessions default to Asia/Seoul, so the change reads each stored wall-clock
+  time as a time in Seoul. Under `on_schema_change: block`, a full-refresh
+  Cayenne acceleration registered again after the change keeps serving the
+  wall-clock times it stored, NULL among them, through
+  a refresh, and names the column's change, rather than store each instant
+  as its wall-clock time in UTC. The oracle is psql, reading the new column
+  as its wall-clock time in Seoul.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  cayenne-file: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: schema-zone-gained
+  datasets:
+    - from: postgres:public.t
+      name: t
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        DO $$ BEGIN
+          EXECUTE format('ALTER DATABASE %I SET timezone TO %L', current_database(), 'Asia/Seoul');
+        END $$;
+  # Each statement is a session of its own, so this one has the new default.
+  - source-exec:
+      src: |
+        DO $$ BEGIN
+          IF current_setting('TimeZone') <> 'Asia/Seoul' THEN
+            RAISE EXCEPTION 'sessions default to %, not Asia/Seoul', current_setting('TimeZone');
+          END IF;
+        END $$;
+        CREATE TABLE t (id int PRIMARY KEY, ts timestamp);
+        INSERT INTO t VALUES
+          (1, '2026-01-01 09:00:00'),
+          (2, '2026-01-01 00:30:00'),
+          (3, '2026-12-31 23:59:59.999999'),
+          (4, NULL);
+  - start: {}
+  - query: SELECT id, ts FROM t
+    eventually: 30s
+
+  - source-exec:
+      src: |
+        ALTER TABLE t ALTER COLUMN ts TYPE timestamptz;
+        DO $$ BEGIN
+          IF (SELECT ts FROM t WHERE id = 1) <> TIMESTAMPTZ '2026-01-01 00:00:00+00' THEN
+            RAISE EXCEPTION 'the change did not read 09:00 as Seoul time';
+          END IF;
+        END $$;
+  - restart: {}
+  - refresh: { dataset: t, wait: false }
+  - query: SELECT id, ts FROM t
+    oracle-sql: SELECT id, ts AT TIME ZONE 'Asia/Seoul' AS ts FROM t
+    consistently: 10s
+  - query: SELECT arrow_typeof(ts) AS ty FROM t WHERE id = 1
+    expect: { rows: [['Timestamp(µs)']] }
+  - assert-log:
+      contains: ['The type of `ts` changed from `Timestamp\(µs\)` to `Timestamp\(ns, "UTC"\)`']
