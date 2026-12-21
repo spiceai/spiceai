@@ -36,7 +36,7 @@ pub(crate) fn write_varint(out: &mut Vec<u8>, mut value: u64) {
 
 /// Bits needed for `max`; zero when `max` is zero.
 fn bit_width(max: u64) -> u8 {
-    u8::try_from(u64::BITS - max.leading_zeros()).unwrap_or(64)
+    u8::try_from(max.bit_width()).unwrap_or(64)
 }
 
 /// Pack exactly `POSTING_BLOCK` values of `bits` bits each, least significant bit first.
@@ -364,6 +364,6 @@ mod tests {
         let (docs, positions) = listing(3);
         let encoded = encode_listing(&docs, &positions);
         assert!(decode_listing(&encoded.rows, 6).is_err());
-        assert!(decode_listing(&encoded.rows, 7).is_ok());
+        decode_listing(&encoded.rows, 7).expect("rows that end inside the file decode");
     }
 }

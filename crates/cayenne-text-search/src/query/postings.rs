@@ -150,20 +150,17 @@ impl FilePostings<'_> {
                 .context(InvalidSnapshotSnafu {
                     reason: "missing candidate posting",
                 })?;
-            match &listing.eager_positions {
-                Some((start, bytes)) => {
-                    let slice = usize::try_from(range.start - start)
-                        .ok()
-                        .zip(usize::try_from(range.end - start).ok())
-                        .and_then(|(from, to)| bytes.get(from..to))
-                        .context(OverflowSnafu)?;
-                    sources.push(bytes.slice_ref(slice));
-                }
-                None => {
-                    // Filled in from `ranges` below, in the same order.
-                    sources.push(Bytes::new());
-                    ranges.push(range);
-                }
+            if let Some((start, bytes)) = &listing.eager_positions {
+                let slice = usize::try_from(range.start - start)
+                    .ok()
+                    .zip(usize::try_from(range.end - start).ok())
+                    .and_then(|(from, to)| bytes.get(from..to))
+                    .context(OverflowSnafu)?;
+                sources.push(bytes.slice_ref(slice));
+            } else {
+                // Filled in from `ranges` below, in the same order.
+                sources.push(Bytes::new());
+                ranges.push(range);
             }
         }
         let mut fetched = read_ranges(store, path, &ranges).await?.into_iter();
