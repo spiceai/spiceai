@@ -612,7 +612,7 @@ mod tests {
                 index_key: key.clone(),
                 run_name: run_name.clone(),
                 row_count: 1,
-                size_bytes: 72,
+                size_bytes: u64::try_from(run.bytes.len()).expect("a run's length fits in u64"),
             }
         );
         assert_eq!(
