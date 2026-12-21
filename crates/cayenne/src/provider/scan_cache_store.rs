@@ -94,11 +94,6 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
         Some(entry.value.clone())
     }
 
-    /// The value under `key`, leaving how recently it was used as it is.
-    pub(crate) fn peek(&self, key: &K) -> Option<&V> {
-        self.entries.get(key).map(|entry| &entry.value)
-    }
-
     /// Keeps `value`, which costs `bytes`, under `key`, evicting the least
     /// recently used entries to make room. Returns whether it was kept: an
     /// entry larger than the whole budget is not.

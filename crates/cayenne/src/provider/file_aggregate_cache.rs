@@ -915,7 +915,7 @@ impl FileAggregateCache {
                                 deletions: None,
                                 shape,
                             })
-                            .cloned()
+                            .map(|(state, _)| Arc::clone(state))
                     })
                     .collect()
             };
