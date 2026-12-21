@@ -54,7 +54,7 @@ use postings::{candidate_rows, read_postings};
 use scoring::Weights;
 use top_hits::TopHits;
 
-pub use headers::RunHeaderCache;
+pub use headers::{RunFile, RunHeaderCache, RunIndex};
 pub use matching::{MatchedRow, TextSearchConfig, matches};
 
 /// One immutable run object named by the index metastore.
@@ -211,6 +211,7 @@ pub async fn search(
     snapshot: &Snapshot<'_>,
     analyzer: &mut TextAnalyzer,
     request: &SearchRequest<'_>,
+    config: &TextSearchConfig,
 ) -> Result<Vec<Hit>> {
     let Some(mut plan) = plan::plan(
         request.query,
@@ -225,7 +226,7 @@ pub async fn search(
         return Ok(Vec::new());
     }
     let total_docs = count_live_rows(snapshot)?;
-    let files = read_postings(store, headers, runs, snapshot, &mut plan).await?;
+    let files = read_postings(store, headers, runs, snapshot, &mut plan, config).await?;
     if total_docs == 0 {
         return Ok(Vec::new());
     }

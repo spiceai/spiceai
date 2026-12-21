@@ -19,7 +19,8 @@ use std::fmt::Write as _;
 use std::num::NonZeroU64;
 
 use cayenne_text_search::query::{
-    Error, FileVisibility, Hit, RunHeaderCache, RunObject, SearchRequest, Snapshot, search,
+    Error, FileVisibility, Hit, RunHeaderCache, RunObject, SearchRequest, Snapshot,
+    TextSearchConfig, matches, search,
 };
 use cayenne_text_search::{Header, IndexedFile, IndexedRow, Token, encode_run};
 use object_store::{
@@ -110,9 +111,17 @@ async fn execute(
     limit: usize,
 ) -> Vec<Hit> {
     let request = SearchRequest::new(query, "body", limit);
-    search(store, &headers(), runs, snapshot, &mut analyzer(), &request)
-        .await
-        .expect("execute query")
+    search(
+        store,
+        &headers(),
+        runs,
+        snapshot,
+        &mut analyzer(),
+        &request,
+        &TextSearchConfig::default(),
+    )
+    .await
+    .expect("execute query")
 }
 
 async fn execute_with_regexes(
@@ -124,9 +133,17 @@ async fn execute_with_regexes(
 ) -> Vec<Hit> {
     let mut request = SearchRequest::new(query, "body", limit);
     request.allow_regexes();
-    search(store, &headers(), runs, snapshot, &mut analyzer(), &request)
-        .await
-        .expect("execute query")
+    search(
+        store,
+        &headers(),
+        runs,
+        snapshot,
+        &mut analyzer(),
+        &request,
+        &TextSearchConfig::default(),
+    )
+    .await
+    .expect("execute query")
 }
 
 fn addresses(hits: &[Hit]) -> Vec<(&str, u64)> {
@@ -207,6 +224,28 @@ async fn query_matches_snapshot() {
         "\"connection retry\"^3 OR timeout",
     ] {
         let hits = execute(&store, &runs, &snapshot, query, 100).await;
+        // `matches` returns the same rows unscored, in file and row order, when the header
+        // cache is empty and when it already holds the headers.
+        let cache = headers();
+        for cached in [false, true] {
+            let request = SearchRequest::new(query, "body", usize::MAX);
+            let rows = matches(
+                &store,
+                &cache,
+                &runs,
+                &snapshot,
+                &mut analyzer(),
+                &request,
+                &TextSearchConfig::default(),
+            )
+            .await
+            .expect("match query");
+            let rows: Vec<(&str, u64)> = rows
+                .iter()
+                .map(|row| (row.file.as_str(), row.row))
+                .collect();
+            assert_eq!(rows, addresses(&hits), "{query:?}, cached header: {cached}");
+        }
         writeln!(matches_by_query, "{query:?} => {:?}", addresses(&hits))
             .expect("format matching row addresses");
     }
@@ -328,7 +367,8 @@ async fn skips_phrase_positions_for_rows_eliminated_by_required_terms() {
             &runs,
             &snapshot,
             &mut analyzer(),
-            &request
+            &request,
+            &TextSearchConfig::default()
         )
         .await,
         Err(Error::Format {
@@ -361,7 +401,8 @@ async fn missing_coverage_returns_an_error() {
             &[],
             &snapshot,
             &mut analyzer(),
-            &request
+            &request,
+            &TextSearchConfig::default()
         )
         .await,
         Err(Error::InvalidSnapshot {
@@ -392,7 +433,7 @@ async fn truncated_file_run_disagrees_with_published_size() {
     };
     let request = SearchRequest::new("red", "body", 1);
     assert!(matches!(
-        search(&store, &headers(), &[run], &snapshot, &mut analyzer(), &request).await,
+        search(&store, &headers(), &[run], &snapshot, &mut analyzer(), &request, &TextSearchConfig::default()).await,
         Err(Error::ObjectSize { path, expected, actual })
             if path == Path::from("truncated") && expected == published_size && actual == published_size - 1
     ));
@@ -424,7 +465,8 @@ async fn malformed_fetched_row_length_returns_format_error() {
             &[run],
             &snapshot,
             &mut analyzer(),
-            &request
+            &request,
+            &TextSearchConfig::default()
         )
         .await,
         Err(Error::Format {
@@ -776,7 +818,8 @@ async fn predicates_on_other_columns_are_rejected() {
                     std::slice::from_ref(&run),
                     &snapshot,
                     &mut analyzer(),
-                    &request
+                    &request,
+                    &TextSearchConfig::default()
                 )
                 .await,
                 Err(Error::Unsupported {

@@ -120,7 +120,7 @@ pub struct PreparedOverwrite {
     /// The new snapshot's manifest, for the commit to record; `None` when it is
     /// recorded already, or there is none.
     manifest: Option<Vec<SnapshotFile>>,
-    full_text_run: Option<crate::metadata::IndexRunRecord>,
+    full_text_runs: Vec<crate::metadata::IndexRunRecord>,
     lookup_runs: Vec<crate::metadata::IndexRunRecord>,
     /// The statistics record [`Self::apply_owned_txn`] committed with the flip
     /// (`Some(None)`: the commit left the table with no record), for
@@ -257,7 +257,7 @@ impl PreparedOverwrite {
                     .as_deref()
                     .map(|files| crate::catalog::SnapshotManifest {
                         files,
-                        full_text_run: self.full_text_run.as_ref(),
+                        full_text_runs: &self.full_text_runs,
                         lookup_runs: &self.lookup_runs,
                     }),
                 table_statistics.as_ref(),
@@ -765,7 +765,7 @@ impl CayenneTableProvider {
                     delete_files: Vec::new(),
                     position_deletions: HashMap::new(),
                     manifest: None,
-                    full_text_run: None,
+                    full_text_runs: Vec::new(),
                     lookup_runs: Vec::new(),
                     committed_statistics: OnceLock::new(),
                     _permit: permit,
@@ -1034,7 +1034,7 @@ impl CayenneTableProvider {
             }
         };
 
-        let full_text_run = match self
+        let full_text_runs = match self
             .stage_full_text_run(
                 &new_snapshot_id,
                 &new_snapshot_id,
@@ -1073,7 +1073,7 @@ impl CayenneTableProvider {
             delete_files,
             position_deletions,
             manifest,
-            full_text_run,
+            full_text_runs,
             lookup_runs,
             committed_statistics: OnceLock::new(),
             _permit: permit,

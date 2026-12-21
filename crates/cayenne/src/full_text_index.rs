@@ -46,11 +46,6 @@ use crate::metadata::IndexRunRecord;
 type EmitToken<'a> = dyn FnMut(&str, u64) -> Result<(), String> + 'a;
 type Analyzer = dyn Fn(&str, &mut EmitToken<'_>) -> Result<(), String> + Send + Sync;
 
-struct AnalyzedToken {
-    term: String,
-    position: u64,
-}
-
 /// Full-text indexing for one physical column, supplied by the table's caller.
 pub struct FullTextWrite {
     column: String,
@@ -118,6 +113,12 @@ pub struct NativeTextSearchConfig {
     pub output_batch_rows: NonZeroUsize,
     /// When and how a run uploads in parts.
     pub multipart: MultipartUpload,
+    /// Data-file rows per run that a publication stages. Bounds the memory one run takes to
+    /// encode, and lets the runs of a large write encode in parallel. A file is never split.
+    pub run_target_rows: NonZeroUsize,
+    /// Runs a publication encodes and uploads at the same time, at most the available
+    /// parallelism.
+    pub run_max_parallel: NonZeroUsize,
 }
 
 impl Default for NativeTextSearchConfig {
@@ -127,6 +128,8 @@ impl Default for NativeTextSearchConfig {
             hydrate_concurrency: nonzero(8),
             output_batch_rows: nonzero(8192),
             multipart: MultipartUpload::default(),
+            run_target_rows: nonzero(1_000_000),
+            run_max_parallel: nonzero(8),
         }
     }
 }
@@ -335,6 +338,13 @@ pub(crate) struct ObservedFile {
     _memory: MemoryReservation,
 }
 
+impl ObservedFile {
+    /// Physical rows captured for the file.
+    pub(crate) fn row_count(&self) -> usize {
+        self.arrays.iter().map(arrow::array::Array::len).sum()
+    }
+}
+
 pub(crate) struct WriteObserver {
     config: Arc<FullTextWrite>,
     snapshot: String,
@@ -419,82 +429,50 @@ impl vortex_datafusion::VortexWriteObserver for WriteObserver {
     }
 }
 
+/// Memory reserved per row while a run is built: its length in the builder and the output.
+const RUN_BYTES_PER_ROW: usize = 64;
+/// Memory reserved per token while a run is built: its position and listing share in the
+/// builder, the same again in the output, and the term's share of the dictionary.
+const RUN_BYTES_PER_TOKEN: usize = 48;
+
 pub(crate) fn encode_observed(
     config: &FullTextWrite,
     files: &[(String, Arc<ObservedFile>)],
     pool: &Arc<dyn MemoryPool>,
 ) -> Result<(EncodedRun, MemoryReservation), String> {
-    use cayenne_text_search::{IndexedFile, IndexedRow, Token, encode_run};
+    use cayenne_text_search::RunBuilder;
 
     let memory = MemoryConsumer::new("CayenneFullTextRun").register(pool);
-    let mut analyzed = Vec::with_capacity(files.len());
-    for (_, file) in files {
-        let mut rows = Vec::new();
+    // Tokens go straight into the builder's posting lists; no analyzed copy of the snapshot
+    // is kept.
+    let mut builder = RunBuilder::default();
+    for (name, file) in files {
+        builder
+            .start_file(name)
+            .map_err(|error| error.to_string())?;
         for array in &file.arrays {
             for row in 0..array.len() {
                 let text = string_at(array, row)?;
-                // Account for the row, borrowed codec inputs, and index output.
-                memory.try_grow(256).map_err(|error| error.to_string())?;
-                let mut tokens = Vec::new();
+                memory
+                    .try_grow(RUN_BYTES_PER_ROW)
+                    .map_err(|error| error.to_string())?;
                 if !text.is_empty() {
                     (config.analyze)(text, &mut |term, position| {
-                        // Reserve before retaining a token. Include the codec's
-                        // dictionary entry, listing, positions and output.
-                        let retained =
-                            term.len()
-                                .checked_mul(2)
-                                .and_then(|n| n.checked_add(256))
-                                .ok_or_else(|| "Full-text run allocation overflow".to_owned())?;
                         memory
-                            .try_grow(retained)
+                            .try_grow(RUN_BYTES_PER_TOKEN.saturating_add(term.len()))
                             .map_err(|error| error.to_string())?;
-                        tokens.push(AnalyzedToken {
-                            term: term.to_owned(),
-                            position,
-                        });
-                        Ok(())
+                        builder
+                            .add_token(term, position)
+                            .map_err(|error| error.to_string())
                     })?;
                 }
-                rows.push((text.len() as u64, tokens));
+                builder
+                    .end_row(text.len() as u64)
+                    .map_err(|error| error.to_string())?;
             }
         }
-        analyzed.push(rows);
     }
-    let tokens: Vec<_> = analyzed
-        .iter()
-        .map(|rows| {
-            rows.iter()
-                .map(|(_, terms)| {
-                    terms
-                        .iter()
-                        .map(|token| Token {
-                            term: &token.term,
-                            position: token.position,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let rows: Vec<_> = analyzed
-        .iter()
-        .zip(&tokens)
-        .map(|(rows, tokens)| {
-            rows.iter()
-                .zip(tokens)
-                .map(|((byte_len, _), tokens)| IndexedRow {
-                    byte_len: *byte_len,
-                    tokens,
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let inputs: Vec<_> = files
-        .iter()
-        .zip(&rows)
-        .map(|((name, _), rows)| IndexedFile { name, rows })
-        .collect();
-    let run = encode_run(&inputs).map_err(|error| error.to_string())?;
+    let run = builder.finish().map_err(|error| error.to_string())?;
     Ok((run, memory))
 }
 

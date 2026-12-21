@@ -23,10 +23,10 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, AsArray, Float64Array, RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Field, Fields, Int64Type, Schema, SchemaRef};
 use async_trait::async_trait;
+use cayenne_text_search::object_path;
 use cayenne_text_search::query::{
     FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, matches, search,
 };
-use cayenne_text_search::{Header, object_path};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::datasource::TableType;
 use datafusion::datasource::memory::MemorySourceConfig;
@@ -275,6 +275,7 @@ impl NativeTextQuery {
         &self,
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
+        filters: &[Expr],
     ) -> Result<Vec<RecordBatch>> {
         let table = &self.table;
         let catalog = table
@@ -319,6 +320,7 @@ impl NativeTextQuery {
             LocalTextQuery::Search { .. } => {
                 let total_field_bytes =
                     live_field_bytes(store.as_ref(), run_headers, &runs, &visibility).await?;
+                let request = self.query.request(&self.text, &self.column);
                 search(
                     store.as_ref(),
                     run_headers,
@@ -328,7 +330,8 @@ impl NativeTextQuery {
                         total_field_bytes,
                     },
                     &mut demo_analyzer(),
-                    &self.query.request(&self.text, &self.column),
+                    &request,
+                    &self.config.text_search,
                 )
                 .await
                 .map_err(external)?
@@ -366,9 +369,101 @@ impl NativeTextQuery {
             hits = hits.len(),
             "Executed native Cayenne full-text search"
         );
+        let hits = match self.query {
+            // Unordered and unscored: rows that fail a filter can go before any other column is
+            // read. DataFusion applies the filters again above this scan.
+            LocalTextQuery::Match => self.filter_hits(state, store, &live, hits, filters).await?,
+            LocalTextQuery::Search { .. } => hits,
+        };
         let batches = self.hydrate(store, &live, &hits, projection).await?;
         drop(view);
         Ok(batches)
+    }
+
+    /// The hits whose rows pass `filters`, evaluated on only the columns the filters name,
+    /// read for the hit rows. Keeps every hit when the filters cannot be evaluated here.
+    async fn filter_hits(
+        &self,
+        state: &dyn Session,
+        store: &Arc<dyn ObjectStore>,
+        live: &BTreeMap<String, LiveFile>,
+        hits: Vec<(String, u64, Option<f32>)>,
+        filters: &[Expr],
+    ) -> Result<Vec<(String, u64, Option<f32>)>> {
+        let Some(predicate) = datafusion::logical_expr::utils::conjunction(filters.iter().cloned())
+        else {
+            return Ok(hits);
+        };
+        if hits.is_empty() {
+            return Ok(hits);
+        }
+        let table_schema = self.table.table_schema();
+        let mut fields = Vec::new();
+        for column in predicate.column_refs() {
+            match table_schema.field_with_name(&column.name) {
+                Ok(field) => fields.push(Arc::new(field.clone())),
+                Err(_) => return Ok(hits),
+            }
+        }
+        fields.sort_by(|a, b| a.name().cmp(b.name()));
+        fields.dedup_by(|a, b| a.name() == b.name());
+        let fields = Fields::from(fields);
+        let filter_schema = Arc::new(Schema::new(fields.clone()));
+        let Ok(df_schema) = datafusion::common::DFSchema::try_from(filter_schema.as_ref().clone())
+        else {
+            return Ok(hits);
+        };
+        let Ok(physical) = state.create_physical_expr(predicate, &df_schema) else {
+            return Ok(hits);
+        };
+
+        // Hits are in file and row order: one read per file, of the filter columns only.
+        let mut groups: Vec<(String, Vec<u64>)> = Vec::new();
+        for (file, row, _) in &hits {
+            match groups.last_mut() {
+                Some((name, rows)) if name == file => rows.push(*row),
+                _ => groups.push((file.clone(), vec![*row])),
+            }
+        }
+        let mut reads = Vec::with_capacity(groups.len());
+        for (name, rows) in groups {
+            let location = live
+                .get(&name)
+                .ok_or_else(|| invalid("Native text hit names a file the scan does not read"))?
+                .location
+                .clone();
+            reads.push((name, location, rows));
+        }
+        let kept: Vec<Vec<(String, u64, Option<f32>)>> = futures::stream::iter(reads)
+            .map(|(name, location, rows)| {
+                let table = Arc::clone(&self.table);
+                let store = Arc::clone(store);
+                let fields = fields.clone();
+                let schema = Arc::clone(&filter_schema);
+                let physical = Arc::clone(&physical);
+                async move {
+                    let batches = read_file_rows(&table, &store, &location, &fields, &rows).await?;
+                    let batch = arrow::compute::concat_batches(&schema, &batches)?;
+                    if batch.num_rows() != rows.len() {
+                        return Err(invalid("Native text hit points outside its Vortex file"));
+                    }
+                    let mask = physical.evaluate(&batch)?.into_array(batch.num_rows())?;
+                    let mask = mask
+                        .as_boolean_opt()
+                        .ok_or_else(|| invalid("Native text filter is not a boolean"))?;
+                    Ok::<_, DataFusionError>(
+                        rows.into_iter()
+                            .zip(mask.iter())
+                            .filter(|(_, keep)| keep.unwrap_or(false))
+                            .map(|(row, _)| (name.clone(), row, None))
+                            .collect(),
+                    )
+                }
+            })
+            .buffered(self.config.hydrate_concurrency.get())
+            .try_collect()
+            .await?;
+        Ok(kept.into_iter().flatten().collect())
     }
 
     /// The output rows for `hits`, in `hits` order, with `projection` of [`Self::schema`].
@@ -625,7 +720,7 @@ impl TableProvider for NativeTextQuery {
         &self,
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
-        _filters: &[Expr],
+        filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let projected = match projection {
@@ -633,7 +728,7 @@ impl TableProvider for NativeTextQuery {
             None => self.schema(),
         };
         Ok(MemorySourceConfig::try_new_exec(
-            &[self.batches(state, projection).await?],
+            &[self.batches(state, projection, filters).await?],
             projected,
             None,
         )?)
@@ -651,13 +746,12 @@ async fn live_field_bytes(
     let mut counted = std::collections::HashSet::new();
     let mut sum = 0_u64;
     for run in runs {
-        let bytes = headers.read(store, run).await.map_err(external)?;
-        let header = Header::decode(&bytes, run.size_bytes).map_err(external)?;
-        for file in header.files {
-            let Some(live) = files.get(file.name) else {
+        let header = headers.read(store, run).await.map_err(external)?;
+        for file in header.files() {
+            let Some(live) = files.get(&*file.name) else {
                 continue;
             };
-            if !counted.insert(file.name.to_owned()) {
+            if !counted.insert(file.name.to_string()) {
                 continue;
             }
             if file.row_count != live.row_count {
@@ -666,7 +760,7 @@ async fn live_field_bytes(
                 ));
             }
             let lengths = store
-                .get_range(&run.path, file.row_lengths)
+                .get_range(&run.path, file.row_lengths.clone())
                 .await
                 .map_err(external)?;
             for (row, word) in (0_u64..).zip(lengths.as_chunks::<8>().0) {
