@@ -571,7 +571,7 @@ mod tests {
             self.counts
                 .list_prefixes
                 .lock()
-                .push(prefix.map(ToString::to_string).unwrap_or_default());
+                .push(prefix.map_or_default(ToString::to_string));
         }
     }
 
