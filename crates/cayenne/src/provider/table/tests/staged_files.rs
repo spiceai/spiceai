@@ -6452,6 +6452,97 @@ async fn a_scan_between_a_rounds_commit_and_its_publish_keeps_order_by_correct()
     );
 }
 
+/// A compaction committed in place is accepted before its publish, and a scan
+/// that lists the snapshot from the catalog's manifest in between reads the file
+/// it wrote in place of the two it merged. The table's files were one sorted
+/// run, and the pass merged the first and third, so its file overlaps the second:
+/// the claim that the snapshot is one sorted run is gone before the commit, so
+/// that scan sorts and returns its ids in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_between_a_compaction_in_place_and_its_publish_keeps_order_by_correct() {
+    const NAME: &str = "in_place_sorted_window";
+    let ctx = SessionContext::new();
+    let fixture = Fixture::with_config(
+        NAME,
+        &ctx,
+        VortexConfig {
+            sort_columns: vec!["id".to_string()],
+            sort_columns_origin: crate::metadata::SortColumnsOrigin::Inferred,
+            inline_max_buffer_bytes: 0,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    let provider = &fixture.provider;
+    for ids in [[10, 20], [30, 40], [50, 60], [70, 80]] {
+        let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+        insert_batch(provider, id_value_batch(schema(), &ids, &values)).await;
+    }
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    let snapshot = provider.get_current_snapshot_id();
+    let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    // Named by UUIDv7, so in the order they were written.
+    let mut files = provider
+        .list_snapshot_files_with_sizes(&snapshot)
+        .await
+        .expect("list the snapshot's files");
+    files.sort();
+    assert_eq!(files.len(), 4, "precondition: one file per write");
+    // The files are disjoint ascending runs, which is what a sorted rewrite
+    // claims of its snapshot.
+    provider
+        .current_sorted_snapshot
+        .store(Arc::new(Some(snapshot.clone())));
+    assert_eq!(
+        ordered_ids_on_a_cold_listing(provider, NAME).await,
+        vec![10, 20, 30, 40, 50, 60, 70, 80],
+        "precondition: the sorted table reads in order"
+    );
+    let candidate = crate::provider::compaction::CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: vec![files[0].0.as_str(), files[2].0.as_str()],
+        total_bytes: files[0].1 + files[2].1,
+    };
+
+    let scanner = provider.clone_for_write();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    *provider.test_in_place_committed_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = seen_tx.send(ordered_ids_on_a_cold_listing(&scanner, NAME).await);
+        })
+    }));
+    let committed = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        provider.rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &files,
+            &snapshot,
+            generation,
+        ),
+    )
+    .await
+    .expect("the pass commits within a minute while a scan reads in its window")
+    .expect("the pass runs");
+    let ids = tokio::time::timeout(std::time::Duration::from_secs(60), seen_rx)
+        .await
+        .expect("the pass reached its publish within a minute")
+        .expect("the hook scanned between the commit and the publish");
+    let expected = vec![10, 20, 30, 40, 50, 60, 70, 80];
+    assert_eq!(
+        (
+            committed,
+            provider.get_current_snapshot_id() == snapshot,
+            ids,
+            ordered_ids_on_a_cold_listing(provider, NAME).await,
+        ),
+        (true, true, expected.clone(), expected),
+        "(committed in place, the scan in the window, the ordered read after the publish)"
+    );
+}
+
 /// A round's commit is accepted before its publish, and a scan that lists the
 /// snapshot then reads the round's rows. The table maintains `COUNT(*)`, which
 /// a query is answered from only while the registry is current at the scan's

@@ -4017,6 +4017,12 @@ pub struct CayenneTableProvider {
     /// never read. Consumed on first fire.
     #[cfg(test)]
     test_pre_rewrite_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after a compaction committed in place has its
+    /// commit's outcome and before it publishes the change under the listing
+    /// fence, with writers held, so a test can scan in between. Consumed on
+    /// first fire.
+    #[cfg(test)]
+    test_in_place_committed_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after the open-time sketch of unsketched files
     /// has read them and before it records their statistics, so a test can
     /// land an overwrite in between. Consumed on first fire.
@@ -6938,6 +6944,19 @@ impl MemTierCheckpointGuards {
             write,
         }
     }
+}
+
+/// What a subset pass hands its in-place commit
+/// ([`CayenneTableProvider::commit_subset_rewrite_in_place`]).
+struct SubsetInPlace<'a> {
+    pass_start: Instant,
+    candidate: &'a CompactionCandidate<&'a str>,
+    files: &'a [(String, u64)],
+    source_snapshot_id: &'a str,
+    new_snapshot_id: &'a str,
+    picked_names: &'a HashSet<&'a str>,
+    applied_lengths: &'a HashMap<&'a str, u64>,
+    rows_deleted_by_filters: u64,
 }
 
 /// The `write_lock` and `visibility_lock` guards a position-delete full rewrite
@@ -18003,6 +18022,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_in_place_committed_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_pre_unsketched_persist_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_rewrite_survivors_read_hook: Arc::new(ParkingMutex::new(None)),
@@ -21188,6 +21209,8 @@ impl CayenneTableProvider {
             ),
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::clone(&self.test_pre_rewrite_commit_hook),
+            #[cfg(test)]
+            test_in_place_committed_hook: Arc::clone(&self.test_in_place_committed_hook),
             #[cfg(test)]
             test_pre_unsketched_persist_hook: Arc::clone(&self.test_pre_unsketched_persist_hook),
             #[cfg(test)]
@@ -32186,6 +32209,25 @@ impl CayenneTableProvider {
         #[cfg(test)]
         self.run_test_pre_rewrite_commit_hook().await;
 
+        // A table in the object-native location with no primary key replaces the
+        // picked files in the current snapshot in place: the commit names only the
+        // files it merged and the files it wrote, so it neither restates the files
+        // it leaves nor carries the ones appended during the encode.
+        if flat && append_only {
+            return self
+                .commit_subset_rewrite_in_place(SubsetInPlace {
+                    pass_start,
+                    candidate,
+                    files,
+                    source_snapshot_id,
+                    new_snapshot_id: &new_snapshot_id,
+                    picked_names: &picked_names,
+                    applied_lengths: &applied_lengths,
+                    rows_deleted_by_filters,
+                })
+                .await;
+        }
+
         // 4. Atomic publish: generation fence + pointer flip. Key tombstones
         //    stay — unpicked files may still need merge-on-read. The picked
         //    files' position deletes are retired with the flip; the rest stay
@@ -32398,60 +32440,17 @@ impl CayenneTableProvider {
                     );
                     self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                         .await;
-                    let Some(PositionRewriteGuards {
-                        _write: write,
-                        _visibility: visibility,
-                    }) = writer_guards
-                    else {
+                    let Some(guards) = writer_guards else {
                         return Ok(false);
                     };
-                    drop(visibility);
-                    self.wait_for_sealed_publishes().await;
-                    let _visibility = self.visibility_lock_arc().lock_owned().await;
-                    if self.inline_changes_unpublished_by_others()
-                        || self.refuses_work_until_reload()
-                    {
-                        return Ok(false);
-                    }
-                    let positions_now = self.pk_deletion_strategy.position_cache().load_full();
-                    let held_now: HashMap<&str, u64> = positions_now
-                        .iter()
-                        .map(|(location, vector)| (file_name_of(location), vector.len()))
-                        .collect();
-                    if split_subset_delete_rows(
-                        rows_listed,
-                        &picked_names,
-                        &held_now,
-                        &carried_names,
-                        &held_now,
-                        None,
-                    )
-                    .is_ok()
-                    {
-                        return Ok(false);
-                    }
-                    // Until the reload lands, a delete would write a file's vector from
-                    // memory and replace the committed one, which would bring back rows
-                    // the catalog records as deleted. A reload that fails, or a pass
-                    // dropped during it, leaves the table refusing work until it is
-                    // reloaded.
-                    let fence = RefuseWorkUnlessReloaded(Some(self));
-                    self.refresh_deletion_cache()
-                        .await
-                        .map_err(|source| Error::Catalog { source })?;
-                    fence.reloaded();
-                    // Scans recapture their view, so they apply the reloaded deletes.
-                    self.mark_maintained_aggregates_stale();
-                    self.clear_scan_file_statistics_cache();
-                    self.notify_scan_input_change();
-                    drop(write);
-                    return Err(Error::Internal {
-                        table: self.table_metadata.table_name.clone(),
-                        message: "This table's deletes in memory differed from its catalog, so \
-                                  queries could return rows its catalog records as deleted; \
-                                  compaction reloaded them from the catalog"
-                            .to_string(),
-                    });
+                    return self
+                        .reload_deletes_unless_sealed(
+                            guards,
+                            rows_listed,
+                            &picked_names,
+                            &carried_names,
+                        )
+                        .await;
                 }
             }
         } else {
@@ -32701,6 +32700,455 @@ impl CayenneTableProvider {
             "Completed subset current-snapshot small-file rewrite"
         );
         Ok(true)
+    }
+
+    /// Commits a subset pass of a table in the object-native location with no
+    /// primary key in place ([`Self::rewrite_current_snapshot_small_file_subset`]):
+    /// one `ReplaceFiles` record retires the picked files and the position
+    /// deletes the scan applied to them, and adds the files the pass wrote, in
+    /// the current snapshot. The files the pass left, and those appended during
+    /// its encode, stay where they are and are not named, so the commit's record
+    /// and the checkpoint pages it changes are sized by the pass, not the table.
+    ///
+    /// Holds writers through the commit, as the snapshot commit does: a delete
+    /// planned against a picked file while the commit was in flight would be
+    /// refused as lost, and the delete path does not plan again on that error.
+    /// `Ok(false)` when the pass lost to a concurrent change: its outputs are
+    /// deleted and the next pass picks again.
+    async fn commit_subset_rewrite_in_place(&self, pass: SubsetInPlace<'_>) -> Result<bool> {
+        let SubsetInPlace {
+            pass_start,
+            candidate,
+            files,
+            source_snapshot_id,
+            new_snapshot_id,
+            picked_names,
+            applied_lengths,
+            rows_deleted_by_filters,
+        } = pass;
+        let table = self.table_metadata.table_name.as_str();
+        let picked: Vec<String> = candidate.paths.iter().map(|path| (*path).to_string()).collect();
+
+        // The outputs' manifest rows and lookup runs, before writers are held. The
+        // outputs take the sequence range the picked files span, which a range
+        // covering the whole snapshot contains.
+        let source_rows = match self.snapshot_rows_by_name(source_snapshot_id).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                return Err(error);
+            }
+        };
+        let Some((min_sequence, max_sequence)) = picked
+            .iter()
+            .map(|name| {
+                source_rows
+                    .get(name)
+                    .map(|row| (row.min_sequence, row.max_sequence))
+            })
+            .try_fold((i64::MAX, i64::MIN), |(min, max), range| {
+                range.map(|(lo, hi)| (min.min(lo), max.max(hi)))
+            })
+        else {
+            tracing::debug!(
+                target: "cayenne::compaction",
+                table,
+                "Aborting subset small-file rewrite: the snapshot no longer names a file it merged"
+            );
+            self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+            return Ok(false);
+        };
+        drop(source_rows);
+        let (written, outputs) = match self
+            .prepare_rewrite_manifest(
+                new_snapshot_id,
+                ManifestSequenceTag::Uniform {
+                    min: min_sequence,
+                    max: max_sequence,
+                },
+                Vec::new(),
+            )
+            .await
+        {
+            Ok((written, Some(outputs))) => (written, outputs),
+            Ok((_, None)) => {
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                return Err(Error::Internal {
+                    table: self.table_metadata.table_name.clone(),
+                    message: "a compaction committed in place found no manifest rows for the \
+                              files it wrote"
+                        .to_string(),
+                });
+            }
+            Err(source) => {
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                return Err(Error::Catalog { source });
+            }
+        };
+        let lookup_runs = self.stage_rewrite_lookup_runs(new_snapshot_id).await?;
+        // The record names each output as the current snapshot's file.
+        let outputs: Vec<SnapshotFile> = outputs
+            .into_iter()
+            .map(|mut row| {
+                source_snapshot_id.clone_into(&mut row.snapshot_id);
+                row
+            })
+            .collect();
+
+        // Writers held: `write_lock`, which a write holds for its whole change,
+        // then `visibility_lock`, in the order writers take them.
+        let write = self.write_lock_arc().lock_owned().await;
+        let visibility = self.visibility_lock_arc().lock_owned().await;
+        let lost = |reason: &str| {
+            tracing::debug!(
+                target: "cayenne::compaction",
+                table,
+                reason,
+                "Aborting subset small-file rewrite committed in place"
+            );
+        };
+        if self.get_current_snapshot_id() != source_snapshot_id {
+            lost("a replacement of the snapshot landed during the encode");
+            drop((visibility, write));
+            self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+            return Ok(false);
+        }
+        // The catalog may hold a commit this pass did not read: the table
+        // reloads from its catalog before it compacts again.
+        if self.publication_outcome_unknown.load(Ordering::Acquire)
+            || self.refuses_work_until_reload()
+        {
+            lost("an earlier commit's outcome is unknown");
+            drop((visibility, write));
+            self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+            return Ok(false);
+        }
+        // The picked files' vectors must be the ones the scan applied.
+        let positions_now = self.pk_deletion_strategy.position_cache().load_full();
+        let picked_now = picked_position_delete_lengths(&positions_now, picked_names);
+        if picked_now != *applied_lengths {
+            *self.subset_delete_collisions.lock() = picked_now
+                .into_iter()
+                .filter(|(name, length)| applied_lengths.get(*name) != Some(length))
+                .map(|(name, _)| name.to_owned())
+                .collect();
+            lost("a delete of a file it picked landed during the encode");
+            drop((visibility, write));
+            self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+            return Ok(false);
+        }
+        let listed_now = match self.list_snapshot_files_with_sizes(source_snapshot_id).await {
+            Ok(listed) => listed,
+            Err(error) => {
+                drop((visibility, write));
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                return Err(error);
+            }
+        };
+        let present: HashSet<&str> = listed_now.iter().map(|(path, _)| path.as_str()).collect();
+        if picked.iter().any(|name| !present.contains(name.as_str())) {
+            lost("a file it merged was removed during the encode");
+            drop((visibility, write));
+            self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+            return Ok(false);
+        }
+        // The catalog's delete rows of the picked files, which the record retires:
+        // each must be a vector the scan applied.
+        let rows = match self
+            .catalog
+            .get_table_delete_files(&self.table_metadata.table_id)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(source) => {
+                drop((visibility, write));
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                return Err(Error::Catalog { source });
+            }
+        };
+        let rows_listed = rows.clone();
+        let no_carried = HashSet::new();
+        let retired = match split_subset_delete_rows(
+            rows,
+            picked_names,
+            applied_lengths,
+            &no_carried,
+            &HashMap::new(),
+            None,
+        ) {
+            Ok(split) => split.retired,
+            Err(_) => {
+                lost("the catalog holds a delete of a file it picked that it did not read");
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                return self
+                    .reload_deletes_unless_sealed(
+                        PositionRewriteGuards {
+                            _write: write,
+                            _visibility: visibility,
+                        },
+                        rows_listed,
+                        picked_names,
+                        &no_carried,
+                    )
+                    .await;
+            }
+        };
+        let retired_ids: Vec<String> = retired
+            .iter()
+            .map(|row| row.delete_file_id.clone())
+            .collect();
+
+        // Before the record is buffered: once buffered, any commit of the log may
+        // carry it, and a scan may then list the outputs.
+        self.withdraw_file_set_claims_before_files_added();
+        let outcome = CommitOutcomeGuard::arm(self);
+        let receipts = crate::catalog::CommitReceipts::default();
+        let buffered = receipts
+            .within(crate::catalog::with_deferred_commits(
+                self.catalog.commit_replace_files(
+                    &self.table_metadata.table_id,
+                    source_snapshot_id,
+                    &picked,
+                    &retired_ids,
+                    crate::catalog::SnapshotManifest {
+                        files: &outputs,
+                        full_text_run: None,
+                        lookup_runs: &lookup_runs,
+                    },
+                ),
+            ))
+            .await;
+        let committed = match buffered {
+            Ok(()) => {
+                receipts
+                    .within(self.catalog.commit_pending_for(&self.table_metadata.table_id))
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        #[cfg(test)]
+        self.run_test_in_place_committed_hook().await;
+        if let Err(error) = committed {
+            let landed = match &error {
+                CatalogError::ChangeOvertaken { .. } => false,
+                _ => match self
+                    .replace_in_place_landed(source_snapshot_id, &picked, &outputs, &error)
+                    .await
+                {
+                    Ok(landed) => landed,
+                    Err(unresolved) => {
+                        // The table refuses work until it reloads, which reads
+                        // whether the head names the outputs; they stay in the
+                        // store either way.
+                        self.uncommitted_files.forget(new_snapshot_id);
+                        outcome.disarm();
+                        return Err(unresolved);
+                    }
+                },
+            };
+            if !landed {
+                outcome.disarm();
+                drop((visibility, write));
+                if let CatalogError::ChangeOvertaken { guard, .. } = &error {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table,
+                        guard = guard.as_str(),
+                        "Aborting subset small-file rewrite committed in place: a concurrent \
+                         change took one of its inputs"
+                    );
+                    self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                    return Ok(false);
+                }
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id).await;
+                return Err(Error::Catalog { source: error });
+            }
+        }
+
+        // Accepted: from here scans list the outputs in place of the inputs.
+        {
+            let _fence = self.listing_fence.write().await;
+            self.uncommitted_files.forget(new_snapshot_id);
+            self.invalidate_scan_views_before_file_removal();
+            // A removal evicts the cached listing rather than adding to it.
+            drop(self.last_moved_snapshot_files.lock().take());
+            // Also leaves the sorted-run claim withdrawn: the outputs overlap the
+            // files the pass left.
+            self.publish_current_snapshot_files_changed_under_held_fence();
+            outcome.disarm();
+            self.retire_position_deletes(picked_names, None);
+            self.reclaim_yield_inputs
+                .record_rows_removed_before_reclaim(rows_deleted_by_filters);
+            // The compaction-eligible files the pass left, and those appended during
+            // its encode, stay on the trigger counter, so a remaining backlog still
+            // triggers a pass; the files it wrote owe none.
+            let tiers = self.context.compaction_picker_config().tiers;
+            let eligible = |size: u64| super::compaction::Tier::classify(size, &tiers).is_some();
+            let picked_set: HashSet<&str> = picked.iter().map(String::as_str).collect();
+            let unmerged = listed_now
+                .iter()
+                .filter(|(path, size)| !picked_set.contains(path.as_str()) && eligible(*size))
+                .count();
+            self.new_files_since_last_compaction
+                .store(unmerged, Ordering::Release);
+            let outputs_eligible = written.iter().filter(|(_, size)| eligible(*size)).count();
+            self.small_files_owing_no_pass
+                .store(outputs_eligible, Ordering::Release);
+        }
+        drop((visibility, write));
+        if !retired.is_empty() {
+            self.refresh_deletion_memory_accounting();
+            self.remove_dropped_deletion_vector_files(retired);
+        }
+        // While a backlog remains, run the next pass now, but only after a pass
+        // that merged its picked files into fewer.
+        if written.len() < candidate.paths.len() {
+            self.subset_pass_shrank.store(true, Ordering::Release);
+            self.schedule_post_write_compaction();
+        }
+        self.schedule_old_snapshot_cleanup();
+
+        telemetry::cayenne::track_compaction_duration(
+            pass_start.elapsed(),
+            &[
+                telemetry::KeyValue::new("table", self.table_metadata.table_name.clone()),
+                telemetry::KeyValue::new("kind", "subset_current"),
+                telemetry::KeyValue::new("result", "completed"),
+            ],
+        );
+        tracing::info!(
+            target: "cayenne::compaction",
+            table,
+            picked_files = candidate.paths.len(),
+            picked_bytes = candidate.total_bytes,
+            unpicked_files = files.len().saturating_sub(candidate.paths.len()),
+            duration_ms = pass_start.elapsed().as_millis(),
+            "Completed subset current-snapshot small-file rewrite"
+        );
+        Ok(true)
+    }
+
+    /// Whether a compaction committed in place, whose commit failed with
+    /// `error`, landed, read back once the log has recovered from the failure:
+    /// the recovery takes the log over at a new generation, so no copy of the
+    /// record still in flight lands after the read. It landed when the current
+    /// snapshot names every output, and did not when it still names every
+    /// input. Anything else, such as a later replace by another writer that
+    /// retired the outputs, is an error that leaves the table reloading from its
+    /// catalog.
+    async fn replace_in_place_landed(
+        &self,
+        snapshot_id: &str,
+        inputs: &[String],
+        outputs: &[SnapshotFile],
+        error: &CatalogError,
+    ) -> Result<bool> {
+        let table = self.table_metadata.table_name.as_str();
+        let unresolved = |read_error: &CatalogError| {
+            self.mark_publication_outcome_unknown();
+            unresolved_commit_error(table.to_string(), "a compaction", error, read_error, true)
+        };
+        let named: HashSet<String> = match super::append_commit::once_readable(|| {
+            self.catalog
+                .get_snapshot_files(&self.table_metadata.table_id, snapshot_id)
+        })
+        .await
+        {
+            Ok(rows) => rows.into_iter().map(|row| row.file_path).collect(),
+            Err(read_error) => return Err(unresolved(&read_error)),
+        };
+        let outputs_named = outputs.iter().all(|row| named.contains(&row.file_path));
+        let inputs_named = inputs.iter().all(|name| named.contains(name));
+        tracing::debug!(
+            target: "cayenne::compaction",
+            table,
+            outputs_named,
+            inputs_named,
+            %error,
+            "Read back the outcome of a compaction committed in place that reported a failure"
+        );
+        match (outputs_named, inputs_named) {
+            (true, false) => Ok(true),
+            (false, true) => Ok(false),
+            _ => Err(unresolved(&CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "the current snapshot names {} of the compaction's outputs and {} of its inputs",
+                    if outputs_named { "every one" } else { "not every one" },
+                    if inputs_named { "every one" } else { "not every one" },
+                ),
+            })),
+        }
+    }
+
+    /// A subset commit's pass found a delete row of its picked or carried files
+    /// that the vectors it holds lack ([`SubsetDeleteRefusal::Unaccounted`]), with
+    /// writers held by `guards`; `rows` is the catalog's delete rows it read. A
+    /// sealed change waits only for its commit and then publishes under
+    /// `visibility_lock`, so this releases that lock while it waits for such
+    /// changes, keeping `write_lock` so no scope adds one, and takes it again
+    /// after, in the order writers take the two. A change sealed before the pass
+    /// held writers is then a row the vectors hold: nothing differed, and the
+    /// pass lost to that change (`Ok(false)`). A row they still lack is a
+    /// divergence of this table's deletes from its catalog's: the vectors are
+    /// reloaded from the catalog and the pass fails with the divergence.
+    async fn reload_deletes_unless_sealed(
+        &self,
+        guards: PositionRewriteGuards,
+        rows_listed: Vec<crate::metadata::DeleteFile>,
+        picked_names: &HashSet<&str>,
+        carried_names: &HashSet<&str>,
+    ) -> Result<bool> {
+        let PositionRewriteGuards {
+_write: write,
+_visibility: visibility,
+        } = guards;
+        drop(visibility);
+        self.wait_for_sealed_publishes().await;
+        let _visibility = self.visibility_lock_arc().lock_owned().await;
+        if self.inline_changes_unpublished_by_others()
+            || self.refuses_work_until_reload()
+        {
+            return Ok(false);
+        }
+        let positions_now = self.pk_deletion_strategy.position_cache().load_full();
+        let held_now: HashMap<&str, u64> = positions_now
+            .iter()
+            .map(|(location, vector)| (file_name_of(location), vector.len()))
+            .collect();
+        if split_subset_delete_rows(
+            rows_listed,
+            picked_names,
+            &held_now,
+            carried_names,
+            &held_now,
+            None,
+        )
+        .is_ok()
+        {
+            return Ok(false);
+        }
+        // Until the reload lands, a delete would write a file's vector from
+        // memory and replace the committed one, which would bring back rows
+        // the catalog records as deleted. A reload that fails, or a pass
+        // dropped during it, leaves the table refusing work until it is
+        // reloaded.
+        let fence = RefuseWorkUnlessReloaded(Some(self));
+        self.refresh_deletion_cache()
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        fence.reloaded();
+        // Scans recapture their view, so they apply the reloaded deletes.
+        self.mark_maintained_aggregates_stale();
+        self.clear_scan_file_statistics_cache();
+        self.notify_scan_input_change();
+        drop(write);
+        Err(Error::Internal {
+            table: self.table_metadata.table_name.clone(),
+            message: "This table's deletes in memory differed from its catalog, so \
+                      queries could return rows its catalog records as deleted; \
+                      compaction reloaded them from the catalog"
+                .to_string(),
+        })
     }
 
     /// The append-only arm of the subset rewrite's commit
@@ -47013,6 +47461,16 @@ impl CayenneTableProvider {
     #[cfg(test)]
     async fn run_test_pre_rewrite_commit_hook(&self) {
         let hook = self.test_pre_rewrite_commit_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only hook between a compaction committed in
+    /// place and its publish. See [`Self::test_in_place_committed_hook`].
+    #[cfg(test)]
+    async fn run_test_in_place_committed_hook(&self) {
+        let hook = self.test_in_place_committed_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }

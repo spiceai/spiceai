@@ -20,6 +20,7 @@ limitations under the License.
 //! (`hold_writers_and_carry_appends`).
 
 use super::*;
+use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
 use arrow::array::{StringArray, TimestampNanosecondArray};
@@ -2272,14 +2273,15 @@ async fn a_pass_declined_on_a_held_lock_runs_after_the_manifest_rebuild_retry() 
     );
 }
 
-/// A table whose data is in the object-native location keeps its files flat, so
-/// its subset rewrite copies nothing: it reads its picked files where they are,
-/// names the files it does not rewrite under their keys, and names a file
-/// appended during its encode, carried under the writer lock, by its committed
-/// row. No store request is a copy, the late file's key is in the new
-/// snapshot's manifest, and every row is there, now and after a reopen.
+/// A table whose data is in the object-native location commits its subset
+/// rewrite in place: it reads its picked files where they are, and its commit
+/// replaces them with the files it wrote in the current snapshot, which keeps
+/// its id. A file appended during the encode stays where its append put it and
+/// is not named by the commit. No store request is a copy, the current
+/// snapshot names the late file, the unpicked files and the outputs but not the
+/// picked files, and every row is there, now and after a reopen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_late_append_during_compaction_is_carried_without_a_copy() {
+async fn a_late_append_during_compaction_stays_in_place() {
     use crate::metadata::ObjectStoreConfig;
     use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
     use object_store::memory::InMemory;
@@ -2395,6 +2397,11 @@ async fn a_late_append_during_compaction_is_carried_without_a_copy() {
         .skip(2)
         .map(|(name, _)| name.as_str())
         .collect();
+    let picked_named = candidate
+        .paths
+        .iter()
+        .filter(|name| named.contains(**name))
+        .count();
     let expected: Vec<i64> = (0..400).chain(100_000..100_100).collect();
     let rows = scan_sorted_ids(&provider).await;
 
@@ -2416,7 +2423,9 @@ async fn a_late_append_during_compaction_is_carried_without_a_copy() {
             late.len(),
             late.iter().all(|name| named.contains(name)),
             unpicked.iter().all(|name| named.contains(*name)),
-            current != listed.snapshot_id,
+            picked_named,
+            named.len(),
+            current == listed.snapshot_id,
             rows,
             reopened_rows,
         ),
@@ -2427,11 +2436,14 @@ async fn a_late_append_during_compaction_is_carried_without_a_copy() {
             1,
             true,
             true,
+            0,
+            // Two unpicked files, the late file and the pass's one output.
+            4,
             true,
             expected.clone(),
             expected,
         ),
-        "committed, the append raced the pass, copies, the late file named in the new snapshot {named:?}, the unpicked files named, rows now and after a reopen"
+        "committed, the append raced the pass, copies, the late file named in the current snapshot {named:?}, the unpicked files named, the picked files named, files named, the snapshot kept, rows now and after a reopen"
     );
 }
 
@@ -3362,4 +3374,306 @@ async fn a_pass_whose_merge_groups_fail_to_plan_merges_as_one_group() {
         "the pass merged as one group"
     );
     assert_eq!(placed.ids_after_reopen(NAME).await, expected);
+}
+
+/// A table with no primary key in the object-native location over a store that
+/// injects faults, with four files of 100 rows each (ids 0..400), whose catalog
+/// commits each record once, so a commit's first answer is its outcome.
+struct InPlaceFixture {
+    faults: Arc<object_store_sim::fault::FaultStore>,
+    bucket: Arc<dyn ObjectStore>,
+    name: &'static str,
+    data_url: String,
+    provider: CayenneTableProvider,
+    ctx: SessionContext,
+}
+
+impl InPlaceFixture {
+    async fn new(name: &'static str) -> Self {
+        use crate::metastore::object_native::{NativeCatalogConfig, ObjectNativeCatalog};
+        let faults = Arc::new(object_store_sim::fault::FaultStore::new(
+            Arc::new(object_store::memory::InMemory::new()) as Arc<dyn ObjectStore>,
+        ));
+        let bucket: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
+            Arc::clone(&bucket),
+            ObjectStorePath::from("state/cayenne/v1/catalog"),
+            "s3://bucket/state/cayenne/v1",
+            NativeCatalogConfig {
+                publish_attempts: 0,
+                ..NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("open the object-native catalog");
+        catalog.init().await.expect("init the catalog");
+        let data_url = format!(
+            "s3://bucket/{}/{}/data",
+            catalog.datasets_prefix(),
+            crate::metastore::object_native::new_dataset_folder(name)
+        );
+        let schema = id_value_schema();
+        let ctx = SessionContext::new();
+        let provider = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
+            .with_object_store(PlacedFourFiles::store_config(&bucket, &data_url))
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config: four_file_count_trigger(),
+            })
+            .await
+            .expect("create the placed table");
+        assert!(
+            provider.data_in_object_native_location(),
+            "precondition: the table is placed"
+        );
+        provider
+            .post_write_compaction_state
+            .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+        for i in 0..4 {
+            insert_batch(&provider, id_value_rows(&schema, i * 100, 100)).await;
+        }
+        provider
+            .flush_pending_maintenance()
+            .await
+            .expect("the writes' post-write maintenance");
+        Self {
+            faults,
+            bucket,
+            name,
+            data_url,
+            provider,
+            ctx,
+        }
+    }
+
+    /// The names the current snapshot's manifest holds.
+    async fn named(&self) -> BTreeSet<String> {
+        let current = self.provider.get_current_snapshot_id();
+        self.provider
+            .catalog()
+            .get_snapshot_files(self.provider.table_id(), &current)
+            .await
+            .expect("the current snapshot's manifest")
+            .into_iter()
+            .map(|file| file.file_path)
+            .collect()
+    }
+
+    /// Every data object under the table's directory, by file name.
+    async fn data_objects(&self) -> BTreeSet<String> {
+        use futures::TryStreamExt as _;
+        let path = url::Url::parse(&self.data_url)
+            .expect("data url")
+            .path()
+            .trim_matches('/')
+            .to_string();
+        let prefix = ObjectStorePath::from(format!("{path}/{}", self.provider.table_id()));
+        self.bucket
+            .list(Some(&prefix))
+            .map_ok(|meta| meta.location.filename().unwrap_or_default().to_string())
+            .try_collect::<BTreeSet<String>>()
+            .await
+            .expect("list the table's objects")
+            .into_iter()
+            .filter(|name| name.ends_with(".vortex"))
+            .collect()
+    }
+
+    async fn reopened_ids(&self) -> Vec<i64> {
+        self.provider
+            .post_write_compaction_state
+            .store(super::super::COALESCED_TASK_IDLE, Ordering::Release);
+        self.provider.quiesce().await;
+        let ctx = SessionContext::new();
+        let reopened = CayenneTableProviderBuilder::new(
+            Arc::new(PlacedFourFiles::open_catalog(&self.bucket).await),
+            ctx.runtime_env(),
+        )
+        .with_object_store(PlacedFourFiles::store_config(&self.bucket, &self.data_url))
+        .open(self.name)
+        .await
+        .expect("reopen the placed table");
+        scan_sorted_ids(&reopened).await
+    }
+}
+
+fn is_head(path: &ObjectStorePath) -> bool {
+    path.as_ref().ends_with("/head")
+}
+
+/// A compaction committed in place whose record lands but whose answer is lost,
+/// with the log writer's own read of the head failing too, reads back from the
+/// recovered log that it landed: it publishes its outputs in place of its
+/// inputs, keeps the snapshot, and every row is there once, now and after a
+/// reopen. The table does not refuse work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_in_place_whose_answer_is_lost_reads_back_that_it_landed() {
+    use object_store_sim::Op;
+    use object_store_sim::fault::Fault;
+    let fixture = InPlaceFixture::new("in_place_answer_lost").await;
+    let provider = &fixture.provider;
+    let listed = list_current(provider).await;
+    assert_eq!(listed.files.len(), 4, "fixture: one file per append");
+    let candidate = subset_candidate_of_first_two(&listed.files);
+    let picked: BTreeSet<String> = candidate.paths.iter().map(|p| (*p).to_string()).collect();
+    let before = fixture.named().await;
+
+    let seen = fixture.faults.log().len();
+    fixture
+        .faults
+        .arm(Op::Cas, is_head, Fault::DropResponse);
+    fixture.faults.arm(Op::Get, is_head, Fault::Fail);
+    let committed = rewrite_subset(provider, &candidate, &listed).await;
+    let lost_answer = fixture.faults.log()[seen..]
+        .iter()
+        .filter(|applied| applied.op == Op::Cas && is_head(&applied.path))
+        .map(|applied| applied.result.is_ok())
+        .next();
+    let named = fixture.named().await;
+    let added: BTreeSet<String> = named.difference(&before).cloned().collect();
+    let objects = fixture.data_objects().await;
+    assert_eq!(
+        (
+            committed,
+            lost_answer,
+            provider.get_current_snapshot_id() == listed.snapshot_id,
+            picked.intersection(&named).count(),
+            added.len(),
+            added.is_subset(&objects),
+            provider.refuses_work_until_reload(),
+            scan_sorted_ids(provider).await,
+        ),
+        (true, Some(true), true, 0, 1, true, false, (0..400).collect()),
+        "committed, the record applied with its answer lost, the snapshot kept, the picked files named, outputs named, outputs stored, refusing work, rows"
+    );
+    assert_eq!(fixture.reopened_ids().await, (0..400).collect::<Vec<i64>>());
+}
+
+/// A compaction committed in place whose record the store refuses reads back
+/// that it did not land, since the current snapshot still names every input: it
+/// deletes the files it wrote, which no commit names, and the table keeps its
+/// files and rows, now and after a reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_in_place_the_store_refused_deletes_only_its_outputs() {
+    use object_store_sim::Op;
+    use object_store_sim::fault::Fault;
+    let fixture = InPlaceFixture::new("in_place_refused").await;
+    let provider = &fixture.provider;
+    let listed = list_current(provider).await;
+    let candidate = subset_candidate_of_first_two(&listed.files);
+    let named_before = fixture.named().await;
+    let objects_before = fixture.data_objects().await;
+
+    // The log's writer sends a record's head three times before it gives up:
+    // refuse all three.
+    for _ in 0..3 {
+        fixture.faults.arm(Op::Cas, is_head, Fault::Fail);
+    }
+    let outcome = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        )
+        .await;
+    assert_eq!(
+        (
+            outcome.is_err(),
+            fixture.named().await == named_before,
+            fixture.data_objects().await == objects_before,
+            scan_sorted_ids(provider).await,
+        ),
+        (true, true, true, (0..400).collect()),
+        "failed ({outcome:?}), the manifest unchanged, no object left behind, rows"
+    );
+    assert_eq!(fixture.reopened_ids().await, (0..400).collect::<Vec<i64>>());
+}
+
+/// A scan between a compaction's commit in place and its publish lists the
+/// committed manifest, which names the outputs and not the inputs, under the
+/// position deletes in memory, which still name the inputs: it reads every live
+/// row once. A delete of a row in a picked file before the pass committed is applied to
+/// the merged rows and retired with the inputs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_between_a_compaction_in_place_and_its_publish_reads_every_row_once() {
+    let fixture = InPlaceFixture::new("in_place_scan_gap").await;
+    let provider = &fixture.provider;
+    delete_ids(provider, &fixture.ctx, 10, 20).await;
+    let listed = list_current(provider).await;
+    let candidate = subset_candidate_of_first_two(&listed.files);
+    let deletes_before = provider
+        .catalog()
+        .get_table_delete_files(provider.table_id())
+        .await
+        .expect("delete rows")
+        .len();
+
+    let scanner = provider.clone_for_write();
+    let seen: Arc<ParkingMutex<Option<Vec<i64>>>> = Arc::default();
+    let seen_in_hook = Arc::clone(&seen);
+    *provider.test_in_place_committed_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            *seen_in_hook.lock() = Some(scan_sorted_ids(&scanner).await);
+        })
+    }));
+    let committed = rewrite_subset(provider, &candidate, &listed).await;
+    let live: Vec<i64> = (0..10).chain(20..400).collect();
+    let deletes_after = provider
+        .catalog()
+        .get_table_delete_files(provider.table_id())
+        .await
+        .expect("delete rows")
+        .len();
+    assert_eq!(
+        (
+            committed,
+            seen.lock().clone(),
+            scan_sorted_ids(provider).await,
+            deletes_before,
+            deletes_after,
+        ),
+        (true, Some(live.clone()), live.clone(), 1, 0),
+        "committed, rows a scan in the gap read, rows after, delete rows before and after"
+    );
+    assert_eq!(fixture.reopened_ids().await, live);
+}
+
+/// A delete of a row in a file a compaction picked, committed during its encode,
+/// makes the pass abort before it commits: the merge did not apply it. A delete
+/// in a file the pass left stays with that file, and the pass commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_during_a_compaction_in_place_aborts_it_only_on_a_picked_file() {
+    for (name, first, committed) in [
+        ("in_place_delete_picked", 10_i64, false),
+        ("in_place_delete_unpicked", 310_i64, true),
+    ] {
+        let fixture = InPlaceFixture::new(name).await;
+        let provider = &fixture.provider;
+        let listed = list_current(provider).await;
+        let candidate = subset_candidate_of_first_two(&listed.files);
+        let named_before = fixture.named().await;
+        let deleter = provider.clone_for_write();
+        let ctx = fixture.ctx.clone();
+        *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move { delete_ids(&deleter, &ctx, first, first + 10).await })
+        }));
+        let outcome = rewrite_subset(provider, &candidate, &listed).await;
+        let live: Vec<i64> = (0..first).chain(first + 10..400).collect();
+        assert_eq!(
+            (
+                outcome,
+                fixture.named().await == named_before,
+                scan_sorted_ids(provider).await,
+            ),
+            (committed, !committed, live.clone()),
+            "{name}: committed, the manifest unchanged, rows"
+        );
+        assert_eq!(fixture.reopened_ids().await, live, "{name}: rows after a reopen");
+    }
 }
