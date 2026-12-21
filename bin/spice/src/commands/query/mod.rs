@@ -165,14 +165,7 @@ pub async fn execute(ctx: &RuntimeContext, args: &QueryArgs) -> Result<()> {
 
     // If SQL argument provided, submit directly
     if let Some(sql) = &args.sql {
-        return submit_and_wait(
-            &client,
-            sql,
-            !args.no_wait,
-            args.timeout,
-            args.output,
-        )
-        .await;
+        return submit_and_wait(&client, sql, !args.no_wait, args.timeout, args.output).await;
     }
 
     // No argument, start REPL
