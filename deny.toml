@@ -43,10 +43,6 @@ ignore = [
   # 0.14.3 does not. Remove this entry when all forked crates use `object_store`
   # 0.14.3 or later. Owner: data components/runtime.
   "RUSTSEC-2026-0542",
-  # `unsafe-libyaml` is unmaintained. Reached through `serde_yaml` in `substrait`
-  # (via `datafusion-substrait`); the latest `substrait` still uses `serde_yaml`.
-  # Owner: query engine/runtime.
-  "RUSTSEC-2024-0449",
   # `tpcdsgen` 0.1.0-alpha.1 is yanked. It is a dev-dependency of cayenne that
   # generates the TPC-DS fixture of the SQLite and chDB correctness lanes, whose
   # inventory reviews answers against these exact rows; moving to 4.x is a

@@ -688,6 +688,12 @@ apache-avro = { path = "vendor/apache-avro" }
 # `sideway` release has the same change (0.5.0 or later).
 sideway = { git = "https://github.com/spiceai/sideway.git", rev = "b8f905453fb3ca49ab3a6f177f3f7824a83f139a" } # branch: spiceai
 
+# Fork of `substrait` 0.63.0 that uses the maintained `yaml_serde` instead of the
+# deprecated `serde_yaml` (and its `unsafe-libyaml`). `serde_yaml` is a build
+# dependency of `substrait`, so no feature setting can drop it. Remove when
+# `datafusion-substrait` uses a `substrait` release without `serde_yaml`.
+substrait = { git = "https://github.com/spiceai/substrait-rs.git", rev = "20b6c46da7c05825b296b3bb009e1fcc24d8d841" } # branch: spiceai
+
 # Dependencies on crates.io `backoff` 0.4 resolve to the workspace crate.
 backoff = { path = "crates/backoff" }
 
