@@ -167,6 +167,11 @@ impl DataSink for CayenneDataSink {
             .table
             .admit_write()
             .map_err(datafusion_common::DataFusionError::from)?;
+        // Its rows are normalized to the schema it was planned at, which the
+        // table may have replaced before the write was admitted.
+        self.table
+            .ensure_planned_at_current_schema(&self.schema)
+            .map_err(datafusion_common::DataFusionError::from)?;
         let mut committed = false;
         match permit
             .within(self.write_all_admitted(data, context, &mut committed))
@@ -731,6 +736,9 @@ impl CayenneDataSink {
             // Each segment is a write of its own (`super::hand_over`), and
             // commits at its own acknowledgement while still admitted.
             let permit = self.table.admit_write()?;
+            // Each segment is admitted on its own, so the table may have
+            // replaced the schema the write was planned at since the last.
+            self.table.ensure_planned_at_current_schema(&self.schema)?;
             let lock_wait_ms = segment_start.elapsed().as_millis();
             let segment_rows = permit
                 .within(async {

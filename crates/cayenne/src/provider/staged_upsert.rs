@@ -29,6 +29,7 @@ limitations under the License.
 
 use std::sync::Arc;
 
+use arrow_schema::SchemaRef;
 use datafusion::execution::SendableRecordBatchStream;
 
 use super::Error;
@@ -89,6 +90,8 @@ pub struct CayenneStagedUpsert {
     stats: Arc<ColumnStatsAccumulator>,
     row_count: u64,
     superseded: usize,
+    /// The schema of the rows as staged, which the staged files hold them in.
+    rows: SchemaRef,
 }
 
 impl std::fmt::Debug for CayenneStagedUpsert {
@@ -103,12 +106,21 @@ impl std::fmt::Debug for CayenneStagedUpsert {
 }
 
 impl CayenneStagedUpsert {
+    /// Refuse the commit of rows staged in types a retyping overwrite of the
+    /// table has since replaced ([`CayenneTableProvider::ensure_rows_not_in_replaced_types`]).
+    /// Called once the commit is admitted.
+    pub(crate) fn ensure_rows_readable(&self) -> Result<()> {
+        self.table.ensure_rows_not_in_replaced_types(&self.rows)
+    }
+
     fn new(
         table: CayenneTableProvider,
         token: TransactionWriteToken,
         staged: StagedAppend,
+        rows: SchemaRef,
     ) -> Self {
         Self {
+            rows,
             table,
             token,
             new_snapshot_id: staged.new_snapshot_id,
@@ -282,7 +294,11 @@ impl CayenneStagedUpsert {
         let write_guard = self.table.write_lock_arc().lock_owned().await;
         // The commit runs until this drops (`super::hand_over`); refused, the
         // staged files go as on a conflict.
-        let permit = match self.table.admit_write() {
+        let permit = match self
+            .table
+            .admit_write()
+            .and_then(|permit| self.ensure_rows_readable().map(|()| permit))
+        {
             Ok(permit) => permit,
             Err(error) => {
                 drop(write_guard);
@@ -580,11 +596,13 @@ impl CayenneTableProvider {
         data: SendableRecordBatchStream,
         target_partitions: usize,
     ) -> Result<CayenneStagedUpsert> {
+        let rows = data.schema();
         let staged = self.stage_upsert_data(data, target_partitions).await?;
         Ok(CayenneStagedUpsert::new(
             self.clone_for_write(),
             token,
             staged,
+            rows,
         ))
     }
 

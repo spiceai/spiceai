@@ -4720,6 +4720,7 @@ impl MetadataCatalog for CayenneCatalog {
         delete_files: &[crate::metadata::DeleteFile],
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
+        schema: Option<&arrow_schema::SchemaRef>,
     ) -> CatalogResult<()> {
         if manifest.is_some_and(|manifest| {
             manifest.full_text_run.is_some() || !manifest.lookup_runs.is_empty()
@@ -4729,6 +4730,9 @@ impl MetadataCatalog for CayenneCatalog {
             });
         }
         let files = manifest.map(|manifest| manifest.files);
+        let schema_json = schema
+            .map(|schema| serialize_schema_ipc_base64(schema.as_ref()))
+            .transpose()?;
         // Same retry-on-conflict shape as commit_compaction; the only
         // additional work happens inside the transaction via
         // commit_overwrite_in_txn below. Retrying is safe with an inline payload:
@@ -4767,6 +4771,18 @@ impl MetadataCatalog for CayenneCatalog {
                     delete_files,
                 )
                 .await?;
+                // The schema the new snapshot's files were written under, set in
+                // the transaction that retires every row written under the old one.
+                if let Some(schema_json) = &schema_json {
+                    tx.execute(ExecuteParams {
+                        sql: "UPDATE cayenne_table SET schema_json = ?1 WHERE table_id = ?2",
+                        params: vec![
+                            MetastoreValue::Text(schema_json.clone()),
+                            MetastoreValue::Text(table_id.to_string()),
+                        ],
+                    })
+                    .await?;
+                }
                 // After the clear, which deletes the replaced rows' record.
                 if let Some(stats) = table_statistics {
                     tx.execute(ExecuteParams {
@@ -8548,7 +8564,7 @@ mod tests {
                 })
                 .await,
             catalog
-                .commit_overwrite("table", "snapshot", None, &[], Some(manifest), None)
+                .commit_overwrite("table", "snapshot", None, &[], Some(manifest), None, None)
                 .await,
         ];
         let messages = results.map(

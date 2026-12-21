@@ -154,15 +154,19 @@ still be detected by the same full catalog/row comparisons and then reverted.
 
 | File | Run | Content |
 |---|---|---|
-| schema.jsonl | schema | 6 witnesses + 30 walks (seed 42, 40 steps) |
-| schema-positional.jsonl | schema-positional | control: 1 FAIL + 6 REACHED witnesses |
-| schema-no-conform.jsonl | schema-no-conform | control: 1 FAIL + 6 REACHED |
-| schema-no-adopt.jsonl | schema-no-adopt | control: 1 FAIL + 3 REACHED |
-| schema-replica-commits.jsonl | schema-replica-commits | control: 1 FAIL + 4 REACHED |
-| schema-takeover-narrows.jsonl | schema-takeover-narrows | control: 1 FAIL + 6 REACHED |
-| schema-takeover-trusts-checkpoint.jsonl | schema-takeover-trusts-checkpoint | control: 1 FAIL + 6 REACHED |
-| schema-recreate-drops.jsonl | schema-recreate-drops | control: 1 FAIL + 3 REACHED |
-| schema-stale-plan.jsonl | schema-stale-plan | control: 1 FAIL + 4 REACHED |
+| schema.jsonl | schema | 8 witnesses + 30 walks (seed 42, 40 steps) |
+| schema-positional.jsonl | schema-positional | control: 1 FAIL + 8 REACHED witnesses |
+| schema-no-conform.jsonl | schema-no-conform | control: 1 FAIL + 8 REACHED |
+| schema-no-adopt.jsonl | schema-no-adopt | control: 1 FAIL + 5 REACHED |
+| schema-replica-commits.jsonl | schema-replica-commits | control: 1 FAIL + 3 REACHED |
+| schema-takeover-narrows.jsonl | schema-takeover-narrows | control: 1 FAIL + 8 REACHED |
+| schema-takeover-trusts-checkpoint.jsonl | schema-takeover-trusts-checkpoint | control: 1 FAIL + 8 REACHED |
+| schema-recreate-drops.jsonl | schema-recreate-drops | control: 1 FAIL + 1 REACHED |
+| schema-stale-plan.jsonl | schema-stale-plan | control: 1 FAIL + 3 REACHED |
+| schema-retype-separate.jsonl | schema-retype-separate | control: 1 FAIL + 3 REACHED |
+| schema-retype-shared.jsonl | schema-retype-shared | control: 1 FAIL + 6 REACHED |
+| schema-retype-stale-write.jsonl | schema-retype-stale-write | control: 1 FAIL + 5 REACHED |
+| schema-retype-late-install.jsonl | schema-retype-late-install | control: 1 FAIL + 4 REACHED |
 
 Generated serially from the repository root, starting with absent output files
 (`TRACE_JSON` appends). One model thread keeps the minimized witnesses the same
@@ -183,22 +187,30 @@ with data in files and with inlined data. The test steps the model itself,
 which the model crate exports for it (`SchemaProtocol`, `SchemaState`,
 `SchemaAction`): every trace action must be enabled in the design, the design
 must break no property, and a control's FAIL witness must break its named
-property at its last step and not before.
+property at its last step and not before. The `retype-shared` witness leaves
+the design at its `Retype` of a copy in the shared location, which the design
+never makes: the replay drives the trace up to that step, requires the real
+writer to refuse it, and checks every instance against the model's state
+before it.
 
 Source schema 0 is `(id Int64, v Int32)`. Schema 1 is `(id Int64, v Int64,
-extra Utf8)`, the widening that `classify` plans. Instances 0 and 2 open with
+extra Utf8)`, the widening that `classify` plans. Schema 3 is `(id Int64, v
+Utf8)`, the source as another Spice version reads it, which does not widen
+schema 0; a writer of a retyped copy registers at it. Instances 0 and 2 open with
 `SchemaEvolutionMode::Widen` and instance 1 with `Disabled`.
 
 | Action | Replay |
 |---|---|
-| `Open`, `Retry` | driven: the instance opens the catalog as `Writer` or `Replica`, as the model makes it, and creates the table. A writer registers at the model's checkpoint schema. A replica registers at its source's schema, which may be wider or narrower than the stored one. Opening a replica must leave every log head byte-identical. |
+| `Open`, `OpenAlone`, `Retry` | driven: the instance opens the catalog as `Writer` or `Replica`, as the model makes it, and creates the table. A writer registers at the model's checkpoint schema. A replica registers at its source's schema, which may be wider or narrower than the stored one. Opening a replica must leave every log head byte-identical. The instance a copy created by `OpenAlone` belongs to opens its table as private to it (`CayenneTableProviderBuilder::private_to_this_instance`), as the runtime does for a copy no other instance serves; the location is the same one, which no other instance of the trace opens. |
 | `TakeLease` | driven: the replica's dataset is dropped and reopened as `Writer` at the narrowest schema the instance knows of (the smaller of its bound schema and the checkpoint). A kept plan is planned again. |
 | `CommitSchema` | driven: the writer's `evolve_schema_live`. |
 | `Write` | driven: an `INSERT` of one row under the writer's schema. Under schema 1, rows with an even `id` hold a `v` above `i32::MAX`. |
+| `BeginWrite`, `CommitWrite` | driven: `BeginWrite` plans the `INSERT` a `Write` would run into a physical plan and keeps it; `CommitWrite` runs it. Where the model refuses it (planned at a schema that does not read as the copy's), the code must fail with `PlannedAtReplacedSchema` and store nothing; otherwise it must store its row. |
 | `Follow` | driven: a replica `SELECT count(*)`, which confirms the head. |
 | `Plan`, `Run` | driven: `Plan` keeps a `SELECT *` DataFrame. `Run` first plans it again if its table's schema changed since it was planned, then executes it. A plan that outlives a widening within the query goes through `conform_scan_to_planned_schema`. |
 | `Kill` | driven: the instance's catalog, session and table are dropped. |
-| `CommitCheckpoint`, `Recreate`, source actions | counted: the runtime's checkpoint, its refusal to drop a shared copy (`handle_schema_difference`) and the source schema have no Cayenne counterpart. `Recreate` drops the failed instance's dataset. |
+| `Retype` | driven: the writer's `overwrite_with_schema` with every row the driver wrote, read at schema 3. The design retypes only a copy whose instance opened it alone, at schema 0. |
+| `CommitCheckpoint`, `Recreate`, source actions (`SpiceRetypes` included) | counted: the runtime's checkpoint, its refusal to drop a shared copy (`handle_schema_difference`) and the source schema have no Cayenne counterpart. `Recreate` drops the failed instance's dataset. |
 
 Cayenne has no plan cache. The model's cache check is emulated in `Run` by
 planning the kept DataFrame again when its schema differs from the table's. The
@@ -207,7 +219,8 @@ test and the spicescripts. After every step the replay drains the writer's
 background work (`wait_for_scan_file_statistics_persistence`,
 `drain_in_flight_maintenance`). An in-process drop cannot stop a detached commit
 the way a process kill does. Without the drain, scan-statistics persistence
-started by a check's query moved a dataset head while a replica was opening.
+started by a check's query moved a dataset head while a replica was opening, and
+so did a new writer's sketch of the files a killed writer left unsketched.
 
 A replica's schema is checked against the model with one exception: Cayenne
 opens a replica at the stored schema, while the model registers one at the
@@ -233,6 +246,16 @@ Effects of the controls on the real code:
 - `recreate-drops`: the copy survives, and the instances serving it keep
   answering. The refusal itself is the runtime's, so this witness shows only the
   Cayenne side.
+- `retype-separate`, `retype-late-install`: the real overwrite commits the rows
+  and the schema in one record and installs the schema in the flip that
+  publishes them, so the witness's last step finds the rows and the schema
+  together.
+- `retype-shared`: the real writer refuses to retype a copy in the shared
+  location that its opener did not declare private, and every instance serves
+  on unchanged.
+- `retype-stale-write`: the write planned before the retyping is refused once
+  admitted after it, naming the column, and the copy holds only the retyped
+  rows.
 
 ## `unknown-outcome`
 

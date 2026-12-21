@@ -431,6 +431,25 @@ pub enum Error {
     ))]
     WriteConflict { table: String },
 
+    /// A write arrived while an overwrite replaced the table's rows and stored
+    /// schema together. Nothing changed; retryable once that overwrite ends.
+    #[snafu(display(
+        "Table '{table}' is replacing its rows and schema, so this write changed nothing; retry it once the replacement has finished"
+    ))]
+    TableSchemaChanging { table: String },
+
+    /// A write planned at a schema the table no longer has, other than one its
+    /// current schema widens. Nothing changed; retryable once planned again.
+    #[snafu(display(
+        "Table '{table}' changed column '{column}' from {planned} to {current} after this write was planned, so the write changed nothing; plan it again"
+    ))]
+    PlannedAtReplacedSchema {
+        table: String,
+        column: String,
+        planned: arrow_schema::DataType,
+        current: arrow_schema::DataType,
+    },
+
     /// Invalid number of children provided to an execution plan.
     #[snafu(display(
         "Invalid number of children for CayenneAccelerationExec: expected 1, got {children_count}"

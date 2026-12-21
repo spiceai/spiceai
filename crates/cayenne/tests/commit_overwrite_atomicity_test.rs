@@ -298,7 +298,7 @@ async fn commit_overwrite_clears_all_per_snapshot_state() {
 
     let new_snapshot = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_id, &new_snapshot, None, &[], None, None)
+        .commit_overwrite(&table_id, &new_snapshot, None, &[], None, None, None)
         .await
         .expect("commit_overwrite happy path");
 
@@ -379,6 +379,7 @@ async fn commit_overwrite_replaces_inlined_corpus_atomically() {
             &[],
             None,
             None,
+            None,
         )
         .await
         .expect("commit_overwrite with inline payload");
@@ -422,7 +423,15 @@ async fn commit_overwrite_replaces_inlined_corpus_atomically() {
     };
     let third_snapshot = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_id, &third_snapshot, Some(&second), &[], None, None)
+        .commit_overwrite(
+            &table_id,
+            &third_snapshot,
+            Some(&second),
+            &[],
+            None,
+            None,
+            None,
+        )
         .await
         .expect("second inlined overwrite");
     let rows = catalog
@@ -535,7 +544,7 @@ async fn commit_overwrite_isolated_by_table_id() {
 
     let new_snap_a = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_a, &new_snap_a, None, &[], None, None)
+        .commit_overwrite(&table_a, &new_snap_a, None, &[], None, None, None)
         .await
         .expect("commit_overwrite table_a");
 
@@ -570,7 +579,7 @@ async fn commit_overwrite_succeeds_on_empty_pre_state() {
     // No state planted — fresh table.
     let new_snapshot = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_id, &new_snapshot, None, &[], None, None)
+        .commit_overwrite(&table_id, &new_snapshot, None, &[], None, None, None)
         .await
         .expect("commit_overwrite on empty pre-state");
 
@@ -625,7 +634,15 @@ async fn commit_overwrite_clears_inlined_state_unlike_commit_compaction() {
         .await
         .expect("commit_compaction");
     catalog
-        .commit_overwrite(&overwrite_id, &new_overwrite_snap, None, &[], None, None)
+        .commit_overwrite(
+            &overwrite_id,
+            &new_overwrite_snap,
+            None,
+            &[],
+            None,
+            None,
+            None,
+        )
         .await
         .expect("commit_overwrite");
 
@@ -880,6 +897,7 @@ async fn commit_overwrite_with_manifest_records_it_with_the_flip() {
             &[],
             Some(new_rows.as_slice().into()),
             None,
+            None,
         )
         .await
         .expect("commit_overwrite with a manifest");
@@ -909,6 +927,7 @@ async fn commit_overwrite_with_manifest_records_it_with_the_flip() {
             None,
             &[],
             Some([].as_slice().into()),
+            None,
             None,
         )
         .await
@@ -950,6 +969,7 @@ async fn commit_overwrite_failing_after_its_manifest_leaves_no_rows() {
             None,
             &[],
             Some(new_rows.as_slice().into()),
+            None,
             None,
         )
         .await;
@@ -1018,6 +1038,7 @@ async fn overwrite_rejects_statistics_of_another_table(
             &[],
             None,
             Some(&statistics_of(table_b, 10)),
+            None,
         )
         .await;
     let error = result.expect_err("an overwrite of table A with table B's statistics is rejected");

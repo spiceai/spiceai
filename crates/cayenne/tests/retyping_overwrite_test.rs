@@ -1,0 +1,1660 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! A table takes a schema that does not widen its stored one only through an
+//! overwrite that commits the new rows and the new schema in one record
+//! (`CayenneTableProvider::overwrite_with_schema`; the design's *Schema changes
+//! by overwrite*). These tests drive it on the SQLite and the object-native
+//! metastore, with the replaced rows in files and inlined:
+//!
+//! - the rows and the schema change together, in the live table, in the stored
+//!   table and in a table opened again from a fresh catalog handle;
+//! - a retyping the rule does not allow is refused and changes nothing, among
+//!   them one of a copy in the shared state location, which a replica keeps
+//!   serving;
+//! - a commit that fails leaves the old rows and the old schema, and one whose
+//!   outcome is lost leaves one side or the other, rows and schema together;
+//! - no write stores rows in the replaced types or applies a filter typed in
+//!   them: an `INSERT`, `DELETE` or `UPDATE` planned before the retyping, a
+//!   CDC append that read the old schema or whose source rows are in the old
+//!   types, a staged or deferred append in the old types, and an upsert staged
+//!   before the retyping and committed after it are refused once admitted,
+//!   naming the column, and a write sent while the retyping runs is refused;
+//! - a scan never reads one schema's rows as the other's types: a scan built
+//!   before the commit reads the snapshot it captured, and one built once the
+//!   new snapshot is visible reads the new rows at the new types
+//!   (`a_concurrent_reader_*`, a stress run of at least 200 retypings per
+//!   backend and layout). A scan bound to the old schema that captures the new
+//!   snapshot fails with `ScanSchemaChanged` (the table's unit test
+//!   `a_scan_bound_before_a_retyping_is_refused`); a logical plan made before
+//!   is the runtime's to check against the table's schema.
+//!
+//! A table here is opened as private to its instance
+//! (`CayenneTableProviderBuilder::private_to_this_instance`), as the runtime
+//! opens one no other instance serves. The expected rows are the batches each
+//! test builds; the expected types are the two schemas it defines.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use arrow::array::{Array, Int64Array, ListArray, TimestampMicrosecondArray};
+use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit};
+use arrow::record_batch::RecordBatch;
+use cayenne::metadata::{CreateTableOptions, ObjectStoreConfig, VortexConfig};
+use cayenne::metastore::object_native::{Access, NativeCatalogConfig, ObjectNativeCatalog};
+use cayenne::{CayenneTableProvider, MetadataCatalog};
+use datafusion::datasource::TableProvider;
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::error::DataFusionError;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{ExecutionPlan, collect};
+use datafusion::prelude::SessionContext;
+use datafusion_expr::dml::InsertOp;
+use object_store::ObjectStore;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store_sim::Op;
+use object_store_sim::fault::{Fault, FaultStore};
+use runtime_datafusion::error::ScanSchemaChanged;
+
+use crate::common::{self, BackendType, TestFixture};
+
+const TABLE: &str = "retyped";
+
+/// Retypings each concurrent-reader run makes, alternating between the naive
+/// and the zoned schema.
+const STRESS_RETYPES: usize = 200;
+
+/// Readers racing each retyping.
+const STRESS_READERS: usize = 4;
+
+fn schema_at(zone: Option<&str>) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "at",
+            DataType::Timestamp(TimeUnit::Microsecond, zone.map(Into::into)),
+            true,
+        ),
+    ]))
+}
+
+/// `at` as a timestamp without a zone: how Spice read a `PostgreSQL`
+/// `timestamptz` over ODBC before it read it as an instant.
+fn naive() -> SchemaRef {
+    schema_at(None)
+}
+
+/// `at` as an instant in UTC.
+fn zoned() -> SchemaRef {
+    schema_at(Some("UTC"))
+}
+
+type Rows = Vec<(i64, Option<i64>)>;
+
+/// The rows of generation `k`: ids no other generation has, a count that
+/// changes from one generation to the next, and a NULL `at` every fifth row.
+fn generation(k: u64) -> Rows {
+    let first = i64::try_from(k).expect("generation fits i64") * 10_000;
+    let count = 40 + i64::try_from(k % 13).expect("small");
+    (first..first + count)
+        .map(|id| (id, (id % 5 != 0).then_some(id * 1_000_003)))
+        .collect()
+}
+
+fn batch(schema: &SchemaRef, rows: &Rows) -> RecordBatch {
+    let DataType::Timestamp(_, zone) = schema.field(1).data_type() else {
+        panic!("`at` is a timestamp");
+    };
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(
+                rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            )),
+            Arc::new(
+                TimestampMicrosecondArray::from(rows.iter().map(|(_, at)| *at).collect::<Vec<_>>())
+                    .with_timezone_opt(zone.clone()),
+            ),
+        ],
+    )
+    .expect("batch in its schema")
+}
+
+/// The type of `at` and the sorted rows of an answer.
+fn answer(batches: &[RecordBatch]) -> Result<(Option<DataType>, Rows), String> {
+    let mut rows = Vec::new();
+    let mut at_type = None;
+    for batch in batches {
+        let schema = batch.schema();
+        let field = schema
+            .field_with_name("at")
+            .map_err(|e| format!("the answer has no `at`: {e}"))?;
+        at_type = Some(field.data_type().clone());
+        let ids = batch
+            .column_by_name("id")
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .ok_or("`id` is not Int64")?;
+        let at = batch
+            .column_by_name("at")
+            .and_then(|c| c.as_any().downcast_ref::<TimestampMicrosecondArray>())
+            .ok_or("`at` is not a microsecond timestamp")?;
+        for row in 0..batch.num_rows() {
+            rows.push((ids.value(row), (!at.is_null(row)).then(|| at.value(row))));
+        }
+    }
+    rows.sort_unstable();
+    Ok((at_type, rows))
+}
+
+/// The structured refusal of a scan whose snapshot's schema is not the one its
+/// query was planned at, wherever it sits in `error`'s chain.
+fn schema_changed(error: &DataFusionError) -> Option<&ScanSchemaChanged> {
+    let root: &(dyn std::error::Error + 'static) = error.find_root();
+    let mut next = Some(root);
+    while let Some(current) = next {
+        if let Some(found) = current.downcast_ref::<ScanSchemaChanged>() {
+            return Some(found);
+        }
+        if let Some(DataFusionError::External(inner)) = current.downcast_ref::<DataFusionError>()
+            && let Some(found) = inner.downcast_ref::<ScanSchemaChanged>()
+        {
+            return Some(found);
+        }
+        next = current.source();
+    }
+    None
+}
+
+/// The Cayenne error at the root of `error`'s chain.
+fn cayenne_error(error: &DataFusionError) -> Option<&cayenne::provider::Error> {
+    let root: &(dyn std::error::Error + 'static) = error.find_root();
+    let mut next = Some(root);
+    while let Some(current) = next {
+        if let Some(found) = current.downcast_ref::<cayenne::provider::Error>() {
+            return Some(found);
+        }
+        if let Some(DataFusionError::External(inner)) = current.downcast_ref::<DataFusionError>()
+            && let Some(found) = inner.downcast_ref::<cayenne::provider::Error>()
+        {
+            return Some(found);
+        }
+        next = current.source();
+    }
+    None
+}
+
+fn files_only() -> VortexConfig {
+    VortexConfig {
+        inline_max_rows: 0,
+        inline_max_bytes: 0,
+        inline_max_buffer_bytes: 0,
+        ..VortexConfig::default()
+    }
+}
+
+/// The two layouts of the replaced rows: in data files, and inlined in the
+/// metastore (the default admission caps).
+fn layouts() -> [(&'static str, VortexConfig); 2] {
+    [("files", files_only()), ("inline", VortexConfig::default())]
+}
+
+async fn create(
+    fixture: &TestFixture,
+    ctx: &SessionContext,
+    name: &str,
+    schema: SchemaRef,
+    primary_key: Vec<String>,
+    config: VortexConfig,
+) -> Result<Arc<CayenneTableProvider>, Box<dyn std::error::Error>> {
+    let table = Arc::new(
+        fixture
+            .data_store
+            .create_with(
+                Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                ctx.runtime_env(),
+                CreateTableOptions {
+                    table_name: name.to_string(),
+                    schema,
+                    primary_key,
+                    on_conflict: None,
+                    base_path: fixture.data_store.base_path(name),
+                    partition_column: None,
+                    vortex_config: config,
+                },
+                cayenne::CayenneTableProviderBuilder::private_to_this_instance,
+            )
+            .await?,
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    Ok(table)
+}
+
+async fn select_all(
+    ctx: &SessionContext,
+    name: &str,
+) -> Result<(Option<DataType>, Rows), Box<dyn std::error::Error>> {
+    let batches = ctx
+        .sql(&format!("SELECT * FROM {name}"))
+        .await?
+        .collect()
+        .await?;
+    Ok(answer(&batches)?)
+}
+
+/// Every check of a table that must hold `rows` at `schema`: its live schema, a
+/// fresh query's types and rows, and the stored schema a catalog handle reads.
+async fn assert_holds(
+    fixture: &TestFixture,
+    ctx: &SessionContext,
+    table: &CayenneTableProvider,
+    name: &str,
+    schema: &SchemaRef,
+    rows: &Rows,
+    context: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(table.table_schema(), *schema, "{context}: the live schema");
+    let (at_type, got) = select_all(ctx, name).await?;
+    assert_eq!(
+        at_type.as_ref(),
+        Some(schema.field(1).data_type()),
+        "{context}: the type a fresh query answers in"
+    );
+    assert_eq!(&got, rows, "{context}: the rows a fresh query returns");
+    let stored = fixture.catalog.get_table(name).await?.schema;
+    assert_eq!(stored, *schema, "{context}: the stored schema");
+    Ok(())
+}
+
+/// What a table must hold once opened again: its name, schema and rows.
+type Expected = (String, SchemaRef, Rows);
+
+/// Open each table of `expected` again from one fresh catalog handle, as a
+/// restarted instance does, and check it holds its rows at its schema. Called
+/// once the test is done with the fixture's own handle: on the object-native
+/// backend the fresh handle takes the location's registry over.
+async fn assert_reopen_holding(
+    fixture: &TestFixture,
+    expected: &[Expected],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let catalog = common::fixture_catalog(fixture.connection_string()).await?;
+    catalog.init().await?;
+    for (name, schema, rows) in expected {
+        let ctx = SessionContext::new();
+        let reopened = Arc::new(
+            fixture
+                .data_store
+                .open_with(
+                    Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+                    ctx.runtime_env(),
+                    name,
+                    cayenne::CayenneTableProviderBuilder::private_to_this_instance,
+                )
+                .await?,
+        );
+        ctx.register_table(name, Arc::clone(&reopened) as Arc<dyn TableProvider>)?;
+        assert_eq!(
+            reopened.table_schema(),
+            *schema,
+            "{name}: the reopened schema"
+        );
+        let (at_type, got) = select_all(&ctx, name).await?;
+        assert_eq!(
+            at_type.as_ref(),
+            Some(schema.field(1).data_type()),
+            "{name}: reopened type"
+        );
+        assert_eq!(&got, rows, "{name}: reopened rows");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_retyping_overwrite_replaces_rows_and_schema_together_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, replaces_rows_and_schema_together)
+}
+
+#[test]
+fn a_retyping_overwrite_replaces_rows_and_schema_together_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, replaces_rows_and_schema_together)
+}
+
+async fn replaces_rows_and_schema_together(
+    fixture: TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut expected: Vec<Expected> = Vec::new();
+    for (layout, config) in layouts() {
+        let name = format!("{TABLE}_{layout}");
+        let ctx = SessionContext::new();
+        let table = create(&fixture, &ctx, &name, naive(), Vec::new(), config).await?;
+        let first = generation(0);
+        common::insert_batch(&table, batch(&naive(), &first)).await?;
+        assert_holds(&fixture, &ctx, &table, &name, &naive(), &first, layout).await?;
+
+        // Naive to zoned, then back: neither widens the other.
+        for (k, schema) in [(1_u64, zoned()), (2, naive())] {
+            let rows = generation(k);
+            let written = table
+                .overwrite_with_schema(
+                    common::single_batch_stream(batch(&schema, &rows)),
+                    4,
+                    &schema,
+                )
+                .await?;
+            assert_eq!(
+                written,
+                u64::try_from(rows.len())?,
+                "{layout} #{k}: rows written"
+            );
+            assert_holds(
+                &fixture,
+                &ctx,
+                &table,
+                &name,
+                &schema,
+                &rows,
+                &format!("{layout} #{k}"),
+            )
+            .await?;
+            // An ordinary write after the retyping writes at the new schema.
+            let extra: Rows = vec![(1_000_000 + i64::try_from(k)?, Some(7))];
+            common::insert_batch(&table, batch(&schema, &extra)).await?;
+            let mut all = rows.clone();
+            all.extend(extra);
+            all.sort_unstable();
+            assert_holds(
+                &fixture,
+                &ctx,
+                &table,
+                &name,
+                &schema,
+                &all,
+                &format!("{layout} #{k} + insert"),
+            )
+            .await?;
+        }
+        table.drain_in_flight_maintenance().await?;
+        let mut last = generation(2);
+        last.push((1_000_002, Some(7)));
+        last.sort_unstable();
+        expected.push((name, naive(), last));
+    }
+    assert_reopen_holding(&fixture, &expected).await
+}
+
+#[test]
+fn a_retyping_the_rule_does_not_allow_changes_nothing_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, refusals_change_nothing)
+}
+
+#[test]
+fn a_retyping_the_rule_does_not_allow_changes_nothing_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, refusals_change_nothing)
+}
+
+/// The refusal `result` must be, and the reason it must name.
+fn assert_refused(result: cayenne::provider::Result<u64>, reason: &str, context: &str) {
+    match result {
+        Err(cayenne::provider::Error::InvalidConfiguration { message, .. }) => assert!(
+            message.contains(reason),
+            "{context}: refused for another reason: {message}"
+        ),
+        other => panic!("{context}: expected a refusal naming '{reason}', got {other:?}"),
+    }
+}
+
+async fn refusals_change_nothing(fixture: TestFixture) -> Result<(), Box<dyn std::error::Error>> {
+    let ctx = SessionContext::new();
+    let rows = generation(0);
+
+    // A key column's type.
+    let keyed = create(
+        &fixture,
+        &ctx,
+        "keyed",
+        naive(),
+        vec!["id".into()],
+        files_only(),
+    )
+    .await?;
+    common::insert_batch(&keyed, batch(&naive(), &rows)).await?;
+    let id_as_text = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        naive().field(1).clone(),
+    ]));
+    let text_rows = RecordBatch::try_new(
+        Arc::clone(&id_as_text),
+        vec![
+            Arc::new(arrow::array::StringArray::from(vec!["1"])),
+            Arc::new(TimestampMicrosecondArray::from(vec![Some(1)])),
+        ],
+    )?;
+    assert_refused(
+        keyed
+            .overwrite_with_schema(common::single_batch_stream(text_rows), 4, &id_as_text)
+            .await,
+        "key",
+        "a key column",
+    );
+    assert_holds(
+        &fixture,
+        &ctx,
+        &keyed,
+        "keyed",
+        &naive(),
+        &rows,
+        "after a key refusal",
+    )
+    .await?;
+
+    // A renamed column.
+    let plain = create(&fixture, &ctx, "plain", naive(), Vec::new(), files_only()).await?;
+    common::insert_batch(&plain, batch(&naive(), &rows)).await?;
+    let renamed = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("at_utc", zoned().field(1).data_type().clone(), true),
+    ]));
+    let renamed_rows = RecordBatch::try_new(
+        Arc::clone(&renamed),
+        batch(&zoned(), &rows).columns().to_vec(),
+    )?;
+    assert_refused(
+        plain
+            .overwrite_with_schema(common::single_batch_stream(renamed_rows), 4, &renamed)
+            .await,
+        "name",
+        "a renamed column",
+    );
+    assert_holds(
+        &fixture,
+        &ctx,
+        &plain,
+        "plain",
+        &naive(),
+        &rows,
+        "after a rename refusal",
+    )
+    .await?;
+
+    // Rows that are not in the schema the overwrite would commit.
+    assert_refused(
+        plain
+            .overwrite_with_schema(
+                common::single_batch_stream(batch(&naive(), &rows)),
+                4,
+                &zoned(),
+            )
+            .await,
+        "not in the schema it commits",
+        "rows in another schema",
+    );
+    assert_holds(
+        &fixture,
+        &ctx,
+        &plain,
+        "plain",
+        &naive(),
+        &rows,
+        "after a mismatched-rows refusal",
+    )
+    .await?;
+
+    // A nested column.
+    let list_of = |zone: Option<&str>| {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "ats",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::Timestamp(TimeUnit::Microsecond, zone.map(Into::into)),
+                    true,
+                ))),
+                true,
+            ),
+        ]))
+    };
+    let lists = create(
+        &fixture,
+        &ctx,
+        "lists",
+        list_of(None),
+        Vec::new(),
+        files_only(),
+    )
+    .await?;
+    let list_rows = |zone: Option<&str>| -> Result<RecordBatch, Box<dyn std::error::Error>> {
+        let schema = list_of(zone);
+        let DataType::List(item) = schema.field(1).data_type().clone() else {
+            unreachable!("the column is a list");
+        };
+        let values = TimestampMicrosecondArray::from(vec![1_i64, 2, 3])
+            .with_timezone_opt(zone.map(Arc::<str>::from));
+        let list = ListArray::try_new(
+            item,
+            arrow::buffer::OffsetBuffer::from_lengths([2, 1]),
+            Arc::new(values),
+            None,
+        )?;
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(vec![1, 2])), Arc::new(list)],
+        )?)
+    };
+    common::insert_batch(&lists, list_rows(None)?).await?;
+    assert_refused(
+        lists
+            .overwrite_with_schema(
+                common::single_batch_stream(list_rows(Some("UTC"))?),
+                4,
+                &list_of(Some("UTC")),
+            )
+            .await,
+        "nested",
+        "a nested column",
+    );
+    assert_eq!(
+        lists.table_schema(),
+        list_of(None),
+        "after a nested refusal"
+    );
+    assert_eq!(
+        fixture.catalog.get_table("lists").await?.schema,
+        list_of(None),
+        "after a nested refusal, stored"
+    );
+    let counted = ctx
+        .sql("SELECT count(*) FROM lists")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(
+        counted[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::PrimitiveArray<Int64Type>>()
+            .map(|c| c.value(0)),
+        Some(2),
+        "after a nested refusal, rows"
+    );
+
+    // A table that keeps its rows in memory reloads instead.
+    let in_memory = create(
+        &fixture,
+        &ctx,
+        "in_memory",
+        naive(),
+        Vec::new(),
+        common::lookup_index::memory_mode_config(),
+    )
+    .await?;
+    common::insert_batch(&in_memory, batch(&naive(), &rows)).await?;
+    assert_refused(
+        in_memory
+            .overwrite_with_schema(
+                common::single_batch_stream(batch(&zoned(), &rows)),
+                4,
+                &zoned(),
+            )
+            .await,
+        "in memory",
+        "a memory-mode table",
+    );
+    assert_eq!(
+        in_memory.table_schema(),
+        naive(),
+        "after a memory-mode refusal"
+    );
+    let (at_type, got) = select_all(&ctx, "in_memory").await?;
+    assert_eq!(at_type.as_ref(), Some(naive().field(1).data_type()));
+    assert_eq!(got, rows, "after a memory-mode refusal, rows");
+    Ok(())
+}
+
+/// A copy in the shared state location may be open on other instances, so it
+/// is not retyped: the writer is refused and changes nothing, and a replica
+/// serving the copy serves it on at its schema.
+#[tokio::test]
+async fn a_copy_in_the_shared_location_is_not_retyped_and_a_replica_serves_on()
+-> Result<(), Box<dyn std::error::Error>> {
+    const LOCATION: &str = "s3://bucket/state/cayenne/v1";
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let open = async |access: Access| -> Result<ObjectNativeCatalog, Box<dyn std::error::Error>> {
+        let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
+            Arc::clone(&objects),
+            Path::from(common::LOCATION_CATALOG),
+            LOCATION,
+            NativeCatalogConfig {
+                access,
+                ..NativeCatalogConfig::default()
+            },
+        )
+        .await?;
+        catalog.init().await?;
+        Ok(catalog)
+    };
+    let writer_catalog = open(Access::Writer).await?;
+    let data_url = common::location_data_url(&writer_catalog, TABLE);
+    let builder = |catalog: Arc<dyn MetadataCatalog>, ctx: &SessionContext| {
+        Ok::<_, url::ParseError>(common::table_builder_on_store(
+            catalog,
+            ctx.runtime_env(),
+            ObjectStoreConfig {
+                url: url::Url::parse(&data_url)?,
+                store: Arc::clone(&objects),
+            },
+        ))
+    };
+    let writer_ctx = SessionContext::new();
+    let writer = Arc::new(
+        builder(Arc::new(writer_catalog), &writer_ctx)?
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: naive(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config: files_only(),
+            })
+            .await?,
+    );
+    writer_ctx.register_table(TABLE, Arc::clone(&writer) as Arc<dyn TableProvider>)?;
+    let rows = generation(0);
+    common::insert_batch(&writer, batch(&naive(), &rows)).await?;
+    writer.drain_in_flight_maintenance().await?;
+
+    let replica_ctx = SessionContext::new();
+    let replica = Arc::new(
+        builder(Arc::new(open(Access::Replica).await?), &replica_ctx)?
+            .open(TABLE)
+            .await?,
+    );
+    replica_ctx.register_table(TABLE, Arc::clone(&replica) as Arc<dyn TableProvider>)?;
+    let serves =
+        async |ctx: &SessionContext, who: &str| -> Result<(), Box<dyn std::error::Error>> {
+            let (at_type, got) = select_all(ctx, TABLE).await?;
+            assert_eq!(
+                at_type.as_ref(),
+                Some(naive().field(1).data_type()),
+                "{who}: type"
+            );
+            assert_eq!(got, rows, "{who}: rows");
+            Ok(())
+        };
+    serves(&replica_ctx, "the replica before").await?;
+
+    assert_refused(
+        writer
+            .overwrite_with_schema(
+                common::single_batch_stream(batch(&zoned(), &generation(1))),
+                4,
+                &zoned(),
+            )
+            .await,
+        "shared state location",
+        "a copy in the shared location",
+    );
+    assert_eq!(writer.table_schema(), naive(), "the writer's schema");
+    serves(&writer_ctx, "the writer after the refusal").await?;
+    serves(&replica_ctx, "the replica after the refusal").await?;
+    Ok(())
+}
+
+/// Whether `path` is a log head: the catalog's or a dataset's.
+fn is_head(path: &Path) -> bool {
+    path.filename() == Some("head")
+}
+
+/// How a retyping's commit fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    /// No object can be written but a log head, so the overwrite fails before
+    /// it publishes anything.
+    BeforePublication,
+    /// Every head write fails: the publication does not land, and the writer
+    /// cannot tell that it did not.
+    PublicationRefused,
+    /// The first head write lands and its answer is lost.
+    PublicationAnswerLost,
+}
+
+#[test]
+fn a_failed_retyping_commit_leaves_one_side_whole() -> Result<(), String> {
+    std::thread::Builder::new()
+        .stack_size(common::TEST_STACK_SIZE)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .thread_stack_size(common::TEST_STACK_SIZE)
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(async {
+                    for failure in [
+                        Failure::BeforePublication,
+                        Failure::PublicationRefused,
+                        Failure::PublicationAnswerLost,
+                    ] {
+                        for (layout, config) in layouts() {
+                            failed_commit(failure, layout, config)
+                                .await
+                                .map_err(|e| format!("{failure:?}, {layout}: {e}"))?;
+                        }
+                    }
+                    Ok(())
+                })
+        })
+        .map_err(|e| e.to_string())?
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
+
+/// A writer whose retyping commit failed serves exactly one side, rows and
+/// schema together, or refuses every query until the dataset loads again; and
+/// an instance that loads it again serves the side the location holds.
+async fn failed_commit(
+    failure: Failure,
+    layout: &str,
+    config: VortexConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let faults: Arc<parking_lot::Mutex<Option<Arc<FaultStore>>>> = Arc::default();
+    let (fixture, _store) = TestFixture::object_native_through({
+        let faults = Arc::clone(&faults);
+        move |store| {
+            let wrapped = Arc::new(FaultStore::new(store));
+            *faults.lock() = Some(Arc::clone(&wrapped));
+            wrapped as Arc<dyn ObjectStore>
+        }
+    })
+    .await?;
+    let faults = faults.lock().clone().ok_or("the fault store")?;
+    let name = format!("{TABLE}_{layout}");
+    let ctx = SessionContext::new();
+    let table = create(&fixture, &ctx, &name, naive(), Vec::new(), config).await?;
+    let old = generation(0);
+    common::insert_batch(&table, batch(&naive(), &old)).await?;
+    table.drain_in_flight_maintenance().await?;
+
+    let new = generation(1);
+    match failure {
+        Failure::BeforePublication => {
+            for op in [Op::Put, Op::Create, Op::MultipartBegin] {
+                faults.fail_while(op, |path| !is_head(path));
+            }
+        }
+        Failure::PublicationRefused => faults.fail_while(Op::Cas, is_head),
+        Failure::PublicationAnswerLost => faults.arm(Op::Cas, is_head, Fault::DropResponse),
+    }
+    let result = table
+        .overwrite_with_schema(
+            common::single_batch_stream(batch(&zoned(), &new)),
+            4,
+            &zoned(),
+        )
+        .await;
+    faults.clear_rules();
+    let landed = match failure {
+        Failure::BeforePublication | Failure::PublicationRefused => {
+            assert!(
+                result.is_err(),
+                "the commit reports its failure, got {result:?}"
+            );
+            false
+        }
+        // The head write landed: a writer that learns so reports success.
+        Failure::PublicationAnswerLost => true,
+    };
+    let (schema, rows) = if landed {
+        (zoned(), new)
+    } else {
+        (naive(), old)
+    };
+    match select_all(&ctx, &name).await {
+        Ok(served) => {
+            assert_eq!(
+                served,
+                (Some(schema.field(1).data_type().clone()), rows.clone()),
+                "the writer serves one side whole ({result:?})"
+            );
+            assert_eq!(table.table_schema(), schema, "the writer's live schema");
+        }
+        Err(refusal) => {
+            assert!(
+                failure != Failure::BeforePublication,
+                "nothing was published, so the writer serves on: {refusal}"
+            );
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("could not confirm whether it committed"),
+                "the writer refuses with the lost-outcome error: {refusal}"
+            );
+        }
+    }
+    let (schema, rows) = if failure == Failure::BeforePublication {
+        // The same retyping commits once the store accepts writes again.
+        let next = generation(2);
+        table
+            .overwrite_with_schema(
+                common::single_batch_stream(batch(&zoned(), &next)),
+                4,
+                &zoned(),
+            )
+            .await?;
+        assert_holds(
+            &fixture,
+            &ctx,
+            &table,
+            &name,
+            &zoned(),
+            &next,
+            "after the retry",
+        )
+        .await?;
+        table.drain_in_flight_maintenance().await?;
+        (zoned(), next)
+    } else {
+        (schema, rows)
+    };
+    drop(ctx);
+    drop(table);
+    assert_reopen_holding(&fixture, &[(name, schema, rows)]).await
+}
+
+#[test]
+fn a_write_planned_before_a_retyping_stores_nothing_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, writes_planned_before)
+}
+
+#[test]
+fn a_write_planned_before_a_retyping_stores_nothing_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, writes_planned_before)
+}
+
+/// A write planned at the naive schema, an append or an overwrite, run after
+/// the table took the zoned one, is refused naming the column, and the table
+/// holds exactly the retyping's rows.
+async fn writes_planned_before(fixture: TestFixture) -> Result<(), Box<dyn std::error::Error>> {
+    for op in [InsertOp::Append, InsertOp::Overwrite] {
+        for (layout, config) in layouts() {
+            let name = format!("{TABLE}_{layout}_{op}")
+                .to_lowercase()
+                .replace(' ', "_");
+            let ctx = SessionContext::new();
+            let table = create(&fixture, &ctx, &name, naive(), Vec::new(), config).await?;
+            common::insert_batch(&table, batch(&naive(), &generation(0))).await?;
+            let stale: Rows = vec![(424_242, Some(7))];
+            let input =
+                MemorySourceConfig::try_new_exec(&[vec![batch(&naive(), &stale)]], naive(), None)?;
+            let write: Arc<dyn ExecutionPlan> = table.insert_into(&ctx.state(), input, op).await?;
+            let next = generation(1);
+            table
+                .overwrite_with_schema(
+                    common::single_batch_stream(batch(&zoned(), &next)),
+                    4,
+                    &zoned(),
+                )
+                .await?;
+            let refusal = collect(write, ctx.task_ctx())
+                .await
+                .err()
+                .ok_or_else(|| format!("{name}: the write planned at the replaced schema ran"))?;
+            match cayenne_error(&refusal) {
+                Some(cayenne::provider::Error::PlannedAtReplacedSchema {
+                    table: refused,
+                    column,
+                    planned,
+                    current,
+                }) => assert_eq!(
+                    (refused.as_str(), column.as_str(), planned, current),
+                    (
+                        name.as_str(),
+                        "at",
+                        naive().field(1).data_type(),
+                        zoned().field(1).data_type()
+                    ),
+                    "{name}: the refusal"
+                ),
+                other => panic!(
+                    "{name}: expected the planned-at-replaced-schema refusal, got {other:?}: {refusal}"
+                ),
+            }
+            assert_holds(&fixture, &ctx, &table, &name, &zoned(), &next, &name).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The planned-at-replaced-schema refusal of `name`'s column `at`, from the
+/// naive type to the zoned one; panics naming `context` on anything else.
+fn assert_planned_at_replaced(refusal: &cayenne::provider::Error, name: &str, context: &str) {
+    match refusal {
+        cayenne::provider::Error::PlannedAtReplacedSchema {
+            table: refused,
+            column,
+            planned,
+            current,
+        } => assert_eq!(
+            (refused.as_str(), column.as_str(), planned, current),
+            (
+                name,
+                "at",
+                naive().field(1).data_type(),
+                zoned().field(1).data_type()
+            ),
+            "{context}: the refusal"
+        ),
+        other => panic!("{context}: expected the planned-at-replaced-schema refusal, got {other}"),
+    }
+}
+
+/// Start retyping `table` to the zoned schema with `next`'s rows, and return
+/// once the retyping is reading them, with the handle that lets it go on and
+/// its task.
+async fn park_retyping(
+    table: &Arc<CayenneTableProvider>,
+    next: &Rows,
+) -> Result<
+    (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<cayenne::provider::Result<u64>>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let (reached, at_rows) = tokio::sync::oneshot::channel::<()>();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let rows = batch(&zoned(), next);
+    let parked = futures::stream::once(async move {
+        let _ = reached.send(());
+        released
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Ok::<RecordBatch, DataFusionError>(rows)
+    });
+    let data = Box::pin(RecordBatchStreamAdapter::new(zoned(), parked));
+    let retyping = tokio::spawn({
+        let table = Arc::clone(table);
+        async move { table.overwrite_with_schema(data, 4, &zoned()).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), at_rows).await??;
+    Ok((release, retyping))
+}
+
+#[test]
+fn a_cdc_append_begun_before_a_retyping_stores_nothing_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, cdc_append_begun_before)
+}
+
+#[test]
+fn a_cdc_append_begun_before_a_retyping_stores_nothing_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, cdc_append_begun_before)
+}
+
+/// A CDC append in the replaced types is refused naming the column, and the
+/// table holds exactly the retyping's rows: one that read the table's naive
+/// schema and then waited for the write lock the retyping holds, with rows in
+/// the zoned types its source now reads, and one begun once the retyping has
+/// published, with rows its source read in the naive types.
+async fn cdc_append_begun_before(fixture: TestFixture) -> Result<(), Box<dyn std::error::Error>> {
+    for waited in [true, false] {
+        for (layout, config) in layouts() {
+            let name = format!(
+                "{TABLE}_cdc_{}_{layout}",
+                if waited { "waited" } else { "after" }
+            );
+            let ctx = SessionContext::new();
+            let table = create(
+                &fixture,
+                &ctx,
+                &name,
+                naive(),
+                vec!["id".to_string()],
+                config,
+            )
+            .await?;
+            common::insert_batch(&table, batch(&naive(), &generation(0))).await?;
+            let next = generation(1);
+            let task_ctx = ctx.task_ctx();
+            let stale: Rows = vec![(424_242, Some(7))];
+            let outcome = if waited {
+                let (release, retyping) = park_retyping(&table, &next).await?;
+                let mut append = Box::pin(table.write_cdc_append_stream(
+                    common::single_batch_stream(batch(&zoned(), &stale)),
+                    &task_ctx,
+                ));
+                assert!(
+                    futures::poll!(&mut append).is_pending(),
+                    "{name}: the CDC append waits for the retyping"
+                );
+                release
+                    .send(())
+                    .map_err(|()| "the retyping stopped reading its rows")?;
+                retyping.await??;
+                tokio::time::timeout(std::time::Duration::from_secs(30), append).await?
+            } else {
+                table
+                    .overwrite_with_schema(
+                        common::single_batch_stream(batch(&zoned(), &next)),
+                        4,
+                        &zoned(),
+                    )
+                    .await?;
+                table
+                    .write_cdc_append_stream(
+                        common::single_batch_stream(batch(&naive(), &stale)),
+                        &task_ctx,
+                    )
+                    .await
+            };
+            match outcome {
+                Ok(write) => {
+                    if write.has_pending_finalize() {
+                        write.finish().await?;
+                    }
+                    let held = select_all(&ctx, &name).await;
+                    panic!(
+                        "{name}: the CDC append in the replaced types was written; the table now answers {held:?}"
+                    );
+                }
+                Err(refusal) => {
+                    if waited {
+                        // Its rows arrive in the new types; it is the schema it
+                        // cast them to that was replaced.
+                        match &refusal {
+                            cayenne::provider::Error::PlannedAtReplacedSchema {
+                                column,
+                                planned,
+                                ..
+                            } => assert_eq!(
+                                (column.as_str(), planned),
+                                ("at", naive().field(1).data_type()),
+                                "{name}: the refusal"
+                            ),
+                            other => panic!(
+                                "{name}: expected the planned-at-replaced-schema refusal, got {other}"
+                            ),
+                        }
+                    }
+                    assert_planned_at_replaced(&refusal, &name, &name);
+                }
+            }
+            assert_holds(&fixture, &ctx, &table, &name, &zoned(), &next, &name).await?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_delete_or_update_planned_before_a_retyping_changes_nothing_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, dml_planned_before)
+}
+
+#[test]
+fn a_delete_or_update_planned_before_a_retyping_changes_nothing_object_native() -> Result<(), String>
+{
+    common::run_with_backend_blocking(BackendType::ObjectNative, dml_planned_before)
+}
+
+/// A DELETE or UPDATE planned at the naive schema, with and without a primary
+/// key, run after the table took the zoned one, is refused naming the column,
+/// and the table holds exactly the retyping's rows. Each statement matches
+/// rows of the retyping too, so one that ran would change them.
+async fn dml_planned_before(fixture: TestFixture) -> Result<(), Box<dyn std::error::Error>> {
+    let next = generation(1);
+    let (kept_id, _) = next[1];
+    let statements = [
+        (
+            "delete",
+            "DELETE FROM {name} WHERE at > TIMESTAMP '1970-01-01 00:00:00'".to_string(),
+        ),
+        (
+            "update",
+            format!(
+                "UPDATE {{name}} SET at = TIMESTAMP '2000-01-01 00:00:00' WHERE id = {kept_id}"
+            ),
+        ),
+    ];
+    for keyed in [false, true] {
+        for (kind, statement) in &statements {
+            for (layout, config) in layouts() {
+                let name = format!(
+                    "{TABLE}_{kind}_{}_{layout}",
+                    if keyed { "keyed" } else { "unkeyed" }
+                );
+                let context = name.clone();
+                let ctx = SessionContext::new();
+                let key = if keyed {
+                    vec!["id".to_string()]
+                } else {
+                    Vec::new()
+                };
+                let table = create(&fixture, &ctx, &name, naive(), key, config).await?;
+                common::insert_batch(&table, batch(&naive(), &generation(0))).await?;
+                let sql = statement.replace("{name}", &name);
+                let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+                table
+                    .overwrite_with_schema(
+                        common::single_batch_stream(batch(&zoned(), &next)),
+                        4,
+                        &zoned(),
+                    )
+                    .await?;
+                match collect(plan, ctx.task_ctx()).await {
+                    Ok(answer) => {
+                        let held = select_all(&ctx, &name).await;
+                        panic!(
+                            "{context}: `{sql}` planned at the replaced schema ran, answering {answer:?}; the table now answers {held:?}"
+                        );
+                    }
+                    Err(refusal) => match cayenne_error(&refusal) {
+                        Some(found) => assert_planned_at_replaced(found, &name, &context),
+                        None => panic!(
+                            "{context}: expected the planned-at-replaced-schema refusal, got {refusal}"
+                        ),
+                    },
+                }
+                assert_holds(&fixture, &ctx, &table, &name, &zoned(), &next, &context).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_staged_append_in_the_replaced_types_stores_nothing() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, staged_append_after)
+}
+
+/// A staged append whose rows are in the naive types, begun after the table
+/// took the zoned schema, is refused naming the column, and the table holds
+/// exactly the retyping's rows: an append staged for its own commit, and one
+/// deferred to a partitioned table's commit. Staging is for tables outside
+/// the object-native location, so this runs on the SQLite metastore only.
+async fn staged_append_after(fixture: TestFixture) -> Result<(), Box<dyn std::error::Error>> {
+    for deferred in [false, true] {
+        for (layout, config) in layouts() {
+            let name = format!(
+                "{TABLE}_staged_{}_{layout}",
+                if deferred { "deferred" } else { "alone" }
+            );
+            let ctx = SessionContext::new();
+            let table = create(&fixture, &ctx, &name, naive(), Vec::new(), config).await?;
+            common::insert_batch(&table, batch(&naive(), &generation(0))).await?;
+            let next = generation(1);
+            table
+                .overwrite_with_schema(
+                    common::single_batch_stream(batch(&zoned(), &next)),
+                    4,
+                    &zoned(),
+                )
+                .await?;
+            let stale = common::single_batch_stream(batch(&naive(), &vec![(424_242, Some(7))]));
+            if deferred {
+                match table.begin_deferred_snapshot_append(stale, 1).await {
+                    Ok(prepared) => {
+                        drop(prepared);
+                        panic!("{name}: an append in the replaced types was staged");
+                    }
+                    Err(refusal) => assert_planned_at_replaced(&refusal, &name, &name),
+                }
+            } else {
+                match table.begin_staged_append(stale, 1).await {
+                    Ok(staged) => {
+                        let committed = staged.commit().await;
+                        let held = select_all(&ctx, &name).await;
+                        panic!(
+                            "{name}: an append in the replaced types was staged; its commit gave {committed:?} and the table now answers {held:?}"
+                        );
+                    }
+                    Err(refusal) => assert_planned_at_replaced(&refusal, &name, &name),
+                }
+            }
+            assert_holds(&fixture, &ctx, &table, &name, &zoned(), &next, &name).await?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_upsert_staged_before_a_retyping_commits_nothing_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, upsert_staged_before)
+}
+
+#[test]
+fn an_upsert_staged_before_a_retyping_commits_nothing_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, upsert_staged_before)
+}
+
+/// An upsert staged in the naive types before the table took the zoned
+/// schema, committed after it through a transaction or on its own, is refused
+/// naming the column, and the table holds exactly the rows written at the
+/// zoned schema. A write at the new schema rebuilds the table's keys first,
+/// which, with a complete read footprint, leaves the commit's conflict check
+/// to the keys it writes: a key no later commit touched.
+async fn upsert_staged_before(fixture: TestFixture) -> Result<(), Box<dyn std::error::Error>> {
+    for through_transaction in [true, false] {
+        for (layout, config) in layouts() {
+            let name = format!(
+                "{TABLE}_upsert_{}_{layout}",
+                if through_transaction {
+                    "transaction"
+                } else {
+                    "alone"
+                }
+            );
+            let ctx = SessionContext::new();
+            let table = create(
+                &fixture,
+                &ctx,
+                &name,
+                naive(),
+                vec!["id".to_string()],
+                config,
+            )
+            .await?;
+            common::insert_batch(&table, batch(&naive(), &generation(0))).await?;
+            let next = generation(1);
+            // A key the retyping's rows do not have, which no commit after the
+            // staging touched.
+            let stale: Rows = vec![(424_242, Some(7))];
+            let token = table.transaction_write_token().await;
+            let staged = table
+                .begin_staged_upsert_occ(
+                    token,
+                    common::single_batch_stream(batch(&naive(), &stale)),
+                    1,
+                )
+                .await?;
+            table
+                .overwrite_with_schema(
+                    common::single_batch_stream(batch(&zoned(), &next)),
+                    4,
+                    &zoned(),
+                )
+                .await?;
+            let extra: Rows = vec![(1_000_001, Some(7))];
+            common::insert_batch(&table, batch(&zoned(), &extra)).await?;
+            let mut held = next.clone();
+            held.extend(extra);
+            held.sort_unstable();
+            let committed = if through_transaction {
+                let transaction = cayenne::CayenneTransaction::new();
+                transaction.register(
+                    table.table_id().to_string(),
+                    token,
+                    table.clone_for_write_operations(),
+                );
+                transaction.set_staged(table.table_id(), staged);
+                transaction.commit().await.map(|_| ())
+            } else {
+                staged
+                    .commit(std::collections::HashSet::new(), true)
+                    .await
+                    .map(|_| ())
+            };
+            match committed {
+                Ok(()) => {
+                    let held = select_all(&ctx, &name).await;
+                    panic!(
+                        "{name}: the upsert staged at the replaced schema committed; the table now answers {held:?}"
+                    );
+                }
+                Err(refusal) => assert_planned_at_replaced(&refusal, &name, &name),
+            }
+            assert_holds(&fixture, &ctx, &table, &name, &zoned(), &held, &name).await?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_write_sent_while_a_retyping_runs_is_refused_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, write_during_retyping)
+}
+
+#[test]
+fn a_write_sent_while_a_retyping_runs_is_refused_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, write_during_retyping)
+}
+
+/// While a retyping reads its rows, an append and an overwrite are refused
+/// with `TableSchemaChanging` and a scan reads the replaced rows; once it has
+/// published, writes at the new schema are admitted.
+async fn write_during_retyping(fixture: TestFixture) -> Result<(), Box<dyn std::error::Error>> {
+    for (layout, config) in layouts() {
+        let name = format!("{TABLE}_{layout}");
+        let ctx = SessionContext::new();
+        let table = create(&fixture, &ctx, &name, naive(), Vec::new(), config).await?;
+        let old = generation(0);
+        common::insert_batch(&table, batch(&naive(), &old)).await?;
+
+        let next = generation(1);
+        let (release, retyping) = park_retyping(&table, &next).await?;
+
+        for op in [InsertOp::Append, InsertOp::Overwrite] {
+            // A refusal is immediate; an admitted write would wait for the
+            // retyping, which waits for this test to release its rows.
+            let sent = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                common::write_batches(&table, vec![batch(&naive(), &vec![(424_242, Some(7))])], op),
+            )
+            .await
+            .map_err(|_| {
+                format!(
+                    "{layout}: an {op} sent while the retyping runs was admitted, and waits for it"
+                )
+            })?;
+            let refusal = sent.err().ok_or_else(|| {
+                format!("{layout}: an {op} sent while the retyping runs was admitted")
+            })?;
+            match cayenne_error(&refusal) {
+                Some(cayenne::provider::Error::TableSchemaChanging { table: refused }) => {
+                    assert_eq!(refused, &name, "{layout} {op}: the refused table");
+                }
+                other => {
+                    panic!("{layout} {op}: expected TableSchemaChanging, got {other:?}: {refusal}")
+                }
+            }
+        }
+        assert_eq!(
+            select_all(&ctx, &name).await?,
+            (Some(naive().field(1).data_type().clone()), old.clone()),
+            "{layout}: a scan while the retyping runs"
+        );
+
+        release
+            .send(())
+            .map_err(|()| "the retyping stopped reading its rows")?;
+        let written = retyping.await??;
+        assert_eq!(
+            written,
+            u64::try_from(next.len())?,
+            "{layout}: rows written"
+        );
+        let extra: Rows = vec![(1_000_001, Some(7))];
+        common::insert_batch(&table, batch(&zoned(), &extra)).await?;
+        let mut all = next.clone();
+        all.extend(extra);
+        all.sort_unstable();
+        assert_holds(&fixture, &ctx, &table, &name, &zoned(), &all, layout).await?;
+    }
+    Ok(())
+}
+
+/// What a reader saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Seen {
+    /// Exactly the replaced rows, at the replaced schema.
+    Old,
+    /// Exactly the new rows, at the new schema.
+    New,
+    /// `ScanSchemaChanged`: bound to the replaced schema, captured the new.
+    Refused,
+}
+
+/// How a reader runs its scan.
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    /// Built and run at once.
+    Fresh,
+    /// Built, so it captured a snapshot, then run after a yield.
+    Captured,
+}
+
+const SHAPES: [Shape; 2] = [Shape::Fresh, Shape::Captured];
+
+struct Side<'a> {
+    schema: &'a SchemaRef,
+    rows: &'a Rows,
+}
+
+fn judge(
+    result: Result<Vec<RecordBatch>, DataFusionError>,
+    old: &Side<'_>,
+    new: &Side<'_>,
+) -> Result<Seen, String> {
+    match result {
+        Ok(batches) => {
+            let (at_type, rows) = answer(&batches)?;
+            let at_type = at_type.ok_or("an empty answer")?;
+            if at_type == *old.schema.field(1).data_type() && rows == *old.rows {
+                Ok(Seen::Old)
+            } else if at_type == *new.schema.field(1).data_type() && rows == *new.rows {
+                Ok(Seen::New)
+            } else {
+                let which = if rows == *old.rows {
+                    "the replaced rows"
+                } else if rows == *new.rows {
+                    "the new rows"
+                } else {
+                    "rows of neither side"
+                };
+                Err(format!("{which} ({} rows) at {at_type}", rows.len()))
+            }
+        }
+        Err(error) => match schema_changed(&error) {
+            Some(changed)
+                if changed.column == "at"
+                    && changed.old_type == *old.schema.field(1).data_type()
+                    && changed.new_type == *new.schema.field(1).data_type() =>
+            {
+                Ok(Seen::Refused)
+            }
+            _ => Err(format!("an error other than the schema change: {error}")),
+        },
+    }
+}
+
+/// One scan: the snapshot visible before it was built, and its outcome.
+async fn read_once(
+    ctx: &SessionContext,
+    table: &CayenneTableProvider,
+    shape: Shape,
+) -> (String, Result<Vec<RecordBatch>, DataFusionError>) {
+    let before = table.current_snapshot_id();
+    let state = ctx.state();
+    let result = async {
+        let plan = table.scan(&state, None, &[], None).await?;
+        if matches!(shape, Shape::Captured) {
+            tokio::task::yield_now().await;
+        }
+        collect(plan, ctx.task_ctx()).await
+    }
+    .await;
+    (before, result)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_concurrent_reader_sees_one_side_or_is_refused_sqlite()
+-> Result<(), Box<dyn std::error::Error>> {
+    concurrent_readers(BackendType::Sqlite).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_concurrent_reader_sees_one_side_or_is_refused_object_native()
+-> Result<(), Box<dyn std::error::Error>> {
+    concurrent_readers(BackendType::ObjectNative).await
+}
+
+/// One reader's scans during one retyping: whether each started while the
+/// retyping ran, whether the new snapshot was visible before it was built, its
+/// shape and what it saw.
+type Observation = (bool, bool, Shape, Result<Seen, String>);
+
+/// Retype a table `STRESS_RETYPES` times, between the naive and the zoned
+/// schema, with `STRESS_READERS` readers scanning across each retyping and two
+/// scans held across it:
+///
+/// - every scan returns exactly the replaced rows at the replaced schema,
+///   exactly the new rows at the new schema, or `ScanSchemaChanged`;
+/// - a scan built once the new snapshot was visible returns the new rows;
+/// - a scan built before the retyping and run after it returns the replaced
+///   rows; one built after it returns the new rows;
+/// - scans started while the retyping ran saw both sides, so the run raced it.
+async fn concurrent_readers(backend: BackendType) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = TestFixture::new(backend).await?;
+    let mut report = Vec::new();
+    let mut expected: Vec<Expected> = Vec::new();
+    for (layout, config) in layouts() {
+        let name = format!("{TABLE}_{layout}");
+        let ctx = Arc::new(SessionContext::new());
+        let table = create(&fixture, &ctx, &name, naive(), Vec::new(), config).await?;
+        let mut rows = generation(0);
+        let mut schema = naive();
+        common::insert_batch(&table, batch(&schema, &rows)).await?;
+        let mut failures_per_retype = Vec::with_capacity(STRESS_RETYPES);
+        let mut tally = std::collections::BTreeMap::<(bool, bool, Seen), usize>::new();
+        for k in 1..=u64::try_from(STRESS_RETYPES)? {
+            let next_schema = if k % 2 == 1 { zoned() } else { naive() };
+            let next_rows = generation(k);
+            let held_scan = table.scan(&ctx.state(), None, &[], None).await?;
+            let old_snapshot = table.current_snapshot_id();
+
+            let began = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut readers = Vec::with_capacity(STRESS_READERS);
+            for reader in 0..STRESS_READERS {
+                let (ctx, table, began, stop) = (
+                    Arc::clone(&ctx),
+                    Arc::clone(&table),
+                    Arc::clone(&began),
+                    Arc::clone(&stop),
+                );
+                readers.push(tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    let mut turn = reader;
+                    // Keep reading until the retyping returned, then twice more.
+                    let mut after = 0;
+                    while after < 2 {
+                        let in_flight =
+                            began.load(Ordering::Acquire) && !stop.load(Ordering::Acquire);
+                        if stop.load(Ordering::Acquire) {
+                            after += 1;
+                        }
+                        let shape = SHAPES[turn % SHAPES.len()];
+                        turn += 1;
+                        seen.push((in_flight, shape, read_once(&ctx, &table, shape).await));
+                    }
+                    seen
+                }));
+            }
+            tokio::task::yield_now().await;
+            began.store(true, Ordering::Release);
+            table
+                .overwrite_with_schema(
+                    common::single_batch_stream(batch(&next_schema, &next_rows)),
+                    4,
+                    &next_schema,
+                )
+                .await?;
+            stop.store(true, Ordering::Release);
+            let new_snapshot = table.current_snapshot_id();
+            let old = Side {
+                schema: &schema,
+                rows: &rows,
+            };
+            let new = Side {
+                schema: &next_schema,
+                rows: &next_rows,
+            };
+
+            let mut failures = Vec::new();
+            let mut observations: Vec<Observation> = Vec::new();
+            for reader in readers {
+                for (in_flight, shape, (before, result)) in reader.await? {
+                    observations.push((
+                        in_flight,
+                        before == new_snapshot,
+                        shape,
+                        judge(result, &old, &new),
+                    ));
+                }
+            }
+            for (in_flight, visible, shape, seen) in &observations {
+                match seen {
+                    Ok(seen) => {
+                        *tally.entry((*in_flight, *visible, *seen)).or_default() += 1;
+                        if *visible && *seen != Seen::New {
+                            failures.push(format!(
+                                "a {shape:?} scan built once the new snapshot was visible saw {seen:?}"
+                            ));
+                        }
+                    }
+                    Err(problem) => failures.push(format!("a {shape:?} scan saw {problem}")),
+                }
+            }
+            let held = [
+                (
+                    "the scan built before",
+                    judge(collect(held_scan, ctx.task_ctx()).await, &old, &new),
+                    Seen::Old,
+                ),
+                (
+                    "a scan built after",
+                    judge(read_once(&ctx, &table, Shape::Fresh).await.1, &old, &new),
+                    Seen::New,
+                ),
+            ];
+            for (what, seen, expected) in held {
+                if seen.as_ref() != Ok(&expected) {
+                    failures.push(format!("{what} saw {seen:?}, expected {expected:?}"));
+                }
+            }
+            if new_snapshot == old_snapshot {
+                failures.push("the retyping published no new snapshot".to_string());
+            }
+            if table.table_schema() != next_schema {
+                failures.push(format!("the live schema is {:?}", table.table_schema()));
+            }
+            failures_per_retype.push(failures);
+            rows = next_rows;
+            schema = next_schema;
+        }
+        let mut failed: Vec<(usize, Vec<String>)> = failures_per_retype
+            .into_iter()
+            .enumerate()
+            .filter(|(_, failures)| !failures.is_empty())
+            .collect();
+        // Scans started while a retyping ran saw both sides: the run raced
+        // the retypings, not only read before and after them.
+        for seen in [Seen::Old, Seen::New] {
+            if !tally
+                .keys()
+                .any(|(in_flight, _, s)| *in_flight && *s == seen)
+            {
+                failed.push((
+                    STRESS_RETYPES,
+                    vec![format!("no scan started while a retyping ran saw {seen:?}")],
+                ));
+            }
+        }
+        let line = format!(
+            "{} {layout}: {STRESS_RETYPES} retypings, {} failures; outcomes (started while it ran, new snapshot visible before the scan, seen) {tally:?}",
+            backend.name(),
+            failed.len()
+        );
+        eprintln!("{line}");
+        for (k, failures) in failed.iter().take(10) {
+            eprintln!("  retyping {}: {failures:?}", k + 1);
+        }
+        report.push((line, failed.len()));
+        table.drain_in_flight_maintenance().await?;
+        expected.push((name, schema, rows));
+    }
+    let failed: usize = report.iter().map(|(_, n)| n).sum();
+    assert_eq!(failed, 0, "retypings with failures: {report:#?}");
+    assert_reopen_holding(&fixture, &expected).await
+}

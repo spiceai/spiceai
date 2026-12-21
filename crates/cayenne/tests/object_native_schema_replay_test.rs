@@ -49,6 +49,8 @@ use cayenne::metastore::object_native::{Access, NativeCatalogConfig, ObjectNativ
 use cayenne::{CayenneTableProvider, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::TableProvider;
+use datafusion::error::DataFusionError;
+use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{DataFrame, SessionContext};
 use futures::TryStreamExt;
 use object_store::memory::InMemory;
@@ -67,8 +69,8 @@ const TABLE: &str = "orders";
 /// model's driver said it does.
 mod model {
     pub use cayenne_metastore_model::{
-        SCHEMA_INSTANCES as INSTANCES, SchemaAction as Action, SchemaProtocol as Protocol,
-        SchemaState as State, SchemaStatus as Status,
+        SCHEMA_INSTANCES as INSTANCES, SCHEMA_RETYPED as RETYPED, SchemaAction as Action,
+        SchemaProtocol as Protocol, SchemaState as State, SchemaStatus as Status,
     };
 }
 
@@ -94,6 +96,8 @@ fn traces(text: &str) -> Vec<Trace> {
 
 /// The Arrow schema of the model's source schema `schema`. Schema 2, a change no
 /// policy applies in place, has no counterpart: the design never stores it.
+/// Schema 3 is the source read as another Spice version reads it: `v` as text,
+/// which does not widen `Int32`.
 fn arrow_schema(schema: u8) -> Result<SchemaRef, String> {
     match schema {
         0 => Ok(Arc::new(Schema::new(vec![
@@ -104,6 +108,10 @@ fn arrow_schema(schema: u8) -> Result<SchemaRef, String> {
             Field::new("id", DataType::Int64, false),
             Field::new("v", DataType::Int64, false),
             Field::new("extra", DataType::Utf8, true),
+        ]))),
+        model::RETYPED => Ok(Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Utf8, false),
         ]))),
         other => Err(format!("schema {other} has no Cayenne counterpart")),
     }
@@ -126,7 +134,7 @@ fn shape(schema: &Schema) -> Vec<(String, DataType)> {
 
 /// Which model schema the Arrow `schema` is, if any.
 fn model_schema_of(schema: &Schema) -> Option<u8> {
-    (0..=1).find(|candidate| {
+    [0, 1, model::RETYPED].into_iter().find(|candidate| {
         arrow_schema(*candidate).is_ok_and(|arrow| shape(&arrow) == shape(schema))
     })
 }
@@ -169,7 +177,10 @@ fn rows_of(batches: &[RecordBatch], schema: u8) -> Result<Vec<Row>, String> {
             .as_any()
             .downcast_ref::<Int64Array>()
             .ok_or("id is not Int64")?;
-        let v = arrow::compute::cast(column("v")?, &DataType::Int64).map_err(|e| e.to_string())?;
+        // Text under the retyped schema: read through `Utf8` to the integer it holds.
+        let v = arrow::compute::cast(column("v")?, &DataType::Utf8)
+            .and_then(|v| arrow::compute::cast(&v, &DataType::Int64))
+            .map_err(|e| e.to_string())?;
         let v = v
             .as_any()
             .downcast_ref::<Int64Array>()
@@ -239,6 +250,8 @@ struct Node {
     table: Arc<CayenneTableProvider>,
     /// The plan the instance cached.
     kept: Option<DataFrame>,
+    /// The write the instance planned and has not run, with the row it adds.
+    begun: Option<(Arc<dyn ExecutionPlan>, Row)>,
 }
 
 /// What the replay drove and what it only counted, across traces.
@@ -261,6 +274,10 @@ struct Tally {
     deferred: usize,
     /// Fresh queries whose rows were compared.
     answers: usize,
+    /// Steps the design never takes that the code refused, changing nothing.
+    refused: usize,
+    /// Writes planned before a retyping that the code refused once it ran.
+    refused_writes: usize,
     traces: usize,
     steps: usize,
 }
@@ -274,6 +291,8 @@ impl Tally {
             *self.counted.entry(name).or_default() += n;
         }
         self.replans += other.replans;
+        self.refused += other.refused;
+        self.refused_writes += other.refused_writes;
         self.conformed += other.conformed;
         self.cast_errors += other.cast_errors;
         self.adoptions += other.adoptions;
@@ -284,16 +303,46 @@ impl Tally {
     }
 }
 
+/// Whether `error` is Cayenne's refusal of a write planned at a schema the
+/// table has since replaced.
+fn planned_at_replaced_schema(error: &DataFusionError) -> bool {
+    let is_refusal = |error: &(dyn std::error::Error + 'static)| {
+        matches!(
+            error.downcast_ref::<cayenne::provider::Error>(),
+            Some(cayenne::provider::Error::PlannedAtReplacedSchema { .. })
+        )
+    };
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = next {
+        if is_refusal(current) {
+            return true;
+        }
+        if let Some(DataFusionError::External(inner)) = current.downcast_ref::<DataFusionError>()
+            && is_refusal(inner.as_ref())
+        {
+            return true;
+        }
+        next = current.source();
+    }
+    false
+}
+
 fn name_of(action: Action) -> &'static str {
     match action {
         Action::SourceWidens => "SourceWidens",
         Action::SourceChangesIncompatibly => "SourceChangesIncompatibly",
         Action::SourceReverts => "SourceReverts",
+        Action::SpiceRetypes => "SpiceRetypes",
+        Action::Retype(_) => "Retype",
+        Action::InstallSchema(_) => "InstallSchema",
         Action::Open(_) => "Open",
+        Action::OpenAlone(_) => "OpenAlone",
         Action::TakeLease(_) => "TakeLease",
         Action::CommitSchema(_) => "CommitSchema",
         Action::CommitCheckpoint(_) => "CommitCheckpoint",
         Action::Write(_) => "Write",
+        Action::BeginWrite(_) => "BeginWrite",
+        Action::CommitWrite(_) => "CommitWrite",
         Action::Follow(_) => "Follow",
         Action::Plan(_) => "Plan",
         Action::Run(_) => "Run",
@@ -408,8 +457,16 @@ impl Real {
     }
 
     /// Start instance `i` with the dataset registered at model schema
-    /// `registered`, as the writer or as a replica.
-    async fn start(&mut self, i: usize, writer: bool, registered: u8) -> Result<(), String> {
+    /// `registered`, as the writer or as a replica; `private` when the copy is
+    /// in the instance's own location, which the runtime declares to the table
+    /// (`CayenneTableProviderBuilder::private_to_this_instance`).
+    async fn start(
+        &mut self,
+        i: usize,
+        writer: bool,
+        registered: u8,
+        private: bool,
+    ) -> Result<(), String> {
         let requests = Arc::new(FaultStore::new(Arc::clone(&self.objects)));
         let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
         self.clients.push((
@@ -442,30 +499,36 @@ impl Real {
             .clone();
         let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
         let ctx = SessionContext::new();
-        let table = crate::common::table_builder_on_store(
+        let builder = crate::common::table_builder_on_store(
             Arc::clone(&catalog),
             ctx.runtime_env(),
             ObjectStoreConfig {
                 url: url::Url::parse(&data_url).map_err(|e| e.to_string())?,
                 store: Arc::clone(&store),
             },
-        )
-        .create(CreateTableOptions {
-            table_name: TABLE.to_string(),
-            schema: arrow_schema(registered)?,
-            primary_key: Vec::new(),
-            on_conflict: None,
-            base_path: data_url.clone(),
-            partition_column: None,
-            vortex_config: self.vortex_config(i),
-        })
-        .await
-        .map_err(|e| {
-            format!(
-                "instance {i} opens the dataset as {}: {e}",
-                if writer { "the writer" } else { "a replica" }
-            )
-        })?;
+        );
+        let builder = if private {
+            builder.private_to_this_instance()
+        } else {
+            builder
+        };
+        let table = builder
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: arrow_schema(registered)?,
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config: self.vortex_config(i),
+            })
+            .await
+            .map_err(|e| {
+                format!(
+                    "instance {i} opens the dataset as {}: {e}",
+                    if writer { "the writer" } else { "a replica" }
+                )
+            })?;
         let table = Arc::new(table);
         ctx.register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
             .map_err(|e| e.to_string())?;
@@ -516,6 +579,7 @@ impl Real {
             ctx,
             table,
             kept: None,
+            begun: None,
         });
         Ok(())
     }
@@ -552,11 +616,77 @@ impl Real {
             .map_err(|e| format!("instance {i} runs {sql}: {e}"))
     }
 
+    /// The next row to write at model schema `schema`, and the statement that
+    /// writes it.
+    fn next_write(&mut self, schema: u8) -> (String, Row) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let v = written_value(id, schema);
+        let (sql, extra) = if schema == model::RETYPED {
+            (format!("INSERT INTO {TABLE} VALUES ({id}, '{v}')"), None)
+        } else if schema == 1 {
+            let extra = format!("e{id}");
+            (
+                format!("INSERT INTO {TABLE} VALUES ({id}, {v}, '{extra}')"),
+                Some(extra),
+            )
+        } else {
+            (format!("INSERT INTO {TABLE} VALUES ({id}, {v})"), None)
+        };
+        (sql, Row { id, v, extra })
+    }
+
     /// The model schema instance `i`'s table holds now.
     fn table_schema(&self, i: usize) -> Result<u8, String> {
         let schema = self.node(i)?.table.table_schema();
         model_schema_of(&schema)
             .ok_or_else(|| format!("instance {i} serves a schema of no model schema: {schema:?}"))
+    }
+
+    /// The writer's reload for a retyping: every row the source holds, read at
+    /// the retyped schema, to replace the copy's rows and its schema.
+    fn retyped_rows(&self) -> Result<(SchemaRef, RecordBatch), String> {
+        let schema = arrow_schema(model::RETYPED)?;
+        let mut rows = self.oracle.clone();
+        rows.sort();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|row| row.v.to_string()).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok((schema, batch))
+    }
+
+    /// Attempt `action`, a step the design never takes, which the code must
+    /// refuse: a retyping of a copy in the shared location.
+    async fn refuse(&mut self, action: Action) -> Result<(), String> {
+        let Action::Retype(i) = action else {
+            return Err(format!("no refusal is expected of {action:?}"));
+        };
+        let (schema, batch) = self.retyped_rows()?;
+        match self
+            .node(i)?
+            .table
+            .overwrite_with_schema(crate::common::single_batch_stream(batch), 2, &schema)
+            .await
+        {
+            Err(cayenne::provider::Error::InvalidConfiguration { message, .. })
+                if message.contains("shared state location") =>
+            {
+                self.tally.refused += 1;
+                Ok(())
+            }
+            other => Err(format!(
+                "instance {i} retypes a copy in the shared location: expected the refusal, got {other:?}"
+            )),
+        }
     }
 
     /// Drive `action`, which takes the design from `s` to `n`.
@@ -565,15 +695,37 @@ impl Real {
         let mut counted = false;
         match action {
             // The source is the driver's: the copy only sees what a writer commits.
-            Action::SourceWidens | Action::SourceChangesIncompatibly | Action::SourceReverts => {
+            Action::SourceWidens
+            | Action::SourceChangesIncompatibly
+            | Action::SourceReverts
+            | Action::SpiceRetypes => {
                 counted = true;
             }
-            Action::Open(i) | Action::Retry(i) => {
+            Action::Retype(i) => {
+                let (schema, batch) = self.retyped_rows()?;
+                let node = self.node(i)?;
+                node.table
+                    .overwrite_with_schema(crate::common::single_batch_stream(batch), 2, &schema)
+                    .await
+                    .map_err(|e| format!("instance {i} retypes the copy: {e}"))?;
+                node.table
+                    .flush_pending_maintenance()
+                    .await
+                    .map_err(|e| format!("drain instance {i}'s maintenance: {e}"))?;
+            }
+            Action::InstallSchema(_) => {
+                return Err("the design installs a retyped schema with its rows".into());
+            }
+            Action::Open(i) | Action::Retry(i) | Action::OpenAlone(i) => {
                 let copy = n.copy.as_ref().ok_or("the copy exists once opened")?;
+                let private = copy.private_to == Some(i);
                 let writer = copy.writer == Some(i);
                 let registered = match s.copy.as_ref() {
                     // The first instance creates the copy.
                     None => copy.schema,
+                    // A retyped copy's writer registers at the retyped source,
+                    // as the runtime reads it.
+                    Some(before) if writer && before.schema == model::RETYPED => model::RETYPED,
                     // A writer registers at the runtime's checkpoint of the
                     // schema, which may lag what the copy's log committed.
                     Some(before) if writer => before.checkpoint,
@@ -582,18 +734,19 @@ impl Real {
                     Some(_) if s.source <= 1 => s.source,
                     Some(before) => before.checkpoint,
                 };
-                self.start(i, writer, registered).await?;
+                self.start(i, writer, registered, private).await?;
             }
             Action::TakeLease(i) => {
                 // The lease passes: the replica's dataset is reloaded as the
                 // writer, registered at the narrowest schema it knows of.
                 let copy = s.copy.as_ref().ok_or("a lease needs a copy")?;
                 let registered = s.instances[i].bound.min(copy.checkpoint);
+                let private = copy.private_to == Some(i);
                 let kept = self.nodes[i]
                     .as_ref()
                     .is_some_and(|node| node.kept.is_some());
                 self.nodes[i] = None;
-                self.start(i, true, registered).await?;
+                self.start(i, true, registered, private).await?;
                 if kept {
                     // A cached plan of the old registration is planned again.
                     let node = self.nodes[i].as_mut().ok_or("started")?;
@@ -632,26 +785,63 @@ impl Real {
                 }
             }
             Action::Write(i) => {
-                let schema = s.instances[i].bound;
-                let id = self.next_id;
-                self.next_id += 1;
-                let v = written_value(id, schema);
-                let (sql, extra) = if schema == 1 {
-                    let extra = format!("e{id}");
-                    (
-                        format!("INSERT INTO {TABLE} VALUES ({id}, {v}, '{extra}')"),
-                        Some(extra),
-                    )
-                } else {
-                    (format!("INSERT INTO {TABLE} VALUES ({id}, {v})"), None)
-                };
+                let (sql, row) = self.next_write(s.instances[i].bound);
                 self.sql(i, &sql).await?;
                 self.node(i)?
                     .table
                     .flush_pending_maintenance()
                     .await
                     .map_err(|e| format!("drain instance {i}'s maintenance: {e}"))?;
-                self.oracle.push(Row { id, v, extra });
+                self.oracle.push(row);
+            }
+            Action::BeginWrite(i) => {
+                let (sql, row) = self.next_write(s.instances[i].bound);
+                let node = self.nodes[i].as_mut().ok_or("not running")?;
+                let plan = node
+                    .ctx
+                    .sql(&sql)
+                    .await
+                    .map_err(|e| format!("instance {i} plans {sql}: {e}"))?
+                    .create_physical_plan()
+                    .await
+                    .map_err(|e| format!("instance {i} plans {sql}: {e}"))?;
+                node.begun = Some((plan, row));
+            }
+            Action::CommitWrite(i) => {
+                let planned = s.instances[i].begun_write.ok_or("no write was begun")?;
+                let stored = s.copy.as_ref().ok_or("a write needs a copy")?.schema;
+                let reads = planned == stored || (planned == 0 && stored == 1);
+                let node = self.nodes[i].as_mut().ok_or("not running")?;
+                let (plan, row) = node.begun.take().ok_or("the instance planned no write")?;
+                let ran = collect(plan, node.ctx.task_ctx()).await;
+                match (reads, ran) {
+                    (true, Ok(_)) => {
+                        self.node(i)?
+                            .table
+                            .flush_pending_maintenance()
+                            .await
+                            .map_err(|e| format!("drain instance {i}'s maintenance: {e}"))?;
+                        self.oracle.push(row);
+                    }
+                    (true, Err(e)) => {
+                        return Err(format!(
+                            "instance {i}'s write planned at schema {planned} failed at stored schema {stored}: {e}"
+                        ));
+                    }
+                    (false, Ok(_)) => {
+                        return Err(format!(
+                            "a copy holds only rows its stored schema reads: instance {i}'s write planned at schema {planned} stored rows under schema {stored}"
+                        ));
+                    }
+                    (false, Err(e)) => {
+                        if !planned_at_replaced_schema(&e) {
+                            return Err(format!(
+                                "instance {i}'s write planned at schema {planned} failed other than by the planned-schema refusal: {e}"
+                            ));
+                        }
+                        self.tally.refused_writes += 1;
+                    }
+                }
             }
             Action::Follow(i) => {
                 let before = self.table_schema(i)?;
@@ -885,28 +1075,23 @@ impl Real {
 
 /// Replay `trace` through the design and the real instances; with `control`,
 /// also through that control's model, which must break the trace's property
-/// at its last step.
+/// at its last step. With `refused`, the trace leaves the design at a step the
+/// design never takes: the code must refuse that step and leave the instances
+/// as they were, and the replay ends there.
 async fn replay(
     trace: &Trace,
     control: Option<&str>,
+    refused: bool,
     backend: Backend,
     layout: Layout,
 ) -> Result<Tally, String> {
     let design = Protocol::new("schema");
-    let broken = control.map(Protocol::new);
-    let mut s = State::default();
-    let mut c = State::default();
-    let mut real = Real::new(backend, layout);
-    for (step, text) in trace.actions.iter().enumerate() {
-        let context = |e: String| format!("step {step} {text}: {e}");
-        let action = Action::parse(text).map_err(context)?;
-        if !design.enabled(&s).contains(&action) {
-            return Err(context("not enabled in the design".into()));
-        }
-        let n = design
-            .step(&s, action)
-            .ok_or_else(|| context("changes nothing in the design".into()))?;
-        if let Some(broken) = &broken {
+    if let Some(control) = control {
+        let broken = Protocol::new(control);
+        let mut c = State::default();
+        for (step, text) in trace.actions.iter().enumerate() {
+            let context = |e: String| format!("step {step} {text}: {e}");
+            let action = Action::parse(text).map_err(context)?;
             c = broken
                 .step(&c, action)
                 .ok_or_else(|| context("changes nothing in the control".into()))?;
@@ -919,6 +1104,29 @@ async fn replay(
                 )));
             }
         }
+    }
+    let mut s = State::default();
+    let mut real = Real::new(backend, layout);
+    for (step, text) in trace.actions.iter().enumerate() {
+        let context = |e: String| format!("step {step} {text}: {e}");
+        let action = Action::parse(text).map_err(context)?;
+        if !design.enabled(&s).contains(&action) {
+            if !refused {
+                return Err(context("not enabled in the design".into()));
+            }
+            real.refuse(action).await.map_err(context)?;
+            real.check(&s).await.map_err(context)?;
+            real.quiesce().await.map_err(context)?;
+            real.tally.steps += 1;
+            real.tally.traces += 1;
+            return Ok(real.tally);
+        }
+        if refused && step + 1 == trace.actions.len() {
+            return Err(context("the design takes every step of the trace".into()));
+        }
+        let n = design
+            .step(&s, action)
+            .ok_or_else(|| context("changes nothing in the design".into()))?;
         let broken_design = design.violated(&n);
         if !broken_design.is_empty() {
             return Err(context(format!("the design breaks {broken_design:?}")));
@@ -937,6 +1145,21 @@ const BACKENDS: [Backend; 2] = [Backend::InMemory, Backend::Local];
 const LAYOUTS: [Layout; 2] = [Layout::Files, Layout::Inline];
 
 async fn replay_all(text: &str, control: Option<&str>) -> Tally {
+    replay_all_with(text, control, false).await
+}
+
+async fn replay_all_with(text: &str, control: Option<&str>, refused: bool) -> Tally {
+    replay_cases(text, control, refused, &BACKENDS, &LAYOUTS).await
+}
+
+/// Replay `text`'s traces on each of `backends` and `layouts`.
+async fn replay_cases(
+    text: &str,
+    control: Option<&str>,
+    refused: bool,
+    backends: &[Backend],
+    layouts: &[Layout],
+) -> Tally {
     let traces = traces(text);
     let selected: Vec<&Trace> = traces
         .iter()
@@ -944,10 +1167,10 @@ async fn replay_all(text: &str, control: Option<&str>) -> Tally {
         .collect();
     assert!(!selected.is_empty(), "{control:?}: no traces to replay");
     let mut tally = Tally::default();
-    for backend in BACKENDS {
-        for layout in LAYOUTS {
+    for &backend in backends {
+        for &layout in layouts {
             for (index, trace) in selected.iter().enumerate() {
-                match replay(trace, control, backend, layout).await {
+                match replay(trace, control, refused, backend, layout).await {
                     Ok(one) => tally.merge(one),
                     Err(error) => panic!(
                         "{} {} #{index} ({backend:?}, {layout:?}) {:?}: {error}",
@@ -958,7 +1181,7 @@ async fn replay_all(text: &str, control: Option<&str>) -> Tally {
         }
     }
     eprintln!(
-        "{}: {} traces, {} steps; driven {:?}; counted {:?}; replans {}, conformed {}, cast errors {}, adoptions {}, deferred checks {}, compared answers {}",
+        "{}: {} traces, {} steps; driven {:?}; counted {:?}; replans {}, conformed {}, cast errors {}, adoptions {}, deferred checks {}, compared answers {}, refused writes {}",
         control.unwrap_or("schema"),
         tally.traces,
         tally.steps,
@@ -969,7 +1192,8 @@ async fn replay_all(text: &str, control: Option<&str>) -> Tally {
         tally.cast_errors,
         tally.adoptions,
         tally.deferred,
-        tally.answers
+        tally.answers,
+        tally.refused_writes
     );
     tally
 }
@@ -1001,9 +1225,17 @@ async fn object_native_schema_replay_kept_plan_overflow() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn object_native_schema_replay_design() {
-    let tally = replay_all(include_str!("traces/schema.jsonl"), None).await;
+/// The design's traces on one backend and layout; one test each, so no one
+/// test runs the whole suite.
+async fn replay_design(backend: Backend, layout: Layout) {
+    let tally = replay_cases(
+        include_str!("traces/schema.jsonl"),
+        None,
+        false,
+        &[backend],
+        &[layout],
+    )
+    .await;
     // The suite reaches the paths it is here for.
     assert!(tally.adoptions > 0, "a replica took up a wider schema");
     assert!(tally.conformed > 0, "a kept plan ran across a widening");
@@ -1012,6 +1244,31 @@ async fn object_native_schema_replay_design() {
     assert!(tally.replans > 0, "a kept plan was planned again");
     assert!(tally.driven.contains_key("CommitSchema"));
     assert!(tally.driven.contains_key("TakeLease"));
+    assert!(tally.driven.contains_key("Retype"));
+    assert!(
+        tally.refused_writes > 0,
+        "a write planned before a retyping was refused after it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_native_schema_replay_design_in_memory_files() {
+    replay_design(Backend::InMemory, Layout::Files).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_native_schema_replay_design_in_memory_inline() {
+    replay_design(Backend::InMemory, Layout::Inline).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_native_schema_replay_design_local_files() {
+    replay_design(Backend::Local, Layout::Files).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_native_schema_replay_design_local_inline() {
+    replay_design(Backend::Local, Layout::Inline).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1103,4 +1360,64 @@ async fn object_native_schema_replay_control_stale_plan() {
     )
     .await;
     assert!(tally.replans > 0, "the kept plan was planned again");
+}
+
+/// Setting the retyped schema without replacing the rows leaves rows the
+/// stored schema cannot read; the real overwrite replaces them in its record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_native_schema_replay_control_retype_separate() {
+    let tally = replay_all(
+        include_str!("traces/schema-retype-separate.jsonl"),
+        Some("schema-retype-separate"),
+    )
+    .await;
+    assert!(tally.driven.contains_key("Retype"));
+}
+
+/// Retyping a copy in the shared location stops a replica that follows it; the
+/// real writer refuses the retyping, which the design never makes, and every
+/// instance serves on unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_native_schema_replay_control_retype_shared() {
+    let tally = replay_all_with(
+        include_str!("traces/schema-retype-shared.jsonl"),
+        Some("schema-retype-shared"),
+        true,
+    )
+    .await;
+    assert_eq!(
+        tally.refused, tally.traces,
+        "each witness's retyping was refused"
+    );
+    assert!(tally.traces > 0, "a witness was replayed");
+}
+
+/// A write planned before a retyping that runs after it stores rows the new
+/// schema cannot read; the real write is refused once admitted, naming the
+/// column, and stores nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_native_schema_replay_control_retype_stale_write() {
+    let tally = replay_all(
+        include_str!("traces/schema-retype-stale-write.jsonl"),
+        Some("schema-retype-stale-write"),
+    )
+    .await;
+    assert_eq!(
+        tally.refused_writes, tally.traces,
+        "each witness's write planned before the retyping was refused"
+    );
+    assert!(tally.traces > 0, "a witness was replayed");
+}
+
+/// Installing the retyped schema after the new rows are visible refuses a query
+/// planned at the schema its instance serves; the real install happens in the
+/// flip that makes them visible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_native_schema_replay_control_retype_late_install() {
+    let tally = replay_all(
+        include_str!("traces/schema-retype-late-install.jsonl"),
+        Some("schema-retype-late-install"),
+    )
+    .await;
+    assert!(tally.driven.contains_key("Retype"));
 }

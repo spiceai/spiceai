@@ -311,6 +311,18 @@ impl CayenneTransaction {
                 }
             }
         }
+        // A stage holds its rows in the types they were staged in, which a
+        // retyping overwrite committed since may have replaced.
+        if let Some(e) = participants
+            .iter()
+            .filter_map(|p| p.stage.as_ref())
+            .find_map(|stage| stage.ensure_rows_readable().err())
+        {
+            drop(permits);
+            drop(write_guards);
+            rollback_staged(participants).await;
+            return Err(e);
+        }
 
         // 2. Heal interrupted writes on written tables, then OCC-validate all.
         let mut hard_err: Option<Error> = None;

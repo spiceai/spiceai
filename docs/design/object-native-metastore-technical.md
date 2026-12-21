@@ -651,6 +651,101 @@ same way; see
 
 Model: `retention-readers-response-time`, `commits-storage-no-missing-2-exhaust`, `concurrent-floor-aligned*`.
 
+### Schema changes by overwrite
+
+A stored schema changes in place only to a schema that widens it. A schema that
+does not widen it replaces it only together with every row. The common cause is
+a Spice upgrade that reads the same source columns as other types, such as a
+`PostgreSQL` `timestamptz` read over ODBC as an instant in UTC rather than as a
+timestamp without a zone. The writer then reloads the dataset from its source
+and commits the reload as an overwrite that also sets the schema
+(`CayenneTableProvider::overwrite_with_schema`):
+
+- **One record.** The overwrite's record retires every live file, the inline
+  rows, the PK index and the table statistics, adds the new snapshot's files,
+  and sets the schema: `SetSchema` follows `overwrite_clear` in the same batch,
+  and on the SQLite catalog the `schema_json` update runs in the overwrite's
+  transaction. No committed state holds rows of one schema under the other, and
+  a record that does not land changes neither.
+- **Only on a copy no other instance opens.** A replica cannot take up a schema
+  that does not widen the one it serves, so it would refuse queries until it
+  loads the dataset again, and a writer cannot tell which other instances have
+  a copy in the shared location open. The runtime retypes only a copy whose
+  stored data is not shared; a shared copy keeps serving its rows with
+  refreshes paused, as an append or CDC dataset does, and the runtime logs the
+  choice once per start. Cayenne enforces the same line: a table whose data is
+  in the object-native location retypes only if its opener declared the copy
+  private to this instance (`CayenneTableProviderBuilder::private_to_this_instance`,
+  as the runtime does for a copy in the instance's own location); a table on
+  the `SQLite` catalog is one instance's by construction. The declaration is
+  the runtime's because the location cannot check it: a replica writes nothing
+  there, so the location holds no record of who has a copy open. The runtime
+  makes it from the copy's placement (`stored_data_is_shared`), which every
+  instance sharing a location reads the same way, so a copy in the shared state
+  location is never declared private. Cayenne also refuses
+  the retyping on a replica, on a memory-mode table, on a partitioned table,
+  for a key or partition column, for a nested column, and for columns renamed
+  or reordered; a refusal changes nothing.
+- **No other write runs with it.** The overwrite is admitted to run alone
+  (`WriteAdmission::admit_alone`): from the moment it asks, every other write
+  of the table is refused with `TableSchemaChanging`, which changes nothing and
+  succeeds when sent again, and the overwrite starts only once the writes
+  admitted before it have ended. It admits writes again once the new schema is
+  installed. A write planned or begun at the old schema and admitted after
+  that is refused with `PlannedAtReplacedSchema` before it changes anything,
+  because its rows, filters and keys are typed in the old schema. A write that
+  read the table's schema itself compares that schema with the table's, column
+  by column, a widening still passing: an `INSERT`, a `DELETE`, an `UPDATE`,
+  and a CDC append that read the schema before it waited for the write lock. A
+  write whose rows a caller built (a CDC append's source rows, a staged or
+  deferred append, a staged upsert's commit, alone or in a transaction) is
+  refused when a column's type there is one a retyping replaced and the
+  column's type now does not read as it is. The table keeps those replaced types
+  with its live schema, so any other difference between a caller's rows and the
+  table stays the write's to resolve, as before. No write stores rows of the old
+  schema under the new one, by cast or otherwise, nor applies a filter typed in
+  the old one.
+- **Installed with the snapshot.** The writer installs the new schema in memory
+  under the listing fence, in the critical section that makes the new snapshot
+  visible and before the snapshot id changes. A query planned once the new
+  snapshot is visible plans at the new schema. The critical section is also a
+  structural event of the scan-view cache, as a live schema evolution is: the
+  cache's reuse check runs without the fence, so without it a scan bound to the
+  new schema could be served a view captured before the flip.
+- **A query planned before reads what it planned at, or fails.** A scan reads
+  the snapshot it captured, which is kept from reclamation while the scan
+  lives. A scan bound to the old schema that captures the new snapshot fails
+  with `ScanSchemaChanged`, which names the column and both types, and succeeds
+  when planned again. A scan never casts rows of the new schema to the old
+  types. A logical plan made at the old schema whose scan is built after the
+  install reads the new schema; the runtime compares every scanned table's
+  schema with the plan's after physical planning (`check_scanned_schemas`) and
+  plans the query again or refuses it, as it does after a widening.
+
+Model: `schema`, `schema-retype-separate`, `schema-retype-shared`, `schema-retype-stale-write`, `schema-retype-late-install`.
+
+In the model a copy is created either in the shared location or in its first
+instance's own location (`OpenAlone`), and only the latter's writer retypes it,
+only from the base schema, whose columns the retyped schema keeps. A writer
+does nothing else between committing a retyping and installing its schema.
+While a retyping is pending, the writer may plan a write and run it later
+(`BeginWrite`, `CommitWrite`); the write stores its rows only if the schema it
+was planned at reads as the copy's. The design run reaches a writer that
+retypes its copy and answers in the new schema, and a write planned before a
+retyping that is refused after it. Each control removes one rule above and
+finds its failure: setting the schema apart from the rows, or storing the rows
+of a write planned before the retyping, leaves rows the stored schema cannot
+read; retyping a copy in the shared location stops a replica that follows it;
+and installing the schema after the new rows are visible refuses a query
+planned at the schema its instance serves. The `schema` traces replay through real Cayenne
+instances (`crates/cayenne/tests/object_native_schema_replay_test.rs`); the
+`schema-retype-shared` witness replays up to its retyping, which the real
+writer refuses. `crates/cayenne/tests/retyping_overwrite_test.rs` races scans
+against at least 200 retypings on each catalog, with the replaced rows in
+files and inlined, and drives every kind of write planned or begun before a
+retyping and run after it, writes sent during one, failed and lost commits,
+and the refusal of a copy in the shared location with a replica serving it.
+
 ## Dataset state and checkpoints
 
 Everything Cayenne's catalog holds becomes **dataset state** (`DatasetState`,
@@ -901,7 +996,9 @@ Every guarded operation is actions plus guards in one record: a compaction
 removes its inputs' snapshots and adds its outputs; an overwrite removes every
 live file and adds the new ones; on-conflict deletions add deletion vectors and
 files together; a schema change that invalidates statistics sets the schema and
-clears them together.
+clears them together; and an overwrite that changes the schema to one that does
+not widen it sets the schema in the record that replaces every row
+([Schema changes by overwrite](#schema-changes-by-overwrite)).
 
 **Where it is going: file-level actions** (decision S3). Today's actions are
 scoped by snapshot, as the SQLite catalog is. Running maintenance beside the

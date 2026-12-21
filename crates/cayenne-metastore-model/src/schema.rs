@@ -35,6 +35,21 @@
 //! copy's schema and never narrows it; and on a shared location a recreate
 //! never drops the copy: the writer fails the dataset instead, and loads it
 //! again once the source change is reverted. Each control removes one part.
+//!
+//! A Spice upgrade may also change how Spice reads the source: the same
+//! source columns read as types that do not widen the stored ones
+//! (`RETYPED`). A copy is created either in the shared location or in its
+//! first instance's own location, which no other instance opens (a dataset
+//! whose metastore is the instance's own). The writer of a copy in its own
+//! location replaces the copy's rows and its schema in one record (an
+//! overwrite that also sets the schema), and installs the schema in the flip
+//! that makes the new rows visible; a copy in the shared location is never
+//! retyped, and only a copy whose columns the retyped schema keeps is. A query
+//! planned at the old schema either reads the rows its scan captured or is
+//! refused, never reads the new rows in the old types. Controls:
+//! `retype-separate` sets the schema without replacing the rows,
+//! `retype-shared` retypes a copy in the shared location too, and
+//! `retype-late-install` installs the schema after the new rows are visible.
 use stateright::{Model, Property};
 
 /// The instances a run models.
@@ -43,6 +58,9 @@ pub const INSTANCES: usize = 3;
 const SOURCE_CHANGES: u8 = 3;
 /// The schema of a change no policy applies in place.
 pub const INCOMPATIBLE: u8 = 2;
+/// The source's columns as a later Spice version reads them: types that do
+/// not widen the stored schema's.
+pub const RETYPED: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Status {
@@ -69,9 +87,16 @@ pub struct Copy {
     /// The writer killed first while its committed schema had no data under
     /// it, until the next write under that schema.
     pub killed_writer: Option<usize>,
+    /// The instance whose own location holds the copy, which no other
+    /// instance opens; `None` for a copy in the shared location.
+    pub private_to: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent finite-state protocol facts and witness flags"
+)]
 pub struct Instance {
     pub status: Status,
     /// The schema the instance's provider serves.
@@ -86,6 +111,11 @@ pub struct Instance {
     pub adopted: bool,
     /// The instance failed the dataset rather than drop a shared copy.
     pub refused: bool,
+    /// The writer committed a retyping whose schema it has not installed.
+    pub pending_install: bool,
+    /// The schema of the write the writer has begun and not committed: the
+    /// types it planned its rows, filters or keys in.
+    pub begun_write: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -94,6 +124,8 @@ pub struct State {
     /// The source's schema before its incompatible change, which a revert restores.
     pub prior: u8,
     pub changes: u8,
+    /// Spice has changed how it reads the source.
+    pub retyped: bool,
     pub copy: Option<Copy>,
     pub instances: [Instance; INSTANCES],
     /// What the run has seen, as [`Seen`] bits.
@@ -126,6 +158,19 @@ impl Seen {
     const ADOPTED_PAST_CHECKPOINT: u16 = 1 << 9;
     /// A writer that refused a rebuild loaded the dataset again after a revert.
     const RECOVERED: u16 = 1 << 10;
+    /// An instance serving the copy stopped serving it because of a retyping.
+    const STOPPED_BY_RETYPE: u16 = 1 << 11;
+    /// A query planned at the schema its instance serves was refused, because
+    /// the copy's rows are in a retyped schema it has not installed.
+    const REFUSED_AT_SERVED_SCHEMA: u16 = 1 << 12;
+    /// The writer answered in the retyped schema from the rows a retyping
+    /// overwrite wrote.
+    const ANSWERED_RETYPED: u16 = 1 << 13;
+    /// A writer replaced a copy's rows and schema with retyped ones.
+    const RETYPED_BY_OVERWRITE: u16 = 1 << 14;
+    /// A write begun before a retyping was refused once the retyping
+    /// committed.
+    const STALE_WRITE_REFUSED: u16 = 1 << 15;
 }
 
 impl State {
@@ -142,8 +187,14 @@ pub enum Action {
     SourceChangesIncompatibly,
     /// The source reverts its incompatible change.
     SourceReverts,
+    /// A Spice upgrade reads the source's columns as types that do not widen
+    /// the stored ones.
+    SpiceRetypes,
     /// An instance loads the dataset.
     Open(usize),
+    /// An instance creates the dataset's copy in a location of its own, which
+    /// no other instance opens, and loads it.
+    OpenAlone(usize),
     /// An instance takes the copy's free writer lease.
     TakeLease(usize),
     /// The writer commits the source's wider schema under its policy.
@@ -152,6 +203,12 @@ pub enum Action {
     CommitCheckpoint(usize),
     /// The writer writes rows under the schema it serves.
     Write(usize),
+    /// The writer plans a write at the schema it serves, which runs later
+    /// (only while a retyping is pending, where it matters).
+    BeginWrite(usize),
+    /// The writer runs the write it began: it stores rows only if the
+    /// schema it was planned at reads as the copy's.
+    CommitWrite(usize),
     /// A replica follows the copy's log.
     Follow(usize),
     /// An instance plans a query and caches the plan.
@@ -164,6 +221,11 @@ pub enum Action {
     Retry(usize),
     /// An instance is killed; a writer lease it held lapses.
     Kill(usize),
+    /// The writer replaces the copy's rows and schema with the retyped ones.
+    Retype(usize),
+    /// The writer installs a retyped schema it committed earlier
+    /// (`retype-late-install` only).
+    InstallSchema(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -187,6 +249,23 @@ impl Protocol {
     fn recreates(i: usize) -> bool {
         i == 0
     }
+    /// Writer `i` stores rows in `schema`.
+    fn write_at(n: &mut State, i: usize, schema: u8) -> Option<()> {
+        let copy = n.copy.as_mut()?;
+        copy.data |= 1 << schema;
+        if schema == 1 {
+            copy.unwritten_commit = false;
+            // Only the first write under the commit counts: a takeover
+            // after the killed writer itself wrote under it is not one.
+            if copy.killed_writer.take().is_some_and(|writer| writer != i) {
+                n.seen |= Seen::TOOK_OVER_AFTER_COMMIT;
+            }
+            if i == 1 {
+                n.seen |= Seen::PREVIOUS_WROTE_WIDE;
+            }
+        }
+        Some(())
+    }
     fn writes(s: &State, i: usize) -> bool {
         s.copy.as_ref().is_some_and(|copy| copy.writer == Some(i))
     }
@@ -196,6 +275,38 @@ impl Protocol {
             j != i && s.instances[j].status == Status::Serving && s.instances[j].folder == folder
         })
     }
+    /// Whether instance `i` may open the copy: a copy in an instance's own
+    /// location is that instance's alone.
+    fn may_open(s: &State, i: usize) -> bool {
+        s.copy
+            .as_ref()
+            .is_none_or(|copy| copy.private_to.is_none_or(|owner| owner == i))
+    }
+    /// Instance `i` creates the copy at the source's schema, in `private_to`'s
+    /// own location or the shared one, and writes it.
+    fn create_copy(n: &mut State, i: usize, private_to: Option<usize>) {
+        let schema = if n.source == RETYPED {
+            RETYPED
+        } else {
+            n.source.min(1)
+        };
+        n.copy = Some(Copy {
+            schema,
+            checkpoint: schema,
+            data: 0,
+            folder: 0,
+            writer: Some(i),
+            unwritten_commit: false,
+            killed_writer: None,
+            private_to,
+        });
+        n.instances[i] = Instance {
+            status: Status::Serving,
+            bound: schema,
+            followed: true,
+            ..Instance::default()
+        };
+    }
     /// A replica takes up the committed schema, when it widens the one it serves.
     fn adopt(&self, n: &mut State, i: usize) {
         let Some(copy) = n.copy.as_ref() else {
@@ -204,6 +315,19 @@ impl Protocol {
         let (schema, lagging) = (copy.schema, copy.checkpoint < copy.schema);
         let instance = &mut n.instances[i];
         instance.followed = true;
+        // A retyped schema does not widen the one the replica serves: it
+        // refuses queries until it loads the dataset again.
+        if schema == RETYPED && instance.bound != RETYPED {
+            if instance.status == Status::Serving {
+                n.seen |= Seen::STOPPED_BY_RETYPE;
+            }
+            n.instances[i] = Instance {
+                status: Status::Failed,
+                refused: true,
+                ..Instance::default()
+            };
+            return;
+        }
         if self.has("no-adopt") || schema <= instance.bound {
             return;
         }
@@ -224,6 +348,7 @@ impl Action {
             "SourceWidens" => return Ok(Self::SourceWidens),
             "SourceChangesIncompatibly" => return Ok(Self::SourceChangesIncompatibly),
             "SourceReverts" => return Ok(Self::SourceReverts),
+            "SpiceRetypes" => return Ok(Self::SpiceRetypes),
             _ => {}
         }
         let (name, rest) = text
@@ -236,16 +361,21 @@ impl Action {
             .ok_or_else(|| format!("bad instance in {text}"))?;
         Ok(match name {
             "Open" => Self::Open(i),
+            "OpenAlone" => Self::OpenAlone(i),
             "TakeLease" => Self::TakeLease(i),
             "CommitSchema" => Self::CommitSchema(i),
             "CommitCheckpoint" => Self::CommitCheckpoint(i),
             "Write" => Self::Write(i),
+            "BeginWrite" => Self::BeginWrite(i),
+            "CommitWrite" => Self::CommitWrite(i),
             "Follow" => Self::Follow(i),
             "Plan" => Self::Plan(i),
             "Run" => Self::Run(i),
             "Recreate" => Self::Recreate(i),
             "Retry" => Self::Retry(i),
             "Kill" => Self::Kill(i),
+            "Retype" => Self::Retype(i),
+            "InstallSchema" => Self::InstallSchema(i),
             _ => return Err(format!("unknown action {text}")),
         })
     }
@@ -302,18 +432,31 @@ impl Model for Protocol {
             } else {
                 a.push(Action::SourceChangesIncompatibly);
             }
+            if s.source == 0 && !s.retyped {
+                a.push(Action::SpiceRetypes);
+            }
         }
         for i in 0..INSTANCES {
             let instance = &s.instances[i];
             match instance.status {
-                Status::Stopped => a.push(Action::Open(i)),
+                Status::Stopped => {
+                    if Self::may_open(s, i) {
+                        a.push(Action::Open(i));
+                    }
+                    if s.copy.is_none() {
+                        a.push(Action::OpenAlone(i));
+                    }
+                }
                 Status::Failed => {
                     a.push(Action::Kill(i));
-                    if instance.refused && s.source != INCOMPATIBLE {
+                    if instance.refused && s.source != INCOMPATIBLE && Self::may_open(s, i) {
                         a.push(Action::Retry(i));
                     }
                 }
                 Status::Serving => a.push(Action::Kill(i)),
+            }
+            if instance.pending_install {
+                a.push(Action::InstallSchema(i));
             }
             if instance.status != Status::Serving {
                 continue;
@@ -328,8 +471,19 @@ impl Model for Protocol {
             if copy.writer.is_none() {
                 a.push(Action::TakeLease(i));
             }
-            if copy.writer == Some(i) {
+            // A writer that committed a retyping does nothing else until it
+            // installs the retyped schema (`retype-late-install` only): in the
+            // design the install is part of the commit's publication, which
+            // every other write of the table waits for.
+            if copy.writer == Some(i) && !instance.pending_install {
                 a.push(Action::Write(i));
+                match instance.begun_write {
+                    None if s.source == RETYPED && copy.schema == 0 => {
+                        a.push(Action::BeginWrite(i));
+                    }
+                    None => {}
+                    Some(_) => a.push(Action::CommitWrite(i)),
+                }
                 if Self::evolves(i) && s.source == 1 && copy.schema == 0 {
                     a.push(Action::CommitSchema(i));
                 }
@@ -338,6 +492,15 @@ impl Model for Protocol {
                 }
                 if Self::recreates(i) && s.source == INCOMPATIBLE {
                     a.push(Action::Recreate(i));
+                }
+                // Only a copy in the writer's own location is retyped, and only
+                // one whose columns the retyped schema keeps; the control
+                // retypes a copy in the shared location too.
+                if s.source == RETYPED
+                    && copy.schema == 0
+                    && (self.has("retype-shared") || copy.private_to == Some(i))
+                {
+                    a.push(Action::Retype(i));
                 }
             } else if !instance.followed {
                 a.push(Action::Follow(i));
@@ -360,26 +523,17 @@ impl Model for Protocol {
                 n.source = s.prior;
                 n.changes += 1;
             }
+            Action::SpiceRetypes => {
+                n.source = RETYPED;
+                n.retyped = true;
+                n.changes += 1;
+            }
+            Action::OpenAlone(i) => {
+                Self::create_copy(&mut n, i, Some(i));
+            }
             Action::Open(i) => {
                 let Some(copy) = n.copy.as_mut() else {
-                    // The first instance creates the copy at the source's schema,
-                    // and writes it.
-                    let schema = n.source.min(1);
-                    n.copy = Some(Copy {
-                        schema,
-                        checkpoint: schema,
-                        data: 0,
-                        folder: 0,
-                        writer: Some(i),
-                        unwritten_commit: false,
-                        killed_writer: None,
-                    });
-                    n.instances[i] = Instance {
-                        status: Status::Serving,
-                        bound: schema,
-                        followed: true,
-                        ..Instance::default()
-                    };
+                    Self::create_copy(&mut n, i, None);
                     return Some(n);
                 };
                 if copy.writer.is_none() {
@@ -450,20 +604,20 @@ impl Model for Protocol {
                 let copy = n.copy.as_mut()?;
                 copy.checkpoint = copy.schema;
             }
-            Action::Write(i) => {
-                let bound = s.instances[i].bound;
-                let copy = n.copy.as_mut()?;
-                copy.data |= 1 << bound;
-                if bound == 1 {
-                    copy.unwritten_commit = false;
-                    // Only the first write under the commit counts: a takeover
-                    // after the killed writer itself wrote under it is not one.
-                    if copy.killed_writer.take().is_some_and(|writer| writer != i) {
-                        n.seen |= Seen::TOOK_OVER_AFTER_COMMIT;
-                    }
-                    if i == 1 {
-                        n.seen |= Seen::PREVIOUS_WROTE_WIDE;
-                    }
+            Action::Write(i) => Self::write_at(&mut n, i, s.instances[i].bound)?,
+            Action::BeginWrite(i) => {
+                n.instances[i].begun_write = Some(s.instances[i].bound);
+            }
+            Action::CommitWrite(i) => {
+                let planned = n.instances[i].begun_write.take()?;
+                let stored = s.copy.as_ref()?.schema;
+                // Rows planned at schema 0 read as the widening 1; nothing
+                // else reads as a schema it was not planned at.
+                let reads = planned == stored || (planned == 0 && stored == 1);
+                if reads || self.has("retype-stale-write") {
+                    Self::write_at(&mut n, i, planned)?;
+                } else if stored == RETYPED {
+                    n.seen |= Seen::STALE_WRITE_REFUSED;
                 }
             }
             Action::Follow(i) => self.adopt(&mut n, i),
@@ -489,6 +643,25 @@ impl Model for Protocol {
                 // writer committed, which reading by position skips.
                 if !writes && !self.has("positional") {
                     self.adopt(&mut n, i);
+                    if n.instances[i].status != Status::Serving {
+                        return Some(n);
+                    }
+                }
+                // Rows in the retyped schema are read only by a plan at it: the
+                // scan of any other plan is refused, never cast.
+                if planned != RETYPED && n.copy.as_ref()?.data & (1 << RETYPED) != 0 {
+                    if planned == n.instances[i].bound {
+                        n.seen |= Seen::REFUSED_AT_SERVED_SCHEMA;
+                    }
+                    n.instances[i].plan = None;
+                    return Some(n);
+                }
+                if writes
+                    && planned == RETYPED
+                    && n.copy.as_ref()?.data == 1 << RETYPED
+                    && n.has_seen(Seen::RETYPED_BY_OVERWRITE)
+                {
+                    n.seen |= Seen::ANSWERED_RETYPED;
                 }
                 // The plan executes in its planned schema; data written under a
                 // wider one is read by name with checked casts.
@@ -503,7 +676,8 @@ impl Model for Protocol {
                 n.instances[i].plan = Some(planned);
             }
             Action::Recreate(i) => {
-                let folder = s.copy.as_ref()?.folder;
+                let (folder, private_to) =
+                    s.copy.as_ref().map(|copy| (copy.folder, copy.private_to))?;
                 if self.has("recreate-drops") {
                     if Self::others_serve(s, i, folder) {
                         n.seen |= Seen::DROPPED_SERVED;
@@ -516,6 +690,7 @@ impl Model for Protocol {
                         writer: Some(i),
                         unwritten_commit: false,
                         killed_writer: None,
+                        private_to,
                     });
                     n.instances[i].bound = INCOMPATIBLE;
                     n.instances[i].folder = folder + 1;
@@ -549,6 +724,33 @@ impl Model for Protocol {
                     ..Instance::default()
                 };
                 n.seen |= Seen::RECOVERED;
+            }
+            Action::Retype(i) => {
+                let separate = self.has("retype-separate");
+                let late = self.has("retype-late-install");
+                n.seen |= Seen::RETYPED_BY_OVERWRITE;
+                let copy = n.copy.as_mut()?;
+                copy.schema = RETYPED;
+                copy.unwritten_commit = false;
+                if !separate {
+                    // One record retires every row and sets the schema.
+                    copy.data = 1 << RETYPED;
+                }
+                if late {
+                    n.instances[i].pending_install = true;
+                } else {
+                    // Installed in the flip that makes the new rows visible.
+                    n.instances[i].bound = RETYPED;
+                }
+                for (j, instance) in n.instances.iter_mut().enumerate() {
+                    if j != i {
+                        instance.followed = false;
+                    }
+                }
+            }
+            Action::InstallSchema(i) => {
+                n.instances[i].bound = RETYPED;
+                n.instances[i].pending_install = false;
             }
             Action::Kill(i) => {
                 n.instances[i] = Instance::default();
@@ -609,6 +811,34 @@ impl Model for Protocol {
                 "a query answers in the schema its instance serves",
                 |_, s: &State| !s.has_seen(Seen::STALE_ANSWER),
             ),
+            Property::always(
+                "a copy holds only rows its stored schema reads",
+                |_, s: &State| {
+                    s.copy.as_ref().is_none_or(|copy| {
+                        if copy.schema == RETYPED {
+                            copy.data & !(1 << RETYPED) == 0
+                        } else {
+                            copy.data & (1 << RETYPED) == 0
+                        }
+                    })
+                },
+            ),
+            Property::always(
+                "no instance serving a copy is stopped by a retyping",
+                |_, s: &State| !s.has_seen(Seen::STOPPED_BY_RETYPE),
+            ),
+            Property::always(
+                "a query planned at its instance's schema is never refused by a retyping",
+                |_, s: &State| !s.has_seen(Seen::REFUSED_AT_SERVED_SCHEMA),
+            ),
+            Property::sometimes(
+                "a writer retypes its copy by overwrite and answers in the new schema",
+                |_, s: &State| s.has_seen(Seen::ANSWERED_RETYPED),
+            ),
+            Property::sometimes(
+                "a write planned before a retyping is refused after it",
+                |_, s: &State| s.has_seen(Seen::STALE_WRITE_REFUSED),
+            ),
             Property::sometimes(
                 "a replica answers in the writer's new schema without a restart",
                 |_, s: &State| s.has_seen(Seen::ANSWERED_NEW),
@@ -644,19 +874,33 @@ impl Model for Protocol {
                 "the source changes its schema incompatibly".into()
             }
             Action::SourceReverts => "the source reverts its incompatible change".into(),
+            Action::SpiceRetypes => {
+                "a Spice upgrade reads the source's columns as other types".into()
+            }
             Action::Open(i) => format!("instance {i} loads the dataset"),
+            Action::OpenAlone(i) => {
+                format!("instance {i} creates the copy in a location only it opens, and loads it")
+            }
             Action::TakeLease(i) => format!("instance {i} takes the copy's writer lease"),
             Action::CommitSchema(i) => format!("instance {i} commits the wider schema"),
             Action::CommitCheckpoint(i) => {
                 format!("instance {i} records the schema in the runtime's checkpoint")
             }
             Action::Write(i) => format!("instance {i} writes rows"),
+            Action::BeginWrite(i) => format!("instance {i} plans a write"),
+            Action::CommitWrite(i) => format!("instance {i} runs the write it planned"),
             Action::Follow(i) => format!("instance {i} follows the copy's log"),
             Action::Plan(i) => format!("instance {i} plans and caches a query"),
             Action::Run(i) => format!("instance {i} runs its cached query"),
             Action::Recreate(i) => format!("instance {i} meets a change it would recreate for"),
             Action::Retry(i) => format!("instance {i} loads the dataset again"),
             Action::Kill(i) => format!("instance {i} is killed"),
+            Action::Retype(i) => {
+                format!("instance {i} replaces the copy's rows and schema with the retyped ones")
+            }
+            Action::InstallSchema(i) => {
+                format!("instance {i} installs the retyped schema it committed")
+            }
         }
     }
 }

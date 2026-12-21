@@ -130,6 +130,9 @@ pub struct PreparedOverwrite {
     /// The overwrite's admission as a write of its table, held until it is
     /// published or rolled back (see [`super::hand_over`]).
     _permit: super::hand_over::WritePermit,
+    /// The stored schema the overwrite commits, when it replaces the table's
+    /// schema with its rows ([`CayenneTableProvider::begin_retyping_overwrite`]).
+    retype: Option<super::table::RetypeInstall>,
 }
 
 impl std::fmt::Debug for PreparedOverwrite {
@@ -200,6 +203,14 @@ impl PreparedOverwrite {
         catalog: &CayenneCatalog,
         txn: &mut dyn MetastoreTransaction,
     ) -> CatalogResult<()> {
+        if self.retype.is_some() {
+            return Err(crate::catalog::CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "The overwrite of table '{}' with a new schema commits on its own, not in a shared transaction",
+                    self.table.table_name()
+                ),
+            });
+        }
         if let Some(manifest) = &self.manifest {
             catalog
                 .replace_snapshot_files_in_txn(
@@ -261,6 +272,9 @@ impl PreparedOverwrite {
                         lookup_runs: &self.lookup_runs,
                     }),
                 table_statistics.as_ref(),
+                self.retype
+                    .as_ref()
+                    .map(super::table::RetypeInstall::schema),
             )
             .await;
         // A failed publication can still have replaced the snapshot. Read its
@@ -392,9 +406,12 @@ impl PreparedOverwrite {
         // catalog clear and insert already committed together, so the in-memory
         // inline counters must go from "old corpus" to "these rows" without a
         // window in which the new snapshot is paired with an empty inline view.
+        //
+        // An overwrite that committed a new stored schema installs it in the
+        // same flip, so a scan pairs the new snapshot only with the new schema.
         let discarded_epoch = self
             .table
-            .publish_overwrite_snapshot(
+            .publish_overwrite_snapshot_installing(
                 &self.new_snapshot_id,
                 self.inlined
                     .as_ref()
@@ -403,8 +420,13 @@ impl PreparedOverwrite {
                         sequence_number: inlined.sequence_number,
                     }),
                 &self.position_deletions,
+                self.retype.as_ref(),
             )
             .await?;
+        if let Some(retype) = self.retype.as_mut() {
+            self.table.rebind_live_schema(retype);
+            retype.admit_writes();
+        }
 
         // Arm retention the moment the flip commits, the same way an append does (see
         // `AppendMutationWriter::write_prepared_stream`). An overwrite reloads every
@@ -712,10 +734,113 @@ impl CayenneTableProvider {
         data: SendableRecordBatchStream,
         target_partitions: usize,
     ) -> Result<PreparedOverwrite> {
+        self.begin_overwrite_with(data, target_partitions, None)
+            .await
+    }
+
+    /// [`Self::begin_overwrite`] for an overwrite whose commit also replaces
+    /// the table's stored schema with `schema`, the schema `data` is in: the
+    /// one way a table takes a schema that does not widen its stored one
+    /// ([`Self::retyping_writer`]). Commit it with
+    /// [`PreparedOverwrite::apply_owned_txn`]; it joins no shared transaction.
+    ///
+    /// The overwrite runs alone: it starts once every write admitted before it
+    /// has ended, and refuses every other write with
+    /// [`super::Error::TableSchemaChanging`] until it has installed `schema`,
+    /// or failed. No write planned at the replaced schema stores rows after it
+    /// (the sink checks its planned schema once admitted).
+    ///
+    /// # Errors
+    ///
+    /// Everything [`Self::begin_overwrite`] returns; a refusal from
+    /// [`Self::retyping_writer`]; an error when `data` is not in `schema`; and
+    /// the refusals of [`super::hand_over::WriteAdmission::admit_alone`].
+    pub async fn begin_retyping_overwrite(
+        &self,
+        data: SendableRecordBatchStream,
+        target_partitions: usize,
+        schema: &arrow_schema::SchemaRef,
+    ) -> Result<PreparedOverwrite> {
+        let incoming = data.schema();
+        let matches = incoming.fields().len() == schema.fields().len()
+            && incoming
+                .fields()
+                .iter()
+                .zip(schema.fields())
+                .all(|(incoming, target)| {
+                    incoming.name() == target.name() && incoming.data_type() == target.data_type()
+                });
+        if !matches {
+            return Err(super::Error::InvalidConfiguration {
+                table: self.table_name().to_string(),
+                message: format!(
+                    "the rows of an overwrite with a new schema are in {incoming:?}, not in the schema it commits, {schema:?}"
+                ),
+            });
+        }
+        let (writer, retype) = self.retyping_writer(schema)?;
+        let alone = self.admit_write_alone().await?;
+        let mut prepared = alone
+            .within(writer.begin_overwrite_with(data, target_partitions, Some(retype)))
+            .await?;
+        if let Some(retype) = prepared.retype.as_mut() {
+            retype.hold_writes(alone);
+        }
+        Ok(prepared)
+    }
+
+    /// Commits an overwrite of every row with rows in `schema`, which becomes
+    /// the table's stored schema in the same commit, and publishes it
+    /// ([`Self::begin_retyping_overwrite`]). Returns the rows written.
+    ///
+    /// The commit and the publish run on one task that owns the prepared
+    /// overwrite, as a full refresh's do: a caller dropped while the commit is
+    /// in flight leaves the publish to finish.
+    ///
+    /// # Errors
+    ///
+    /// Everything [`Self::begin_retyping_overwrite`] returns, and a failure to
+    /// commit or publish.
+    pub async fn overwrite_with_schema(
+        &self,
+        data: SendableRecordBatchStream,
+        target_partitions: usize,
+        schema: &arrow_schema::SchemaRef,
+    ) -> Result<u64> {
+        let prepared = self
+            .begin_retyping_overwrite(data, target_partitions, schema)
+            .await?;
+        let table = self.table_name().to_string();
+        // As `CayenneDataSink::write_all_overwrite`: a failed commit is not rolled
+        // back here, because a commit reported failed may have been accepted, and
+        // its files are reclaimed only if no commit names them.
+        tokio::spawn(async move {
+            prepared
+                .apply_owned_txn()
+                .await
+                .map_err(|source| super::Error::Catalog { source })?;
+            prepared.finish().await
+        })
+        .await
+        .map_err(|source| super::Error::TaskPanicked { table, source })?
+    }
+
+    async fn begin_overwrite_with(
+        &self,
+        data: SendableRecordBatchStream,
+        target_partitions: usize,
+        retype: Option<super::table::RetypeInstall>,
+    ) -> Result<PreparedOverwrite> {
         // Read the split points off the table being replaced before taking the
         // write lock, so the sampling scan never holds it. A replace that lands
-        // in the inline tier below ignores the plan.
-        let routing = self.overwrite_range_plan(target_partitions).await;
+        // in the inline tier below ignores the plan. An overwrite with a new
+        // schema hashes its rows instead: the sampling scan reads the replaced
+        // rows, which are in the old schema.
+        let routing = if retype.is_some() {
+            OverwriteRouting::Hash
+        } else {
+            self.overwrite_range_plan(target_partitions).await
+        };
 
         let write_guard = self
             .lock_write_after_staged_appends("the full refresh or INSERT OVERWRITE")
@@ -744,7 +869,15 @@ impl CayenneTableProvider {
         // pays one bounded buffer and then streams to Vortex as before. The
         // snapshot directory stays created-but-empty on the inline path — the
         // same shape a zero-row overwrite already produces.
-        let data = match self.try_admit_overwrite_inline(data).await? {
+        // An overwrite with a new schema writes files: inline rows are admitted
+        // before the commit (`prepublish_inlined_overwrite`), where a scan would
+        // pair them with the old schema.
+        let admission = if retype.is_some() {
+            OverwriteAdmission::Fallback(data)
+        } else {
+            self.try_admit_overwrite_inline(data).await?
+        };
+        let data = match admission {
             OverwriteAdmission::Inlined(inlined) => {
                 // Admit the replacement rows before the caller's transaction runs,
                 // so the gap between that transaction and `finish` cannot serve an
@@ -769,6 +902,7 @@ impl CayenneTableProvider {
                     lookup_runs: Vec::new(),
                     committed_statistics: OnceLock::new(),
                     _permit: permit,
+                    retype: None,
                 });
             }
             OverwriteAdmission::Fallback(stream) => stream,
@@ -1077,6 +1211,7 @@ impl CayenneTableProvider {
             lookup_runs,
             committed_statistics: OnceLock::new(),
             _permit: permit,
+            retype,
         })
     }
 

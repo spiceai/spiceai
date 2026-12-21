@@ -142,7 +142,7 @@ const CURRENT_DEFECTS: [&str; 2] = [
 /// (including the data-file replay),
 /// and the runs `crates/cayenne`'s mem-tier replay names directly. A test keeps
 /// this list equal to the runs those files name.
-const REPLAYED_AGAINST_CODE: [&str; 55] = [
+const REPLAYED_AGAINST_CODE: [&str; 59] = [
     "commits-restart-no-persist-before-send",
     "commits-restart-turnover",
     "data-files",
@@ -173,6 +173,10 @@ const REPLAYED_AGAINST_CODE: [&str; 55] = [
     "schema-positional",
     "schema-recreate-drops",
     "schema-replica-commits",
+    "schema-retype-late-install",
+    "schema-retype-separate",
+    "schema-retype-shared",
+    "schema-retype-stale-write",
     "schema-stale-plan",
     "schema-takeover-narrows",
     "schema-takeover-trusts-checkpoint",
@@ -596,6 +600,38 @@ pub fn runs() -> Vec<Run> {
             bound: 0,
             seed: None,
             failure: "a replica that followed the log serves the committed schema",
+        },
+        Run {
+            name: "schema-retype-separate",
+            family: "schema",
+            mode: "schema-retype-separate",
+            bound: 0,
+            seed: None,
+            failure: "a copy holds only rows its stored schema reads",
+        },
+        Run {
+            name: "schema-retype-shared",
+            family: "schema",
+            mode: "schema-retype-shared",
+            bound: 0,
+            seed: None,
+            failure: "no instance serving a copy is stopped by a retyping",
+        },
+        Run {
+            name: "schema-retype-stale-write",
+            family: "schema",
+            mode: "schema-retype-stale-write",
+            bound: 0,
+            seed: None,
+            failure: "a copy holds only rows its stored schema reads",
+        },
+        Run {
+            name: "schema-retype-late-install",
+            family: "schema",
+            mode: "schema-retype-late-install",
+            bound: 0,
+            seed: None,
+            failure: "a query planned at its instance's schema is never refused by a retyping",
         },
         Run {
             name: "source-positions",
@@ -4713,7 +4749,7 @@ pub fn mem_tier_steps(run: &str, actions: &[String]) -> Option<Vec<MemTierStep>>
 pub use schema::{
     Action as SchemaAction, Copy as SchemaCopy, INCOMPATIBLE as SCHEMA_INCOMPATIBLE,
     INSTANCES as SCHEMA_INSTANCES, Instance as SchemaInstance, Protocol as SchemaProtocol,
-    State as SchemaState, Status as SchemaStatus,
+    RETYPED as SCHEMA_RETYPED, State as SchemaState, Status as SchemaStatus,
 };
 
 /// The `unknown-outcome` family, for a replay of its traces through the real

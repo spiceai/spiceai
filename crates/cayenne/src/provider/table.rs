@@ -3529,6 +3529,8 @@ pub struct CayenneTableProvider {
     table_schema: Arc<ArcSwap<LiveSchema>>,
     /// [`Self::data_in_object_native_location`], fixed by the table's path.
     data_in_object_native_location: bool,
+    /// See [`CayenneTableProviderBuilder::private_to_this_instance`].
+    copy_openers: CopyOpeners,
     /// Reference to the metadata catalog for file operations
     catalog: Arc<dyn MetadataCatalog>,
     /// Underlying Vortex `ListingTable` that scans all virtual files in the table directory.
@@ -5006,6 +5008,9 @@ pub struct CayenneTableProvider {
     /// spawns and released when it finishes, so a burst of commits produces one
     /// sweep.
     snapshot_cleanup_scheduled: Arc<AtomicBool>,
+    /// Set before the open's sketch of unsketched files spawns and cleared
+    /// when it ends, so [`Self::drain_in_flight_maintenance`] waits for it.
+    unsketched_sketch_scheduled: Arc<AtomicBool>,
     /// A post-write manifest rebuild found `compaction_lock` held and no
     /// rebuild has read the live set since. Set by the skipped pass, cleared
     /// by every rebuild as it starts (under the lock), so a rebuild that runs
@@ -5200,6 +5205,7 @@ pub struct CayenneTableProviderBuilder {
     partitioned_table_conflict_detection: Option<PkConflictDetection>,
     partition_key: Vec<super::partition_key::PartitionKeyField>,
     drain_inline_backlog: bool,
+    copy_openers: CopyOpeners,
 }
 
 /// Whether a table's secondary index runs persist as run files, so a
@@ -5474,6 +5480,8 @@ struct CayenneTableProviderOpenOptions {
     partition_key: Vec<super::partition_key::PartitionKeyField>,
     /// See [`CayenneTableProviderBuilder::with_inline_backlog_drain`].
     drain_inline_backlog: bool,
+    /// See [`CayenneTableProviderBuilder::private_to_this_instance`].
+    copy_openers: CopyOpeners,
     /// Whether the table existed before this open, so the orphan sweep runs as it
     /// opens: a table created now has nothing to sweep.
     existed: bool,
@@ -5608,7 +5616,20 @@ impl CayenneTableProviderBuilder {
             partitioned_table_conflict_detection: None,
             partition_key: Vec::new(),
             drain_inline_backlog: false,
+            copy_openers: CopyOpeners::MayBeShared,
         }
+    }
+
+    /// Declare that no other Spice instance opens this table's copy: its
+    /// location is this instance's own. Only such a table changes its stored
+    /// schema by overwrite when its data is in the object-native location
+    /// ([`CayenneTableProvider::overwrite_with_schema`]); without the
+    /// declaration a table there may be open on other instances, which a
+    /// change of schema they did not make would stop serving.
+    #[must_use]
+    pub fn private_to_this_instance(mut self) -> Self {
+        self.copy_openers = CopyOpeners::ThisInstanceOnly;
+        self
     }
 
     /// Before the table is returned, flush an inline corpus over its flush
@@ -5863,6 +5884,7 @@ impl CayenneTableProviderBuilder {
             partitioned_table_conflict_detection: self.partitioned_table_conflict_detection,
             partition_key: self.partition_key,
             drain_inline_backlog: self.drain_inline_backlog,
+            copy_openers: self.copy_openers,
             existed: true,
         };
 
@@ -5950,6 +5972,7 @@ impl CayenneTableProviderBuilder {
             partitioned_table_conflict_detection: self.partitioned_table_conflict_detection,
             partition_key: self.partition_key,
             drain_inline_backlog: self.drain_inline_backlog,
+            copy_openers: self.copy_openers,
             existed,
         };
 
@@ -6926,13 +6949,160 @@ struct SubsetRewriteCarry {
 pub(crate) struct LiveSchema {
     pub(crate) schema: SchemaRef,
     pub(crate) identity: Option<u64>,
+    /// The types retyping overwrites replaced, by column, that the column
+    /// does not have again ([`CayenneTableProvider::ensure_rows_not_in_replaced_types`]).
+    replaced: Vec<(String, DataType)>,
 }
 
 impl LiveSchema {
     fn new(schema: SchemaRef) -> Self {
         let identity = crate::stats::schema_identity(&schema);
-        Self { schema, identity }
+        Self {
+            schema,
+            identity,
+            replaced: Vec::new(),
+        }
     }
+
+    /// `schema` installed over `previous`: the types `previous` records as
+    /// replaced that `schema` does not give their column again, and, when
+    /// `schema` replaces `previous` by a retyping overwrite, each column type
+    /// it changes.
+    fn succeeding(previous: &Self, schema: SchemaRef, retyping: bool) -> Self {
+        let mut replaced = previous.replaced.clone();
+        if retyping {
+            for old in previous.schema.fields() {
+                let changed = schema
+                    .field_with_name(old.name())
+                    .is_ok_and(|new| new.data_type() != old.data_type());
+                let entry = (old.name().clone(), old.data_type().clone());
+                if changed && !replaced.contains(&entry) {
+                    replaced.push(entry);
+                }
+            }
+        }
+        replaced.retain(|(name, data_type)| {
+            schema
+                .field_with_name(name)
+                .is_ok_and(|now| now.data_type() != data_type)
+        });
+        Self {
+            replaced,
+            ..Self::new(schema)
+        }
+    }
+}
+
+/// Which Spice instances may open a table's copy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CopyOpeners {
+    /// Other instances may have the copy open.
+    #[default]
+    MayBeShared,
+    /// The copy's location is this instance's own
+    /// ([`CayenneTableProviderBuilder::private_to_this_instance`]).
+    ThisInstanceOnly,
+}
+
+/// The stored schema a retyping overwrite commits, and the table's live schema
+/// it replaces once the overwrite publishes ([`CayenneTableProvider::retyping_writer`]).
+pub(crate) struct RetypeInstall {
+    live: Arc<ArcSwap<LiveSchema>>,
+    schema: SchemaRef,
+    index_shapes: ParkingMutex<Option<super::lookup_index::KeyShapes>>,
+    /// The overwrite's admission to run alone, held until the schema is
+    /// installed ([`super::hand_over::WriteAdmission::admit_alone`]).
+    alone: Option<super::hand_over::AloneWritePermit>,
+}
+
+impl RetypeInstall {
+    /// The schema the overwrite commits.
+    pub(crate) fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    /// Keep other writes of the table refused until [`Self::admit_writes`].
+    pub(crate) fn hold_writes(&mut self, alone: super::hand_over::AloneWritePermit) {
+        self.alone = Some(alone);
+    }
+
+    /// Admit other writes of the table again: the schema is installed, so a
+    /// write admitted from now on is planned at it or refused
+    /// ([`CayenneTableProvider::ensure_planned_at_current_schema`]).
+    pub(crate) fn admit_writes(&mut self) {
+        self.alone = None;
+    }
+
+    /// Installs the schema as `table`'s live schema. The caller holds
+    /// `table`'s `listing_fence` for writing and publishes the new snapshot
+    /// under the same hold.
+    fn install_under_held_fence(&self, table: &CayenneTableProvider) {
+        let previous = self.live.load();
+        self.live.store(Arc::new(LiveSchema::succeeding(
+            &previous,
+            Arc::clone(&self.schema),
+            true,
+        )));
+        if let (Some(state), Some(shapes)) = (&table.lookup_index, self.index_shapes.lock().take())
+        {
+            state.adopt_shapes(shapes);
+        }
+        // Per-file statistics were inferred at the old schema.
+        table.clear_scan_file_statistics_cache();
+    }
+}
+
+impl std::fmt::Debug for RetypeInstall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RetypeInstall")
+            .field("schema", &self.schema)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why `target` cannot replace `current` as a table's stored schema by
+/// overwrite, or `None` when it can: it names the same columns in the same
+/// order, and each column it changes is flat and in none of
+/// `constraint_columns`, whose typed encodings the table keeps.
+fn retype_refusal(
+    current: &arrow_schema::Schema,
+    target: &arrow_schema::Schema,
+    constraint_columns: &[String],
+) -> Option<String> {
+    let names = |schema: &arrow_schema::Schema| {
+        schema
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>()
+    };
+    if names(current) != names(target) {
+        return Some(format!(
+            "the new schema names columns {:?}, and the stored one {:?}",
+            names(target),
+            names(current)
+        ));
+    }
+    current
+        .fields()
+        .iter()
+        .zip(target.fields())
+        .find_map(|(stored, new)| {
+            if stored.data_type() == new.data_type() {
+                return None;
+            }
+            if constraint_columns
+                .iter()
+                .any(|column| column == stored.name())
+            {
+                return Some(format!(
+                    "column '{}' is part of the table's key or partition spec",
+                    stored.name()
+                ));
+            }
+            (stored.data_type().is_nested() || new.data_type().is_nested())
+                .then(|| format!("column '{}' is nested", stored.name()))
+        })
 }
 
 struct ScanFileStatisticsRequest<'a> {
@@ -10204,6 +10374,88 @@ impl CayenneTableProvider {
         Ok(())
     }
 
+    /// A writer for an overwrite that replaces every row and the stored schema
+    /// in one commit, with what installs that schema once the commit lands.
+    ///
+    /// The one way a table takes a schema that does not widen its stored one:
+    /// the commit that sets it also retires every row written under the old
+    /// one, so no reader of the committed state finds a file its schema cannot
+    /// read (`docs/design/object-native-metastore-technical.md`, *Schema
+    /// changes by overwrite*). The writer is a copy of this table that writes
+    /// under `schema`; this table keeps serving its current snapshot at its
+    /// current schema until the overwrite publishes, which installs `schema` in
+    /// the flip that makes the new snapshot visible
+    /// ([`Self::publish_overwrite_snapshot_installing`]). A query planned before
+    /// that flip reads the snapshot its scan captured, or, when its scan is
+    /// built after it, fails with [`runtime_datafusion::error::ScanSchemaChanged`]:
+    /// no type the old schema planned is read from a file of the new one.
+    ///
+    /// # Errors
+    ///
+    /// Refuses, changing nothing, a table that keeps its rows in memory, that
+    /// is partitioned, or whose copy other instances may have open (its data is
+    /// in the object-native location and its opener did not declare it
+    /// private: [`CayenneTableProviderBuilder::private_to_this_instance`]); and
+    /// a `schema` that names other columns, or in another order, than the
+    /// stored one, or that changes a column of the primary key, of the
+    /// partition spec, of a secondary index key, or a nested column.
+    pub(crate) fn retyping_writer(&self, schema: &SchemaRef) -> Result<(Self, RetypeInstall)> {
+        let refuse = |message: String| Error::InvalidConfiguration {
+            table: self.table_metadata.table_name.clone(),
+            message,
+        };
+        if self.is_memory_resident_mode() {
+            return Err(refuse(
+                "a table that keeps its rows in memory reloads at its new schema instead of retyping in place"
+                    .to_string(),
+            ));
+        }
+        if self.table_metadata.partition_column.is_some() {
+            return Err(refuse(
+                "a partitioned table cannot change its stored schema by overwrite".to_string(),
+            ));
+        }
+        // A copy other instances may have open stays at its schema: each
+        // instance that serves it would stop at a schema it did not make.
+        if self.serves_from_writer()
+            || (self.data_in_object_native_location()
+                && self.copy_openers != CopyOpeners::ThisInstanceOnly)
+        {
+            return Err(refuse(
+                "its copy is in the shared state location, where other instances may have it open, so it changes its stored schema only by loading again on each instance"
+                    .to_string(),
+            ));
+        }
+        let current = self.table_schema();
+        if let Some(reason) = retype_refusal(&current, schema, &self.constraint_columns()) {
+            return Err(refuse(reason));
+        }
+        let index_shapes = self
+            .lookup_index
+            .as_ref()
+            .map(|state| state.shapes_for(schema))
+            .transpose()
+            .map_err(refuse)?;
+        let mut writer = self.clone_for_write();
+        writer.table_schema = Arc::new(ArcSwap::from_pointee(LiveSchema::new(Arc::clone(schema))));
+        Ok((
+            writer,
+            RetypeInstall {
+                live: Arc::clone(&self.table_schema),
+                schema: Arc::clone(schema),
+                index_shapes: ParkingMutex::new(index_shapes),
+                alone: None,
+            },
+        ))
+    }
+
+    /// Points this writer copy at the live schema `retype` installed, once the
+    /// overwrite has published, so work it starts afterwards follows later
+    /// changes of the table's schema.
+    pub(crate) fn rebind_live_schema(&mut self, retype: &RetypeInstall) {
+        self.table_schema = Arc::clone(&retype.live);
+    }
+
     /// Make `schema` this table's live schema: what queries plan against and
     /// scans produce, and what the secondary index keys and per-file statistics
     /// are built at. The caller holds `listing_fence` for writing and
@@ -10214,8 +10466,12 @@ impl CayenneTableProvider {
         schema: &SchemaRef,
         index_shapes: Option<super::lookup_index::KeyShapes>,
     ) -> Result<()> {
-        self.table_schema
-            .store(Arc::new(LiveSchema::new(Arc::clone(schema))));
+        let previous = self.table_schema.load();
+        self.table_schema.store(Arc::new(LiveSchema::succeeding(
+            &previous,
+            Arc::clone(schema),
+            false,
+        )));
         if let (Some(state), Some(shapes)) = (&self.lookup_index, index_shapes) {
             state.adopt_shapes(shapes);
         }
@@ -10980,6 +11236,86 @@ impl CayenneTableProvider {
         self.write_admission.admit(&self.table_metadata.table_name)
     }
 
+    /// Admit a write that runs alone ([`super::hand_over::WriteAdmission::admit_alone`]),
+    /// waiting at most [`STAGED_WRITE_DRAIN_TIMEOUT`] for the writes admitted
+    /// before it to end.
+    pub(crate) async fn admit_write_alone(&self) -> Result<super::hand_over::AloneWritePermit> {
+        self.write_admission
+            .admit_alone(&self.table_metadata.table_name, STAGED_WRITE_DRAIN_TIMEOUT)
+            .await
+    }
+
+    /// Refuse, with [`Error::PlannedAtReplacedSchema`], a write whose rows are
+    /// in `planned`, the schema the table had when the write was planned, once
+    /// the table has a schema that does not read them as they are: one that
+    /// changed a column's type other than by widening it. Called by an
+    /// admitted write, which no change of schema overtakes while it runs
+    /// ([`super::hand_over::WriteAdmission::admit_alone`]).
+    pub(crate) fn ensure_planned_at_current_schema(&self, planned: &SchemaRef) -> Result<()> {
+        let current = self.table_schema();
+        if Arc::ptr_eq(&current, planned) {
+            return Ok(());
+        }
+        for field in planned.fields() {
+            let Ok(now) = current.field_with_name(field.name()) else {
+                continue;
+            };
+            let (from, to) = (field.data_type(), now.data_type());
+            let reads_as_is = from == to
+                || (!from.is_nested()
+                    && !to.is_nested()
+                    && arrow_tools::schema_evolution::is_widening_cast(from, to));
+            if !reads_as_is {
+                return Err(Error::PlannedAtReplacedSchema {
+                    table: self.table_metadata.table_name.clone(),
+                    column: field.name().clone(),
+                    planned: from.clone(),
+                    current: to.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse, with [`Error::PlannedAtReplacedSchema`], rows a caller built in
+    /// `rows` when a column's type there is one a retyping overwrite replaced
+    /// and that the column's type now does not read as it is: rows built from
+    /// a plan made before the table changed the column
+    /// ([`Self::overwrite_with_schema`]). Any other difference from the
+    /// table's schema stays the write's to resolve, as it was. Called by an
+    /// admitted write, which no change of schema overtakes while it runs.
+    pub(crate) fn ensure_rows_not_in_replaced_types(&self, rows: &SchemaRef) -> Result<()> {
+        let live = self.table_schema.load();
+        if live.replaced.is_empty() {
+            return Ok(());
+        }
+        for field in rows.fields() {
+            let Ok(now) = live.schema.field_with_name(field.name()) else {
+                continue;
+            };
+            let reads_as = |to: &DataType| {
+                field.data_type() == to
+                    || arrow_tools::schema_evolution::is_widening_cast(field.data_type(), to)
+            };
+            if reads_as(now.data_type()) {
+                continue;
+            }
+            if live
+                .replaced
+                .iter()
+                .any(|(name, replaced)| name == field.name() && reads_as(replaced))
+            {
+                return Err(Error::PlannedAtReplacedSchema {
+                    table: self.table_metadata.table_name.clone(),
+                    column: field.name().clone(),
+                    planned: field.data_type().clone(),
+                    current: now.data_type().clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a provider opened over this one's pins has taken the table
     /// over, so this one admits no more writes.
     #[must_use]
@@ -11060,6 +11396,8 @@ impl CayenneTableProvider {
         task_context: &Arc<datafusion_execution::TaskContext>,
     ) -> Result<CayenneCdcWrite> {
         let target_schema = self.table_schema();
+        let planned = Arc::clone(&target_schema);
+        let rows_schema = data.schema();
         // Tally the in-memory Arrow size of every batch as it streams through, so
         // the auto-tuner sees the real ingest *volume* (bytes/s), not just rows/s.
         // Costs one relaxed add per batch on a path that already touches each batch.
@@ -11108,6 +11446,11 @@ impl CayenneTableProvider {
         // Held by the returned write until it is published, and the write runs
         // within it, so the writes it is made of are part of it.
         let permit = self.admit_write()?;
+        // The rows are cast to the schema read before the wait for the lock,
+        // which a retyping overwrite may have replaced meanwhile, and arrive in
+        // the types their source was read in.
+        self.ensure_planned_at_current_schema(&planned)?;
+        self.ensure_rows_not_in_replaced_types(&rows_schema)?;
         let result = permit
             .within(
                 AppendMutationWriter::new(self, &self.context, task_context)
@@ -11324,11 +11667,32 @@ impl CayenneTableProvider {
     /// held rows. The caller hands it to [`Self::fire_slot_advancer`], which
     /// releases the source commits that were waiting on those rows, once it has
     /// armed everything the flip owes (see `PreparedOverwrite::finish`).
+    #[cfg(test)]
     pub(crate) async fn publish_overwrite_snapshot(
         &self,
         new_snapshot_id: &str,
         inlined_rows: Option<InlinedOverwritePublish>,
         position_deletions: &HashMap<String, Vec<u32>>,
+    ) -> Result<Option<u64>> {
+        self.publish_overwrite_snapshot_installing(
+            new_snapshot_id,
+            inlined_rows,
+            position_deletions,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::publish_overwrite_snapshot`] for an overwrite that also committed
+    /// a new stored schema ([`Self::retyping_writer`]): the schema is installed
+    /// in the same flip that makes the new snapshot visible, so no scan pairs
+    /// the new files with the old schema, or the old files with the new one.
+    pub(crate) async fn publish_overwrite_snapshot_installing(
+        &self,
+        new_snapshot_id: &str,
+        inlined_rows: Option<InlinedOverwritePublish>,
+        position_deletions: &HashMap<String, Vec<u32>>,
+        retype: Option<&RetypeInstall>,
     ) -> Result<Option<u64>> {
         // Build the new listing table BEFORE acquiring the fence (synchronous, no
         // I/O), then flip every visibility-affecting pointer atomically below.
@@ -11345,6 +11709,14 @@ impl CayenneTableProvider {
                     })
                     .collect()
             });
+        // A new schema makes every cached scan view semantically wrong, not only
+        // stale: a scan bound to the installed schema must not be served a view
+        // captured before the flip. The view cache's reuse check runs without
+        // the listing fence, so the install is bracketed in the structural
+        // seqlock as a live schema evolution is: no view is reused while it is
+        // odd, and none captured before it is reused after. The caller holds
+        // `write_lock`, which serializes forced structural events.
+        let _structural_guard = retype.map(|_| self.structural_version.begin_mutation());
         let discarded_epoch = {
             let _fence = self.listing_fence.write().await;
             // An overwrite replaces every row, including the rows still in the
@@ -11370,6 +11742,9 @@ impl CayenneTableProvider {
                     .start_statistics_epoch_after_overwrite();
                 self.clear_cached_table_statistics_unlocked();
                 self.drop_carried_ndv();
+            }
+            if let Some(retype) = retype {
+                retype.install_under_held_fence(self);
             }
             self.publish_overwrite_snapshot_fenced(
                 new_snapshot_id,
@@ -17308,6 +17683,7 @@ impl CayenneTableProvider {
             partitioned_table_conflict_detection,
             partition_key,
             drain_inline_backlog,
+            copy_openers,
             existed,
         } = options;
         // `_opening` holds the open's turn over its pins until this returns.
@@ -17772,6 +18148,7 @@ impl CayenneTableProvider {
             data_in_object_native_location: crate::metastore_layout::is_object_native_data_path(
                 &table_metadata.path,
             ),
+            copy_openers,
             table_metadata,
             catalog,
             listing_table: Arc::new(ArcSwap::new(listing_table)),
@@ -18014,6 +18391,7 @@ impl CayenneTableProvider {
             written_digests: Arc::default(),
             data_file_digest_reads: Arc::default(),
             snapshot_cleanup_scheduled: Arc::new(AtomicBool::new(false)),
+            unsketched_sketch_scheduled: Arc::new(AtomicBool::new(false)),
             manifest_rebuild_pending: Arc::new(AtomicBool::new(false)),
             manifest_rebuild_retry_scheduled: Arc::new(AtomicBool::new(false)),
             snapshot_cleanup_pending: Arc::new(AtomicBool::new(false)),
@@ -20756,6 +21134,7 @@ impl CayenneTableProvider {
             // Shared so a live schema swap is observed by every writer clone.
             table_schema: Arc::clone(&self.table_schema),
             data_in_object_native_location: self.data_in_object_native_location,
+            copy_openers: self.copy_openers,
             catalog: Arc::clone(&self.catalog),
             listing_table: Arc::clone(&self.listing_table),
             listing_fence: Arc::clone(&self.listing_fence),
@@ -21073,6 +21452,7 @@ impl CayenneTableProvider {
             written_digests: Arc::clone(&self.written_digests),
             data_file_digest_reads: Arc::clone(&self.data_file_digest_reads),
             snapshot_cleanup_scheduled: Arc::clone(&self.snapshot_cleanup_scheduled),
+            unsketched_sketch_scheduled: Arc::clone(&self.unsketched_sketch_scheduled),
             manifest_rebuild_pending: Arc::clone(&self.manifest_rebuild_pending),
             manifest_rebuild_retry_scheduled: Arc::clone(&self.manifest_rebuild_retry_scheduled),
             snapshot_cleanup_pending: Arc::clone(&self.snapshot_cleanup_pending),
@@ -33635,6 +34015,13 @@ impl CayenneTableProvider {
     /// open writes again on renewal without opening again, and a reader has
     /// no better count to trust.
     async fn schedule_unsketched_files_sketch(&self) {
+        /// Clears the scheduled mark on any exit of the task.
+        struct ClearOnExit(Arc<AtomicBool>);
+        impl Drop for ClearOnExit {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
         if !self.data_in_object_native_location() || self.is_maintenance_closed() {
             return;
         }
@@ -33649,7 +34036,14 @@ impl CayenneTableProvider {
             Ok(_) | Err(_) => self.arm_row_count_taint_retry(),
         }
         let table = self.clone_for_write();
+        // Marked before the spawn and cleared on any exit, so a drain that
+        // runs meanwhile waits for the sketch's commit instead of finishing
+        // ahead of it.
+        self.unsketched_sketch_scheduled
+            .store(true, Ordering::Release);
+        let scheduled = ClearOnExit(Arc::clone(&self.unsketched_sketch_scheduled));
         tokio::spawn(async move {
+            let _scheduled = scheduled;
             let _running = MaintenanceTickRunning::enter(&table.maintenance_ticks_running);
             if !table.maintenance_still_admitted() || !table.table_writes.allows() {
                 return;
@@ -34013,7 +34407,8 @@ impl CayenneTableProvider {
     /// Quiesce this provider instance before it is dropped or replaced in-process
     /// (a graceful restart, or a test that reopens the table): await every
     /// fire-and-forget maintenance task it may have scheduled — post-write
-    /// compaction, orphan-DV sweep, inline checkpoint — and flush the post-write
+    /// compaction, orphan-DV sweep, inline checkpoint, the open's sketch of
+    /// unsketched files — and flush the post-write
     /// maintenance loop, so nothing from THIS instance keeps mutating the shared
     /// catalog after a new provider opens against it.
     ///
@@ -34090,11 +34485,13 @@ impl CayenneTableProvider {
     }
 
     /// Whether a fire-and-forget compaction, orphan-DV sweep, snapshot cleanup,
-    /// inline checkpoint or manifest rebuild retry is scheduled or running.
+    /// inline checkpoint, manifest rebuild retry or the open's sketch of
+    /// unsketched files is scheduled or running.
     fn detached_maintenance_scheduled(&self) -> bool {
         self.post_write_compaction_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE
             || self.orphan_dv_sweep_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE
             || self.snapshot_cleanup_scheduled.load(Ordering::Acquire)
+            || self.unsketched_sketch_scheduled.load(Ordering::Acquire)
             || self.inline_checkpoint_state.load(Ordering::Acquire) != COALESCED_TASK_IDLE
             || self
                 .manifest_rebuild_retry_scheduled
@@ -64223,6 +64620,7 @@ impl TableProvider for CayenneTableProvider {
             filters,
             check.map(|check| Arc::new(check) as Arc<dyn data_components::update::UpdateValidator>),
             upsert_only,
+            self.table_schema(),
         ));
         Ok(Arc::new(
             data_components::update::PreparableUpdateExec::wrap(exec),
@@ -64976,6 +65374,7 @@ impl CayenneTableProvider {
         Arc::new(AdmittedDeletionSink {
             table: self.clone_for_write(),
             inner: self.taint_row_count_exactness(inner),
+            planned: self.table_schema(),
         })
     }
 
@@ -105326,6 +105725,131 @@ mod tests {
             }
             Err(error) => panic!("expected a typed schema-change refusal, got {error:?}"),
         }
+    }
+
+    /// A scan that bound the naive schema and captures its view after a
+    /// retyping overwrite installed the zoned one is refused with the typed
+    /// `ScanSchemaChanged`, never cast; a scan built after reads the new rows
+    /// at the new type.
+    #[tokio::test]
+    async fn a_scan_bound_before_a_retyping_is_refused() {
+        use arrow::array::{Int64Array, TimestampMicrosecondArray};
+        use arrow::datatypes::TimeUnit;
+        use datafusion_table_providers::util::column_reference::ColumnReference;
+
+        let ctx = SessionContext::new();
+        let schema = |zone: Option<&str>| {
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new(
+                    "at",
+                    DataType::Timestamp(TimeUnit::Microsecond, zone.map(Into::into)),
+                    true,
+                ),
+            ]))
+        };
+        let (naive, zoned) = (schema(None), schema(Some("UTC")));
+        let rows = |schema: &SchemaRef, ids: &[i64]| {
+            let DataType::Timestamp(_, zone) = schema.field(1).data_type().clone() else {
+                unreachable!("`at` is a timestamp");
+            };
+            RecordBatch::try_new(
+                Arc::clone(schema),
+                vec![
+                    Arc::new(Int64Array::from(ids.to_vec())),
+                    Arc::new(
+                        TimestampMicrosecondArray::from(
+                            ids.iter().map(|id| id * 1_000_000).collect::<Vec<_>>(),
+                        )
+                        .with_timezone_opt(zone),
+                    ),
+                ],
+            )
+            .expect("rows in their schema")
+        };
+        let key = vec!["id".to_owned()];
+        let (provider, _catalog, _dir) = create_cdc_table_with_schema(
+            "r",
+            ctx.runtime_env(),
+            Arc::clone(&naive),
+            key.clone(),
+            VortexConfig::default(),
+            OnConflict::Upsert(ColumnReference::new(key)),
+        )
+        .await;
+        let provider = Arc::new(provider);
+        provider.init_scan_view_cache();
+        insert_batch(&provider, rows(&naive, &[1, 2])).await;
+
+        let (entered, at_admission) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        *provider.test_pre_scan_view_admission_hook.lock() = Some(Box::new(move || {
+            Box::pin(async move {
+                entered.send(()).expect("report scan binding");
+                resume.await.expect("resume after the retyping");
+            })
+        }));
+        let state = ctx.state();
+        let mut scan = Box::pin(provider.scan(&state, None, &[], None));
+        tokio::select! {
+            result = &mut scan => panic!("expected the scan to park before capture, got {result:?}"),
+            entered = tokio::time::timeout(Duration::from_secs(10), at_admission) => {
+                entered.expect("scan reaches admission").expect("binding signal");
+            }
+        }
+        provider
+            .overwrite_with_schema(single_batch_stream(rows(&zoned, &[3])), 4, &zoned)
+            .await
+            .expect("retype the table while the scan is parked");
+        release.send(()).expect("release the parked scan");
+        match tokio::time::timeout(Duration::from_secs(10), scan)
+            .await
+            .expect("the parked scan returns")
+        {
+            Ok(plan) => {
+                let schema = plan.schema();
+                let batches = collect(plan, ctx.task_ctx())
+                    .await
+                    .expect("execute the parked scan");
+                let rows = arrow::util::pretty::pretty_format_batches(&batches)
+                    .expect("render returned rows");
+                panic!("a scan bound before the retyping returned {schema:?} with rows\n{rows}");
+            }
+            Err(DataFusionError::External(error)) => {
+                let drift = error
+                    .downcast_ref::<runtime_datafusion::error::ScanSchemaChanged>()
+                    .expect("typed schema-change refusal");
+                assert_eq!(
+                    (
+                        drift.table.as_str(),
+                        drift.column.as_str(),
+                        &drift.old_type,
+                        &drift.new_type,
+                    ),
+                    (
+                        "r",
+                        "at",
+                        naive.field(1).data_type(),
+                        zoned.field(1).data_type()
+                    )
+                );
+                assert_eq!(drift.planned.fields(), naive.fields());
+                assert_eq!(drift.captured.fields(), zoned.fields());
+            }
+            Err(error) => panic!("expected a typed schema-change refusal, got {error:?}"),
+        }
+        let fresh = provider
+            .scan(&state, None, &[], None)
+            .await
+            .expect("a scan built after the retyping");
+        assert_eq!(fresh.schema().fields(), zoned.fields());
+        let batches = collect(fresh, ctx.task_ctx())
+            .await
+            .expect("read after the retyping");
+        assert_eq!(
+            arrow::compute::concat_batches(&zoned, &batches).expect("one batch"),
+            rows(&zoned, &[3])
+        );
     }
 
     #[tokio::test]

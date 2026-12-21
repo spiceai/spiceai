@@ -1872,7 +1872,7 @@ impl Domain {
 /// it would read their stored values for it instead of NULL. Every schema this
 /// metastore commits for an existing table passes here, whichever path widened
 /// it.
-fn refuse_stored_column_name(
+pub(super) fn refuse_stored_column_name(
     stored: &crate::metadata::TableMetadata,
     evolved: &arrow_schema::Schema,
 ) -> CatalogResult<()> {

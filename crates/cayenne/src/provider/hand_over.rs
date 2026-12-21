@@ -110,6 +110,9 @@ struct AdmissionState {
     /// Set by a replacement's [`HandOver::take_over`], and cleared again only
     /// when that take-over is cancelled before the writes it waits for end.
     closed: bool,
+    /// Set while one write runs alone ([`WriteAdmission::admit_alone`]): an
+    /// overwrite that replaces the table's rows and stored schema together.
+    alone: bool,
     /// Writes admitted and not yet ended.
     writes: usize,
     /// Catalog changes [`FencedCatalog`] let through that have not returned.
@@ -148,6 +151,10 @@ impl WriteAdmission {
     ///
     /// [`Error::WriteConflict`], before anything changed, once a replacement
     /// took the table over: the retry reaches the replacement.
+    ///
+    /// [`Error::TableSchemaChanging`], before anything changed, while a write
+    /// admitted alone runs ([`Self::admit_alone`]): the retry is admitted once
+    /// it has ended.
     pub(crate) fn admit(self: &Arc<Self>, table: &str) -> Result<WritePermit> {
         let nested = ADMITTED
             .try_with(|held| held.iter().any(|admission| Arc::ptr_eq(admission, self)))
@@ -158,10 +165,82 @@ impl WriteAdmission {
                 table: table.to_string(),
             });
         }
+        if state.alone && !nested {
+            return Err(Error::TableSchemaChanging {
+                table: table.to_string(),
+            });
+        }
         state.writes += 1;
         Ok(WritePermit {
             admission: Arc::clone(self),
         })
+    }
+
+    /// Admit a write to `table` that runs alone: from the moment this is
+    /// called until the returned permit drops, every other write is refused
+    /// ([`Self::admit`]), except one run within it ([`WritePermit::within`]),
+    /// and this returns only once every write admitted before it has ended.
+    /// An overwrite that replaces the table's rows and stored schema together
+    /// runs alone, so that no write planned at the replaced schema stores rows
+    /// around it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WriteConflict`] once a replacement took the table over;
+    /// [`Error::TableSchemaChanging`] while another write runs alone; and
+    /// [`Error::Internal`] when the writes admitted before it are still
+    /// running after `timeout`. Each refuses before anything changed, and
+    /// admits other writes again.
+    pub(crate) async fn admit_alone(
+        self: &Arc<Self>,
+        table: &str,
+        timeout: std::time::Duration,
+    ) -> Result<AloneWritePermit> {
+        {
+            let mut state = self.state.lock();
+            if state.closed {
+                return Err(Error::WriteConflict {
+                    table: table.to_string(),
+                });
+            }
+            if state.alone {
+                return Err(Error::TableSchemaChanging {
+                    table: table.to_string(),
+                });
+            }
+            state.alone = true;
+            state.writes += 1;
+        }
+        // From here on, dropping the permit admits other writes again.
+        let permit = AloneWritePermit {
+            permit: WritePermit {
+                admission: Arc::clone(self),
+            },
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let idle = self.idle.notified();
+            tokio::pin!(idle);
+            // Registered before the count is read, so a write that ends between
+            // the read and the wait still wakes it.
+            idle.as_mut().enable();
+            if self.state.lock().writes == 1 {
+                return Ok(permit);
+            }
+            #[cfg(test)]
+            if let Some(report) = self.on_wait.lock().take() {
+                let _ = report.send(());
+            }
+            if tokio::time::timeout_at(deadline, idle).await.is_err() {
+                return Err(Error::Internal {
+                    table: table.to_string(),
+                    message: format!(
+                        "writes to the table were still running after {} s, so its rows and schema were not replaced; retry",
+                        timeout.as_secs()
+                    ),
+                });
+            }
+        }
     }
 
     /// Let a catalog change through, which runs until the returned guard
@@ -182,9 +261,14 @@ impl WriteAdmission {
     fn end_write(&self) {
         let mut state = self.state.lock();
         state.writes -= 1;
-        if state.closed && state.drained() {
+        if (state.closed && state.drained()) || (state.alone && state.writes == 1) {
             self.idle.notify_waiters();
         }
+    }
+
+    /// Admit other writes again: the write admitted alone has ended.
+    fn end_alone(&self) {
+        self.state.lock().alone = false;
     }
 
     fn end_change(&self) {
@@ -287,6 +371,33 @@ impl WritePermit {
 impl Drop for WritePermit {
     fn drop(&mut self) {
         self.admission.end_write();
+    }
+}
+
+/// A write admitted to run alone ([`WriteAdmission::admit_alone`]), running
+/// until this drops; other writes are admitted again from then on.
+#[derive(Debug)]
+#[must_use = "a write runs alone only while its permit is held"]
+pub struct AloneWritePermit {
+    permit: WritePermit,
+}
+
+impl AloneWritePermit {
+    /// [`WritePermit::within`]: a write started within `write` on the same
+    /// table is part of this one, and admitted.
+    pub fn within<F: std::future::Future>(
+        &self,
+        write: F,
+    ) -> impl std::future::Future<Output = F::Output> {
+        self.permit.within(write)
+    }
+}
+
+impl Drop for AloneWritePermit {
+    fn drop(&mut self) {
+        // Before the count drops, so a waiter for this write's end finds other
+        // writes admitted again.
+        self.permit.admission.end_alone();
     }
 }
 
@@ -880,6 +991,7 @@ impl MetadataCatalog for FencedCatalog {
         delete_files: &[crate::metadata::DeleteFile],
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
+        schema: Option<&SchemaRef>,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner
@@ -890,6 +1002,7 @@ impl MetadataCatalog for FencedCatalog {
                 delete_files,
                 manifest,
                 table_statistics,
+                schema,
             )
             .await
     }
@@ -1789,6 +1902,96 @@ mod tests {
         assert!(
             refused_after_return > 0,
             "seed {seed}: no attempt was made after a take-over returned"
+        );
+    }
+
+    fn refused_while_alone(result: &Result<WritePermit>) -> bool {
+        matches!(result, Err(Error::TableSchemaChanging { table }) if table == "t")
+    }
+
+    /// A write admitted alone returns only once the write admitted before it
+    /// has ended, refuses every other write from the moment it is asked for
+    /// (one run within it excepted, and a second write asking to run alone),
+    /// and admits writes again once it ends.
+    #[tokio::test]
+    async fn a_write_admitted_alone_waits_for_earlier_writes_and_refuses_others() {
+        let admission = admission();
+        let earlier = admission.admit("t").expect("an earlier write is admitted");
+        let (report, waits) = tokio::sync::oneshot::channel();
+        *admission.on_wait.lock() = Some(report);
+        let mut alone = tokio::spawn({
+            let admission = Arc::clone(&admission);
+            async move { admission.admit_alone("t", Duration::from_secs(60)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), waits)
+            .await
+            .expect("the write asking to run alone waits for the earlier one")
+            .expect("wait reported");
+        assert!(
+            refused_while_alone(&admission.admit("t")),
+            "a write sent while one waits to run alone is refused"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut alone)
+                .await
+                .is_err(),
+            "the write asking to run alone waits while the earlier one runs"
+        );
+        drop(earlier);
+        let alone = tokio::time::timeout(Duration::from_secs(10), alone)
+            .await
+            .expect("the write runs alone once the earlier one ended")
+            .expect("the task ran")
+            .expect("admitted alone");
+        assert!(
+            refused_while_alone(&admission.admit("t")),
+            "a write sent while one runs alone is refused"
+        );
+        assert!(
+            matches!(
+                admission.admit_alone("t", Duration::from_secs(60)).await,
+                Err(Error::TableSchemaChanging { table }) if table == "t"
+            ),
+            "a second write asking to run alone is refused"
+        );
+        alone
+            .within(async { admission.admit("t").map(drop) })
+            .await
+            .expect("a write run within the one running alone is part of it");
+        drop(alone);
+        assert_eq!(admission.writes_running(), 0, "every write ended");
+        drop(admission.admit("t").expect("writes are admitted again"));
+    }
+
+    /// A write asking to run alone gives up when the writes admitted before it
+    /// run past its wait, changing nothing, and writes are admitted again; one
+    /// asked of an admission a replacement took over is refused at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_admitted_alone_gives_up_on_writes_that_run_on() {
+        let admission = admission();
+        let earlier = admission.admit("t").expect("an earlier write is admitted");
+        match admission.admit_alone("t", Duration::from_secs(30)).await {
+            Err(Error::Internal { table, message }) => assert_eq!(
+                (table.as_str(), message.as_str()),
+                (
+                    "t",
+                    "writes to the table were still running after 30 s, so its rows and schema were not replaced; retry"
+                )
+            ),
+            other => panic!("expected the wait to give up, got {other:?}"),
+        }
+        drop(admission.admit("t").expect("writes are admitted again"));
+        drop(earlier);
+        assert!(
+            admission.close_writes(),
+            "the replacement closes the admission"
+        );
+        assert!(
+            matches!(
+                admission.admit_alone("t", Duration::from_secs(30)).await,
+                Err(Error::WriteConflict { table }) if table == "t"
+            ),
+            "a write of a replaced instance is refused"
         );
     }
 }
