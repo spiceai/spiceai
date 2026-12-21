@@ -20,9 +20,9 @@ use object_store::{
     ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
 };
 use object_store_occ::headlog::{
-    Collected, Collector, DEFAULT_PAGE_UPLOADS, DEFAULT_RETENTION, HeadLog, HeadLogConfig, Outcome,
-    MAX_PACKS, PACKED_CHECKPOINTS, PAGED_CHECKPOINTS, PageOut, Poll, PreparedAttempt, Reader,
-    Record, Writer,
+    Collected, Collector, DEFAULT_PAGE_UPLOADS, DEFAULT_RETENTION, HeadLog, HeadLogConfig,
+    MAX_PACKS, Outcome, PACKED_CHECKPOINTS, PAGED_CHECKPOINTS, PageOut, Poll, PreparedAttempt,
+    Reader, Record, Writer,
 };
 use object_store_occ::{Expected, LocalConditionalPut, conditional_put};
 use object_store_sim::fault::FaultStore as GatedStore;
@@ -2677,14 +2677,12 @@ async fn opened_root(backend: &Backend) -> Option<Bytes> {
 }
 
 /// The root made of a page of 100 bytes of each of `contents`.
-fn root_of(contents: &[u8]) -> Option<Bytes> {
-    Some(
-        contents
-            .iter()
-            .flat_map(|b| vec![*b; 100])
-            .collect::<Vec<u8>>()
-            .into(),
-    )
+fn root_of(contents: &[u8]) -> Bytes {
+    contents
+        .iter()
+        .flat_map(|b| vec![*b; 100])
+        .collect::<Vec<u8>>()
+        .into()
 }
 
 /// A packed checkpoint opens to the same root a paged one does. The first
@@ -2699,7 +2697,7 @@ async fn headlog_packed_checkpoint_reopens_reuses_and_repacks() {
     for backend in backends() {
         let (mut writer, ..) = spilling_log(&backend).await;
         let paged = paged_floor(&mut writer, &[1, 2, 3]).await;
-        assert_eq!(opened_root(&backend).await, root_of(&[1, 2, 3]));
+        assert_eq!(opened_root(&backend).await, Some(root_of(&[1, 2, 3])));
 
         let (second, upload) = packed_floor(&mut writer, &[1, 9, 3]).await;
         assert_eq!(
@@ -2719,24 +2717,32 @@ async fn headlog_packed_checkpoint_reopens_reuses_and_repacks() {
                 PACKED_CHECKPOINTS.to_string()
             ]
         );
-        assert_eq!(opened_root(&backend).await, root_of(&[1, 9, 3]));
+        assert_eq!(opened_root(&backend).await, Some(root_of(&[1, 9, 3])));
 
         // Pages 1, 9 and 3 stay in the second checkpoint's object.
         let (third, upload) = packed_floor(&mut writer, &[1, 9, 3, 5]).await;
         assert_eq!(
-            (upload.uploaded_pages, upload.repacked_pages, upload.uploaded_bytes),
+            (
+                upload.uploaded_pages,
+                upload.repacked_pages,
+                upload.uploaded_bytes
+            ),
             (1, 0, 100)
         );
-        assert_eq!(opened_root(&backend).await, root_of(&[1, 9, 3, 5]));
+        assert_eq!(opened_root(&backend).await, Some(root_of(&[1, 9, 3, 5])));
 
         // Page 1 is a third of the second object: it moves; page 5 is all of
         // the third object's: it stays.
         let (_, upload) = packed_floor(&mut writer, &[1, 5, 7]).await;
         assert_eq!(
-            (upload.uploaded_pages, upload.repacked_pages, upload.uploaded_bytes),
+            (
+                upload.uploaded_pages,
+                upload.repacked_pages,
+                upload.uploaded_bytes
+            ),
             (2, 1, 200)
         );
-        assert_eq!(opened_root(&backend).await, root_of(&[1, 5, 7]));
+        assert_eq!(opened_root(&backend).await, Some(root_of(&[1, 5, 7])));
 
         // A whole root on a packed log is packed too, and opens.
         for _ in 0..7 {
@@ -2793,7 +2799,7 @@ async fn headlog_collects_packed_objects_the_floor_no_longer_lists() {
         // its own; the second's object, and the paged checkpoint, go.
         assert_eq!(checkpoint_commits(&backend).await, vec![first, third]);
         assert_eq!(page_names(&backend).await, Vec::<String>::new());
-        assert_eq!(opened_root(&backend).await, root_of(&[1, 2, 3, 6]));
+        assert_eq!(opened_root(&backend).await, Some(root_of(&[1, 2, 3, 6])));
         assert!(second > first);
 
         // A floor whose object is not the one the head published guards its
@@ -2873,7 +2879,7 @@ async fn headlog_packed_checkpoint_refuses_a_changed_object() {
         let (mut writer, ..) = spilling_log(&backend).await;
         let (first, _) = packed_floor(&mut writer, &[1, 2, 3]).await;
         let _ = packed_floor(&mut writer, &[1, 2, 3, 4]).await;
-        assert_eq!(opened_root(&backend).await, root_of(&[1, 2, 3, 4]));
+        assert_eq!(opened_root(&backend).await, Some(root_of(&[1, 2, 3, 4])));
         let path = backend
             .prefix
             .clone()
@@ -2913,11 +2919,11 @@ async fn headlog_packed_checkpoint_lists_at_most_max_packs_objects() {
     for backend in backends() {
         let (mut writer, ..) = spilling_log(&backend).await;
         let mut contents = Vec::new();
-        for b in 0..(2 * MAX_PACKS as u8 + 3) {
+        for b in 0..(2 * u8::try_from(MAX_PACKS).expect("a small bound") + 3) {
             contents.push(b);
             packed_floor(&mut writer, &contents).await;
         }
-        assert_eq!(opened_root(&backend).await, root_of(&contents));
+        assert_eq!(opened_root(&backend).await, Some(root_of(&contents)));
         let mut collector = Collector::new(
             Arc::clone(&backend.store),
             backend.prefix.clone(),
@@ -2931,6 +2937,131 @@ async fn headlog_packed_checkpoint_lists_at_most_max_packs_objects() {
             (2..=MAX_PACKS).contains(&kept),
             "{kept} checkpoint objects kept"
         );
-        assert_eq!(opened_root(&backend).await, root_of(&contents));
+        assert_eq!(opened_root(&backend).await, Some(root_of(&contents)));
     }
+}
+
+/// A reader fetches the pages a checkpoint lists in an older packed object
+/// with one request, however far apart they lie in it: kept pages 1.5 MiB
+/// apart, which a store's range coalescing would fetch separately.
+#[tokio::test]
+async fn headlog_packed_checkpoint_reads_an_object_with_one_request() {
+    for backend in backends() {
+        let (mut writer, ..) = spilling_log(&backend).await;
+        let big = |b: u8| Bytes::from(vec![b; 3 << 19]);
+        let mut floors = Vec::new();
+        for contents in [vec![1_u8, 2, 3, 4], vec![1, 3, 5]] {
+            for _ in 0..7 {
+                append(&mut writer, Bytes::from_static(b"between checkpoints")).await;
+            }
+            writer.wait_for_sealing().await;
+            let at = *writer.state().head.batches.last().expect("batch");
+            writer
+                .stage_packed_checkpoint(at, DEFAULT_PAGE_UPLOADS, move || {
+                    contents.iter().map(|b| PageOut::new(big(*b))).collect()
+                })
+                .expect("stage")
+                .await
+                .expect("upload");
+            writer.record_checkpoint(at).expect("record");
+            append(&mut writer, Bytes::from_static(b"publishes the floor")).await;
+            floors.push(at);
+        }
+        let requests = Arc::new(GatedStore::new(Arc::clone(&backend.store)));
+        let (_, opened) = Reader::open(
+            Arc::clone(&requests) as Arc<dyn ObjectStore>,
+            backend.prefix.clone(),
+        )
+        .await
+        .expect("open");
+        assert_eq!(
+            opened.checkpoint_root,
+            Some([big(1), big(3), big(5)].concat().into())
+        );
+        let first = backend
+            .prefix
+            .clone()
+            .join("checkpoints")
+            .join(format!("{:020}", floors[0]));
+        assert_eq!(
+            requests
+                .log()
+                .iter()
+                .filter(|request| request.path == first)
+                .count(),
+            1,
+            "pages 1 and 3 of the first object, 1.5 MiB apart, in one request"
+        );
+    }
+}
+
+/// A checkpoint that writes a sparse object's pages again reads each of them
+/// alone, never the gap between them: pages 1 and 5 of an older object of
+/// five 1.5 MiB pages, below the floor, are two reads of 1.5 MiB, not one of
+/// 7.5 MiB.
+#[tokio::test]
+async fn headlog_packed_checkpoint_repacks_without_reading_gaps() {
+    let page = 3_u64 << 19;
+    let requests = Arc::new(GatedStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let backend = Backend {
+        store: Arc::clone(&requests) as Arc<dyn ObjectStore>,
+        _directory: None,
+        prefix: Path::from("memory"),
+    };
+    let (mut writer, ..) = spilling_log(&backend).await;
+    let big = move |b: u8| Bytes::from(vec![b; usize::try_from(page).expect("page")]);
+    let mut uploads = Vec::new();
+    let mut floors = Vec::new();
+    for contents in [
+        vec![1_u8, 2, 3, 4, 5],
+        vec![1, 2, 3, 4, 5, 7],
+        vec![1, 5, 6],
+    ] {
+        for _ in 0..7 {
+            append(&mut writer, Bytes::from_static(b"between checkpoints")).await;
+        }
+        writer.wait_for_sealing().await;
+        let at = *writer.state().head.batches.last().expect("batch");
+        let before = requests.log().len();
+        let upload = writer
+            .stage_packed_checkpoint(at, DEFAULT_PAGE_UPLOADS, move || {
+                contents.iter().map(|b| PageOut::new(big(*b))).collect()
+            })
+            .expect("stage")
+            .await
+            .expect("upload");
+        writer.record_checkpoint(at).expect("record");
+        append(&mut writer, Bytes::from_static(b"publishes the floor")).await;
+        uploads.push((upload, before));
+        floors.push(at);
+    }
+    let (upload, before) = uploads[2];
+    assert_eq!(
+        (upload.repacked_pages, upload.repacked_bytes),
+        (2, 2 * page),
+        "pages 1 and 5 are two fifths of the first object: it is sparse"
+    );
+    let first = backend
+        .prefix
+        .clone()
+        .join("checkpoints")
+        .join(format!("{:020}", floors[0]));
+    let mut ranges: Vec<String> = requests.log()[before..]
+        .iter()
+        .filter(|request| request.path == first)
+        .map(|request| request.mode.clone())
+        .collect();
+    ranges.sort();
+    assert_eq!(ranges.len(), 2, "one read per page: {ranges:?}");
+    assert!(
+        ranges[0].contains(&format!("{}..{}", 0, page))
+            && ranges[1].contains(&format!("{}..{}", 4 * page, 5 * page)),
+        "{ranges:?}"
+    );
+    assert_eq!(
+        opened_root(&backend).await,
+        Some([big(1), big(5), big(6)].concat().into())
+    );
 }

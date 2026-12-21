@@ -3670,23 +3670,24 @@ mod tests {
         let domain = two_record_batches(&store, 1, 1024).await;
         requests.arm(
             Op::Create,
-            |path| path.as_ref().contains("/pages/"),
+            |path| path.as_ref().contains("/checkpoints/"),
             Fault::Hold,
         );
         let mut written = std::collections::BTreeMap::new();
         let mut next = 0;
-        // The first checkpoint's upload holds at its first page.
+        // The first checkpoint's upload holds at its object, which carries its
+        // pages.
         let held = loop {
             commit_and_check_the_fold(&domain, next, &mut written).await;
             next += 1;
-            assert!(next < 16, "no checkpoint upload reached a page");
+            assert!(next < 16, "no checkpoint upload reached its object");
             if domain.inner.take().await.checkpoint_upload.is_some() {
                 break tokio::time::timeout(
                     std::time::Duration::from_secs(30),
                     requests.wait_held(None),
                 )
                 .await
-                .expect("the checkpoint upload reaches its first page");
+                .expect("the checkpoint upload reaches its object");
             }
         };
         let batches_when_held = {
@@ -3714,7 +3715,7 @@ mod tests {
             "batches sealed while the upload was held: {batches_folded_during_the_upload}"
         );
 
-        requests.deliver(held).await.expect("the page lands");
+        requests.deliver(held).await.expect("the checkpoint lands");
         requests.respond(held).expect("release its response");
         let mut floor = 0;
         for _ in 0..12 {

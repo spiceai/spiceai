@@ -797,8 +797,9 @@ writes all of its new pages in one object, its own checkpoint object.
 - **A page is reused only from the floor**, as for paged checkpoints: a page
   the floor's checkpoint lists, by digest and length, is listed again at the
   same object and offset; any other is written into the new object. Readers
-  fetch the pages of one object with one ranged read (the floor's own from the
-  object they already read), and check each page's length and digest.
+  fetch the pages of one object with one ranged read, from its first listed
+  page to its last (the floor's own from the object they already read), and
+  check each page's length and digest.
 - **Sparse objects are written again.** A checkpoint that would read less than
   half of an older object's pages, or that lists pages in more than
   `MAX_PACKS` (16) objects, its own included, reads those pages and writes

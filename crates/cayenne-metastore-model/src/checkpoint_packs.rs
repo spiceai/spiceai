@@ -52,6 +52,10 @@ pub(crate) struct Stage {
     written: bool,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag records one sometimes-property the checker reaches"
+)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct State {
     /// Present checkpoint objects, and whether each holds the content its

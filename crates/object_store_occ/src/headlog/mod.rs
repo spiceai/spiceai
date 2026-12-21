@@ -785,9 +785,10 @@ impl Writer {
     ) -> Result<impl std::future::Future<Output = Result<()>> + Send + 'static> {
         let (form, landed) = self.note_staged(at, Form::Whole)?;
         // A whole root has no pages to upload.
-        let staged = self.stage_checkpoint_body(at, form, landed, DEFAULT_PAGE_UPLOADS, move || {
-            CheckpointBody::Root(root)
-        });
+        let staged =
+            self.stage_checkpoint_body(at, form, landed, DEFAULT_PAGE_UPLOADS, move || {
+                CheckpointBody::Root(root)
+            });
         Ok(async move { staged.await.map(|_| ()) })
     }
 
@@ -1021,7 +1022,9 @@ impl Writer {
                         upload.pages += 1;
                         upload.bytes += page.len;
                         let written = match (listed.get(&page.digest), page.bytes) {
-                            (Some(listed), _) if listed.len == page.len && listed.offset.is_none() => {
+                            (Some(listed), _)
+                                if listed.len == page.len && listed.offset.is_none() =>
+                            {
                                 listed.at
                             }
                             (_, Some(bytes)) => {
@@ -1421,7 +1424,8 @@ async fn fetch_pages(
             None => singles.push(index),
             Some(_) if page.at == floor => {
                 let range = range(page)?;
-                let (Ok(start), Ok(end)) = (usize::try_from(range.start), usize::try_from(range.end))
+                let (Ok(start), Ok(end)) =
+                    (usize::try_from(range.start), usize::try_from(range.end))
                 else {
                     return invalid("checkpoint page lies outside its object");
                 };
@@ -1433,10 +1437,29 @@ async fn fetch_pages(
             Some(_) => packed.entry(page.at).or_default().push(index),
         }
     }
-    let requests = singles
+    // A packed object's pages are read in one request spanning them when
+    // that reads at most twice their bytes, as for every object a checkpoint
+    // keeps (it keeps one only while at least half of it is pages it lists).
+    // Otherwise, as when a sparse object's pages are written again, each is
+    // read alone, so no gap between them is read.
+    let mut requests: Vec<(Option<u64>, Vec<usize>)> = singles
         .into_iter()
         .map(|index| (None, vec![index]))
-        .chain(packed.into_iter().map(|(at, indices)| (Some(at), indices)));
+        .collect();
+    for (at, indices) in packed {
+        let ranges = indices
+            .iter()
+            .map(|&index| range(&pages[index]).map(|r| (r.start, r.end)))
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        let listed: u64 = ranges.iter().map(|(start, end)| end - start).sum();
+        let start = ranges.iter().map(|r| r.0).min().unwrap_or_default();
+        let end = ranges.iter().map(|r| r.1).max().unwrap_or_default();
+        if end - start <= listed.saturating_mul(2) {
+            requests.push((Some(at), indices));
+        } else {
+            requests.extend(indices.into_iter().map(|index| (Some(at), vec![index])));
+        }
+    }
     let results: Vec<(Vec<usize>, Vec<Bytes>)> = futures::stream::iter(requests)
         .map(|(at, indices)| async move {
             let bytes = match at {
@@ -1451,13 +1474,31 @@ async fn fetch_pages(
                     ]
                 }
                 Some(at) => {
+                    // The span from the request's first page to its last.
                     let ranges = indices
                         .iter()
                         .map(|&index| range(&pages[index]))
                         .collect::<Result<Vec<_>>>()?;
-                    store
-                        .get_ranges(&numbered(prefix, CHECKPOINTS, at), &ranges)
-                        .await?
+                    let start = ranges.iter().map(|r| r.start).min().unwrap_or_default();
+                    let end = ranges.iter().map(|r| r.end).max().unwrap_or_default();
+                    let span = store
+                        .get_range(&numbered(prefix, CHECKPOINTS, at), start..end)
+                        .await?;
+                    if span.len() as u64 != end - start {
+                        return invalid("checkpoint page lies outside its object");
+                    }
+                    ranges
+                        .iter()
+                        .map(|r| -> Result<Bytes> {
+                            let (Ok(from), Ok(to)) = (
+                                usize::try_from(r.start - start),
+                                usize::try_from(r.end - start),
+                            ) else {
+                                return invalid("checkpoint page lies outside its object");
+                            };
+                            Ok(span.slice(from..to))
+                        })
+                        .collect::<Result<Vec<_>>>()?
                 }
             };
             Ok::<_, Error>((indices, bytes))
@@ -1494,7 +1535,10 @@ async fn fetch_pages(
 /// page the floor lists elsewhere (its own `pages/` object, or a packed object
 /// that goes, see [`sparse_packs`]) is read, checked and appended, so this
 /// checkpoint lists pages only in objects the floor lists or in its own.
-#[expect(clippy::too_many_arguments, reason = "one call site, inside the upload")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site, inside the upload"
+)]
 async fn pack_pages(
     store: &dyn ObjectStore,
     prefix: &Path,
@@ -1519,8 +1563,7 @@ async fn pack_pages(
         upload.bytes += page.len;
         let source = match (listed.get(&page.digest), page.bytes) {
             (Some(listed), _) if listed.len == page.len => {
-                if listed.offset.is_some() && counted.insert(page.digest.clone())
-                {
+                if listed.offset.is_some() && counted.insert(page.digest.clone()) {
                     *live.entry(listed.at).or_default() += listed.len;
                 }
                 Source::Listed(listed.clone())

@@ -288,12 +288,9 @@ impl Head {
 
     pub(super) fn validate(&self) -> Result<()> {
         if self.format != 1
-            || self
-                .features
-                .iter()
-                .any(|feature| {
-                    feature != super::PAGED_CHECKPOINTS && feature != super::PACKED_CHECKPOINTS
-                })
+            || self.features.iter().any(|feature| {
+                feature != super::PAGED_CHECKPOINTS && feature != super::PACKED_CHECKPOINTS
+            })
         {
             return Err(Error::Invalid {
                 reason: "unsupported head format or features".into(),
