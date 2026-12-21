@@ -1180,16 +1180,18 @@ mod tests {
         let schema = schema();
         let plan = |id| Arc::new(ShapeKey::new(Arc::from(vec![Part::Number(id)]), Vec::new()));
         for id in 0..4096 {
-            assert!(seen.record(&plan(id), &schema).is_none());
+            assert!(seen.record(&plan(id), &schema, || None).is_none());
         }
         let first = seen
-            .record(&plan(0), &schema)
+            .record(&plan(0), &schema, || None)
             .expect("the first plan survives a cycle of 4,096 shapes");
-        assert!(seen.record(&plan(4096), &schema).is_none());
+        assert!(seen.record(&plan(4096), &schema, || None).is_none());
         assert_eq!(seen.seen.len(), 4096);
         assert_eq!(seen.recency.len(), 4096);
-        assert!(seen.record(&plan(1), &schema).is_none());
-        let reused = seen.record(&plan(0), &schema).expect("recently reused");
+        assert!(seen.record(&plan(1), &schema, || None).is_none());
+        let reused = seen
+            .record(&plan(0), &schema, || None)
+            .expect("recently reused");
         assert_eq!(reused.id, first.id);
     }
 
