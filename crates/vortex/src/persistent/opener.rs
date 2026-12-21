@@ -476,8 +476,13 @@ impl FileOpener for VortexOpener {
             // the file's key blocks that hold the key: none means the file has no match,
             // and a few are read directly below instead of scanned. A dynamic filter
             // changes after the file opens, so it keeps the scan.
+            let planned_access_plan = file.extensions.get::<VortexAccessPlan>();
             let key_ranges = match (key_column.as_ref(), filter.as_ref(), &row_range) {
                 _ if early_key_ranges.is_some() => early_key_ranges,
+                // An index already chose the rows, so finding blocks would read the
+                // whole key column for nothing. A runtime plan does not count: it can
+                // come from another column and select most of the file.
+                _ if planned_access_plan.is_some_and(VortexAccessPlan::names_rows) => None,
                 (Some(column), Some(predicate), None) if !contains_dynamic_filter(predicate) => {
                     match key_equality(predicate, column, &this_file_schema) {
                         Some(key) => key_blocks::key_blocks(
@@ -596,7 +601,7 @@ impl FileOpener for VortexOpener {
                     && ranges.len() <= POINT_READ_MAX_RANGES
                     && ranges.iter().map(|range| range.end - range.start).sum::<u64>()
                         <= POINT_READ_MAX_ROWS
-                    && file.extensions.get::<VortexAccessPlan>().is_none()
+                    && planned_access_plan.is_none()
                     && runtime_access_plan.is_none()
             });
 
@@ -669,10 +674,7 @@ impl FileOpener for VortexOpener {
                 // A runtime plan narrows the planning-time plan rather than replacing
                 // it, so rows the planning-time plan excludes (deleted rows, say) stay
                 // excluded whatever the runtime provider returns.
-                match (
-                    file.extensions.get::<VortexAccessPlan>(),
-                    runtime_access_plan.as_deref(),
-                ) {
+                match (planned_access_plan, runtime_access_plan.as_deref()) {
                     (Some(planned), Some(runtime)) => {
                         scan_builder = planned.intersect(runtime).apply_to_builder(scan_builder);
                     }
@@ -1269,6 +1271,7 @@ mod tests {
     use vortex::io::VortexWrite;
     use vortex::io::object_store::ObjectStoreWrite;
     use vortex::metrics::DefaultMetricsRegistry;
+    use vortex::scan::selection::Selection;
     use vortex::session::VortexSession;
 
     use super::*;
@@ -1696,12 +1699,13 @@ mod tests {
     async fn write_keyed(
         object_store: Arc<dyn ObjectStore>,
         path: &str,
+        key_column: &str,
         keys: Vec<Option<i64>>,
     ) -> anyhow::Result<(SchemaRef, u64)> {
         use datafusion::arrow::array::Int64Array;
 
         let schema = Arc::new(Schema::new(vec![
-            Field::new("a", DataType::Int64, true),
+            Field::new(key_column, DataType::Int64, true),
             Field::new("p", DataType::Utf8, false),
         ]));
         let positions: Vec<String> = (0..keys.len()).map(|row| format!("row-{row}")).collect();
@@ -1717,8 +1721,7 @@ mod tests {
     }
 
     /// Reads `file` with `predicate`, projecting both columns, and returns the rows
-    /// as sorted `(a, p)` pairs: an unordered scan may return its splits in any
-    /// order.
+    /// as sorted key and payload pairs because a scan may return splits in any order.
     async fn read_keyed(
         object_store: &Arc<dyn ObjectStore>,
         schema: &SchemaRef,
@@ -1727,7 +1730,7 @@ mod tests {
         key_column: Option<&str>,
     ) -> anyhow::Result<Vec<(Option<i64>, String)>> {
         Ok(
-            read_keyed_counting(object_store, schema, file, predicate, key_column)
+            read_keyed_counting(object_store, schema, file, predicate, key_column, None)
                 .await?
                 .0,
         )
@@ -1741,6 +1744,7 @@ mod tests {
         file: &PartitionedFile,
         predicate: &datafusion::logical_expr::Expr,
         key_column: Option<&str>,
+        provider: Option<Arc<dyn VortexRuntimeAccessPlanProvider>>,
     ) -> anyhow::Result<(Vec<(Option<i64>, String)>, u64)> {
         use datafusion::arrow::array::Array;
         use datafusion::arrow::array::AsArray;
@@ -1752,6 +1756,7 @@ mod tests {
         let mut opener = make_opener(Arc::clone(object_store), table_schema, Some(filter));
         opener.projection = ProjectionExprs::from_indices(&[0, 1], schema);
         opener.key_column = key_column.map(Arc::from);
+        opener.runtime_access_plan_provider = provider;
         let registry = DefaultMetricsRegistry::default();
         opener.proven_true = ProvenTrue::new(Default::default(), &registry, 0);
         let batches = opener
@@ -1846,7 +1851,7 @@ mod tests {
             .collect();
         let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let path = "key_lookups_read_the_rows_the_scan_reads.vortex";
-        let (schema, size) = write_keyed(Arc::clone(&object_store), path, keys).await?;
+        let (schema, size) = write_keyed(Arc::clone(&object_store), path, "a", keys).await?;
         let file = PartitionedFile::new(path.to_string(), size);
 
         // (key, rows expected, whether any block can hold it)
@@ -1918,6 +1923,146 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Debug)]
+    struct LookupPlanProvider(Selection);
+
+    #[async_trait::async_trait]
+    impl VortexRuntimeAccessPlanProvider for LookupPlanProvider {
+        async fn runtime_access_plan_for_file(
+            &self,
+            _file: &PartitionedFile,
+            _predicate: Option<&PhysicalExprRef>,
+            _evaluator: &Arc<dyn VortexConjunctEvaluator>,
+        ) -> Option<Arc<VortexAccessPlan>> {
+            Some(Arc::new(
+                VortexAccessPlan::default().with_selection(self.0.clone()),
+            ))
+        }
+    }
+
+    // Regression test for #17710. A runtime plan may come from another column, so
+    // it keeps the blocks, which later lookups use to skip whole files.
+    #[rstest]
+    #[case::planned_index("planned_index", crate::include_by_index(&Buffer::from_iter([2])), false, 0)]
+    #[case::planned_roaring("planned_roaring", Selection::IncludeRoaring([2_u64].into_iter().collect()), false, 0)]
+    #[case::runtime_index("runtime_index", crate::include_by_index(&Buffer::from_iter([2])), true, 1)]
+    #[case::runtime_roaring("runtime_roaring", Selection::IncludeRoaring([2_u64].into_iter().collect()), true, 1)]
+    #[tokio::test]
+    async fn only_a_planned_include_skips_building_key_blocks(
+        #[case] name: &str,
+        #[case] selection: Selection,
+        #[case] runtime: bool,
+        #[case] builds: usize,
+    ) -> anyhow::Result<()> {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = format!("only_a_planned_include_skips_building_key_blocks_{name}.vortex");
+        let keys = vec![Some(42), None, Some(42), Some(99)];
+        let (schema, size) = write_keyed(Arc::clone(&object_store), &path, "KeyId", keys).await?;
+        let mut file = PartitionedFile::new(path, size);
+        let provider = if runtime {
+            Some(Arc::new(LookupPlanProvider(selection)) as Arc<dyn VortexRuntimeAccessPlanProvider>)
+        } else {
+            file.extensions
+                .insert(VortexAccessPlan::default().with_selection(selection));
+            None
+        };
+        let predicate = ident("KeyId").eq(lit(42_i64));
+        let (rows, _) = read_keyed_counting(
+            &object_store,
+            &schema,
+            &file,
+            &predicate,
+            Some("KeyId"),
+            provider,
+        )
+        .await?;
+        assert_eq!(rows, vec![(Some(42), "row-2".to_string())]);
+        assert_eq!(key_blocks::take_builds(), builds, "key-block builds");
+        assert_eq!((take_point_reads(), take_scans_built()), (0, 1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_key_lookup_builds_blocks_without_a_plan() -> anyhow::Result<()> {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "a_key_lookup_builds_blocks_without_a_plan.vortex";
+        let keys = vec![Some(11), None, Some(42)];
+        let (schema, size) = write_keyed(Arc::clone(&object_store), path, "KeyId", keys).await?;
+        let file = PartitionedFile::new(path.to_string(), size);
+        let predicate = ident("KeyId").eq(lit(42_i64));
+
+        let rows = read_keyed(&object_store, &schema, &file, &predicate, Some("KeyId")).await?;
+        assert_eq!(rows, vec![(Some(42), "row-2".to_string())]);
+        assert_eq!(key_blocks::take_builds(), 1);
+        assert_eq!((take_point_reads(), take_scans_built()), (1, 0));
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::index("index", crate::exclude_by_index(&Buffer::from_iter([2])))]
+    #[case::roaring("roaring", Selection::ExcludeRoaring([2_u64].into_iter().collect()))]
+    #[tokio::test]
+    async fn an_exclude_plan_keeps_key_block_pruning(
+        #[case] name: &str,
+        #[case] selection: Selection,
+    ) -> anyhow::Result<()> {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = format!("an_exclude_plan_keeps_key_block_pruning_{name}.vortex");
+        let keys = vec![Some(11), None, Some(42)];
+        let (schema, size) = write_keyed(Arc::clone(&object_store), &path, "KeyId", keys).await?;
+        let mut file = PartitionedFile::new(path, size);
+        file.extensions
+            .insert(VortexAccessPlan::default().with_selection(selection));
+
+        let deleted = ident("KeyId").eq(lit(42_i64));
+        let rows = read_keyed(&object_store, &schema, &file, &deleted, Some("KeyId")).await?;
+        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(key_blocks::take_builds(), 1);
+        assert_eq!((take_point_reads(), take_scans_built()), (0, 1));
+
+        let absent = ident("KeyId").eq(lit(0_i64));
+        let rows = read_keyed(&object_store, &schema, &file, &absent, Some("KeyId")).await?;
+        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(key_blocks::take_builds(), 0);
+        assert_eq!((take_point_reads(), take_scans_built()), (0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_include_plan_uses_cached_key_blocks_to_skip_a_file() -> anyhow::Result<()> {
+        use object_store::ObjectStoreExt;
+
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "an_include_plan_uses_cached_key_blocks_to_skip_a_file.vortex";
+        let keys = vec![Some(11), None, Some(42)];
+        let (schema, size) = write_keyed(Arc::clone(&object_store), path, "KeyId", keys).await?;
+        let mut file = PartitionedFile::new(path.to_string(), size);
+        let present = ident("KeyId").eq(lit(42_i64));
+        let expected = vec![(Some(42), "row-2".to_string())];
+
+        let rows = read_keyed(&object_store, &schema, &file, &present, Some("KeyId")).await?;
+        assert_eq!(rows, expected);
+        assert_eq!(key_blocks::take_builds(), 1);
+        assert_eq!((take_point_reads(), take_scans_built()), (1, 0));
+
+        file.extensions.insert(
+            VortexAccessPlan::default()
+                .with_selection(crate::include_by_index(&Buffer::from_iter([2]))),
+        );
+        let rows = read_keyed(&object_store, &schema, &file, &present, Some("KeyId")).await?;
+        assert_eq!(rows, expected);
+        assert_eq!(key_blocks::take_builds(), 0);
+        assert_eq!((take_point_reads(), take_scans_built()), (0, 1));
+
+        object_store.delete(&Path::from(path)).await?;
+        let absent = ident("KeyId").eq(lit(0_i64));
+        let rows = read_keyed(&object_store, &schema, &file, &absent, Some("KeyId")).await?;
+        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(key_blocks::take_builds(), 0);
+        assert_eq!((take_point_reads(), take_scans_built()), (0, 0));
+        Ok(())
+    }
+
     /// A conjunct the file's statistics prove TRUE for every row is left out
     /// beside a key lookup: the point read still runs on what remains, and a
     /// file read with no filter left keeps the scan. The rows match a scan of
@@ -1930,7 +2075,7 @@ mod tests {
         let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let path = "key_lookups_with_conjuncts_proven_true.vortex";
         let keys = (0..3 * BLOCK).map(Some).collect();
-        let (schema, size) = write_keyed(Arc::clone(&object_store), path, keys).await?;
+        let (schema, size) = write_keyed(Arc::clone(&object_store), path, "a", keys).await?;
         let file = PartitionedFile::new(path.to_string(), size);
 
         // (predicate, rows, conjuncts left out, point reads, scans)
@@ -1964,7 +2109,8 @@ mod tests {
             take_scans_built();
             take_point_reads();
             let (looked_up, left_out) =
-                read_keyed_counting(&object_store, &schema, &file, &predicate, Some("a")).await?;
+                read_keyed_counting(&object_store, &schema, &file, &predicate, Some("a"), None)
+                    .await?;
             assert_eq!(
                 looked_up, scanned,
                 "{predicate}: point read and scan disagree"
@@ -1981,14 +2127,19 @@ mod tests {
         // A file holding one key: `a = 7` is proven, nothing is left to filter,
         // and the file is scanned whole rather than point-read.
         let path = "key_lookup_proven_for_the_whole_file.vortex";
-        let (schema, size) =
-            write_keyed(Arc::clone(&object_store), path, vec![Some(7); 2 * 8_192]).await?;
+        let (schema, size) = write_keyed(
+            Arc::clone(&object_store),
+            path,
+            "a",
+            vec![Some(7); 2 * 8_192],
+        )
+        .await?;
         let file = PartitionedFile::new(path.to_string(), size);
         let predicate = col("a").eq(lit(7_i64));
         take_scans_built();
         take_point_reads();
         let (rows, left_out) =
-            read_keyed_counting(&object_store, &schema, &file, &predicate, Some("a")).await?;
+            read_keyed_counting(&object_store, &schema, &file, &predicate, Some("a"), None).await?;
         assert_eq!(rows.len(), 2 * 8_192);
         assert!(rows.iter().all(|(key, _)| *key == Some(7)), "{rows:?}");
         assert_eq!(left_out, 1);
@@ -2007,7 +2158,7 @@ mod tests {
         let keys = (0..3 * 8_192).map(Some).collect();
         let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let path = "cached_key_blocks_skip_a_file_without_opening_it.vortex";
-        let (schema, size) = write_keyed(Arc::clone(&object_store), path, keys).await?;
+        let (schema, size) = write_keyed(Arc::clone(&object_store), path, "a", keys).await?;
         let file = PartitionedFile::new(path.to_string(), size);
 
         let warm = col("a").eq(lit(5_i64));
@@ -2046,7 +2197,7 @@ mod tests {
             .collect();
         let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let path = "key_lookups_leave_selections_and_wide_keys_to_the_scan.vortex";
-        let (schema, size) = write_keyed(Arc::clone(&object_store), path, keys).await?;
+        let (schema, size) = write_keyed(Arc::clone(&object_store), path, "a", keys).await?;
         let file = PartitionedFile::new(path.to_string(), size);
 
         let predicate = col("a").eq(lit(5_i64));
@@ -3497,7 +3648,7 @@ mod tests {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let path = "partial-point.vortex";
         let keys = (0..24_576).map(Some).collect();
-        let (schema, size) = write_keyed(Arc::clone(&store), path, keys).await?;
+        let (schema, size) = write_keyed(Arc::clone(&store), path, "a", keys).await?;
         let file = PartitionedFile::new(path.to_string(), size);
         let pattern = lit(ScalarValue::LargeUtf8(Some("%-42%".to_string())));
         let like = cast(col("p"), DataType::LargeUtf8).like(pattern);
