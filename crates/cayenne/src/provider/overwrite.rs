@@ -121,6 +121,7 @@ pub struct PreparedOverwrite {
     /// recorded already, or there is none.
     manifest: Option<Vec<SnapshotFile>>,
     full_text_run: Option<crate::metadata::IndexRunRecord>,
+    lookup_runs: Vec<crate::metadata::IndexRunRecord>,
     /// The statistics record [`Self::apply_owned_txn`] committed with the flip
     /// (`Some(None)`: the commit left the table with no record), for
     /// [`Self::finish`] to publish. Unset when the caller committed through
@@ -254,9 +255,10 @@ impl PreparedOverwrite {
                 &self.delete_files,
                 self.manifest
                     .as_deref()
-                    .map(|files| crate::catalog::OverwriteManifest {
+                    .map(|files| crate::catalog::SnapshotManifest {
                         files,
                         full_text_run: self.full_text_run.as_ref(),
+                        lookup_runs: &self.lookup_runs,
                     }),
                 table_statistics.as_ref(),
             )
@@ -764,6 +766,7 @@ impl CayenneTableProvider {
                     position_deletions: HashMap::new(),
                     manifest: None,
                     full_text_run: None,
+                    lookup_runs: Vec::new(),
                     committed_statistics: OnceLock::new(),
                     _permit: permit,
                 });
@@ -1045,6 +1048,19 @@ impl CayenneTableProvider {
                 return Err(error);
             }
         };
+        let lookup_runs = match self
+            .stage_lookup_runs(
+                &new_snapshot_id,
+                &self.uncommitted_files().files(&new_snapshot_id),
+            )
+            .await
+        {
+            Ok(runs) => runs,
+            Err(error) => {
+                self.abandon_overwrite_snapshot(&new_snapshot_id).await;
+                return Err(error);
+            }
+        };
         Ok(PreparedOverwrite {
             table: self.clone_for_write(),
             write_guard: Some(write_guard),
@@ -1058,6 +1074,7 @@ impl CayenneTableProvider {
             position_deletions,
             manifest,
             full_text_run,
+            lookup_runs,
             committed_statistics: OnceLock::new(),
             _permit: permit,
         })
@@ -1097,9 +1114,9 @@ impl CayenneTableProvider {
 
     /// Remove an unpublished snapshot's files, best-effort: a file left behind
     /// is an object no commit names. In an object store, the snapshot's own
-    /// prefix is listed and deleted in batched requests, and the manifest rows
-    /// recorded for it before the commit are dropped; the caller guarantees
-    /// that no commit made the snapshot live.
+    /// prefix is listed and deleted in batched requests, and any manifest rows
+    /// recorded for it are dropped; the caller guarantees that no commit made
+    /// the snapshot live.
     async fn remove_unpublished_snapshot_dir(&self, snapshot_id: &str) {
         if self.data_in_store() {
             self.remove_unpublished_snapshot_objects(snapshot_id).await;

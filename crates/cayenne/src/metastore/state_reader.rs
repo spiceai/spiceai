@@ -47,6 +47,11 @@ pub(crate) struct DatasetStateReader {
     /// The URL of the folder the catalog's `datasets/` folder is in: a data path
     /// under it is recorded relative to it, so a copied location keeps working.
     pub(crate) anchor: Option<Arc<str>>,
+    /// The key of the catalog's `datasets/` folder in `store`, for a reader of a
+    /// catalog's log: whether a table's data is in a dataset folder there decides
+    /// where its new blobs go ([`blob_dir`]). `None` for a reader of no catalog's
+    /// log, which names no new blob.
+    pub(crate) datasets: Option<Path>,
 }
 
 /// `path` as the state records it: relative to `anchor` when it is a dataset
@@ -71,10 +76,11 @@ pub(crate) fn resolved_path(anchor: Option<&str>, path: &str, relative: bool) ->
     }
 }
 
-/// The key of table `table_id`'s directory in the location's store, where its
-/// data files and blobs are: `<data path>/<table_id>`, for a data path (as the
-/// state records it, relative to `anchor` when `relative`) that is a URL in the
-/// store. `None` for a plain local path, which is not in the store.
+/// The key of table `table_id`'s directory, `<data path>/<table_id>`, for a data
+/// path (as the state records it, relative to `anchor` when `relative`) that is
+/// a URL: the key of that URL's path, where the table's named blobs are in the
+/// log's store. `None` for a plain local path. A new blob is named there only
+/// when the data path is in the location ([`blob_dir`]).
 pub(crate) fn table_dir(
     anchor: Option<&str>,
     path: &str,
@@ -86,6 +92,32 @@ pub(crate) fn table_dir(
         return None;
     }
     let data = crate::dataset_storage::object_key_of_url(&url::Url::parse(&path).ok()?).ok()?;
+    Some(crate::object_child(&data, table_id))
+}
+
+/// The key of the directory a new blob of table `table_id` is stored under, in
+/// the log's store: [`table_dir`] when the table's data path is a dataset
+/// folder's data in the location whose dataset folders are under `datasets`
+/// ([`ObjectNativeCatalog::holds_data_at`](crate::metastore::object_native::ObjectNativeCatalog::holds_data_at)). The blob
+/// is then one of the table's files there, which a record retires and the
+/// sweeps reclaim as they do its data files, and which goes with the folder
+/// when the dataset is dropped. `None` for any other data path, even a URL: its
+/// key may name a path in another bucket or directory, outside every dataset
+/// folder and, in a local location's store, from the filesystem root. Such a
+/// table's blobs go by digest under its log's `objects/blobs/`.
+pub(crate) fn blob_dir(
+    anchor: Option<&str>,
+    datasets: &Path,
+    path: &str,
+    relative: bool,
+    table_id: &str,
+) -> Option<Path> {
+    let (path, relative) = resolved_path(anchor, path, relative);
+    if relative || !crate::is_object_store_path(&path) {
+        return None;
+    }
+    let url = url::Url::parse(&path).ok()?;
+    let data = crate::metastore::object_native::dataset_data_key(anchor, datasets, &url)?;
     Some(crate::object_child(&data, table_id))
 }
 
@@ -110,6 +142,7 @@ impl DatasetStateReader {
             store,
             prefix,
             anchor: None,
+            datasets: None,
         }
     }
 
@@ -117,6 +150,25 @@ impl DatasetStateReader {
     pub(crate) fn with_anchor(mut self, anchor: Option<Arc<str>>) -> Self {
         self.anchor = anchor;
         self
+    }
+
+    /// This reader of a log of the catalog whose dataset folders are under
+    /// `datasets` in the store.
+    pub(crate) fn with_datasets(mut self, datasets: Path) -> Self {
+        self.datasets = Some(datasets);
+        self
+    }
+
+    /// A reader over `state` of the same log as this one.
+    pub(crate) fn with_state(&self, state: DatasetState) -> Self {
+        Self {
+            state,
+            empty: TableState::default(),
+            store: Arc::clone(&self.store),
+            prefix: self.prefix.clone(),
+            anchor: self.anchor.clone(),
+            datasets: self.datasets.clone(),
+        }
     }
 
     fn table(&self, id: &str) -> CatalogResult<&TableState> {
@@ -132,49 +184,68 @@ impl DatasetStateReader {
         self.state.tables.get(id).unwrap_or(&self.empty)
     }
 
-    /// The key of table `table_id`'s directory in the store ([`table_dir`]).
-    pub(crate) fn table_dir(&self, table_id: &str) -> Option<Path> {
+    /// The key of the directory a new blob of table `table_id` is stored under
+    /// ([`blob_dir`]).
+    pub(crate) fn blob_dir(&self, table_id: &str) -> Option<Path> {
         let table = self.state.tables.get(table_id)?;
-        table_dir(
+        blob_dir(
             self.anchor.as_deref(),
+            self.datasets.as_ref()?,
             &table.path,
             table.path_is_relative,
             table_id,
         )
     }
 
+    /// The object key for a blob of this table state, if it needs a store read.
+    pub(crate) fn blob_path(
+        &self,
+        table_id: &str,
+        table: &TableState,
+        reference: &ObjRef,
+    ) -> CatalogResult<Option<Path>> {
+        // Clearing cold statistics records the digest of the empty byte string.
+        if reference.inline.is_some() || (reference.key().is_none() && reference.holds(&[])) {
+            return Ok(None);
+        }
+        if let Some(key) = reference.key() {
+            let dir = table_dir(
+                self.anchor.as_deref(),
+                &table.path,
+                table.path_is_relative,
+                table_id,
+            )
+            .ok_or_else(|| {
+                invalid(format!(
+                    "metastore blob {key} of table {table_id} has no table directory in the store"
+                ))
+            })?;
+            return Ok(Some(crate::object_child(&dir, key)));
+        }
+        let digest =
+            blake3::Hash::from_bytes(reference.digest.as_slice().try_into().map_err(invalid)?)
+                .to_hex();
+        Ok(Some(
+            self.prefix
+                .clone()
+                .join("objects")
+                .join("blobs")
+                .join(digest.as_str()),
+        ))
+    }
+
     /// The bytes of table `table_id`'s blob `reference`: the ones it carries,
     /// under the table's directory when the reference is named, by its digest
     /// under the log's `objects/blobs/` otherwise.
     async fn blob(&self, table_id: &str, reference: &ObjRef) -> CatalogResult<Vec<u8>> {
-        if let Some(bytes) = &reference.inline {
+        let Some(path) = self.blob_path(table_id, self.rows(table_id), reference)? else {
+            let bytes = reference.inline.as_deref().unwrap_or_default();
             if !reference.holds(bytes) {
                 return Err(invalid(format!(
                     "metastore blob carried in the record of table {table_id} failed integrity validation"
                 )));
             }
-            return Ok(bytes.clone());
-        }
-        // Clearing cold statistics records the digest of the empty byte string.
-        if reference.key().is_none() && reference.holds(&[]) {
-            return Ok(Vec::new());
-        }
-        let path = if let Some(key) = reference.key() {
-            let dir = self.table_dir(table_id).ok_or_else(|| {
-                invalid(format!(
-                    "metastore blob {key} of table {table_id} has no table directory in the store"
-                ))
-            })?;
-            crate::object_child(&dir, key)
-        } else {
-            let digest =
-                blake3::Hash::from_bytes(reference.digest.as_slice().try_into().map_err(invalid)?)
-                    .to_hex();
-            self.prefix
-                .clone()
-                .join("objects")
-                .join("blobs")
-                .join(digest.as_str())
+            return Ok(bytes.to_vec());
         };
         let bytes = self
             .store
