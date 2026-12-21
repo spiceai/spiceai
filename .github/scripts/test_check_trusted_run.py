@@ -124,12 +124,12 @@ class CheckTrustedRunTest(unittest.TestCase):
 
 
 # trunk_tests's lookups: a branch's head, the E2E Test CI runs of a commit ($RUNS_JSON), and
-# each run's artifacts: every run holds a build.
+# each run's artifacts: every run holds spiced and the CLI.
 FAKE_TRUNK_TESTS_GH = """#!/usr/bin/env bash
 case "$*" in
   *branches/* | *commits/trunk*) echo "$BRANCH_SHA" ;;
   *actions/workflows/*) cat "$RUNS_JSON" ;;
-  *actions/runs/*/artifacts*) echo build_linux_x86_64 ;;
+  *actions/runs/*/artifacts*) printf '%s\\n' build_linux_x86_64 build_linux_x86_64_cli ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac
 """
