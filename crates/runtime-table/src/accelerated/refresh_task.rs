@@ -918,8 +918,18 @@ impl RefreshTask {
         // Source-consuming refreshes wait before taking a refresh slot: an accelerated
         // view's source is the tables it reads, whose refreshes also need a slot.
         // Snapshot refreshes read their store independently of the federated source.
-        if refresh.mode != RefreshMode::Snapshot {
-            let _ = self.federated.try_wait_table_provider().await;
+        if refresh.mode != RefreshMode::Snapshot
+            && self.federated.try_wait_table_provider().await.is_err()
+            && self.runtime_status.is_shutdown()
+        {
+            // Shutdown ended the wait for the source, so the refresh read and wrote
+            // nothing. It ends without reporting a refresh: a reported refresh records a
+            // checkpoint, which would say this build loaded rows it never read, and for a
+            // dataset paused because this build reads a column as another type, that the
+            // stored column has that type.
+            return Err(super::Error::RefreshStoppedByShutdown {
+                dataset_name: self.dataset_name.to_string(),
+            });
         }
 
         let max_retries = if refresh.retry_enabled {
@@ -5569,6 +5579,86 @@ mod tests {
             generation_count.abs() < f64::EPSILON,
             "a non-generation connector failure must not be labeled object_generation_changed (got {generation_count})"
         );
+    }
+
+    /// A source that is never reached.
+    #[derive(Debug)]
+    struct UnreachableSource;
+
+    #[async_trait::async_trait]
+    impl crate::refresh_source::RefreshSource for UnreachableSource {
+        fn resolve_refresh_mode(&self, requested: Option<RefreshMode>) -> RefreshMode {
+            requested.unwrap_or(RefreshMode::Full)
+        }
+        async fn read_provider(
+            &self,
+        ) -> Result<Arc<dyn TableProvider>, crate::refresh_source::RefreshSourceError> {
+            Err("the source is down".into())
+        }
+        async fn checkpointer(
+            &self,
+        ) -> Option<Arc<dyn runtime_acceleration::dataset_checkpoint::DatasetCheckpointer>>
+        {
+            None
+        }
+        async fn retyped_columns(
+            &self,
+        ) -> Result<
+            Vec<arrow_tools::type_mapping::RetypedColumn>,
+            crate::refresh_source::RefreshSourceError,
+        > {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A refresh waiting for a source that shutdown stops it waiting for read and wrote
+    /// nothing, so it ends without reporting a refresh, which would record a checkpoint
+    /// for rows it never loaded.
+    #[tokio::test]
+    async fn a_refresh_whose_source_wait_ends_at_shutdown_reports_no_refresh() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let status = runtime_status::RuntimeStatus::new();
+        let federated = Arc::new(FederatedTable::new_deferred(
+            Arc::new(runtime_component::dataset::DatasetSpec::new(
+                "test:t",
+                TableReference::bare("t"),
+            )),
+            Arc::new(UnreachableSource),
+            Arc::clone(&schema),
+            status.shutdown_token(),
+            &[],
+            None,
+        ));
+        let accelerator = Arc::new(
+            MemTable::try_new(schema, vec![vec![]])
+                .expect("accelerator mem table should be created"),
+        ) as Arc<dyn TableProvider>;
+        let task = RefreshTaskBuilder::new(
+            Arc::clone(&status),
+            TableReference::bare("t"),
+            federated,
+            None,
+            accelerator,
+            Handle::current(),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
+        )
+        .build();
+
+        let refresh = tokio::spawn(async move { task.run(Refresh::new(RefreshMode::Full)).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!refresh.is_finished(), "the refresh waits for its source");
+        status.mark_shutdown();
+        let result = tokio::time::timeout(Duration::from_secs(10), refresh)
+            .await
+            .expect("the refresh ends once the runtime shuts down")
+            .expect("the refresh task does not panic");
+        match result {
+            Err(error @ super::super::Error::RefreshStoppedByShutdown { .. }) => assert_eq!(
+                error.to_string(),
+                "The refresh of dataset 't' did not run: Spice shut down before the dataset's source was reached."
+            ),
+            other => panic!("a refresh that never reached its source reported {other:?}"),
+        }
     }
 
     /// A snapshot poll that cannot advance names its reason on

@@ -159,6 +159,13 @@ pub enum Error {
     #[snafu(display("{message}"))]
     RefreshNotApplied { message: String },
 
+    /// The runtime shut down while the refresh waited for its source, so it read and
+    /// wrote nothing.
+    #[snafu(display(
+        "The refresh of dataset '{dataset_name}' did not run: Spice shut down before the dataset's source was reached."
+    ))]
+    RefreshStoppedByShutdown { dataset_name: String },
+
     /// `refresh_mode: snapshot`: no snapshot of the dataset is published at the location.
     #[snafu(display(
         "No snapshot of the dataset is published at '{location}'. Ensure the location is correct and that a dataset with `acceleration.snapshots` enabled has published one. See: https://spiceai.org/docs/features/data-acceleration/snapshots"
