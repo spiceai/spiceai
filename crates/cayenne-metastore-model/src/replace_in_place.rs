@@ -617,11 +617,20 @@ impl Model for Protocol {
                 next.requests.remove(i);
                 match r.record {
                     Record::Replace { compactor, pass } => {
-                        if matches!(&s.compactors[compactor],
-                            Compactor::Waiting(p) | Compactor::Unknown { pass: p, .. } if *p == pass)
+                        let unknown = matches!(&s.compactors[compactor],
+                            Compactor::Unknown { pass: p, .. } if *p == pass);
+                        if matches!(&s.compactors[compactor], Compactor::Waiting(p) if *p == pass)
+                            || unknown
                         {
+                            // A refusal of the pass's only copy shows the record did not
+                            // land, so the output was never published and the pass
+                            // deletes it. Once an answer was lost, an earlier copy may
+                            // have landed, and a refusal of a later one shows nothing:
+                            // the outcome stays unknown until it is read back.
+                            if !accepted && unknown && !self.has("refused-resend-deletes") {
+                                return (next != *s).then_some(next);
+                            }
                             next.compactors[compactor] = Compactor::Idle { passes: 0 };
-                            // Refused: the output was never published; the pass deletes it.
                             if !accepted && !next.deleted.contains(&pass.output.id) {
                                 next.deleted.push(pass.output.id);
                                 next.deleted.sort_unstable();
@@ -690,6 +699,17 @@ impl Model for Protocol {
                 let Compactor::Unknown { pass, .. } = &s.compactors[c] else {
                     return None;
                 };
+                // A read succeeds only once the log has recovered from the
+                // unconfirmed commit, and the recovery takes the log over at a new
+                // generation, so no copy of the request still in flight can land
+                // after the read. Without that fence a copy lands over the deleted
+                // output.
+                if !self.has("readback-unfenced") {
+                    next.requests.retain(|r| {
+                        r.outcome.is_some()
+                            || !matches!(&r.record, Record::Replace { compactor, .. } if *compactor == c)
+                    });
+                }
                 // Landed when the head names the output as live or retired. Not
                 // landed, the pass deletes its output object. Either way the pass
                 // is over; the next one captures the head anew.

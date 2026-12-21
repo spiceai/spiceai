@@ -3111,6 +3111,20 @@ fn concurrent_maintenance_runs() -> Vec<Run> {
             1,
             "no pass deletes a file the head names",
         ),
+        (
+            "replace-in-place-readback-unfenced",
+            "replace-in-place",
+            "readback-unfenced",
+            1,
+            "no pass deletes a file the head names",
+        ),
+        (
+            "replace-in-place-refused-resend-deletes",
+            "replace-in-place",
+            "refused-resend-deletes",
+            1,
+            "no pass deletes a file the head names",
+        ),
         ("position-delete", "position-deletes", "positions", 1, ""),
         (
             "position-delete-no-position-remap-silent-drop",
