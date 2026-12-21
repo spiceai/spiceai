@@ -2,15 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The cost of applying records to a table that holds many files: a compaction
-//! that commits every file into a new snapshot, an append of one file, and a
-//! statistics record that replaces the table's statistics blobs. The
+//! that commits every file into a new snapshot, one that replaces two files in
+//! place, an append of one file, a statistics record that replaces the table's
+//! statistics blobs, and a position delete, applied as a reader replays it and
+//! as a writer checks it (its source data file must be live). The
 //! state copy each iteration starts from shares its structure, so it costs
 //! almost nothing; the time is the apply.
 
 #![expect(clippy::expect_used, reason = "a bench's setup fails loudly")]
 
 use cayenne_metastore_actions::proto::{
-    AddFiles, CreateTable, FileEntry, ObjRef, SetCurrentSnapshot, SetTableStats,
+    AddDeleteFiles, AddFiles, CreateTable, DvEntry, FileEntry, ObjRef, ReplaceFiles,
+    SetCurrentSnapshot, SetTableStats,
 };
 use cayenne_metastore_actions::{Action, DatasetState, Kind, Record};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
@@ -88,6 +91,24 @@ fn apply(c: &mut Criterion) {
         .apply(&record(vec![statistics(b"first")]))
         .expect("seed the statistics");
     let republish = record(vec![statistics(b"second")]);
+    let replace = record(vec![Action::new(Kind::ReplaceFiles(ReplaceFiles {
+        table_id: TABLE.into(),
+        snapshot_id: "s0".into(),
+        inputs: vec![file(0).path, file(1).path],
+        outputs: vec![file(2 * FILES + 1)],
+        applied_deletes: Vec::new(),
+    }))]);
+    let delete = vec![Action::new(Kind::AddDeleteFiles(AddDeleteFiles {
+        table_id: TABLE.into(),
+        files: vec![DvEntry {
+            id: "dv".into(),
+            path: "deletions/dv.arrow".into(),
+            source: Some(format!("t/{}", file(FILES / 2).path)),
+            count: 1,
+            seq: 1,
+            ..DvEntry::default()
+        }],
+    }))];
     let mut group = c.benchmark_group("apply");
     group.bench_function("compaction_of_30k_files", |b| {
         b.iter_batched(
@@ -116,6 +137,30 @@ fn apply(c: &mut Criterion) {
                 state.apply(&republish).expect("apply");
                 black_box(state)
             },
+            BatchSize::SmallInput,
+        );
+    });
+    group.bench_function("replace_of_two_files_beside_30k", |b| {
+        b.iter_batched(
+            || seeded.clone(),
+            |mut state| {
+                state.apply(&replace).expect("apply");
+                black_box(state)
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    group.bench_function("position_delete_beside_30k_replayed", |b| {
+        b.iter_batched(
+            || delete.clone(),
+            |mut actions| black_box(seeded.applied(&mut actions, false).expect("apply")),
+            BatchSize::SmallInput,
+        );
+    });
+    group.bench_function("position_delete_beside_30k_written", |b| {
+        b.iter_batched(
+            || delete.clone(),
+            |mut actions| black_box(seeded.applied_written(&mut actions, false).expect("apply")),
             BatchSize::SmallInput,
         );
     });
