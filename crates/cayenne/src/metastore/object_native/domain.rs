@@ -1030,7 +1030,7 @@ impl Inner {
         let page_uploads = self.config.checkpoint_page_uploads;
         let staged = self
             .writer_mut()?
-            .stage_paged_checkpoint(at, page_uploads, move || {
+            .stage_packed_checkpoint(at, page_uploads, move || {
                 encoder
                     .lock()
                     .encode(&state)
@@ -1052,6 +1052,8 @@ impl Inner {
                 bytes = upload.bytes,
                 uploaded_pages = upload.uploaded_pages,
                 uploaded_bytes = upload.uploaded_bytes,
+                repacked_pages = upload.repacked_pages,
+                repacked_bytes = upload.repacked_bytes,
                 checkpoint_bytes = upload.checkpoint_bytes,
                 encode_us = upload.encode_us,
                 floor_us = upload.floor_us,

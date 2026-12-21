@@ -21,7 +21,8 @@ use object_store::{
 };
 use object_store_occ::headlog::{
     Collected, Collector, DEFAULT_PAGE_UPLOADS, DEFAULT_RETENTION, HeadLog, HeadLogConfig, Outcome,
-    PAGED_CHECKPOINTS, PageOut, Poll, PreparedAttempt, Reader, Record, Writer,
+    MAX_PACKS, PACKED_CHECKPOINTS, PAGED_CHECKPOINTS, PageOut, Poll, PreparedAttempt, Reader,
+    Record, Writer,
 };
 use object_store_occ::{Expected, LocalConditionalPut, conditional_put};
 use object_store_sim::fault::FaultStore as GatedStore;
@@ -2615,5 +2616,321 @@ async fn headlog_copy_open_reports_missing_checkpoint_page() {
                 .expect("complete open");
         assert_eq!(opened.floor, floor);
         assert_eq!(opened.checkpoint_root, Some(Bytes::from(vec![1; 100])));
+    }
+}
+
+/// Stage the pages `contents` as a packed checkpoint at the newest batch end
+/// after seven more commits, record it, and publish its floor. Returns the
+/// floor and what the upload wrote.
+async fn packed_floor(
+    writer: &mut Writer,
+    contents: &[u8],
+) -> (u64, object_store_occ::headlog::CheckpointUpload) {
+    for _ in 0..7 {
+        append(writer, Bytes::from_static(b"between checkpoints")).await;
+    }
+    writer.wait_for_sealing().await;
+    let at = *writer.state().head.batches.last().expect("batch");
+    let contents = contents.to_vec();
+    let upload = writer
+        .stage_packed_checkpoint(at, DEFAULT_PAGE_UPLOADS, move || {
+            contents
+                .iter()
+                .map(|b| PageOut::new(Bytes::from(vec![*b; 100])))
+                .collect()
+        })
+        .expect("stage")
+        .await
+        .expect("upload");
+    writer.record_checkpoint(at).expect("record");
+    append(writer, Bytes::from_static(b"publishes the floor")).await;
+    assert_eq!(writer.state().head.floor, at);
+    (at, upload)
+}
+
+/// The commits of a log's checkpoint objects, sorted.
+async fn checkpoint_commits(backend: &Backend) -> Vec<u64> {
+    let mut commits: Vec<u64> = backend
+        .store
+        .list(Some(&backend.prefix.clone().join("checkpoints")))
+        .map_ok(|meta| {
+            meta.location
+                .filename()
+                .expect("name")
+                .parse::<u64>()
+                .expect("number")
+        })
+        .try_collect()
+        .await
+        .expect("list checkpoints");
+    commits.sort_unstable();
+    commits
+}
+
+/// The root a reader opens the log to.
+async fn opened_root(backend: &Backend) -> Option<Bytes> {
+    Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+        .await
+        .expect("open")
+        .1
+        .checkpoint_root
+}
+
+/// The root made of a page of 100 bytes of each of `contents`.
+fn root_of(contents: &[u8]) -> Option<Bytes> {
+    Some(
+        contents
+            .iter()
+            .flat_map(|b| vec![*b; 100])
+            .collect::<Vec<u8>>()
+            .into(),
+    )
+}
+
+/// A packed checkpoint opens to the same root a paged one does. The first
+/// one on a paged log writes the pages the paged floor lists into its own
+/// object, so no packed checkpoint lists a `pages/` object; a later one writes
+/// only its new pages and lists the rest at their offsets in older objects;
+/// and one that would read less than half of an older object writes those
+/// pages again. Once a floor is packed, the head lists both features and every
+/// later checkpoint, a whole root included, is packed.
+#[tokio::test]
+async fn headlog_packed_checkpoint_reopens_reuses_and_repacks() {
+    for backend in backends() {
+        let (mut writer, ..) = spilling_log(&backend).await;
+        let paged = paged_floor(&mut writer, &[1, 2, 3]).await;
+        assert_eq!(opened_root(&backend).await, root_of(&[1, 2, 3]));
+
+        let (second, upload) = packed_floor(&mut writer, &[1, 9, 3]).await;
+        assert_eq!(
+            (
+                upload.pages,
+                upload.uploaded_pages,
+                upload.repacked_pages,
+                upload.uploaded_bytes
+            ),
+            (3, 3, 2, 300),
+            "pages 1 and 3 move out of their own objects, page 9 is new"
+        );
+        assert_eq!(
+            writer.state().head.features,
+            vec![
+                PAGED_CHECKPOINTS.to_string(),
+                PACKED_CHECKPOINTS.to_string()
+            ]
+        );
+        assert_eq!(opened_root(&backend).await, root_of(&[1, 9, 3]));
+
+        // Pages 1, 9 and 3 stay in the second checkpoint's object.
+        let (third, upload) = packed_floor(&mut writer, &[1, 9, 3, 5]).await;
+        assert_eq!(
+            (upload.uploaded_pages, upload.repacked_pages, upload.uploaded_bytes),
+            (1, 0, 100)
+        );
+        assert_eq!(opened_root(&backend).await, root_of(&[1, 9, 3, 5]));
+
+        // Page 1 is a third of the second object: it moves; page 5 is all of
+        // the third object's: it stays.
+        let (_, upload) = packed_floor(&mut writer, &[1, 5, 7]).await;
+        assert_eq!(
+            (upload.uploaded_pages, upload.repacked_pages, upload.uploaded_bytes),
+            (2, 1, 200)
+        );
+        assert_eq!(opened_root(&backend).await, root_of(&[1, 5, 7]));
+
+        // A whole root on a packed log is packed too, and opens.
+        for _ in 0..7 {
+            append(&mut writer, Bytes::from_static(b"between checkpoints")).await;
+        }
+        writer.wait_for_sealing().await;
+        let whole = *writer.state().head.batches.last().expect("batch");
+        writer
+            .stage_checkpoint(whole, Bytes::from_static(b"a whole root"))
+            .expect("stage")
+            .await
+            .expect("upload");
+        writer.record_checkpoint(whole).expect("record");
+        append(&mut writer, Bytes::from_static(b"publishes the floor")).await;
+        assert_eq!(
+            opened_root(&backend).await,
+            Some(Bytes::from_static(b"a whole root"))
+        );
+        assert!(
+            writer
+                .state()
+                .head
+                .features
+                .contains(&PACKED_CHECKPOINTS.to_string())
+        );
+        assert!(paged < second && second < third);
+    }
+}
+
+/// Below a packed floor, the collector keeps each checkpoint object the
+/// floor's checkpoint lists a page in, however old, and deletes the others,
+/// with the `pages/` objects no packed checkpoint lists. When the floor's
+/// checkpoint is not the one the head published, it deletes no checkpoint
+/// object.
+#[tokio::test]
+async fn headlog_collects_packed_objects_the_floor_no_longer_lists() {
+    for backend in backends() {
+        let (mut writer, ..) = spilling_log(&backend).await;
+        let paged = paged_floor(&mut writer, &[1, 2]).await;
+        let (first, _) = packed_floor(&mut writer, &[1, 2, 3, 4]).await;
+        let (second, _) = packed_floor(&mut writer, &[1, 2, 3, 5]).await;
+        let (third, _) = packed_floor(&mut writer, &[1, 2, 3, 6]).await;
+        assert!(paged < first);
+        let mut collector = Collector::new(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(collector.collect().await.expect("collect"), None);
+        append(&mut writer, Bytes::from_static(b"stamps the floor")).await;
+        let collected = collector.collect().await.expect("collect").expect("due");
+        assert_eq!(collected.floor, third);
+        // The third lists pages 1, 2 and 3 in the first object and page 6 in
+        // its own; the second's object, and the paged checkpoint, go.
+        assert_eq!(checkpoint_commits(&backend).await, vec![first, third]);
+        assert_eq!(page_names(&backend).await, Vec::<String>::new());
+        assert_eq!(opened_root(&backend).await, root_of(&[1, 2, 3, 6]));
+        assert!(second > first);
+
+        // A floor whose object is not the one the head published guards its
+        // checkpoint objects. A stale collector notes the third floor; the
+        // collection above deletes it, and a fenced writer creates it again,
+        // as a whole root listing no page. Collecting at the third floor
+        // against it would delete the first object, which the third lists.
+        let mut stale = Collector::new(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(stale.collect().await.expect("collect"), None);
+        let path = backend
+            .prefix
+            .clone()
+            .join("checkpoints")
+            .join(format!("{third:020}"));
+        let genuine = backend
+            .store
+            .get(&path)
+            .await
+            .expect("third checkpoint")
+            .bytes()
+            .await
+            .expect("bytes");
+        let recreated = packed_object(&StoredCheckpoint {
+            root: Bytes::from_static(b"a fenced writer's whole root"),
+            ..unpack(&genuine)
+        });
+        backend
+            .store
+            .delete(&path)
+            .await
+            .expect("delete the third checkpoint");
+        backend
+            .store
+            .put_opts(&path, recreated.into(), PutMode::Create.into())
+            .await
+            .expect("the deleted checkpoint is created again");
+        append(&mut writer, Bytes::from_static(b"stamps the third floor")).await;
+        let collected = stale.collect().await.expect("collect").expect("due");
+        assert_eq!(collected.floor, third);
+        assert_eq!(
+            checkpoint_commits(&backend).await,
+            vec![first, third],
+            "nothing is deleted against a checkpoint that is not the head's"
+        );
+    }
+}
+
+/// The checkpoint a packed object holds, by its trailer.
+fn unpack(object: &[u8]) -> StoredCheckpoint {
+    let len = object.len();
+    assert_eq!(&object[len - 8..], b"SPKCKPT1", "packed trailer");
+    let encoded = usize::try_from(u64::from_le_bytes(
+        object[len - 16..len - 8].try_into().expect("length"),
+    ))
+    .expect("length");
+    StoredCheckpoint::decode(&object[len - 16 - encoded..len - 16]).expect("decode")
+}
+
+/// A packed object with no pages, holding `checkpoint`.
+fn packed_object(checkpoint: &StoredCheckpoint) -> Bytes {
+    let mut object = checkpoint.encode_to_vec();
+    let len = object.len() as u64;
+    object.extend_from_slice(&len.to_le_bytes());
+    object.extend_from_slice(b"SPKCKPT1");
+    object.into()
+}
+
+/// A page read from an older packed object is checked against its digest: a
+/// reader refuses an object whose bytes changed under its name.
+#[tokio::test]
+async fn headlog_packed_checkpoint_refuses_a_changed_object() {
+    for backend in backends() {
+        let (mut writer, ..) = spilling_log(&backend).await;
+        let (first, _) = packed_floor(&mut writer, &[1, 2, 3]).await;
+        let _ = packed_floor(&mut writer, &[1, 2, 3, 4]).await;
+        assert_eq!(opened_root(&backend).await, root_of(&[1, 2, 3, 4]));
+        let path = backend
+            .prefix
+            .clone()
+            .join("checkpoints")
+            .join(format!("{first:020}"));
+        let mut bytes = backend
+            .store
+            .get(&path)
+            .await
+            .expect("first object")
+            .bytes()
+            .await
+            .expect("bytes")
+            .to_vec();
+        bytes[150] ^= 0xff;
+        backend
+            .store
+            .put(&path, Bytes::from(bytes).into())
+            .await
+            .expect("change a page in place");
+        let refused = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect_err("a changed page is refused");
+        assert!(
+            refused.to_string().contains("does not match its digest"),
+            "{refused}"
+        );
+    }
+}
+
+/// However many checkpoints each keep every page and add one, a packed
+/// checkpoint lists pages in at most [`MAX_PACKS`] objects, so a reader makes
+/// at most that many ranged reads and the collector keeps at most that many
+/// checkpoint objects.
+#[tokio::test]
+async fn headlog_packed_checkpoint_lists_at_most_max_packs_objects() {
+    for backend in backends() {
+        let (mut writer, ..) = spilling_log(&backend).await;
+        let mut contents = Vec::new();
+        for b in 0..(2 * MAX_PACKS as u8 + 3) {
+            contents.push(b);
+            packed_floor(&mut writer, &contents).await;
+        }
+        assert_eq!(opened_root(&backend).await, root_of(&contents));
+        let mut collector = Collector::new(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(collector.collect().await.expect("collect"), None);
+        append(&mut writer, Bytes::from_static(b"stamps the floor")).await;
+        collector.collect().await.expect("collect").expect("due");
+        let kept = checkpoint_commits(&backend).await.len();
+        assert!(
+            (2..=MAX_PACKS).contains(&kept),
+            "{kept} checkpoint objects kept"
+        );
+        assert_eq!(opened_root(&backend).await, root_of(&contents));
     }
 }

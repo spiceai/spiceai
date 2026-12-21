@@ -138,7 +138,7 @@ bounded by the byte budget H:
 | Field | Meaning | Why it is there |
 |---|---|---|
 | `format` | The encoding version of the head, records and batches. | A reader that does not know it refuses the dataset (I11), and every sealer must produce identical batch bytes. |
-| `features` | The named features the records use, beyond those `format` implies. Today one: `paged-checkpoints`, listed from the first floor whose checkpoint lists its root as pages. | A reader refuses a dataset listing a feature it does not know (I11), so a change in meaning can ship without a new `format`: a reader that cannot assemble pages refuses the log rather than read an empty root. |
+| `features` | The named features the records use, beyond those `format` implies. Today two: `paged-checkpoints`, listed from the first floor whose checkpoint lists its root as pages, and `packed-checkpoints`, listed from the first floor whose checkpoint is a packed object. | A reader refuses a dataset listing a feature it does not know (I11), so a change in meaning can ship without a new `format`: a reader that cannot assemble pages refuses the log rather than read an empty root. |
 | `incarnation` | A random 16-byte id fixed when the log is created. | A dataset recreated under the same name never mixes with the old one's objects or attempts. |
 | `commit` | The commit number of the newest accepted record. | Names the current state. Readers, recovery and GC compare commit numbers. |
 | `window` | The newest accepted records, ending at `commit`, oldest first, each as its original bytes. | One-request polls, two-round-trip commits, and records leave in batches. |
@@ -778,6 +778,50 @@ Model: `checkpoint-pages` (holds), and the controls `checkpoint-pages-reuse-foun
 `checkpoint-pages-collect-trusts-recreated` (a collector that trusts a
 checkpoint a fenced writer created again at its floor), which each fail
 "retained checkpoints are whole".
+
+#### Packed checkpoints
+
+A paged checkpoint writes each new page as its own object, so its upload costs
+one request per changed page: on a store that takes its durable writes a few
+at a time (a local directory syncs each file), a checkpoint after a change
+that touches most pages waits on thousands of writes. A packed checkpoint
+writes all of its new pages in one object, its own checkpoint object.
+
+- **One object per checkpoint.** `checkpoints/<at>` holds the pages the
+  checkpoint writes, concatenated from offset 0, then the checkpoint encoded,
+  then the encoding's length (8 bytes, little endian) and an 8-byte magic. Each
+  page the checkpoint lists names the checkpoint object it is in (`at`) and its
+  offset there; a page with no offset is a paged checkpoint's `pages/` object.
+  The checkpoint also lists each packed object its pages are in, with the
+  length of the pages that object holds (`packs`).
+- **A page is reused only from the floor**, as for paged checkpoints: a page
+  the floor's checkpoint lists, by digest and length, is listed again at the
+  same object and offset; any other is written into the new object. Readers
+  fetch the pages of one object with one ranged read (the floor's own from the
+  object they already read), and check each page's length and digest.
+- **Sparse objects are written again.** A checkpoint that would read less than
+  half of an older object's pages, or that lists pages in more than
+  `MAX_PACKS` (16) objects, its own included, reads those pages and writes
+  them into its own object instead, oldest objects first; so are pages in a
+  paged checkpoint's `pages/` objects. A reader makes at most `MAX_PACKS`
+  ranged reads, and an object is not kept for the sake of a few pages. Which
+  pages are written again depends only on the floor's checkpoint and the new
+  pages, so every attempt at `at` on the same floor writes the same bytes.
+- **The head declares it.** The first packed floor publishes
+  `packed-checkpoints` beside `paged-checkpoints` in the head's `features`, and
+  a reader decodes the floor's object as packed only under it (I11). A writer
+  whose head lists it, or whose next commit publishes a packed floor, stages
+  every checkpoint packed, a whole root included, so the feature always
+  describes the floor.
+- **Collection keeps the objects the floor lists pages in**
+  ([Log objects below the floor](#log-objects-below-the-floor)).
+
+Model: `checkpoint-packs` (holds), and the controls
+`checkpoint-packs-collect-below-floor` (deletes every checkpoint object below
+the floor), `checkpoint-packs-reuse-older-floor`,
+`checkpoint-packs-collect-ignores-floor` and
+`checkpoint-packs-collect-trusts-recreated`, which each fail "retained
+checkpoints are whole".
 
 Model: `naming`, `naming-no-commit-number`, `commits-storage-no-published-2-exhaust`, `dataset-byte-window-metadata-prefix*`.
 
@@ -1577,12 +1621,17 @@ list:
   reads pages against the floor's checkpoint only if it matches; otherwise it
   skips the pages, as for a checkpoint that is gone. A reader refuses a floor
   checkpoint that does not match its head's digest.
+- Below a packed floor ([Packed checkpoints](#packed-checkpoints)), a
+  checkpoint object is deleted only when the floor's checkpoint lists no page
+  in it, by the same chain: a checkpoint lists pages only in objects its floor
+  lists pages in, or in its own. When the floor's checkpoint is gone or does
+  not match the head's digest, no checkpoint object below it is deleted.
 - Only cold opens and polls read these objects, so the log retention (ten
   minutes) is shorter than T. A cold open that finds a listed object gone while
   the floor has moved starts over from the newer head. The catalog runs one
   collection per log at a time beside its commits, after each checkpoint.
 
-Model: `window-storage-7-exhaust` (deletion, a reader of an older head, a collector restart) and the `window-storage-gc-early-5-exhaust` control, which deletes without waiting and fails I7. Their traces replay against the collector. Pages: `checkpoint-pages`, which collects at any recorded floor up to the current one, and its controls ([Paged checkpoints](#paged-checkpoints)).
+Model: `window-storage-7-exhaust` (deletion, a reader of an older head, a collector restart) and the `window-storage-gc-early-5-exhaust` control, which deletes without waiting and fails I7. Their traces replay against the collector. Pages: `checkpoint-pages`, which collects at any recorded floor up to the current one, and its controls ([Paged checkpoints](#paged-checkpoints)); packed objects: `checkpoint-packs` and its controls ([Packed checkpoints](#packed-checkpoints)).
 
 **Blobs retire as data files do.** A table's blobs (its schema, statistics
 too large to carry in the record, NDV sketches, PK index, and each cold

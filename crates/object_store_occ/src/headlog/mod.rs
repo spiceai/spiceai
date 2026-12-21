@@ -26,8 +26,8 @@ use snafu::Snafu;
 
 use crate::{Expected, conditional_put, probe_conditional_writes};
 pub use collect::{Collected, Collector, DEFAULT_RETENTION};
-use format::{Batch, Checkpoint, decode_record};
-pub use format::{Group, Head, HeadLogConfig, Page, Record, Spilled, WindowRecord};
+use format::{Batch, Checkpoint, decode_checkpoint, decode_record, encode_packed};
+pub use format::{Group, Head, HeadLogConfig, Pack, Page, Record, Spilled, WindowRecord};
 use futures::{StreamExt, TryStreamExt};
 pub use reader::{DEFAULT_READ_CONCURRENCY, Opened, Poll, Reader, RecordWithCommit};
 
@@ -161,9 +161,10 @@ pub struct Writer {
     state: HeadState,
     pending: Option<Vec<u8>>,
     checkpoint: Option<u64>,
-    /// Whether the recorded checkpoint lists its root as pages: its floor then
-    /// publishes with [`PAGED_CHECKPOINTS`] in the head's features.
-    checkpoint_paged: bool,
+    /// The form of the recorded checkpoint: a paged floor publishes with
+    /// [`PAGED_CHECKPOINTS`] in the head's features, and a packed one with
+    /// [`PACKED_CHECKPOINTS`] too.
+    checkpoint_form: Form,
     /// The digest of the recorded checkpoint's object, which its floor
     /// publishes with.
     checkpoint_digest: Vec<u8>,
@@ -233,7 +234,7 @@ impl Writer {
             },
             pending: None,
             checkpoint: None,
-            checkpoint_paged: false,
+            checkpoint_form: Form::Whole,
             checkpoint_digest: Vec::new(),
             staged: None,
             sealing_error: None,
@@ -268,7 +269,7 @@ impl Writer {
             state,
             pending: None,
             checkpoint: None,
-            checkpoint_paged: false,
+            checkpoint_form: Form::Whole,
             checkpoint_digest: Vec::new(),
             staged: None,
             sealing_error: None,
@@ -430,8 +431,15 @@ impl Writer {
             head.floor = floor;
             head.batches.retain(|end| *end > floor);
             head.floor_checkpoint.clone_from(&self.checkpoint_digest);
-            if self.checkpoint_paged && !head.features.iter().any(|f| f == PAGED_CHECKPOINTS) {
-                head.features.push(PAGED_CHECKPOINTS.into());
+            let features: &[&str] = match self.checkpoint_form {
+                Form::Whole => &[],
+                Form::Paged => &[PAGED_CHECKPOINTS],
+                Form::Packed => &[PAGED_CHECKPOINTS, PACKED_CHECKPOINTS],
+            };
+            for feature in features {
+                if !head.features.iter().any(|f| f == feature) {
+                    head.features.push((*feature).into());
+                }
             }
         }
         head.commit = head.commit.checked_add(1).ok_or_else(|| Error::Invalid {
@@ -775,9 +783,9 @@ impl Writer {
         at: u64,
         root: Bytes,
     ) -> Result<impl std::future::Future<Output = Result<()>> + Send + 'static> {
-        let landed = self.note_staged(at, false)?;
+        let (form, landed) = self.note_staged(at, Form::Whole)?;
         // A whole root has no pages to upload.
-        let staged = self.stage_checkpoint_body(at, landed, DEFAULT_PAGE_UPLOADS, move || {
+        let staged = self.stage_checkpoint_body(at, form, landed, DEFAULT_PAGE_UPLOADS, move || {
             CheckpointBody::Root(root)
         });
         Ok(async move { staged.await.map(|_| ()) })
@@ -811,9 +819,40 @@ impl Writer {
         page_uploads: usize,
         encode: impl FnOnce() -> Vec<PageOut> + Send + 'static,
     ) -> Result<impl std::future::Future<Output = Result<CheckpointUpload>> + Send + 'static> {
-        let landed = self.note_staged(at, true)?;
+        let (form, landed) = self.note_staged(at, Form::Paged)?;
         Ok(
-            self.stage_checkpoint_body(at, landed, page_uploads, move || {
+            self.stage_checkpoint_body(at, form, landed, page_uploads, move || {
+                CheckpointBody::Pages(encode())
+            }),
+        )
+    }
+
+    /// [`Self::stage_paged_checkpoint`] with the pages this checkpoint writes
+    /// packed into its own object, `checkpoints/<at>`, before the checkpoint
+    /// itself, rather than one object each: one upload, whatever the number of
+    /// pages. A later checkpoint lists a page by the object it is in and its
+    /// offset there, and a reader fetches the pages of one object with ranged
+    /// reads. A collector keeps every checkpoint object below the floor that
+    /// the floor's checkpoint lists a page in. A page the floor lists from an
+    /// object most of whose pages no longer count, or from beyond the last
+    /// [`MAX_PACKS`] objects, or from its own `pages/` object, is read and
+    /// written again, so an object's pages are not kept for the sake of a
+    /// few. The floor publishes with [`PACKED_CHECKPOINTS`] in the head's
+    /// features; once it has, every checkpoint of the log is packed.
+    ///
+    /// `page_uploads` bounds the pages read at once to write again (at least
+    /// one).
+    /// # Errors
+    /// Returns an error for a non-boundary commit or a pending attempt.
+    pub fn stage_packed_checkpoint(
+        &mut self,
+        at: u64,
+        page_uploads: usize,
+        encode: impl FnOnce() -> Vec<PageOut> + Send + 'static,
+    ) -> Result<impl std::future::Future<Output = Result<CheckpointUpload>> + Send + 'static> {
+        let (form, landed) = self.note_staged(at, Form::Packed)?;
+        Ok(
+            self.stage_checkpoint_body(at, form, landed, page_uploads, move || {
                 CheckpointBody::Pages(encode())
             }),
         )
@@ -822,29 +861,40 @@ impl Writer {
     /// Check that a checkpoint at `at` may be staged now, and remember it as
     /// the one [`Self::record_checkpoint`] may record. Returns where its upload
     /// leaves the digest of the object that landed.
-    fn note_staged(&mut self, at: u64, paged: bool) -> Result<Arc<OnceLock<Vec<u8>>>> {
+    fn note_staged(&mut self, at: u64, form: Form) -> Result<(Form, Arc<OnceLock<Vec<u8>>>)> {
         if self.pending.is_some() {
             return invalid("cannot checkpoint with a pending attempt");
         }
         self.ensure_checkpoint_boundary(at)?;
+        // A head that lists packed checkpoints reads its floor's object as
+        // packed, so once it does every checkpoint is.
+        let form = if self.packed() { Form::Packed } else { form };
         // Restaging a commit in the other form would record its floor with the
         // wrong feature for the checkpoint the store may already hold.
-        if matches!(&self.staged, Some(staged) if staged.at == at && staged.paged != paged) {
+        if matches!(&self.staged, Some(staged) if staged.at == at && staged.form != form) {
             return invalid("a checkpoint at this commit is already staged in the other form");
         }
         let landed = Arc::new(OnceLock::new());
         self.staged = Some(Staged {
             at,
             floor: self.state.head.floor,
-            paged,
+            form,
             landed: Arc::clone(&landed),
         });
-        Ok(landed)
+        Ok((form, landed))
+    }
+
+    /// Whether the log's checkpoints are packed: the head lists
+    /// [`PACKED_CHECKPOINTS`], or the next commit publishes a packed floor.
+    fn packed(&self) -> bool {
+        is_packed(&self.state.head)
+            || (self.checkpoint.is_some() && self.checkpoint_form == Form::Packed)
     }
 
     fn stage_checkpoint_body(
         &self,
         at: u64,
+        form: Form,
         landed: Arc<OnceLock<Vec<u8>>>,
         page_uploads: usize,
         encode: impl FnOnce() -> CheckpointBody + Send + 'static,
@@ -897,17 +947,22 @@ impl Writer {
             .unwrap_or_default();
             let horizon = u64::try_from(attempt_horizon.as_millis()).unwrap_or(u64::MAX);
             let (mut attempts, mut seen_ms) = (Vec::new(), Vec::new());
-            // Each page the floor's checkpoint lists, by digest: its length
-            // and the checkpoint that wrote it.
-            let mut listed: std::collections::HashMap<Vec<u8>, (u64, u64)> =
+            // Each page the floor's checkpoint lists, by digest, and the
+            // length of each packed object it lists pages in.
+            let mut listed: std::collections::HashMap<Vec<u8>, Page> =
                 std::collections::HashMap::new();
+            let mut packs: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+            let mut floor_object = Bytes::new();
             if head.floor > 0 {
-                let previous = load_checkpoint(store.as_ref(), &prefix, head).await?;
+                let (previous, object) =
+                    load_checkpoint_object(store.as_ref(), &prefix, head).await?;
+                floor_object = object;
+                packs.extend(previous.packs.iter().map(|pack| (pack.at, pack.body_len)));
                 listed.extend(
                     previous
                         .pages
                         .iter()
-                        .map(|page| (page.digest.clone(), (page.len, page.at))),
+                        .map(|page| (page.digest.clone(), page.clone())),
                 );
                 // A checkpoint without times keeps all of its evidence, as if seen now.
                 let times = previous
@@ -938,9 +993,27 @@ impl Writer {
             }
             upload.floor_us = started.elapsed().as_micros();
             let started = std::time::Instant::now();
-            let (root, pages) = match body {
-                CheckpointBody::Root(root) => (root, Vec::new()),
-                CheckpointBody::Pages(pages) => {
+            let (root, pages, packed) = match (body, form) {
+                (CheckpointBody::Root(root), Form::Packed) => {
+                    (root, Vec::new(), Some((Vec::new(), Vec::new())))
+                }
+                (CheckpointBody::Root(root), _) => (root, Vec::new(), None),
+                (CheckpointBody::Pages(pages), Form::Packed) => {
+                    let (refs, body, packs) = pack_pages(
+                        store.as_ref(),
+                        &prefix,
+                        at,
+                        &listed,
+                        &packs,
+                        (head.floor, &floor_object),
+                        pages,
+                        page_uploads,
+                        &mut upload,
+                    )
+                    .await?;
+                    (Bytes::new(), refs, Some((body, packs)))
+                }
+                (CheckpointBody::Pages(pages), _) => {
                     let mut refs = Vec::with_capacity(pages.len());
                     let mut fresh: Vec<(Vec<u8>, Bytes)> = Vec::new();
                     let mut written_fresh: HashSet<Vec<u8>> = HashSet::new();
@@ -948,7 +1021,9 @@ impl Writer {
                         upload.pages += 1;
                         upload.bytes += page.len;
                         let written = match (listed.get(&page.digest), page.bytes) {
-                            (Some(&(len, written)), _) if len == page.len => written,
+                            (Some(listed), _) if listed.len == page.len && listed.offset.is_none() => {
+                                listed.at
+                            }
                             (_, Some(bytes)) => {
                                 if written_fresh.insert(page.digest.clone()) {
                                     fresh.push((page.digest.clone(), bytes));
@@ -965,6 +1040,7 @@ impl Writer {
                             digest: page.digest,
                             len: page.len,
                             at: written,
+                            offset: None,
                         });
                     }
                     upload.uploaded_pages = fresh.len();
@@ -977,11 +1053,12 @@ impl Writer {
                     .buffer_unordered(page_uploads.max(1))
                     .try_collect::<Vec<()>>()
                     .await?;
-                    (Bytes::new(), refs)
+                    (Bytes::new(), refs, None)
                 }
             };
             upload.pages_us = started.elapsed().as_micros();
             let started = std::time::Instant::now();
+            let (body, packs) = packed.unwrap_or_default();
             let checkpoint = Checkpoint {
                 root,
                 attempts,
@@ -989,8 +1066,13 @@ impl Writer {
                 commit: at,
                 seen_ms,
                 pages,
+                packs,
             };
-            let encoded = checkpoint.encode_to_vec();
+            let encoded = if form == Form::Packed {
+                encode_packed(&body, &checkpoint)
+            } else {
+                checkpoint.encode_to_vec()
+            };
             upload.checkpoint_bytes = encoded.len() as u64;
             let digest = blake3::hash(&encoded).as_bytes().to_vec();
             immutable(
@@ -1030,7 +1112,7 @@ impl Writer {
         };
         self.checkpoint_digest.clone_from(digest);
         self.checkpoint = Some(at);
-        self.checkpoint_paged = staged.paged;
+        self.checkpoint_form = staged.form;
         Ok(())
     }
 
@@ -1096,6 +1178,32 @@ const PAGES: &str = "pages";
 /// pages rather than carry it.
 pub const PAGED_CHECKPOINTS: &str = "paged-checkpoints";
 
+/// The head feature of a log whose floor checkpoint is a packed object: the
+/// pages it writes, then the checkpoint ([`format::encode_packed`]). Its pages
+/// may be in older checkpoint objects, at offsets it lists.
+pub const PACKED_CHECKPOINTS: &str = "packed-checkpoints";
+
+/// The most packed objects a packed checkpoint lists pages in, its own
+/// included. A reader reads each with its own ranged request; pages beyond
+/// the newest are written again.
+pub const MAX_PACKS: usize = 16;
+
+/// Whether `head` names its floor's checkpoint as a packed object.
+fn is_packed(head: &Head) -> bool {
+    head.features.iter().any(|f| f == PACKED_CHECKPOINTS)
+}
+
+/// How a checkpoint holds its root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    /// In the checkpoint object.
+    Whole,
+    /// As pages, each its own object.
+    Paged,
+    /// As pages in packed checkpoint objects.
+    Packed,
+}
+
 /// The object of a checkpoint page the checkpoint at `at` wrote.
 fn page_path(prefix: &Path, at: u64, digest: &[u8]) -> Path {
     let hex = digest
@@ -1119,6 +1227,10 @@ pub struct CheckpointUpload {
     pub uploaded_bytes: u64,
     /// The checkpoint object itself.
     pub checkpoint_bytes: u64,
+    /// Of the uploaded pages, those a packed checkpoint wrote again from an
+    /// older object, and their bytes.
+    pub repacked_pages: usize,
+    pub repacked_bytes: u64,
     /// Microseconds spent encoding the root, reading the floor's checkpoint
     /// and the records since it, writing pages, and writing the checkpoint.
     pub encode_us: u128,
@@ -1160,11 +1272,11 @@ impl PageOut {
 }
 
 /// A checkpoint a writer staged: its commit, the floor it was staged on,
-/// whether it is paged, and, once its upload lands, its object's digest.
+/// its form, and, once its upload lands, its object's digest.
 struct Staged {
     at: u64,
     floor: u64,
-    paged: bool,
+    form: Form,
     landed: Arc<OnceLock<Vec<u8>>>,
 }
 
@@ -1224,6 +1336,15 @@ async fn load_checkpoint(
     prefix: &Path,
     head: &Head,
 ) -> Result<Checkpoint> {
+    Ok(load_checkpoint_object(store, prefix, head).await?.0)
+}
+
+/// The checkpoint the head names, and the object that holds it.
+async fn load_checkpoint_object(
+    store: &dyn ObjectStore,
+    prefix: &Path,
+    head: &Head,
+) -> Result<(Checkpoint, Bytes)> {
     let bytes = store
         .get(&numbered(prefix, CHECKPOINTS, head.floor))
         .await?
@@ -1236,53 +1357,282 @@ async fn load_checkpoint(
     {
         return invalid("checkpoint does not match head");
     }
-    let checkpoint = Checkpoint::decode(bytes)?;
+    let checkpoint = decode_checkpoint(bytes.clone(), is_packed(head))?;
     if checkpoint.incarnation != head.incarnation || checkpoint.commit != head.floor {
         return invalid("checkpoint does not match head");
     }
-    Ok(checkpoint)
+    Ok((checkpoint, bytes))
 }
 
 /// The checkpoint the head names with its root assembled: a paged root is
-/// fetched page by page, each checked against its digest and length.
+/// fetched page by page, a packed one object by object, each page checked
+/// against its digest and length.
 async fn load_checkpoint_root(
     store: &dyn ObjectStore,
     prefix: &Path,
     head: &Head,
     concurrency: usize,
 ) -> Result<Checkpoint> {
-    let mut checkpoint = load_checkpoint(store, prefix, head).await?;
+    let (mut checkpoint, object) = load_checkpoint_object(store, prefix, head).await?;
     if checkpoint.pages.is_empty() {
         return Ok(checkpoint);
     }
-    let requests: Vec<(Path, u64, Vec<u8>)> = checkpoint
-        .pages
-        .iter()
-        .map(|page| {
-            (
-                page_path(prefix, page.at, &page.digest),
-                page.len,
-                page.digest.clone(),
-            )
-        })
-        .collect();
-    let pages: Vec<Bytes> = futures::stream::iter(requests)
-        .map(move |(path, len, digest)| async move {
-            let bytes = store.get(&path).await?.bytes().await?;
-            if bytes.len() as u64 != len || blake3::hash(&bytes).as_bytes()[..] != digest[..] {
-                return invalid("checkpoint page does not match its digest");
-            }
-            Ok(bytes)
-        })
-        .buffered(concurrency)
-        .try_collect()
-        .await?;
+    let pages = fetch_pages(
+        store,
+        prefix,
+        (head.floor, &object),
+        &checkpoint.pages,
+        concurrency,
+    )
+    .await?;
     let mut root = Vec::with_capacity(pages.iter().map(Bytes::len).sum());
     for page in &pages {
         root.extend_from_slice(page);
     }
     checkpoint.root = root.into();
     Ok(checkpoint)
+}
+
+/// The bytes of `pages`, in order, each checked against its digest and
+/// length: a page without an offset from its own object, a page in the
+/// checkpoint object `floor` from `object`, which holds it, and the pages of
+/// any other packed object with one ranged read of it. At most `concurrency`
+/// requests run at once (at least one).
+async fn fetch_pages(
+    store: &dyn ObjectStore,
+    prefix: &Path,
+    (floor, object): (u64, &Bytes),
+    pages: &[Page],
+    concurrency: usize,
+) -> Result<Vec<Bytes>> {
+    let range = |page: &Page| -> Result<std::ops::Range<u64>> {
+        let offset = page.offset.unwrap_or_default();
+        let end = offset.checked_add(page.len).ok_or_else(|| Error::Invalid {
+            reason: "checkpoint page range overflows".into(),
+        })?;
+        Ok(offset..end)
+    };
+    let mut fetched: Vec<Option<Bytes>> = vec![None; pages.len()];
+    // Requests: a page's own object, or the pages in one packed object.
+    let mut singles = Vec::new();
+    let mut packed: std::collections::BTreeMap<u64, Vec<usize>> = std::collections::BTreeMap::new();
+    for (index, page) in pages.iter().enumerate() {
+        match page.offset {
+            None => singles.push(index),
+            Some(_) if page.at == floor => {
+                let range = range(page)?;
+                let (Ok(start), Ok(end)) = (usize::try_from(range.start), usize::try_from(range.end))
+                else {
+                    return invalid("checkpoint page lies outside its object");
+                };
+                if end > object.len() {
+                    return invalid("checkpoint page lies outside its object");
+                }
+                fetched[index] = Some(object.slice(start..end));
+            }
+            Some(_) => packed.entry(page.at).or_default().push(index),
+        }
+    }
+    let requests = singles
+        .into_iter()
+        .map(|index| (None, vec![index]))
+        .chain(packed.into_iter().map(|(at, indices)| (Some(at), indices)));
+    let results: Vec<(Vec<usize>, Vec<Bytes>)> = futures::stream::iter(requests)
+        .map(|(at, indices)| async move {
+            let bytes = match at {
+                None => {
+                    let page = &pages[indices[0]];
+                    vec![
+                        store
+                            .get(&page_path(prefix, page.at, &page.digest))
+                            .await?
+                            .bytes()
+                            .await?,
+                    ]
+                }
+                Some(at) => {
+                    let ranges = indices
+                        .iter()
+                        .map(|&index| range(&pages[index]))
+                        .collect::<Result<Vec<_>>>()?;
+                    store
+                        .get_ranges(&numbered(prefix, CHECKPOINTS, at), &ranges)
+                        .await?
+                }
+            };
+            Ok::<_, Error>((indices, bytes))
+        })
+        .buffer_unordered(concurrency.max(1))
+        .try_collect()
+        .await?;
+    for (indices, bytes) in results {
+        if indices.len() != bytes.len() {
+            return invalid("checkpoint page read returned another number of ranges");
+        }
+        for (index, bytes) in indices.into_iter().zip(bytes) {
+            fetched[index] = Some(bytes);
+        }
+    }
+    pages
+        .iter()
+        .zip(fetched)
+        .map(|(page, bytes)| match bytes {
+            Some(bytes)
+                if bytes.len() as u64 == page.len
+                    && blake3::hash(&bytes).as_bytes()[..] == page.digest[..] =>
+            {
+                Ok(bytes)
+            }
+            _ => invalid("checkpoint page does not match its digest"),
+        })
+        .collect()
+}
+
+/// The pages of a packed checkpoint at `at`, its body, and the packed objects
+/// they are in. A page the floor lists in a packed object that stays is
+/// listed again by reference; a fresh page is appended to the body once; a
+/// page the floor lists elsewhere (its own `pages/` object, or a packed object
+/// that goes, see [`sparse_packs`]) is read, checked and appended, so this
+/// checkpoint lists pages only in objects the floor lists or in its own.
+#[expect(clippy::too_many_arguments, reason = "one call site, inside the upload")]
+async fn pack_pages(
+    store: &dyn ObjectStore,
+    prefix: &Path,
+    at: u64,
+    listed: &std::collections::HashMap<Vec<u8>, Page>,
+    packs: &std::collections::HashMap<u64, u64>,
+    floor: (u64, &Bytes),
+    pages: Vec<PageOut>,
+    page_uploads: usize,
+    upload: &mut CheckpointUpload,
+) -> Result<(Vec<Page>, Vec<u8>, Vec<Pack>)> {
+    enum Source {
+        Fresh(Bytes),
+        Listed(Page),
+    }
+    let mut sources = Vec::with_capacity(pages.len());
+    // Bytes this checkpoint reads from each packed object it may keep.
+    let mut live: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    let mut counted: HashSet<Vec<u8>> = HashSet::new();
+    for page in pages {
+        upload.pages += 1;
+        upload.bytes += page.len;
+        let source = match (listed.get(&page.digest), page.bytes) {
+            (Some(listed), _) if listed.len == page.len => {
+                if listed.offset.is_some() && counted.insert(page.digest.clone())
+                {
+                    *live.entry(listed.at).or_default() += listed.len;
+                }
+                Source::Listed(listed.clone())
+            }
+            (_, Some(bytes)) => Source::Fresh(bytes),
+            (_, None) => {
+                return invalid("a checkpoint page without bytes is not listed by the floor");
+            }
+        };
+        sources.push((page.digest, page.len, source));
+    }
+    let sparse = sparse_packs(&live, packs);
+    // Pages to read again: listed ones without an offset or in a sparse object.
+    let reread: Vec<Page> = {
+        let mut seen = HashSet::new();
+        sources
+            .iter()
+            .filter_map(|(_, _, source)| match source {
+                Source::Listed(page)
+                    if (page.offset.is_none() || sparse.contains(&page.at))
+                        && seen.insert(page.digest.clone()) =>
+                {
+                    Some(page.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let reread_bytes = fetch_pages(store, prefix, floor, &reread, page_uploads).await?;
+    let mut reread: std::collections::HashMap<Vec<u8>, Bytes> = reread
+        .into_iter()
+        .zip(reread_bytes)
+        .map(|(page, bytes)| (page.digest, bytes))
+        .collect();
+    let mut body = Vec::new();
+    let mut written: std::collections::HashMap<Vec<u8>, u64> = std::collections::HashMap::new();
+    let mut kept: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut refs = Vec::with_capacity(sources.len());
+    for (digest, len, source) in sources {
+        let bytes = match source {
+            Source::Listed(page) => match reread.remove(&page.digest) {
+                Some(bytes) => {
+                    upload.repacked_pages += 1;
+                    upload.repacked_bytes += len;
+                    Some(bytes)
+                }
+                None if written.contains_key(&page.digest) => None,
+                None => {
+                    kept.insert(page.at);
+                    refs.push(page);
+                    continue;
+                }
+            },
+            Source::Fresh(bytes) => Some(bytes),
+        };
+        let offset = match (written.get(&digest), bytes) {
+            (Some(&offset), _) => offset,
+            (None, Some(bytes)) => {
+                let offset = body.len() as u64;
+                body.extend_from_slice(&bytes);
+                written.insert(digest.clone(), offset);
+                upload.uploaded_pages += 1;
+                upload.uploaded_bytes += len;
+                offset
+            }
+            (None, None) => return invalid("a checkpoint page was read again without its bytes"),
+        };
+        refs.push(Page {
+            digest,
+            len,
+            at,
+            offset: Some(offset),
+        });
+    }
+    let mut packs: Vec<Pack> = kept
+        .into_iter()
+        .map(|kept| Pack {
+            at: kept,
+            body_len: packs.get(&kept).copied().unwrap_or_default(),
+        })
+        .collect();
+    if !body.is_empty() {
+        packs.push(Pack {
+            at,
+            body_len: body.len() as u64,
+        });
+    }
+    Ok((refs, body, packs))
+}
+
+/// The packed objects whose pages a checkpoint writes again rather than keep
+/// the object for them: those it reads less than half of (or whose length the
+/// floor does not list), and, beyond the newest [`MAX_PACKS`]` - 1` of the
+/// rest, the older ones, leaving room for its own. `live` is the bytes it
+/// reads from each, `packs` each one's length.
+fn sparse_packs(
+    live: &std::collections::HashMap<u64, u64>,
+    packs: &std::collections::HashMap<u64, u64>,
+) -> HashSet<u64> {
+    let mut sparse = HashSet::new();
+    let mut dense = Vec::new();
+    for (&at, &bytes) in live {
+        match packs.get(&at) {
+            Some(&len) if bytes.saturating_mul(2) >= len => dense.push(at),
+            _ => {
+                sparse.insert(at);
+            }
+        }
+    }
+    dense.sort_unstable_by(|a, b| b.cmp(a));
+    sparse.extend(dense.into_iter().skip(MAX_PACKS - 1));
+    sparse
 }
 
 async fn ensure_store(store: &dyn ObjectStore, prefix: &Path) -> Result<()> {

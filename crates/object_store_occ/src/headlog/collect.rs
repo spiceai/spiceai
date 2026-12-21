@@ -46,6 +46,12 @@
 //! pages than the floors above it were staged on. So the collector keeps the
 //! digest each head publishes with its floor, and reads pages against a
 //! floor's checkpoint only if it matches; otherwise it deletes no page.
+//!
+//! A packed checkpoint lists pages at offsets in older checkpoint objects, so
+//! below a packed floor a checkpoint object is deleted only when the floor's
+//! checkpoint lists no page in it, by the same chain argument; when that
+//! listing cannot be read, no checkpoint object is. This is the
+//! `checkpoint-packs` model's collection rule.
 
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
@@ -53,11 +59,10 @@ use std::collections::HashSet;
 
 use futures::{StreamExt, TryStreamExt};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
-use prost::Message;
 
 use super::{
-    BATCHES, CHECKPOINTS, PAGES, Result, SPILLED, format::Checkpoint, invalid, numbered, page_path,
-    read_head_at,
+    BATCHES, CHECKPOINTS, PAGES, Result, SPILLED, format::decode_checkpoint, invalid, is_packed,
+    numbered, page_path, read_head_at,
 };
 
 /// How long objects stay after their floor is published, by default. A reader
@@ -73,6 +78,8 @@ struct Retired {
     stamp: Option<u64>,
     /// The digest of its checkpoint, as that head published it.
     checkpoint: Vec<u8>,
+    /// Whether its checkpoint is a packed object.
+    packed: bool,
 }
 
 /// What one collection deleted.
@@ -126,6 +133,7 @@ impl Collector {
     pub async fn collect(&mut self) -> Result<Option<Collected>> {
         let (state, modified) = read_head_at(self.store.as_ref(), &self.prefix).await?;
         let head = state.head;
+        let packed = is_packed(&head);
         if head.incarnation != self.incarnation {
             self.incarnation = head.incarnation;
             self.retired.clear();
@@ -137,6 +145,7 @@ impl Collector {
                 floor: head.floor,
                 seen: head.commit,
                 stamp: None,
+                packed,
                 checkpoint: head.floor_checkpoint,
             });
         }
@@ -156,8 +165,8 @@ impl Collector {
         let Some(due) = due else {
             return Ok(None);
         };
-        let (due, checkpoint) = (due.floor, due.checkpoint.clone());
-        let deleted = self.delete_below(due, &checkpoint).await?;
+        let (due, checkpoint, packed) = (due.floor, due.checkpoint.clone(), due.packed);
+        let deleted = self.delete_below(due, &checkpoint, packed).await?;
         self.collected = due;
         self.retired.retain(|r| r.floor > due);
         Ok(Some(Collected {
@@ -167,31 +176,37 @@ impl Collector {
     }
 
     /// Delete every batch that starts at or below `floor`, every payload
-    /// spilled by a record at or below it, every checkpoint below it, and
-    /// every page written at or below it that its checkpoint, the one whose
-    /// object has digest `checkpoint`, does not list. A floor is a batch end,
-    /// so no batch that starts below it ends above it.
-    async fn delete_below(&self, floor: u64, checkpoint: &[u8]) -> Result<usize> {
+    /// spilled by a record at or below it, every checkpoint below it (below a
+    /// `packed` floor, every one its checkpoint lists no page in), and every
+    /// page written at or below it that its checkpoint, the one whose object
+    /// has digest `checkpoint`, does not list. A floor is a batch end, so no
+    /// batch that starts below it ends above it.
+    async fn delete_below(&self, floor: u64, checkpoint: &[u8], packed: bool) -> Result<usize> {
         let mut doomed = Vec::new();
-        for (directory, keep) in [
-            (BATCHES, floor + 1),
-            (SPILLED, floor + 1),
-            (CHECKPOINTS, floor),
-        ] {
+        for (directory, keep) in [(BATCHES, floor + 1), (SPILLED, floor + 1)] {
             doomed.extend(self.numbered_below(directory, keep).await?);
         }
-        // Pages are read against the floor's checkpoint only when some page
-        // is at or below the floor. A listing that cannot be read deletes no
-        // page, and is reported once the other objects are deleted.
-        let mut pages = Ok(());
-        let candidates = self.numbered_below(PAGES, floor + 1).await?;
+        let checkpoints = self.numbered_below(CHECKPOINTS, floor).await?;
+        // Pages and packed checkpoints are read against the floor's
+        // checkpoint only when one is a candidate. A listing that cannot be
+        // read deletes none of them, and is reported once the other objects
+        // are deleted.
+        let mut listing = Ok(());
+        let pages = self.numbered_below(PAGES, floor + 1).await?;
+        let (guarded, free) = if packed {
+            (checkpoints, Vec::new())
+        } else {
+            (Vec::new(), checkpoints)
+        };
+        doomed.extend(free);
+        let candidates: Vec<Path> = pages.into_iter().chain(guarded).collect();
         if !candidates.is_empty() {
-            match self.pages_listed_at(floor, checkpoint).await {
+            match self.listed_at(floor, checkpoint, packed).await {
                 Ok(Some(kept)) => {
-                    doomed.extend(candidates.into_iter().filter(|page| !kept.contains(page)));
+                    doomed.extend(candidates.into_iter().filter(|path| !kept.contains(path)));
                 }
                 Ok(None) => {}
-                Err(error) => pages = Err(error),
+                Err(error) => listing = Err(error),
             }
         }
         let count = doomed.len();
@@ -204,7 +219,7 @@ impl Collector {
                 Err(error) => return Err(error.into()),
             }
         }
-        pages.map(|()| count)
+        listing.map(|()| count)
     }
 
     /// The objects in `directory` whose name starts with a number below `keep`.
@@ -227,17 +242,19 @@ impl Collector {
             .collect())
     }
 
-    /// The pages the checkpoint at `floor` lists, or `None` when it is gone:
-    /// only a collection at a higher floor deletes it, and that collection
-    /// deletes every page this one would. Also `None` when its object is not
-    /// the one whose digest the head published with the floor (`checkpoint`):
-    /// a fenced writer created it again after that collection, or the head
+    /// The objects the checkpoint at `floor` lists pages in: `pages/`
+    /// objects, and packed checkpoint objects. `None` when it is gone: only a
+    /// collection at a higher floor deletes it, and that collection deletes
+    /// every object this one would. Also `None` when its object is not the
+    /// one whose digest the head published with the floor (`checkpoint`): a
+    /// fenced writer created it again after that collection, or the head
     /// predates the digest. A checkpoint that names another log is an error,
-    /// and no page is deleted.
-    async fn pages_listed_at(
+    /// and nothing it guards is deleted.
+    async fn listed_at(
         &self,
         floor: u64,
         checkpoint: &[u8],
+        packed: bool,
     ) -> Result<Option<HashSet<Path>>> {
         let bytes = match self
             .store
@@ -251,7 +268,7 @@ impl Collector {
         if checkpoint.is_empty() || blake3::hash(&bytes).as_bytes()[..] != checkpoint[..] {
             return Ok(None);
         }
-        let checkpoint = Checkpoint::decode(bytes)?;
+        let checkpoint = decode_checkpoint(bytes, packed)?;
         if checkpoint.incarnation != self.incarnation || checkpoint.commit != floor {
             return invalid("checkpoint does not match the floor it is collected at");
         }
@@ -259,7 +276,10 @@ impl Collector {
             checkpoint
                 .pages
                 .iter()
-                .map(|page| page_path(&self.prefix, page.at, &page.digest))
+                .map(|page| match page.offset {
+                    None => page_path(&self.prefix, page.at, &page.digest),
+                    Some(_) => numbered(&self.prefix, CHECKPOINTS, page.at),
+                })
                 .collect(),
         ))
     }
