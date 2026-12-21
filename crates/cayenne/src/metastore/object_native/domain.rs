@@ -1354,8 +1354,16 @@ impl Inner {
             .iter()
             .all(|buffer| buffer.tables.is_disjoint(&tables));
         let (record, applied) = self.apply_next(actions, carry).await?;
-        // A refused record is a guard this catalog's own checks should have
-        // caught, so the log stops until the process restarts.
+        // A change that lost a race to one applied before it leaves the state
+        // as it was: its writer plans it again.
+        if let Err(cayenne_metastore_actions::state::ApplyError::Lost {
+            table_id, guard, ..
+        }) = applied
+        {
+            return Err(CatalogError::ChangeOvertaken { table_id, guard });
+        }
+        // Any other refused record is a guard this catalog's own checks should
+        // have caught, so the log stops until the process restarts.
         if let Err(error) = applied {
             self.stop = Some(Stop::Refused);
             let message = refused_change_message(&self.dataset, &error.to_string());
@@ -1382,7 +1390,7 @@ impl Inner {
     ) -> CatalogResult<(Record, cayenne_metastore_actions::state::Result<()>)> {
         let (actions, applied) = if self.apply_bytes(&actions) < OFFLOAD_BYTES {
             let mut actions = actions;
-            let applied = self.reader.state.applied(&mut actions, carry);
+            let applied = self.reader.state.applied_written(&mut actions, carry);
             (actions, applied)
         } else {
             let state = self.reader.state.clone();
@@ -1391,7 +1399,7 @@ impl Inner {
                 let _ = send.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     move || {
                         let mut actions = actions;
-                        let applied = state.applied(&mut actions, carry);
+                        let applied = state.applied_written(&mut actions, carry);
                         (actions, applied)
                     },
                 )));
@@ -3209,6 +3217,230 @@ mod tests {
     };
     use object_store::{ObjectStore, memory::InMemory, path::Path};
     use parking_lot::Mutex;
+
+    /// A table whose current snapshot holds `a`, `b` and `c`, on a new log.
+    async fn compaction_in_place_fixture() -> (Arc<dyn ObjectStore>, Domain, String, String) {
+        use cayenne_metastore_actions::{Action, Kind, proto};
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let domain = Domain::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "",
+            None,
+        )
+        .await
+        .expect("create the log");
+        let table = uuid::Uuid::now_v7().to_string();
+        let snapshot = uuid::Uuid::now_v7().to_string();
+        domain
+            .commit_actions(vec![
+                Action::new(Kind::CreateTable(proto::CreateTable {
+                    table_id: table.clone(),
+                    name: "t".into(),
+                    path: "data".into(),
+                    current_snapshot_id: snapshot.clone(),
+                    ..proto::CreateTable::default()
+                })),
+                Action::new(Kind::AddFiles(proto::AddFiles {
+                    table_id: table.clone(),
+                    snapshot_id: snapshot.clone(),
+                    files: ["a", "b", "c"]
+                        .into_iter()
+                        .map(|name| proto::FileEntry {
+                            path: format!("data/{name}.vortex"),
+                            rows: 4,
+                            size: 100,
+                            min_seq: 1,
+                            max_seq: 1,
+                            ..proto::FileEntry::default()
+                        })
+                        .collect(),
+                    upsert: false,
+                })),
+            ])
+            .await
+            .expect("create the table");
+        (store, domain, table, snapshot)
+    }
+
+    fn position_delete(table: &str, source: &str, inline: bool) -> crate::metadata::DeleteFile {
+        let id = uuid::Uuid::now_v7().to_string();
+        crate::metadata::DeleteFile {
+            delete_file_id: String::new(),
+            table_id: table.to_string(),
+            source_data_file_path: Some(format!("tables/{table}/data/{source}.vortex")),
+            path: format!("data/deletions/delete_{id}.arrow"),
+            path_is_relative: false,
+            format: "arrow_ipc".to_string(),
+            delete_count: 1,
+            file_size_bytes: 8,
+            deletion_type: crate::metadata::DeletionType::PositionBased,
+            sequence_number: 2,
+            reinsert_sequence: None,
+            inline: inline.then(|| crate::metadata::InlineDeletes {
+                encoding: crate::metadata::InlineDeletesEncoding::SortedPositions,
+                payload: vec![1],
+            }),
+        }
+    }
+
+    fn compaction_output(table: &str, pass: &str) -> crate::metadata::SnapshotFile {
+        crate::metadata::SnapshotFile {
+            table_id: table.to_string(),
+            // Written for the pass; committed under the current snapshot.
+            snapshot_id: pass.to_string(),
+            file_path: format!("data/{pass}.vortex"),
+            row_count: 8,
+            file_size_bytes: 150,
+            min_sequence: 1,
+            max_sequence: 1,
+            digest: None,
+            recorded_statistics: None,
+            partition_values: None,
+            sketch_pending: false,
+        }
+    }
+
+    async fn current_files(domain: &Domain, table: &str) -> Vec<String> {
+        let state = domain.read().await.expect("the writer's state");
+        let table = &state.state.tables[table];
+        table
+            .snapshot_manifest(&table.current_snapshot_id)
+            .expect("the current snapshot resolves")
+            .keys()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// A compaction committed in place and a position delete on one of its
+    /// inputs never both land, in either order and with either form of
+    /// vector, and the one that loses changes nothing and leaves the log
+    /// accepting changes. The log replays as the writer applied it.
+    #[tokio::test]
+    async fn a_compaction_in_place_and_a_delete_on_its_input_never_both_land() {
+        use crate::catalog::{CatalogError, MetadataCatalog};
+        let inputs = ["data/a.vortex".to_string(), "data/b.vortex".to_string()];
+        for inline in [false, true] {
+            // The compaction first: the delete on its retired input loses.
+            let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
+            let output = [compaction_output(&table, "m")];
+            crate::catalog::with_deferred_commits(async {
+                domain
+                    .commit_replace_files(&table, &snapshot, &inputs, &[], output[..].into())
+                    .await
+                    .expect("buffer the replace");
+                let lost = domain
+                    .add_delete_files(vec![position_delete(&table, "a", inline)])
+                    .await;
+                assert!(
+                    matches!(&lost, Err(CatalogError::ChangeOvertaken { guard, .. })
+                        if guard.starts_with("the source data file a.vortex of deletion vector")),
+                    "inline {inline}: {lost:?}"
+                );
+                domain
+                    .add_delete_files(vec![position_delete(&table, "c", inline)])
+                    .await
+                    .expect("a delete on a live file");
+                domain.commit_pending().await.expect("publish");
+            })
+            .await;
+            assert_eq!(
+                current_files(&domain, &table).await,
+                ["data/c.vortex", "data/m.vortex"]
+            );
+            let written = domain.read().await.expect("the writer's state");
+            assert_eq!(written.state.tables[&table].delete_files.len(), 1);
+            let (_, opened) = Reader::open(Arc::clone(&store), Path::from("catalog"))
+                .await
+                .expect("open the log from storage");
+            let replayed = replay_state(opened).expect("replay the log").state;
+            assert_eq!(replayed, written.state, "inline {inline}: replays as written");
+
+            // The delete first: the replace that did not apply it loses, and
+            // one that applied it lands.
+            let (_, domain, table, snapshot) = compaction_in_place_fixture().await;
+            domain
+                .add_delete_files(vec![position_delete(&table, "b", inline)])
+                .await
+                .expect("the delete");
+            let output = [compaction_output(&table, "m")];
+            let lost = domain
+                .commit_replace_files(&table, &snapshot, &inputs, &[], output[..].into())
+                .await;
+            assert!(
+                matches!(&lost, Err(CatalogError::ChangeOvertaken { guard, .. })
+                    if guard.ends_with("on an input is one the outputs apply")),
+                "inline {inline}: {lost:?}"
+            );
+            assert_eq!(
+                current_files(&domain, &table).await,
+                ["data/a.vortex", "data/b.vortex", "data/c.vortex"]
+            );
+            let applied: Vec<String> = domain
+                .read()
+                .await
+                .expect("state")
+                .state
+                .tables[&table]
+                .delete_files
+                .keys()
+                .cloned()
+                .collect();
+            domain
+                .commit_replace_files(&table, &snapshot, &inputs, &applied, output[..].into())
+                .await
+                .expect("a replace that applied the delete");
+            let state = domain.read().await.expect("state");
+            assert!(state.state.tables[&table].delete_files.is_empty());
+            assert!(
+                state.state.tables[&table]
+                    .retired
+                    .contains("data/b.vortex"),
+                "the input retires"
+            );
+        }
+    }
+
+    /// A replace planned before the snapshot was replaced loses, and the log
+    /// keeps accepting changes.
+    #[tokio::test]
+    async fn a_compaction_in_place_after_an_overwrite_loses() {
+        use crate::catalog::{CatalogError, MetadataCatalog};
+        use cayenne_metastore_actions::{Action, Kind, proto};
+        let (_, domain, table, snapshot) = compaction_in_place_fixture().await;
+        let next = uuid::Uuid::now_v7().to_string();
+        domain
+            .commit_actions(vec![Action::new(Kind::SetCurrentSnapshot(
+                proto::SetCurrentSnapshot {
+                    table_id: table.clone(),
+                    snapshot_id: next.clone(),
+                    expected_previous: None,
+                },
+            ))])
+            .await
+            .expect("overwrite");
+        let output = [compaction_output(&table, "m")];
+        let lost = domain
+            .commit_replace_files(
+                &table,
+                &snapshot,
+                &["data/a.vortex".to_string(), "data/b.vortex".to_string()],
+                &[],
+                output[..].into(),
+            )
+            .await;
+        assert!(
+            matches!(&lost, Err(CatalogError::ChangeOvertaken { .. })),
+            "{lost:?}"
+        );
+        domain
+            .add_delete_files(Vec::new())
+            .await
+            .expect("the log still accepts changes");
+    }
 
     /// A registration commits only while the dataset is unregistered and its
     /// bookkeeping is exactly what the create moved: not over another

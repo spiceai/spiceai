@@ -612,6 +612,51 @@ impl MetadataCatalog for Domain {
             ])
             .await
     }
+    async fn commit_replace_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        inputs: &[String],
+        applied_deletes: &[String],
+        outputs: crate::catalog::SnapshotManifest<'_>,
+    ) -> CatalogResult<()> {
+        validate_uuid("table_id", table_id)?;
+        validate_uuid("snapshot_id", snapshot_id)?;
+        for id in applied_deletes {
+            validate_uuid("delete file id", id)?;
+        }
+        if outputs.full_text_run.is_some() {
+            return Err(invalid(
+                "a compaction committed in place adds no full-text run".to_owned(),
+            ));
+        }
+        if let Some(file) = outputs.files.iter().find(|f| f.table_id != table_id) {
+            return Err(invalid(format!(
+                "output {} of a compaction of table '{table_id}' names table '{}'",
+                file.file_path, file.table_id
+            )));
+        }
+        let Some(Kind::AddFiles(added)) =
+            actions::add_files(table_id, snapshot_id, outputs.files, false).kind
+        else {
+            return Err(invalid("an output manifest builds AddFiles".to_owned()));
+        };
+        let mut batch = vec![Action::new(Kind::ReplaceFiles(proto::ReplaceFiles {
+            table_id: table_id.to_string(),
+            snapshot_id: snapshot_id.to_string(),
+            inputs: inputs.to_vec(),
+            outputs: added.files,
+            applied_deletes: applied_deletes.to_vec(),
+        }))];
+        super::publish::add_lookup_run_actions(
+            &mut batch,
+            table_id,
+            outputs.files,
+            outputs.lookup_runs,
+        )?;
+        let mut inner = self.inner.take().await;
+        inner.commit(batch).await
+    }
     async fn commit_compaction_fenced(
         &self,
         table_id: &str,

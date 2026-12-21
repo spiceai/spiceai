@@ -828,6 +828,20 @@ impl MetadataCatalog for FencedCatalog {
             .await
     }
 
+    async fn commit_replace_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        inputs: &[String],
+        applied_deletes: &[String],
+        outputs: crate::catalog::SnapshotManifest<'_>,
+    ) -> CatalogResult<()> {
+        let _change = self.admit_change()?;
+        self.inner
+            .commit_replace_files(table_id, snapshot_id, inputs, applied_deletes, outputs)
+            .await
+    }
+
     async fn commit_compaction_fenced(
         &self,
         table_id: &str,

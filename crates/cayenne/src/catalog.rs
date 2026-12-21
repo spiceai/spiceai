@@ -157,6 +157,21 @@ pub enum CatalogError {
         file: String,
     },
 
+    /// A change built from the table's earlier state lost to a change committed
+    /// or buffered since: a compaction committed in place whose inputs or their
+    /// deletes changed, or a position delete that names a data file such a
+    /// compaction retired. Nothing was changed; the writer builds the change
+    /// again from the table as it is now.
+    #[snafu(display(
+        "A change to table {table_id} was not made because another change landed first ({guard}); it is planned again against the table as it is now"
+    ))]
+    ChangeOvertaken {
+        /// The table the change was for
+        table_id: String,
+        /// What the other change altered
+        guard: String,
+    },
+
     /// A datalake move's commit found a protected snapshot or an inline entry
     /// of the table that the move did not read: a writer committed it after the
     /// move read the table, so the move's output lacks its rows, and the commit
@@ -2313,6 +2328,29 @@ pub trait MetadataCatalog: Send + Sync {
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
         manifest: Option<crate::catalog::SnapshotManifest<'_>>,
+    ) -> CatalogResult<()>;
+
+    /// Commit a compaction in place on `snapshot_id`, the table's current
+    /// snapshot: `inputs` (paths as its manifest names them) leave it,
+    /// `outputs.files` join it under `snapshot_id` whatever snapshot they were
+    /// written for, and `applied_deletes`, the ids of the position deletes the
+    /// outputs already apply, retire with the inputs. Every other file of the
+    /// snapshot keeps its entry, so files appended while the compaction ran
+    /// need no carrying, and the snapshot id does not change.
+    ///
+    /// Returns [`CatalogError::ChangeOvertaken`], having changed nothing, when
+    /// `snapshot_id` is no longer current, an input is no longer in it, or the
+    /// position deletes on the inputs are not exactly `applied_deletes`. A
+    /// catalog without the object-native log returns
+    /// [`CatalogError::InvalidOperationNoSource`]: its compactions commit a new
+    /// snapshot instead.
+    async fn commit_replace_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        inputs: &[String],
+        applied_deletes: &[String],
+        outputs: crate::catalog::SnapshotManifest<'_>,
     ) -> CatalogResult<()>;
 
     /// Atomically swap a subset of protected snapshots for a single merged

@@ -528,6 +528,18 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .commit_compaction(table_id, replaced_snapshot_id, new_snapshot_id)
             .await
     }
+    async fn commit_replace_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        inputs: &[String],
+        applied_deletes: &[String],
+        outputs: crate::catalog::SnapshotManifest<'_>,
+    ) -> CatalogResult<()> {
+        self.for_table(table_id)
+            .commit_replace_files(table_id, snapshot_id, inputs, applied_deletes, outputs)
+            .await
+    }
     async fn commit_compaction_fenced(
         &self,
         table_id: &str,
