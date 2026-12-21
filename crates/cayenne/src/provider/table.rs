@@ -9241,18 +9241,6 @@ const fn rewrite_write_policy(is_sorted: bool) -> super::delta_encoding::WritePo
     }
 }
 
-/// The bytes an append-only table's subset pass merges up to (see
-/// [`super::compaction::extend_candidate_to_bytes`]): four target files, 1 GiB at the default
-/// 256 MiB target file size.
-///
-/// A bulk load into such a table writes thousands of files of a few MiB or less. Each pass also
-/// links every file it does not merge into its new snapshot, so a pass that takes many of them
-/// drains the backlog in few passes for the same links, and it keeps up with the load where a
-/// pass of a few dozen files falls further behind.
-const fn append_only_merge_bytes(tiers: &super::compaction::CompactionTiers) -> u64 {
-    tiers.target_file_size.saturating_mul(4)
-}
-
 /// Most files an append-only table's pass merges past the picker's candidate, so a pass over a
 /// table of tiny files reads a bounded number of them however small they are.
 const APPEND_ONLY_MERGE_MAX_FILES: usize = 512;
@@ -31033,8 +31021,13 @@ impl CayenneTableProvider {
     /// (no primary key) extends with its tier's next-smallest files under
     /// [`super::compaction::CompactionTiers::tiny_max_bytes`] (a larger small file is usually a
     /// merge output already, which waits for its tier's next pass rather than being rewritten
-    /// with every batch of new files), to [`append_only_merge_bytes`] and
+    /// with every batch of new files), to [`super::compaction::CompactionTiers::merge_bytes`] and
     /// [`APPEND_ONLY_MERGE_MAX_FILES`] ([`super::compaction::extend_candidate_to_bytes`]).
+    ///
+    /// A bulk load into such a table writes thousands of files of a few MiB or less. Each pass
+    /// also links every file it does not merge into its new snapshot, so a pass that takes many
+    /// of them drains the backlog in few passes for the same links, and it keeps up with the load
+    /// where a pass of a few dozen files falls further behind.
     fn append_only_merge_set<'a>(
         &self,
         candidate: CompactionCandidate<&'a str>,
@@ -31049,7 +31042,7 @@ impl CayenneTableProvider {
             files,
             &cfg.tiers,
             super::compaction::MergeBudget {
-                bytes: append_only_merge_bytes(&cfg.tiers),
+                bytes: cfg.tiers.merge_bytes(),
                 file_below_bytes: cfg.tiers.tiny_max_bytes(),
                 files: APPEND_ONLY_MERGE_MAX_FILES.min(cfg.max_merge_files),
             },
