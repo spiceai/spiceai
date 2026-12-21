@@ -13804,7 +13804,7 @@ impl CayenneTableProvider {
         files: &[(String, u64)],
         sequence: Option<i64>,
     ) -> Result<()> {
-        self.record_files_with_index_runs(snapshot_id, files, sequence, None, &[], false)
+        self.record_files_with_index_runs(snapshot_id, files, sequence, &[], &[], false)
             .await
     }
 
@@ -13926,7 +13926,7 @@ impl CayenneTableProvider {
         files: &[(String, u64)],
         sequence: Option<i64>,
     ) -> Result<()> {
-        self.record_files_with_index_runs(snapshot_id, files, sequence, None, &[], true)
+        self.record_files_with_index_runs(snapshot_id, files, sequence, &[], &[], true)
             .await
     }
 

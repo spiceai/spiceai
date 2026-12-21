@@ -1712,7 +1712,7 @@ impl CayenneTableProvider {
                             &current,
                             &batch.files,
                             Some(sequence),
-                            None,
+                            &[],
                             &position,
                         )
                         .await
