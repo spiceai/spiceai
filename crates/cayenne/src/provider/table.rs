@@ -3726,7 +3726,7 @@ pub struct CayenneTableProvider {
     /// opened. Closed on a replica, and on a table whose instance stopped
     /// writing the dataset since; such a table's queries confirm the dataset
     /// head when they build a scan view (see [`Self::serves_from_writer`]).
-    table_writes: crate::catalog::DataWriteGate,
+    pub(super) table_writes: crate::catalog::DataWriteGate,
     /// When a query last planned a scan of this table, as nanoseconds since
     /// [`scan_view_clock_epoch`]; `u64::MAX` until one does (a query in the
     /// epoch's first nanosecond stores 0). A replica's background refresh runs only

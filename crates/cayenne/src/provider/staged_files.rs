@@ -1956,6 +1956,10 @@ impl CayenneTableProvider {
                     ),
                     (activity_key.as_str(), written.as_slice()),
                 ],
+                // The files' checks were made by this table: a takeover since
+                // it opened, which its gate refuses, may have let another
+                // instance's orphan sweep remove them.
+                Some(&self.table_writes),
             )
             .await
             .map_err(|source| Error::Catalog { source })?;

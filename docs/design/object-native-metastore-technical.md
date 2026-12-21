@@ -1304,6 +1304,26 @@ write, the object-native placement did not show the file. The same test counted
 - **The pipeline stays.** Stage A of burst N+1 runs while burst N's Stage B
   commits. A scan reads committed state only through the snapshot set it
   captured, so the listing fence is held only for the in-memory publish.
+- **A staged batch is checked by the table that commits it.** A batch staged
+  on another instance arrives with a stamp, a store time no later than its
+  files'. The publisher holds the files from arrival, so its own sweeps keep
+  them, and refuses the batch when the stamp trails the newest head time its
+  sweeps measured ages against in the current writer generation by more than
+  the age floor's margin. Another instance's sweep does not know the hold: if
+  another instance takes the dataset over, sweeps, and this instance takes it
+  back, the files may be gone while the check still passes. The check is
+  therefore bound to the table that made it. The round reserves the batch's
+  sequence through that table's write gate, which allows a write only while
+  the instance writes at the generation the table opened at, and records the
+  files only if the gate still allows the write, checked under the log. A
+  takeover by this instance holds the log while it closes the gate and drops
+  every change buffered before it, so a recorded batch saw no takeover since
+  its check. Model: `staged-stamps-gate-2-exhaust`, and its controls
+  `staged-stamps-reservation-gate-only-2-exhaust` (the gate checked only at
+  the reservation), `staged-stamps-gate-unbound-2-exhaust` (the record checks
+  only that the instance writes, not its generation) and
+  `staged-stamps-gate-ignores-generation-2-exhaust` (the swept time kept
+  across generations), each of which names a deleted file.
 - **Recovery has nothing to finish.** After a crash, a keyed write is either in
   a committed record or not at all. Files it uploaded with no record are
   orphans. At open, an inactive tombstone stays inactive, because no record
