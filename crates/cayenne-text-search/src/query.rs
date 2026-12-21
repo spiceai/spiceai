@@ -53,7 +53,7 @@ use postings::{candidate_rows, read_postings};
 use scoring::Weights;
 use top_hits::TopHits;
 
-pub use matching::{MatchedRow, matches};
+pub use matching::{MatchedRow, TextSearchConfig, matches};
 
 /// One immutable run object named by the index metastore.
 pub struct RunObject {

@@ -41,14 +41,9 @@ use vortex::arrow::ArrowSessionExt;
 use vortex::file::OpenOptionsSessionExt;
 
 use super::CayenneTableProvider;
-use crate::full_text_index::{SIMPLE_ANALYZER, demo_analyzer};
+use crate::full_text_index::{NativeTextSearchConfig, SIMPLE_ANALYZER, demo_analyzer};
 use crate::provider::delete::{InsertRecordHandling, is_pk_visible_i64, is_pk_visible_row_key};
 use crate::provider::on_conflict::PkDeletionSnapshot;
-
-/// Data files read at the same time when matching rows are read back.
-const HYDRATE_CONCURRENCY: usize = 8;
-/// Rows per output batch when no data file is read.
-const OUTPUT_BATCH_ROWS: usize = 8192;
 
 #[derive(Debug)]
 struct NativeTextQuery {
@@ -58,6 +53,7 @@ struct NativeTextQuery {
     text: String,
     query: LocalTextQuery,
     schema: SchemaRef,
+    config: NativeTextSearchConfig,
 }
 
 /// The rows a [`NativeTextQuery`] returns.
@@ -140,14 +136,14 @@ impl CayenneTableProvider {
         text: &str,
         query: LocalTextQuery,
     ) -> Result<Arc<dyn TableProvider>> {
-        let config = self
+        let index = self
             .full_text_write
             .as_ref()
-            .map(|config| config.column())
-            .filter(|config| config.analyzer == SIMPLE_ANALYZER)
+            .filter(|index| index.column().analyzer == SIMPLE_ANALYZER)
             .ok_or_else(|| {
                 DataFusionError::Plan("This table has no native text index".to_owned())
             })?;
+        let column = index.column();
         let schema = self.table_schema();
         let schema = if query.include_score() {
             let mut fields = schema.fields().to_vec();
@@ -158,11 +154,12 @@ impl CayenneTableProvider {
         };
         Ok(Arc::new(NativeTextQuery {
             table: Arc::clone(self),
-            index_key: config.index_key(),
-            column: config.name.to_owned(),
+            index_key: column.index_key(),
+            column: column.name.to_owned(),
             text: text.to_owned(),
             query,
             schema,
+            config: index.search_config(),
         }))
     }
 }
@@ -320,7 +317,8 @@ impl NativeTextQuery {
         // (file, physical row, score) per hit, in output order.
         let hits: Vec<(String, u64, Option<f32>)> = match self.query {
             LocalTextQuery::Search { .. } => {
-                let total_field_bytes = live_field_bytes(store.as_ref(), &runs, &visibility).await?;
+                let total_field_bytes =
+                    live_field_bytes(store.as_ref(), &runs, &visibility).await?;
                 search(
                     store.as_ref(),
                     &runs,
@@ -349,6 +347,7 @@ impl NativeTextQuery {
                     },
                     &mut demo_analyzer(),
                     &request,
+                    &self.config.text_search,
                 )
                 .await
                 .map_err(external)?
@@ -400,28 +399,39 @@ impl NativeTextQuery {
         };
         // Builds one output batch from hydrated table columns (in `table_columns` order) and
         // the score of `range`.
-        let assemble = |columns: Vec<ArrayRef>, range: std::ops::Range<usize>| -> Result<RecordBatch> {
-            let mut columns = columns.into_iter();
-            let mut out = Vec::with_capacity(projection.len());
-            let len = range.len();
-            for &index in &projection {
-                if index < table_fields.len() {
-                    out.push(columns.next().ok_or_else(|| invalid("Native text hydration lost a column"))?);
-                } else {
-                    out.push(scores(range.clone()));
+        let assemble =
+            |columns: Vec<ArrayRef>, range: std::ops::Range<usize>| -> Result<RecordBatch> {
+                let mut columns = columns.into_iter();
+                let mut out = Vec::with_capacity(projection.len());
+                let len = range.len();
+                for &index in &projection {
+                    if index < table_fields.len() {
+                        out.push(
+                            columns
+                                .next()
+                                .ok_or_else(|| invalid("Native text hydration lost a column"))?,
+                        );
+                    } else {
+                        out.push(scores(range.clone()));
+                    }
                 }
-            }
-            Ok(RecordBatch::try_new_with_options(
-                Arc::clone(&output_schema),
-                out,
-                &RecordBatchOptions::new().with_row_count(Some(len)),
-            )?)
-        };
+                Ok(RecordBatch::try_new_with_options(
+                    Arc::clone(&output_schema),
+                    out,
+                    &RecordBatchOptions::new().with_row_count(Some(len)),
+                )?)
+            };
 
+        let output_batch_rows = self.config.output_batch_rows.get();
         if table_columns.is_empty() {
             return (0..hits.len())
-                .step_by(OUTPUT_BATCH_ROWS)
-                .map(|start| assemble(Vec::new(), start..(start + OUTPUT_BATCH_ROWS).min(hits.len())))
+                .step_by(output_batch_rows)
+                .map(|start| {
+                    assemble(
+                        Vec::new(),
+                        start..(start + output_batch_rows).min(hits.len()),
+                    )
+                })
                 .collect();
         }
 
@@ -463,7 +473,7 @@ impl NativeTextQuery {
                     Ok::<_, DataFusionError>((name, batch))
                 }
             })
-            .buffered(HYDRATE_CONCURRENCY)
+            .buffered(self.config.hydrate_concurrency.get())
             .try_collect()
             .await?;
 
@@ -497,11 +507,13 @@ impl NativeTextQuery {
                     order.push((source, position));
                 }
                 (0..hits.len())
-                    .step_by(OUTPUT_BATCH_ROWS)
+                    .step_by(output_batch_rows)
                     .map(|start| {
-                        let range = start..(start + OUTPUT_BATCH_ROWS).min(hits.len());
-                        let batch =
-                            arrow::compute::interleave_record_batch(&sources, &order[range.clone()])?;
+                        let range = start..(start + output_batch_rows).min(hits.len());
+                        let batch = arrow::compute::interleave_record_batch(
+                            &sources,
+                            &order[range.clone()],
+                        )?;
                         assemble(batch.columns().to_vec(), range)
                     })
                     .collect()

@@ -17,6 +17,8 @@ limitations under the License.
 //! Unscored matching for `text_match`: the rows of each live file that match
 //! a query, read file by file.
 
+use std::num::NonZeroUsize;
+
 use object_store::ObjectStore;
 use tantivy::tokenizer::TextAnalyzer;
 
@@ -33,10 +35,27 @@ pub struct MatchedRow {
     pub row: u64,
 }
 
-/// Candidate rows per position read in [`matches`]. Larger than [`ROW_BATCH_SIZE`](super::candidates::ROW_BATCH_SIZE) because
-/// [`matches`] reads no row lengths, so each batch costs at most one round trip, for the
-/// positions of its phrase candidates.
-const MATCH_BATCH_SIZE: usize = 16_384;
+const DEFAULT_MATCH_BATCH_SIZE: NonZeroUsize = match NonZeroUsize::new(16_384) {
+    Some(size) => size,
+    None => panic!("the default match batch size is nonzero"),
+};
+
+/// Tuning for [`matches`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSearchConfig {
+    /// Candidate rows per position read in [`matches`]. Larger than the scored search's batch
+    /// because [`matches`] reads no row lengths, so each batch costs at most one round trip,
+    /// for the positions of its phrase candidates.
+    pub match_batch_size: NonZeroUsize,
+}
+
+impl Default for TextSearchConfig {
+    fn default() -> Self {
+        Self {
+            match_batch_size: DEFAULT_MATCH_BATCH_SIZE,
+        }
+    }
+}
 
 /// The rows that match `request.query`, unscored, in file and row order, up to
 /// `request.limit`. It accepts the same query syntax as [`search`](super::search) and returns the same
@@ -51,6 +70,7 @@ pub async fn matches(
     snapshot: &Snapshot<'_>,
     analyzer: &mut TextAnalyzer,
     request: &SearchRequest<'_>,
+    config: &TextSearchConfig,
 ) -> Result<Vec<MatchedRow>> {
     let Some(mut plan) = plan::plan(
         request.query,
@@ -71,7 +91,10 @@ pub async fn matches(
         let path = &runs[file.run_id].path;
         let mut rows = candidate_rows(file, &plan);
         loop {
-            let batch = rows.by_ref().take(MATCH_BATCH_SIZE).collect::<Vec<_>>();
+            let batch = rows
+                .by_ref()
+                .take(config.match_batch_size.get())
+                .collect::<Vec<_>>();
             if batch.is_empty() {
                 break;
             }
