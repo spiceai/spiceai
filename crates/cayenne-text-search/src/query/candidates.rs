@@ -28,6 +28,7 @@ use snafu::{OptionExt, ResultExt};
 use super::phrase_query::{phrase_count, prefix_phrase_count};
 use super::plan::{Leaf, Match, Phrase, Plan};
 use super::postings::FilePostings;
+use super::scoring::Weights;
 use super::{FormatSnafu, InvalidSnapshotSnafu, Result, invalid_payload, read_ranges};
 use crate::Input;
 
@@ -98,6 +99,7 @@ pub(super) async fn find_candidates(
     file: &FilePostings<'_>,
     plan: &Plan,
     rows: &[u64],
+    mut cutoff: Option<(&Weights, f32)>,
 ) -> Result<Vec<Candidate>> {
     let mut hits = Vec::new();
     // Batch the position reads for surviving candidates rather than fetching
@@ -115,6 +117,25 @@ pub(super) async fn find_candidates(
         });
         if matched == Match::No {
             continue;
+        }
+        let hit = Candidate {
+            row,
+            phrases: Vec::new(),
+            prefix_phrases: Vec::new(),
+        };
+        if let Some((weights, threshold)) = cutoff {
+            let bound = weights.score(plan, file, &hit, None)?;
+            if bound < threshold {
+                if file.uniform_terms {
+                    return Ok(hits);
+                }
+                continue;
+            }
+            // Every row in this batch has the same bound, so the first
+            // comparison also establishes that the others need their lengths.
+            if file.uniform_terms {
+                cutoff = None;
+            }
         }
         for phrase in &plan.phrases {
             if possible_phrase(file, row, phrase) {
@@ -135,11 +156,10 @@ pub(super) async fn find_candidates(
                 }
             }
         }
-        hits.push(Candidate {
-            row,
-            phrases: Vec::new(),
-            prefix_phrases: Vec::new(),
-        });
+        hits.push(hit);
+    }
+    if plan.phrases.is_empty() && plan.prefix_phrases.is_empty() {
+        return Ok(hits);
     }
     let ranges = needed.into_values().collect::<Vec<_>>();
     let mut positions = BTreeMap::new();

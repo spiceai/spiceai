@@ -23,7 +23,8 @@ limitations under the License.
 //! Results address Vortex rows directly by table-relative path and physical row.
 //!
 //! The query analyzer must be the same pipeline used to create the runs. This
-//! module uses Tantivy query grammar, text analysis, BM25, and top-k collection.
+//! module uses Tantivy query grammar, text analysis, and BM25. Term queries can
+//! skip row lengths using a conservative score bound and the current top-k.
 //! Posting intersections and phrase matching use the on-disk u64 row and
 //! position coordinates throughout. Sloppy phrases count matches the way
 //! Tantivy's scored phrase search does.
@@ -33,22 +34,22 @@ mod phrase_query;
 mod plan;
 mod postings;
 mod scoring;
+mod top_hits;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
 use bytes::Bytes;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
 use snafu::{OptionExt, ResultExt, Snafu, ensure};
-use tantivy::collector::TopNComputer;
-use tantivy::collector::sort_key::NaturalComparator;
 use tantivy::tokenizer::TextAnalyzer;
 
-use crate::WORD;
+use crate::{PREFIX_BYTES, WORD};
 use candidates::{ROW_BATCH_SIZE, find_candidates};
 use postings::{candidate_rows, read_postings};
 use scoring::Weights;
+use top_hits::TopHits;
 
 /// One immutable run object named by the index metastore.
 pub struct RunObject {
@@ -141,6 +142,16 @@ pub enum Error {
         /// Object-store error.
         source: object_store::Error,
     },
+    /// An index object's size differs from the size published in the metastore.
+    #[snafu(display("Full-text run '{path}' has {actual} bytes, expected {expected}"))]
+    ObjectSize {
+        /// Object path.
+        path: Path,
+        /// Published size, in bytes.
+        expected: u64,
+        /// Size reported by the object store, in bytes.
+        actual: u64,
+    },
     /// An index object's header or payload violated the format.
     #[snafu(display("Invalid full-text run: {source}"))]
     Format {
@@ -180,11 +191,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Results are ordered by descending score, then by ascending file path and
 /// physical row. Supply runs for one column and analyzer in preference order. The first run
 /// covering a file owns that whole file for this search, including when a merged
-/// run overlaps one of its inputs.
+/// run overlaps one of its inputs. For queries without phrases, a matching row
+/// whose score cannot reach the top-k can be excluded before reading its length.
 ///
 /// # Errors
 /// Returns an error for a clause on another column, invalid or incomplete
-/// snapshot coverage, malformed payloads, and object-store failures.
+/// snapshot coverage, inconsistent object sizes, malformed payload ranges read
+/// by the query, and object-store failures.
 pub async fn search(
     store: &dyn ObjectStore,
     runs: &[RunObject],
@@ -229,8 +242,8 @@ pub async fn search(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    limit.checked_mul(2).context(OverflowSnafu)?;
-    let mut top = TopNComputer::new_with_comparator(limit, NaturalComparator);
+    let prune = limit < candidate_bound && plan.can_prune_lengths();
+    let mut top = TopHits::new(limit, prune)?;
     for (name, file) in &files {
         let path = &runs[file.run_id].path;
         let mut rows = candidate_rows(file, &plan);
@@ -239,7 +252,8 @@ pub async fn search(
             if batch.is_empty() {
                 break;
             }
-            let hits = find_candidates(store, path, file, &plan, &batch).await?;
+            let cutoff = top.threshold().map(|threshold| (&weights, threshold));
+            let hits = find_candidates(store, path, file, &plan, &batch, cutoff).await?;
             let ranges = row_length_ranges(file.lengths.start, hits.iter().map(|hit| hit.row));
             let buffers = read_ranges(store, path, &ranges).await?;
             let lengths = buffers
@@ -248,20 +262,12 @@ pub async fn search(
             for (hit, bytes) in hits.iter().zip(lengths) {
                 tokio::task::consume_budget().await;
                 let length = u64::from_le_bytes(*bytes);
-                let relevance = weights.score(&plan, file, hit, length)?;
+                let relevance = weights.score(&plan, file, hit, Some(length))?;
                 top.push(relevance, (name.as_str(), hit.row));
             }
         }
     }
-    Ok(top
-        .into_sorted_vec()
-        .into_iter()
-        .map(|hit| Hit {
-            file: hit.doc.0.to_owned(),
-            row: hit.doc.1,
-            score: hit.sort_key,
-        })
-        .collect())
+    Ok(top.into_hits())
 }
 
 // Matches are ordered by row. Read adjacent lengths together without pulling
@@ -293,6 +299,32 @@ fn count_live_rows(snapshot: &Snapshot<'_>) -> Result<u64> {
         sum.checked_add(file.row_count - deleted.len() as u64)
             .context(OverflowSnafu)
     })
+}
+
+async fn read_prefix(store: &dyn ObjectStore, run: &RunObject) -> Result<Bytes> {
+    // Checking the range response's object size also detects truncation in
+    // payload ranges that this query can safely skip.
+    let path = &run.path;
+    let response = store
+        .get_opts(path, GetOptions::new().with_range(Some(0..PREFIX_BYTES)))
+        .await
+        .with_context(|_| ReadSnafu { path: path.clone() })?;
+    ensure!(
+        response.meta.size == run.size_bytes,
+        ObjectSizeSnafu {
+            path: path.clone(),
+            expected: run.size_bytes,
+            actual: response.meta.size,
+        }
+    );
+    let bytes = response
+        .bytes()
+        .await
+        .with_context(|_| ReadSnafu { path: path.clone() })?;
+    if bytes.len() as u64 != PREFIX_BYTES {
+        return Err(invalid_payload("short range read"));
+    }
+    Ok(bytes)
 }
 
 async fn read_range(store: &dyn ObjectStore, path: &Path, range: Range<u64>) -> Result<Bytes> {

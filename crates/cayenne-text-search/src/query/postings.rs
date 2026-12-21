@@ -29,9 +29,9 @@ use snafu::{OptionExt, ResultExt, ensure};
 use super::plan::Plan;
 use super::{
     FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, Result, RunObject, Snapshot,
-    invalid_payload, read_range, read_ranges,
+    invalid_payload, read_prefix, read_range, read_ranges,
 };
-use crate::{Header, Input, PREFIX_BYTES, WORD};
+use crate::{Header, Input, WORD};
 
 pub(super) struct Posting {
     pub(super) row: u64,
@@ -50,6 +50,9 @@ pub(super) struct FilePostings<'a> {
     pub(super) deleted: &'a [u64],
     pub(super) lengths: Range<u64>,
     pub(super) terms: Vec<Vec<Posting>>,
+    /// Each queried term is absent or has the same nonzero frequency in every
+    /// live document, so query membership and score bounds are uniform here.
+    pub(super) uniform_terms: bool,
 }
 
 impl FilePostings<'_> {
@@ -77,7 +80,7 @@ pub(super) async fn read_postings<'a>(
         if owned.len() == snapshot.files.len() {
             break;
         }
-        let prefix = read_range(store, &run.path, 0..PREFIX_BYTES).await?;
+        let prefix = read_prefix(store, run).await?;
         let size = Header::byte_len(&prefix, run.size_bytes).context(FormatSnafu)?;
         let bytes = read_range(store, &run.path, 0..size).await?;
         let header = Header::decode(&bytes, run.size_bytes).context(FormatSnafu)?;
@@ -178,11 +181,17 @@ pub(super) async fn read_postings<'a>(
                 .map(|(_, range)| range.clone())
                 .collect::<Vec<_>>();
             let mut postings = (0..terms.len()).map(|_| Vec::new()).collect::<Vec<_>>();
+            let live_rows = visible.row_count - visible.deleted_rows.len() as u64;
+            let mut uniform_terms = true;
             for ((term, _), bytes) in requested
                 .into_iter()
                 .zip(read_ranges(store, path, &ranges).await?)
             {
-                postings[term] = decode_postings(&bytes, visible, &header.positions).await?;
+                let (rows, uniform_frequency) =
+                    decode_postings(&bytes, visible, &header.positions).await?;
+                uniform_terms &=
+                    rows.is_empty() || (uniform_frequency && rows.len() as u64 == live_rows);
+                postings[term] = rows;
             }
             files.insert(
                 file.name.to_owned(),
@@ -192,6 +201,7 @@ pub(super) async fn read_postings<'a>(
                     deleted: visible.deleted_rows,
                     lengths: file.row_lengths.clone(),
                     terms: postings,
+                    uniform_terms,
                 },
             );
         }
@@ -203,11 +213,13 @@ async fn decode_postings(
     bytes: &[u8],
     file: &FileVisibility<'_>,
     position_section: &Range<u64>,
-) -> Result<Vec<Posting>> {
+) -> Result<(Vec<Posting>, bool)> {
     let mut entries = Input(bytes);
     let mut postings = Vec::new();
     let mut previous = None;
     let mut next_position = None;
+    let mut first_frequency = None;
+    let mut uniform_frequency = true;
     while !entries.0.is_empty() {
         tokio::task::consume_budget().await;
         let row = entries.word().context(FormatSnafu)?;
@@ -230,13 +242,14 @@ async fn decode_postings(
         previous = Some(row);
         next_position = Some(end);
         if file.deleted_rows.binary_search(&row).is_err() {
+            uniform_frequency &= *first_frequency.get_or_insert(freq) == freq;
             postings.push(Posting {
                 row,
                 positions: start..end,
             });
         }
     }
-    Ok(postings)
+    Ok((postings, uniform_frequency))
 }
 
 pub(super) fn candidate_rows<'a>(
