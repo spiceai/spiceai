@@ -1,0 +1,145 @@
+name: spiceai-provider-failures
+duration: 1s
+description: >
+  A `spiceai:` chat model whose Spice.ai endpoint fails after the model has loaded.
+  A 500 on a completion and a 503 on a streamed completion reach the client
+  as HTTP 500 carrying the provider's message, and a 429 reaches it as HTTP
+  429 with the provider's rate-limit message, never as a 200 with an empty
+  answer. Each failure counts once in `llm_failures`. The model stays loaded
+  through all of it: it stays listed on `/v1/models`, `/v1/ready` stays 200,
+  and the next request, streamed or not, gets the provider's answer without a
+  restart. A mock server stands in for the provider; each failure answers one
+  request, then the healthy answer returns. The mock answers only requests
+  that carry the model's key. A 429 in a body Spice cannot classify is in
+  known-failing/api-and-errors/spiceai-model-rate-limit-status.yaml.
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: spiceai-provider-failures
+  models:
+    - from: spiceai:openai/gpt-4o-mini
+      name: m
+      params: { spiceai_endpoint: '${sources.api.url}', spiceai_api_key: test-key }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers-match: { x-api-key: test-key }
+          headers: { content-type: application/json }
+          body: '{"id":"c-ok","object":"chat.completion","created":1,"model":"openai/gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"healthy answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}'
+  - start: {}
+  # The health check at load is the provider's first request.
+  - source-query: { api: count /v1/chat/completions }
+    expect: { rows: [['1']] }
+  - mark-metrics: before-failures
+
+  # A server error on a completion.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers-match: { x-api-key: test-key }
+          times: 1
+          status: 500
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"marker-500 The server had an error while processing your request.","type":"server_error","param":null,"code":null}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "first"}]}'
+    expect:
+      status: 500
+      body-contains: marker-500
+      body-lacks: healthy answer
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "after the 500"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: healthy answer }
+
+  # A server error on a streamed completion, before the first chunk.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers-match: { x-api-key: test-key }
+          times: 1
+          status: 503
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"marker-503 Service unavailable.","type":"server_error","param":null,"code":null}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "streamed"}]}'
+    expect:
+      status: 500
+      body-contains: marker-503
+      body-lacks: healthy answer
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers-match: { x-api-key: test-key }
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c-s\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"streamed \"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c-s\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovery\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "streamed, after the 503"}]}'
+    expect:
+      status: 200
+      body-matches: '(?s)"content":"streamed ".*"content":"recovery".*"finish_reason":"stop".*data: \[DONE\]'
+
+  # The provider's rate limit.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers-match: { x-api-key: test-key }
+          times: 1
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"marker-429 Rate limit reached for gpt-4o-mini.","type":"requests","param":null,"code":"rate_limit_exceeded"}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "rate limited"}]}'
+    expect:
+      status: 429
+      body-contains: marker-429
+      body-lacks: healthy answer
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "after the 429"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: healthy answer }
+
+  # Three failures, each counted once.
+  - wait-metric: { name: llm_failures, labels: { model: m }, increased-by: 3, since: before-failures, timeout: 30s }
+
+  # The model never left.
+  - http: { method: GET, path: /v1/models }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/id, equals: m }
+  - http: { path: /v1/ready }
+    expect: { status: 200 }

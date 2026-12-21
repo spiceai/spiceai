@@ -1,0 +1,84 @@
+# Known failing: a rate limit from a `spiceai:` model's endpoint reaches the client as HTTP 500.
+name: spiceai-model-rate-limit-status
+duration: 1s
+description: >
+  A `spiceai:` model whose endpoint answers HTTP 429. The client must get a
+  429 with the endpoint's message, so that it backs off and retries. It fails
+  today for two bodies. The first is the one a Spice runtime itself sends with
+  a 429: the error's fields at the top level, not under `error`. Spice cannot
+  read it, so the client gets a 500 with an empty body. The second has the
+  `error` object with no `code` and a `type` Spice does not know. The client
+  gets the message, but with a 500, because the status is chosen from `code`
+  and `type` alone and the endpoint's own status is dropped. The model still
+  answers the next request. A mock server stands in for the endpoint. A 429
+  whose `code` is `rate_limit_exceeded` under `error` is passed on correctly
+  and is covered by spiceai-provider-failures.yaml.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: spiceai-model-rate-limit-status
+  models:
+    - from: spiceai:openai/gpt-4o-mini
+      name: m
+      params: { spiceai_endpoint: '${sources.api.url}', spiceai_api_key: test-key }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers-match: { x-api-key: test-key }
+          headers: { content-type: application/json }
+          body: '{"id":"c-ok","object":"chat.completion","created":1,"model":"openai/gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"healthy answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}'
+  - start: {}
+
+  # The body a Spice runtime sends with a 429.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"code":"rate_limit_exceeded","message":"marker-spice Rate limit reached.","param":null,"type":"requests"}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "limited by a Spice runtime"}]}'
+    expect:
+      status: 429
+      body-contains: marker-spice
+
+  # An `error` object that names no kind of error; only the HTTP status says it is a rate limit.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"marker-status Too many requests.","type":"requests","param":null,"code":null}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "limited, status only"}]}'
+    expect:
+      status: 429
+      body-contains: marker-status
+
+  # The model still answers.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "after the rate limits"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: healthy answer }
