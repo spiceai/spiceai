@@ -671,7 +671,7 @@ mod tests {
             assert_eq!(spicepod, expected, "{case}");
             if let Some(joined) = joined {
                 assert!(host().forget(&mut spicepod, joined), "{case}");
-                let mut runtime_as_given = given.clone();
+                let mut runtime_as_given = given;
                 runtime_as_given
                     .as_object_mut()
                     .expect("a mapping")

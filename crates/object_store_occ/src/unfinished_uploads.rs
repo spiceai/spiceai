@@ -17,8 +17,8 @@ limitations under the License.
 //! Multipart uploads that were begun and never completed or aborted.
 //!
 //! A process that stops while an upload is open (a crash, `SIGKILL`, or a
-//! shutdown that does not wait for the abort a dropped upload spawns) leaves
-//! the parts it sent. They never become an object, so no listing shows them and
+//! shutdown that exits before the abort of a dropped upload ends) leaves the
+//! parts it sent. They never become an object, so no listing shows them and
 //! nothing that reclaims objects by listing can find them, but they take
 //! storage until the upload is aborted. [`UnfinishedUploads`] lists and aborts
 //! them through the same store and credentials as the uploads themselves:
@@ -44,6 +44,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3, AwsAuthorizer};
 use object_store::client::{HttpClient, HttpRequest, HttpRequestBody};
 use object_store::local::LocalFileSystem;
@@ -69,12 +70,17 @@ pub struct UnfinishedUpload {
 #[async_trait]
 pub trait UnfinishedUploads: Send + Sync + Debug {
     /// Every unfinished upload whose key is under the directory `prefix`
-    /// (`a/b` holds `a/b/c`, not `a/bc`).
+    /// (`a/b` holds `a/b/c`, not `a/bc`), as the store lists them: S3 one
+    /// page of a listing at a time, and a local directory one directory at a
+    /// time. The stream holds at most one page or one directory's uploads (and,
+    /// locally, the paths of the directories still to read), and asks the
+    /// store for the next only when those are taken, so a caller that acts on
+    /// each upload as it comes needs memory for a page, not for every upload
+    /// under `prefix`.
     ///
-    /// # Errors
-    ///
-    /// Returns an error when the store cannot be listed.
-    async fn list(&self, prefix: &Path) -> object_store::Result<Vec<UnfinishedUpload>>;
+    /// A listing that cannot continue ends the stream with an error, after the
+    /// uploads it listed before it; it never ends early without one.
+    fn list(&self, prefix: &Path) -> BoxStream<'static, object_store::Result<UnfinishedUpload>>;
 
     /// Aborts `upload`, so its parts are released and it can never complete.
     /// An upload that completed or was aborted since it was listed is not an
@@ -171,6 +177,9 @@ pub struct S3UnfinishedUploads {
     client: HttpClient,
     region: Arc<str>,
     bucket_url: Arc<tokio::sync::OnceCell<String>>,
+    /// The most uploads one listing request asks for (`max-uploads`); `None`
+    /// leaves S3's own, and largest, page of 1,000.
+    page_size: Option<std::num::NonZeroU16>,
 }
 
 impl Debug for S3UnfinishedUploads {
@@ -223,7 +232,16 @@ impl S3UnfinishedUploads {
             client,
             region: region.into(),
             bucket_url: Arc::new(tokio::sync::OnceCell::new()),
+            page_size: None,
         }
+    }
+
+    /// Lists at most `uploads` uploads per request (`max-uploads`), instead of
+    /// S3's 1,000: a listing of more uploads continues over several pages.
+    #[must_use]
+    pub fn with_page_size(mut self, uploads: std::num::NonZeroU16) -> Self {
+        self.page_size = Some(uploads);
+        self
     }
 
     /// The bucket URL the store addresses its objects under, without a trailing
@@ -300,79 +318,117 @@ fn status_error(
     )
 }
 
-#[async_trait]
-impl UnfinishedUploads for S3UnfinishedUploads {
-    async fn list(&self, prefix: &Path) -> object_store::Result<Vec<UnfinishedUpload>> {
+/// Where an S3 listing of unfinished uploads stands.
+enum S3Listing {
+    /// No page is listed yet.
+    Start,
+    /// The last page was truncated at these markers: its last key, and its
+    /// last upload ID, which a directory bucket leaves empty.
+    After(String, String),
+    /// The last page was the last.
+    Done,
+}
+
+impl S3UnfinishedUploads {
+    /// The page of `prefix`'s unfinished uploads after `listing`, and where the
+    /// listing stands after it.
+    async fn list_page(
+        &self,
+        prefix: &str,
+        listing: &S3Listing,
+    ) -> object_store::Result<(Vec<UnfinishedUpload>, S3Listing)> {
         const OPERATION: &str = "ListMultipartUploads";
         let bucket_url = self.bucket_url().await?;
+        let page_size = self
+            .page_size
+            .map_or_default(|uploads| format!("&max-uploads={uploads}"));
+        let (markers, last) = match listing {
+            S3Listing::Start => (String::new(), None),
+            // A directory bucket continues by key alone.
+            S3Listing::After(key, upload_id) if upload_id.is_empty() => (
+                format!("&key-marker={}", utf8_percent_encode(key, QUERY)),
+                Some((key, upload_id)),
+            ),
+            S3Listing::After(key, upload_id) => (
+                format!(
+                    "&key-marker={}&upload-id-marker={}",
+                    utf8_percent_encode(key, QUERY),
+                    utf8_percent_encode(upload_id, QUERY)
+                ),
+                Some((key, upload_id)),
+            ),
+            S3Listing::Done => return Ok((Vec::new(), S3Listing::Done)),
+        };
+        let url = format!(
+            "{bucket_url}/?uploads&prefix={}{page_size}{markers}",
+            utf8_percent_encode(prefix, QUERY)
+        );
+        let (status, body) = self.send(OPERATION, http::Method::GET, &url).await?;
+        if !status.is_success() {
+            return Err(status_error(OPERATION, status, &body));
+        }
+        let page: ListResult = quick_xml::de::from_reader(body.as_ref())
+            .context(ParseSnafu {
+                operation: OPERATION,
+            })
+            .map_err(|error| generic(S3, error))?;
+        let mut uploads = Vec::with_capacity(page.uploads.len());
+        for upload in page.uploads {
+            // A key `object_store` could not have written is not one of ours.
+            let Ok(location) = Path::parse(&upload.key) else {
+                continue;
+            };
+            let initiated = parse_initiated(&upload.initiated)
+                .context(InitiatedSnafu {
+                    key: upload.key.clone(),
+                    initiated: upload.initiated.clone(),
+                })
+                .map_err(|error| generic(S3, error))?;
+            uploads.push(UnfinishedUpload {
+                location,
+                upload_id: upload.upload_id,
+                initiated,
+            });
+        }
+        if !page.is_truncated {
+            return Ok((uploads, S3Listing::Done));
+        }
+        // A directory bucket continues by key alone, with no upload ID
+        // marker. A truncated page with no key marker, or one that repeats
+        // the last markers, would leave the rest unlisted, or loop forever.
+        let (key, upload_id) = match page.next_key_marker {
+            Some(key) if !key.is_empty() => (key, page.next_upload_id_marker.unwrap_or_default()),
+            _ => return Err(generic(S3, Error::Truncated)),
+        };
+        if last == Some((&key, &upload_id)) {
+            return Err(generic(S3, Error::Truncated));
+        }
+        Ok((uploads, S3Listing::After(key, upload_id)))
+    }
+}
+
+#[async_trait]
+impl UnfinishedUploads for S3UnfinishedUploads {
+    fn list(&self, prefix: &Path) -> BoxStream<'static, object_store::Result<UnfinishedUpload>> {
+        let this = self.clone();
         let prefix = if prefix.as_ref().is_empty() {
             String::new()
         } else {
             format!("{prefix}/")
         };
-        let mut uploads = Vec::new();
-        let mut markers: Option<(String, String)> = None;
-        loop {
-            let url = match &markers {
-                Some((key, upload_id)) if !upload_id.is_empty() => format!(
-                    "{bucket_url}/?uploads&prefix={}&key-marker={}&upload-id-marker={}",
-                    utf8_percent_encode(&prefix, QUERY),
-                    utf8_percent_encode(key, QUERY),
-                    utf8_percent_encode(upload_id, QUERY)
-                ),
-                Some((key, _)) => format!(
-                    "{bucket_url}/?uploads&prefix={}&key-marker={}",
-                    utf8_percent_encode(&prefix, QUERY),
-                    utf8_percent_encode(key, QUERY)
-                ),
-                None => format!(
-                    "{bucket_url}/?uploads&prefix={}",
-                    utf8_percent_encode(&prefix, QUERY)
-                ),
-            };
-            let (status, body) = self.send(OPERATION, http::Method::GET, &url).await?;
-            if !status.is_success() {
-                return Err(status_error(OPERATION, status, &body));
-            }
-            let page: ListResult = quick_xml::de::from_reader(body.as_ref())
-                .context(ParseSnafu {
-                    operation: OPERATION,
-                })
-                .map_err(|error| generic(S3, error))?;
-            for upload in page.uploads {
-                // A key `object_store` could not have written is not one of ours.
-                let Ok(location) = Path::parse(&upload.key) else {
-                    continue;
-                };
-                let initiated = parse_initiated(&upload.initiated)
-                    .context(InitiatedSnafu {
-                        key: upload.key.clone(),
-                        initiated: upload.initiated.clone(),
-                    })
-                    .map_err(|error| generic(S3, error))?;
-                uploads.push(UnfinishedUpload {
-                    location,
-                    upload_id: upload.upload_id,
-                    initiated,
-                });
-            }
-            if !page.is_truncated {
-                return Ok(uploads);
-            }
-            // A directory bucket continues by key alone, with no upload ID
-            // marker. A truncated page with no key marker, or one that repeats
-            // the last markers, would leave the rest unlisted, or loop forever.
-            let next = match page.next_key_marker {
-                Some(key) if !key.is_empty() => {
-                    (key, page.next_upload_id_marker.unwrap_or_default())
+        stream::try_unfold(S3Listing::Start, move |listing| {
+            let this = this.clone();
+            let prefix = prefix.clone();
+            async move {
+                if matches!(listing, S3Listing::Done) {
+                    return Ok::<_, object_store::Error>(None);
                 }
-                _ => return Err(generic(S3, Error::Truncated)),
-            };
-            if markers.as_ref() == Some(&next) {
-                return Err(generic(S3, Error::Truncated));
+                let (page, next) = this.list_page(&prefix, &listing).await?;
+                Ok(Some((stream::iter(page.into_iter().map(Ok)), next)))
             }
-            markers = Some(next);
-        }
+        })
+        .try_flatten()
+        .boxed()
     }
 
     async fn abort(&self, upload: &UnfinishedUpload) -> object_store::Result<()> {
@@ -454,77 +510,103 @@ fn parse_initiated(initiated: &str) -> Result<DateTime<Utc>, chrono::ParseError>
         })
 }
 
+/// A directory still to read in a local listing, with its key as raw text.
+/// A name on disk is the key's part as is: the store maps a key to a file
+/// through a URL that decodes back to the same text, and its own listing
+/// parses the names joined (`Path::parse`), so this does too rather than encode
+/// them again.
+type LocalDirectory = (PathBuf, String);
+
+/// The unfinished uploads in `directory` itself, whose key is `key`, and its
+/// subdirectories, to read next. A directory that is gone has none.
+fn read_local_directory(
+    directory: &std::path::Path,
+    key: &str,
+) -> object_store::Result<(Vec<UnfinishedUpload>, Vec<LocalDirectory>)> {
+    let mut uploads = Vec::new();
+    let mut directories = Vec::new();
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((uploads, directories));
+        }
+        Err(error) => return Err(io_error("read directory", directory)(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(io_error("read directory", directory))?;
+        let Some(file) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let file_type = entry.file_type().map_err(io_error("stat", &entry.path()))?;
+        let child = |name: &str| {
+            if key.is_empty() {
+                name.to_string()
+            } else {
+                format!("{key}/{name}")
+            }
+        };
+        if file_type.is_dir() {
+            directories.push((entry.path(), child(&file)));
+            continue;
+        }
+        let Some((name, number)) = staging_name(&file) else {
+            continue;
+        };
+        // A name the store could not have written is not one of ours.
+        let Ok(location) = Path::parse(child(name)) else {
+            continue;
+        };
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            // Completed (renamed into place) or aborted since read.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error("stat", &entry.path())(error)),
+        };
+        let modified = metadata
+            .modified()
+            .map_err(io_error("stat", &entry.path()))?;
+        uploads.push(UnfinishedUpload {
+            location,
+            upload_id: number.to_string(),
+            initiated: DateTime::<Utc>::from(modified),
+        });
+    }
+    Ok((uploads, directories))
+}
+
 #[async_trait]
 impl UnfinishedUploads for LocalUnfinishedUploads {
-    async fn list(&self, prefix: &Path) -> object_store::Result<Vec<UnfinishedUpload>> {
+    fn list(&self, prefix: &Path) -> BoxStream<'static, object_store::Result<UnfinishedUpload>> {
         // The directory of `prefix`, which may be empty or a name the store
         // would refuse as a file's (`t#1`): the parent of a file under it.
-        let root = self
-            .store
-            .path_to_filesystem(&prefix.clone().join("_"))?
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .ok_or_else(|| generic(LOCAL, Error::LocalRoot))?;
-        let prefix = prefix.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut uploads = Vec::new();
-            // Directories still to read, each with its key as raw text. A
-            // name on disk is the key's part as is: the store maps a key to a
-            // file through a URL that decodes back to the same text, and its
-            // own listing parses the names joined (`Path::parse`), so this
-            // does too rather than encode them again.
-            let mut pending = vec![(root, prefix.as_ref().to_string())];
-            while let Some((directory, key)) = pending.pop() {
-                let entries = match std::fs::read_dir(&directory) {
-                    Ok(entries) => entries,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(io_error("read directory", &directory)(error)),
-                };
-                for entry in entries {
-                    let entry = entry.map_err(io_error("read directory", &directory))?;
-                    let Some(file) = entry.file_name().to_str().map(str::to_string) else {
-                        continue;
-                    };
-                    let file_type = entry.file_type().map_err(io_error("stat", &entry.path()))?;
-                    let child = |name: &str| {
-                        if key.is_empty() {
-                            name.to_string()
-                        } else {
-                            format!("{key}/{name}")
-                        }
-                    };
-                    if file_type.is_dir() {
-                        pending.push((entry.path(), child(&file)));
-                        continue;
-                    }
-                    let Some((name, number)) = staging_name(&file) else {
-                        continue;
-                    };
-                    // A name the store could not have written is not one of ours.
-                    let Ok(location) = Path::parse(child(name)) else {
-                        continue;
-                    };
-                    let metadata = match entry.metadata() {
-                        Ok(metadata) => metadata,
-                        // Completed (renamed into place) or aborted since read.
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(error) => return Err(io_error("stat", &entry.path())(error)),
-                    };
-                    let modified = metadata
-                        .modified()
-                        .map_err(io_error("stat", &entry.path()))?;
-                    uploads.push(UnfinishedUpload {
-                        location,
-                        upload_id: number.to_string(),
-                        initiated: DateTime::<Utc>::from(modified),
-                    });
-                }
-            }
-            Ok(uploads)
+        let root = match self.store.path_to_filesystem(&prefix.clone().join("_")) {
+            Ok(file) => file
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .ok_or_else(|| generic(LOCAL, Error::LocalRoot)),
+            Err(error) => Err(error),
+        };
+        let root = match root {
+            Ok(root) => root,
+            Err(error) => return stream::once(async { Err(error) }).boxed(),
+        };
+        // Directories still to read: the walk holds their paths, and the
+        // uploads of one directory at a time.
+        let pending: Vec<LocalDirectory> = vec![(root, prefix.as_ref().to_string())];
+        stream::try_unfold(pending, |mut pending| async move {
+            let Some((directory, key)) = pending.pop() else {
+                return Ok::<_, object_store::Error>(None);
+            };
+            let (uploads, directories) =
+                tokio::task::spawn_blocking(move || read_local_directory(&directory, &key))
+                    .await
+                    .context(JoinSnafu)
+                    .map_err(|error| generic(LOCAL, error))??;
+            pending.extend(directories);
+            Ok(Some((stream::iter(uploads.into_iter().map(Ok)), pending)))
         })
-        .await
-        .context(JoinSnafu)
-        .map_err(|error| generic(LOCAL, error))?
+        .try_flatten()
+        .boxed()
     }
 
     async fn abort(&self, upload: &UnfinishedUpload) -> object_store::Result<()> {

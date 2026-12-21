@@ -14,18 +14,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! A partitioned table's small-file pass merges the files of the keys that hold
-//! two or more, and leaves every other key's file where it is. Two things can
-//! make a pass rewrite the whole snapshot instead, and on a partitioned table
-//! that rewrite can come back after every write, since each key's lone file
-//! keeps the table's small-file tier full:
+//! A partitioned table's small-file pass counts and merges the files of the
+//! keys that hold two or more, and leaves every other key's file where it is.
+//! Two things can make a pass rewrite the whole snapshot instead:
 //!
 //! - a sort or clustering order. A partitioned table's files overlap across keys
 //!   whatever the order, so its subset rewrite orders the rows it merges and
 //!   every file stays in order;
 //! - deletes scoped to a file, or protected snapshots, which only the full
-//!   rewrite folds. There a pass counts only the files that can merge, so the
-//!   full rewrite comes as often as on an unpartitioned table with those files.
+//!   rewrite folds. As every pass counts only the files that can merge, the full
+//!   rewrite comes as often as on an unpartitioned table with those files.
 
 use super::*;
 use crate::metadata::{DeletionMode, ObjectStoreConfig};
@@ -37,14 +35,17 @@ use object_store::memory::InMemory;
 const CATALOG_PREFIX: &str = "state/cayenne/v1/catalog";
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
 /// More keys than a table with no primary key needs small files to qualify a
-/// pass (a full pick, 32 by default), so one write of every key qualifies one
-/// with files no key holds two of.
+/// pass (a full pick, 32 by default), so one write of every key would qualify
+/// one if files no key holds two of counted.
 const KEYS: i64 = 40;
-/// Rows of each key in the first write. With the incompressible `pad`, each
-/// key's file stays below the 1 MiB target's Small bound (256 KiB) while
-/// together they exceed it, so a table with a primary key, whose Small tier
-/// qualifies by bytes, qualifies a pass too.
+/// Rows of each key in a write. With the incompressible `pad`, each key's file
+/// stays below the 1 MiB target's Small bound (256 KiB) while together they
+/// exceed it, so a table with a primary key, whose Small tier qualifies by
+/// bytes, qualifies a pass too.
 const ROWS_PER_KEY: i64 = 1_000;
+/// Keys that gain a second file of the same rows: their files, a full pick,
+/// qualify a pass on their own.
+const GAINING: std::ops::Range<i64> = 20..36;
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -356,13 +357,14 @@ async fn merges_only_the_keys_that_hold_two_files_in_order(
                 .is_some(),
         ),
         (keys, true),
-        "premise: one file per key, whose small files qualify a pass: {sized:?}"
+        "premise: one file per key, whose small files would qualify a pass if they could merge: {sized:?}"
     );
 
-    // Two keys gain a second file.
-    let second = more_of(0..2, 50);
+    // Some keys gain a second file.
+    let second = more_of(GAINING, ROWS_PER_KEY);
     table.insert_and_settle(&second).await;
 
+    let gaining = usize::try_from(GAINING.end - GAINING.start).expect("gaining keys");
     let after = table.files().await;
     let kept = before.iter().filter(|name| after.contains(name)).count();
     let merged: Vec<&String> = after.iter().filter(|name| !before.contains(name)).collect();
@@ -373,8 +375,13 @@ async fn merges_only_the_keys_that_hold_two_files_in_order(
             kept,
             merged.len(),
         ),
-        (LastSmallFileCompactPath::Subset, keys, keys - 2, 2),
-        "the pass merged the two keys' files and left the other keys' files where they were: before {before:?}, after {after:?}"
+        (
+            LastSmallFileCompactPath::Subset,
+            keys,
+            keys - gaining,
+            gaining
+        ),
+        "the pass merged the gaining keys' files and left the other keys' files where they were: before {before:?}, after {after:?}"
     );
     for name in merged {
         let values = table.values_in_file_order(name).await;
@@ -450,6 +457,54 @@ async fn a_clustered_keyed_table_merges_only_the_keys_that_hold_two_files_and_ke
     .await;
 }
 
+/// Other keys' lone files never qualify a pass. A table keyed by time holds one
+/// in each closed hour; counted, they would keep the Small tier qualified, and
+/// each write to the current hour would merge its new file into the file the
+/// last pass wrote.
+#[tokio::test]
+async fn other_keys_lone_files_never_qualify_a_pass() {
+    const WRITES: i64 = 4;
+    let table = keyed_table(
+        "lone_files_qualify_nothing",
+        Layout::Unordered,
+        Rows::AppendOnly,
+    )
+    .await;
+    let first = every_key();
+    table.insert_and_settle(&first).await;
+    let before = table.files().await;
+    let keys = usize::try_from(KEYS).expect("key count");
+    assert_eq!(
+        (before.len(), keys >= files_that_qualify(&table.provider)),
+        (keys, true),
+        "premise: one file per key, enough to qualify a pass if they could merge"
+    );
+
+    // Key 0 gains a file with each write.
+    let mut expected = first;
+    for write in 0..WRITES {
+        let ids: Vec<i64> = (0..50)
+            .map(|i| 20_000_000 + (write * 50 + i) * KEYS)
+            .collect();
+        table.insert_and_settle(&ids).await;
+        expected.extend(ids);
+    }
+    let after = table.files().await;
+    assert_eq!(
+        (after.len(), before.iter().all(|name| after.contains(name))),
+        (keys + usize::try_from(WRITES).expect("writes"), true),
+        "no pass merged key 0's files: before {before:?}, after {after:?}"
+    );
+
+    // Expected rows come from the generated ids, never from the table.
+    expected.sort_unstable();
+    assert_eq!(
+        scan_sorted_ids(&table.provider).await,
+        expected,
+        "every row once"
+    );
+}
+
 #[tokio::test]
 async fn a_keyed_table_that_must_rewrite_whole_counts_only_the_files_that_can_merge() {
     let table = keyed_table(
@@ -473,12 +528,12 @@ async fn a_keyed_table_that_must_rewrite_whole_counts_only_the_files_that_can_me
     datafusion::physical_plan::collect(delete, ctx.task_ctx())
         .await
         .expect("run the delete");
-    // As after a subset pass that lost to a delete landing during its encode:
-    // while a deletion vector is pending, every small-file pass rewrites the
-    // table whole ([`CayenneTableProvider::subset_rewrite_closed_by_position_deletes`]).
+    // While the deletion vector is pending, every small-file pass rewrites the table
+    // whole, as on a table whose position deletes close the subset rewrite
+    // ([`CayenneTableProvider::subset_rewrite_closed_by_position_deletes`]).
     table
         .provider
-        .subset_rewrite_lost_to_delete
+        .test_subset_rewrite_closed
         .store(true, Ordering::Release);
     let qualify = files_that_qualify(&table.provider);
     let keys = usize::try_from(KEYS).expect("key count");
@@ -488,14 +543,14 @@ async fn a_keyed_table_that_must_rewrite_whole_counts_only_the_files_that_can_me
             before.len(),
             keys >= qualify,
             table.provider.has_rows_hidden_from_file_statistics(),
-            table.provider.small_file_pass_rewrites_whole_snapshot(),
+            table.provider.subset_rewrite_closed_by_position_deletes(),
         ),
         (keys, true, true, true),
         "premise: one file per key, enough to qualify a pass, and a delete scoped to a file, which only the full rewrite folds"
     );
 
     // One key gains a second file: two files can merge, fewer than qualify a pass.
-    let second = more_of(0..1, 50);
+    let second = more_of(0..1, ROWS_PER_KEY);
     table.insert_and_settle(&second).await;
     let after_one = table.files().await;
     assert!(
@@ -506,7 +561,7 @@ async fn a_keyed_table_that_must_rewrite_whole_counts_only_the_files_that_can_me
     // Enough keys gain a second file that the files that can merge qualify a
     // pass: the full rewrite runs and merges them.
     let gaining = i64::try_from(qualify / 2).expect("qualifying files");
-    let third = more_of(1..gaining, 50);
+    let third = more_of(1..gaining, ROWS_PER_KEY);
     table.insert_and_settle(&third).await;
     let after = table.files().await;
     assert_eq!(
@@ -530,7 +585,7 @@ async fn a_keyed_table_that_must_rewrite_whole_counts_only_the_files_that_can_me
 }
 
 /// A keyed table with no primary key holds position deletes the subset rewrite
-/// can retire: the pass merges the files of the key that holds two, takes in
+/// can retire: the pass merges the files of the keys that hold two, takes in
 /// the file a deletion vector names though its key holds one file, drops the
 /// deleted row from it, and retires the vector with its commit. Every other
 /// key's file stays where it was, and a reopen reads the same rows with no
@@ -571,15 +626,18 @@ async fn a_keyed_table_without_a_primary_key_retires_a_position_delete_with_its_
         (
             before.len(),
             vectors,
-            table.provider.small_file_pass_rewrites_whole_snapshot()
+            GAINING.contains(&deleted),
+            table.provider.subset_rewrite_closed_by_position_deletes()
+                || table.provider.subset_rewrite_breaks_the_table_order(),
         ),
-        (keys, 1, false),
-        "premise: one file per key, one deletion vector, and nothing that forces the full rewrite"
+        (keys, 1, false, false),
+        "premise: one file per key, one deletion vector on a key that gains no file, and nothing that forces the full rewrite"
     );
 
-    // Key 0 gains a second file.
-    let second = more_of(0..1, 50);
+    // Some keys gain a second file.
+    let second = more_of(GAINING, ROWS_PER_KEY);
     table.insert_and_settle(&second).await;
+    let gaining = usize::try_from(GAINING.end - GAINING.start).expect("gaining keys");
     let after = table.files().await;
     let kept = before.iter().filter(|name| after.contains(name)).count();
     let written = after.iter().filter(|name| !before.contains(name)).count();
@@ -590,8 +648,13 @@ async fn a_keyed_table_without_a_primary_key_retires_a_position_delete_with_its_
             kept,
             written,
         ),
-        (LastSmallFileCompactPath::Subset, keys, keys - 2, 2),
-        "the pass merged key 0's two files, re-encoded key 5's file and left every other file: before {before:?}, after {after:?}"
+        (
+            LastSmallFileCompactPath::Subset,
+            keys,
+            keys - gaining - 1,
+            gaining + 1
+        ),
+        "the pass merged the gaining keys' files, re-encoded key 5's file and left every other file: before {before:?}, after {after:?}"
     );
     assert!(
         table
@@ -718,5 +781,136 @@ async fn a_sorted_keyed_table_rewritten_whole_orders_a_keys_nulls_after_every_va
         values,
         vec![Some(1), Some(2), Some(3), None],
         "ORDER BY v with files grouped by statistics: {group_files_by_statistics}"
+    );
+}
+
+/// A table whose partitioned writes hold below one key's rows of one run for
+/// the keys that find no open file, seeded with as many protected runs as fill
+/// a merge tier, each writing every key and starting at a different one, so
+/// the runs list their files, and a parallel read meets their keys, in
+/// different orders. Returns the table and every id it holds.
+async fn table_of_interleaved_runs(name: &str) -> (Table, Vec<i64>) {
+    let table = keyed_table(name, Layout::Unordered, Rows::PrimaryKey).await;
+    // A key that finds no open file is written out the next time any row
+    // arrives for another key.
+    table
+        .provider
+        .test_max_buffered_partition_bytes
+        .store(4 * 1024, Ordering::Relaxed);
+    let runs = table
+        .provider
+        .context
+        .compaction_trigger_protected_snapshots()
+        .max(2);
+    let mut expected = Vec::new();
+    for run in 0..runs {
+        let run_i64 = i64::try_from(run).expect("run index");
+        let shift = run_i64 * KEYS / i64::try_from(runs).expect("run count");
+        let ids: Vec<i64> = (0..KEYS)
+            .map(|slot| (slot + shift) % KEYS)
+            .flat_map(|key| {
+                (0..ROWS_PER_KEY).map(move |i| 20_000_000 * (run_i64 + 1) + i * KEYS + key)
+            })
+            .collect();
+        expected.extend_from_slice(&ids);
+        let sequence = table
+            .provider
+            .reserve_sequences_local(1)
+            .await
+            .expect("a sequence for the run");
+        table
+            .provider
+            .seed_protected_snapshot_at_sequence(single_batch_stream(rows(&ids)), sequence, 1, None)
+            .await
+            .expect("seed a protected run");
+    }
+    assert_eq!(
+        protected_runs(&table.provider).len(),
+        runs,
+        "premise: one protected run per seed"
+    );
+    expected.sort_unstable();
+    (table, expected)
+}
+
+fn protected_runs(provider: &CayenneTableProvider) -> Vec<String> {
+    provider
+        .protected_snapshots
+        .load()
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// Asserts the protected run `run` holds one file per key.
+async fn assert_one_file_per_key(provider: &CayenneTableProvider, run: &str) {
+    let files = provider
+        .list_snapshot_files_with_sizes(run)
+        .await
+        .expect("list the rewritten run");
+    assert_eq!(
+        files.len(),
+        usize::try_from(KEYS).expect("key count"),
+        "one file per key, each below the target size"
+    );
+}
+
+/// A merge of protected runs that together hold more keys than its write keeps
+/// files open writes each key once. Read in parallel, the runs interleave every
+/// key they hold, and once the rows held for keys with no open file pass the
+/// write's bound, each key would land as a file per visit: the merge would
+/// leave more files than it read, the fan-out it exists to collapse.
+#[tokio::test]
+async fn a_protected_merge_across_more_keys_than_open_files_writes_each_key_once() {
+    let (table, expected) = table_of_interleaved_runs("protected_merge_key_groups").await;
+    assert!(
+        table
+            .provider
+            .compact_protected_snapshots_subset(usize::MAX)
+            .await
+            .expect("the merge runs"),
+        "premise: the runs fill a tier, so the merge commits"
+    );
+    let merged = protected_runs(&table.provider);
+    assert_eq!(
+        merged.len(),
+        1,
+        "the merge folded every run into one: {merged:?}"
+    );
+    assert_one_file_per_key(&table.provider, &merged[0]).await;
+    assert_eq!(
+        scan_sorted_ids(&table.provider).await,
+        expected,
+        "every row once"
+    );
+}
+
+/// A seq-prefix bake that re-encodes runs holding more keys than its write
+/// keeps files open writes each key once, as the merge does.
+#[tokio::test]
+async fn a_bake_across_more_keys_than_open_files_writes_each_key_once() {
+    let (table, expected) = table_of_interleaved_runs("bake_key_groups").await;
+    // Re-encode every file, as a bake of a table in the object-native location
+    // always does.
+    table.provider.test_bake_files.lock().rewrite_all = true;
+    let before = protected_runs(&table.provider);
+    assert!(
+        table
+            .provider
+            .bake_seq_prefix_protected_snapshots()
+            .await
+            .expect("the bake runs"),
+        "premise: the older runs form a prefix the bake commits"
+    );
+    let baked: Vec<String> = protected_runs(&table.provider)
+        .into_iter()
+        .filter(|run| !before.contains(run))
+        .collect();
+    assert_eq!(baked.len(), 1, "the bake wrote one run: {baked:?}");
+    assert_one_file_per_key(&table.provider, &baked[0]).await;
+    assert_eq!(
+        scan_sorted_ids(&table.provider).await,
+        expected,
+        "every row once"
     );
 }

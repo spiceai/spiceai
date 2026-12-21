@@ -1164,8 +1164,7 @@ fn cert_fingerprint_short(ck: &CertifiedKey) -> String {
     let leaf = ck
         .cert
         .first()
-        .map(|c| Sha256::digest(c.as_ref()).to_vec())
-        .unwrap_or_default();
+        .map_or_default(|c| Sha256::digest(c.as_ref()).to_vec());
     let mut s = String::with_capacity(16);
     for b in leaf.iter().take(8) {
         let _ = write!(s, "{b:02x}");

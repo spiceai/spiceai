@@ -64,6 +64,24 @@ const MAX_GRPC_MSG_BYTES: usize = 32 * 1024 * 1024;
 const INGEST_TENANT_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
 const QUERY_TENANT_SALT: u64 = 0xbf58_476d_1ce4_e5b9;
 const FRESHNESS_TENANT_SALT: u64 = 0x94d0_49bb_1331_11eb;
+const SEARCH_PROBE_TENANT_SALT: u64 = 0xd6e8_feb8_6659_fd93;
+
+/// Query families, in the order metrics and summaries list them. `search` runs only with
+/// `--search-table`.
+const QUERY_FAMILIES: [&str; 4] = ["count", "groupby", "fetch", "search"];
+
+/// How long a search probe waits between asking an endpoint whether it finds the probe: the
+/// first wait, and the longest, which the wait grows to by half each time. Growing keeps a table
+/// that never finds probes from flooding the server while about `timeout / interval` probes
+/// wait at once.
+const SEARCH_PROBE_POLL: Duration = Duration::from_millis(250);
+const SEARCH_PROBE_POLL_MAX: Duration = Duration::from_secs(1);
+
+/// Timeout of a search probe's OTLP write.
+const SEARCH_PROBE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Timeout of one search probe query.
+const SEARCH_PROBE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum TenantDistribution {
@@ -310,6 +328,27 @@ pub struct ScenarioArgs {
     /// Maximum wait for a freshness probe record to become queryable in seconds.
     #[arg(long, default_value_t = 30)]
     pub freshness_timeout_seconds: u64,
+
+    /// Table that `text_search` searches, such as `otel_logs` or a copy of it with a full-text
+    /// index on `body`. When set, the query mix adds full-text searches of it, and search probes
+    /// measure how long a new row takes to be found on each `--search-http-endpoint`. Empty
+    /// runs neither.
+    #[arg(long, env = "SCENARIO_SEARCH_TABLE", default_value = "")]
+    pub search_table: String,
+
+    /// Spice HTTP endpoints the search probes poll, comma-separated, such as the per-pod DNS
+    /// names of a headless Service. Defaults to `--http-endpoint`.
+    #[arg(long, env = "SCENARIO_SEARCH_HTTP_ENDPOINT", value_delimiter = ',')]
+    pub search_http_endpoint: Vec<String>,
+
+    /// Interval between search probes in seconds (`0` disables them). Probes overlap: each
+    /// starts on schedule whatever the earlier ones are waiting for.
+    #[arg(long, default_value_t = 3)]
+    pub search_probe_interval_seconds: u64,
+
+    /// How long a search probe waits, from its acknowledgement, for each endpoint to find it.
+    #[arg(long, default_value_t = 60)]
+    pub search_probe_timeout_seconds: u64,
 
     /// Ramp and soak SLA ceiling for ingest error ratio.
     #[arg(long, default_value_t = 0.005)]
@@ -595,6 +634,19 @@ struct Headline {
     soak_breach_reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     row_check: Option<RowCheck>,
+    /// `--search-table`; empty when the run did not search.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    search_table: String,
+    /// The soak's search probes on each `--search-http-endpoint`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    search_probes: Vec<SearchProbeSummary>,
+    /// Search probes in the soak whose write failed, so no endpoint was polled for them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search_probe_write_errors: Option<u64>,
+    /// Scheduled soak search probes not started because their timeout would end after the soak:
+    /// the soak's last `--search-probe-timeout-seconds` plus the write timeout go unsampled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search_probes_not_started: Option<u64>,
     ramp_ceiling_reached: bool,
     ramp_steps: Vec<RampStepResult>,
     ingest_error_kinds: BTreeMap<String, ErrorKindSummary>,
@@ -614,6 +666,29 @@ struct EndpointSummary {
     raw_bytes: u64,
     ingest_requests: u64,
     ingest_errors: u64,
+}
+
+/// The soak's search probes on one endpoint. `search_*` times run from a probe's
+/// acknowledgement until `text_search` found it on this endpoint, `sql_*` times until SQL saw the
+/// row there; percentiles cover the probes found, `probes` of them in all.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct SearchProbeSummary {
+    endpoint: String,
+    probes: u64,
+    found: u64,
+    missed: u64,
+    sql_missed: u64,
+    /// Probe queries that failed or timed out, by query.
+    sql_query_errors: u64,
+    search_query_errors: u64,
+    /// Milliseconds from the write's acknowledgement, counting each missed probe as slower than
+    /// every find: `None` when the percentile falls among the misses (beyond the timeout), and
+    /// the maximum is `None` once any probe missed.
+    search_p99_ms: Option<f64>,
+    search_p999_ms: Option<f64>,
+    search_max_ms: Option<f64>,
+    sql_p99_ms: Option<f64>,
+    sql_max_ms: Option<f64>,
 }
 
 /// `--verify-rows` result: `otel_logs` rows against the rows the run's Exports carried,
@@ -730,6 +805,7 @@ struct ScenarioCorpusRing {
 pub async fn run_scenario(args: &ScenarioArgs) -> Result<bool> {
     let ramp_steps_mib = parse_ramp_steps(&args.ramp_steps_mib)?;
     fixed_soak_rate(args)?;
+    validate_search_table(&args.search_table)?;
     let tenant_pool = TenantPool::from_args(args)?;
     let cfg = ScenarioConfig {
         args: args.clone(),
@@ -796,6 +872,28 @@ pub async fn run_scenario(args: &ScenarioArgs) -> Result<bool> {
         headline.cross_tenant_leaks,
         headline.soak_passed
     );
+    for p in &headline.search_probes {
+        // `None` with misses means beyond the timeout.
+        let ms = |v: Option<f64>, missed: u64| {
+            v.map_or_else(
+                || if missed > 0 { "> timeout" } else { "none" }.to_string(),
+                |v| format!("{v:.0} ms"),
+            )
+        };
+        eprintln!(
+            "SEARCH PROBES ({}): {} found of {} (missed={} sql_errors={} search_errors={}) search p99={} p99.9={} max={} | sql p99={}",
+            p.endpoint,
+            p.found,
+            p.probes,
+            p.missed,
+            p.sql_query_errors,
+            p.search_query_errors,
+            ms(p.search_p99_ms, p.missed),
+            ms(p.search_p999_ms, p.missed),
+            ms(p.search_max_ms, p.missed),
+            ms(p.sql_p99_ms, p.sql_missed)
+        );
+    }
     if headline.generator_bound {
         eprintln!("GENERATOR-BOUND: the soak rate is not a valid server result");
     }
@@ -1040,6 +1138,34 @@ impl Histogram {
         let idx = raw_idx.min(samples.len() - 1);
         Some(samples[idx])
     }
+
+    /// The nearest-rank `q` percentile of the observed values together with `censored` more that
+    /// are larger than all of them (probes that timed out): `None` when it falls among those, or
+    /// when there are no values.
+    fn percentile_censored(&self, q: f64, censored: u64) -> Option<f64> {
+        let (mut samples, observed) = {
+            let inner = lock_unpoisoned(&self.inner);
+            if inner.samples.is_empty() {
+                return None;
+            }
+            (inner.samples.clone(), inner.seen)
+        };
+        samples.sort_by(f64::total_cmp);
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "ranks fit in u64"
+        )]
+        let rank = (q * (observed + censored) as f64).ceil().max(1.0) as u64;
+        if rank > observed {
+            return None;
+        }
+        // The kept samples are a uniform sample of the observed values; scale the rank to them.
+        let n = samples.len() as u64;
+        let idx = usize::try_from((rank * n).div_ceil(observed).max(1) - 1).ok()?;
+        samples.get(idx.min(samples.len() - 1)).copied()
+    }
 }
 
 struct QueryStat {
@@ -1123,11 +1249,11 @@ impl WindowScalarCounters {
 impl WindowCounters {
     fn new() -> Self {
         let mut per_family = BTreeMap::new();
-        for fam in ["count", "groupby", "fetch"] {
+        for fam in QUERY_FAMILIES {
             per_family.insert(fam, QueryStat::new(fam));
         }
         let mut per_query = BTreeMap::new();
-        for spec in SCENARIO_QUERY_MIX {
+        for spec in SCENARIO_QUERY_MIX.iter().chain(SEARCH_QUERY_MIX) {
             per_query.insert(spec.name, QueryStat::new(spec.family));
         }
         Self {
@@ -1324,6 +1450,12 @@ struct MetricsRegistry {
     freshness_hist_ramp: Histogram,
     freshness_hist_soak: Histogram,
     query_hists: BTreeMap<(&'static str, &'static str), Histogram>,
+    /// One per search probe endpoint; empty without `--search-table`.
+    search_probes: Vec<EndpointSearchProbe>,
+    /// Search probes whose write failed, by phase.
+    search_probe_write_errors: Mutex<PhaseCounters>,
+    /// Soak search probes not started because they could not end inside the soak.
+    search_probes_not_started: AtomicU64,
 }
 
 struct MetricsState {
@@ -1408,6 +1540,110 @@ impl EndpointIngest {
     }
 }
 
+/// Search probe results on one `--search-http-endpoint`, by phase.
+struct EndpointSearchProbe {
+    endpoint: String,
+    counts: Mutex<SearchProbeCounts>,
+    search_ramp: Histogram,
+    search_soak: Histogram,
+    sql_ramp: Histogram,
+    sql_soak: Histogram,
+}
+
+#[derive(Default, Clone, Copy)]
+struct SearchProbeCounts {
+    /// Probes this endpoint was polled for.
+    probes: PhaseCounters,
+    /// Probes `text_search` did not find within the timeout.
+    missed: PhaseCounters,
+    /// Probes SQL did not see within the timeout.
+    sql_missed: PhaseCounters,
+    /// Probe SQL queries that failed or timed out.
+    sql_errors: PhaseCounters,
+    /// Probe `text_search` queries that failed or timed out.
+    search_errors: PhaseCounters,
+}
+
+impl EndpointSearchProbe {
+    fn new(endpoint: String) -> Self {
+        Self {
+            endpoint,
+            counts: Mutex::new(SearchProbeCounts::default()),
+            search_ramp: Histogram::new(50_000),
+            search_soak: Histogram::new(50_000),
+            sql_ramp: Histogram::new(50_000),
+            sql_soak: Histogram::new(50_000),
+        }
+    }
+
+    fn record(&self, phase: &str, outcome: &SearchProbeOutcome) {
+        {
+            let mut c = lock_unpoisoned(&self.counts);
+            c.probes.add(phase, 1);
+            c.sql_errors.add(phase, outcome.sql_errors);
+            c.search_errors.add(phase, outcome.search_errors);
+            if outcome.search_ms.is_none() {
+                c.missed.add(phase, 1);
+            }
+            if outcome.sql_ms.is_none() {
+                c.sql_missed.add(phase, 1);
+            }
+        }
+        let (search, sql) = if phase == "soak" {
+            (&self.search_soak, &self.sql_soak)
+        } else {
+            (&self.search_ramp, &self.sql_ramp)
+        };
+        if let Some(ms) = outcome.search_ms {
+            search.observe(ms);
+        }
+        if let Some(ms) = outcome.sql_ms {
+            sql.observe(ms);
+        }
+    }
+
+    fn counts(&self) -> SearchProbeCounts {
+        *lock_unpoisoned(&self.counts)
+    }
+
+    fn attrs(&self) -> Vec<KeyValue> {
+        vec![kv_str("endpoint", &self.endpoint)]
+    }
+
+    /// The soak's results.
+    fn soak_summary(&self) -> SearchProbeSummary {
+        let c = self.counts();
+        let found = c.probes.soak.saturating_sub(c.missed.soak);
+        SearchProbeSummary {
+            endpoint: self.endpoint.clone(),
+            probes: c.probes.soak,
+            found,
+            missed: c.missed.soak,
+            sql_missed: c.sql_missed.soak,
+            sql_query_errors: c.sql_errors.soak,
+            search_query_errors: c.search_errors.soak,
+            // A missed probe took longer than the timeout, so a percentile that falls among the
+            // misses, and the maximum once any probe missed, are unknown: `None`.
+            search_p99_ms: self
+                .search_soak
+                .percentile_censored(0.99, c.missed.soak)
+                .map(round2),
+            search_p999_ms: self
+                .search_soak
+                .percentile_censored(0.999, c.missed.soak)
+                .map(round2),
+            search_max_ms: (found > 0 && c.missed.soak == 0)
+                .then(|| round2(self.search_soak.snapshot().max)),
+            sql_p99_ms: self
+                .sql_soak
+                .percentile_censored(0.99, c.sql_missed.soak)
+                .map(round2),
+            sql_max_ms: (c.probes.soak > c.sql_missed.soak && c.sql_missed.soak == 0)
+                .then(|| round2(self.sql_soak.snapshot().max)),
+        }
+    }
+}
+
 impl MetricsRegistry {
     fn new(
         resource_attrs: BTreeMap<String, String>,
@@ -1415,11 +1651,12 @@ impl MetricsRegistry {
         unit_cores: f64,
         multi_tenant: bool,
         endpoints: &[String],
+        search_endpoints: &[String],
     ) -> Self {
         let mut query_hists = BTreeMap::new();
         for phase in ["ramp", "soak"] {
             let cap = if phase == "soak" { 100_000 } else { 50_000 };
-            for fam in ["count", "groupby", "fetch"] {
+            for fam in QUERY_FAMILIES {
                 query_hists.insert((phase, fam), Histogram::new(cap));
             }
         }
@@ -1455,6 +1692,31 @@ impl MetricsRegistry {
             freshness_hist_ramp: Histogram::new(50_000),
             freshness_hist_soak: Histogram::new(50_000),
             query_hists,
+            search_probes: search_endpoints
+                .iter()
+                .map(|ep| EndpointSearchProbe::new(ep.clone()))
+                .collect(),
+            search_probe_write_errors: Mutex::new(PhaseCounters::default()),
+            search_probes_not_started: AtomicU64::new(0),
+        }
+    }
+
+    /// Records how one search probe ended.
+    fn record_search_probe(&self, phase: &str, result: &SearchProbeResult) {
+        match result {
+            SearchProbeResult::Measured(outcomes) => {
+                for (ep, outcome) in self.search_probes.iter().zip(outcomes) {
+                    ep.record(phase, outcome);
+                }
+            }
+            SearchProbeResult::WriteFailed => {
+                lock_unpoisoned(&self.search_probe_write_errors).add(phase, 1);
+            }
+            SearchProbeResult::NotStarted => {
+                self.search_probes_not_started
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            SearchProbeResult::Cancelled => {}
         }
     }
 
@@ -1720,6 +1982,82 @@ impl MetricsRegistry {
             ),
         ];
 
+        if !self.search_probes.is_empty() {
+            let counts: Vec<(Vec<KeyValue>, SearchProbeCounts)> = self
+                .search_probes
+                .iter()
+                .map(|ep| (ep.attrs(), ep.counts()))
+                .collect();
+            let series =
+                |pick: fn(&SearchProbeCounts) -> PhaseCounters| -> Vec<(Vec<KeyValue>, PhaseCounters)> {
+                    counts
+                        .iter()
+                        .map(|(attrs, c)| (attrs.clone(), pick(c)))
+                        .collect()
+                };
+            let hists = |pick: fn(&EndpointSearchProbe) -> [&Histogram; 2]| {
+                self.search_probes
+                    .iter()
+                    .map(|ep| {
+                        let [ramp, soak] = pick(ep);
+                        (
+                            ep.attrs(),
+                            [("ramp", ramp.snapshot()), ("soak", soak.snapshot())],
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            metrics.extend([
+                sum_phase_series_metric(
+                    "log_ingest_query_search_probes_total",
+                    &series(|c| c.probes),
+                    self.start_time_ns,
+                    now_ns,
+                ),
+                sum_phase_series_metric(
+                    "log_ingest_query_search_probe_misses_total",
+                    &series(|c| c.missed),
+                    self.start_time_ns,
+                    now_ns,
+                ),
+                sum_phase_series_metric(
+                    "log_ingest_query_search_probe_query_errors_total",
+                    &counts
+                        .iter()
+                        .flat_map(|(attrs, c)| {
+                            [("sql", c.sql_errors), ("text_search", c.search_errors)]
+                                .into_iter()
+                                .map(move |(query, n)| {
+                                    let mut attrs = attrs.clone();
+                                    attrs.push(kv_str("query", query));
+                                    (attrs, n)
+                                })
+                        })
+                        .collect::<Vec<_>>(),
+                    self.start_time_ns,
+                    now_ns,
+                ),
+                sum_phase_metric(
+                    "log_ingest_query_search_probe_write_errors_total",
+                    *lock_unpoisoned(&self.search_probe_write_errors),
+                    self.start_time_ns,
+                    now_ns,
+                ),
+                hist_phase_series_metric(
+                    "log_ingest_query_search_freshness_ms",
+                    &hists(|ep| [&ep.search_ramp, &ep.search_soak]),
+                    self.start_time_ns,
+                    now_ns,
+                ),
+                hist_phase_series_metric(
+                    "log_ingest_query_search_probe_sql_visible_ms",
+                    &hists(|ep| [&ep.sql_ramp, &ep.sql_soak]),
+                    self.start_time_ns,
+                    now_ns,
+                ),
+            ]);
+        }
+
         if self.multi_tenant {
             metrics.push(sum_phase_metric(
                 "log_ingest_query_cross_tenant_leaks_total",
@@ -1915,7 +2253,7 @@ fn hist_query_metric(
 ) -> Metric {
     let mut data_points = Vec::with_capacity(6);
     for phase in ["ramp", "soak"] {
-        for fam in ["count", "groupby", "fetch"] {
+        for fam in QUERY_FAMILIES {
             if let Some(h) = by_phase_fam.get(&(phase, fam)) {
                 let snap = h.snapshot();
                 data_points.push(HistogramDataPoint {
@@ -1946,7 +2284,8 @@ struct QuerySpec {
     name: &'static str,
     family: &'static str,
     weight: usize,
-    build: fn(u64, &ScenarioCorpusRing, Option<TenantScope<'_>>) -> String,
+    /// `(seq, vocabulary, tenant, --search-table)` to the query's SQL.
+    build: fn(u64, &ScenarioCorpusRing, Option<TenantScope<'_>>, &str) -> String,
 }
 
 fn tenant_where_prefix(scope: Option<TenantScope<'_>>) -> String {
@@ -1968,8 +2307,9 @@ fn build_scenario_sql(
     seq: u64,
     ring: &ScenarioCorpusRing,
     scope: Option<TenantScope<'_>>,
+    search_table: &str,
 ) -> Result<String> {
-    let sql = (spec.build)(seq, ring, scope);
+    let sql = (spec.build)(seq, ring, scope, search_table);
     if let Some(s) = scope {
         let required = format!("WHERE {} = '{}'", s.column, sql_str_lit(s.tenant));
         if !sql.contains(&required) {
@@ -1988,7 +2328,7 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "count_term_hi",
         family: "count",
         weight: 10,
-        build: |seq, v, scope| {
+        build: |seq, v, scope, _| {
             let tp = tenant_where_prefix(scope);
             let t = sql_like_lit(pick(&v.high_terms, seq));
             format!(
@@ -2000,7 +2340,7 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "count_term_lo",
         family: "count",
         weight: 10,
-        build: |seq, v, scope| {
+        build: |seq, v, scope, _| {
             let tp = tenant_where_prefix(scope);
             let t = sql_like_lit(pick(&v.low_terms, seq));
             format!(
@@ -2012,7 +2352,7 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "count_and_2",
         family: "count",
         weight: 10,
-        build: |seq, v, scope| {
+        build: |seq, v, scope, _| {
             let tp = tenant_where_prefix(scope);
             let t1 = sql_like_lit(pick(&v.high_terms, seq));
             let t2 = sql_like_lit(pick(&v.low_terms, seq + 1));
@@ -2025,7 +2365,7 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "count_or_2",
         family: "count",
         weight: 8,
-        build: |seq, v, scope| {
+        build: |seq, v, scope, _| {
             let tp = tenant_where_prefix(scope);
             let t1 = sql_like_lit(pick(&v.low_terms, seq));
             let t2 = sql_like_lit(pick(&v.low_terms, seq + 1));
@@ -2038,7 +2378,7 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "count_window_15m",
         family: "count",
         weight: 6,
-        build: |_, _, scope| {
+        build: |_, _, scope, _| {
             let tp = tenant_where_prefix(scope);
             format!(
                 "SELECT count(*) AS cnt FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '15 minutes' AND severity_text IN ('ERROR', 'WARN')"
@@ -2049,7 +2389,7 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "count_service_term",
         family: "count",
         weight: 6,
-        build: |seq, v, scope| {
+        build: |seq, v, scope, _| {
             let tp = tenant_where_prefix(scope);
             let svc = sql_str_lit(pick(&v.services, seq));
             let t = sql_like_lit(pick(&v.high_terms, seq));
@@ -2063,7 +2403,7 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "groupby_severity",
         family: "groupby",
         weight: 9,
-        build: |_, _, scope| {
+        build: |_, _, scope, _| {
             let tp = tenant_where_prefix(scope);
             format!(
                 "SELECT severity_text, count(*) AS cnt FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '1 hour' GROUP BY severity_text ORDER BY cnt DESC"
@@ -2074,7 +2414,7 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "groupby_top20_service",
         family: "groupby",
         weight: 9,
-        build: |_, _, scope| {
+        build: |_, _, scope, _| {
             let tp = tenant_where_prefix(scope);
             format!(
                 "SELECT service_name, count(*) AS cnt FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '1 hour' GROUP BY service_name ORDER BY cnt DESC LIMIT 20"
@@ -2085,7 +2425,7 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "groupby_minute_hist",
         family: "groupby",
         weight: 7,
-        build: |seq, v, scope| {
+        build: |seq, v, scope, _| {
             let tp = tenant_where_prefix(scope);
             let t = sql_like_lit(pick(&v.high_terms, seq));
             format!(
@@ -2098,7 +2438,7 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "fetch_recent_top100",
         family: "fetch",
         weight: 9,
-        build: |_, _, scope| {
+        build: |_, _, scope, _| {
             let cols = fetch_select_cols(scope);
             let tp = tenant_where_prefix(scope);
             format!(
@@ -2110,7 +2450,7 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "fetch_error_top100",
         family: "fetch",
         weight: 8,
-        build: |_, _, scope| {
+        build: |_, _, scope, _| {
             let cols = fetch_select_cols(scope);
             let tp = tenant_where_prefix(scope);
             format!(
@@ -2122,7 +2462,7 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         name: "fetch_service_top100",
         family: "fetch",
         weight: 8,
-        build: |seq, v, scope| {
+        build: |seq, v, scope, _| {
             let cols = fetch_select_cols(scope);
             let tp = tenant_where_prefix(scope);
             let svc = sql_str_lit(pick(&v.services, seq));
@@ -2132,6 +2472,62 @@ const SCENARIO_QUERY_MIX: &[QuerySpec] = &[
         },
     },
 ];
+
+/// Full-text searches of `--search-table` that join the mix when it is set, a quarter of it.
+/// Like log fetches, they return the matching rows, so a multi-tenant run checks each row's
+/// tenant.
+const SEARCH_QUERY_MIX: &[QuerySpec] = &[
+    QuerySpec {
+        name: "search_term_hi",
+        family: "search",
+        weight: 12,
+        build: |seq, v, scope, table| {
+            let cols = fetch_select_cols(scope);
+            let tp = tenant_where_prefix(scope);
+            let t = sql_str_lit(pick(&v.high_terms, seq));
+            format!(
+                "SELECT {cols} FROM text_search({table}, '{t}', limit => 100) WHERE {tp}timestamp >= now() - INTERVAL '1 hour'"
+            )
+        },
+    },
+    QuerySpec {
+        name: "search_term_lo",
+        family: "search",
+        weight: 12,
+        build: |seq, v, scope, table| {
+            let cols = fetch_select_cols(scope);
+            let tp = tenant_where_prefix(scope);
+            let t = sql_str_lit(pick(&v.low_terms, seq));
+            format!(
+                "SELECT {cols} FROM text_search({table}, '{t}', limit => 100) WHERE {tp}timestamp >= now() - INTERVAL '1 hour'"
+            )
+        },
+    },
+    QuerySpec {
+        name: "search_service_term",
+        family: "search",
+        weight: 9,
+        build: |seq, v, scope, table| {
+            let cols = fetch_select_cols(scope);
+            let tp = tenant_where_prefix(scope);
+            let svc = sql_str_lit(pick(&v.services, seq));
+            let t = sql_str_lit(pick(&v.high_terms, seq));
+            format!(
+                "SELECT {cols} FROM text_search({table}, '{t}', limit => 100) WHERE {tp}timestamp >= now() - INTERVAL '1 hour' AND service_name = '{svc}'"
+            )
+        },
+    },
+];
+
+/// The queries a run sends: the log-analytics mix, plus the full-text searches with
+/// `--search-table`.
+fn query_mix(args: &ScenarioArgs) -> Vec<QuerySpec> {
+    let mut mix = SCENARIO_QUERY_MIX.to_vec();
+    if !args.search_table.is_empty() {
+        mix.extend_from_slice(SEARCH_QUERY_MIX);
+    }
+    mix
+}
 
 struct WeightedPicker {
     slots: Vec<QuerySpec>,
@@ -2523,12 +2919,18 @@ async fn run_benchmark(
     res_attrs.insert("trigger".to_string(), cfg.args.trigger.clone());
     res_attrs.insert("units".to_string(), format_units(cfg.args.units));
 
+    let search_probe_endpoints = if search_probes_enabled(&cfg.args) {
+        search_endpoints(&cfg.args)
+    } else {
+        Vec::new()
+    };
     let metrics = Arc::new(MetricsRegistry::new(
         res_attrs,
         cfg.args.units,
         cfg.args.unit_cores,
         cfg.tenant_pool.is_some(),
         &endpoints,
+        &search_probe_endpoints,
     ));
 
     let run_start = Instant::now();
@@ -2619,9 +3021,11 @@ async fn run_benchmark(
         let logged_query_err = Arc::clone(&logged_query_err);
         let logged_tenant_leak = Arc::clone(&logged_tenant_leak);
         let tenant_pool = tenant_pool.clone();
+        let search_table = cfg.args.search_table.clone();
+        let mix = query_mix(&cfg.args);
 
         worker_tasks.spawn(async move {
-            let picker = Arc::new(WeightedPicker::new(SCENARIO_QUERY_MIX));
+            let picker = Arc::new(WeightedPicker::new(&mix));
             let sem = Arc::new(Semaphore::new(max_in_flight));
             let interval = Duration::from_secs_f64((1.0 / query_qps).max(0.001));
             let mut ticker = tokio::time::interval(interval);
@@ -2643,7 +3047,7 @@ async fn run_benchmark(
                             let scope = chosen_tenant
                                 .as_ref()
                                 .map(|(col, tenant)| TenantScope { column: col.as_str(), tenant: tenant.as_str() });
-                            let sql = match build_scenario_sql(&spec, seq, &ring, scope) {
+                            let sql = match build_scenario_sql(&spec, seq, &ring, scope, &search_table) {
                                 Ok(s) => s,
                                 Err(err) => {
                                     let err = ScenarioError::other("query build", err.to_string());
@@ -2676,7 +3080,7 @@ async fn run_benchmark(
                             let logged_tenant_leak = Arc::clone(&logged_tenant_leak);
                             in_flight.spawn(async move {
                                 let _permit = permit;
-                                let verify_rows = (spec.family == "fetch").then(|| {
+                                let verify_rows = matches!(spec.family, "fetch" | "search").then(|| {
                                     chosen_tenant.as_ref().map(|(col, tenant)| TenantScope {
                                         column: col.as_str(),
                                         tenant: tenant.as_str(),
@@ -2778,6 +3182,83 @@ async fn run_benchmark(
                 }
                 tick = next_tick;
             }
+        });
+    }
+
+    // 3b. Search probes (write a row with a unique token, poll each search endpoint until SQL
+    // sees it and `text_search` finds it). One starts every interval whatever the earlier ones
+    // wait for, so a slow index does not thin out the samples. A probe counts in the phase it
+    // starts in, and a soak probe starts only when its deadline falls inside the soak, so every
+    // soak probe runs to its end under soak load; only SIGTERM/SIGINT drops a started probe.
+    let search_probe_soak_end: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    if !search_probe_endpoints.is_empty() {
+        let soak_end = Arc::clone(&search_probe_soak_end);
+        let ch = channels[0][0].clone();
+        let sql_client = sql_client.clone();
+        let cfg_clone = Arc::new(cfg.clone());
+        let work_cancel = Arc::clone(&work_cancel);
+        let run_cancel = Arc::clone(&cancel);
+        let metrics = Arc::clone(&metrics);
+        let auth_header = auth_header.clone();
+        let row_ledger = row_ledger.clone();
+        let run_salt = now_unix_nanos();
+
+        worker_tasks.spawn(async move {
+            let interval = Duration::from_secs(cfg_clone.args.search_probe_interval_seconds);
+            let schedule_start = Instant::now();
+            let mut probes = JoinSet::new();
+            for seq in 1u64.. {
+                let due = schedule_start
+                    + interval.saturating_mul(u32::try_from(seq).unwrap_or(u32::MAX));
+                if !work_cancel
+                    .sleep(due.saturating_duration_since(Instant::now()))
+                    .await
+                {
+                    break;
+                }
+                while probes.try_join_next().is_some() {}
+                let phase = metrics.phase();
+                let timeout =
+                    Duration::from_secs(cfg_clone.args.search_probe_timeout_seconds.max(1));
+                // A soak probe's timeout must end inside the soak; it is checked again once the
+                // write is acknowledged, which the timeout runs from.
+                // A soak without a known end admits nothing.
+                let end_by = (phase == "soak")
+                    .then(|| (*lock_unpoisoned(&soak_end)).unwrap_or_else(Instant::now));
+                if end_by.is_some_and(|end| Instant::now() + timeout > end) {
+                    metrics
+                        .search_probes_not_started
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let ch = ch.clone();
+                let sql_client = sql_client.clone();
+                let cfg = Arc::clone(&cfg_clone);
+                let run_cancel = Arc::clone(&run_cancel);
+                let metrics = Arc::clone(&metrics);
+                let auth_header = auth_header.clone();
+                let row_ledger = row_ledger.clone();
+                probes.spawn(async move {
+                    let mut logs_client = LogsServiceClient::new(ch)
+                        .send_compressed(CompressionEncoding::Gzip)
+                        .max_encoding_message_size(MAX_GRPC_MSG_BYTES);
+                    let result = run_search_probe(
+                        &mut logs_client,
+                        &sql_client,
+                        &cfg,
+                        auth_header.as_ref(),
+                        &run_cancel,
+                        &SearchProbeRow::new(run_salt, seq, end_by),
+                        row_ledger.as_deref(),
+                    )
+                    .await;
+                    if run_cancel.is_cancelled() {
+                        return;
+                    }
+                    metrics.record_search_probe(phase, &result);
+                });
+            }
+            while probes.join_next().await.is_some() {}
         });
     }
 
@@ -2936,6 +3417,10 @@ async fn run_benchmark(
     // in ramp).
     let mut soak_cpu_start = None;
     if !cancelled {
+        // Set before the phase, so a probe that sees the soak also sees its end. The soak starts
+        // just after this, so this end is never later than the soak's own.
+        *lock_unpoisoned(&search_probe_soak_end) =
+            Some(Instant::now() + Duration::from_secs(cfg.args.soak_seconds));
         metrics.set_phase("soak");
         let soak_rate = fixed_soak.unwrap_or(last_passing_rate);
         pool.grow_to(workers_for_rate(soak_rate), &mut worker_tasks);
@@ -3026,8 +3511,12 @@ async fn run_benchmark(
         eprintln!("warn: final OTLP metrics push failed: {err}");
     }
 
+    let searched = !cfg.args.search_table.is_empty();
     let mut families = BTreeMap::new();
     for (&name, st) in &soak_win.per_family {
+        if name == "search" && !searched {
+            continue;
+        }
         let snap = st.hist.snapshot();
         let c = lock_unpoisoned(&st.inner);
         families.insert(
@@ -3044,6 +3533,9 @@ async fn run_benchmark(
 
     let mut queries = BTreeMap::new();
     for (&name, st) in &soak_win.per_query {
+        if st.family == "search" && !searched {
+            continue;
+        }
         let snap = st.hist.snapshot();
         let c = lock_unpoisoned(&st.inner);
         queries.insert(
@@ -3172,6 +3664,16 @@ async fn run_benchmark(
         soak_passed: soak_breaches.is_empty(),
         soak_breach_reason: soak_breaches.join("; "),
         row_check,
+        search_table: cfg.args.search_table.clone(),
+        search_probes: metrics
+            .search_probes
+            .iter()
+            .map(EndpointSearchProbe::soak_summary)
+            .collect(),
+        search_probe_write_errors: (!metrics.search_probes.is_empty())
+            .then(|| lock_unpoisoned(&metrics.search_probe_write_errors).soak),
+        search_probes_not_started: (!metrics.search_probes.is_empty())
+            .then(|| metrics.search_probes_not_started.load(Ordering::Relaxed)),
         ramp_ceiling_reached: any_passed,
         ramp_steps,
         ingest_error_kinds: ingest_error_kinds.snapshot(),
@@ -3819,6 +4321,13 @@ impl Timeseries {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FreshnessPoll {
+    Visible,
+    NotYet,
+    Error,
+}
+
 async fn run_freshness_probe(
     logs_client: &mut LogsServiceClient<Channel>,
     sql_client: &reqwest::Client,
@@ -3870,6 +4379,7 @@ async fn run_freshness_probe(
     if let Some(auth) = auth_header {
         req.metadata_mut().insert("authorization", auth.clone());
     }
+    let export_start = Instant::now();
     let write_res = if let Some(ledger) = rows {
         let res = logs_client.export(req).await;
         ledger.record(1, &res);
@@ -3883,36 +4393,55 @@ async fn run_freshness_probe(
             r = logs_client.export(req) => r,
         }
     };
-    if write_res.is_err() {
-        return (start.elapsed().as_secs_f64() * 1000.0, false);
-    }
-
+    let export_ms = export_start.elapsed().as_secs_f64() * 1000.0;
     let tp = tenant_where_prefix(probe_scope);
     let sql = format!(
         "SELECT count(*) AS n FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '5 minutes' AND body = '{}'",
         sql_str_lit(&marker)
     );
     let deadline = start + Duration::from_secs(cfg.args.freshness_timeout_seconds.max(1));
-    while Instant::now() < deadline {
-        let found = tokio::select! {
-            () = cancel.cancelled() => return (start.elapsed().as_secs_f64() * 1000.0, false),
-            r = check_freshness_count(sql_client, &cfg.args.http_endpoint, &cfg.read_key, &sql) => r,
-        };
-        if found {
-            return (start.elapsed().as_secs_f64() * 1000.0, true);
+    let mut polls = 0;
+    let mut sql_ms = 0.0;
+    let (result, finished) = loop {
+        let poll_start = Instant::now();
+        let left = deadline.saturating_duration_since(poll_start);
+        if write_res.is_err() || left.is_zero() {
+            break (FreshnessPoll::Error, poll_start);
         }
-        if !cancel.sleep(Duration::from_millis(150)).await {
+        polls += 1;
+        let count = tokio::select! {
+            () = cancel.cancelled() => return (start.elapsed().as_secs_f64() * 1000.0, false),
+            r = count_rows_within(sql_client, &cfg.args.http_endpoint, &cfg.read_key, &sql, left) => r,
+        };
+        let answered = Instant::now();
+        sql_ms += (answered - poll_start).as_secs_f64() * 1000.0;
+        let result = match count {
+            Ok(0) if answered < deadline => FreshnessPoll::NotYet,
+            Ok(1..) if answered <= deadline => FreshnessPoll::Visible,
+            _ => FreshnessPoll::Error,
+        };
+        if result != FreshnessPoll::NotYet {
+            break (result, answered);
+        }
+        let wait = Duration::from_millis(150).min(deadline - answered);
+        if !cancel.sleep(wait).await {
             return (start.elapsed().as_secs_f64() * 1000.0, false);
         }
+    };
+    let dur_ms = (finished - start).as_secs_f64() * 1000.0;
+    if !cancel.is_cancelled() {
+        eprintln!(
+            "[freshness] seq={seq} result={result:?} dur_ms={dur_ms:.3} export_ms={export_ms:.3} sql_ms={sql_ms:.3} polls={polls}"
+        );
     }
-    (start.elapsed().as_secs_f64() * 1000.0, false)
+    (dur_ms, result == FreshnessPoll::Visible)
 }
 
 /// `count(*)` of `otel_logs` rows that `--verify-rows` compares: rows stamped at or after the
 /// earliest timestamp this run writes, less a margin, and matching `--verify-rows-where` when
 /// set. Replayed rows are stamped from `now_secs` plus `--ingest-time-shift-hours` back to
-/// `--backfill-hours` - 1 hours before that, never before the epoch; freshness probes, when they
-/// run, carry the current time.
+/// `--backfill-hours` - 1 hours before that, never before the epoch; freshness and search
+/// probes, when they run, carry the current time.
 fn row_count_sql(args: &ScenarioArgs, now_secs: i64) -> String {
     const MARGIN_SECS: i64 = 300;
     let backfill_secs = i64::try_from(args.backfill_hours.max(1) - 1)
@@ -3921,7 +4450,7 @@ fn row_count_sql(args: &ScenarioArgs, now_secs: i64) -> String {
     let replay_earliest = now_secs
         .saturating_add(args.ingest_time_shift_hours.saturating_mul(3600))
         .saturating_sub(backfill_secs);
-    let earliest = if args.freshness_interval_seconds > 0 {
+    let earliest = if args.freshness_interval_seconds > 0 || search_probes_enabled(args) {
         replay_earliest.min(now_secs)
     } else {
         replay_earliest
@@ -3949,10 +4478,21 @@ async fn count_table_rows(
     read_key: &str,
     sql: &str,
 ) -> Result<u64> {
+    count_rows_within(client, endpoint, read_key, sql, ROW_COUNT_TIMEOUT).await
+}
+
+/// Runs a `count(*) AS n` query that must answer within `timeout`.
+async fn count_rows_within(
+    client: &reqwest::Client,
+    endpoint: &str,
+    read_key: &str,
+    sql: &str,
+    timeout: Duration,
+) -> Result<u64> {
     let url = format!("{}/v1/sql", endpoint.trim_end_matches('/'));
     let mut req = client
         .post(url)
-        .timeout(ROW_COUNT_TIMEOUT)
+        .timeout(timeout)
         .header("Content-Type", "text/plain")
         .header("Cache-Control", "no-cache")
         .body(sql.to_string());
@@ -3968,10 +4508,12 @@ async fn count_table_rows(
     let rows = resp
         .json::<Vec<serde_json::Map<String, serde_json::Value>>>()
         .await?;
-    rows.first()
-        .and_then(|row| row.get("n"))
+    let [row] = rows.as_slice() else {
+        anyhow::bail!("count(*) returned {} rows, expected one", rows.len());
+    };
+    row.get("n")
         .and_then(serde_json::Value::as_u64)
-        .context("count(*) returned no row")
+        .context("count(*) returned an invalid count")
 }
 
 /// Counts `otel_logs` after the run until it holds `before` plus every acknowledged row or
@@ -4023,42 +4565,305 @@ async fn final_row_check(
     check
 }
 
-async fn check_freshness_count(
+/// What one search probe saw on one endpoint: milliseconds from the probe's acknowledgement
+/// until the row was visible to SQL and until `text_search` found it, `None` when it was not by
+/// `--search-probe-timeout-seconds`, and the polls of each that failed or timed out.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct SearchProbeOutcome {
+    sql_ms: Option<f64>,
+    search_ms: Option<f64>,
+    sql_errors: u64,
+    search_errors: u64,
+}
+
+/// One search probe: its number in the run, the token its row carries, and for a soak probe
+/// the end of the soak, which its timeout must end by.
+struct SearchProbeRow {
+    seq: u64,
+    token: String,
+    end_by: Option<Instant>,
+}
+
+impl SearchProbeRow {
+    fn new(run_salt: u64, seq: u64, end_by: Option<Instant>) -> Self {
+        Self {
+            seq,
+            token: search_probe_token(run_salt, seq),
+            end_by,
+        }
+    }
+}
+
+/// How a search probe ended.
+#[derive(Debug, Clone, PartialEq)]
+enum SearchProbeResult {
+    /// What each `--search-http-endpoint` saw.
+    Measured(Vec<SearchProbeOutcome>),
+    /// The write failed or the server rejected the row.
+    WriteFailed,
+    /// The write was acknowledged too late for the timeout to end inside the soak, so nothing
+    /// was polled.
+    NotStarted,
+    /// SIGTERM/SIGINT stopped the run.
+    Cancelled,
+}
+
+/// A probe row's search token: lowercase letters only, so the tokenizer keeps it whole, and
+/// unique to the run (`run_salt`) and the probe (`seq`), so rows of earlier runs never match.
+fn search_probe_token(run_salt: u64, seq: u64) -> String {
+    let mut h = Sha256::new();
+    h.update(run_salt.to_le_bytes());
+    h.update(seq.to_le_bytes());
+    let digest = h.finalize();
+    let mut token = String::with_capacity(22);
+    token.push_str("zq");
+    for b in &digest[..10] {
+        token.push(char::from(b'a' + (b >> 4)));
+        token.push(char::from(b'a' + (b & 0x0f)));
+    }
+    token
+}
+
+/// The two queries a search probe polls with: the row by its `body` through SQL, and through
+/// `text_search` for its token. Both keep the probe's tenant predicate; the SQL reads only the
+/// seconds around the probe's timestamp.
+fn search_probe_sql(
+    table: &str,
+    token: &str,
+    body: &str,
+    probe_secs: i64,
+    scope: Option<TenantScope<'_>>,
+) -> (String, String) {
+    let tp = tenant_where_prefix(scope);
+    let since = chrono::DateTime::from_timestamp(probe_secs.saturating_sub(5), 0).map_or_else(
+        || "1970-01-01T00:00:00Z".to_string(),
+        |t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    );
+    let body = sql_str_lit(body);
+    (
+        format!(
+            "SELECT count(*) AS n FROM {table} WHERE {tp}timestamp >= TIMESTAMP '{since}' AND body = '{body}'"
+        ),
+        format!(
+            "SELECT count(*) AS n FROM text_search({table}, '{token}', limit => 10) WHERE {tp}body = '{body}'"
+        ),
+    )
+}
+
+/// Writes one row whose `body` carries a unique token, then polls every
+/// `--search-http-endpoint` until SQL sees the row and `text_search` finds it, or until
+/// `--search-probe-timeout-seconds` after the acknowledgement. Returns `None` when the write
+/// failed or the run stopped first.
+async fn run_search_probe(
+    logs_client: &mut LogsServiceClient<Channel>,
+    sql_client: &reqwest::Client,
+    cfg: &ScenarioConfig,
+    auth_header: Option<&MetadataValue<tonic::metadata::Ascii>>,
+    cancel: &CancelToken,
+    probe: &SearchProbeRow,
+    rows: Option<&RowLedger>,
+) -> SearchProbeResult {
+    let token = probe.token.as_str();
+    let body = format!("search-probe {token}");
+    let probe_scope = cfg
+        .tenant_pool
+        .as_ref()
+        .map(|p| p.scope(p.pick(probe.seq, SEARCH_PROBE_TENANT_SALT)));
+    let now_ns = now_unix_nanos();
+    let payload = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(Resource {
+                attributes: vec![
+                    kv_str("service.name", "log-ingest-query-search-probe"),
+                    kv_str("log.source", "search_probe"),
+                    kv_str("run_id", &cfg.args.run_id),
+                ],
+                ..Resource::default()
+            }),
+            scope_logs: vec![ScopeLogs {
+                scope: probe_scope.map(|s| InstrumentationScope {
+                    name: s.tenant.to_string(),
+                    ..InstrumentationScope::default()
+                }),
+                log_records: vec![LogRecord {
+                    time_unix_nano: now_ns,
+                    observed_time_unix_nano: now_ns,
+                    severity_text: "INFO".to_string(),
+                    severity_number: 9,
+                    body: Some(AnyValue {
+                        value: Some(any_value::Value::StringValue(body.clone())),
+                    }),
+                    ..LogRecord::default()
+                }],
+                ..ScopeLogs::default()
+            }],
+            ..ResourceLogs::default()
+        }],
+    };
+    let mut req = tonic::Request::new(payload);
+    req.set_timeout(SEARCH_PROBE_WRITE_TIMEOUT);
+    if let Some(auth) = auth_header {
+        req.metadata_mut().insert("authorization", auth.clone());
+    }
+    // The ledger must see every Export that reaches the server, so with `--verify-rows` the
+    // Export finishes even when the run stops.
+    let write_res = if let Some(ledger) = rows {
+        let res = logs_client.export(req).await;
+        ledger.record(1, &res);
+        res
+    } else {
+        tokio::select! {
+            () = cancel.cancelled() => return SearchProbeResult::Cancelled,
+            r = logs_client.export(req) => r,
+        }
+    };
+    let rejected = write_res.as_ref().is_ok_and(|resp| {
+        resp.get_ref()
+            .partial_success
+            .as_ref()
+            .is_some_and(|p| p.rejected_log_records > 0)
+    });
+    if cancel.is_cancelled() {
+        return SearchProbeResult::Cancelled;
+    }
+    if write_res.is_err() || rejected {
+        return SearchProbeResult::WriteFailed;
+    }
+    let acked = Instant::now();
+    let timeout = Duration::from_secs(cfg.args.search_probe_timeout_seconds.max(1));
+    if probe.end_by.is_some_and(|end| acked + timeout > end) {
+        return SearchProbeResult::NotStarted;
+    }
+
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "seconds since the epoch fit in i64"
+    )]
+    let probe_secs = (now_ns / 1_000_000_000) as i64;
+    let (sql, search) = search_probe_sql(
+        &cfg.args.search_table,
+        token,
+        &body,
+        probe_secs,
+        probe_scope,
+    );
+    let deadline = acked + timeout;
+    let polls = search_endpoints(&cfg.args).into_iter().map(|endpoint| {
+        let (sql, search) = (&sql, &search);
+        async move {
+            // Independent, so a slow answer to one never keeps the other from asking.
+            let poll = |query| {
+                poll_until_found(
+                    sql_client,
+                    &endpoint,
+                    &cfg.read_key,
+                    query,
+                    acked,
+                    deadline,
+                    cancel,
+                )
+            };
+            let ((sql_ms, sql_errors), (search_ms, search_errors)) =
+                tokio::join!(poll(sql), poll(search));
+            SearchProbeOutcome {
+                sql_ms,
+                search_ms,
+                sql_errors,
+                search_errors,
+            }
+        }
+    });
+    let outcomes = futures::future::join_all(polls).await;
+    if cancel.is_cancelled() {
+        SearchProbeResult::Cancelled
+    } else {
+        SearchProbeResult::Measured(outcomes)
+    }
+}
+
+/// Asks `endpoint` with the `count(*) AS n` query `sql` until it counts a row or `deadline`
+/// passes: every 250 ms at first, growing to every second. Returns the milliseconds from
+/// `acked` until it counted one, `None` when it did not by the deadline, and the queries that
+/// failed or timed out. An answer after the deadline is a miss, however it reads.
+async fn poll_until_found(
     client: &reqwest::Client,
     endpoint: &str,
     read_key: &str,
     sql: &str,
-) -> bool {
-    let url = format!("{}/v1/sql", endpoint.trim_end_matches('/'));
-    let mut req = client
-        .post(url)
-        .timeout(Duration::from_secs(5))
-        .header("Content-Type", "text/plain")
-        .header("Cache-Control", "no-cache")
-        .body(sql.to_string());
-    if !read_key.is_empty() {
-        req = req.header("X-API-Key", read_key);
+    acked: Instant,
+    deadline: Instant,
+    cancel: &CancelToken,
+) -> (Option<f64>, u64) {
+    let mut errors = 0;
+    let mut wait = SEARCH_PROBE_POLL;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return (None, errors);
+        }
+        let res = count_rows_within(
+            client,
+            endpoint,
+            read_key,
+            sql,
+            SEARCH_PROBE_QUERY_TIMEOUT.min(left),
+        )
+        .await;
+        let answered = Instant::now();
+        match res {
+            Ok(n) if n >= 1 && answered <= deadline => {
+                return (Some((answered - acked).as_secs_f64() * 1000.0), errors);
+            }
+            // A request the deadline cut short counts too, so an endpoint that does not answer
+            // shows as errors, not only as misses.
+            Err(_) => errors += 1,
+            Ok(_) => {}
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || !cancel.sleep(wait.min(left)).await {
+            return (None, errors);
+        }
+        wait = (wait * 3 / 2).min(SEARCH_PROBE_POLL_MAX);
     }
-    let Ok(resp) = req.send().await else {
-        return false;
-    };
-    if !resp.status().is_success() {
-        return false;
+}
+
+/// Whether the run writes search probes, whose rows carry the current time.
+fn search_probes_enabled(args: &ScenarioArgs) -> bool {
+    !args.search_table.is_empty() && args.search_probe_interval_seconds > 0
+}
+
+/// The endpoints search probes poll: `--search-http-endpoint`, or `--http-endpoint` alone.
+fn search_endpoints(args: &ScenarioArgs) -> Vec<String> {
+    let endpoints: Vec<String> = args
+        .search_http_endpoint
+        .iter()
+        .map(|ep| ep.trim())
+        .filter(|ep| !ep.is_empty())
+        .map(str::to_string)
+        .collect();
+    if endpoints.is_empty() {
+        vec![args.http_endpoint.clone()]
+    } else {
+        endpoints
     }
-    let Ok(rows) = resp
-        .json::<Vec<serde_json::Map<String, serde_json::Value>>>()
-        .await
-    else {
-        return false;
-    };
-    let Some(first) = rows.first() else {
-        return false;
-    };
-    first.values().any(|v| {
-        v.as_u64().is_some_and(|n| n >= 1)
-            || v.as_i64().is_some_and(|n| n >= 1)
-            || v.as_f64().is_some_and(|n| n >= 1.0)
-    })
+}
+
+/// Checks `--search-table` before the run: a table name made of letters, digits, `_` and `.`,
+/// since it goes into SQL as written.
+fn validate_search_table(table: &str) -> Result<()> {
+    let valid = table.is_empty()
+        || (table
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && table
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.'));
+    anyhow::ensure!(
+        valid,
+        "--search-table '{table}' is not a table name: use letters, digits, '_' and '.', starting with a letter or '_'"
+    );
+    Ok(())
 }
 
 async fn load_scenario_corpus(cfg: &ScenarioConfig) -> Result<ScenarioCorpusRing> {
@@ -4870,9 +5675,17 @@ mod tests {
     use tonic::transport::Server;
     use tonic::{Request, Response, Status};
 
+    /// Search probe rows written, by `body`, with when the mock took them.
+    type SearchMarkers = Arc<Mutex<HashMap<String, Instant>>>;
+
     struct MockLogsServer {
         write_key: String,
         markers: Arc<Mutex<HashSet<(String, String)>>>,
+        search_markers: SearchMarkers,
+        /// Rejects search probe rows in an OTLP partial success.
+        reject_search_probes: Arc<AtomicBool>,
+        /// How long an Export that carries a search probe row takes to answer.
+        search_probe_write_delay: Arc<Mutex<Duration>>,
         records: Arc<AtomicU64>,
         seen_scopes: Arc<Mutex<HashSet<String>>>,
         empty_scopes: Arc<AtomicU64>,
@@ -4894,13 +5707,24 @@ mod tests {
                 return Err(Status::unauthenticated("invalid write key"));
             }
             let req = request.into_inner();
+            let carries_probe = req.resource_logs.iter().any(|rl| {
+                rl.scope_logs.iter().any(|sl| {
+                    sl.log_records.iter().any(|lr| {
+                        matches!(
+                            lr.body.as_ref().and_then(|b| b.value.as_ref()),
+                            Some(any_value::Value::StringValue(body)) if body.starts_with("search-probe ")
+                        )
+                    })
+                })
+            });
+            if carries_probe {
+                let delay = *lock_unpoisoned(&self.search_probe_write_delay);
+                tokio::time::sleep(delay).await;
+            }
+            let mut rejected = 0i64;
             for rl in &req.resource_logs {
                 for sl in &rl.scope_logs {
-                    let scope_name = sl
-                        .scope
-                        .as_ref()
-                        .map(|s| s.name.as_str())
-                        .unwrap_or_default();
+                    let scope_name = sl.scope.as_ref().map_or_default(|s| s.name.as_str());
                     if scope_name.is_empty() {
                         self.empty_scopes.fetch_add(1, Ordering::Relaxed);
                     } else {
@@ -4915,10 +5739,30 @@ mod tests {
                             lock_unpoisoned(&self.markers)
                                 .insert((scope_name.to_string(), body.clone()));
                         }
+                        if let Some(any_value::Value::StringValue(body)) =
+                            lr.body.as_ref().and_then(|b| b.value.as_ref())
+                            && body.starts_with("search-probe ")
+                        {
+                            if self.reject_search_probes.load(Ordering::SeqCst) {
+                                // A rejected row is not stored.
+                                self.records.fetch_sub(1, Ordering::Relaxed);
+                                rejected += 1;
+                                continue;
+                            }
+                            lock_unpoisoned(&self.search_markers)
+                                .insert(body.clone(), Instant::now());
+                        }
                     }
                 }
             }
-            Ok(Response::new(ExportLogsServiceResponse::default()))
+            Ok(Response::new(ExportLogsServiceResponse {
+                partial_success: (rejected > 0).then(|| {
+                    opentelemetry_proto::tonic::collector::logs::v1::ExportLogsPartialSuccess {
+                        rejected_log_records: rejected,
+                        error_message: "rejected".to_string(),
+                    }
+                }),
+            }))
         }
     }
 
@@ -4926,6 +5770,13 @@ mod tests {
     struct MockHttpState {
         read_key: String,
         markers: Arc<Mutex<HashSet<(String, String)>>>,
+        search_markers: SearchMarkers,
+        /// How long after a search probe row is written `text_search` finds it; `None` never.
+        index_lag: Arc<Mutex<Option<Duration>>>,
+        /// How long a search probe's `text_search` takes to answer.
+        search_delay: Arc<Mutex<Duration>>,
+        /// How long a search probe's SQL takes to answer.
+        probe_sql_delay: Arc<Mutex<Duration>>,
         manifest: Bytes,
         chunk: Bytes,
         metrics_reqs: Arc<Mutex<Vec<ExportMetricsServiceRequest>>>,
@@ -5021,6 +5872,27 @@ mod tests {
             return (StatusCode::BAD_REQUEST, "missing no-cache".to_string());
         }
         lock_unpoisoned(&st.seen_queries).push(body.clone());
+        if body.contains("search-probe ") {
+            let probe_body = body
+                .split("body = '")
+                .nth(1)
+                .and_then(|rest| rest.split('\'').next())
+                .unwrap_or_default();
+            let written = lock_unpoisoned(&st.search_markers).get(probe_body).copied();
+            let found = if body.contains("FROM text_search(") {
+                let delay = *lock_unpoisoned(&st.search_delay);
+                tokio::time::sleep(delay).await;
+                let lag = *lock_unpoisoned(&st.index_lag);
+                written
+                    .zip(lag)
+                    .is_some_and(|(at, lag)| at.elapsed() >= lag)
+            } else {
+                let delay = *lock_unpoisoned(&st.probe_sql_delay);
+                tokio::time::sleep(delay).await;
+                written.is_some()
+            };
+            return (StatusCode::OK, format!("[{{\"n\":{}}}]", u8::from(found)));
+        }
         if body.starts_with("SELECT count(*) AS n FROM otel_logs WHERE timestamp >= TIMESTAMP '") {
             let call = st.count_calls.fetch_add(1, Ordering::SeqCst) + 1;
             if lock_unpoisoned(&st.failing_counts).contains(&call) {
@@ -5161,6 +6033,11 @@ mod tests {
         empty_scopes: Arc<AtomicU64>,
         seen_queries: Arc<Mutex<Vec<String>>>,
         records: Arc<AtomicU64>,
+        index_lag: Arc<Mutex<Option<Duration>>>,
+        search_delay: Arc<Mutex<Duration>>,
+        probe_sql_delay: Arc<Mutex<Duration>>,
+        reject_search_probes: Arc<AtomicBool>,
+        search_probe_write_delay: Arc<Mutex<Duration>>,
         lost_rows: Arc<AtomicU64>,
         lost_for_counts: Arc<AtomicU64>,
         count_calls: Arc<AtomicU64>,
@@ -5174,6 +6051,12 @@ mod tests {
         tenant_leaks: u64,
     ) -> Result<MockServers> {
         let markers = Arc::new(Mutex::new(HashSet::new()));
+        let search_markers: SearchMarkers = Arc::new(Mutex::new(HashMap::new()));
+        let index_lag = Arc::new(Mutex::new(None));
+        let search_delay = Arc::new(Mutex::new(Duration::ZERO));
+        let probe_sql_delay = Arc::new(Mutex::new(Duration::ZERO));
+        let reject_search_probes = Arc::new(AtomicBool::new(false));
+        let search_probe_write_delay = Arc::new(Mutex::new(Duration::ZERO));
         let records = Arc::new(AtomicU64::new(0));
         let seen_scopes = Arc::new(Mutex::new(HashSet::new()));
         let empty_scopes = Arc::new(AtomicU64::new(0));
@@ -5190,6 +6073,9 @@ mod tests {
         let grpc_srv = MockLogsServer {
             write_key: "test-write-key".to_string(),
             markers: Arc::clone(&markers),
+            search_markers: Arc::clone(&search_markers),
+            reject_search_probes: Arc::clone(&reject_search_probes),
+            search_probe_write_delay: Arc::clone(&search_probe_write_delay),
             records: Arc::clone(&records),
             seen_scopes: Arc::clone(&seen_scopes),
             empty_scopes: Arc::clone(&empty_scopes),
@@ -5212,6 +6098,10 @@ mod tests {
         let state = MockHttpState {
             read_key: "test-read-key".to_string(),
             markers: Arc::clone(&markers),
+            search_markers,
+            index_lag: Arc::clone(&index_lag),
+            search_delay: Arc::clone(&search_delay),
+            probe_sql_delay: Arc::clone(&probe_sql_delay),
             manifest,
             chunk,
             metrics_reqs: Arc::clone(&metrics_reqs),
@@ -5265,6 +6155,11 @@ mod tests {
             empty_scopes,
             seen_queries,
             records,
+            index_lag,
+            search_delay,
+            probe_sql_delay,
+            reject_search_probes,
+            search_probe_write_delay,
             lost_rows,
             lost_for_counts,
             count_calls,
@@ -5310,6 +6205,10 @@ mod tests {
             query_timeout_seconds: 5,
             freshness_interval_seconds: 1,
             freshness_timeout_seconds: 5,
+            search_table: String::new(),
+            search_http_endpoint: Vec::new(),
+            search_probe_interval_seconds: 1,
+            search_probe_timeout_seconds: 5,
             max_ingest_error_ratio: 0.05,
             min_achieved_ratio: 0.5,
             max_query_drop_ratio: 0.05,
@@ -5343,6 +6242,70 @@ mod tests {
             corpus_s3_access_key: "smoke".to_string(),
             corpus_s3_secret_key: "smoke".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn freshness_respects_the_probe_deadline_and_retries_only_zero_counts() -> Result<()> {
+        let (grpc, _, server) = start_holding_server(Duration::from_millis(600)).await?;
+        let channel = Endpoint::from_shared(format!("http://{grpc}"))?
+            .connect()
+            .await?;
+        let mut logs = LogsServiceClient::new(channel);
+        let client = reqwest::Client::new();
+        let visible = r#"[{"n":1}]"#;
+        let mut outcomes = Vec::new();
+        // A 600 ms export leaves too little of a 1 s budget for an 800 ms query.
+        // Every retry sees the row, so retrying an error would mask the failure.
+        for (delay, timeout, status, body) in [
+            (6000, 8, StatusCode::OK, visible),
+            (800, 1, StatusCode::OK, visible),
+            (3000, 1, StatusCode::OK, visible),
+            (0, 2, StatusCode::OK, r#"[{"n":0}]"#),
+            (0, 2, StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            (0, 2, StatusCode::OK, "[]"),
+            (0, 2, StatusCode::OK, r#"[{"n":0},{"n":1}]"#),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}", listener.local_addr()?);
+            let mut cfg = base_scenario_config(grpc.clone(), url, 1, 1);
+            cfg.args.freshness_timeout_seconds = timeout;
+            let polls = Arc::new(AtomicUsize::new(0));
+            let app = Router::new()
+                .route(
+                    "/v1/sql",
+                    post(move |State(seen): State<Arc<AtomicUsize>>| async move {
+                        let attempt = seen.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        if attempt == 0 {
+                            (status, body)
+                        } else {
+                            (StatusCode::OK, visible)
+                        }
+                    }),
+                )
+                .with_state(Arc::clone(&polls));
+            let http = tokio::spawn(async move { axum::serve(listener, app).await });
+            let cancel = CancelToken::new();
+            let probe = run_freshness_probe(&mut logs, &client, &cfg, None, &cancel, 1, None);
+            // A late answer must fail promptly, even if the server keeps working.
+            let (_, ok) = tokio::time::timeout(Duration::from_secs(timeout + 1), probe).await?;
+            outcomes.push((ok, polls.load(Ordering::Relaxed)));
+            http.abort();
+        }
+        server.abort();
+        assert_eq!(
+            outcomes,
+            [
+                (true, 1),
+                (false, 1),
+                (false, 1),
+                (true, 2),
+                (false, 1),
+                (false, 1),
+                (false, 1)
+            ]
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -5397,6 +6360,330 @@ mod tests {
             "single-tenant run must not publish cross_tenant_leaks series"
         );
         Ok(())
+    }
+
+    /// Runs a scenario with full-text search of `otel_logs_fts` through two search endpoints,
+    /// against a mock whose index finds a probe `index_lag` after its write (`None`: never),
+    /// with a 3 s soak and probes that wait `timeout_secs`. `setup` adjusts the mock first.
+    async fn run_search_scenario(
+        index_lag: Option<Duration>,
+        timeout_secs: u64,
+        setup: impl FnOnce(&MockServers),
+    ) -> Result<(Headline, MockServers)> {
+        let srv = start_mock_servers(false, 0).await?;
+        *lock_unpoisoned(&srv.index_lag) = index_lag;
+        setup(&srv);
+        let mut cfg = base_scenario_config(srv.grpc_ep.clone(), srv.http_ep.clone(), 1, 3);
+        cfg.args.search_table = "otel_logs_fts".to_string();
+        cfg.args.search_http_endpoint = vec![srv.http_ep.clone(), format!("{}/", srv.http_ep)];
+        cfg.args.search_probe_interval_seconds = 1;
+        cfg.args.search_probe_timeout_seconds = timeout_secs;
+        cfg.args.verify_rows = true;
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        let headline = run_benchmark(&cfg, &ring, Arc::new(CancelToken::new())).await?;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+        Ok((headline, srv))
+    }
+
+    #[tokio::test]
+    async fn search_probes_time_text_search_on_every_endpoint() -> Result<()> {
+        let lag = Duration::from_millis(600);
+        let (headline, srv) = run_search_scenario(Some(lag), 2, |_| {}).await?;
+
+        assert_eq!(headline.search_table, "otel_logs_fts");
+        assert_eq!(
+            headline.search_probes.len(),
+            2,
+            "{:?}",
+            headline.search_probes
+        );
+        for p in &headline.search_probes {
+            assert!(p.probes > 0, "{p:?}");
+            assert_eq!(p.found, p.probes, "every probe is found: {p:?}");
+            assert_eq!(
+                (
+                    p.missed,
+                    p.sql_missed,
+                    p.sql_query_errors,
+                    p.search_query_errors
+                ),
+                (0, 0, 0, 0),
+                "{p:?}"
+            );
+            let p99 = p.search_p99_ms.context("search p99")?;
+            assert!(p99 >= 600.0, "found before the index had it: {p:?}");
+            assert!(p.search_max_ms.context("search max")? >= p99, "{p:?}");
+            assert!(p.sql_p99_ms.is_some(), "{p:?}");
+        }
+        assert_eq!(headline.search_probe_write_errors, Some(0));
+
+        // Probe rows are written like any other, so the row check counts them.
+        let rc = headline.row_check.context("row_check")?;
+        assert!(rc.exact, "{rc:?}");
+        assert_eq!(rc.acked_rows, srv.records.load(Ordering::SeqCst));
+
+        let queries = lock_unpoisoned(&srv.seen_queries);
+        let searches: Vec<&String> = queries
+            .iter()
+            .filter(|q| q.contains("FROM text_search(otel_logs_fts, '"))
+            .collect();
+        assert!(
+            searches.iter().any(|q| q.contains("search-probe zq")),
+            "no probe searched"
+        );
+        assert!(
+            searches.iter().any(|q| q.contains("limit => 100")),
+            "the query mix sent no full-text search"
+        );
+        assert!(headline.families.contains_key("search"));
+        drop(queries);
+
+        let pushed = lock_unpoisoned(&srv.metrics_reqs);
+        let last = pushed.last().context("final metrics push")?;
+        let metrics = &last.resource_metrics[0].scope_metrics[0].metrics;
+        let freshness = metrics
+            .iter()
+            .find(|m| m.name == "log_ingest_query_search_freshness_ms")
+            .context("log_ingest_query_search_freshness_ms")?;
+        let Some(metric::Data::Histogram(h)) = &freshness.data else {
+            anyhow::bail!("log_ingest_query_search_freshness_ms is not a histogram");
+        };
+        let endpoints: HashSet<String> = h
+            .data_points
+            .iter()
+            .flat_map(|dp| &dp.attributes)
+            .filter(|kv| kv.key == "endpoint")
+            .filter_map(
+                |kv| match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
+                    Some(any_value::Value::StringValue(s)) => Some(s.clone()),
+                    _ => None,
+                },
+            )
+            .collect();
+        assert_eq!(endpoints.len(), 2, "{endpoints:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_probes_count_rows_the_index_never_finds_as_missed() -> Result<()> {
+        let (headline, _srv) = run_search_scenario(None, 2, |_| {}).await?;
+
+        assert_eq!(headline.search_probes.len(), 2);
+        for p in &headline.search_probes {
+            assert!(p.probes > 0, "{p:?}");
+            assert_eq!((p.found, p.missed), (0, p.probes), "{p:?}");
+            assert_eq!(p.search_p99_ms, None, "{p:?}");
+            assert_eq!(p.search_max_ms, None, "{p:?}");
+            // SQL still sees each row, so the misses are the index's.
+            assert_eq!(p.sql_missed, 0, "{p:?}");
+        }
+        Ok(())
+    }
+
+    /// A soak probe starts only when its deadline falls inside the soak, so none runs on after
+    /// the load stops: with a 5 s timeout and a 3 s soak, the soak has no probes.
+    #[tokio::test]
+    async fn soak_search_probes_end_inside_the_soak() -> Result<()> {
+        let (headline, _srv) = run_search_scenario(None, 5, |_| {}).await?;
+        assert_eq!(headline.search_probes.len(), 2);
+        for p in &headline.search_probes {
+            assert_eq!(p.probes, 0, "{p:?}");
+        }
+        // The three scheduled in the 3 s soak are reported as not started.
+        assert!(
+            headline.search_probes_not_started.context("not started")? >= 2,
+            "{:?}",
+            headline.search_probes_not_started
+        );
+        Ok(())
+    }
+
+    /// A soak probe whose write is acknowledged too late for its timeout to end inside the soak
+    /// is not polled, so none is measured after the load stops.
+    #[tokio::test]
+    async fn soak_search_probes_acknowledged_too_late_are_not_started() -> Result<()> {
+        let (headline, _srv) = run_search_scenario(Some(Duration::ZERO), 1, |srv| {
+            *lock_unpoisoned(&srv.search_probe_write_delay) = Duration::from_millis(2500);
+        })
+        .await?;
+        for p in &headline.search_probes {
+            assert_eq!(p.probes, 0, "{p:?}");
+        }
+        assert!(
+            headline.search_probes_not_started.context("not started")? >= 1,
+            "{:?}",
+            headline.search_probes_not_started
+        );
+        assert_eq!(headline.search_probe_write_errors, Some(0));
+        Ok(())
+    }
+
+    /// Probes started in the soak are counted even when they end after the load stops being
+    /// measured: a never-indexed table still reports every soak probe as missed.
+    #[tokio::test]
+    async fn soak_search_probes_count_even_when_they_end_at_the_soak_end() -> Result<()> {
+        let (headline, _srv) = run_search_scenario(None, 1, |_| {}).await?;
+        for p in &headline.search_probes {
+            assert!(p.probes >= 2, "{p:?}");
+            assert_eq!((p.found, p.missed), (0, p.probes), "{p:?}");
+        }
+        Ok(())
+    }
+
+    /// SQL answering slowly never keeps `text_search` from being asked.
+    #[tokio::test]
+    async fn slow_probe_sql_does_not_hide_text_search() -> Result<()> {
+        let (headline, _srv) = run_search_scenario(Some(Duration::ZERO), 1, |srv| {
+            *lock_unpoisoned(&srv.probe_sql_delay) = Duration::from_millis(1500);
+        })
+        .await?;
+        for p in &headline.search_probes {
+            assert!(p.probes > 0, "{p:?}");
+            assert_eq!((p.found, p.missed), (p.probes, 0), "{p:?}");
+            assert_eq!(p.sql_missed, p.probes, "{p:?}");
+        }
+        Ok(())
+    }
+
+    /// `text_search` answering only after the probe's deadline is a miss, not a find.
+    #[tokio::test]
+    async fn search_probe_answers_after_the_deadline_are_misses() -> Result<()> {
+        let (headline, _srv) = run_search_scenario(Some(Duration::ZERO), 1, |srv| {
+            *lock_unpoisoned(&srv.search_delay) = Duration::from_millis(1500);
+        })
+        .await?;
+        for p in &headline.search_probes {
+            assert!(p.probes > 0, "{p:?}");
+            assert_eq!((p.found, p.missed), (0, p.probes), "{p:?}");
+            // Each probe's text_search timed out at the deadline: a miss, and an error.
+            assert!(p.search_query_errors >= p.probes, "{p:?}");
+            assert_eq!(p.sql_query_errors, 0, "{p:?}");
+            assert_eq!(p.sql_missed, 0, "{p:?}");
+        }
+        Ok(())
+    }
+
+    /// A probe row the server rejects is a failed write: nothing is polled for it, and it is not
+    /// an index miss.
+    #[tokio::test]
+    async fn rejected_search_probe_rows_are_write_errors() -> Result<()> {
+        let (headline, srv) = run_search_scenario(Some(Duration::ZERO), 2, |srv| {
+            srv.reject_search_probes.store(true, Ordering::SeqCst);
+        })
+        .await?;
+        assert!(headline.search_probe_write_errors.context("write errors")? > 0);
+        for p in &headline.search_probes {
+            assert_eq!(p.probes, 0, "{p:?}");
+        }
+        assert!(
+            lock_unpoisoned(&srv.seen_queries)
+                .iter()
+                .all(|q| !q.contains("search-probe")),
+            "polled for a rejected probe"
+        );
+        // The ledger leaves out the rejected rows, so the row check still holds.
+        let rc = headline.row_check.context("row_check")?;
+        assert!(rc.exact, "{rc:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn without_search_table_nothing_searches() -> Result<()> {
+        let srv = start_mock_servers(false, 0).await?;
+        let cfg = base_scenario_config(srv.grpc_ep.clone(), srv.http_ep.clone(), 1, 2);
+        let ring = Arc::new(load_scenario_corpus(&cfg).await?);
+        let headline = run_benchmark(&cfg, &ring, Arc::new(CancelToken::new())).await?;
+        srv.grpc_handle.abort();
+        srv.http_handle.abort();
+
+        assert_eq!(headline.search_probes, Vec::new());
+        assert_eq!(headline.search_probe_write_errors, None);
+        assert!(!headline.families.contains_key("search"));
+        assert!(headline.queries.values().all(|q| q.family != "search"));
+        assert!(
+            lock_unpoisoned(&srv.seen_queries)
+                .iter()
+                .all(|q| !q.contains("text_search") && !q.contains("search-probe")),
+        );
+        Ok(())
+    }
+
+    /// Nearest-rank percentiles over 1..=95 ms plus 5 timed-out probes (100 in all): rank
+    /// ceil(q * 100). Ranks up to 95 are observed values; above that the value is unknown.
+    #[test]
+    fn censored_percentiles_count_misses_as_slower_than_every_find() {
+        let h = Histogram::new(1_000);
+        for v in 1..=95 {
+            h.observe(f64::from(v));
+        }
+        assert_eq!(h.percentile_censored(0.5, 5), Some(50.0));
+        assert_eq!(h.percentile_censored(0.95, 5), Some(95.0));
+        assert_eq!(h.percentile_censored(0.96, 5), None);
+        assert_eq!(h.percentile_censored(0.99, 5), None);
+        assert_eq!(h.percentile_censored(0.99, 0), Some(95.0));
+        assert_eq!(Histogram::new(10).percentile_censored(0.5, 3), None);
+        // A kept sample of 10 out of 95 still answers by scaled rank.
+        let kept = Histogram::new(10);
+        for v in 1..=95 {
+            kept.observe(f64::from(v));
+        }
+        assert!(kept.percentile_censored(0.5, 5).is_some());
+        assert_eq!(kept.percentile_censored(0.99, 5), None);
+    }
+
+    #[test]
+    fn search_probe_tokens_are_letters_unique_per_run_and_probe() {
+        let a = search_probe_token(1, 1);
+        assert_eq!(a.len(), 22);
+        assert!(a.chars().all(|c| c.is_ascii_lowercase()), "{a}");
+        assert_ne!(a, search_probe_token(1, 2));
+        assert_ne!(a, search_probe_token(2, 1));
+        assert_eq!(a, search_probe_token(1, 1));
+    }
+
+    #[test]
+    fn search_probe_sql_keeps_the_tenant_and_the_probe_window() {
+        let scope = TenantScope {
+            column: "scope_name",
+            tenant: "tenant-03",
+        };
+        let (sql, search) = search_probe_sql(
+            "otel_logs",
+            "zqabc",
+            "search-probe zqabc",
+            1_797_000_000,
+            Some(scope),
+        );
+        assert_eq!(
+            sql,
+            "SELECT count(*) AS n FROM otel_logs WHERE scope_name = 'tenant-03' AND timestamp >= TIMESTAMP '2026-12-11T14:39:55Z' AND body = 'search-probe zqabc'"
+        );
+        assert_eq!(
+            search,
+            "SELECT count(*) AS n FROM text_search(otel_logs, 'zqabc', limit => 10) WHERE scope_name = 'tenant-03' AND body = 'search-probe zqabc'"
+        );
+        let (_, search) = search_probe_sql("t", "zq", "search-probe zq", 0, None);
+        assert_eq!(
+            search,
+            "SELECT count(*) AS n FROM text_search(t, 'zq', limit => 10) WHERE body = 'search-probe zq'"
+        );
+    }
+
+    #[test]
+    fn search_table_must_be_a_table_name() {
+        for ok in [
+            "",
+            "otel_logs",
+            "otel_logs_fts",
+            "spice.public.otel_logs",
+            "_t1",
+        ] {
+            assert!(validate_search_table(ok).is_ok(), "{ok}");
+        }
+        for bad in ["1t", "otel_logs; DROP", "t'", "a-b", " t"] {
+            assert!(validate_search_table(bad).is_err(), "{bad}");
+        }
     }
 
     #[tokio::test]
@@ -5818,6 +7105,19 @@ mod tests {
             row_count_sql(&args, 1_797_422_400),
             "SELECT count(*) AS n FROM otel_logs WHERE timestamp >= TIMESTAMP '2026-12-17T11:55:00Z'"
         );
+        // Search probes carry the current time too.
+        args.search_table = "otel_logs_fts".to_string();
+        assert_eq!(
+            row_count_sql(&args, 1_797_422_400),
+            "SELECT count(*) AS n FROM otel_logs WHERE timestamp >= TIMESTAMP '2026-12-16T11:55:00Z'"
+        );
+        args.search_probe_interval_seconds = 0;
+        assert_eq!(
+            row_count_sql(&args, 1_797_422_400),
+            "SELECT count(*) AS n FROM otel_logs WHERE timestamp >= TIMESTAMP '2026-12-17T11:55:00Z'"
+        );
+        args.search_table = String::new();
+        args.search_probe_interval_seconds = 1;
         // Never before the epoch, like the ingest timestamps.
         args.ingest_time_shift_hours = -4_000_000;
         assert_eq!(
@@ -6146,17 +7446,25 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        // Verify all 12 scenario queries include the tenant predicate and fetches select scope_name.
+        // Every query, full-text searches included, carries the tenant predicate, and fetches
+        // and searches select scope_name.
         let ring = build_synthetic_ring();
         let scope = zipf.scope("tenant-07");
-        for spec in SCENARIO_QUERY_MIX {
-            let sql = build_scenario_sql(spec, 3, &ring, Some(scope))?;
+        for spec in SCENARIO_QUERY_MIX.iter().chain(SEARCH_QUERY_MIX) {
+            let sql = build_scenario_sql(spec, 3, &ring, Some(scope), "otel_logs_fts")?;
             assert!(
                 sql.contains("WHERE scope_name = 'tenant-07' AND "),
                 "{} missing tenant predicate: {sql}",
                 spec.name
             );
-            if spec.family == "fetch" {
+            if spec.family == "search" {
+                assert!(
+                    sql.contains(" FROM text_search(otel_logs_fts, '"),
+                    "{} must search --search-table: {sql}",
+                    spec.name
+                );
+            }
+            if matches!(spec.family, "fetch" | "search") {
                 assert!(
                     sql.starts_with("SELECT timestamp, scope_name,"),
                     "{} must project scope_name for leak checks: {sql}",

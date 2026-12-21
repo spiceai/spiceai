@@ -1477,14 +1477,14 @@ impl Handler for SpidapterHandler {
                     }
                 };
 
-                let ingestion = cloud_metrics
-                    .ingestion
-                    .map(|ingestion| IngestionMetrics {
-                        rows_ingested: ingestion.rows_ingested,
-                        bytes_ingested: ingestion.bytes_ingested,
-                        ..IngestionMetrics::default()
-                    })
-                    .unwrap_or_default();
+                let ingestion =
+                    cloud_metrics
+                        .ingestion
+                        .map_or_default(|ingestion| IngestionMetrics {
+                            rows_ingested: ingestion.rows_ingested,
+                            bytes_ingested: ingestion.bytes_ingested,
+                            ..IngestionMetrics::default()
+                        });
 
                 Ok(MetricsResponse {
                     resource,

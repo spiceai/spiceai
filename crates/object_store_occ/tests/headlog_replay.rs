@@ -512,6 +512,7 @@ impl Replay {
         })?;
         match result(self.reader.poll().await)? {
             Poll::Unchanged => {}
+            Poll::NotArrived => panic!("a reader at the writer location cannot return NotArrived"),
             Poll::Records(records) => self
                 .incremental
                 .extend(records.into_iter().map(|r| r.record.payload)),

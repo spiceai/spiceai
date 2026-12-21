@@ -37,8 +37,8 @@ use super::DataConnectorFactory;
 use super::iceberg_cluster::IcebergClusterTableProvider;
 use crate::{
     catalogconnector::iceberg::{
-        ICEBERG_PARAM_LEN, build_opendal_operator, get_rest_catalog, is_storage_url,
-        map_param_name_to_iceberg_prop, parse_table_url, verify_s3_endpoint,
+        Error as IcebergError, ICEBERG_PARAM_LEN, build_opendal_operator, get_rest_catalog,
+        is_storage_url, map_param_name_to_iceberg_prop, parse_table_url, verify_s3_endpoint,
     },
     component::dataset::DatasetSpec,
     dataconnector::{
@@ -163,7 +163,7 @@ impl IcebergDataConnector {
         for (key, value) in &self.params {
             if let Some(prop_vec) = map_param_name_to_iceberg_prop(key.as_str()) {
                 for prop in prop_vec {
-                    props.insert(prop.clone(), value.expose_secret().to_string());
+                    props.insert(prop, value.expose_secret().to_string());
                 }
             }
         }
@@ -172,12 +172,7 @@ impl IcebergDataConnector {
             if let Some(endpoint) = props.get("s3.endpoint") {
                 verify_s3_endpoint(endpoint)
                     .await
-                    .map_err(|e| Error::InvalidConfiguration {
-                        dataconnector: "iceberg".into(),
-                        message: e.to_string(),
-                        connector_component: ConnectorComponent::from(dataset),
-                        source: Box::new(e),
-                    })?;
+                    .map_err(|error| s3_endpoint_error(error, ConnectorComponent::from(dataset)))?;
 
                 let aws_sdk_config = initiate_config_with_credentials(
                     "IcebergDataConnector",
@@ -667,9 +662,60 @@ fn unreadable_metadata_file_message(location: &str, error: &iceberg::Error) -> S
     )
 }
 
+fn s3_endpoint_error(error: IcebergError, connector_component: ConnectorComponent) -> Error {
+    if error.is_unreachable_endpoint() {
+        return Error::UnableToConnectInternal {
+            dataconnector: "iceberg".into(),
+            connector_component,
+            source: Box::new(error),
+        };
+    }
+
+    Error::InvalidConfiguration {
+        dataconnector: "iceberg".into(),
+        message: error.to_string(),
+        connector_component,
+        source: Box::new(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn s3_endpoint_errors_distinguish_outages_from_invalid_configuration() {
+        let dataset = DatasetSpec::new("iceberg:s3://warehouse/orders", "orders".into());
+        let component = ConnectorComponent::from(&dataset);
+
+        for endpoint in ["not a url", "file:///warehouse"] {
+            let error = verify_s3_endpoint(endpoint)
+                .await
+                .expect_err("an invalid S3 endpoint should fail validation");
+            let error = s3_endpoint_error(error, component.clone());
+            assert!(matches!(error, Error::InvalidConfiguration { .. }));
+            assert!(!error.is_retriable());
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let endpoint = format!(
+            "http://{}",
+            listener.local_addr().expect("get the bound address")
+        );
+        drop(listener);
+        let error = verify_s3_endpoint(&endpoint)
+            .await
+            .expect_err("nothing should listen on the released port");
+        let error = s3_endpoint_error(error, component);
+        assert!(error.is_retriable(), "{error}");
+        assert!(matches!(error, Error::UnableToConnectInternal { .. }));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot connect to the dataset orders (iceberg). Failed to connect to the S3 endpoint at '{endpoint}'. Verify the S3 endpoint is accessible and try again."
+            )
+        );
+    }
 
     const ROOT: &str = "s3://my-bucket/warehouse/db/taxis";
     const FILE: &str = "00003-8f2c.metadata.json";
