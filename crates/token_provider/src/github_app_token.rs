@@ -238,7 +238,7 @@ impl GitHubAppTokenProvider {
                         next_wait = new_token.next_wait();
                         expires_at = new_token.expires_at;
                         backoff.reset();
-                        let _ = tx.send(new_token.token.clone());
+                        let _ = tx.send(new_token.token);
                     }
                     Err(e) => {
                         next_wait = backoff.next_duration().unwrap_or(Duration::from_mins(5));

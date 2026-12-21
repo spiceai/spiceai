@@ -373,6 +373,16 @@ pub fn set_global_memory_budget(bytes: u64) {
     GLOBAL_MEMORY_BUDGET.store(bytes, Ordering::Relaxed);
 }
 
+/// Bound the predicate cache and the per-file aggregate cache, which together
+/// may hold `bytes`, evicting what no longer fits. The runtime sizes `bytes`
+/// from its memory and counts it in what it reserves for Cayenne. The predicate
+/// cache takes two thirds and the per-file aggregate cache one third.
+pub fn set_scan_cache_budget(bytes: u64) {
+    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+    super::predicate_cache::set_budget(bytes / 3 * 2);
+    super::file_aggregate_cache::set_budget(bytes / 3);
+}
+
 /// Record whether the host is a T-family burstable EC2 instance (from IMDS).
 /// Idempotent; called by the runtime at table registration.
 pub fn set_cpu_burstable(burstable: bool) {

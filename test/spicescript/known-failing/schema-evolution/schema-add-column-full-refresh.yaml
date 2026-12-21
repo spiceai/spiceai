@@ -1,7 +1,6 @@
-# Known failing (#15547): under full refresh, a column added at the source is not adopted
-# by append_new_columns or sync_all_columns until a restart; and after a restart
-# block disables updates ("updates are disabled") while the refresh API still
-# answers success and the dataset reports Ready.
+# Known failing (#15547): under full refresh, after a restart block disables updates
+# ("updates are disabled") while the refresh API still answers success and the
+# dataset reports Ready.
 # Move this script to test/spicescript/ once it passes.
 name: schema-add-column-full-refresh
 duration: 60s
@@ -44,6 +43,48 @@ steps:
   - refresh: t
   - query: SELECT * FROM t
     only: [append-new-columns, sync-all-columns]
+  # A refresh after that reads the new column too, rather than loading NULL into
+  # it through the columns the dataset registered with: a one-off refresh_sql
+  # override, a refresh after a change the table cannot take, and after a type
+  # change, which sync_all_columns evolves and append_new_columns does not.
+  - http:
+      method: POST
+      path: /v1/datasets/t/acceleration/refresh
+      headers: { content-type: application/json }
+      body: '{"refresh_sql": "SELECT * FROM t WHERE id <= 50"}'
+    expect: { status: 201 }
+    only: [append-new-columns, sync-all-columns]
+  - query: SELECT count(*) AS n, count(extra) AS extras FROM t
+    expect: { rows: [['50', '50']] }
+    eventually: 30s
+    only: [append-new-columns, sync-all-columns]
+  # An added column of a type the acceleration cannot store is not taken, and
+  # refreshes keep loading the columns the dataset has.
+  - source-exec: { src: "ALTER TABLE t ADD COLUMN iv interval DEFAULT '1 day'" }
+    only: [append-new-columns, sync-all-columns]
+  - refresh: t
+    only: [append-new-columns, sync-all-columns]
+  - query: SELECT id, s, extra FROM t
+    only: [append-new-columns, sync-all-columns]
+  - assert-log:
+      contains: ['failed to apply widening schema evolution during refresh \(1 added column \(iv\)\), so refreshes keep loading the columns the dataset has, and each full refresh tries the change again\. Cause: Execution error: Unsupported data type\(s\) in schema']
+      lacks: ['is behind the incoming data']
+    only: [append-new-columns, sync-all-columns]
+  - source-exec:
+      src:
+        - ALTER TABLE t DROP COLUMN iv
+        - ALTER TABLE t ALTER COLUMN v TYPE bigint
+    only: [append-new-columns, sync-all-columns]
+  - refresh: t
+    only: [append-new-columns, sync-all-columns]
+  - query: SELECT id, s, extra FROM t
+    only: [append-new-columns, sync-all-columns]
+  - query: SELECT arrow_typeof(v) FROM t LIMIT 1
+    expect: { rows: [[Int64]] }
+    only: sync-all-columns
+  - query: SELECT arrow_typeof(v) FROM t LIMIT 1
+    expect: { rows: [[Int32]] }
+    only: append-new-columns
   - restart: {}
   - source-exec: { src: "UPDATE t SET v = v + 1" }
   - refresh: t

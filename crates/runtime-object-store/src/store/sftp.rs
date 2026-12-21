@@ -399,8 +399,7 @@ impl SFTPObjectStore {
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(ToString::to_string)
-                .unwrap_or_default();
+                .map_or_default(ToString::to_string);
 
             if stat.is_dir() {
                 result.push(DirEntry::directory(name));
