@@ -7008,6 +7008,9 @@ enum CopyOpeners {
 /// it replaces once the overwrite publishes ([`CayenneTableProvider::retyping_writer`]).
 pub(crate) struct RetypeInstall {
     live: Arc<ArcSwap<LiveSchema>>,
+    /// The table's schema the retyping was checked against
+    /// ([`CayenneTableProvider::retyping_writer`]).
+    checked: SchemaRef,
     schema: SchemaRef,
     index_shapes: ParkingMutex<Option<super::lookup_index::KeyShapes>>,
     /// The overwrite's admission to run alone, held until the schema is
@@ -7019,6 +7022,13 @@ impl RetypeInstall {
     /// The schema the overwrite commits.
     pub(crate) fn schema(&self) -> &SchemaRef {
         &self.schema
+    }
+
+    /// Whether the table's schema is still the one the retyping was checked
+    /// against. A write admitted before the retyping asked to run alone, such as
+    /// a widening, may have changed it while the retyping waited for it.
+    pub(crate) fn checked_schema_is_current(&self) -> bool {
+        self.checked == self.live.load().schema
     }
 
     /// Keep other writes of the table refused until [`Self::admit_writes`].
@@ -10442,6 +10452,7 @@ impl CayenneTableProvider {
             writer,
             RetypeInstall {
                 live: Arc::clone(&self.table_schema),
+                checked: current,
                 schema: Arc::clone(schema),
                 index_shapes: ParkingMutex::new(index_shapes),
                 alone: None,

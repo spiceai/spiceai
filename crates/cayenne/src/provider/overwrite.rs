@@ -753,8 +753,10 @@ impl CayenneTableProvider {
     /// # Errors
     ///
     /// Everything [`Self::begin_overwrite`] returns; a refusal from
-    /// [`Self::retyping_writer`]; an error when `data` is not in `schema`; and
-    /// the refusals of [`super::hand_over::WriteAdmission::admit_alone`].
+    /// [`Self::retyping_writer`]; an error when `data` is not in `schema`; the
+    /// refusals of [`super::hand_over::WriteAdmission::admit_alone`]; and
+    /// [`super::Error::SchemaChangedBeforeRetyping`] when a write admitted
+    /// before this one changed the table's schema while this one waited for it.
     pub async fn begin_retyping_overwrite(
         &self,
         data: SendableRecordBatchStream,
@@ -780,6 +782,14 @@ impl CayenneTableProvider {
         }
         let (writer, retype) = self.retyping_writer(schema)?;
         let alone = self.admit_write_alone().await?;
+        // The check above ran before the writes admitted earlier finished; one of
+        // them may have changed the schema it checked. Dropping `alone` admits
+        // writes again.
+        if !retype.checked_schema_is_current() {
+            return Err(super::Error::SchemaChangedBeforeRetyping {
+                table: self.table_name().to_string(),
+            });
+        }
         let mut prepared = alone
             .within(writer.begin_overwrite_with(data, target_partitions, Some(retype)))
             .await?;

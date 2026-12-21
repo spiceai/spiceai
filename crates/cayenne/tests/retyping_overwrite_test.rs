@@ -29,10 +29,15 @@ limitations under the License.
 //!   outcome is lost leaves one side or the other, rows and schema together;
 //! - no write stores rows in the replaced types or applies a filter typed in
 //!   them: an `INSERT`, `DELETE` or `UPDATE` planned before the retyping, a
-//!   CDC append that read the old schema or whose source rows are in the old
-//!   types, a staged or deferred append in the old types, and an upsert staged
-//!   before the retyping and committed after it are refused once admitted,
-//!   naming the column, and a write sent while the retyping runs is refused;
+//!   `MERGE` whose join read the table before it, a CDC append that read the
+//!   old schema or whose source rows are in the old types, a staged or deferred
+//!   append in the old types, and an upsert staged before the retyping and
+//!   committed after it are refused once admitted, naming the column, and a
+//!   write sent while the retyping runs is refused;
+//!   A MERGE also races retypings (`a_merge_racing_a_retyping_*`, at least 200
+//!   per backend and layout, the join let go at a seeded random time);
+//! - a widening the retyping waited for keeps its column: the retyping,
+//!   checked against the schema before it, is refused and changes nothing;
 //! - a scan never reads one schema's rows as the other's types: a scan built
 //!   before the commit reads the snapshot it captured, and one built once the
 //!   new snapshot is visible reads the new rows at the new types
@@ -63,6 +68,9 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::SessionContext;
 use datafusion_expr::dml::InsertOp;
+use datafusion_table_providers::util::{
+    column_reference::ColumnReference, on_conflict::OnConflict,
+};
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -220,6 +228,19 @@ async fn create(
     primary_key: Vec<String>,
     config: VortexConfig,
 ) -> Result<Arc<CayenneTableProvider>, Box<dyn std::error::Error>> {
+    create_resolving(fixture, ctx, name, schema, primary_key, None, config).await
+}
+
+/// [`create`], with a write of an existing key resolved by `on_conflict`.
+async fn create_resolving(
+    fixture: &TestFixture,
+    ctx: &SessionContext,
+    name: &str,
+    schema: SchemaRef,
+    primary_key: Vec<String>,
+    on_conflict: Option<OnConflict>,
+    config: VortexConfig,
+) -> Result<Arc<CayenneTableProvider>, Box<dyn std::error::Error>> {
     let table = Arc::new(
         fixture
             .data_store
@@ -230,7 +251,7 @@ async fn create(
                     table_name: name.to_string(),
                     schema,
                     primary_key,
-                    on_conflict: None,
+                    on_conflict,
                     base_path: fixture.data_store.base_path(name),
                     partition_column: None,
                     vortex_config: config,
@@ -1317,6 +1338,479 @@ async fn upsert_staged_before(fixture: TestFixture) -> Result<(), Box<dyn std::e
             assert_holds(&fixture, &ctx, &table, &name, &zoned(), &held, &name).await?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_widening_while_a_retyping_waits_is_kept_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, widening_while_retyping_waits)
+}
+
+#[test]
+fn a_widening_while_a_retyping_waits_is_kept_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, widening_while_retyping_waits)
+}
+
+/// The naive schema with a nullable column added: a widening of it.
+fn widened() -> SchemaRef {
+    let mut fields: Vec<Field> = naive()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    fields.push(Field::new("extra", DataType::Utf8, true));
+    Arc::new(Schema::new(fields))
+}
+
+/// Return once `table` refuses a new write because a retyping waits to run
+/// alone.
+async fn until_a_retyping_waits(
+    table: &CayenneTableProvider,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match table.admit_write() {
+            Err(cayenne::provider::Error::TableSchemaChanging { .. }) => return Ok(()),
+            Err(other) => return Err(other.into()),
+            Ok(permit) => drop(permit),
+        }
+        if std::time::Instant::now() > deadline {
+            return Err("the retyping never asked to run alone".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// A retyping checks the table's schema, then waits for the writes admitted
+/// before it. One of them that widens the table, adding a column, keeps it:
+/// the retyping, checked against the schema the table had before, is refused,
+/// naming the change, and the table holds its rows at the widened schema.
+async fn widening_while_retyping_waits(
+    fixture: TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let context = arrow_tools::schema_evolution::EvolutionContext {
+        constraint_columns: &[],
+    };
+    let plan = match arrow_tools::schema_evolution::classify(&naive(), &widened(), &context) {
+        arrow_tools::schema_evolution::SchemaEvolution::Widening(plan) => plan,
+        other => return Err(format!("adding a nullable column is a widening: {other:?}").into()),
+    };
+    let held = generation(0);
+    for (layout, config) in layouts() {
+        let name = format!("{TABLE}_widened_{layout}");
+        let ctx = SessionContext::new();
+        let table = create(
+            &fixture,
+            &ctx,
+            &name,
+            naive(),
+            vec!["id".to_string()],
+            config,
+        )
+        .await?;
+        common::insert_batch(&table, batch(&naive(), &held)).await?;
+        let earlier = table.admit_write()?;
+        let retyping = tokio::spawn({
+            let table = Arc::clone(&table);
+            async move {
+                table
+                    .overwrite_with_schema(
+                        common::single_batch_stream(batch(&zoned(), &generation(1))),
+                        4,
+                        &zoned(),
+                    )
+                    .await
+            }
+        });
+        until_a_retyping_waits(&table).await?;
+        earlier.within(table.evolve_schema_live(&plan)).await?;
+        drop(earlier);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), retyping).await??;
+        match outcome {
+            Err(cayenne::provider::Error::SchemaChangedBeforeRetyping { table: refused }) => {
+                assert_eq!(refused, name, "{name}: the refusal names the table");
+            }
+            other => {
+                let now = select_all(&ctx, &name).await;
+                panic!(
+                    "{name}: a retyping checked against the schema before a widening it waited for answered {other:?}; the table's schema is now {:?} and it answers {now:?}",
+                    table.table_schema()
+                );
+            }
+        }
+        assert_holds(&fixture, &ctx, &table, &name, &widened(), &held, &name).await?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_merge_joined_before_a_retyping_stores_nothing_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, merge_joined_before)
+}
+
+#[test]
+fn a_merge_joined_before_a_retyping_stores_nothing_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, merge_joined_before)
+}
+
+/// A write of an existing `id` replaces its row.
+fn upsert_on_id() -> OnConflict {
+    OnConflict::Upsert(ColumnReference::new(vec!["id".to_string()]))
+}
+
+/// The rows a parked join answers, the signal it sends when asked for them, and
+/// the one it waits for before it answers.
+type Parked = (
+    RecordBatch,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+/// A join that answers `rows` once let go, and says when it is asked for them.
+#[derive(Debug)]
+struct ParkedJoin {
+    schema: SchemaRef,
+    parked: parking_lot::Mutex<Option<Parked>>,
+}
+
+impl datafusion::physical_plan::streaming::PartitionStream for ParkedJoin {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(
+        &self,
+        _ctx: Arc<datafusion::execution::TaskContext>,
+    ) -> datafusion::execution::SendableRecordBatchStream {
+        let parked = self.parked.lock().take();
+        let rows = futures::stream::once(async move {
+            let (rows, reached, released) =
+                parked.ok_or_else(|| DataFusionError::Internal("the join ran twice".into()))?;
+            let _ = reached.send(());
+            released
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            Ok(rows)
+        });
+        Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.schema),
+            rows,
+        ))
+    }
+}
+
+/// A MERGE whose join read a row in the naive types, and that reaches its
+/// delete and insert once a retyping replaced the table's rows with the same
+/// rows in the zoned types, is refused naming the column, and the table holds
+/// exactly the retyping's rows: one that ran would store the joined row's
+/// naive time as an instant. The same MERGE with no retyping between stores
+/// its row. The table upserts on its key, as a table `CREATE TABLE` makes in a
+/// Cayenne catalog does.
+async fn merge_joined_before(fixture: TestFixture) -> Result<(), Box<dyn std::error::Error>> {
+    let held = generation(0);
+    let (matched, _) = held[1];
+    let merged: Rows = held
+        .iter()
+        .map(|&(id, at)| (id, if id == matched { Some(7) } else { at }))
+        .collect();
+    for (retyped, (layout, config)) in [false, true]
+        .into_iter()
+        .flat_map(|retyped| layouts().into_iter().map(move |layout| (retyped, layout)))
+    {
+        let name = format!(
+            "{TABLE}_merge_{}_{layout}",
+            if retyped { "retyped" } else { "kept" }
+        );
+        let ctx = SessionContext::new();
+        let table = create_resolving(
+            &fixture,
+            &ctx,
+            &name,
+            naive(),
+            vec!["id".to_string()],
+            Some(upsert_on_id()),
+            config,
+        )
+        .await?;
+        common::insert_batch(&table, batch(&naive(), &held)).await?;
+        let (reached, at_join) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let join = Arc::new(
+            datafusion::physical_plan::streaming::StreamingTableExec::try_new(
+                naive(),
+                vec![Arc::new(ParkedJoin {
+                    schema: naive(),
+                    parked: parking_lot::Mutex::new(Some((
+                        batch(&naive(), &vec![(matched, Some(7))]),
+                        reached,
+                        released,
+                    ))),
+                })],
+                None,
+                Vec::new(),
+                false,
+                None,
+            )?,
+        );
+        let merge = Arc::new(cayenne::ddl::CayenneMergeExec::new(
+            join,
+            Arc::clone(&table) as Arc<dyn TableProvider>,
+            ctx.state(),
+            vec!["id".to_string()],
+        ));
+        let merging = tokio::spawn(collect(merge, ctx.task_ctx()));
+        tokio::time::timeout(std::time::Duration::from_secs(30), at_join).await??;
+        if !retyped {
+            release
+                .send(())
+                .map_err(|()| "the merge stopped reading its join")?;
+            let answer =
+                tokio::time::timeout(std::time::Duration::from_secs(30), merging).await???;
+            let counted = answer
+                .first()
+                .and_then(|b| b.column_by_name("count"))
+                .and_then(|c| c.as_any().downcast_ref::<arrow::array::UInt64Array>())
+                .map(|c| c.value(0));
+            assert_eq!(counted, Some(1), "{name}: the merge counts its row");
+            assert_holds(&fixture, &ctx, &table, &name, &naive(), &merged, &name).await?;
+            continue;
+        }
+        table
+            .overwrite_with_schema(
+                common::single_batch_stream(batch(&zoned(), &held)),
+                4,
+                &zoned(),
+            )
+            .await?;
+        release
+            .send(())
+            .map_err(|()| "the merge stopped reading its join")?;
+        match tokio::time::timeout(std::time::Duration::from_secs(30), merging).await?? {
+            Ok(answer) => {
+                let now = select_all(&ctx, &name).await;
+                panic!(
+                    "{name}: a MERGE joined at the replaced schema ran, answering {answer:?}; the table now answers {now:?}"
+                );
+            }
+            Err(refusal) => match cayenne_error(&refusal) {
+                Some(found) => assert_planned_at_replaced(found, &name, &name),
+                None => {
+                    panic!("{name}: expected the planned-at-replaced-schema refusal, got {refusal}")
+                }
+            },
+        }
+        assert_holds(&fixture, &ctx, &table, &name, &zoned(), &held, &name).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_racing_a_retyping_stores_nothing_cast_sqlite()
+-> Result<(), Box<dyn std::error::Error>> {
+    merge_racing_retypings(BackendType::Sqlite).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_racing_a_retyping_stores_nothing_cast_object_native()
+-> Result<(), Box<dyn std::error::Error>> {
+    merge_racing_retypings(BackendType::ObjectNative).await
+}
+
+/// The rows of `generation(0)`, their times moved by `k` microseconds: the same
+/// keys loaded again.
+fn reloaded(k: u64) -> Rows {
+    let shift = i64::try_from(k).expect("small");
+    generation(0)
+        .into_iter()
+        .map(|(id, at)| (id, at.map(|at| at + shift)))
+        .collect()
+}
+
+/// How one MERGE ended against the retyping it raced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MergeEnd {
+    /// It ran before the retyping, which replaced its row.
+    Ran,
+    /// Refused once admitted: planned at the schema the retyping replaced.
+    RefusedPlannedBefore,
+    /// Refused at admission: the retyping was running alone.
+    RefusedRetyping,
+}
+
+/// A MERGE whose join read a key in one schema races a retyping to the other
+/// schema `STRESS_RETYPES` times per layout, the join let go at a seeded
+/// random time from shortly before the retyping starts to well after it.
+/// Each time the MERGE runs before the retyping or is refused, and the table
+/// holds exactly the retyping's rows at its schema: a MERGE that ran after it
+/// would leave its row, cast. Failures are counted per iteration; each backend
+/// must see a MERGE run and one refused once the retyping installed its
+/// schema, the window the check after admission guards.
+async fn merge_racing_retypings(backend: BackendType) -> Result<(), Box<dyn std::error::Error>> {
+    let seed: u64 = std::env::var("MERGE_RACE_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or(0x5EED_17422);
+    eprintln!("merge race seed {seed:#x} ({backend:?})");
+    let mut random = seed;
+    // From 5 ms before the retyping starts to 40 ms after.
+    let mut next_offset_us = move || {
+        random = random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        i64::try_from((random >> 33) % 45_000).expect("small") - 5_000
+    };
+    let fixture = TestFixture::new(backend).await?;
+    let mut report = Vec::new();
+    for (layout, config) in layouts() {
+        let name = format!("{TABLE}_merge_race_{layout}");
+        let ctx = SessionContext::new();
+        let table = create_resolving(
+            &fixture,
+            &ctx,
+            &name,
+            naive(),
+            vec!["id".to_string()],
+            Some(upsert_on_id()),
+            config,
+        )
+        .await?;
+        let mut schema = naive();
+        common::insert_batch(&table, batch(&schema, &reloaded(0))).await?;
+        let (matched, _) = reloaded(0)[1];
+        let mut failures_per_iteration = Vec::with_capacity(STRESS_RETYPES);
+        let mut ends = std::collections::BTreeMap::<MergeEnd, usize>::new();
+        for k in 1..=u64::try_from(STRESS_RETYPES)? {
+            let next_schema = if k % 2 == 1 { zoned() } else { naive() };
+            let next_rows = reloaded(k);
+            let (reached, at_join) = tokio::sync::oneshot::channel::<()>();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let join = Arc::new(
+                datafusion::physical_plan::streaming::StreamingTableExec::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(ParkedJoin {
+                        schema: Arc::clone(&schema),
+                        parked: parking_lot::Mutex::new(Some((
+                            batch(&schema, &vec![(matched, Some(7))]),
+                            reached,
+                            released,
+                        ))),
+                    })],
+                    None,
+                    Vec::new(),
+                    false,
+                    None,
+                )?,
+            );
+            let merge = Arc::new(cayenne::ddl::CayenneMergeExec::new(
+                join,
+                Arc::clone(&table) as Arc<dyn TableProvider>,
+                ctx.state(),
+                vec!["id".to_string()],
+            ));
+            let merging = tokio::spawn(collect(merge, ctx.task_ctx()));
+            tokio::time::timeout(std::time::Duration::from_secs(30), at_join).await??;
+            let offset = next_offset_us();
+            let delay = std::time::Duration::from_micros(offset.unsigned_abs());
+            let retype = {
+                let (table, next_schema) = (Arc::clone(&table), Arc::clone(&next_schema));
+                let rows = batch(&next_schema, &next_rows);
+                async move {
+                    table
+                        .overwrite_with_schema(common::single_batch_stream(rows), 4, &next_schema)
+                        .await
+                }
+            };
+            let retyping = if offset < 0 {
+                release
+                    .send(())
+                    .map_err(|()| "the merge stopped reading its join")?;
+                tokio::time::sleep(delay).await;
+                tokio::spawn(retype)
+            } else {
+                let retyping = tokio::spawn(retype);
+                tokio::time::sleep(delay).await;
+                release
+                    .send(())
+                    .map_err(|()| "the merge stopped reading its join")?;
+                retyping
+            };
+            let merged =
+                tokio::time::timeout(std::time::Duration::from_secs(30), merging).await??;
+            tokio::time::timeout(std::time::Duration::from_secs(30), retyping).await???;
+
+            let mut failures = Vec::new();
+            let end = match &merged {
+                Ok(_) => Some(MergeEnd::Ran),
+                Err(refusal) => match cayenne_error(refusal) {
+                    Some(cayenne::provider::Error::PlannedAtReplacedSchema { .. }) => {
+                        Some(MergeEnd::RefusedPlannedBefore)
+                    }
+                    Some(cayenne::provider::Error::TableSchemaChanging { .. }) => {
+                        Some(MergeEnd::RefusedRetyping)
+                    }
+                    _ => {
+                        failures.push(format!("the merge failed otherwise: {refusal}"));
+                        None
+                    }
+                },
+            };
+            if let Some(end) = end {
+                *ends.entry(end).or_default() += 1;
+            }
+            if table.table_schema() != next_schema {
+                failures.push(format!("the live schema is {:?}", table.table_schema()));
+            }
+            match select_all(&ctx, &name).await {
+                Ok((at_type, rows)) => {
+                    if at_type.as_ref() != Some(next_schema.field(1).data_type()) {
+                        failures.push(format!("a fresh query answers `at` as {at_type:?}"));
+                    }
+                    if rows != next_rows {
+                        let differing: Vec<_> = rows
+                            .iter()
+                            .filter(|row| !next_rows.contains(row))
+                            .take(3)
+                            .collect();
+                        failures.push(format!(
+                            "the table holds {} rows, not the retyping's {}; rows it should not: {differing:?}",
+                            rows.len(),
+                            next_rows.len()
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!("a fresh query failed: {e}")),
+            }
+            failures_per_iteration.push((k, offset, end, failures));
+            schema = next_schema;
+        }
+        let failed: Vec<_> = failures_per_iteration
+            .iter()
+            .filter(|(_, _, _, failures)| !failures.is_empty())
+            .collect();
+        eprintln!(
+            "{name}: {} iterations, {} with failures; ends {ends:?}",
+            failures_per_iteration.len(),
+            failed.len()
+        );
+        for (k, offset, end, failures) in failed.iter().take(5) {
+            eprintln!(
+                "  iteration {k} (join let go {offset} us after the retyping began, {end:?}): {failures:?}"
+            );
+        }
+        report.push((name, failures_per_iteration.len(), failed.len(), ends));
+    }
+    let failed: usize = report.iter().map(|(_, _, failed, _)| failed).sum();
+    assert_eq!(failed, 0, "iterations with failures: {report:#?}");
+    let ended = |end: MergeEnd| -> usize {
+        report
+            .iter()
+            .map(|(_, _, _, ends)| ends.get(&end).copied().unwrap_or(0))
+            .sum()
+    };
+    assert!(
+        ended(MergeEnd::Ran) > 0 && ended(MergeEnd::RefusedPlannedBefore) > 0,
+        "the merges ran before a retyping and were refused after one installed its schema, so they raced it: {report:#?}"
+    );
     Ok(())
 }
 

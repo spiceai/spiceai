@@ -438,6 +438,14 @@ pub enum Error {
     ))]
     TableSchemaChanging { table: String },
 
+    /// An overwrite that replaces the table's rows and stored schema together
+    /// found the schema changed between its check and the point where it ran
+    /// alone. Nothing changed; retryable with rows read again.
+    #[snafu(display(
+        "Table '{table}' changed its schema while a replacement of its rows and schema waited for earlier writes, so the replacement changed nothing; load the rows again"
+    ))]
+    SchemaChangedBeforeRetyping { table: String },
+
     /// A write planned at a schema the table no longer has, other than one its
     /// current schema widens. Nothing changed; retryable once planned again.
     #[snafu(display(

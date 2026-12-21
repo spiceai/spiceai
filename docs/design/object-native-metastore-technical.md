@@ -690,13 +690,20 @@ and commits the reload as an overwrite that also sets the schema
   (`WriteAdmission::admit_alone`): from the moment it asks, every other write
   of the table is refused with `TableSchemaChanging`, which changes nothing and
   succeeds when sent again, and the overwrite starts only once the writes
-  admitted before it have ended. It admits writes again once the new schema is
-  installed. A write planned or begun at the old schema and admitted after
-  that is refused with `PlannedAtReplacedSchema` before it changes anything,
-  because its rows, filters and keys are typed in the old schema. A write that
-  read the table's schema itself compares that schema with the table's, column
-  by column, a widening still passing: an `INSERT`, a `DELETE`, an `UPDATE`,
-  and a CDC append that read the schema before it waited for the write lock. A
+  admitted before it have ended. One of those, such as a widening, may have
+  changed the schema the overwrite was checked against while it waited, so the
+  overwrite compares the table's schema with that one once it runs alone and,
+  if they differ, is refused with `SchemaChangedBeforeRetyping` before it
+  changes anything; the model's `Retype` checks and commits in one step, and
+  this keeps the code to it. The overwrite admits writes again once the new
+  schema is installed. A write planned or begun at the old schema and admitted
+  after that is refused with `PlannedAtReplacedSchema` before it changes
+  anything, because its rows, filters and keys are typed in the old schema. A
+  write that read the table's schema itself compares that schema with the
+  table's, column by column, a widening still passing: an `INSERT`, a `DELETE`,
+  an `UPDATE`, a `MERGE` (whose join reads the table before the merge is
+  admitted), and a CDC append that read the schema before it waited for the
+  write lock. A
   write whose rows a caller built (a CDC append's source rows, a staged or
   deferred append, a staged upsert's commit, alone or in a transaction) is
   refused when a column's type there is one a retyping replaced and the
