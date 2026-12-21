@@ -105,6 +105,19 @@ steps:
       json:
         - { pointer: /choices/0/message/content, equals: sync answer }
 
+  # What reached the Cloud endpoint, in order: the load-time health check,
+  # then each request with the model's id in place of its name, the stream
+  # options, the tool definitions, and the assistant's tool call and the tool's
+  # result in the follow-up.
+  - source-query: { cloud: log /v1/chat/completions }
+    expect:
+      rows:
+        - [POST, /v1/chat/completions, '{"messages":[{"role":"user","content":"Respond with ''ok''"}],"model":"openai/gpt-4o-mini","max_tokens":300}']
+        - [POST, /v1/chat/completions, '{"messages":[{"role":"user","content":"hello"}],"model":"openai/gpt-4o-mini"}']
+        - [POST, /v1/chat/completions, '{"messages":[{"role":"user","content":"hello"}],"model":"openai/gpt-4o-mini","stream":true,"stream_options":{"include_usage":true}}']
+        - [POST, /v1/chat/completions, '{"messages":[{"role":"user","content":"weather in Paris?"}],"model":"openai/gpt-4o-mini","tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}']
+        - [POST, /v1/chat/completions, '{"messages":[{"role":"user","content":"weather in Paris?"},{"role":"assistant","tool_calls":[{"type":"function","id":"call_1","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},{"role":"tool","content":"sunny-marker","tool_call_id":"call_1"}],"model":"openai/gpt-4o-mini","tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}']
+
   # Every request to the Cloud endpoint, the load-time health check included,
   # carried the key.
   - source-query: { cloud: header /v1/chat/completions x-api-key }
