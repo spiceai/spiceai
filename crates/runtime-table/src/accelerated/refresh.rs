@@ -2233,8 +2233,13 @@ pub(crate) fn get_timestamp(time: SystemTime) -> u128 {
         .as_nanos()
 }
 
+/// Whether a refresh may have changed the acceleration, so cached results and plans
+/// over it are dropped: a completed refresh, or one shutdown stopped part way.
 fn refresh_result_changed_accelerator(result: &super::Result<RefreshOutcome>) -> bool {
-    matches!(result, Ok(RefreshOutcome::Refreshed))
+    matches!(
+        result,
+        Ok(RefreshOutcome::Refreshed) | Err(super::Error::RefreshStoppedByShutdown { .. })
+    )
 }
 
 /// After a refresh task finishes: invalidate plans and search caches, then publish
@@ -3013,6 +3018,13 @@ mod tests {
                 source: datafusion::error::DataFusionError::Execution(
                     "source refresh failed before write".to_string(),
                 ),
+            }
+        )));
+
+        // A refresh shutdown stopped may have written part of its rows.
+        assert!(refresh_result_changed_accelerator(&Err(
+            super::super::Error::RefreshStoppedByShutdown {
+                dataset_name: "t".to_string(),
             }
         )));
     }

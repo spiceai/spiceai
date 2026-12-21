@@ -926,10 +926,9 @@ impl RefreshTask {
             // nothing. It ends without reporting a refresh: a reported refresh records a
             // checkpoint, which would say this build loaded rows it never read, and for a
             // dataset paused because this build reads a column as another type, that the
-            // stored column has that type.
-            return Err(super::Error::RefreshStoppedByShutdown {
-                dataset_name: self.dataset_name.to_string(),
-            });
+            // stored column has that type. `run_once` ends a refresh that shutdown stops
+            // reading or writing the same way.
+            return Err(self.stopped_by_shutdown());
         }
 
         let max_retries = if refresh.retry_enabled {
@@ -990,6 +989,16 @@ impl RefreshTask {
         }
 
         result
+    }
+
+    /// The end of a refresh that shutdown stopped before it finished. It is no
+    /// completed refresh: a completed one records a checkpoint, which would say this
+    /// build loaded rows the refresh may not have read or written. Cached results are
+    /// still dropped, since the refresh may have written part of its rows.
+    fn stopped_by_shutdown(&self) -> super::Error {
+        super::Error::RefreshStoppedByShutdown {
+            dataset_name: self.dataset_name.to_string(),
+        }
     }
 
     async fn run_once(
@@ -1188,9 +1197,8 @@ impl RefreshTask {
             Err(e) => {
                 // During runtime shutdown, refresh tasks are canceled resulting in acceleration error.
                 // This is expected and should not be logged as an error.
-                // Report `Refreshed` so a canceled refresh never keeps cached results.
                 if self.runtime_status.is_shutdown() {
-                    return Ok(RefreshOutcome::Refreshed);
+                    return Err(RetryError::permanent(self.stopped_by_shutdown()));
                 }
                 self.log_refresh_error(
                     inner_err_from_retry_ref(&e),
@@ -1233,9 +1241,8 @@ impl RefreshTask {
         {
             // During runtime shutdown, refresh tasks are canceled resulting in acceleration error.
             // This is expected and should not be logged as an error.
-            // Report `Refreshed` so a canceled refresh never keeps cached results.
             if self.runtime_status.is_shutdown() {
-                return Ok(RefreshOutcome::Refreshed);
+                return Err(RetryError::permanent(self.stopped_by_shutdown()));
             }
             tracing::warn!(
                 "Failed to load data for {} {}: {}",
@@ -5655,9 +5662,113 @@ mod tests {
         match result {
             Err(error @ super::super::Error::RefreshStoppedByShutdown { .. }) => assert_eq!(
                 error.to_string(),
-                "The refresh of dataset 't' did not run: Spice shut down before the dataset's source was reached."
+                "Failed to refresh dataset 't': Spice shut down before the refresh finished."
             ),
             other => panic!("a refresh that never reached its source reported {other:?}"),
+        }
+    }
+
+    /// An acceleration whose writes fail.
+    #[derive(Debug)]
+    struct FailingWrites {
+        rows: Arc<dyn TableProvider>,
+    }
+
+    #[async_trait::async_trait]
+    impl TableProvider for FailingWrites {
+        fn schema(&self) -> SchemaRef {
+            self.rows.schema()
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            self.rows.scan(state, projection, filters, limit).await
+        }
+
+        async fn insert_into(
+            &self,
+            _state: &dyn Session,
+            _input: Arc<dyn ExecutionPlan>,
+            _insert_op: InsertOp,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            Err(DataFusionError::Execution(
+                "the acceleration's disk went away".to_string(),
+            ))
+        }
+    }
+
+    /// A refresh that shutdown stops while it reads its source or writes the
+    /// acceleration did not finish, so it ends without reporting a refresh, which
+    /// would record a checkpoint for rows it may not have written.
+    #[tokio::test]
+    async fn a_refresh_that_shutdown_stops_reading_or_writing_reports_no_refresh() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let one_row = || {
+            Arc::new(
+                MemTable::try_new(
+                    Arc::clone(&schema),
+                    vec![vec![
+                        RecordBatch::try_new(
+                            Arc::clone(&schema),
+                            vec![Arc::new(Int32Array::from(vec![1]))],
+                        )
+                        .expect("one-row batch should be created"),
+                    ]],
+                )
+                .expect("mem table should be created"),
+            ) as Arc<dyn TableProvider>
+        };
+        let empty = || {
+            Arc::new(
+                MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                    .expect("accelerator mem table should be created"),
+            ) as Arc<dyn TableProvider>
+        };
+        let cases: [(&str, Arc<dyn TableProvider>, Arc<dyn TableProvider>); 2] = [
+            (
+                "reading the source",
+                Arc::new(AlwaysFailingScan {
+                    schema: Arc::clone(&schema),
+                    attempts: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                }),
+                empty(),
+            ),
+            (
+                "writing the acceleration",
+                one_row(),
+                Arc::new(FailingWrites { rows: empty() }),
+            ),
+        ];
+        for (stopped, source, accelerator) in cases {
+            let status = runtime_status::RuntimeStatus::new();
+            let task = RefreshTaskBuilder::new(
+                Arc::clone(&status),
+                TableReference::bare("t"),
+                Arc::new(FederatedTable::new_unchecked(source)),
+                None,
+                accelerator,
+                Handle::current(),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
+            )
+            .build();
+            status.mark_shutdown();
+            match task.run(Refresh::new(RefreshMode::Full)).await {
+                Err(error @ super::super::Error::RefreshStoppedByShutdown { .. }) => assert_eq!(
+                    error.to_string(),
+                    "Failed to refresh dataset 't': Spice shut down before the refresh finished.",
+                    "{stopped}"
+                ),
+                other => panic!("a refresh that shutdown stopped {stopped} reported {other:?}"),
+            }
         }
     }
 

@@ -159,10 +159,11 @@ pub enum Error {
     #[snafu(display("{message}"))]
     RefreshNotApplied { message: String },
 
-    /// The runtime shut down while the refresh waited for its source, so it read and
-    /// wrote nothing.
+    /// The runtime shut down before the refresh finished: while it waited for its
+    /// source, read it, or wrote to the acceleration. It is no completed refresh, so
+    /// no checkpoint records it.
     #[snafu(display(
-        "The refresh of dataset '{dataset_name}' did not run: Spice shut down before the dataset's source was reached."
+        "Failed to refresh dataset '{dataset_name}': Spice shut down before the refresh finished."
     ))]
     RefreshStoppedByShutdown { dataset_name: String },
 
