@@ -1034,6 +1034,33 @@ mod tests {
                     commit(&mut state, actions);
                     oracle.live.get_mut(&current).expect("live").remove(&path);
                 }
+                // Compact in place: two or more of the current snapshot's files
+                // leave it and one merged file joins it; every other entry stays.
+                5 if files.len() >= 2 && rng.below(2) == 0 => {
+                    let take = 2 + rng.below(files.len() - 1);
+                    let inputs: Vec<String> = files.keys().take(take).cloned().collect();
+                    let min = inputs.iter().map(|p| files[p].min_seq).min().expect("some");
+                    let max = inputs.iter().map(|p| files[p].max_seq).max().expect("some");
+                    let path = format!("f{next_file}");
+                    next_file += 1;
+                    let mut merged = entry(&path, min);
+                    merged.max_seq = max;
+                    commit(
+                        &mut state,
+                        vec![Action::new(Kind::ReplaceFiles(p::ReplaceFiles {
+                            table_id: TABLE.into(),
+                            snapshot_id: current.clone(),
+                            inputs: inputs.clone(),
+                            outputs: vec![merged.clone()],
+                            applied_deletes: Vec::new(),
+                        }))],
+                    );
+                    let live = oracle.live.get_mut(&current).expect("live");
+                    for input in &inputs {
+                        live.remove(input);
+                    }
+                    live.insert(path, merged);
+                }
                 // Compact: merge two files, carry the rest with one stamped range,
                 // or restat: a new snapshot with one entry changed.
                 5 | 6 if files.len() >= 2 => {

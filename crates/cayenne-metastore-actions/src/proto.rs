@@ -498,6 +498,33 @@ pub struct RemoveGroups {
     pub require_present: bool,
 }
 
+/// A compaction committed in place: `inputs` leave the manifest of
+/// `snapshot_id`, the current snapshot, and `outputs` join it, with the
+/// position deletes in `applied_deletes` (the deletion vectors the outputs
+/// already apply) retired with the inputs. No other file's entry changes, so
+/// files added to the snapshot while the compaction ran stay as they are.
+///
+/// Guards: `snapshot_id` is the table's current snapshot; every input is in
+/// its manifest; `applied_deletes` are exactly the deletion vectors whose
+/// source data file is an input, matched by file name; each output is a new
+/// file, as for `AddFiles`, and none is an input. A build that does not know
+/// this action refuses the record rather than miss the files it retires.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct ReplaceFiles {
+    #[prost(string, tag = "1")]
+    pub table_id: String,
+    #[prost(string, tag = "2")]
+    pub snapshot_id: String,
+    /// Paths of the files the compaction read, as the manifest names them.
+    #[prost(string, repeated, tag = "3")]
+    pub inputs: Vec<String>,
+    #[prost(message, repeated, tag = "4")]
+    pub outputs: Vec<FileEntry>,
+    /// Ids of the deletion vectors the outputs apply.
+    #[prost(string, repeated, tag = "5")]
+    pub applied_deletes: Vec<String>,
+}
+
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct AddDeleteFiles {
     #[prost(string, tag = "1")]
@@ -915,6 +942,10 @@ pub mod action {
         /// only a checkpoint states the unsketched set with it.
         #[prost(message, tag = "48")]
         MarkUnsketched(super::FileKeys),
+        /// A compaction committed in place on the current snapshot
+        /// ([`super::ReplaceFiles`]).
+        #[prost(message, tag = "49")]
+        ReplaceFiles(super::ReplaceFiles),
     }
 }
 
@@ -953,6 +984,7 @@ impl Action {
             Kind::SetCurrentSnapshot(a) => &a.table_id,
             Kind::AdvanceSeq(a) => &a.table_id,
             Kind::AddFiles(a) => &a.table_id,
+            Kind::ReplaceFiles(a) => &a.table_id,
             Kind::RemoveFiles(a) | Kind::ForgetSnapshots(a) => &a.table_id,
             Kind::SetGroup(a) => &a.table_id,
             Kind::RemoveGroups(a) => &a.table_id,
@@ -1031,6 +1063,7 @@ impl Action {
                 Kind::AddFilesFrom(_) => "AddFilesFrom",
                 Kind::AddInlineDeleteFiles(_) => "AddInlineDeleteFiles",
                 Kind::MarkUnsketched(_) => "MarkUnsketched",
+                Kind::ReplaceFiles(_) => "ReplaceFiles",
             },
         }
     }
