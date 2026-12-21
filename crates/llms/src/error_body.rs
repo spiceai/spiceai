@@ -51,6 +51,9 @@ pub(crate) fn client<C: Config>(config: C, read: ErrorReader) -> Client<C> {
 }
 
 /// The `OpenAI` error `type` that `ApiErrorKind` maps back to `status`.
+///
+/// `ApiErrorKind` has no kind for a 408, 409 or 425, which clients retry as they do a server
+/// error. Each gets the server error's type, because an invalid request is not retried.
 pub(crate) fn error_type(status: StatusCode) -> &'static str {
     match status {
         StatusCode::UNAUTHORIZED => "authentication_error",
@@ -58,6 +61,7 @@ pub(crate) fn error_type(status: StatusCode) -> &'static str {
         StatusCode::FORBIDDEN => "permission_error",
         StatusCode::NOT_FOUND => "not_found_error",
         StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+        StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT | StatusCode::TOO_EARLY => "api_error",
         s if s.is_client_error() => "invalid_request_error",
         _ => "api_error",
     }
@@ -123,6 +127,9 @@ mod tests {
             (StatusCode::PAYMENT_REQUIRED, "insufficient_quota"),
             (StatusCode::FORBIDDEN, "permission_error"),
             (StatusCode::NOT_FOUND, "not_found_error"),
+            (StatusCode::REQUEST_TIMEOUT, "api_error"),
+            (StatusCode::CONFLICT, "api_error"),
+            (StatusCode::TOO_EARLY, "api_error"),
             (StatusCode::UNPROCESSABLE_ENTITY, "invalid_request_error"),
             (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
             (StatusCode::INTERNAL_SERVER_ERROR, "api_error"),

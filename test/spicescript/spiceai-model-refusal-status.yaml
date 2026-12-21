@@ -7,8 +7,9 @@ description: >
   after a 429 and fixes its key after a 401, whatever shape the body has: the
   error's fields at the top level, which is what a Spice runtime itself sends;
   an `error` object that names no kind of error Spice knows; and plain text,
-  which is how a Spice runtime refuses a key. Streamed and not. The model still
-  answers the next request. A mock server stands in for the endpoint. Failures
+  which is how a Spice runtime refuses a key. Streamed and not. A 408 reaches the
+  client as a retryable 500 with the message. The model still answers the next
+  request. A mock server stands in for the endpoint. Failures
   in the `OpenAI` shape are in spiceai-provider-failures.yaml.
 
 sources:
@@ -104,6 +105,24 @@ steps:
     expect:
       status: 401
       body-contains: marker-text
+
+  # A timeout is retryable, so it must not become a 400. Spice has no error kind for it: a 500.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          status: 408
+          headers: { content-type: text/plain }
+          body: 'marker-timeout Request Timeout'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "timed out"}]}'
+    expect:
+      status: 500
+      body-contains: marker-timeout
 
   # The model still answers.
   - http:

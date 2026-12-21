@@ -131,6 +131,17 @@ async fn an_unknown_body_is_the_message() {
     assert_eq!(ApiErrorKind::of(&error), Some(ApiErrorKind::RateLimited));
 }
 
+/// A refusal that clients retry is not reported as an invalid request, which they do not retry.
+/// It names no kind, so the client gets a 500 with the endpoint's message.
+#[tokio::test]
+async fn a_retryable_refusal_is_not_an_invalid_request() {
+    for status in [408, 409, 425] {
+        let error = refusal(status, "try again").await;
+        assert_eq!(error.message, "try again", "{status}");
+        assert_eq!(ApiErrorKind::of(&error), None, "{status}");
+    }
+}
+
 /// A server error carries its body as the message and no kind, so the client gets a 500.
 #[tokio::test]
 async fn a_server_error_is_unchanged() {
