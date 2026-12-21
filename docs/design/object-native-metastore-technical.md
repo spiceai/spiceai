@@ -866,7 +866,20 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
 - **The cold tier:** its file list, inline in the state (`AddColdFiles`,
   `ClearColdFiles`, `ClearColdStats`).
 - **Index runs and partitions:** `AddIndexRun`, `RemoveIndexRun` and
-  `AddPartition`.
+  `AddPartition`. A write can upload its lookup-index run before publishing
+  the data. The record that makes the files live then carries `AddIndexRun`
+  for the uploaded run, alongside any full-text run. A replica can load those
+  runs as soon as it follows the data commit. Read-back builds and background
+  merges register their runs in a separate record. A run up to 8 MiB uses one
+  PUT, and larger runs use multipart upload with at most four parts in flight.
+  If the upload for the data commit fails, the record is not published.
+  If the lookup build cannot complete, the data can commit without coverage
+  and uncovered files are read in full. If memory is refused during upload,
+  the writer retains its coverage and registers the runs later. Until then,
+  replicas read the files in full. The model checks that a registered run's
+  object exists and that every file covered by a data commit's run is live in
+  that record. Its control registers a run before its files go live
+  (model: `index-runs`, `index-runs-register-before-files-live`).
 - **Small writes:** the inline tier's rows and deletes, and the insert records
   that track re-inserted keys (`AddInlinedData`, `UpdateInlinedData`,
   `RemoveInlinedData`, `AddInlinedDelete`, `SetInlinedDeletesPublished`,
@@ -1214,8 +1227,8 @@ matters only for a production local mode, which is not planned.
   (about one copy per file in the table), copy its picked files into a scratch
   folder, and copy late appends while writers wait. On S3 the copies run one at
   a time, and the copied files' caches go cold. Position deletes name their
-  file, so they do not survive a copy: the folder blocks subset compaction of
-  tables with position deletes
+  file, so a subset commit must point each carried file's deletes at its copy;
+  a flat table keeps them as they are
   ([decision D1](object-native-metastore.md#data-files)).
 
 ### The live set is committed state
@@ -1583,9 +1596,14 @@ and that the store dates older than the age floor is retired by a commit. An
 upload made before the writer takes the state (table statistics, so a commit
 never waits for one) is held in the process from before its upload until its
 commit returns, and counts as named whatever its age. A dropped dataset's
-blobs go with its folder. A table whose data path is not in the store has no
-directory there; its blobs are named by their BLAKE3 digest under the log's
-`objects/blobs/`, as an earlier build named every blob, and are not reclaimed.
+blobs go with its folder. A table whose data path is not a dataset folder's data
+in the location (`holds_data_at`) has no directory in the location's store,
+even when the path is a URL: a key derived from a path in another bucket or
+directory would put the blob outside every dataset folder, where no sweep and
+no drop reaches it, or, in a local location's store, at a path from the
+filesystem root. Its blobs are named by their BLAKE3 digest under its log's
+`objects/blobs/`, as an earlier build named every blob. They are not reclaimed
+while the dataset lives, and go with the log's folder when it is dropped.
 
 A reader reads a blob lazily, on first use, from the state it holds: a replica
 or a query whose state is older than T can find a replaced blob deleted, as it
@@ -2005,7 +2023,7 @@ Model: `window-storage*`.
     records/<commit>-<attempt>             # a record's payload above the spill bound
     checkpoints/<commit>                   # the state at that commit, as pages listed in order, plus attempt evidence
     pages/<commit>-<blake3>                # a checkpoint page, named by the checkpoint that wrote it
-    objects/blobs/<blake3>                 # blobs of a table whose data path is not in the store, by content hash
+    objects/blobs/<blake3>                 # blobs of a table whose data path is not in the location, by content hash
     leases/writer.json                     # the dataset's writer lease, and its -request.json
     consumer.json                          # the change-source consumer the log is written with
     dropped                                # written when the dataset is dropped; its time starts the drop's retention

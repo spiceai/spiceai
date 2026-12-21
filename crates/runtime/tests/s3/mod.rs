@@ -107,8 +107,10 @@ async fn s3_federation() -> Result<(), anyhow::Error> {
                 batches.push(batch?);
             }
 
-            assert_eq!(batches.len(), 1);
-            assert_eq!(batches[0].num_rows(), 10);
+            // `taxi_trips` spans many files, so the limited rows can arrive in as
+            // many batches as the scan has partitions; only their total is fixed.
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, 10, "rows across {} batches", batches.len());
 
             let mut query_result = rt
                 .datafusion()

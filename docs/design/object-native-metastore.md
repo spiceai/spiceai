@@ -161,6 +161,13 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   ("add these files", "replace these files with their compaction"). Data files
   and bulk content, such as file manifests and the primary-key (PK) index, are
   immutable objects that actions reference.
+- **Lookup indexes follow the data commit.** An append or rewrite that builds a
+  lookup-index run uploads its file before committing and records the run with
+  the files it indexes. The first reader of that version can load the run as
+  it follows the head. The model checks that registered run objects exist and
+  the files covered by a data commit's run are live in that record (model:
+  `index-runs`, `index-runs-register-before-files-live`). Read-back
+  builds and runtime merges register their runs separately.
 - **Acknowledgement points.** Writers buffer changes and commit only when
   something must be acknowledged: a CDC source position every ~2 s, a SQL
   `COMMIT`, or a freshness bound. Remote writes scale with acknowledgements,
@@ -558,7 +565,7 @@ and SlateDB all write data files this way.
   makes each compaction copy every file it does not rewrite, about one copy per
   file in the table, and the copies run one request at a time (a 128 MB copy
   measured P99 2.2 s on S3 Standard). Copied files lose their caches, and
-  position deletes do not survive a copy. None of Iceberg, Delta Lake,
+  each copy's position deletes must be pointed at it. None of Iceberg, Delta Lake,
   DuckLake, Lance, Hudi or Paimon keeps a folder per version.
 - *Alternative: keep staging and copying.* Correct, but each staged file adds a
   write-ahead file, a copy, two deletes and about eight sequential round trips,
