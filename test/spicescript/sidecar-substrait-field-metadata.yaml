@@ -93,11 +93,13 @@ steps:
   - query: SELECT status, sum(amount) AS s FROM orders GROUP BY status ORDER BY s DESC
   # A join with an aggregating subquery, whose columns the join reads through it.
   - query: SELECT c.id, s.total FROM (SELECT customer_id, sum(amount) AS total FROM orders GROUP BY customer_id) s JOIN customers c ON c.id = s.customer_id
-  # INTERSECT and EXCEPT, with a filter on either side.
+  # INTERSECT and EXCEPT, with a filter on either side. A customer has about 15
+  # orders, so nearly every one has an order over 500, and about a fifth have none
+  # over 900: the EXCEPT keeps those.
   - query: SELECT customer_id FROM orders INTERSECT SELECT id FROM customers
   - query: SELECT customer_id FROM orders EXCEPT SELECT id FROM customers
   - query: SELECT customer_id FROM orders WHERE amount > 500 INTERSECT SELECT id FROM customers
-  - query: SELECT id FROM customers EXCEPT SELECT customer_id FROM orders WHERE amount > 500
+  - query: SELECT id FROM customers EXCEPT SELECT customer_id FROM orders WHERE amount > 900
   # A join whose input is a sorted, limited subquery.
   - query: SELECT o.id, c.region FROM (SELECT id, customer_id FROM orders ORDER BY id LIMIT 20) o JOIN customers c ON o.customer_id = c.id
   - query: SELECT o.id, c.region FROM (SELECT * FROM orders ORDER BY id LIMIT 20) o JOIN customers c ON o.customer_id = c.id

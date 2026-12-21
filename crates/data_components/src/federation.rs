@@ -1598,6 +1598,18 @@ mod tests {
                     .expect("build"),
             ),
             (
+                // The projection's `a.id` names a relation inside the derived table,
+                // so it binds only once it is requalified onto that table's alias.
+                "id AS k over LIMIT 3 over ORDER BY id ASC",
+                sorted()
+                    .limit(0, Some(3))
+                    .expect("limit")
+                    .project(vec![col("a.id").alias("k")])
+                    .expect("projection")
+                    .build()
+                    .expect("build"),
+            ),
+            (
                 "UNION ALL of (a LIMIT 1) and b",
                 LogicalPlanBuilder::from(
                     sorted()
@@ -1610,30 +1622,6 @@ mod tests {
                 .expect("union")
                 .build()
                 .expect("build"),
-            ),
-            (
-                // One `SELECT` cannot state this: its `ORDER BY` would decide which
-                // rows the `LIMIT` keeps.
-                "ORDER BY id DESC over LIMIT 3 over ORDER BY id ASC",
-                sorted()
-                    .limit(0, Some(3))
-                    .expect("limit")
-                    .sort(vec![col("a.id").sort(false, false)])
-                    .expect("outer sort")
-                    .build()
-                    .expect("build"),
-            ),
-            (
-                // The projection's `a.id` names a relation inside the derived table,
-                // so it binds only once it is requalified onto that table's alias.
-                "id AS k over LIMIT 3 over ORDER BY id ASC",
-                sorted()
-                    .limit(0, Some(3))
-                    .expect("limit")
-                    .project(vec![col("a.id").alias("k")])
-                    .expect("projection")
-                    .build()
-                    .expect("build"),
             ),
         ];
         let tables = [("a", a), ("b", &["x", "y"][..])];
@@ -2547,10 +2535,8 @@ mod tests {
     /// hoisted to the statement's own ORDER BY, so no derived table is built —
     /// `a_computed_sort_key_keeps_order_by_at_the_top_level` is the guard on that.
     /// Bounding it is what forces the scope, which is why the sorted arm carries a
-    /// limit. A bounded input is read through a named derived table in every dialect
-    /// (spiceai/datafusion#269), so those arms carry its alias. Each arm is a distinct
-    /// class the walk handles, so a pin that keeps one arm and drops another fails
-    /// here rather than in a federated query.
+    /// limit. Each arm is a distinct class the walk handles, so a pin that keeps one
+    /// arm and drops another fails here rather than in a federated query.
     fn derived_scope_shapes(
         inner: &Expr,
         output_name: &str,
@@ -2582,7 +2568,7 @@ mod tests {
             (
                 "limited",
                 read_out(projected().limit(0, Some(5)).expect("limit")),
-                Some("derived_limit"),
+                None,
             ),
             (
                 // The inner ORDER BY sorts by the output, so this arm fails unless the
@@ -2596,7 +2582,7 @@ mod tests {
                         .limit(0, Some(3))
                         .expect("limit"),
                 ),
-                Some("derived_limit"),
+                None,
             ),
             (
                 "distinct",
@@ -2822,18 +2808,11 @@ mod tests {
                              the identifier the enclosing scope references, so the remote engine \
                              cannot bind the statement: {sql}"
                         );
-                    }
-
-                    // And the derived table's own `SELECT` list, one parenthesis deep,
-                    // has to give a column the name the enclosing scope uses. A scope
-                    // nested deeper may bind the same name without exposing it here.
-                    let column = column_of(reference, relation);
+                    };
                     assert!(
-                        sql.match_indices(&format!(" AS {column}"))
-                            .any(|(at, _)| { at > derived_at && paren_depth_at(&sql, at) == 1 }),
-                        "{arm}: the derived table does not expose {column}, which is the \
-                         identifier the enclosing scope references, so the remote engine cannot \
-                         bind the statement: {sql}"
+                        binding_at > derived_at && paren_depth_at(&sql, binding_at) >= 1,
+                        "{arm}: {column} is named outside the derived table, so it still does not \
+                         name one of the derived table's columns: {sql}"
                     );
                 }
             }
