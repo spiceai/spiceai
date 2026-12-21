@@ -3317,3 +3317,38 @@ async fn a_pass_over_a_file_of_unknown_rows_merges_as_one_group() {
     );
     assert_eq!(placed.ids_after_reopen(NAME).await, expected);
 }
+
+/// Planning a split pass's merge groups can fail where planning the whole pick
+/// would not, for a plan only the narrower groups cannot build. The pass then
+/// merges as one group, as it would unsplit, rather than failing: every row of
+/// the picked files is there once, now and after a reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_whose_merge_groups_fail_to_plan_merges_as_one_group() {
+    const NAME: &str = "placed_group_planning_fails";
+    let placed = PlacedTable::create(NAME, one_file_per_append()).await;
+    let provider = &placed.provider;
+    let schema = id_value_schema();
+    for i in 0..8 {
+        insert_batch(provider, id_value_rows(&schema, i * 50, 50)).await;
+    }
+    let listed = list_current(provider).await;
+    assert_eq!(listed.files.len(), 8, "fixture: eight files");
+
+    provider.test_merge_groups.store(3, Ordering::Release);
+    provider
+        .test_fail_merge_group_planning
+        .store(true, Ordering::Release);
+    assert!(
+        rewrite_subset(provider, &whole_set(&listed.files), &listed).await,
+        "the pass commits"
+    );
+
+    let expected: Vec<i64> = (0..400).collect();
+    assert_eq!(scan_sorted_ids(provider).await, expected);
+    assert_eq!(
+        list_current(provider).await.files.len(),
+        1,
+        "the pass merged as one group"
+    );
+    assert_eq!(placed.ids_after_reopen(NAME).await, expected);
+}

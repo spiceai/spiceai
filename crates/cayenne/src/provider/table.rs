@@ -3929,6 +3929,11 @@ pub struct CayenneTableProvider {
     /// commit a merge missing rows.
     #[cfg(test)]
     test_drop_last_merge_group: Arc<AtomicBool>,
+    /// Test-only: while set, planning a split pass's merge groups fails, as a plan
+    /// only the narrower groups cannot build would, so a test sees the pass merge
+    /// as one group instead of failing.
+    #[cfg(test)]
+    test_fail_merge_group_planning: Arc<AtomicBool>,
     /// Test-only: while set, a write records no statistics for its files, as when
     /// their footer statistics cannot be computed, so the catalog records 0 rows
     /// for them.
@@ -17823,6 +17828,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_drop_last_merge_group: Arc::default(),
             #[cfg(test)]
+            test_fail_merge_group_planning: Arc::default(),
+            #[cfg(test)]
             test_skip_file_statistics: Arc::default(),
             #[cfg(test)]
             test_subset_rewrite_closed: Arc::default(),
@@ -20993,6 +21000,8 @@ impl CayenneTableProvider {
             test_merge_groups: Arc::clone(&self.test_merge_groups),
             #[cfg(test)]
             test_drop_last_merge_group: Arc::clone(&self.test_drop_last_merge_group),
+            #[cfg(test)]
+            test_fail_merge_group_planning: Arc::clone(&self.test_fail_merge_group_planning),
             #[cfg(test)]
             test_skip_file_statistics: Arc::clone(&self.test_skip_file_statistics),
             #[cfg(test)]
@@ -31760,7 +31769,8 @@ impl CayenneTableProvider {
         // only as many as leave each group a Mid-tier file's worth of input, so no
         // group's output lands back in the Small tier.
         // Only a pass whose catalog records its picked files' rows is split: the row
-        // check below then proves every group's merge wrote each of their rows once.
+        // check below then shows the groups' merges together passed each of their
+        // rows to a writer once, so no group was dropped or read a file twice.
         let ranges = if one_writer && picked_row_count.is_some() {
             let sizes: Vec<u64> = picked_files
                 .files
@@ -31803,10 +31813,19 @@ impl CayenneTableProvider {
                 .iter()
                 .map(|range| picked_files.narrowed_to(picked_files.files[range.clone()].to_vec()))
                 .collect();
-            match self
+            let planned = self
                 .plan_subset_merge_groups(&state, scan_snapshot_id, &scan_ordering, &order, &groups)
-                .await
-            {
+                .await;
+            #[cfg(test)]
+            let planned = if self.test_fail_merge_group_planning.load(Ordering::Acquire) {
+                Err(Error::Internal {
+                    table: self.table_metadata.table_name.clone(),
+                    message: "test: planning the merge groups failed".to_string(),
+                })
+            } else {
+                planned
+            };
+            match planned {
                 Ok((plans, _)) if plans.iter().any(plan_sorts) => {
                     tracing::debug!(
                         target: "cayenne::compaction",
@@ -31816,24 +31835,35 @@ impl CayenneTableProvider {
                     );
                     None
                 }
-                planned => {
-                    if planned.is_ok() {
-                        tracing::debug!(
-                            target: "cayenne::compaction",
-                            table = %self.table_metadata.table_name,
-                            files = picked_files.files.len(),
-                            groups = ranges.len(),
-                            "Splitting a small-file compaction pass into merge groups"
-                        );
-                    }
+                Ok(planned) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = %self.table_metadata.table_name,
+                        files = picked_files.files.len(),
+                        groups = ranges.len(),
+                        "Splitting a small-file compaction pass into merge groups"
+                    );
                     Some(planned)
+                }
+                // The whole pick is planned again as one merge, as when it is not
+                // split, so a plan only the narrower groups fail on does not fail
+                // the pass.
+                Err(e) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = %self.table_metadata.table_name,
+                        groups = ranges.len(),
+                        error = %e,
+                        "Planning a pass's merge groups failed, so the pass merges as one group"
+                    );
+                    None
                 }
             }
         } else {
             None
         };
         let planned = match grouped {
-            Some(planned) => planned,
+            Some(planned) => Ok(planned),
             None => {
                 self.plan_subset_merge_groups(
                     &state,
