@@ -1220,10 +1220,8 @@ async fn a_subset_compaction_keeps_the_cache_entries_of_the_files_it_carries(
         written >= 1,
         "precondition: the compaction's output is cached too: before {cached:?}, after {now:?}"
     );
-    // Each aggregate answers the three carried files from the cache and computes
-    // only the files the compaction wrote; no file's filter is evaluated again,
-    // since the carried files keep their positions and the compaction recorded
-    // its output's.
+    // Both caches keep the three carried files. Only the compaction's new
+    // files need their aggregates and predicate positions computed on read.
     assert_eq!(
         (
             carried,
@@ -1231,10 +1229,16 @@ async fn a_subset_compaction_keeps_the_cache_entries_of_the_files_it_carries(
             aggregates.0.fills - aggregates.1.fills,
             positions.0.fills - positions.1.fills,
         ),
-        (3, 3 * CARRY_AGGREGATES, written * CARRY_AGGREGATES, 0),
+        (3, 3 * CARRY_AGGREGATES, written * CARRY_AGGREGATES, written),
         "(carried files, aggregate hits, aggregate fills, filter fills) on the run after the sweep: \
          aggregates {aggregates:?}, positions {positions:?}, before {cached:?}, after {now:?}"
     );
+    table
+        .run_carry_statements("repeated after the sweep")
+        .await?;
+    let hot = table.table.predicate_cache_counters();
+    assert_eq!(hot.fills, positions.0.fills);
+    assert_eq!(hot.hits - positions.0.hits, 3 + written);
     Ok(())
 }
 
