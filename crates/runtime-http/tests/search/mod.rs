@@ -1374,7 +1374,7 @@ async fn test_cayenne_file_fts_dml_sync() -> Result<(), anyhow::Error> {
     dataset.acceleration = Some(Acceleration {
         enabled: true,
         engine: Some("cayenne".to_string()),
-        mode: Mode::File,
+        mode: Some(Mode::File),
         primary_key: Some("kb_id".to_string()),
         write_mode: spicepod::acceleration::WriteMode::Acceleration,
         params: Some(spicepod::param::Params::from_string_map(HashMap::from([
