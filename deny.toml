@@ -43,10 +43,6 @@ ignore = [
   # 0.14.3 does not. Remove this entry when all forked crates use `object_store`
   # 0.14.3 or later. Owner: data components/runtime.
   "RUSTSEC-2026-0542",
-  # `proc-macro-error2` is unmaintained. Reached through `tabled_derive`, `tabled`,
-  # `sideway` and `mistralrs-quant` (local models); `sideway` has no newer release.
-  # Owner: llms.
-  "RUSTSEC-2026-0173",
   # `unsafe-libyaml` is unmaintained. Reached through `serde_yaml` in `substrait`
   # (via `datafusion-substrait`); the latest `substrait` still uses `serde_yaml`.
   # Owner: query engine/runtime.

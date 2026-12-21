@@ -682,6 +682,12 @@ sqlparser = { path = "vendor/sqlparser" }
 # Iceberg manifest reads. See vendor/apache-avro/README.md before dropping it.
 apache-avro = { path = "vendor/apache-avro" }
 
+# Fork of `sideway` 0.4.3 that lists `tabled` as a dev-dependency only. The
+# library does not use it, and it pulled the unmaintained `proc-macro-error2`
+# into the build through the `ring` feature of `mistralrs-quant`. Remove when a
+# `sideway` release has the same change (0.5.0 or later).
+sideway = { git = "https://github.com/spiceai/sideway.git", rev = "b8f905453fb3ca49ab3a6f177f3f7824a83f139a" } # branch: spiceai
+
 # Dependencies on crates.io `backoff` 0.4 resolve to the workspace crate.
 backoff = { path = "crates/backoff" }
 
