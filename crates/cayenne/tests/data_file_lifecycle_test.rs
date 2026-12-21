@@ -204,6 +204,7 @@ struct InstanceState {
     gate: parking_lot::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// Delete requests waiting at the gate.
     gated: AtomicUsize,
+    timeout_next_delete: AtomicBool,
     /// Every delete request sent, as the paths it carried.
     deletes: parking_lot::Mutex<Vec<Vec<String>>>,
     /// Requests admitted and not yet finished, counted before the death check
@@ -241,6 +242,7 @@ impl Instance {
                 steps: parking_lot::Mutex::new(Vec::new()),
                 gate: parking_lot::Mutex::new(None),
                 gated: AtomicUsize::new(0),
+                timeout_next_delete: AtomicBool::new(false),
                 deletes: parking_lot::Mutex::new(Vec::new()),
                 in_flight: AtomicUsize::new(0),
                 settled: tokio::sync::Notify::new(),
@@ -447,6 +449,18 @@ impl ObjectStore for Instance {
                     return stream::iter(failed).boxed();
                 }
             };
+            if state.timeout_next_delete.swap(false, Ordering::SeqCst) {
+                use object_store::client::{HttpError, HttpErrorKind};
+
+                return stream::iter([Err(object_store::Error::Generic {
+                    store: "Instance",
+                    source: Box::new(HttpError::new(
+                        HttpErrorKind::Timeout,
+                        std::io::Error::from(std::io::ErrorKind::TimedOut),
+                    )),
+                })])
+                .boxed();
+            }
             if let Some(gate) = gate {
                 state.gated.fetch_add(1, Ordering::SeqCst);
                 let _permit = gate.acquire().await.expect("the gate stays open");
@@ -1313,6 +1327,108 @@ async fn a_reader_that_opened_before_a_sweep_finishes_with_its_rows() {
     process
         .assert_named_files_stored(&location, "after the sweep")
         .await;
+}
+
+/// A timed-out request may still be running at the store. Neither the tail
+/// of this pass nor a new sweep should send another batch during the pause.
+#[tokio::test]
+async fn retired_delete_timeout_defers_the_rest_and_retries_on_an_idle_table() {
+    check_retired_delete_retry(false).await;
+}
+
+#[tokio::test]
+async fn retired_delete_timeout_respects_a_snapshot_hold_at_retry() {
+    check_retired_delete_retry(true).await;
+}
+
+async fn check_retired_delete_retry(take_snapshot: bool) {
+    let (location, process) = Location::create("events", false, SessionConfig::new()).await;
+    let keys: Vec<_> = (0..1_001).map(|i| format!("dead_{i:04}.vortex")).collect();
+    for key in &keys {
+        let path = Path::from(format!(
+            "{}/{}/{key}",
+            location.data_prefix,
+            process.table.table_id()
+        ));
+        location
+            .probe
+            .inner
+            .put_opts(
+                &path,
+                Bytes::from_static(b"retired").into(),
+                PutOptions::default(),
+            )
+            .await
+            .expect("store the orphan");
+    }
+    let catalog = process
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("object-native catalog");
+    let retired = catalog
+        .retire_orphans(process.table.table_id(), &keys)
+        .await
+        .expect("retire two batches");
+    assert_eq!(retired.as_ref(), Some(&keys));
+    let before = location.data_files().await;
+    assert_eq!(before.len(), keys.len());
+
+    process.instance.take_deletes();
+    tokio::time::pause();
+    process
+        .instance
+        .state
+        .timeout_next_delete
+        .store(true, Ordering::SeqCst);
+    process.table.reclaim_retired_snapshots_now().await;
+    assert!(
+        !process
+            .instance
+            .state
+            .timeout_next_delete
+            .load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        location.data_files().await.len(),
+        before.len(),
+        "the second batch must wait"
+    );
+    tokio::time::advance(Duration::from_secs(29)).await;
+    process.table.sweep_retired_files_now().await;
+    assert_eq!(location.data_files().await, before);
+    assert_eq!(process.retired().await, retired);
+
+    if take_snapshot {
+        // A snapshot holds the deletion claim when the retry comes due.
+        let hold = process.table.hold_file_deletions().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(location.data_files().await, before);
+        drop(hold);
+    }
+    // No further commits or explicit sweeps wake the retry.
+    tokio::time::timeout(Duration::from_secs(65), async {
+        while process.retired().await != Some(vec![]) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("the scheduled retry forgets both batches");
+    let batches: Vec<_> = process
+        .instance
+        .take_deletes()
+        .iter()
+        .map(|paths| {
+            paths
+                .iter()
+                .filter(|path| before.contains_key(*path))
+                .count()
+        })
+        .filter(|&size| size > 0)
+        .collect();
+    assert_eq!(batches, [1_000, 250, 250, 250, 250, 1]);
+    assert!(location.data_files().await.is_empty());
 }
 
 /// A process stops in the middle of a sweep: some retired files are deleted,
