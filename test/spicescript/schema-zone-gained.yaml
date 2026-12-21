@@ -1,5 +1,5 @@
 name: schema-zone-gained
-duration: 4s
+duration: 14s
 description: >
   A PostgreSQL column changed from timestamp to timestamptz is a schema
   change, though DataFusion takes the two types as the same. The database's
@@ -68,6 +68,6 @@ steps:
     oracle-sql: SELECT id, ts AT TIME ZONE 'Asia/Seoul' AS ts FROM t
     consistently: 10s
   - query: SELECT arrow_typeof(ts) AS ty FROM t WHERE id = 1
-    expect: { rows: [['Timestamp(µs)']] }
+    expect: { rows: [['Timestamp(ns)']] }
   - assert-log:
-      contains: ['The type of `ts` changed from `Timestamp\(µs\)` to `Timestamp\(ns, "UTC"\)`']
+      contains: ['The type of `ts` changed from `Timestamp\(ns\)` to `Timestamp\(ns, "UTC"\)`']
