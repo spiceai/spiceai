@@ -935,34 +935,48 @@ pub(super) fn check_scanned_schemas(
     Ok(())
 }
 
-/// The first column `scan` was planned with that `current` no longer matches, and how,
-/// for a scan [`scan_matches_schema`] found changed.
+/// The column `scan` was planned with that `current` no longer matches, and how, for a
+/// scan [`scan_matches_schema`] found changed. Columns are matched by name first, so a
+/// column the table lost, retyped or gained is named as such even when it shifts the
+/// columns after it; a column whose name and type still match is named as moved only
+/// when the scan would read it from another position.
 fn scan_schema_change(
     scan: &datafusion::logical_expr::logical_plan::TableScan,
     current: &arrow_schema::Schema,
 ) -> (String, runtime_datafusion::error::PlannedColumnChange) {
     use runtime_datafusion::error::PlannedColumnChange;
     let planned = scan.projected_schema.fields();
-    let change = |bound: &arrow_schema::FieldRef, live: Option<&arrow_schema::FieldRef>| match live
-    {
-        Some(live)
-            if live.name() == bound.name()
-                && live.data_type() == bound.data_type()
-                && live.is_nullable() == bound.is_nullable() =>
-        {
-            None
+    for bound in planned {
+        match current.field_with_name(bound.name()) {
+            Err(_) => return (bound.name().clone(), PlannedColumnChange::Removed),
+            Ok(live)
+                if live.data_type() != bound.data_type()
+                    || live.is_nullable() != bound.is_nullable() =>
+            {
+                return (
+                    bound.name().clone(),
+                    PlannedColumnChange::Retyped {
+                        old_type: bound.data_type().clone(),
+                        old_nullable: bound.is_nullable(),
+                        new_type: live.data_type().clone(),
+                        new_nullable: live.is_nullable(),
+                    },
+                );
+            }
+            Ok(_) => {}
         }
-        Some(live) if live.name() == bound.name() => Some(PlannedColumnChange::Retyped {
-            old_type: bound.data_type().clone(),
-            old_nullable: bound.is_nullable(),
-            new_type: live.data_type().clone(),
-            new_nullable: live.is_nullable(),
-        }),
-        _ => Some(match current.field_with_name(bound.name()) {
-            Ok(_) => PlannedColumnChange::Moved,
-            Err(_) => PlannedColumnChange::Removed,
-        }),
-    };
+    }
+    // A scan of every column was planned with all of them, so a column it lacks was
+    // added. A projection names only its own columns, so for one a column added before
+    // them shows as the first of them moving.
+    if scan.projection.is_none()
+        && let Some(added) = current
+            .fields()
+            .iter()
+            .find(|live| planned.iter().all(|bound| bound.name() != live.name()))
+    {
+        return (added.name().clone(), PlannedColumnChange::Added);
+    }
     let live_at = |position: usize| match &scan.projection {
         Some(indices) => indices
             .get(position)
@@ -972,28 +986,21 @@ fn scan_schema_change(
     planned
         .iter()
         .enumerate()
-        .find_map(|(position, bound)| {
-            change(bound, live_at(position)).map(|change| (bound.name().clone(), change))
-        })
-        .or_else(|| {
-            // Every planned column is in place, so the table has one more.
-            let extra = match &scan.projection {
-                Some(indices) => indices
-                    .get(planned.len())
-                    .and_then(|&index| current.fields().get(index)),
-                None => current.fields().get(planned.len()),
-            };
-            extra.map(|added| (added.name().clone(), PlannedColumnChange::Added))
-        })
-        .unwrap_or_else(|| {
-            (
-                planned
-                    .iter()
-                    .next()
-                    .map_or_else(String::new, |field| field.name().clone()),
-                PlannedColumnChange::Moved,
-            )
-        })
+        .find(|(position, bound)| live_at(*position).is_none_or(|live| live.name() != bound.name()))
+        .or_else(|| planned.iter().enumerate().next())
+        .map_or_else(
+            || {
+                (
+                    current
+                        .fields()
+                        .iter()
+                        .next()
+                        .map_or_else(String::new, |field| field.name().clone()),
+                    PlannedColumnChange::Moved,
+                )
+            },
+            |(_, bound)| (bound.name().clone(), PlannedColumnChange::Moved),
+        )
 }
 
 fn scan_matches_schema(
@@ -10486,6 +10493,111 @@ mod tests {
                 plan_matches_scanned_tables(&plan),
                 projection.is_some(),
                 "{projection:?}: added"
+            );
+        }
+    }
+
+    /// The refusal of a plan whose table changed names the column that changed and how,
+    /// matching columns by name, so a column added or removed before others is not
+    /// reported as the others moving.
+    #[test]
+    fn a_planned_schema_change_names_the_column_that_changed() {
+        use arrow::datatypes::{DataType, Field};
+        use datafusion::logical_expr::LogicalPlanBuilder;
+
+        let field = |name: &str, data_type: DataType| Field::new(name, data_type, true);
+        let planned = Arc::new(Schema::new(vec![
+            field("id", DataType::Int32),
+            field("v", DataType::Int32),
+            field("s", DataType::Utf8),
+        ]));
+        let cases: Vec<(Option<Vec<usize>>, Vec<Field>, &str)> = vec![
+            (
+                None,
+                vec![
+                    field("id", DataType::Int32),
+                    field("x", DataType::Int32),
+                    field("v", DataType::Int32),
+                    field("s", DataType::Utf8),
+                ],
+                "Cause: column 'x' was added",
+            ),
+            (
+                None,
+                vec![
+                    field("id", DataType::Int32),
+                    field("v", DataType::Int32),
+                    field("s", DataType::Utf8),
+                    field("x", DataType::Int32),
+                ],
+                "Cause: column 'x' was added",
+            ),
+            (
+                None,
+                vec![field("id", DataType::Int32), field("s", DataType::Utf8)],
+                "Cause: column 'v' was removed",
+            ),
+            (
+                None,
+                vec![
+                    field("id", DataType::Int32),
+                    field("s", DataType::Utf8),
+                    field("v", DataType::Int64),
+                ],
+                "Cause: column 'v' changed from `Int32` to `Int64`",
+            ),
+            (
+                None,
+                vec![
+                    field("id", DataType::Int32),
+                    field("s", DataType::Utf8),
+                    field("v", DataType::Int32),
+                ],
+                "Cause: column 'v' moved to another position",
+            ),
+            (
+                Some(vec![0, 2]),
+                vec![field("id", DataType::Int32), field("s", DataType::Utf8)],
+                "Cause: column 's' moved to another position",
+            ),
+            (
+                Some(vec![0, 2]),
+                vec![field("id", DataType::Int32), field("v", DataType::Int32)],
+                "Cause: column 's' was removed",
+            ),
+            (
+                Some(vec![2]),
+                vec![
+                    field("id", DataType::Int32),
+                    field("v", DataType::Int32),
+                    field("s", DataType::Utf8View),
+                ],
+                "Cause: column 's' changed from `Utf8` to `Utf8View`",
+            ),
+        ];
+        for (projection, live, cause) in cases {
+            let source = Arc::new(ChangingSource(parking_lot::Mutex::new(Arc::clone(
+                &planned,
+            ))));
+            let plan = LogicalPlanBuilder::scan(
+                "t",
+                Arc::clone(&source) as Arc<dyn datafusion::logical_expr::TableSource>,
+                projection.clone(),
+            )
+            .expect("scan")
+            .build()
+            .expect("plan");
+            *source.0.lock() = Arc::new(Schema::new(live.clone()));
+            let error = check_scanned_schemas(&plan, None)
+                .expect_err("a plan of a changed table is refused");
+            let refusal = runtime_datafusion::error::schema_changed_while_planning(&error)
+                .expect("the refusal is classified");
+            assert_eq!(
+                refusal.to_string(),
+                format!(
+                    "Failed to run the query on dataset 't', so it returned no rows. {cause} while the query was planned. Retry the query: it is planned again with the dataset's current columns. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change"
+                ),
+                "{projection:?} {live:?}"
             );
         }
     }
