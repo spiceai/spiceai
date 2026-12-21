@@ -643,7 +643,9 @@ same way; see
   starts over from the newer head; it returns that head's state, never a mix.
   A replica on a replicated copy treats a missing listed batch, spilled
   record or checkpoint page as pending replication. It retries at the gap,
-  leaving the read position at the last commit it has read. It ignores a
+  leaving the read position at the last commit it has read. A payload its
+  head carries (`newest_payload`) is read from that head, so the replica
+  waits for that record's object only under a later head. It ignores a
   head with a lower commit or floor in the same
   incarnation, and handles incarnation changes as in the shared location.
 - **A data file the committed state names and the store cannot serve fails the

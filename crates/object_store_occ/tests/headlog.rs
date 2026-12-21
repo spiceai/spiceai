@@ -3453,3 +3453,84 @@ async fn headlog_copy_open_reports_missing_checkpoint_page() {
         assert_eq!(opened.checkpoint_root, Some(Bytes::from(vec![1; 100])));
     }
 }
+
+/// A copy of a log whose spilled payloads ride in their heads. The newest
+/// record's payload is read from the head, before its object exists. A record
+/// whose payload object has not arrived at the copy is not read: the open
+/// reports it, and a poll retries without advancing until the object arrives.
+#[tokio::test]
+async fn headlog_copy_waits_for_a_payload_object_that_has_not_arrived() {
+    for backend in backends() {
+        let (_gated, mut writer) = newest_payload_log(&backend).await;
+        let (mut reader, _) =
+            Reader::open_with_late_arrival(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect("copy reader");
+        let payloads = |records: Vec<object_store_occ::headlog::RecordWithCommit>| {
+            records
+                .into_iter()
+                .map(|entry| (entry.commit, entry.record.payload))
+                .collect::<Vec<_>>()
+        };
+
+        let first = Bytes::from(vec![1; 100]);
+        let first_receipt = append(&mut writer, first.clone()).await;
+        assert_eq!(
+            object_bytes(&backend, &spilled_object(&backend, 1, &first_receipt)).await,
+            None,
+            "the newest payload rides in the head and has no object yet"
+        );
+        let Poll::Records(records) = reader.poll().await.expect("the head's payload") else {
+            panic!("expected the first record");
+        };
+        assert_eq!(payloads(records), vec![(1, first.clone())]);
+
+        let second = Bytes::from(vec![2; 100]);
+        let second_receipt = append(&mut writer, second.clone()).await;
+        let third = Bytes::from(vec![3; 100]);
+        append(&mut writer, third.clone()).await;
+        let second_object = spilled_object(&backend, 2, &second_receipt);
+        let second_bytes = object_bytes(&backend, &second_object)
+            .await
+            .expect("the second payload's object is written before a head drops the payload");
+        backend
+            .store
+            .delete(&second_object)
+            .await
+            .expect("the second payload's object has not arrived");
+
+        assert!(matches!(
+            Reader::open_with_late_arrival(Arc::clone(&backend.store), backend.prefix.clone())
+                .await,
+            Err(object_store_occ::headlog::Error::NotArrived {
+                source: object_store::Error::NotFound { .. },
+            })
+        ));
+        assert_eq!(
+            reader.poll().await.expect("a payload object is pending"),
+            Poll::NotArrived
+        );
+        assert_eq!(reader.state().head.commit, 1);
+
+        backend
+            .store
+            .put(&second_object, second_bytes.into())
+            .await
+            .expect("the second payload's object arrives");
+        let Poll::Records(records) = reader.poll().await.expect("the arrived payload") else {
+            panic!("expected the second and third records");
+        };
+        assert_eq!(
+            payloads(records),
+            vec![(2, second.clone()), (3, third.clone())]
+        );
+        let (_, opened) =
+            Reader::open_with_late_arrival(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect("complete open");
+        assert_eq!(
+            payloads(opened.records),
+            vec![(1, first), (2, second), (3, third)]
+        );
+    }
+}
