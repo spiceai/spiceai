@@ -59,8 +59,8 @@ pub struct QueryArgs {
     no_wait: bool,
 
     /// Maximum time to wait for query completion (e.g., "30s", "5m")
-    #[arg(long)]
-    timeout: Option<humantime::Duration>,
+    #[arg(long, value_parser = util::humantime::parse_duration)]
+    timeout: Option<std::time::Duration>,
 
     /// Output format (applies to query results when SQL is provided)
     #[arg(long, short = 'o', default_value = "table")]

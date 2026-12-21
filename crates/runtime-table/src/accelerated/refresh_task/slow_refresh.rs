@@ -130,7 +130,7 @@ fn format_duration(duration: Duration) -> String {
     } else {
         Duration::from_millis(duration.subsec_millis().into())
     };
-    humantime::format_duration(rounded).to_string()
+    util::humantime::format_duration(rounded).to_string()
 }
 
 /// Logs the warning if the refresh is still running after `slow.elapsed`. Dropping the
