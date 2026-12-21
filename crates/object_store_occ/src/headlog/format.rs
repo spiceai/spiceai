@@ -231,14 +231,15 @@ const PACKED_TRAILER: usize = 16;
 /// endian) and [`PACKED_MAGIC`]. A page this checkpoint writes is listed with
 /// its offset in `body`, which is its offset in the object, so a reader of a
 /// later checkpoint fetches it with one ranged read.
-pub(super) fn encode_packed(body: &[u8], checkpoint: &Checkpoint) -> Vec<u8> {
-    let encoded = checkpoint.encode_to_vec();
-    let mut object = Vec::with_capacity(body.len() + encoded.len() + PACKED_TRAILER);
-    object.extend_from_slice(body);
-    object.extend_from_slice(&encoded);
-    object.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
-    object.extend_from_slice(PACKED_MAGIC);
-    object
+/// The object is `body` extended in place, so the pages are not copied.
+pub(super) fn encode_packed(mut body: Vec<u8>, checkpoint: &Checkpoint) -> Vec<u8> {
+    let len = checkpoint.encoded_len();
+    body.reserve(len + PACKED_TRAILER);
+    // Encoding into a `Vec` with the room reserved cannot fail.
+    let _ = checkpoint.encode(&mut body);
+    body.extend_from_slice(&(len as u64).to_le_bytes());
+    body.extend_from_slice(PACKED_MAGIC);
+    body
 }
 
 /// The checkpoint a checkpoint object holds: the whole object, or, when

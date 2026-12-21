@@ -331,16 +331,12 @@ impl Pending {
 /// fills first.
 pub const CHECKPOINT_AFTER_BATCHES: usize = 8;
 
-/// How many of a checkpoint's pages upload at once to a local directory.
-///
-/// A local store makes each page durable with a flush of the device, which the
-/// device takes one at a time. Many at once only form a queue, and the next
-/// commit's own flushes wait behind all of it; two keep the upload moving
-/// while a commit waits behind at most those two. An object store takes pages
-/// in parallel ([`object_store_occ::headlog::DEFAULT_PAGE_UPLOADS`]). Measured
-/// on one local disk; a directory on a network file system gets the same two,
-/// which its upload outlasts well within the batches a commit lets it fall
-/// behind.
+/// How many pages a checkpoint reads at once from older checkpoint objects on
+/// a local directory, to write them again. A packed checkpoint writes its new
+/// pages as one object, so this bounds only those reads. The value was chosen
+/// when each page was its own durable write, which a local device takes one at
+/// a time; reads have not been measured, so it stays at two. An object store
+/// takes [`object_store_occ::headlog::DEFAULT_PAGE_UPLOADS`].
 pub const LOCAL_CHECKPOINT_PAGE_UPLOADS: usize = 2;
 
 /// Head-log tuning for a native catalog.
@@ -354,8 +350,10 @@ pub struct NativeCatalogConfig {
     /// newest one; at most half of what the head can list
     /// (`HeadLogConfig::max_listed_batches`).
     pub checkpoint_after_batches: usize,
-    /// How many of a checkpoint's pages upload at once
-    /// ([`LOCAL_CHECKPOINT_PAGE_UPLOADS`] for a catalog on a local directory).
+    /// How many pages a checkpoint reads at once from older checkpoint
+    /// objects to write them again ([`LOCAL_CHECKPOINT_PAGE_UPLOADS`] for a
+    /// catalog on a local directory). A packed checkpoint writes its new pages
+    /// in one object.
     pub checkpoint_page_uploads: usize,
     /// How long checkpoints keep the evidence that resolves an uncertain commit.
     pub attempt_horizon: std::time::Duration,

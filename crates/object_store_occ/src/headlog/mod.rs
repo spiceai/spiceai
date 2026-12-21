@@ -775,7 +775,8 @@ impl Writer {
     /// from this writer once made, so it can run beside later commits. Its bytes
     /// depend only on the log up to `at` and `root`, so it may land after other
     /// commits, or after this writer stops. [`Self::record_checkpoint`] then
-    /// publishes its floor with the next commit.
+    /// publishes its floor with the next commit. On a packed log (see
+    /// [`Self::stage_packed_checkpoint`]) the checkpoint is staged packed.
     /// # Errors
     /// Returns an error for a non-boundary commit or a pending attempt.
     pub fn stage_checkpoint(
@@ -812,6 +813,10 @@ impl Writer {
     /// runs beside the commits on the same store, so on a store that takes its
     /// durable writes one at a time, many at once form a queue the next commit's
     /// own writes wait behind.
+    ///
+    /// On a packed log (see [`Self::stage_packed_checkpoint`]) the checkpoint
+    /// is staged packed instead: its new pages go into its own object, and
+    /// `page_uploads` bounds the pages read again.
     /// # Errors
     /// Returns an error for a non-boundary commit or a pending attempt.
     pub fn stage_paged_checkpoint(
@@ -1059,9 +1064,12 @@ impl Writer {
                     (Bytes::new(), refs, None)
                 }
             };
+            // Only the pages kept from the floor's own object needed it.
+            drop(floor_object);
             upload.pages_us = started.elapsed().as_micros();
             let started = std::time::Instant::now();
             let (body, packs) = packed.unwrap_or_default();
+            let body_len = body.len() as u64;
             let checkpoint = Checkpoint {
                 root,
                 attempts,
@@ -1072,11 +1080,11 @@ impl Writer {
                 packs,
             };
             let encoded = if form == Form::Packed {
-                encode_packed(&body, &checkpoint)
+                encode_packed(body, &checkpoint)
             } else {
                 checkpoint.encode_to_vec()
             };
-            upload.checkpoint_bytes = encoded.len() as u64;
+            upload.checkpoint_bytes = encoded.len() as u64 - body_len;
             let digest = blake3::hash(&encoded).as_bytes().to_vec();
             immutable(
                 store.as_ref(),
@@ -1225,10 +1233,12 @@ pub struct CheckpointUpload {
     /// Pages the root has, and their bytes.
     pub pages: usize,
     pub bytes: u64,
-    /// Pages uploaded because the floor's checkpoint did not list them.
+    /// Pages uploaded: those the floor's checkpoint did not list, and, for a
+    /// packed checkpoint, those it wrote again from an older object.
     pub uploaded_pages: usize,
     pub uploaded_bytes: u64,
-    /// The checkpoint object itself.
+    /// The checkpoint's encoding: the checkpoint object, or, for a packed
+    /// one, the object less the pages it holds (`uploaded_bytes`).
     pub checkpoint_bytes: u64,
     /// Of the uploaded pages, those a packed checkpoint wrote again from an
     /// older object, and their bytes.
@@ -1485,9 +1495,15 @@ async fn fetch_pages(
                         .collect::<Result<Vec<_>>>()?;
                     let start = ranges.iter().map(|r| r.start).min().unwrap_or_default();
                     let end = ranges.iter().map(|r| r.end).max().unwrap_or_default();
-                    let span = store
-                        .get_range(&numbered(prefix, CHECKPOINTS, at), start..end)
-                        .await?;
+                    // Pages of no bytes need no read; a store refuses an
+                    // empty range.
+                    let span = if end == start {
+                        Bytes::new()
+                    } else {
+                        store
+                            .get_range(&numbered(prefix, CHECKPOINTS, at), start..end)
+                            .await?
+                    };
                     if span.len() as u64 != end - start {
                         return invalid("checkpoint page lies outside its object");
                     }

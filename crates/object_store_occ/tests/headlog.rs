@@ -3065,3 +3065,46 @@ async fn headlog_packed_checkpoint_repacks_without_reading_gaps() {
         Some([big(1), big(5), big(6)].concat().into())
     );
 }
+
+/// A page of no bytes in an older packed object that a checkpoint writes
+/// again needs no read: a store refuses an empty range, and the upload must
+/// not fail on it.
+#[tokio::test]
+async fn headlog_packed_checkpoint_repacks_an_empty_page() {
+    for backend in backends() {
+        let (mut writer, ..) = spilling_log(&backend).await;
+        let stage = async |writer: &mut Writer, contents: Vec<Option<u8>>| {
+            for _ in 0..7 {
+                append(writer, Bytes::from_static(b"between checkpoints")).await;
+            }
+            writer.wait_for_sealing().await;
+            let at = *writer.state().head.batches.last().expect("batch");
+            let upload = writer
+                .stage_packed_checkpoint(at, DEFAULT_PAGE_UPLOADS, move || {
+                    contents
+                        .iter()
+                        .map(|b| {
+                            PageOut::new(b.map_or_else(Bytes::new, |b| Bytes::from(vec![b; 100])))
+                        })
+                        .collect()
+                })
+                .expect("stage")
+                .await
+                .expect("upload");
+            writer.record_checkpoint(at).expect("record");
+            append(writer, Bytes::from_static(b"publishes the floor")).await;
+            upload
+        };
+        // The first object holds page 1 and the empty page; the second keeps
+        // both by reference; the third drops page 1, leaving the first object
+        // with no live bytes, so the empty page is written again.
+        stage(&mut writer, vec![Some(1), None]).await;
+        stage(&mut writer, vec![Some(1), None, Some(2)]).await;
+        let upload = stage(&mut writer, vec![None, Some(3)]).await;
+        assert_eq!((upload.repacked_pages, upload.repacked_bytes), (1, 0));
+        assert_eq!(
+            opened_root(&backend).await,
+            Some(Bytes::from(vec![3_u8; 100]))
+        );
+    }
+}

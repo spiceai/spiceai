@@ -1343,9 +1343,9 @@ pub(super) fn object_native_location(source: &dyn AccelerationSource) -> Result<
     })
 }
 
-/// How many of a checkpoint's pages the catalog at `location` uploads at once:
-/// fewer to a local directory, whose durable writes the device takes one at a
-/// time, than to an object store.
+/// How many pages a checkpoint of the catalog at `location` reads at once
+/// from older checkpoint objects to write them again: fewer from a local
+/// directory than from an object store.
 fn checkpoint_page_uploads(location: &str) -> usize {
     let local = url::Url::parse(location).is_ok_and(|location| location.scheme() == "file");
     if local {
