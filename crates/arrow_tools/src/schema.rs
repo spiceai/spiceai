@@ -352,8 +352,8 @@ pub fn schema_difference(expected: &Schema, actual: &Schema) -> Option<String> {
 ///
 /// `engine_rewrites` are the acceleration engine's own rewrites of a source type it stores
 /// differently, such as a nanosecond timestamp a table created by an older Cayenne keeps
-/// in microseconds. A stored type that is the engine's rewrite of the source's is the
-/// engine's, not a change of the source.
+/// in microseconds. A stored type that is the source's, or the engine's rewrite of it, is
+/// no change of the source.
 #[must_use]
 pub fn stored_schema_difference(
     stored: &Schema,
@@ -370,6 +370,7 @@ pub fn stored_schema_difference(
                 stored_field.data_type(),
                 source_field.data_type(),
             )
+            && timestamps_differ(stored_field.data_type(), source_field.data_type())
             && timestamps_differ(
                 stored_field.data_type(),
                 &crate::type_rewrite::rewrite_data_type(source_field.data_type(), engine_rewrites),
@@ -835,6 +836,46 @@ mod tests {
                 stored_schema_difference(&stored, &source, &[]).is_some(),
                 "without the rules every pair differs: {stored:?} against {source:?}"
             );
+        }
+        // A table that keeps the unit its source reports, as one created now does,
+        // stores the source's own type, which the rules would rewrite: no change. A
+        // source whose unit changed from the stored one is one, rules or none.
+        for (stored, source, differs) in [
+            (
+                ts(TimeUnit::Nanosecond, Some("UTC")),
+                ts(TimeUnit::Nanosecond, Some("UTC")),
+                false,
+            ),
+            (
+                ts(TimeUnit::Nanosecond, None),
+                ts(TimeUnit::Nanosecond, None),
+                false,
+            ),
+            (
+                listed(ts(TimeUnit::Nanosecond, Some("UTC"))),
+                listed(ts(TimeUnit::Nanosecond, Some("UTC"))),
+                false,
+            ),
+            (
+                ts(TimeUnit::Nanosecond, Some("UTC")),
+                ts(TimeUnit::Microsecond, Some("UTC")),
+                true,
+            ),
+            (
+                ts(TimeUnit::Millisecond, None),
+                ts(TimeUnit::Second, None),
+                true,
+            ),
+        ] {
+            let (stored, source) = (one(stored), one(source));
+            for rules in [RULES, &[]] {
+                assert_eq!(
+                    stored_schema_difference(&stored, &source, rules).is_some(),
+                    differs,
+                    "{stored:?} against {source:?}, {} rules",
+                    rules.len()
+                );
+            }
         }
     }
 
