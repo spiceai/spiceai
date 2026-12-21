@@ -83,6 +83,7 @@ use vortex_btrblocks::schemes::{float, integer, string};
 use vortex_btrblocks::{
     BtrBlocksCompressor, BtrBlocksCompressorBuilder, CompressionSessionExt, SchemeExt, SchemeId,
 };
+use vortex_io::session::RuntimeSessionExt as _;
 use vortex_session::VortexSession;
 
 /// The session every Cayenne write uses, built once: the default encodings,
@@ -92,7 +93,12 @@ use vortex_session::VortexSession;
 /// and fails the write on any other (`Serialized array ID … not permitted by
 /// ctx`). Every compressor below starts from this session, which keeps only the
 /// schemes whose encodings those editions permit.
-static WRITE_SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::default);
+///
+/// Its writes run on whichever Tokio runtime calls them. A default session instead binds the
+/// runtime found on the thread that first touches it, and has none when that thread is outside
+/// Tokio, which fails every later write with `Runtime handle not configured`.
+static WRITE_SESSION: LazyLock<VortexSession> =
+    LazyLock::new(|| VortexSession::default().with_tokio());
 
 /// The session every Cayenne write format uses: the one its write strategies are built from.
 pub(crate) fn write_session() -> VortexSession {
@@ -1209,6 +1215,79 @@ mod tests {
         );
         assert!(full_file.len() > default_file.len() / 2);
         assert_eq!(read_file(full_file, &batch).await, batch);
+    }
+
+    /// String-column searches of the array itself (not of a sample) seen by
+    /// [`StringSearchCounter`].
+    static STRING_SEARCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A scheme that never wins and counts how often a write searches a string column.
+    #[derive(Debug)]
+    struct StringSearchCounter;
+
+    impl vortex::compressor::Scheme for StringSearchCounter {
+        fn scheme_name(&self) -> &'static str {
+            "spice.test.string_search_counter"
+        }
+
+        fn matches(&self, canonical: &vortex::array::Canonical) -> bool {
+            matches!(canonical, vortex::array::Canonical::VarBinView(_))
+        }
+
+        fn produced_encodings(&self) -> Vec<vortex::array::ArrayId> {
+            Vec::new()
+        }
+
+        fn expected_compression_ratio(
+            &self,
+            _data: &vortex_btrblocks::ArrayAndStats,
+            compress_ctx: vortex_btrblocks::CompressorContext,
+            _exec_ctx: &mut ExecutionCtx,
+        ) -> vortex_compressor::scheme::CompressionEstimate {
+            if !compress_ctx.is_sample() {
+                STRING_SEARCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            vortex_compressor::scheme::CompressionEstimate::Verdict(
+                vortex_compressor::scheme::EstimateVerdict::Skip,
+            )
+        }
+
+        fn compress(
+            &self,
+            _compressor: &vortex_btrblocks::CascadingCompressor,
+            _data: &vortex_btrblocks::ArrayAndStats,
+            _compress_ctx: vortex_btrblocks::CompressorContext,
+            _exec_ctx: &mut ExecutionCtx,
+        ) -> VortexResult<vortex::array::ArrayRef> {
+            unreachable!("a skipped scheme is never compressed with")
+        }
+    }
+
+    /// A maintenance write (the full tier) chooses a column's encodings on its first data block
+    /// and replays them on the next ones while they fit, instead of searching every block: the
+    /// Vortex fork's per-column plan reuse (`docs/dev/fork_patches.md`, vortex). Each 8,192-row
+    /// block of ~200-byte strings is a data block of its own (over the 1 MiB target, under the
+    /// 4 MiB cap), so without reuse each of the 40 searches. The file reads back as written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_maintenance_write_reuses_encoding_choices_across_data_blocks() {
+        let blocks = 40;
+        let batch = keyed_strings(blocks * 8192, 200);
+
+        let before = STRING_SEARCHES.load(std::sync::atomic::Ordering::Relaxed);
+        let (file, _) = write_file(
+            Some(write_strategy(
+                full_compressor_for(&CompressionStrategy::Btrblocks)
+                    .with_new_scheme(&StringSearchCounter),
+            )),
+            &batch,
+        )
+        .await;
+        let searches = STRING_SEARCHES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert!(
+            searches <= blocks / 2,
+            "{blocks} data blocks of one string column searched {searches} times"
+        );
+        assert_eq!(read_file(file, &batch).await, batch);
     }
 
     /// Reads a file written by [`write_file`] back as one batch with `like`'s schema.
