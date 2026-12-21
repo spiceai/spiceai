@@ -111,10 +111,11 @@ pub(crate) enum TombstoneActivation {
     /// It commits inactive; the publish activates it in memory and queues its
     /// durable flip.
     AtPublish,
-    /// It commits active, in the record that makes the replacement live (a
-    /// keyed write into a new protected snapshot at final keys), and its id is
-    /// in the table's `inlined_tombstones_awaiting_publish` until the publish,
-    /// which then neither activates it in memory nor queues a flip.
+    /// It commits active, in the record that makes the replacement live, and
+    /// the publish neither activates it in memory nor queues a flip. Its id is
+    /// in the table's `inlined_tombstones_awaiting_publish` from before the
+    /// commit until the publish, which removes it; a write that did not commit
+    /// removes it too, and one whose outcome is unknown keeps it.
     Committed,
 }
 
@@ -141,6 +142,8 @@ impl PreparedOnConflictDeletionPublish {
                 pending_durable_flips: &payload.pending_durable_flips,
                 dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
                 files: &[],
+                full_text_run: None,
+                lookup_runs: &[],
             })
     }
 
@@ -503,6 +506,26 @@ pub(crate) struct RowCountExactnessTaintingDeletionSink {
     pub(crate) inner: Arc<dyn DeletionSink>,
 }
 
+/// The outermost sink of a user `DELETE`: it admits the delete as one write
+/// (`super::hand_over`) and runs the sinks it wraps within it, so what they
+/// change before the inner delete (the row count's exactness) and after it
+/// (the in-memory tier) is part of the write a take-over waits for.
+pub(crate) struct AdmittedDeletionSink {
+    pub(crate) table: CayenneTableProvider,
+    pub(crate) inner: Arc<dyn DeletionSink>,
+}
+
+#[async_trait]
+impl DeletionSink for AdmittedDeletionSink {
+    async fn delete_from(
+        &self,
+        context: Arc<TaskContext>,
+    ) -> std::result::Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        let permit = self.table.admit_write()?;
+        permit.within(self.inner.delete_from(context)).await
+    }
+}
+
 #[async_trait]
 impl DeletionSink for RowCountExactnessTaintingDeletionSink {
     async fn delete_from(
@@ -613,13 +636,6 @@ impl DeletionSink for PkKeysetInvalidatingDeletionSink {
             if !self.table.upsert_bloom_eligible() {
                 self.table.clear_cached_pk_keyset();
             }
-            // Drop the per-file stats `CayenneTableProvider::collect_scan_file_statistics`
-            // caches. Without this, a follow-up `COUNT(*)` (or any other stats-driven
-            // query) is served the row count we computed *before* this delete added
-            // its rows to the position-based deletion vector, so the count is stale —
-            // see `tests/position_based_deletion_test.rs::test_position_based_sequential_deletes`.
-            // (Independent of the keyset: always invalidate so counts stay fresh.)
-            self.table.invalidate_scan_file_statistics();
         }
         Ok(deleted)
     }
@@ -684,11 +700,17 @@ impl DeletionSink for InlineAwareDeletionSink {
         let _write_guard = if super::write_lock_held::is_held() {
             None
         } else if self.table.key_tombstones_wait_for_staged_appends() {
-            Some(self.table.lock_write_after_staged_appends().await?)
+            Some(
+                self.table
+                    .lock_write_after_staged_appends("the delete or update")
+                    .await?,
+            )
         } else {
             Some(self.table.write_lock_arc().lock_owned().await)
         };
         self.table.ensure_publication_outcome_known()?;
+        // The delete runs until this drops (`super::hand_over`).
+        let _permit = self.table.admit_write()?;
         self.table.mark_maintained_aggregates_stale();
         if position_based {
             // As `PkKeysetInvalidatingDeletionSink` does before a delete it cannot
@@ -717,11 +739,28 @@ impl DeletionSink for InlineAwareDeletionSink {
             }
         };
 
-        let (inline_rewrite, inlined_deleted) = self
-            .table
-            .prepare_inlined_rows_matching_filters(&self.filters)
-            .await?;
         let mut prepared_file_delete = file_sink.prepare_delete().await?;
+        // A delete whose key vectors name every key its filter names hides the
+        // inline rows of those keys through the vectors, so it leaves the inline
+        // entries as they are instead of rewriting each one that holds a deleted
+        // row: the rewrite copies those entries whole into the commit record. The
+        // publish below takes the rows out of the cached inline view
+        // (`hide_inline_rows_of_key_delete`). Its count is not exact, which only
+        // a filter that was not a key list needs. Kept for an `on_conflict: do
+        // nothing` table, whose key set must stay exact (a stale key would drop a
+        // later insert of it), and which a rewrite's row count clears.
+        let key_vectors_hide_inline_rows = !position_based
+            && self.table.upsert_bloom_eligible()
+            && prepared_file_delete
+                .as_ref()
+                .is_some_and(|prepared| prepared.inline_removal().is_some());
+        let (inline_rewrite, inlined_deleted) = if key_vectors_hide_inline_rows {
+            (InlinedDataRewrite::default(), 0)
+        } else {
+            self.table
+                .prepare_inlined_rows_matching_filters(&self.filters)
+                .await?
+        };
         let file_deleted = prepared_file_delete
             .as_ref()
             .map_or(0, super::delete::PreparedDeletionPublish::deleted_count);
@@ -730,7 +769,7 @@ impl DeletionSink for InlineAwareDeletionSink {
         let replaced_vectors = match &prepared_file_delete {
             Some(prepared) if prepared.replaces_earlier_deletion_vectors() => {
                 file_sink
-                    .position_deletion_vectors_replaced_by(prepared.delete_files())
+                    .position_deletion_vectors_replaced_by(prepared)
                     .await?
             }
             _ => Vec::new(),
@@ -740,12 +779,29 @@ impl DeletionSink for InlineAwareDeletionSink {
             let delete_files = prepared_file_delete
                 .as_ref()
                 .map_or_else(Vec::new, |prepared| prepared.delete_files().to_vec());
+            let removed_files = prepared_file_delete
+                .as_ref()
+                .map_or_default(|prepared| prepared.removed_data_files().clone());
+            // Held from before the commit through the publish when the delete takes
+            // data files out of the snapshot (see `lock_delete_publish`).
+            let removal_fences = if removed_files.is_empty() {
+                None
+            } else {
+                Some(self.table.lock_delete_publish().await)
+            };
             // The catalog serves the rewrite from when it is applied; readers
             // keep the entries it replaces as they were until the publish.
             let awaiting_publish = self
                 .table
                 .hold_replaced_inlined_entries(&inline_rewrite.replaced);
-            if let Err(error) = self
+            if let Some(prepared) = &mut prepared_file_delete {
+                prepared.catalog_commit_started(
+                    self.table.metadata_catalog(),
+                    self.table.table_id(),
+                    Some(self.table.publication_outcome_flag()),
+                );
+            }
+            let commit = self
                 .table
                 .metadata_catalog()
                 .commit_delete_files_with_inlined_rewrite(
@@ -757,16 +813,41 @@ impl DeletionSink for InlineAwareDeletionSink {
                         .iter()
                         .map(|row| row.delete_file_id.clone())
                         .collect(),
-                )
-                .await
-            {
-                self.table
-                    .release_replaced_inlined_entries(&awaiting_publish);
-                return Err(Box::new(error));
-            }
+                    removed_files,
+                );
+            // Declared after the fences, so it drops before them.
+            let committed: std::result::Result<_, Box<dyn std::error::Error + Send + Sync>> =
+                match &removal_fences {
+                    Some(fences) => self
+                        .table
+                        .commit_file_removing_delete(fences, commit)
+                        .await
+                        .map(Some)
+                        .map_err(|error| match error {
+                            super::Error::Catalog { source } => Box::new(source) as _,
+                            error => Box::new(error) as _,
+                        }),
+                    None => commit
+                        .await
+                        .map(|()| None)
+                        .map_err(|error| Box::new(error) as _),
+                };
+            let outcome = match committed {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    if let Some(prepared) = &mut prepared_file_delete {
+                        prepared.catalog_commit_returned_error();
+                    }
+                    self.table
+                        .release_replaced_inlined_entries(&awaiting_publish);
+                    return Err(error);
+                }
+            };
             if let Some(prepared) = &mut prepared_file_delete {
                 prepared.mark_catalog_committed();
             }
+            #[cfg(test)]
+            self.table.run_test_after_delete_commit_hook().await;
             if crate::catalog::commit_left_to_scope_owner() {
                 // Buffered: the scope's owner commits the record, then runs this
                 // publish, so no reader sees the delete before it is durable.
@@ -790,9 +871,25 @@ impl DeletionSink for InlineAwareDeletionSink {
                         table.remove_dropped_deletion_vector_files(replaced_vectors);
                     })
                     .await;
+            } else if let Some(fences) = removal_fences {
+                self.table.publish_delete_under_fences(
+                    &fences,
+                    prepared_file_delete,
+                    &inline_rewrite,
+                    &awaiting_publish,
+                );
+                if let Some(outcome) = outcome {
+                    outcome.disarm();
+                }
+                drop(fences);
+                file_sink.remove_replaced_deletion_vector_files(replaced_vectors);
             } else {
                 if let Some(prepared) = prepared_file_delete {
+                    let inline_removal = prepared.inline_removal();
                     prepared.publish()?;
+                    if let Some(removal) = inline_removal {
+                        self.table.hide_inline_rows_of_key_delete(removal);
+                    }
                 }
                 self.table
                     .release_replaced_inlined_entries(&awaiting_publish);
@@ -819,7 +916,9 @@ impl DeletionSink for InlineAwareDeletionSink {
                 .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?,
         );
 
-        if deleted > 0 {
+        // Rows the key vectors hid from the inline tier are deleted rows the
+        // count does not include.
+        if deleted > 0 || key_vectors_hide_inline_rows {
             // Keyset clear-on-delete avoidance (cycle-4 incremental lever) — see
             // the detailed rationale on `PkKeysetInvalidatingDeletionSink::delete_from`.
             // This is a FILTER-based DELETE, so the deleted PK set is not in hand
@@ -837,13 +936,6 @@ impl DeletionSink for InlineAwareDeletionSink {
                 self.table.mark_pk_keyset_occ_degraded();
             } else {
                 self.table.clear_cached_pk_keyset();
-            }
-            // A table with no primary key answers counts from per-file statistics
-            // that a position delete changes; drop them on any delete, as
-            // `PkKeysetInvalidatingDeletionSink` does, since inline and mem-tier rows
-            // count toward the visible total too.
-            if position_based {
-                self.table.clear_scan_file_statistics_cache();
             }
         }
 
@@ -1215,6 +1307,17 @@ impl PkDeletionSnapshot {
         }
     }
 
+    /// Whether this snapshot may hold a deletion at or below sequence `seq`,
+    /// erring toward `true` (see `DeletionIndex::holds_delete_at_or_below`).
+    /// `false` for `PositionBased`, matching `delete_len`.
+    pub(crate) fn holds_delete_at_or_below(&self, seq: i64) -> bool {
+        match self {
+            Self::PositionBased => false,
+            Self::Int64Pk { tombstones } => tombstones.holds_delete_at_or_below(seq),
+            Self::RowConverterBased { tombstones } => tombstones.holds_delete_at_or_below(seq),
+        }
+    }
+
     /// Count of re-insert records in this snapshot — keys whose tombstone is
     /// superseded by a later insert.
     ///
@@ -1333,6 +1436,10 @@ pub(crate) struct ProtectedSnapshotScan<'a> {
     /// each protected snapshot's files as to the current snapshot's.
     pub(crate) lookup_selection: Option<super::lookup_index::LookupSelection>,
     pub(crate) pinned_lookup_index: Option<Arc<super::lookup_index::LookupIndexView>>,
+    /// JSON key columns each protected snapshot's scan appends after `projection`.
+    pub(crate) json_keys: &'a [crate::json_shred::JsonKeyColumn],
+    /// The query's predicate cache view, shared with its main branch.
+    pub(crate) predicate_scan: Option<&'a Arc<super::predicate_cache::PredicateCacheScan>>,
 }
 
 pub(crate) struct PreparedProtectedSnapshotUpdate {

@@ -1,0 +1,69 @@
+name: spice-cloud
+duration: 1s
+requires-env:
+  - SPICEAI_API_KEY
+description: >
+  A `spice.ai` dataset federates a filtered, sorted, limited query whole to
+  Spice Cloud and answers with the app's rows, and `spice.ai` catalogs register
+  an app's tables, only those their `include` patterns name when given, and
+  answer from them. Needs SPICEAI_API_KEY, a Spice Cloud key that reads the
+  `spiceai/quickstart` and `spiceai/tpch` apps.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: spice-cloud
+  datasets:
+    - from: spice.ai/spiceai/quickstart/datasets/taxi_trips
+      name: taxi_trips
+      params:
+        spiceai_api_key: ${secrets:SPICEAI_API_KEY}
+        spiceai_region: us-east-1
+  catalogs:
+    - from: spice.ai/spiceai/tpch
+      name: spc
+      params: &cloud
+        spiceai_api_key: ${secrets:SPICEAI_API_KEY}
+        spiceai_region: us-east-1
+    - from: spice.ai/spiceai/tpch
+      name: spc_include
+      include: [tpch.customer, 'tpch.part*']
+      params: *cloud
+
+steps:
+  - start: {}
+  - explain: >
+      SELECT * FROM taxi_trips WHERE "Airport_fee" > 0
+      ORDER BY tpep_pickup_datetime DESC, tpep_dropoff_datetime DESC, passenger_count DESC
+      LIMIT 10
+    contains: ['VirtualExecutionPlan name=spice.ai']
+    omits: [FilterExec, SortExec, GlobalLimitExec]
+  # Rows of the NYC TLC yellow-taxi trip file for January 2024 that pay the airport
+  # fee, last picked up first (the file holds a few trips that start on 1 February).
+  # Checked against the TLC's own file (yellow_tripdata_2024-01.parquet) read by DuckDB.
+  - query: >
+      SELECT * FROM taxi_trips WHERE "Airport_fee" > 0
+      ORDER BY tpep_pickup_datetime DESC, tpep_dropoff_datetime DESC, passenger_count DESC
+      LIMIT 10
+    expect:
+      rows:
+        - ['2', '2024-02-01T00:00:17', '2024-02-01T00:20:13', '1', '8.93', '1', 'N', '138', '152', '2', '36.6', '6.0', '0.5', '0.0', '6.94', '1.0', '52.79', '0.0', '1.75']
+        - ['1', '2024-01-31T23:59:54', '2024-02-01T00:30:47', '1', '5.6', '1', 'N', '132', '216', '3', '29.6', '1.75', '0.5', '0.0', '0.0', '1.0', '32.85', '0.0', '1.75']
+        - ['2', '2024-01-31T23:59:51', '2024-02-01T00:41:45', '2', '19.03', '2', 'N', '132', '262', '1', '70.0', '0.0', '0.5', '10.0', '6.94', '1.0', '92.69', '2.5', '1.75']
+        - ['2', '2024-01-31T23:59:47', '2024-02-01T00:25:47', '1', '13.4', '4', 'N', '132', '265', '1', '74.4', '1.0', '0.5', '10.0', '0.0', '1.0', '88.65', '0.0', '1.75']
+        - ['2', '2024-01-31T23:59:43', '2024-02-01T00:47:33', '1', '31.5', '2', 'N', '132', '140', '1', '70.0', '0.0', '0.5', '16.54', '6.94', '1.0', '99.23', '2.5', '1.75']
+        - ['2', '2024-01-31T23:59:31', '2024-02-01T00:45:36', '1', '16.02', '2', 'N', '132', '237', '1', '70.0', '0.0', '0.5', '14.8', '0.0', '1.0', '90.55', '2.5', '1.75']
+        - ['2', '2024-01-31T23:59:24', '2024-02-01T00:49:14', '1', '16.96', '2', 'N', '132', '263', '1', '70.0', '0.0', '0.5', '15.15', '0.0', '1.0', '90.9', '2.5', '1.75']
+        - ['1', '2024-01-31T23:59:23', '2024-02-01T00:13:32', '0', '8.1', '1', 'N', '138', '263', '1', '31.7', '10.25', '0.5', '5.0', '6.94', '1.0', '55.39', '2.5', '1.75']
+        - ['2', '2024-01-31T23:59:15', '2024-02-01T00:11:56', '1', '7.61', '1', 'N', '138', '262', '1', '29.6', '6.0', '0.5', '9.66', '6.94', '1.0', '57.95', '2.5', '1.75']
+        - ['2', '2024-01-31T23:59:13', '2024-02-01T00:40:10', '1', '27.2', '1', 'N', '132', '181', '1', '100.3', '1.0', '0.5', '20.56', '0.0', '1.0', '125.11', '0.0', '1.75']
+  - query: SELECT r_regionkey, r_name FROM spc.tpch.region
+    expect:
+      rows: [['0', AFRICA], ['1', AMERICA], ['2', ASIA], ['3', EUROPE], ['4', MIDDLE EAST]]
+  - query: SELECT count(*) AS n FROM (SELECT * FROM spc.tpch.customer LIMIT 10)
+    expect: { rows: [['10']] }
+  - query: >
+      SELECT table_schema, table_name, table_type FROM information_schema.tables
+      WHERE table_catalog = 'spc_include' AND table_schema <> 'information_schema'
+    expect:
+      rows: [[tpch, customer, BASE TABLE], [tpch, part, BASE TABLE], [tpch, partsupp, BASE TABLE]]

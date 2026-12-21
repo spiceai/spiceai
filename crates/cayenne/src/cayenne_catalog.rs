@@ -17,7 +17,8 @@ limitations under the License.
 //! Metadata catalog implementation for Cayenne.
 
 use super::catalog::{
-    CatalogError, CatalogResult, MemTierDurableCommit, MetadataCatalog, SnapshotSequenceCommit,
+    CatalogError, CatalogResult, ClearedTableState, ColdTombstoneKeep, DatalakeMoveRead,
+    MemTierDurableCommit, MetadataCatalog, SnapshotSequenceCommit,
 };
 use super::metadata::{
     ColdTierFile, CompressionStrategy, CreateTableOptions, DeleteFile, DeletionType,
@@ -28,15 +29,15 @@ use super::metadata::{
 use super::metastore::sqlite::{SqliteMetastore, is_memory_db_path};
 use super::metastore::{
     ExecuteParams, MetastoreBackend, MetastoreGetValue, MetastoreRow, MetastoreTransaction,
-    MetastoreValue, QueryParams, QueryRowParams,
+    MetastoreValue, QueryParams, QueryRowParams, TransactionStepError,
 };
 use arrow_tools::map_entries::conforming_schema;
 use async_trait::async_trait;
 use datafusion_table_providers::util::on_conflict::OnConflict;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use write_retry::{
     DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS, is_retryable_write_conflict_message, retry_backoff_delay,
 };
@@ -71,6 +72,25 @@ fn existing_delete_file_record_from_values(
         sequence_number: Option::<i64>::from_value(metastore_value_at(values, 6)?)?.unwrap_or(0),
         reinsert_sequence: Option::<i64>::from_value(metastore_value_at(values, 7)?)?,
     })
+}
+
+/// Refuse deletion vectors carried inline: this metastore stores each vector's
+/// object path and has no column for an inline vector's keys or positions, so
+/// recording one would lose its deletes. Only the object-native metastore
+/// writes them.
+fn refuse_inline_deletion_vectors(delete_files: &[DeleteFile]) -> CatalogResult<()> {
+    match delete_files.iter().find(|file| file.is_inline()) {
+        Some(file) => Err(CatalogError::InvalidOperationNoSource {
+            message: format!(
+                "Failed to record deleted rows of table {}: they were written inline \
+                 ({}), which only a dataset whose state is in a state location stores, \
+                 and this table's metastore stores deleted rows as files only. This is a \
+                 bug; please report it at https://github.com/spiceai/spiceai/issues",
+                file.table_id, file.path
+            ),
+        }),
+        None => Ok(()),
+    }
 }
 
 fn ensure_reinsert_keys_have_key_based_delete_file(
@@ -186,6 +206,15 @@ impl MetastoreImpl {
         self.backend.execute_transaction_batch(sql).await
     }
 
+    /// Helper to run statements as one transaction in one trip to the writer
+    pub(crate) async fn execute_in_transaction_helper(
+        &self,
+        statements: Arc<[ExecuteParams<'static>]>,
+    ) -> Result<(), TransactionStepError> {
+        self.note_query();
+        self.backend.execute_in_transaction(statements).await
+    }
+
     /// Helper to query multiple rows from metastore
     pub(crate) async fn query_helper<F, T>(
         &self,
@@ -249,6 +278,116 @@ impl MetastoreImpl {
 pub struct CayenneCatalog {
     connection_string: String,
     metastore: MetastoreImpl,
+}
+
+/// The snapshot a rewrite replaces and the files of it the rewrite read, as a
+/// commit that replaces it checks them ([`MetadataCatalog::set_current_snapshot`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ReplacedSnapshot<'a> {
+    /// The snapshot the rewrite was built from.
+    pub snapshot_id: &'a str,
+    /// The files of it the rewrite read, as its manifest names them; `None`
+    /// for a rewrite that does not keep the snapshot's rows.
+    pub read_files: Option<&'a [String]>,
+}
+
+impl ReplacedSnapshot<'_> {
+    /// Fails with [`CatalogError::SnapshotReplaced`] unless `table_id` still
+    /// points at the snapshot, and with [`CatalogError::SnapshotFilesChanged`]
+    /// when the snapshot's manifest names a file with rows outside the read
+    /// set, both read inside `txn`, so they commit with the caller's change.
+    async fn ensure_in_txn(
+        self,
+        txn: &dyn MetastoreTransaction,
+        table_id: &str,
+    ) -> CatalogResult<()> {
+        CayenneCatalog::ensure_current_snapshot_in_txn(txn, table_id, self.snapshot_id).await?;
+        if let Some(read) = self.read_files {
+            CayenneCatalog::ensure_snapshot_files_read_in_txn(
+                txn,
+                table_id,
+                self.snapshot_id,
+                read,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+/// The snapshot a datalake move replaces and what the move read of the table
+/// ([`MetadataCatalog::commit_overwrite_to_cold`]).
+#[derive(Clone, Copy, Debug)]
+pub struct MovedSnapshot<'a> {
+    /// The snapshot the move read.
+    pub snapshot_id: &'a str,
+    /// What the move read; `None` checks only that the table still points at
+    /// the snapshot.
+    pub read: Option<DatalakeMoveRead<'a>>,
+}
+
+impl MovedSnapshot<'_> {
+    /// [`ReplacedSnapshot::ensure_in_txn`] over the files the move read, then
+    /// fails with [`CatalogError::UnreadTableState`] when the table holds a
+    /// protected snapshot or an inline entry the move did not read, every check
+    /// read inside `txn`, so they commit with the caller's change.
+    async fn ensure_in_txn(
+        self,
+        txn: &dyn MetastoreTransaction,
+        table_id: &str,
+    ) -> CatalogResult<()> {
+        ReplacedSnapshot {
+            snapshot_id: self.snapshot_id,
+            read_files: self.read.map(|read| read.files),
+        }
+        .ensure_in_txn(txn, table_id)
+        .await?;
+        let Some(read) = self.read else {
+            return Ok(());
+        };
+        for (state, sql, read) in [
+            (
+                ClearedTableState::ProtectedSnapshot,
+                "SELECT COUNT(*), MIN(snapshot_id) FROM cayenne_snapshot_sequence \
+                 WHERE table_id = ?1 AND snapshot_id NOT IN (SELECT value FROM json_each(?2))",
+                read.protected_snapshots,
+            ),
+            (
+                ClearedTableState::InlineEntry,
+                "SELECT COUNT(*), MIN(inlined_id) FROM cayenne_inlined_data \
+                 WHERE table_id = ?1 AND inlined_id NOT IN (SELECT value FROM json_each(?2))",
+                read.inlined,
+            ),
+        ] {
+            let read_json = serde_json::to_string(read).map_err(|e| {
+                CatalogError::InvalidOperationNoSource {
+                    message: format!("Failed to encode the {state} ids a datalake move read: {e}"),
+                }
+            })?;
+            let values = txn
+                .query_row_values(QueryRowParams {
+                    sql,
+                    params: vec![
+                        MetastoreValue::Text(table_id.to_string()),
+                        MetastoreValue::Text(read_json),
+                    ],
+                })
+                .await?;
+            if i64::from_value(metastore_value_at(&values, 0)?)? != 0 {
+                return Err(CatalogError::UnreadTableState {
+                    table_id: table_id.to_string(),
+                    state,
+                    id: String::from_value(metastore_value_at(&values, 1)?)?,
+                });
+            }
+        }
+        #[cfg(test)]
+        crate::catalog::run_after_snapshot_check_hook(
+            crate::catalog::SnapshotCheck::TableStateRead,
+        )
+        .await;
+        Ok(())
+    }
 }
 
 impl CayenneCatalog {
@@ -554,7 +693,7 @@ impl CayenneCatalog {
         const MAX_PARAMS: usize = 32_000;
 
         for chunk in delete_files.chunks(MAX_PARAMS / 10) {
-            let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk);
+            let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk)?;
             txn.execute(ExecuteParams { sql: &sql, params }).await?;
         }
         txn.execute(ExecuteParams {
@@ -746,7 +885,49 @@ impl CayenneCatalog {
                 current,
             });
         }
+        #[cfg(test)]
+        crate::catalog::run_after_snapshot_check_hook(crate::catalog::SnapshotCheck::Current).await;
         Ok(())
+    }
+
+    /// Fails with [`CatalogError::SnapshotFilesChanged`] when the manifest of
+    /// `snapshot_id`, as `txn` reads it, names a file of nonzero size outside
+    /// `read` (as [`crate::catalog::ensure_snapshot_files_read`]). The
+    /// metastore finds such a file from `read` passed as one JSON array, so the
+    /// check binds one parameter however many files the snapshot holds.
+    async fn ensure_snapshot_files_read_in_txn(
+        txn: &dyn MetastoreTransaction,
+        table_id: &str,
+        snapshot_id: &str,
+        read: &[String],
+    ) -> CatalogResult<()> {
+        let read_json =
+            serde_json::to_string(read).map_err(|e| CatalogError::InvalidOperationNoSource {
+                message: format!("Failed to encode the files a rewrite read: {e}"),
+            })?;
+        let values = txn
+            .query_row_values(QueryRowParams {
+                sql: "SELECT COUNT(*), MIN(file_path) FROM cayenne_snapshot_file \
+                      WHERE table_id = ?1 AND snapshot_id = ?2 AND file_size_bytes > 0 \
+                      AND file_path NOT IN (SELECT value FROM json_each(?3))",
+                params: vec![
+                    MetastoreValue::Text(table_id.to_string()),
+                    MetastoreValue::Text(snapshot_id.to_string()),
+                    MetastoreValue::Text(read_json),
+                ],
+            })
+            .await?;
+        if i64::from_value(metastore_value_at(&values, 0)?)? == 0 {
+            #[cfg(test)]
+            crate::catalog::run_after_snapshot_check_hook(crate::catalog::SnapshotCheck::FilesRead)
+                .await;
+            return Ok(());
+        }
+        Err(CatalogError::SnapshotFilesChanged {
+            table_id: table_id.to_string(),
+            snapshot_id: snapshot_id.to_string(),
+            file: String::from_value(metastore_value_at(&values, 1)?)?,
+        })
     }
 
     /// The statements of one [`MetadataCatalog::set_current_snapshot`] attempt:
@@ -772,6 +953,37 @@ impl CayenneCatalog {
         })
     }
 
+    /// Delete the rows of `table_id` whose `inlined_id` is one of `inlined_ids`
+    /// in the inline table `delete_sql` names, inside `txn`, with `delete_sql`
+    /// binding the table id as `?1` and one id as `?2`. One prepared statement
+    /// runs for every id ([`MetastoreTransaction::execute_many`]) rather than a
+    /// statement per id: a transaction holds the metastore's write lock while
+    /// its statements are sent one at a time, and an inline flush removes every
+    /// entry it captured, typically dozens.
+    async fn delete_inlined_ids_in_txn(
+        txn: &dyn MetastoreTransaction,
+        delete_sql: &str,
+        table_id: &str,
+        inlined_ids: &[String],
+    ) -> CatalogResult<()> {
+        if inlined_ids.is_empty() {
+            return Ok(());
+        }
+        txn.execute_many(
+            delete_sql,
+            inlined_ids
+                .iter()
+                .map(|inlined_id| {
+                    vec![
+                        MetastoreValue::Text(table_id.to_string()),
+                        MetastoreValue::Text(inlined_id.clone()),
+                    ]
+                })
+                .collect(),
+        )
+        .await
+    }
+
     /// The statements of one [`MetadataCatalog::commit_inlined_mutation`]
     /// attempt: rewrite `updated_data`, delete `deleted_inlined_ids`, and insert
     /// `data` stamped with `assigned_sequence`.
@@ -783,13 +995,10 @@ impl CayenneCatalog {
         data: &[InlinedData],
         assigned_sequence: i64,
     ) -> CatalogResult<()> {
+        ensure_raw_inline_entries(updated_data.iter().chain(data))?;
         for updated in updated_data {
             txn.execute(ExecuteParams {
-                sql: r"
-                UPDATE cayenne_inlined_data
-                SET data_ipc = ?1, record_count = ?2
-                WHERE table_id = ?3 AND inlined_id = ?4
-                ",
+                sql: UPDATE_INLINED_DATA_SQL,
                 params: vec![
                     MetastoreValue::Blob(updated.data_ipc.clone()),
                     MetastoreValue::Integer(updated.record_count),
@@ -804,20 +1013,17 @@ impl CayenneCatalog {
             })?;
         }
 
-        for inlined_id in deleted_inlined_ids {
-            txn.execute(ExecuteParams {
-                sql: "DELETE FROM cayenne_inlined_data WHERE table_id = ?1 AND inlined_id = ?2",
-                params: vec![
-                    MetastoreValue::Text(table_id.to_string()),
-                    MetastoreValue::Text(inlined_id.clone()),
-                ],
-            })
-            .await
-            .map_err(|e| CatalogError::InvalidOperation {
-                message: "Failed to execute inline mutation transaction".to_string(),
-                source: Box::new(e),
-            })?;
-        }
+        Self::delete_inlined_ids_in_txn(
+            txn,
+            DELETE_INLINED_DATA_BY_ID_SQL,
+            table_id,
+            deleted_inlined_ids,
+        )
+        .await
+        .map_err(|e| CatalogError::InvalidOperation {
+            message: "Failed to execute inline mutation transaction".to_string(),
+            source: Box::new(e),
+        })?;
 
         for data_entry in data {
             // Lever B2: stamp the caller-allocated sequence directly, replacing
@@ -834,6 +1040,51 @@ impl CayenneCatalog {
                 })?;
         }
         Ok(())
+    }
+
+    /// [`Self::apply_inlined_mutation_in_txn`]'s statements, in its order, then
+    /// the `delete_files` rows, for [`MetastoreBackend::execute_in_transaction`]:
+    /// built once, taking the payloads by value, so every attempt binds the same
+    /// rows against the unchanged pre-state without copying them.
+    fn inlined_mutation_statements(
+        table_id: &str,
+        updated_data: Vec<InlinedData>,
+        deleted_inlined_ids: Vec<String>,
+        data: Vec<InlinedData>,
+        assigned_sequence: i64,
+        delete_files: &[DeleteFile],
+    ) -> CatalogResult<Arc<[ExecuteParams<'static>]>> {
+        refuse_inline_deletion_vectors(delete_files)?;
+        let updates = updated_data.into_iter().map(|updated| ExecuteParams {
+            sql: UPDATE_INLINED_DATA_SQL,
+            params: vec![
+                MetastoreValue::Blob(updated.data_ipc),
+                MetastoreValue::Integer(updated.record_count),
+                MetastoreValue::Text(table_id.to_string()),
+                MetastoreValue::Text(updated.inlined_id),
+            ],
+        });
+        let deletes = deleted_inlined_ids
+            .into_iter()
+            .map(|inlined_id| ExecuteParams {
+                sql: DELETE_INLINED_DATA_BY_ID_SQL,
+                params: vec![
+                    MetastoreValue::Text(table_id.to_string()),
+                    MetastoreValue::Text(inlined_id),
+                ],
+            });
+        let inserts = data
+            .into_iter()
+            .map(|data_entry| inlined_data_insert(data_entry, table_id, assigned_sequence).1);
+        let delete_files = delete_files.iter().map(|delete_file| ExecuteParams {
+            sql: &DELETE_FILE_INSERT_SQL,
+            params: delete_file_params(delete_file),
+        });
+        Ok(updates
+            .chain(deletes)
+            .chain(inserts)
+            .chain(delete_files)
+            .collect())
     }
 
     /// Apply a compaction commit's catalog mutations inside the caller's
@@ -919,19 +1170,21 @@ impl CayenneCatalog {
     /// `new_snapshot_id`, or any id in `protected_snapshot_ids_to_clear` is not a
     /// valid UUID (they are interpolated into the batch SQL).
     /// Returns [`CatalogError::FailedToSetCurrentSnapshot`] if the `execute_batch`
-    /// call against the borrowed transaction fails.
+    /// call against the borrowed transaction fails, and the errors of
+    /// [`ReplacedSnapshot::ensure_in_txn`].
     pub async fn commit_compaction_fenced_in_txn(
         &self,
         txn: &mut dyn MetastoreTransaction,
         table_id: &str,
-        replaced_snapshot_id: &str,
+        replaced: ReplacedSnapshot<'_>,
         new_snapshot_id: &str,
-        cutoff: i64,
+        clear: crate::catalog::TombstoneClear<'_>,
         protected_snapshot_ids_to_clear: &[String],
     ) -> CatalogResult<()> {
-        // Validate all interpolated UUIDs (table id, new snapshot id, and every
-        // protected snapshot id) to prevent SQL injection. `cutoff` is an i64 and
-        // is interpolated as a bare integer literal (no injection surface).
+        // Validate all interpolated UUIDs (table id, new snapshot id, every
+        // protected snapshot id and every listed delete file id) to prevent SQL
+        // injection. A cutoff is an i64 and is interpolated as a bare integer
+        // literal (no injection surface).
         for (name, value) in [("table_id", table_id), ("new_snapshot_id", new_snapshot_id)] {
             if uuid::Uuid::parse_str(value).is_err() {
                 return Err(CatalogError::InvalidOperationNoSource {
@@ -946,7 +1199,16 @@ impl CayenneCatalog {
                 });
             }
         }
-        Self::ensure_current_snapshot_in_txn(&*txn, table_id, replaced_snapshot_id).await?;
+        if let crate::catalog::TombstoneClear::DeleteFiles { retire, relink } = clear {
+            for id in retire.iter().chain(relink.iter().map(|(id, _)| id)) {
+                if uuid::Uuid::parse_str(id).is_err() {
+                    return Err(CatalogError::InvalidOperationNoSource {
+                        message: format!("delete file id is not a valid UUID: {id}"),
+                    });
+                }
+            }
+        }
+        replaced.ensure_in_txn(&*txn, table_id).await?;
 
         let table_id_literal = sql_text_literal(table_id);
         let insert_record_table_id_literal = insert_record_table_id_blob_literal(table_id);
@@ -1000,11 +1262,40 @@ impl CayenneCatalog {
             )
         };
 
+        let tombstone_delete = match clear {
+            crate::catalog::TombstoneClear::Through(cutoff) => format!(
+                "DELETE FROM cayenne_delete_file \
+                   WHERE table_id = {table_id_literal} AND sequence_number <= {cutoff}; \
+                 DELETE FROM cayenne_insert_record \
+                   WHERE table_id = {insert_record_table_id_literal} AND sequence_number <= {cutoff}; "
+            ),
+            crate::catalog::TombstoneClear::DeleteFiles { retire, relink } => {
+                let retire_statement = (!retire.is_empty()).then(|| {
+                    format!(
+                        "DELETE FROM cayenne_delete_file \
+                           WHERE table_id = {table_id_literal} AND delete_file_id IN ({}); ",
+                        retire
+                            .iter()
+                            .map(|id| sql_text_literal(id))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                });
+                retire_statement
+                    .into_iter()
+                    .chain(relink.iter().map(|(id, data_file_path)| {
+                        format!(
+                            "UPDATE cayenne_delete_file SET source_data_file_path = {} \
+                               WHERE table_id = {table_id_literal} AND delete_file_id = {}; ",
+                            sql_text_literal(data_file_path),
+                            sql_text_literal(id)
+                        )
+                    }))
+                    .collect::<String>()
+            }
+        };
         let batch_sql = format!(
-            "DELETE FROM cayenne_delete_file \
-               WHERE table_id = {table_id_literal} AND sequence_number <= {cutoff}; \
-             DELETE FROM cayenne_insert_record \
-               WHERE table_id = {insert_record_table_id_literal} AND sequence_number <= {cutoff}; \
+            "{tombstone_delete}\
              {snapshot_sequence_delete}\
              UPDATE cayenne_table SET current_snapshot_id = {new_snapshot_id_literal} \
                WHERE table_id = {table_id_literal};"
@@ -1213,21 +1504,36 @@ impl CayenneCatalog {
     /// forward — so the prior manifest rows are cleared first and re-registered
     /// from `cold_files`, which keeps a repeated promotion from double-counting.
     ///
-    /// `retain_tombstones_above` narrows the overwrite clear's deletion-state
-    /// half: see [`MetadataCatalog::commit_overwrite_to_cold`].
+    /// `keep` narrows the overwrite clear's deletion-state half: see
+    /// [`MetadataCatalog::commit_overwrite_to_cold`]. `moved` is checked first
+    /// ([`MovedSnapshot::ensure_in_txn`]).
     ///
     /// # Errors
     ///
-    /// Returns the first failing statement's error (which rolls back the whole
-    /// transaction at the caller).
+    /// Returns the errors of [`MovedSnapshot::ensure_in_txn`], and the first
+    /// failing statement's error (which rolls back the whole transaction at the
+    /// caller).
     async fn commit_overwrite_to_cold_in_txn(
         &self,
         txn: &mut dyn MetastoreTransaction,
         table_id: &str,
+        moved: MovedSnapshot<'_>,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
-        retain_tombstones_above: Option<i64>,
+        keep: ColdTombstoneKeep<'_>,
     ) -> CatalogResult<()> {
+        moved.ensure_in_txn(&*txn, table_id).await?;
+        let (clear, rewritten_delete_files) = match keep {
+            ColdTombstoneKeep::Nothing => (TombstoneClear::All, &[][..]),
+            ColdTombstoneKeep::Above(cutoff) => (TombstoneClear::AtOrBelow(cutoff), &[][..]),
+            ColdTombstoneKeep::Rewritten {
+                delete_files,
+                insert_records_above,
+            } => (
+                TombstoneClear::DeleteFilesAndInsertRecordsAtOrBelow(insert_records_above),
+                delete_files,
+            ),
+        };
         // The proven overwrite clear FIRST (it also clears the cold manifest —
         // replace-all), then register this graduation's cold files, so cold
         // graduation is exactly an overwrite whose new content lives on the
@@ -1239,8 +1545,8 @@ impl CayenneCatalog {
             table_id,
             new_snapshot_id,
             None,
-            &[],
-            retain_tombstones_above,
+            rewritten_delete_files,
+            clear,
         )
         .await?;
         // One statement per file rather than `execute_many`: each row carries
@@ -1291,15 +1597,14 @@ impl CayenneCatalog {
             new_snapshot_id,
             inlined,
             delete_files,
-            None,
+            TombstoneClear::All,
         )
         .await
     }
 
     /// [`Self::commit_overwrite_in_txn`], with the deletion-state clear narrowed
-    /// by `retain_tombstones_above` (see
-    /// [`MetadataCatalog::commit_overwrite_to_cold`]). `None` is the overwrite's
-    /// wholesale clear.
+    /// by `clear` (see [`MetadataCatalog::commit_overwrite_to_cold`]).
+    /// [`TombstoneClear::All`] is the overwrite's wholesale clear.
     async fn commit_overwrite_clearing_in_txn(
         &self,
         txn: &mut dyn MetastoreTransaction,
@@ -1307,8 +1612,9 @@ impl CayenneCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        retain_tombstones_above: Option<i64>,
+        clear: TombstoneClear,
     ) -> CatalogResult<()> {
+        ensure_raw_inline_entries(inlined)?;
         for (name, value) in [("table_id", table_id), ("new_snapshot_id", new_snapshot_id)] {
             if uuid::Uuid::parse_str(value).is_err() {
                 return Err(CatalogError::InvalidOperationNoSource {
@@ -1335,14 +1641,21 @@ impl CayenneCatalog {
         // and insert record above the cutoff survives. Position-based delete
         // files name warm files this clear retires, so they go regardless.
         // `cutoff` is an i64, interpolated as a bare integer literal.
-        let tombstone_clear = match retain_tombstones_above {
-            None => format!(
+        let tombstone_clear = match clear {
+            TombstoneClear::All => format!(
                 "DELETE FROM cayenne_delete_file WHERE table_id = {table_id_literal}; \
                  DELETE FROM cayenne_insert_record WHERE table_id = {insert_record_table_id_literal}; "
             ),
-            Some(cutoff) => format!(
+            TombstoneClear::AtOrBelow(cutoff) => format!(
                 "DELETE FROM cayenne_delete_file WHERE table_id = {table_id_literal} \
                    AND (source_data_file_path IS NOT NULL OR sequence_number <= {cutoff}); \
+                 DELETE FROM cayenne_insert_record WHERE table_id = {insert_record_table_id_literal} \
+                   AND sequence_number <= {cutoff}; "
+            ),
+            // The kept tombstones arrive rewritten in `delete_files`, inserted
+            // below, so every existing delete file goes.
+            TombstoneClear::DeleteFilesAndInsertRecordsAtOrBelow(cutoff) => format!(
+                "DELETE FROM cayenne_delete_file WHERE table_id = {table_id_literal}; \
                  DELETE FROM cayenne_insert_record WHERE table_id = {insert_record_table_id_literal} \
                    AND sequence_number <= {cutoff}; "
             ),
@@ -1386,10 +1699,11 @@ impl CayenneCatalog {
                 })?;
         }
 
-        // The position deletes that hide the copies later copies superseded, after
-        // the batch above cleared the previous snapshot's.
+        // The position deletes that hide the copies later copies superseded, or
+        // a promotion's rewritten key deletes, after the batch above cleared the
+        // previous snapshot's.
         for chunk in delete_files.chunks(32_000 / 10) {
-            let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk);
+            let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk)?;
             txn.execute(ExecuteParams { sql: &sql, params }).await?;
         }
         Ok(())
@@ -1594,6 +1908,68 @@ impl CayenneCatalog {
         Ok(applied)
     }
 
+    /// Record `expressions`, as the dataset writes them, as the `partition_by`
+    /// expressions `table_name` is written with (`None` for an unpartitioned table), when
+    /// they differ from the recorded ones other than as
+    /// [`crate::metadata::same_partition_expression`] allows. The next open compares
+    /// against them ([`identity_setting_changes`]).
+    ///
+    /// The caller records the expressions a table has just opened under, its stored
+    /// partitions included, and only once the open has succeeded: a table whose open
+    /// failed under different expressions must not record them, or restoring the ones
+    /// it was written with would then be refused too. An unpartitioned open records
+    /// `None`, so expressions removed from a table with no partitions do not refuse
+    /// different ones added later.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the table cannot be read or its configuration cannot be
+    /// written.
+    pub async fn record_partition_expressions(
+        &self,
+        table_name: &str,
+        expressions: Option<&[String]>,
+    ) -> CatalogResult<()> {
+        let mut stored = self.get_table(table_name).await?;
+        let unchanged = match (stored.vortex_config.partition_by.as_deref(), expressions) {
+            (None, None) => true,
+            (Some(stored), Some(requested)) => {
+                stored.len() == requested.len()
+                    && stored.iter().zip(requested).all(|(stored, requested)| {
+                        crate::metadata::same_partition_expression(stored, requested)
+                    })
+            }
+            _ => false,
+        };
+        if unchanged {
+            return Ok(());
+        }
+        stored.vortex_config.partition_by = expressions.map(<[String]>::to_vec);
+        let vortex_config_json = serde_json::to_string(&stored.vortex_config).map_err(|e| {
+            CatalogError::InvalidOperation {
+                message: format!(
+                    "Failed to serialize the partition expressions of table {table_name}."
+                ),
+                source: Box::new(e),
+            }
+        })?;
+        self.metastore
+            .execute_helper(ExecuteParams {
+                sql: "UPDATE cayenne_table SET vortex_config_json = ?1 WHERE table_id = ?2",
+                params: vec![
+                    MetastoreValue::Text(vortex_config_json),
+                    MetastoreValue::Text(stored.table_id),
+                ],
+            })
+            .await
+            .map_err(|e| CatalogError::InvalidOperation {
+                message: format!(
+                    "Failed to record the partition expressions of table {table_name}."
+                ),
+                source: Box::new(e),
+            })
+    }
+
     /// Check that the data files the metastore records for `table`'s current
     /// snapshot are on disk, as the metastore recorded them, before the table is
     /// opened. A scan lists the snapshot directory, so a file removed or truncated
@@ -1617,6 +1993,14 @@ impl CayenneCatalog {
     ///   is maintained best-effort beside the directory listing, so a missing file
     ///   alone is not proof of damage for a table that cannot be rebuilt.
     ///
+    /// A recorded file that a flush of the write buffer has staged, and not yet
+    /// moved into its snapshot, is checked where it is and is not missing: the
+    /// flush commits its staged file's record before it moves the file, and the
+    /// table's recovery finishes that move when the table opens. Only a file
+    /// recovery will move counts ([`staged_inline_flush_files`]). That holds
+    /// when the snapshot directory itself is gone, which recovery creates
+    /// again: the directory is missing only when a recorded file is not staged.
+    ///
     /// Only local data directories are checked; S3 and `mode: memory` tables keep
     /// their data elsewhere.
     async fn verify_stored_data_files(
@@ -1628,6 +2012,7 @@ impl CayenneCatalog {
             table,
             options.vortex_config.memory_mode,
             options.vortex_config.settings_change,
+            options.vortex_config.verifies_data_file_digests(),
         )
         .await
     }
@@ -1637,8 +2022,44 @@ impl CayenneCatalog {
         table: &TableMetadata,
         memory_mode: bool,
         settings_change: SettingsChangeAction,
+        verify_digests: bool,
     ) -> CatalogResult<()> {
-        verify_stored_data_files_in(self, table, memory_mode, settings_change).await
+        verify_stored_data_files_in(
+            table,
+            memory_mode,
+            settings_change,
+            verify_digests,
+            self.get_all_snapshot_sequences(&table.table_id),
+            |snapshot_id| async move {
+                self.get_snapshot_files(&table.table_id, &snapshot_id).await
+            },
+        )
+        .await
+    }
+
+    /// The labels every partition of table `table_id` records, for a refusal to name
+    /// with the recorded expressions. Empty when it has no partitions, they disagree,
+    /// or they cannot be read: the refusal then names the expressions alone.
+    async fn stored_partition_labels(&self, table_id: &str) -> Vec<String> {
+        match self.get_partitions(table_id).await {
+            Ok(partitions) => {
+                let mut labels = partitions
+                    .into_iter()
+                    .map(|partition| partition.partition_columns);
+                let first = labels.next().unwrap_or_default();
+                if labels.all(|labels| labels == first) {
+                    first
+                } else {
+                    Vec::new()
+                }
+            }
+            Err(error) => {
+                tracing::debug!(
+                    "Could not read the partitions of table {table_id} to name their labels: {error}"
+                );
+                Vec::new()
+            }
+        }
     }
 
     async fn validate_existing_table_configuration(
@@ -1659,6 +2080,22 @@ impl CayenneCatalog {
                         return Err(CatalogError::SettingsChangeRequiresRebuild {
                             table_name: table_name.to_string(),
                             changes: describe_setting_changes(&identity_changes),
+                        });
+                    }
+                    // The partitioned provider routes and prunes rows by the requested
+                    // expressions, not the stored ones, so a table kept with its stored
+                    // settings would still be pruned by an expression its partitions were
+                    // not written with and serve wrong rows. Refused rather than kept.
+                    if let Some((stored, requested)) =
+                        changed_partition_expressions(&stored_metadata, options)
+                    {
+                        return Err(CatalogError::PartitionExpressionsChanged {
+                            table_name: table_name.to_string(),
+                            stored: stored.to_vec(),
+                            stored_labels: self
+                                .stored_partition_labels(&stored_metadata.table_id)
+                                .await,
+                            requested: requested.to_vec(),
                         });
                     }
                     // Rows written with the check off may share a key, so they cannot
@@ -1705,7 +2142,12 @@ impl CayenneCatalog {
                     );
                 }
 
-                if configuration_schemas_match(&stored_metadata.schema, &options.schema) {
+                if configuration_schemas_match(&stored_metadata.schema, &options.schema)
+                    || lacks_only_optional_trailing_columns(
+                        &stored_metadata.schema,
+                        &options.schema,
+                    )
+                {
                     return Ok(stored_metadata);
                 }
 
@@ -1766,15 +2208,16 @@ impl CayenneCatalog {
             SchemaEvolution::Widening(plan)
                 if options.vortex_config.schema_evolution.allows(&plan) =>
             {
-                // A scale change and leftover stats blobs cannot be committed
-                // separately: the blobs store unscaled integers decoded with
-                // the *current* schema's scale (123.45 at scale 2 becomes
-                // 1.2345 at scale 4). One transaction publishes the schema
-                // and drops table, snapshot-file, and cold-tier stats.
+                // A scale or unit change and leftover stats blobs cannot be
+                // committed separately: the blobs store raw integers decoded
+                // with the *current* schema's scale or unit (123.45 at scale 2
+                // becomes 1.2345 at scale 4; a seconds bound read as
+                // milliseconds). One transaction publishes the schema and
+                // drops table, snapshot-file, and cold-tier stats.
                 self.persist_table_schema(
                     &stored_metadata.table_id,
                     &plan.evolved_schema,
-                    plan.changes_decimal_scale(),
+                    plan.reinterprets_stored_bounds(),
                 )
                 .await?;
                 tracing::info!(
@@ -1867,7 +2310,15 @@ impl CayenneCatalog {
     /// single-row form previously emitted in `commit_on_conflict_deletions`.
     fn build_insert_delete_files_chunk_sql(
         delete_files: &[DeleteFile],
-    ) -> (String, Vec<MetastoreValue>) {
+    ) -> CatalogResult<(String, Vec<MetastoreValue>)> {
+        refuse_inline_deletion_vectors(delete_files)?;
+        let sql = Self::insert_delete_files_sql(delete_files.len());
+        let params = delete_files.iter().flat_map(delete_file_params).collect();
+        Ok((sql, params))
+    }
+
+    /// The SQL of [`Self::build_insert_delete_files_chunk_sql`] for `rows` rows.
+    fn insert_delete_files_sql(rows: usize) -> String {
         use std::fmt::Write as _;
 
         const PARAMS_PER_ROW: usize = 10;
@@ -1893,11 +2344,9 @@ impl CayenneCatalog {
                      ELSE NULL \
                  END";
         // Each "(?N, ?N, ?N, ?N, ?N, ?N, ?N, ?N, ?N, ?N)" row averages ~70 bytes.
-        let mut sql = String::with_capacity(PREFIX.len() + SUFFIX.len() + delete_files.len() * 70);
+        let mut sql = String::with_capacity(PREFIX.len() + SUFFIX.len() + rows * 70);
         sql.push_str(PREFIX);
-        let mut params = Vec::with_capacity(delete_files.len() * PARAMS_PER_ROW);
-
-        for (i, delete_file) in delete_files.iter().enumerate() {
+        for i in 0..rows {
             let base = i * PARAMS_PER_ROW + 1; // 1-indexed
             if i > 0 {
                 sql.push_str(", ");
@@ -1916,29 +2365,9 @@ impl CayenneCatalog {
                 base + 8,
                 base + 9,
             );
-            params.push(MetastoreValue::Text(uuid::Uuid::now_v7().to_string()));
-            params.push(MetastoreValue::Text(delete_file.table_id.clone()));
-            params.push(MetastoreValue::Text(delete_file.path.clone()));
-            params.push(MetastoreValue::Bool(delete_file.path_is_relative));
-            params.push(MetastoreValue::Text(delete_file.format.clone()));
-            params.push(MetastoreValue::Integer(delete_file.delete_count));
-            params.push(MetastoreValue::Integer(delete_file.file_size_bytes));
-            params.push(
-                delete_file
-                    .source_data_file_path
-                    .clone()
-                    .map_or(MetastoreValue::Null, MetastoreValue::Text),
-            );
-            params.push(MetastoreValue::Integer(delete_file.sequence_number));
-            params.push(
-                delete_file
-                    .reinsert_sequence
-                    .map_or(MetastoreValue::Null, MetastoreValue::Integer),
-            );
         }
-
         sql.push_str(SUFFIX);
-        (sql, params)
+        sql
     }
 
     /// Build a single batched `UPDATE … SET published = 1 WHERE table_id = ?
@@ -2088,7 +2517,7 @@ impl CayenneCatalog {
             // txn to pinpoint the offending delete file for the descriptive
             // validation error.
             for chunk in delete_files.chunks(MAX_DELETE_FILE_ROWS_PER_CHUNK) {
-                let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk);
+                let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk)?;
                 let res = tx.execute(ExecuteParams { sql: &sql, params }).await;
                 if let Err(e) = res {
                     if should_retry_metastore_write_conflict(&e, attempt, max_attempts) {
@@ -2105,7 +2534,7 @@ impl CayenneCatalog {
                     for delete_file in chunk {
                         let (sql, params) = Self::build_insert_delete_files_chunk_sql(
                             std::slice::from_ref(delete_file),
-                        );
+                        )?;
                         let res = tx.execute(ExecuteParams { sql: &sql, params }).await;
                         if let Err(e) = res {
                             if should_retry_metastore_write_conflict(&e, attempt, max_attempts) {
@@ -2447,6 +2876,10 @@ impl CayenneCatalog {
     }
 }
 
+/// Most inline entries whose sizes one page read of
+/// [`MetadataCatalog::get_inlined_data_range`] lists.
+const INLINED_PAGE_SIZES: i64 = 4096;
+
 #[async_trait]
 impl MetadataCatalog for CayenneCatalog {
     async fn commit_pending(&self) -> CatalogResult<()> {
@@ -2459,6 +2892,13 @@ impl MetadataCatalog for CayenneCatalog {
         Ok(())
     }
 
+    async fn settle_changes(&self) -> CatalogResult<()> {
+        // A write or transaction whose caller went away still runs on the
+        // file's writer thread to its end (its `COMMIT` included, once
+        // started), or ends with its abort.
+        self.metastore.backend.settle_writes().await
+    }
+
     fn commits_source_positions(&self) -> bool {
         // Positions are saved by the `SQLite` sidecar, after the data commits.
         false
@@ -2466,6 +2906,10 @@ impl MetadataCatalog for CayenneCatalog {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn unfenced(&self) -> Option<Arc<dyn MetadataCatalog>> {
+        None
     }
 
     async fn list_pending_write_back(
@@ -2541,6 +2985,13 @@ impl MetadataCatalog for CayenneCatalog {
         &self,
         publications: &[crate::catalog::CatalogPublication<'_>],
     ) -> CatalogResult<()> {
+        if publications.iter().any(|publication| {
+            publication.full_text_run.is_some() || !publication.lookup_runs.is_empty()
+        }) {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Index run publication requires the object-native catalog".to_owned(),
+            });
+        }
         if publications.is_empty() {
             return Ok(());
         }
@@ -2600,6 +3051,24 @@ impl MetadataCatalog for CayenneCatalog {
             }
         }
         crate::provider::append_commit::commit_transaction(txn, publications[0].table_id).await
+    }
+
+    fn data_write_gate(&self, _table_id: &str) -> crate::catalog::DataWriteGate {
+        // One process writes a SQLite metastore's tables.
+        crate::catalog::DataWriteGate::open()
+    }
+
+    async fn follow_commits(
+        &self,
+        _table_id: &str,
+        _served_revision: u64,
+    ) -> CatalogResult<crate::catalog::FollowedCommits> {
+        // One process writes a SQLite metastore; its state is always current.
+        Ok(crate::catalog::FollowedCommits {
+            revision: 0,
+            oldest_unserved_ms: None,
+            timed_revision: None,
+        })
     }
 
     async fn init(&self) -> CatalogResult<()> {
@@ -2704,6 +3173,16 @@ impl MetadataCatalog for CayenneCatalog {
         let base_path = options.base_path.clone();
 
         validate_create_table_options(&options)?;
+        // This metastore partitions a table into child tables, one per value, and has no
+        // record for a spec whose values each file carries.
+        if options.vortex_config.partition_spec.is_some() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "table {table_name} has a partition spec, which only the object-native \
+                     metastore keeps"
+                ),
+            });
+        }
 
         // Check if table already exists first (read-only check).
         //
@@ -2999,10 +3478,18 @@ impl MetadataCatalog for CayenneCatalog {
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
+        read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
-        // Same transaction/retry envelope as `commit_compaction`: the pointer is
-        // read inside the transaction that swaps it, so a replacement committing
-        // in between conflicts with this transaction instead of being overwritten.
+        if manifest.is_some() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Atomic rewrite manifests require the object-native catalog".to_owned(),
+            });
+        }
+        // Same transaction/retry envelope as `commit_compaction`: the pointer and
+        // the replaced snapshot's files are read inside the transaction that
+        // swaps it, so a replacement or a commit into the snapshot landing in
+        // between conflicts with this transaction instead of being overwritten.
         let max_attempts = DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
         if max_attempts == 0 {
             return Err(CatalogError::InvalidOperationNoSource {
@@ -3016,12 +3503,27 @@ impl MetadataCatalog for CayenneCatalog {
                     source: Box::new(e),
                 }
             })?;
-            let swapped = Self::swap_current_snapshot_in_txn(
-                &*tx,
-                table_id,
-                replaced_snapshot_id,
-                new_snapshot_id,
-            )
+            let swapped = async {
+                Self::swap_current_snapshot_in_txn(
+                    &*tx,
+                    table_id,
+                    replaced_snapshot_id,
+                    new_snapshot_id,
+                )
+                .await?;
+                match read_files {
+                    Some(read) => {
+                        Self::ensure_snapshot_files_read_in_txn(
+                            &*tx,
+                            table_id,
+                            replaced_snapshot_id,
+                            read,
+                        )
+                        .await
+                    }
+                    None => Ok(()),
+                }
+            }
             .await;
             if let Err(e) = swapped {
                 if is_retryable_write_conflict(&e)
@@ -3065,6 +3567,7 @@ impl MetadataCatalog for CayenneCatalog {
     }
 
     async fn add_delete_file(&self, delete_file: DeleteFile) -> CatalogResult<String> {
+        refuse_inline_deletion_vectors(std::slice::from_ref(&delete_file))?;
         // Generate delete file ID (UUIDv7)
         let delete_file_id = uuid::Uuid::now_v7().to_string();
 
@@ -3155,7 +3658,7 @@ impl MetadataCatalog for CayenneCatalog {
         }
         let txn = self.begin_transaction().await?;
         for chunk in delete_files.chunks(MAX_PARAMS / PARAMS_PER_ROW) {
-            let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk);
+            let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk)?;
             txn.execute(ExecuteParams { sql: &sql, params }).await?;
         }
         txn.commit().await
@@ -3168,9 +3671,19 @@ impl MetadataCatalog for CayenneCatalog {
         updated_data: Vec<InlinedData>,
         deleted_inlined_ids: Vec<String>,
         replaced_delete_file_ids: Vec<String>,
+        removed_files: crate::catalog::RemovedDataFiles,
     ) -> CatalogResult<()> {
         const MAX_PARAMS: usize = 32_000;
         const PARAMS_PER_DELETE_FILE: usize = 10;
+
+        if !removed_files.is_empty() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "Cannot remove data files of table_id '{table_id}' in a delete commit: the SQLite metastore keeps no retirement record"
+                ),
+            });
+        }
+        ensure_raw_inline_entries(&updated_data)?;
 
         for delete_file in &delete_files {
             if delete_file.table_id != table_id {
@@ -3208,7 +3721,7 @@ impl MetadataCatalog for CayenneCatalog {
             .await?;
         }
         for chunk in delete_files.chunks(MAX_PARAMS / PARAMS_PER_DELETE_FILE) {
-            let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk);
+            let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk)?;
             txn.execute(ExecuteParams { sql: &sql, params }).await?;
         }
         for updated in &updated_data {
@@ -3231,20 +3744,23 @@ impl MetadataCatalog for CayenneCatalog {
             })
             .await?;
         }
-        for inlined_id in &deleted_inlined_ids {
-            txn.execute(ExecuteParams {
-                sql: "DELETE FROM cayenne_inlined_data WHERE table_id = ?1 AND inlined_id = ?2",
-                params: vec![
-                    MetastoreValue::Text(table_id.to_string()),
-                    MetastoreValue::Text(inlined_id.clone()),
-                ],
-            })
-            .await?;
-        }
+        Self::delete_inlined_ids_in_txn(
+            txn.as_ref(),
+            DELETE_INLINED_DATA_BY_ID_SQL,
+            table_id,
+            &deleted_inlined_ids,
+        )
+        .await?;
         txn.commit().await
     }
 
     async fn commit_mem_tier_durable(&self, mut commit: MemTierDurableCommit) -> CatalogResult<()> {
+        if commit.full_text_run.is_some() || !commit.lookup_runs.is_empty() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Index run publication requires the object-native catalog".to_owned(),
+            });
+        }
+        commit.ensure_names_only_the_required_snapshot()?;
         let table_id = &commit.table_id;
         ensure_reinsert_keys_have_key_based_delete_file(
             table_id,
@@ -3285,6 +3801,14 @@ impl MetadataCatalog for CayenneCatalog {
                 .inline_data
                 .iter()
                 .any(|data| data.table_id != *table_id)
+            || commit
+                .table_statistics
+                .as_ref()
+                .is_some_and(|stats| stats.table_id != *table_id)
+            || commit
+                .manifest_files
+                .iter()
+                .any(|file| file.table_id != *table_id)
         {
             return Err(CatalogError::InvalidOperationNoSource {
                 message: format!("Mem-tier commit rows must belong to table '{table_id}'"),
@@ -3295,17 +3819,28 @@ impl MetadataCatalog for CayenneCatalog {
             let result = async {
                 let tx = self.begin_transaction().await?;
                 let applied = async {
+                    if let Some(snapshot_id) = &commit.requires_current_snapshot {
+                        Self::ensure_current_snapshot_in_txn(tx.as_ref(), table_id, snapshot_id)
+                            .await?;
+                    }
                     Self::apply_inlined_mutation_in_txn(
                         tx.as_ref(),
                         table_id,
                         &[],
-                        &[],
+                        &commit.removed_inlined_ids,
                         &commit.inline_data,
                         commit.sequence_number,
                     )
                     .await?;
+                    Self::delete_inlined_ids_in_txn(
+                        tx.as_ref(),
+                        DELETE_INLINED_DELETE_BY_ID_SQL,
+                        table_id,
+                        &commit.removed_inlined_delete_ids,
+                    )
+                    .await?;
                     for chunk in commit.pure_delete_files.chunks(32_000 / 10) {
-                        let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk);
+                        let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk)?;
                         tx.execute(ExecuteParams { sql: &sql, params }).await?;
                     }
                     if let Some(snapshot) = &commit.snapshot_sequence {
@@ -3330,6 +3865,40 @@ impl MetadataCatalog for CayenneCatalog {
                             })
                             .await?;
                         }
+                    }
+                    // Three parameters per row, below SQLite's 32 766 limit.
+                    for chunk in commit.insert_records.chunks(32_000 / 3) {
+                        let (sql, params) = Self::build_insert_records_chunk_sql(
+                            table_id,
+                            chunk,
+                            commit.sequence_number,
+                        );
+                        tx.execute(ExecuteParams { sql: &sql, params }).await?;
+                    }
+                    if let Some(stats) = &commit.table_statistics {
+                        tx.execute(ExecuteParams {
+                            sql: TABLE_STATISTICS_UPSERT_SQL,
+                            params: table_statistics_params(stats),
+                        })
+                        .await?;
+                    }
+                    for file in &commit.manifest_files {
+                        tx.execute(ExecuteParams {
+                            sql: SNAPSHOT_FILE_UPSERT_SQL,
+                            params: snapshot_file_params(file),
+                        })
+                        .await?;
+                    }
+                    if let Some(snapshot_id) = &commit.keep_file_statistics_of {
+                        tx.execute(ExecuteParams {
+                            sql: "DELETE FROM cayenne_snapshot_file_statistics \
+                                  WHERE table_id = ?1 AND snapshot_id != ?2",
+                            params: vec![
+                                MetastoreValue::Text(table_id.clone()),
+                                MetastoreValue::Text(snapshot_id.clone()),
+                            ],
+                        })
+                        .await?;
                     }
                     CatalogResult::Ok(())
                 }
@@ -3390,6 +3959,7 @@ impl MetadataCatalog for CayenneCatalog {
                         // Metadata-only publish: NULL on legacy rows / pure deletes →
                         // the merge-on-read load falls back to cayenne_insert_record.
                         reinsert_sequence: row.get_optional_i64(9)?,
+                        inline: None,
                     })
                 },
             )
@@ -3446,6 +4016,7 @@ impl MetadataCatalog for CayenneCatalog {
                         deletion_type: crate::metadata::DeletionType::default(),
                         sequence_number: row.get_optional_i64(8)?.unwrap_or(0),
                         reinsert_sequence: row.get_optional_i64(9)?,
+                        inline: None,
                     })
                 },
             )
@@ -3464,29 +4035,33 @@ impl MetadataCatalog for CayenneCatalog {
 
         const PREFIX: &str =
             "DELETE FROM cayenne_delete_file WHERE table_id = ?1 AND delete_file_id IN (";
+        // SQLite binds at most 32,766 parameters in one statement, one of them the
+        // table id. The chunks share one transaction, so every row goes or none.
+        const MAX_PARAMS: usize = 32_000;
 
         if delete_file_ids.is_empty() {
             return Ok(());
         }
-        let mut sql = String::with_capacity(PREFIX.len() + delete_file_ids.len() * 6 + 1);
-        sql.push_str(PREFIX);
-        for idx in 0..delete_file_ids.len() {
-            if idx > 0 {
-                sql.push_str(", ");
+        let txn = self.begin_transaction().await?;
+        for chunk in delete_file_ids.chunks(MAX_PARAMS - 1) {
+            let mut sql = String::with_capacity(PREFIX.len() + chunk.len() * 6 + 1);
+            sql.push_str(PREFIX);
+            for idx in 0..chunk.len() {
+                if idx > 0 {
+                    sql.push_str(", ");
+                }
+                let _ = write!(sql, "?{}", idx + 2);
             }
-            let _ = write!(sql, "?{}", idx + 2);
-        }
-        sql.push(')');
+            sql.push(')');
 
-        let mut params = Vec::with_capacity(delete_file_ids.len() + 1);
-        params.push(MetastoreValue::Text(table_id.to_string()));
-        for id in delete_file_ids {
-            params.push(MetastoreValue::Text(id.clone()));
+            let mut params = Vec::with_capacity(chunk.len() + 1);
+            params.push(MetastoreValue::Text(table_id.to_string()));
+            for id in chunk {
+                params.push(MetastoreValue::Text(id.clone()));
+            }
+            txn.execute(ExecuteParams { sql: &sql, params }).await?;
         }
-
-        self.metastore
-            .execute_helper(ExecuteParams { sql: &sql, params })
-            .await
+        txn.commit().await
     }
 
     async fn clear_delete_files(&self, table_id: &str) -> CatalogResult<()> {
@@ -3746,7 +4321,35 @@ impl MetadataCatalog for CayenneCatalog {
         table_id: &str,
         snapshot_id: &str,
         sequence_number: i64,
+        files: Option<&[SnapshotFile]>,
     ) -> CatalogResult<()> {
+        if let Some(files) = files {
+            let mut tx =
+                self.begin_transaction()
+                    .await
+                    .map_err(|e| CatalogError::InvalidOperation {
+                        message: "Failed to set snapshot sequence".to_string(),
+                        source: Box::new(e),
+                    })?;
+            self.replace_snapshot_files_in_txn(&mut *tx, table_id, snapshot_id, files)
+                .await?;
+            tx.execute(ExecuteParams {
+                sql: SNAPSHOT_SEQUENCE_UPSERT_SQL,
+                params: vec![
+                    MetastoreValue::Text(table_id.to_string()),
+                    MetastoreValue::Text(snapshot_id.to_string()),
+                    MetastoreValue::Integer(sequence_number),
+                ],
+            })
+            .await?;
+            return tx
+                .commit()
+                .await
+                .map_err(|e| CatalogError::InvalidOperation {
+                    message: "Failed to set snapshot sequence".to_string(),
+                    source: Box::new(e),
+                });
+        }
         self.metastore
             .execute_helper(ExecuteParams {
                 sql: SNAPSHOT_SEQUENCE_UPSERT_SQL,
@@ -3937,9 +4540,16 @@ impl MetadataCatalog for CayenneCatalog {
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
-        cutoff: i64,
+        clear: crate::catalog::TombstoneClear<'_>,
         protected_snapshot_ids_to_clear: &[String],
+        read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
+        if manifest.is_some() {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Atomic rewrite manifests require the object-native catalog".to_owned(),
+            });
+        }
         // Same transaction/retry envelope as `commit_compaction`; only the
         // in-txn mutation differs (sequence/id-bounded instead of wholesale).
         let max_attempts = DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
@@ -3960,9 +4570,12 @@ impl MetadataCatalog for CayenneCatalog {
                 .commit_compaction_fenced_in_txn(
                     &mut *tx,
                     table_id,
-                    replaced_snapshot_id,
+                    ReplacedSnapshot {
+                        snapshot_id: replaced_snapshot_id,
+                        read_files,
+                    },
                     new_snapshot_id,
-                    cutoff,
+                    clear,
                     protected_snapshot_ids_to_clear,
                 )
                 .await
@@ -4014,7 +4627,14 @@ impl MetadataCatalog for CayenneCatalog {
         old_snapshot_ids: &[String],
         new_snapshot_id: &str,
         new_sequence_number: i64,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<bool> {
+        if manifest.is_some_and(|m| m.full_text_run.is_some() || !m.lookup_runs.is_empty()) {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Index run publication requires the object-native catalog".to_owned(),
+            });
+        }
+        let files = manifest.map(|m| m.files);
         let max_attempts = DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
         if max_attempts == 0 {
             return Err(CatalogError::InvalidOperationNoSource {
@@ -4029,8 +4649,12 @@ impl MetadataCatalog for CayenneCatalog {
                 }
             })?;
 
-            match self
-                .swap_protected_snapshots_in_txn(
+            let swapped = async {
+                if let Some(files) = files {
+                    self.replace_snapshot_files_in_txn(&mut *tx, table_id, new_snapshot_id, files)
+                        .await?;
+                }
+                self.swap_protected_snapshots_in_txn(
                     &mut *tx,
                     table_id,
                     old_snapshot_ids,
@@ -4038,9 +4662,12 @@ impl MetadataCatalog for CayenneCatalog {
                     new_sequence_number,
                 )
                 .await
-            {
+            }
+            .await;
+            match swapped {
                 // CAS guard failed — an input snapshot is no longer active.
-                // The transaction made no changes; nothing to commit.
+                // Nothing commits: dropping the transaction rolls back any
+                // manifest rows it wrote.
                 Ok(false) => return Ok(false),
                 Ok(true) => match tx.commit().await {
                     Ok(()) => return Ok(true),
@@ -4092,13 +4719,28 @@ impl MetadataCatalog for CayenneCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
+        table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
+        if manifest.is_some_and(|manifest| {
+            manifest.full_text_run.is_some() || !manifest.lookup_runs.is_empty()
+        }) {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: "Index run publication requires the object-native catalog".to_owned(),
+            });
+        }
+        let files = manifest.map(|manifest| manifest.files);
         // Same retry-on-conflict shape as commit_compaction; the only
         // additional work happens inside the transaction via
         // commit_overwrite_in_txn below. Retrying is safe with an inline payload:
         // a conflicted attempt rolled back, so the next one re-runs the same
         // clear-then-insert against the unchanged pre-state and cannot duplicate
         // the row (`inlined_id` is fixed by the caller, not minted per attempt).
+        if table_statistics.is_some_and(|stats| stats.table_id != table_id) {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!("Overwrite statistics must belong to table '{table_id}'"),
+            });
+        }
         let max_attempts = DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
         if max_attempts == 0 {
             return Err(CatalogError::InvalidOperationNoSource {
@@ -4113,10 +4755,31 @@ impl MetadataCatalog for CayenneCatalog {
                 }
             })?;
 
-            match self
-                .commit_overwrite_in_txn(&mut *tx, table_id, new_snapshot_id, inlined, delete_files)
-                .await
-            {
+            let applied = async {
+                if let Some(files) = files {
+                    self.replace_snapshot_files_in_txn(&mut *tx, table_id, new_snapshot_id, files)
+                        .await?;
+                }
+                self.commit_overwrite_in_txn(
+                    &mut *tx,
+                    table_id,
+                    new_snapshot_id,
+                    inlined,
+                    delete_files,
+                )
+                .await?;
+                // After the clear, which deletes the replaced rows' record.
+                if let Some(stats) = table_statistics {
+                    tx.execute(ExecuteParams {
+                        sql: TABLE_STATISTICS_UPSERT_SQL,
+                        params: table_statistics_params(stats),
+                    })
+                    .await?;
+                }
+                Ok::<(), CatalogError>(())
+            }
+            .await;
+            match applied {
                 Ok(()) => match tx.commit().await {
                     Ok(()) => return Ok(()),
                     Err(e) if attempt < max_attempts && is_retryable_write_conflict(&e) => {
@@ -4332,18 +4995,15 @@ impl MetadataCatalog for CayenneCatalog {
         self.metastore
             .execute_helper(ExecuteParams {
                 sql: TABLE_STATISTICS_UPSERT_SQL,
-                params: vec![
-                    MetastoreValue::Text(stats.table_id.clone()),
-                    MetastoreValue::Blob(stats.statistics_blob.clone()),
-                    MetastoreValue::Integer(stats.num_rows),
-                    stats
-                        .ndv_sketches
-                        .clone()
-                        .map_or(MetastoreValue::Null, MetastoreValue::Blob),
-                    MetastoreValue::Integer(i64::from(stats.num_rows_exact)),
-                ],
+                params: table_statistics_params(stats),
             })
             .await
+    }
+
+    async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>> {
+        // This metastore does not track them: its records name no files.
+        let _ = table_id;
+        Ok(Vec::new())
     }
 
     async fn get_table_statistics(&self, table_id: &str) -> CatalogResult<Option<TableStatistics>> {
@@ -4364,6 +5024,7 @@ impl MetadataCatalog for CayenneCatalog {
                         statistics_blob: row.get_blob(1)?,
                         num_rows: row.get_i64(2)?,
                         ndv_sketches: row.get_optional_blob(3)?,
+                        sketched_files: Vec::new(),
                         // Legacy rows (pre-migration backfill DEFAULT 1) read back
                         // as exact — trusted once; the next mem-tier checkpoint
                         // delta taints them if they have since drifted.
@@ -4501,6 +5162,55 @@ impl MetadataCatalog for CayenneCatalog {
             .await
     }
 
+    async fn upsert_current_snapshot_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        files: &[SnapshotFile],
+    ) -> CatalogResult<()> {
+        crate::catalog::ensure_manifest_rows_match(table_id, snapshot_id, files)?;
+        let max_attempts = DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
+        for attempt in 1..=max_attempts {
+            let result = async {
+                let txn = self.begin_transaction().await?;
+                let applied = async {
+                    Self::ensure_current_snapshot_in_txn(txn.as_ref(), table_id, snapshot_id)
+                        .await?;
+                    txn.execute_many(
+                        SNAPSHOT_FILE_UPSERT_SQL,
+                        files.iter().map(snapshot_file_params).collect(),
+                    )
+                    .await
+                }
+                .await;
+                if let Err(error) = applied {
+                    txn.rollback().await?;
+                    return Err(error);
+                }
+                txn.commit().await
+            }
+            .await;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    if !retry_on_metastore_write_conflict(
+                        &error,
+                        attempt,
+                        max_attempts,
+                        "record files in the current snapshot",
+                    )
+                    .await
+                    {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Err(CatalogError::InvalidOperationNoSource {
+            message: "Recording files in the current snapshot exhausted write attempts".to_string(),
+        })
+    }
+
     async fn replace_snapshot_files(
         &self,
         table_id: &str,
@@ -4565,6 +5275,9 @@ impl MetadataCatalog for CayenneCatalog {
                         min_sequence: row.get_i64(5)?,
                         max_sequence: row.get_i64(6)?,
                         digest: row.get_optional_string(7)?,
+                        recorded_statistics: None,
+                        partition_values: None,
+                        sketch_pending: false,
                     })
                 },
             )
@@ -4573,6 +5286,18 @@ impl MetadataCatalog for CayenneCatalog {
 
     fn keeps_retirement_record(&self) -> bool {
         false
+    }
+    fn saves_scan_file_statistics(&self) -> bool {
+        true
+    }
+    fn committed_files_below(
+        &self,
+        _table_id: &str,
+        _snapshot_id: &str,
+        _size: u64,
+    ) -> Option<cayenne_metastore_actions::FilesBelow> {
+        // The SQLite metastore keeps no count of its files by size.
+        None
     }
     async fn retired_files(&self, _table_id: &str) -> CatalogResult<Option<Vec<String>>> {
         // The SQLite metastore keeps no retirement record; its tables sweep the
@@ -4617,6 +5342,21 @@ impl MetadataCatalog for CayenneCatalog {
     async fn forget_retired_files(&self, _table_id: &str, _keys: &[String]) -> CatalogResult<bool> {
         Ok(false)
     }
+    async fn replaced_snapshots(
+        &self,
+        _table_id: &str,
+    ) -> CatalogResult<Option<Vec<(String, u64)>>> {
+        // The SQLite metastore keeps a replaced snapshot's rows until its own
+        // snapshot cleanup removes them.
+        Ok(None)
+    }
+    async fn forget_replaced_snapshots(
+        &self,
+        _table_id: &str,
+        _snapshots: &[(String, u64)],
+    ) -> CatalogResult<bool> {
+        Ok(false)
+    }
     async fn get_all_snapshot_files(&self, table_id: &str) -> CatalogResult<Vec<SnapshotFile>> {
         self.metastore
             .query_helper(
@@ -4638,6 +5378,9 @@ impl MetadataCatalog for CayenneCatalog {
                         min_sequence: row.get_i64(5)?,
                         max_sequence: row.get_i64(6)?,
                         digest: row.get_optional_string(7)?,
+                        recorded_statistics: None,
+                        partition_values: None,
+                        sketch_pending: false,
                     })
                 },
             )
@@ -4670,14 +5413,56 @@ impl MetadataCatalog for CayenneCatalog {
             .await
     }
 
-    async fn verify_existing_stored_data_files(&self, table_name: &str) -> CatalogResult<()> {
+    async fn verify_existing_stored_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
         let table = self.get_table(table_name).await?;
         self.verify_stored_data_files_with(
             &table,
             table.vortex_config.memory_mode,
             SettingsChangeAction::KeepStored,
+            verify_digests,
         )
         .await
+    }
+
+    async fn verify_catalog_table_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
+        let table = self.get_table(table_name).await?;
+        if table.path.starts_with("s3://")
+            || table.vortex_config.memory_mode
+            || crate::metastore_layout::is_object_native_data_path(&table.path)
+        {
+            return Ok(());
+        }
+        let Some((damage, leaves_rows_unreadable)) = find_stored_data_file_damage(
+            &table,
+            verify_digests,
+            self.get_all_snapshot_sequences(&table.table_id),
+            |snapshot_id| {
+                let table_id = table.table_id.clone();
+                async move { self.get_snapshot_files(&table_id, &snapshot_id).await }
+            },
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        if leaves_rows_unreadable {
+            return Err(CatalogError::CatalogTableDataFilesDamaged {
+                table_name: table_name.to_string(),
+                damage,
+            });
+        }
+        tracing::warn!(
+            "Cayenne catalog table '{table_name}': its data files do not match its Cayenne metastore ({damage}), so queries do not return the rows those files held. Restore the table's data files and restart the runtime, or drop and recreate the table; a catalog table has no source to reload it from."
+        );
+        Ok(())
     }
 
     async fn remove_snapshot_files(
@@ -4738,9 +5523,11 @@ impl MetadataCatalog for CayenneCatalog {
     async fn commit_overwrite_to_cold(
         &self,
         table_id: &str,
+        replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
-        retain_tombstones_above: Option<i64>,
+        keep: ColdTombstoneKeep<'_>,
+        read: Option<DatalakeMoveRead<'_>>,
     ) -> CatalogResult<()> {
         // Atomic warm→cold graduation with the same retry-on-conflict shape as
         // commit_compaction/commit_overwrite; the per-attempt work lives in
@@ -4766,9 +5553,13 @@ impl MetadataCatalog for CayenneCatalog {
                 .commit_overwrite_to_cold_in_txn(
                     &mut *tx,
                     table_id,
+                    MovedSnapshot {
+                        snapshot_id: replaced_snapshot_id,
+                        read,
+                    },
                     new_snapshot_id,
                     cold_files,
-                    retain_tombstones_above,
+                    keep,
                 )
                 .await
             {
@@ -5026,6 +5817,7 @@ impl MetadataCatalog for CayenneCatalog {
     }
 
     async fn add_inlined_data(&self, data: InlinedData) -> CatalogResult<String> {
+        ensure_raw_inline_entries([&data])?;
         let table_id = data.table_id.clone();
         let sequence_number = data.sequence_number;
         let (inlined_id, insert) = inlined_data_insert(data, &table_id, sequence_number);
@@ -5051,6 +5843,7 @@ impl MetadataCatalog for CayenneCatalog {
                         table_id: row.get_string(1)?,
                         partition_key: row.get_optional_string(2)?,
                         data_ipc: row.get_blob(3)?,
+                        encoding: crate::inline_payload::Encoding::ArrowIpc,
                         record_count: row.get_i64(4)?,
                         sequence_number: row.get_i64(5)?,
                         created_at: row.get_string(6)?,
@@ -5090,6 +5883,78 @@ impl MetadataCatalog for CayenneCatalog {
                         table_id: row.get_string(1)?,
                         partition_key: row.get_optional_string(2)?,
                         data_ipc: row.get_blob(3)?,
+                        encoding: crate::inline_payload::Encoding::ArrowIpc,
+                        record_count: row.get_i64(4)?,
+                        sequence_number: row.get_i64(5)?,
+                        created_at: row.get_string(6)?,
+                    })
+                },
+            )
+            .await
+    }
+
+    async fn get_inlined_data_range(
+        &self,
+        table_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+        max_bytes: usize,
+    ) -> CatalogResult<Vec<InlinedData>> {
+        // The sizes of at most `INLINED_PAGE_SIZES` entries first, to find
+        // where the page ends, then the payloads of that page only. The page
+        // read takes every entry up to that sequence number, so a write the
+        // size read cut keeps all its entries.
+        let sizes = self
+            .metastore
+            .query_helper(
+                QueryParams {
+                    sql: r"
+                    SELECT sequence_number, length(data_ipc)
+                    FROM cayenne_inlined_data
+                    WHERE table_id = ?1 AND sequence_number > ?2 AND sequence_number <= ?3
+                    ORDER BY sequence_number
+                    LIMIT ?4
+                    ",
+                    params: vec![
+                        MetastoreValue::Text(table_id.to_string()),
+                        MetastoreValue::Integer(after_sequence),
+                        MetastoreValue::Integer(through_sequence),
+                        MetastoreValue::Integer(INLINED_PAGE_SIZES),
+                    ],
+                },
+                |row| Ok((row.get_i64(0)?, row.get_i64(1)?)),
+            )
+            .await?;
+        let Some(end) = crate::catalog::inlined_page_end(
+            sizes
+                .into_iter()
+                .map(|(sequence, bytes)| (sequence, usize::try_from(bytes).unwrap_or(0))),
+            max_bytes,
+        ) else {
+            return Ok(Vec::new());
+        };
+        self.metastore
+            .query_helper(
+                QueryParams {
+                    sql: r"
+                    SELECT inlined_id, table_id, partition_key, data_ipc, record_count, sequence_number, created_at
+                    FROM cayenne_inlined_data
+                    WHERE table_id = ?1 AND sequence_number > ?2 AND sequence_number <= ?3
+                    ORDER BY sequence_number
+                    ",
+                    params: vec![
+                        MetastoreValue::Text(table_id.to_string()),
+                        MetastoreValue::Integer(after_sequence),
+                        MetastoreValue::Integer(end),
+                    ],
+                },
+                |row| {
+                    Ok(InlinedData {
+                        inlined_id: row.get_string(0)?,
+                        table_id: row.get_string(1)?,
+                        partition_key: row.get_optional_string(2)?,
+                        data_ipc: row.get_blob(3)?,
+                        encoding: crate::inline_payload::Encoding::ArrowIpc,
                         record_count: row.get_i64(4)?,
                         sequence_number: row.get_i64(5)?,
                         created_at: row.get_string(6)?,
@@ -5124,6 +5989,7 @@ impl MetadataCatalog for CayenneCatalog {
                         table_id: row.get_string(1)?,
                         partition_key: row.get_optional_string(2)?,
                         data_ipc: row.get_blob(3)?,
+                        encoding: crate::inline_payload::Encoding::ArrowIpc,
                         record_count: row.get_i64(4)?,
                         sequence_number: row.get_i64(5)?,
                         created_at: row.get_string(6)?,
@@ -5164,7 +6030,8 @@ impl MetadataCatalog for CayenneCatalog {
                         COUNT(*),
                         COALESCE(SUM(LENGTH(data_ipc)), 0),
                         (SELECT COUNT(*) FROM cayenne_inlined_delete WHERE table_id = ?1),
-                        (SELECT COALESCE(SUM(LENGTH(delete_ipc)), 0) FROM cayenne_inlined_delete WHERE table_id = ?1)
+                        (SELECT COALESCE(SUM(LENGTH(delete_ipc)), 0) FROM cayenne_inlined_delete WHERE table_id = ?1),
+                        MIN(sequence_number)
                     FROM cayenne_inlined_data
                     WHERE table_id = ?1
                     ",
@@ -5177,6 +6044,7 @@ impl MetadataCatalog for CayenneCatalog {
                         ipc_bytes: row.get_i64(2)?,
                         tombstone_entry_count: row.get_i64(3)?,
                         tombstone_ipc_bytes: row.get_i64(4)?,
+                        min_sequence: row.get_optional_i64(5)?,
                     })
                 },
             )
@@ -5471,10 +6339,36 @@ impl MetadataCatalog for CayenneCatalog {
         deleted_inlined_ids: Vec<String>,
         data: Vec<InlinedData>,
         assigned_sequence: i64,
+        delete_files: Vec<DeleteFile>,
     ) -> CatalogResult<Option<i64>> {
-        if updated_data.is_empty() && deleted_inlined_ids.is_empty() && data.is_empty() {
+        if updated_data.is_empty()
+            && deleted_inlined_ids.is_empty()
+            && data.is_empty()
+            && delete_files.is_empty()
+        {
             return Ok(None);
         }
+        ensure_raw_inline_entries(updated_data.iter().chain(&data))?;
+
+        for delete_file in &delete_files {
+            if delete_file.table_id != table_id {
+                return Err(CatalogError::InvalidOperationNoSource {
+                    message: format!(
+                        "Delete-file table_id '{}' does not match commit table_id '{table_id}'",
+                        delete_file.table_id
+                    ),
+                });
+            }
+        }
+        // Delete-only: the appended rows are inline, which the deletion filter
+        // does not read, so no key needs a reinsert sequence.
+        let delete_files: Vec<DeleteFile> = delete_files
+            .into_iter()
+            .map(|delete_file| DeleteFile {
+                reinsert_sequence: None,
+                ..delete_file
+            })
+            .collect();
 
         for updated in &updated_data {
             if updated.table_id != table_id {
@@ -5513,51 +6407,48 @@ impl MetadataCatalog for CayenneCatalog {
             });
         }
 
+        // No counter mutation here: sequences come from the provider's
+        // in-memory `SeqAllocator`, whose reserve-ahead refill keeps the
+        // database high-water at or ahead of them, so the appended row is
+        // stamped directly from `assigned_sequence` (a bound parameter) instead
+        // of bumping and reading back the counter.
+        //
+        // The statements run as one transaction in one trip to the writer, and
+        // a retry sends the same shared statements again. A transaction that
+        // never began is not retried: its turn on the writer already waited the
+        // busy timeout.
+        let statements = Self::inlined_mutation_statements(
+            table_id,
+            updated_data,
+            deleted_inlined_ids,
+            data,
+            assigned_sequence,
+            &delete_files,
+        )?;
         for attempt in 1..=max_attempts {
-            let tx = self.metastore.begin_transaction().await.map_err(|e| {
-                CatalogError::InvalidOperation {
-                    message: "Failed to begin inline mutation transaction".to_string(),
-                    source: Box::new(e),
-                }
-            })?;
-
-            // Lever B2: NO counter mutation here. Allocation moved to the
-            // in-memory `SeqAllocator` on the provider; the DB high-water is kept
-            // at-or-ahead by the allocator's reserve-ahead refill, so the
-            // appended row is stamped directly from `assigned_sequence`
-            // (a bound parameter) instead of bumping + reading back the counter.
-            let applied = Self::apply_inlined_mutation_in_txn(
-                &*tx,
-                table_id,
-                &updated_data,
-                &deleted_inlined_ids,
-                &data,
-                assigned_sequence,
-            )
-            .await;
-            if let Err(e) = applied {
-                if is_retryable_write_conflict(&e)
-                    && end_conflicted_attempt(tx, attempt, max_attempts, "commit inline mutation")
-                        .await
-                {
-                    continue;
-                }
-                return Err(e);
-            }
-
-            match tx.commit().await {
+            match self
+                .metastore
+                .execute_in_transaction_helper(Arc::clone(&statements))
+                .await
+            {
                 Ok(()) => return Ok(appended_sequence),
-                Err(e) if attempt < max_attempts && is_retryable_write_conflict(&e) => {
-                    let delay = retry_backoff_delay(attempt);
-                    tracing::debug!(
+                Err(TransactionStepError::Begin(e)) => {
+                    return Err(CatalogError::InvalidOperation {
+                        message: "Failed to begin inline mutation transaction".to_string(),
+                        source: Box::new(e),
+                    });
+                }
+                Err(TransactionStepError::Apply(e))
+                    if attempt < max_attempts && is_retryable_write_conflict(&e) =>
+                {
+                    sleep_before_metastore_write_retry(
                         attempt,
                         max_attempts,
-                        ?delay,
-                        "Retrying inline mutation transaction after commit conflict"
-                    );
-                    tokio::time::sleep(delay).await;
+                        "commit inline mutation",
+                    )
+                    .await;
                 }
-                Err(e) => {
+                Err(TransactionStepError::Apply(e)) => {
                     return Err(CatalogError::InvalidOperation {
                         message: "Failed to commit inline mutation transaction".to_string(),
                         source: Box::new(e),
@@ -5743,7 +6634,7 @@ impl MetadataCatalog for CayenneCatalog {
             };
 
             for chunk in delete_files.chunks(MAX_DELETE_FILE_ROWS_PER_CHUNK) {
-                let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk);
+                let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk)?;
                 let res = tx.execute(ExecuteParams { sql: &sql, params }).await;
                 if let Err(e) = res {
                     if should_retry_metastore_write_conflict(&e, attempt, max_attempts) {
@@ -5760,7 +6651,7 @@ impl MetadataCatalog for CayenneCatalog {
                     for delete_file in chunk {
                         let (sql, params) = Self::build_insert_delete_files_chunk_sql(
                             std::slice::from_ref(delete_file),
-                        );
+                        )?;
                         let res = tx.execute(ExecuteParams { sql: &sql, params }).await;
                         if let Err(e) = res {
                             if should_retry_metastore_write_conflict(&e, attempt, max_attempts) {
@@ -6316,6 +7207,18 @@ fn blob_keyed_table_id_value(table_id: &str) -> MetastoreValue {
     )
 }
 
+/// Which deletion state an overwrite-shaped commit clears.
+#[derive(Debug, Clone, Copy)]
+enum TombstoneClear {
+    /// Every delete file and insert record.
+    All,
+    /// Every position-based delete file, and the key-based delete files and
+    /// insert records at or below the sequence.
+    AtOrBelow(i64),
+    /// Every delete file, and the insert records at or below the sequence.
+    DeleteFilesAndInsertRecordsAtOrBelow(i64),
+}
+
 /// SQL `BLOB` literal (`x'<hex>'`) of the `cayenne_insert_record` `table_id`
 /// key for the batch paths that interpolate it (`commit_compaction_in_txn`,
 /// `commit_overwrite_in_txn`) rather than binding a parameter. The bytes are
@@ -6334,9 +7237,22 @@ fn insert_record_table_id_blob_literal(table_id: &str) -> String {
     hex
 }
 
+/// Rewrites one inline entry of a table: `?1` its payload, `?2` its row count,
+/// `?3` the table id, `?4` its id.
+const UPDATE_INLINED_DATA_SQL: &str = "UPDATE cayenne_inlined_data SET data_ipc = ?1, record_count = ?2 \
+     WHERE table_id = ?3 AND inlined_id = ?4";
+
 /// The one statement that inserts a `cayenne_snapshot_file` manifest row, bound by
 /// [`snapshot_file_params`]. Every manifest write path shares it so the column list
 /// and parameter order cannot drift between them.
+/// Deletes one inline entry of a table: `?1` the table id, `?2` the entry's id.
+const DELETE_INLINED_DATA_BY_ID_SQL: &str =
+    "DELETE FROM cayenne_inlined_data WHERE table_id = ?1 AND inlined_id = ?2";
+
+/// Deletes one inline tombstone of a table: `?1` the table id, `?2` its id.
+const DELETE_INLINED_DELETE_BY_ID_SQL: &str =
+    "DELETE FROM cayenne_inlined_delete WHERE table_id = ?1 AND inlined_id = ?2";
+
 const SNAPSHOT_FILE_INSERT_SQL: &str = "INSERT INTO cayenne_snapshot_file \
      (table_id, snapshot_id, file_path, row_count, file_size_bytes, min_sequence, max_sequence, digest) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
@@ -6372,6 +7288,20 @@ const SNAPSHOT_SEQUENCE_UPSERT_SQL: &str = "INSERT INTO cayenne_snapshot_sequenc
      ON CONFLICT(table_id, snapshot_id) DO UPDATE SET sequence_number = excluded.sequence_number";
 
 /// Upsert of a table's `cayenne_table_statistics` row.
+/// The parameters of [`TABLE_STATISTICS_UPSERT_SQL`] for `stats`.
+fn table_statistics_params(stats: &TableStatistics) -> Vec<MetastoreValue> {
+    vec![
+        MetastoreValue::Text(stats.table_id.clone()),
+        MetastoreValue::Blob(stats.statistics_blob.clone()),
+        MetastoreValue::Integer(stats.num_rows),
+        stats
+            .ndv_sketches
+            .clone()
+            .map_or(MetastoreValue::Null, MetastoreValue::Blob),
+        MetastoreValue::Integer(i64::from(stats.num_rows_exact)),
+    ]
+}
+
 const TABLE_STATISTICS_UPSERT_SQL: &str = "INSERT INTO cayenne_table_statistics \
      (table_id, statistics_blob, num_rows, ndv_sketches, num_rows_exact) \
      VALUES (?1, ?2, ?3, ?4, ?5) \
@@ -6411,12 +7341,57 @@ const COLD_TIER_FILE_UPSERT_SQL: &str = "INSERT INTO cayenne_cold_tier_file \
      max_sequence = excluded.max_sequence, statistics_blob = excluded.statistics_blob, \
      pk_bloom_blob = excluded.pk_bloom_blob";
 
+/// Refuses an inline entry whose bytes are not a raw Arrow IPC stream.
+/// `cayenne_inlined_data` has no column for an entry's encoding, so every
+/// reader of this metastore takes `data_ipc` for a raw stream; storing any
+/// other encoding here would leave rows no reader could decode.
+fn ensure_raw_inline_entries<'a>(
+    entries: impl IntoIterator<Item = &'a InlinedData>,
+) -> CatalogResult<()> {
+    for entry in entries {
+        if entry.encoding != crate::inline_payload::Encoding::ArrowIpc {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "An inline entry of table {} is encoded as {:?}, and the SQLite metastore stores only raw Arrow IPC streams",
+                    entry.table_id, entry.encoding
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The one statement that appends a row to `cayenne_inlined_data`. Shared by
 /// every inline write path so the column list and parameter order cannot drift
 /// between them; see [`inlined_data_insert`].
 const INLINED_DATA_INSERT_SQL: &str = "INSERT INTO cayenne_inlined_data \
      (inlined_id, table_id, partition_key, data_ipc, record_count, sequence_number) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+
+/// Insert of one `cayenne_delete_file` row, bound by [`delete_file_params`].
+static DELETE_FILE_INSERT_SQL: LazyLock<String> =
+    LazyLock::new(|| CayenneCatalog::insert_delete_files_sql(1));
+
+/// The parameters of one `cayenne_delete_file` row, with a new `UUIDv7` id.
+fn delete_file_params(delete_file: &DeleteFile) -> Vec<MetastoreValue> {
+    vec![
+        MetastoreValue::Text(uuid::Uuid::now_v7().to_string()),
+        MetastoreValue::Text(delete_file.table_id.clone()),
+        MetastoreValue::Text(delete_file.path.clone()),
+        MetastoreValue::Bool(delete_file.path_is_relative),
+        MetastoreValue::Text(delete_file.format.clone()),
+        MetastoreValue::Integer(delete_file.delete_count),
+        MetastoreValue::Integer(delete_file.file_size_bytes),
+        delete_file
+            .source_data_file_path
+            .clone()
+            .map_or(MetastoreValue::Null, MetastoreValue::Text),
+        MetastoreValue::Integer(delete_file.sequence_number),
+        delete_file
+            .reinsert_sequence
+            .map_or(MetastoreValue::Null, MetastoreValue::Integer),
+    ]
+}
 
 /// Bind one `cayenne_inlined_data` row, minting a `UUIDv7` identity when the row
 /// carries none, and return that identity alongside the statement.
@@ -6475,13 +7450,16 @@ struct StoredFileDamage {
     /// Recorded files on disk with a size other than the recorded one:
     /// `(file name, size on disk, recorded size)`.
     resized: Vec<(String, u64, u64)>,
+    /// Recorded files on disk with the recorded size whose bytes no longer
+    /// match the content digest recorded when they were written.
+    corrupted: Vec<String>,
 }
 
 impl StoredFileDamage {
     /// Whether the stored rows cannot be read at all, as opposed to some files
     /// being absent from the listing a scan reads.
     fn leaves_rows_unreadable(&self) -> bool {
-        self.snapshot_dir_missing || !self.resized.is_empty()
+        self.snapshot_dir_missing || !self.resized.is_empty() || !self.corrupted.is_empty()
     }
 }
 
@@ -6543,6 +7521,18 @@ impl std::fmt::Display for StoredFileDamage {
                 write!(f, "{name} ({actual} bytes, recorded {recorded})")
             })?;
         }
+        if !self.corrupted.is_empty() {
+            if !self.missing.is_empty() || !self.resized.is_empty() {
+                f.write_str("; ")?;
+            }
+            write!(
+                f,
+                "{} of the {} data files the metastore records in '{dir}' do not match the content digest recorded when they were written, so their bytes are damaged: ",
+                self.corrupted.len(),
+                self.recorded_files
+            )?;
+            list(f, &self.corrupted, |f, name| f.write_str(name))?;
+        }
         Ok(())
     }
 }
@@ -6563,12 +7553,18 @@ fn stored_snapshot_dir(table_path: &str, table_id: &str, snapshot_id: &str) -> s
 /// catalog's reads, and decide by `settings_change` whether a mismatch rebuilds
 /// the table, holds it, refuses it, or is served with a warning. See
 /// [`CayenneCatalog::verify_stored_data_files`] for the rules.
-pub(crate) async fn verify_stored_data_files_in<C: MetadataCatalog + ?Sized>(
-    catalog: &C,
+pub(crate) async fn verify_stored_data_files_in<F, Fut>(
     table: &TableMetadata,
     memory_mode: bool,
     settings_change: SettingsChangeAction,
-) -> CatalogResult<()> {
+    verify_digests: bool,
+    snapshot_sequences: impl std::future::Future<Output = CatalogResult<HashMap<String, i64>>> + Send,
+    snapshot_files: F,
+) -> CatalogResult<()>
+where
+    F: Fn(String) -> Fut + Send,
+    Fut: std::future::Future<Output = CatalogResult<Vec<SnapshotFile>>> + Send,
+{
     // A table whose data is in the object-native location has no folder per
     // snapshot to compare, and its committed state is its only file record.
     if table.path.starts_with("s3://")
@@ -6581,31 +7577,12 @@ pub(crate) async fn verify_stored_data_files_in<C: MetadataCatalog + ?Sized>(
     // by CDC upserts and checkpoints live in their own snapshots), so every
     // live snapshot is checked before deciding: a tolerated mismatch in one
     // must not hide unreadable rows in another.
-    let mut protected: Vec<String> = catalog
-        .get_all_snapshot_sequences(&table.table_id)
-        .await?
-        .into_keys()
-        .filter(|snapshot_id| *snapshot_id != table.current_snapshot_id)
-        .collect();
-    protected.sort();
-    let mut damages = Vec::new();
-    for snapshot_id in std::iter::once(table.current_snapshot_id.clone()).chain(protected) {
-        let manifest = catalog
-            .get_snapshot_files(&table.table_id, &snapshot_id)
-            .await?;
-        if let Some(damage) = inspect_stored_data_files(table, &snapshot_id, manifest).await? {
-            damages.push(damage);
-        }
-    }
-    if damages.is_empty() {
+    let Some((damage, leaves_rows_unreadable)) =
+        find_stored_data_file_damage(table, verify_digests, snapshot_sequences, snapshot_files)
+            .await?
+    else {
         return Ok(());
-    }
-    let leaves_rows_unreadable = damages.iter().any(StoredFileDamage::leaves_rows_unreadable);
-    let damage = damages
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("; ");
+    };
     let table_name = table.table_name.as_str();
     match settings_change {
         SettingsChangeAction::Rebuild => {
@@ -6641,32 +7618,109 @@ pub(crate) async fn verify_stored_data_files_in<C: MetadataCatalog + ?Sized>(
     }
 }
 
+/// The damage found in the data files of `table`'s live snapshots, described,
+/// and whether it leaves rows unreadable; `None` when every file matches its
+/// record. The caller has excluded tables without a folder per snapshot.
+async fn find_stored_data_file_damage<F, Fut>(
+    table: &TableMetadata,
+    verify_digests: bool,
+    snapshot_sequences: impl std::future::Future<Output = CatalogResult<HashMap<String, i64>>> + Send,
+    snapshot_files: F,
+) -> CatalogResult<Option<(String, bool)>>
+where
+    F: Fn(String) -> Fut + Send,
+    Fut: std::future::Future<Output = CatalogResult<Vec<SnapshotFile>>> + Send,
+{
+    let mut protected: Vec<String> = snapshot_sequences
+        .await?
+        .into_keys()
+        .filter(|snapshot_id| *snapshot_id != table.current_snapshot_id)
+        .collect();
+    protected.sort();
+    let mut damages = Vec::new();
+    for snapshot_id in std::iter::once(table.current_snapshot_id.clone()).chain(protected) {
+        let manifest = snapshot_files(snapshot_id.clone()).await?;
+        if let Some(damage) =
+            inspect_stored_data_files(table, &snapshot_id, manifest, verify_digests).await?
+        {
+            damages.push(damage);
+        }
+    }
+    if damages.is_empty() {
+        return Ok(None);
+    }
+    let leaves_rows_unreadable = damages.iter().any(StoredFileDamage::leaves_rows_unreadable);
+    let damage = damages
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    Ok(Some((damage, leaves_rows_unreadable)))
+}
+
 async fn inspect_stored_data_files(
     table: &TableMetadata,
     snapshot_id: &str,
     manifest: Vec<SnapshotFile>,
+    verify_digests: bool,
 ) -> CatalogResult<Option<StoredFileDamage>> {
     if manifest.is_empty() {
         return Ok(None);
     }
     let snapshot_dir = stored_snapshot_dir(&table.path, &table.table_id, snapshot_id);
+    let staging_dir = stored_snapshot_dir(
+        &table.path,
+        &table.table_id,
+        crate::provider::constants::STAGING_DIR_NAME,
+    );
+    // A flush stages a file for the current snapshot alone, and recovery
+    // moves one into no other.
+    let stages_files = snapshot_id == table.current_snapshot_id;
+    let snapshot_id = snapshot_id.to_string();
     tokio::task::spawn_blocking(move || {
         let mut damage = StoredFileDamage {
             recorded_files: manifest.len(),
             ..StoredFileDamage::default()
         };
-        match std::fs::metadata(&snapshot_dir) {
-            Ok(_) => {}
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                damage.snapshot_dir_missing = true;
-                damage.snapshot_dir = snapshot_dir;
-                return Ok(Some(damage));
-            }
+        // Listed only when a recorded file is not in the snapshot directory.
+        let mut staged: Option<HashMap<String, std::path::PathBuf>> = None;
+        // A directory that is gone holds none of the recorded files. Those of
+        // the current snapshot may all be staged still, and recovery moves
+        // them into a directory it creates again, so they are looked for
+        // before the directory is reported.
+        let snapshot_dir_missing = match std::fs::metadata(&snapshot_dir) {
+            Ok(_) => false,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => true,
             Err(source) => return Err(CatalogError::Io { source }),
+        };
+        if snapshot_dir_missing && !stages_files {
+            damage.snapshot_dir_missing = true;
+            damage.snapshot_dir = snapshot_dir;
+            return Ok(Some(damage));
         }
-        for file in manifest {
-            match std::fs::metadata(snapshot_dir.join(&file.file_path)) {
-                Ok(metadata) => {
+        for file in &manifest {
+            // A file a flush has staged and not yet moved in is where the
+            // table's recovery will move it from, and is checked there.
+            let in_snapshot = snapshot_dir.join(&file.file_path);
+            let found = match std::fs::metadata(&in_snapshot) {
+                Err(source)
+                    if stages_files && source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    let staged = match staged.as_ref() {
+                        Some(staged) => staged,
+                        // Staging that cannot be read is not staging without
+                        // the file: the file is not judged missing on it.
+                        None => staged.insert(
+                            staged_inline_flush_files(&staging_dir, &snapshot_id, &manifest)
+                                .map_err(|source| CatalogError::Io { source })?,
+                        ),
+                    };
+                    stat_staged_or_moved_in(staged.get(&file.file_path).cloned(), in_snapshot)
+                }
+                found => found.map(|metadata| (in_snapshot, metadata)),
+            };
+            match found {
+                Ok((path, metadata)) => {
                     // A size of 0 is never recorded for a written file; treat it as
                     // "not recorded" rather than as a mismatch.
                     if let Ok(recorded) = u64::try_from(file.file_size_bytes)
@@ -6675,20 +7729,56 @@ async fn inspect_stored_data_files(
                     {
                         damage
                             .resized
-                            .push((file.file_path, metadata.len(), recorded));
+                            .push((file.file_path.clone(), metadata.len(), recorded));
+                    } else if verify_digests && let Some(stored) = file.digest.as_deref() {
+                        // Same size, so only the bytes can tell: a file whose
+                        // contents no longer hash to the digest recorded when it
+                        // was written decodes into wrong rows, not an error.
+                        match crate::provider::file_digest::check_file(stored, || {
+                            open_staged_or_moved_in(&path, &snapshot_dir.join(&file.file_path))
+                        }) {
+                            Ok(crate::provider::file_digest::DigestCheck::Mismatch) => {
+                                damage.corrupted.push(file.file_path.clone());
+                            }
+                            Ok(_) => {}
+                            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                                damage.missing.push(file.file_path.clone());
+                            }
+                            Err(source) => {
+                                return Err(CatalogError::InvalidOperation {
+                                    message: format!(
+                                        "Could not read data file '{}' to check it against its recorded content digest. \
+                                         Check the file's permissions and the health of its storage",
+                                        path.display()
+                                    ),
+                                    source: Box::new(source),
+                                });
+                            }
+                        }
                     }
                 }
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                    damage.missing.push(file.file_path);
+                    damage.missing.push(file.file_path.clone());
                 }
                 Err(source) => return Err(CatalogError::Io { source }),
             }
         }
-        if damage.missing.is_empty() && damage.resized.is_empty() {
+        if damage.missing.is_empty() && damage.resized.is_empty() && damage.corrupted.is_empty() {
             return Ok(None);
+        }
+        if snapshot_dir_missing {
+            // Not every recorded file is staged as recorded, so the directory
+            // is what is missing, with every file recorded for it.
+            return Ok(Some(StoredFileDamage {
+                snapshot_dir,
+                recorded_files: manifest.len(),
+                snapshot_dir_missing: true,
+                ..StoredFileDamage::default()
+            }));
         }
         damage.missing.sort();
         damage.resized.sort();
+        damage.corrupted.sort();
         damage.snapshot_dir = snapshot_dir;
         Ok(Some(damage))
     })
@@ -6696,6 +7786,165 @@ async fn inspect_stored_data_files(
     .map_err(|join_error| CatalogError::InvalidOperationNoSource {
         message: format!("Checking the stored data files panicked or was cancelled: {join_error}"),
     })?
+}
+
+/// The path and metadata of a recorded file that was not in its snapshot's
+/// directory a moment ago: at `in_staging`, where a flush left it, or else at
+/// `in_snapshot`, looked at again. A flush that is still running moves its
+/// file in and removes its WAL between the looks, and the file is then at
+/// neither place the first time each is looked at.
+fn stat_staged_or_moved_in(
+    in_staging: Option<std::path::PathBuf>,
+    in_snapshot: std::path::PathBuf,
+) -> std::io::Result<(std::path::PathBuf, std::fs::Metadata)> {
+    if let Some(in_staging) = in_staging {
+        match std::fs::metadata(&in_staging) {
+            Ok(metadata) => return Ok((in_staging, metadata)),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(source),
+        }
+    }
+    std::fs::metadata(&in_snapshot).map(|metadata| (in_snapshot, metadata))
+}
+
+/// Whether the recovery of a local table may stop on `wal`, found in
+/// `write_dir`, and leave the table unopened. It stops on a write whose target
+/// was the current snapshot and is not `current_snapshot`, the table's now,
+/// and on one with a file in neither `write_dir` nor its target's directory
+/// under `table_dir`. These are the tests the table's recovery
+/// (`CayenneTableProvider::ensure_no_incomplete_write`) applies to a WAL it has
+/// not discarded first, so `true` says the pass may stop here, not that it
+/// does.
+fn may_stop_local_recovery(
+    wal: &crate::provider::staging_wal::StagingWal,
+    write_dir: &std::path::Path,
+    table_dir: &std::path::Path,
+    current_snapshot: &str,
+) -> bool {
+    if wal.target_kind == crate::provider::staging_wal::StagingWalTargetKind::CurrentSnapshot
+        && wal.target_snapshot != current_snapshot
+    {
+        return true;
+    }
+    let target_dir = table_dir.join(&wal.target_snapshot);
+    wal.staged_files.iter().any(|file| {
+        std::fs::metadata(write_dir.join(file)).is_err()
+            && std::fs::metadata(target_dir.join(file)).is_err()
+    })
+}
+
+/// Open a recorded file at `path`, where it was found, or at `in_snapshot`
+/// when it is no longer there: a flush that is still running moves a file
+/// found staged into its snapshot before the file is read.
+fn open_staged_or_moved_in(
+    path: &std::path::Path,
+    in_snapshot: &std::path::Path,
+) -> std::io::Result<std::fs::File> {
+    match std::fs::File::open(path) {
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound && path != in_snapshot => {
+            std::fs::File::open(in_snapshot)
+        }
+        opened => opened,
+    }
+}
+
+/// The data files a flush of the write buffer left staged for `snapshot_id`
+/// under a table's staging directory, by file name, when it was interrupted
+/// between its commit and the move of its files. They are the files the
+/// table's recovery moves into the snapshot when the table opens, by the test
+/// recovery applies: the flush's staging WAL reads, names them for this
+/// snapshot, and `manifest`, the snapshot's, names every file the WAL stages.
+/// Only regular files count, not links, as recovery moves no other. The
+/// caller asks for the table's current snapshot only, the one recovery moves
+/// a flush's files into.
+///
+/// None counts when recovery would leave the table unopened: it refuses the
+/// table on a WAL at the top of the staging directory, on one whose intact
+/// bytes it cannot parse, and on a write it may stop on
+/// ([`may_stop_local_recovery`]), wherever that write is in its pass. A
+/// staging path that is not a directory stages nothing. The recorded files
+/// are then missing, as they are without a staged copy.
+///
+/// # Errors
+///
+/// Returns the error reading the staging directory, a WAL or a staged file's
+/// metadata. A staging directory that does not exist holds no file.
+fn staged_inline_flush_files(
+    staging_dir: &std::path::Path,
+    snapshot_id: &str,
+    manifest: &[SnapshotFile],
+) -> std::io::Result<HashMap<String, std::path::PathBuf>> {
+    use crate::provider::staging_wal::{StagingWalRead, read_staging_wal};
+
+    let not_found = |source: &std::io::Error| source.kind() == std::io::ErrorKind::NotFound;
+    let not_a_directory =
+        |source: &std::io::Error| source.kind() == std::io::ErrorKind::NotADirectory;
+    let mut staged = HashMap::new();
+    match staging_dir
+        .join(crate::provider::constants::STAGING_WAL_FILENAME)
+        .try_exists()
+    {
+        Ok(true) => return Ok(staged),
+        Ok(false) => {}
+        Err(source) if not_a_directory(&source) => return Ok(staged),
+        Err(source) => return Err(source),
+    }
+    let Some(table_dir) = staging_dir.parent() else {
+        return Ok(staged);
+    };
+    let writes = match std::fs::read_dir(staging_dir) {
+        Ok(writes) => writes,
+        Err(source) if not_found(&source) || not_a_directory(&source) => return Ok(staged),
+        Err(source) => return Err(source),
+    };
+    let mut recorded: Option<std::collections::HashSet<&str>> = None;
+    for write in writes {
+        let write = write?;
+        if !write.file_type()?.is_dir() {
+            continue;
+        }
+        let write_dir = write.path();
+        let wal =
+            match std::fs::read(write_dir.join(crate::provider::constants::STAGING_WAL_FILENAME)) {
+                Ok(wal) => wal,
+                Err(source) if not_found(&source) => continue,
+                Err(source) => return Err(source),
+            };
+        let wal = match read_staging_wal(&wal) {
+            StagingWalRead::Parsed(wal) => wal,
+            // Recovery discards the write of a WAL that fails its checksum.
+            StagingWalRead::Corrupt(_) => continue,
+            StagingWalRead::Unreadable(_) => return Ok(HashMap::new()),
+        };
+        if may_stop_local_recovery(&wal, &write_dir, table_dir, snapshot_id) {
+            return Ok(HashMap::new());
+        }
+        if wal.target_snapshot != snapshot_id || wal.replaces_inlined.is_empty() {
+            continue;
+        }
+        let names = wal.staged_files;
+        let recorded = recorded.get_or_insert_with(|| {
+            manifest
+                .iter()
+                .map(|file| file.file_path.as_str())
+                .collect()
+        });
+        if !names.iter().all(|name| recorded.contains(name.as_str())) {
+            continue;
+        }
+        for name in names {
+            let path = write_dir.join(&name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() => {
+                    staged.insert(name, path);
+                }
+                Ok(_) => {}
+                Err(source) if not_found(&source) => {}
+                Err(source) => return Err(source),
+            }
+        }
+    }
+    Ok(staged)
 }
 
 async fn ensure_snapshot_directory_exists(table: &TableMetadata) -> CatalogResult<()> {
@@ -6739,11 +7988,15 @@ async fn ensure_snapshot_directory_exists(table: &TableMetadata) -> CatalogResul
 }
 
 /// Compare schema identity without source statistics, which do not describe the stored layout.
-/// Field metadata and all other schema metadata remain part of the comparison.
+/// The inferred sort columns count as statistics: a source derives them from its table
+/// statistics (`pg_stats.correlation` for `PostgreSQL`), so they change when the source is
+/// analyzed, and the sort key they tune is a setting reconciled on its own
+/// (`cayenne_sort_columns`), not part of the schema. Field metadata and all other schema
+/// metadata remain part of the comparison.
 fn configuration_schemas_match(left: &arrow_schema::Schema, right: &arrow_schema::Schema) -> bool {
     use arrow_tools::metadata_keys::{
         INFERRED_COLUMN_STATS_METADATA_KEY, INFERRED_ROW_COUNT_METADATA_KEY,
-        INFERRED_TABLE_BYTES_METADATA_KEY,
+        INFERRED_SORT_COLUMNS_METADATA_KEY, INFERRED_TABLE_BYTES_METADATA_KEY,
     };
 
     let is_statistic = |key: &str| {
@@ -6751,10 +8004,11 @@ fn configuration_schemas_match(left: &arrow_schema::Schema, right: &arrow_schema
             key,
             INFERRED_COLUMN_STATS_METADATA_KEY
                 | INFERRED_ROW_COUNT_METADATA_KEY
+                | INFERRED_SORT_COLUMNS_METADATA_KEY
                 | INFERRED_TABLE_BYTES_METADATA_KEY
         )
     };
-    left.fields() == right.fields()
+    fields_match_ignoring_optional_marker(left.fields(), right.fields())
         && left
             .metadata()
             .iter()
@@ -6763,6 +8017,53 @@ fn configuration_schemas_match(left: &arrow_schema::Schema, right: &arrow_schema
             .metadata()
             .iter()
             .all(|(key, value)| is_statistic(key) || left.metadata().get(key) == Some(value))
+}
+
+/// Whether two field lists are equal once the optional-trailing-column marker
+/// is ignored, so a table created with that marker matches whether or not the
+/// stored schema kept the field's metadata.
+fn fields_match_ignoring_optional_marker(
+    left: &arrow_schema::Fields,
+    right: &arrow_schema::Fields,
+) -> bool {
+    use arrow_tools::metadata_keys::OPTIONAL_TRAILING_COLUMN_METADATA_KEY;
+    let unmarked = |field: &arrow_schema::FieldRef| {
+        let mut metadata = field.metadata().clone();
+        metadata.remove(OPTIONAL_TRAILING_COLUMN_METADATA_KEY);
+        field.as_ref().clone().with_metadata(metadata)
+    };
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(left, right)| left == right || unmarked(left) == unmarked(right))
+}
+
+/// Whether `requested` is `stored` with only optional trailing columns added:
+/// nullable fields marked with
+/// [`arrow_tools::metadata_keys::OPTIONAL_TRAILING_COLUMN_METADATA_KEY`],
+/// after every stored field. Such a table is opened with its stored schema and
+/// no schema change is reported; the caller works without those columns.
+fn lacks_only_optional_trailing_columns(
+    stored: &arrow_schema::Schema,
+    requested: &arrow_schema::Schema,
+) -> bool {
+    use arrow_tools::metadata_keys::OPTIONAL_TRAILING_COLUMN_METADATA_KEY;
+    let kept = stored.fields().len();
+    if requested.fields().len() <= kept {
+        return false;
+    }
+    let (head, tail) = requested.fields().split_at(kept);
+    tail.iter().all(|field| {
+        field.is_nullable()
+            && field
+                .metadata()
+                .get(OPTIONAL_TRAILING_COLUMN_METADATA_KEY)
+                .is_some_and(|value| value == "true")
+    }) && configuration_schemas_match(
+        stored,
+        &arrow_schema::Schema::new_with_metadata(head.to_vec(), requested.metadata().clone()),
+    )
 }
 
 /// One setting whose stored value differs from the requested one, named the way an
@@ -6830,8 +8131,35 @@ fn columns_setting_value(columns: &[String]) -> String {
 }
 
 /// An optional scalar as a setting value: `none` when unset, otherwise quoted.
+/// `partition_by` expressions as YAML flow scalars ([`crate::metadata::yaml_string`]):
+/// an expression can hold the commas and quotes a quoted list would split on.
+fn partition_expressions_setting_value(expressions: &[String]) -> String {
+    if expressions.is_empty() {
+        "none".to_string()
+    } else {
+        format!(
+            "[{}]",
+            expressions
+                .iter()
+                .map(|expression| crate::metadata::yaml_string(expression))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
 fn optional_setting_value(value: Option<&str>) -> String {
     value.map_or_else(|| "none".to_string(), |value| format!("'{value}'"))
+}
+
+/// A partition spec as a setting value: its expressions, or `none`.
+fn partition_spec_setting_value(spec: Option<&[crate::metadata::PartitionSpecField]>) -> String {
+    let expressions = spec
+        .unwrap_or_default()
+        .iter()
+        .map(|field| field.expression.clone())
+        .collect::<Vec<_>>();
+    columns_setting_value(&expressions)
 }
 
 fn compression_strategy_setting_value(strategy: &CompressionStrategy) -> String {
@@ -6949,6 +8277,32 @@ pub(crate) fn identity_setting_changes(
         ));
     }
 
+    // A table records its partitioning once. One that tags its files records its key
+    // (`partition_spec`): every data file is tagged with its key under the stored
+    // spec, and a scan skips files by those tags, so under another spec the tags
+    // would skip files holding matching rows. One in child tables records its
+    // expressions (`partition_by`), since a partition records only its label.
+    if !crate::metadata::partition_specs_match(
+        stored.vortex_config.partition_spec.as_deref(),
+        options.vortex_config.partition_spec.as_deref(),
+    ) {
+        changes.push(SettingChange::new(
+            "`partition_by`",
+            partition_spec_setting_value(stored.vortex_config.partition_spec.as_deref()),
+            partition_spec_setting_value(options.vortex_config.partition_spec.as_deref()),
+        ));
+    }
+
+    if let Some((stored_expressions, requested_expressions)) =
+        changed_partition_expressions(stored, options)
+    {
+        changes.push(SettingChange::new(
+            "`partition_by`",
+            partition_expressions_setting_value(stored_expressions),
+            partition_expressions_setting_value(requested_expressions),
+        ));
+    }
+
     // A snapshot restore re-anchors the stored path at the reader's data directory
     // (`metastore::snapshot::import_dataset`), and re-anchoring a table rooted at that
     // directory itself appends a separator: the same location, which must not read as a
@@ -6963,6 +8317,31 @@ pub(crate) fn identity_setting_changes(
     }
 
     changes
+}
+
+/// The stored and requested `partition_by` expressions, when both are recorded and
+/// differ other than in whitespace or comments between SQL tokens
+/// ([`crate::metadata::same_partition_expression`]). A table with nothing recorded
+/// (written before the expressions were, or last opened without them) is not a change:
+/// there is nothing to compare against.
+fn changed_partition_expressions<'a>(
+    stored: &'a TableMetadata,
+    options: &'a CreateTableOptions,
+) -> Option<(&'a [String], &'a [String])> {
+    match (
+        stored.vortex_config.partition_by.as_deref(),
+        options.vortex_config.partition_by.as_deref(),
+    ) {
+        (Some(stored), Some(requested))
+            if stored.len() != requested.len()
+                || stored.iter().zip(requested).any(|(stored, requested)| {
+                    !crate::metadata::same_partition_expression(stored, requested)
+                }) =>
+        {
+            Some((stored, requested))
+        }
+        _ => None,
+    }
 }
 
 /// The layout settings an operator configures that differ between `stored` and
@@ -7031,7 +8410,7 @@ fn settings_kept_warning(table_name: &str, changes: &[SettingChange], memory_mod
         );
     }
     format!(
-        "Dataset '{table_name}' keeps the settings its existing acceleration was built with, so the changed settings ({}) do not take effect: they cannot be applied to stored rows in place, and an acceleration is rebuilt from the source automatically only when a reload brings back every row it holds (`refresh_mode: full` with `write_mode: write_through`, from a source other than `sink`). To rebuild it with the new settings, restart once with `mode: file_create` (and `write_mode: write_through` if the dataset uses `write_mode: write_back`), then set them back; rows that exist only in the acceleration are not kept. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+        "Dataset '{table_name}' keeps the settings its existing acceleration was built with, so the changed settings ({}) do not take effect: they cannot be applied to stored rows in place, and an acceleration is rebuilt from the source automatically only when a reload brings back every row it holds (`refresh_mode: full` with `write_mode: write_through`, from a source other than `sink` or `otlp`). To rebuild it with the new settings, restart once with `mode: file_create` (and `write_mode: write_through` if the dataset uses `write_mode: write_back`), then set them back; rows that exist only in the acceleration are not kept. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
         describe_setting_changes(changes)
     )
 }
@@ -7050,7 +8429,7 @@ fn settings_held_warning(table_name: &str, changes: &[SettingChange]) -> String 
 /// dataset's `on_schema_change` policy does not evolve it.
 fn schema_kept_warning(table_name: &str) -> String {
     format!(
-        "Dataset '{table_name}' keeps the schema its existing acceleration was built with, so the changed schema does not take effect. Set `on_schema_change` to evolve the acceleration's schema in place, or `mode: file_update` to rebuild the acceleration with the new schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        "Dataset '{table_name}' keeps the schema its existing acceleration was built with, so the changed schema does not take effect. Set `on_schema_change` to evolve the acceleration's schema in place. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     )
 }
 
@@ -7128,6 +8507,62 @@ mod tests {
     use super::*;
     use crate::metadata::DeletionType;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn lookup_index_publication_refusal_names_index_runs() {
+        let temp = tempfile::tempdir().expect("SQLite catalog directory");
+        let catalog = CayenneCatalog::new(format!("sqlite://{}/catalog.db", temp.path().display()))
+            .expect("SQLite catalog");
+        let runs = [IndexRunRecord {
+            table_id: "table".to_owned(),
+            index_key: "OrderValue".to_owned(),
+            run_name: "run".to_owned(),
+            row_count: 1,
+            size_bytes: 1,
+        }];
+        let publication = crate::catalog::CatalogPublication {
+            table_id: "table",
+            snapshot_id: "snapshot",
+            snapshot_sequence: 1,
+            insert_sequence: None,
+            delete_files: &[],
+            insert_pk_bytes: &[],
+            inline_tombstone: None,
+            pending_durable_flips: &[],
+            dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
+            files: &[],
+            full_text_run: None,
+            lookup_runs: &runs,
+        };
+        let manifest = crate::catalog::SnapshotManifest {
+            files: &[],
+            full_text_run: None,
+            lookup_runs: &runs,
+        };
+        let results = [
+            catalog.commit_publications(&[publication]).await,
+            catalog
+                .commit_mem_tier_durable(MemTierDurableCommit {
+                    table_id: "table".to_owned(),
+                    lookup_runs: runs.to_vec(),
+                    ..Default::default()
+                })
+                .await,
+            catalog
+                .commit_overwrite("table", "snapshot", None, &[], Some(manifest), None)
+                .await,
+        ];
+        let messages = results.map(
+            |result| match result.expect_err("SQLite refuses index runs") {
+                CatalogError::InvalidOperationNoSource { message } => message,
+                other => panic!("expected an invalid operation error, got {other:?}"),
+            },
+        );
+        assert_eq!(
+            messages,
+            ["Index run publication requires the object-native catalog"; 3]
+        );
+    }
 
     /// The snapshot `table_id` points at, read inside `tx` the way a compaction
     /// commit reads it.
@@ -7357,6 +8792,9 @@ mod tests {
             min_sequence: 3,
             max_sequence: 4,
             digest: Some("xxh3-128:01".to_string()),
+            recorded_statistics: None,
+            partition_values: None,
+            sketch_pending: false,
         };
         let second = SnapshotFile {
             row_count: 10,
@@ -7426,11 +8864,11 @@ mod tests {
         );
 
         catalog
-            .set_snapshot_sequence(&table_id, &snapshot_id, 5)
+            .set_snapshot_sequence(&table_id, &snapshot_id, 5, None)
             .await
             .expect("first sequence upsert");
         catalog
-            .set_snapshot_sequence(&table_id, &snapshot_id, 9)
+            .set_snapshot_sequence(&table_id, &snapshot_id, 9, None)
             .await
             .expect("second sequence upsert");
         assert_eq!(
@@ -7440,6 +8878,53 @@ mod tests {
                 .expect("read sequence"),
             Some(9)
         );
+
+        // Named files commit with the sequence.
+        let file = SnapshotFile {
+            table_id: table_id.clone(),
+            snapshot_id: snapshot_id.clone(),
+            file_path: "b.vortex".to_string(),
+            row_count: 3,
+            file_size_bytes: 30,
+            min_sequence: 11,
+            max_sequence: 11,
+            digest: None,
+            recorded_statistics: None,
+            partition_values: None,
+            sketch_pending: false,
+        };
+        catalog
+            .set_snapshot_sequence(
+                &table_id,
+                &snapshot_id,
+                11,
+                Some(std::slice::from_ref(&file)),
+            )
+            .await
+            .expect("sequence with files");
+        assert_eq!(
+            catalog
+                .get_snapshot_sequence(&table_id, &snapshot_id)
+                .await
+                .expect("read sequence"),
+            Some(11)
+        );
+        let named: Vec<(String, i64, i64, i64, i64)> = catalog
+            .get_snapshot_files(&table_id, &snapshot_id)
+            .await
+            .expect("read manifest")
+            .into_iter()
+            .map(|f| {
+                (
+                    f.file_path,
+                    f.row_count,
+                    f.file_size_bytes,
+                    f.min_sequence,
+                    f.max_sequence,
+                )
+            })
+            .collect();
+        assert_eq!(named, vec![("b.vortex".to_string(), 3, 30, 11, 11)]);
     }
 
     /// Both manifest rewrites write the whole manifest in one batch; every row
@@ -7458,6 +8943,9 @@ mod tests {
                 min_sequence: i,
                 max_sequence: i + 1,
                 digest: (i % 2 == 0).then(|| format!("xxh3-128:{i:032x}")),
+                recorded_statistics: None,
+                partition_values: None,
+                sketch_pending: false,
             })
             .collect();
 
@@ -7546,8 +9034,14 @@ mod tests {
         catalog
             .commit_overwrite_to_cold(
                 &table_id,
+                &catalog
+                    .get_table("cold_bloom_tbl")
+                    .await
+                    .expect("read the table")
+                    .current_snapshot_id,
                 &new_snapshot_id,
                 &[with_bloom.clone(), without_bloom.clone()],
+                ColdTombstoneKeep::Nothing,
                 None,
             )
             .await
@@ -7636,6 +9130,7 @@ mod tests {
                     deletion_type: DeletionType::default(),
                     sequence_number,
                     reinsert_sequence: None,
+                    inline: None,
                 })
                 .await
                 .expect("add delete file");
@@ -7662,9 +9157,15 @@ mod tests {
         catalog
             .commit_overwrite_to_cold(
                 &table_id,
+                &catalog
+                    .get_table("cold_retain_tbl")
+                    .await
+                    .expect("read the table")
+                    .current_snapshot_id,
                 &uuid::Uuid::now_v7().to_string(),
                 std::slice::from_ref(&cold),
-                Some(10),
+                ColdTombstoneKeep::Above(10),
+                None,
             )
             .await
             .expect("commit keeping tombstones above 10");
@@ -7697,11 +9198,73 @@ mod tests {
             "the manifest is registered in the same commit"
         );
 
+        // Rewritten: the commit replaces every delete file with the rewritten
+        // ones, keeping their sequences, and cuts insert records at its own
+        // sequence.
+        let rewritten = DeleteFile {
+            delete_file_id: uuid::Uuid::now_v7().to_string(),
+            table_id: table_id.clone(),
+            source_data_file_path: None,
+            path: "/tmp/cold_retain_rewritten.arrow".to_string(),
+            path_is_relative: false,
+            format: "arrow_ipc".to_string(),
+            delete_count: 1,
+            file_size_bytes: 64,
+            deletion_type: DeletionType::KeyBased,
+            sequence_number: 11,
+            reinsert_sequence: Some(11),
+            inline: None,
+        };
         catalog
             .commit_overwrite_to_cold(
                 &table_id,
+                &catalog
+                    .get_table("cold_retain_tbl")
+                    .await
+                    .expect("read the table")
+                    .current_snapshot_id,
                 &uuid::Uuid::now_v7().to_string(),
                 std::slice::from_ref(&cold),
+                ColdTombstoneKeep::Rewritten {
+                    delete_files: std::slice::from_ref(&rewritten),
+                    insert_records_above: 12,
+                },
+                None,
+            )
+            .await
+            .expect("commit replacing the delete files with rewritten ones");
+        let kept: Vec<(String, i64, Option<i64>)> = catalog
+            .get_table_delete_files(&table_id)
+            .await
+            .expect("list delete files")
+            .into_iter()
+            .map(|f| (f.path, f.sequence_number, f.reinsert_sequence))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![("/tmp/cold_retain_rewritten.arrow".to_string(), 11, Some(11))],
+            "only the rewritten delete file remains, with its sequence and reinsert sequence"
+        );
+        assert!(
+            catalog
+                .get_insert_records(&table_id)
+                .await
+                .expect("list insert records")
+                .is_empty(),
+            "the insert record at the rewritten commit's cutoff is cleared"
+        );
+
+        catalog
+            .commit_overwrite_to_cold(
+                &table_id,
+                &catalog
+                    .get_table("cold_retain_tbl")
+                    .await
+                    .expect("read the table")
+                    .current_snapshot_id,
+                &uuid::Uuid::now_v7().to_string(),
+                std::slice::from_ref(&cold),
+                ColdTombstoneKeep::Nothing,
                 None,
             )
             .await
@@ -7779,12 +9342,18 @@ mod tests {
         catalog
             .commit_overwrite_to_cold(
                 &table_id,
+                &catalog
+                    .get_table("cold_swap_tbl")
+                    .await
+                    .expect("read the table")
+                    .current_snapshot_id,
                 &uuid::Uuid::now_v7().to_string(),
                 &[
                     cold("s3://b/a.vortex", 1),
                     cold("s3://b/b.vortex", 2),
                     cold("s3://b/c.vortex", 3),
                 ],
+                ColdTombstoneKeep::Nothing,
                 None,
             )
             .await
@@ -7886,8 +9455,14 @@ mod tests {
         catalog
             .commit_overwrite_to_cold(
                 &table_id,
+                &catalog
+                    .get_table("decimal_scale_stats")
+                    .await
+                    .expect("read the table")
+                    .current_snapshot_id,
                 &uuid::Uuid::now_v7().to_string(),
                 std::slice::from_ref(&cold),
+                ColdTombstoneKeep::Nothing,
                 None,
             )
             .await
@@ -7900,6 +9475,7 @@ mod tests {
                 statistics_blob: vec![1, 2, 3],
                 num_rows: 10,
                 ndv_sketches: None,
+                sketched_files: Vec::new(),
                 num_rows_exact: true,
             })
             .await
@@ -8176,6 +9752,7 @@ mod tests {
                     deletion_type: DeletionType::default(),
                     sequence_number: 1, // Test sequence number
                     reinsert_sequence: None,
+                    inline: None,
                 };
 
                 catalog_clone.add_delete_file(delete_file).await
@@ -8267,6 +9844,7 @@ mod tests {
                     deletion_type: DeletionType::default(),
                     sequence_number: 1,
                     reinsert_sequence: None,
+                    inline: None,
                 };
 
                 catalog_clone.add_delete_file(delete_file).await
@@ -8348,6 +9926,7 @@ mod tests {
             deletion_type: DeletionType::default(),
             sequence_number: 1,
             reinsert_sequence: Some(7),
+            inline: None,
         };
 
         let first_id = catalog
@@ -8499,6 +10078,7 @@ mod tests {
             deletion_type: DeletionType::PositionBased,
             sequence_number: 1,
             reinsert_sequence: None,
+            inline: None,
         };
 
         let err = catalog
@@ -8543,6 +10123,7 @@ mod tests {
             deletion_type: DeletionType::PositionBased,
             sequence_number: 1,
             reinsert_sequence: None,
+            inline: None,
         };
 
         let err = catalog
@@ -8616,6 +10197,7 @@ mod tests {
             deletion_type: DeletionType::KeyBased,
             sequence_number: 1,
             reinsert_sequence: None,
+            inline: None,
         };
 
         catalog
@@ -8702,6 +10284,7 @@ mod tests {
             deletion_type: DeletionType::KeyBased,
             sequence_number: 1,
             reinsert_sequence: None,
+            inline: None,
         };
 
         catalog
@@ -8821,6 +10404,7 @@ mod tests {
             deletion_type: DeletionType::KeyBased,
             sequence_number: 1,
             reinsert_sequence: None,
+            inline: None,
         };
 
         let delete_files: Vec<DeleteFile> = (0..5).map(make_delete_file).collect();
@@ -8908,6 +10492,7 @@ mod tests {
             deletion_type: DeletionType::KeyBased,
             sequence_number: 1,
             reinsert_sequence: None,
+            inline: None,
         };
         let snapshot_id = uuid::Uuid::now_v7().to_string();
         let tombstone = InlinedDelete {
@@ -9133,6 +10718,7 @@ mod tests {
                 table_id: table_id.clone(),
                 partition_key: None,
                 data_ipc: vec![1, 2, 3],
+                encoding: crate::inline_payload::Encoding::ArrowIpc,
                 record_count: 1,
                 sequence_number: 1,
                 created_at: String::new(),
@@ -9151,6 +10737,7 @@ mod tests {
             deletion_type: DeletionType::KeyBased,
             sequence_number: 2,
             reinsert_sequence: None,
+            inline: None,
         };
         catalog
             .commit_delete_files_with_inlined_rewrite(
@@ -9161,12 +10748,14 @@ mod tests {
                     table_id: table_id.clone(),
                     partition_key: None,
                     data_ipc: vec![9, 9, 9],
+                    encoding: crate::inline_payload::Encoding::ArrowIpc,
                     record_count: 1,
                     sequence_number: 1,
                     created_at: String::new(),
                 }],
                 Vec::new(),
                 Vec::new(),
+                crate::catalog::RemovedDataFiles::default(),
             )
             .await
             .expect_err("missing inline rewrite target must abort the transaction");
@@ -9369,6 +10958,7 @@ mod tests {
             deletion_type: DeletionType::KeyBased,
             sequence_number: 1,
             reinsert_sequence: None,
+            inline: None,
         };
 
         let returned = catalog
@@ -9585,6 +11175,7 @@ mod tests {
                 deletion_type: DeletionType::default(),
                 sequence_number: 1,
                 reinsert_sequence: None,
+                inline: None,
             };
             catalog
                 .add_delete_file(delete_file)
@@ -9718,6 +11309,7 @@ mod tests {
                     deletion_type: DeletionType::default(),
                     sequence_number: i + 1,
                     reinsert_sequence: None,
+                    inline: None,
                 };
                 catalog
                     .add_delete_file(delete_file)
@@ -10107,15 +11699,15 @@ mod tests {
                 .expect("Failed to create table");
 
             catalog
-                .set_snapshot_sequence(&table_id, &snapshot_1, 10)
+                .set_snapshot_sequence(&table_id, &snapshot_1, 10, None)
                 .await
                 .expect("Failed to set snapshot seq");
             catalog
-                .set_snapshot_sequence(&table_id, &snapshot_2, 20)
+                .set_snapshot_sequence(&table_id, &snapshot_2, 20, None)
                 .await
                 .expect("Failed to set snapshot seq");
             catalog
-                .set_snapshot_sequence(&table_id, &snapshot_3, 30)
+                .set_snapshot_sequence(&table_id, &snapshot_3, 30, None)
                 .await
                 .expect("Failed to set snapshot seq");
 
@@ -10419,6 +12011,7 @@ mod tests {
             deletion_type: DeletionType::default(),
             sequence_number: 1,
             reinsert_sequence: None,
+            inline: None,
         };
         catalog
             .add_delete_file(delete_file)
@@ -10502,8 +12095,10 @@ mod tests {
                 &table_id,
                 &compacted_from,
                 &uuid::Uuid::now_v7().to_string(),
-                i64::MAX,
+                crate::catalog::TombstoneClear::Through(i64::MAX),
                 &[],
+                None,
+                None,
             )
             .await;
         let pointer_only = catalog
@@ -10511,6 +12106,8 @@ mod tests {
                 &table_id,
                 &compacted_from,
                 &uuid::Uuid::now_v7().to_string(),
+                None,
+                None,
             )
             .await;
         for (form, result) in [
@@ -10571,6 +12168,108 @@ mod tests {
         let _ = std::fs::remove_file(format!("{db_path}-wal"));
     }
 
+    /// A subset compaction commit retires the delete files it applied by id and
+    /// points the ones it keeps at their data files' links, with the snapshot flip:
+    /// a delete file it does not name stays as it was.
+    #[tokio::test]
+    async fn commit_compaction_fenced_retires_and_relinks_the_listed_delete_files() {
+        let (_table_root, base_path) = test_table_root();
+        let test_db = format!(
+            "sqlite://./.test_commit_compaction_retire_by_id_{}.db",
+            uuid::Uuid::now_v7()
+        );
+        let catalog = CayenneCatalog::new(&test_db).expect("Failed to create catalog");
+        catalog.init().await.expect("Failed to initialize catalog");
+        let table_id =
+            setup_table_with_delete_file(&catalog, "compaction_retire_by_id", &base_path).await;
+        let source = current_snapshot_id(&catalog, &table_id).await;
+        for name in ["merged", "carried", "elsewhere"] {
+            catalog
+                .add_delete_file(DeleteFile {
+                    delete_file_id: String::new(),
+                    table_id: table_id.clone(),
+                    source_data_file_path: Some(format!("t/{source}/{name}.vortex")),
+                    path: format!("/tmp/delete_{name}.arrow"),
+                    path_is_relative: false,
+                    format: "arrow_ipc".to_string(),
+                    delete_count: 2,
+                    file_size_bytes: 64,
+                    deletion_type: DeletionType::PositionBased,
+                    sequence_number: 2,
+                    reinsert_sequence: None,
+                    inline: None,
+                })
+                .await
+                .expect("Failed to add delete file");
+        }
+        let id_of = |rows: &[DeleteFile], name: &str| -> String {
+            rows.iter()
+                .find(|row| {
+                    row.source_data_file_path
+                        .as_deref()
+                        .is_some_and(|path| path.ends_with(&format!("/{name}.vortex")))
+                })
+                .map(|row| row.delete_file_id.clone())
+                .expect("the delete row")
+        };
+        let before = catalog
+            .get_table_delete_files(&table_id)
+            .await
+            .expect("Failed to get delete files");
+        let new_snapshot_id = uuid::Uuid::now_v7().to_string();
+        let carried_link = format!("t/{new_snapshot_id}/carried.vortex");
+        catalog
+            .commit_compaction_fenced(
+                &table_id,
+                &source,
+                &new_snapshot_id,
+                crate::catalog::TombstoneClear::DeleteFiles {
+                    retire: &[id_of(&before, "merged")],
+                    relink: &[(id_of(&before, "carried"), carried_link.clone())],
+                },
+                &[],
+                None,
+                None,
+            )
+            .await
+            .expect("commit_compaction_fenced failed");
+
+        let mut after: Vec<(String, Option<String>)> = catalog
+            .get_table_delete_files(&table_id)
+            .await
+            .expect("Failed to get delete files after compaction")
+            .into_iter()
+            .map(|row| (row.delete_file_id, row.source_data_file_path))
+            .collect();
+        after.sort();
+        let mut expected: Vec<(String, Option<String>)> = before
+            .iter()
+            .filter(|row| row.delete_file_id != id_of(&before, "merged"))
+            .map(|row| {
+                let path = if row.delete_file_id == id_of(&before, "carried") {
+                    Some(carried_link.clone())
+                } else {
+                    row.source_data_file_path.clone()
+                };
+                (row.delete_file_id.clone(), path)
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(
+            after, expected,
+            "only the merged file's row is retired and only the carried file's row relinked"
+        );
+        assert_eq!(
+            current_snapshot_id(&catalog, &table_id).await,
+            new_snapshot_id
+        );
+
+        let db_path = test_db.strip_prefix("sqlite://").unwrap_or(&test_db);
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_file(format!("{db_path}-shm"));
+        let _ = std::fs::remove_file(format!("{db_path}-wal"));
+    }
+
     /// Helper used by the `commit_compaction_in_txn` tests: create a table and
     /// attach a delete file to it so the `in_txn` variant has metadata to clear
     /// and a snapshot pointer to advance.
@@ -10609,6 +12308,7 @@ mod tests {
             deletion_type: DeletionType::default(),
             sequence_number: 1,
             reinsert_sequence: None,
+            inline: None,
         };
         catalog
             .add_delete_file(delete_file)
@@ -10657,6 +12357,9 @@ mod tests {
             min_sequence: 1,
             max_sequence: 1,
             digest: None,
+            recorded_statistics: None,
+            partition_values: None,
+            sketch_pending: false,
         };
         catalog
             .replace_snapshot_files(&table_id, &snapshot_id, std::slice::from_ref(&old))
@@ -10736,7 +12439,7 @@ mod tests {
         let protected_snapshot_id = uuid::Uuid::now_v7().to_string();
         let dead_snapshot_id = uuid::Uuid::now_v7().to_string();
         catalog
-            .set_snapshot_sequence(&table_id, &protected_snapshot_id, 7)
+            .set_snapshot_sequence(&table_id, &protected_snapshot_id, 7, None)
             .await
             .expect("register the protected snapshot");
 
@@ -10749,6 +12452,9 @@ mod tests {
             min_sequence: 1,
             max_sequence: 1,
             digest: None,
+            recorded_statistics: None,
+            partition_values: None,
+            sketch_pending: false,
         };
         for file in [
             row(&current_snapshot_id, "c0.vortex", 10, 100),
@@ -10782,6 +12488,7 @@ mod tests {
                 deletion_type: DeletionType::default(),
                 sequence_number: 3,
                 reinsert_sequence: None,
+                inline: None,
             })
             .await
             .expect("add delete file");
@@ -10959,6 +12666,9 @@ mod tests {
             min_sequence: seq,
             max_sequence: seq,
             digest: None,
+            recorded_statistics: None,
+            partition_values: None,
+            sketch_pending: false,
         };
 
         // The per-file stats cache (`cayenne_snapshot_file_statistics`) is the
@@ -10990,13 +12700,19 @@ mod tests {
         // `p_new` is placed on the roster by the swap itself, so it is not seeded here.
         for (snapshot_id, seq) in [(&input_a, 1), (&input_b, 2), (&survivor, 3)] {
             catalog
-                .set_snapshot_sequence(&table_id, snapshot_id, seq)
+                .set_snapshot_sequence(&table_id, snapshot_id, seq, None)
                 .await
                 .expect("seed roster row");
         }
 
         let swapped = catalog
-            .swap_protected_snapshots(&table_id, &[input_a.clone(), input_b.clone()], &p_new, 4)
+            .swap_protected_snapshots(
+                &table_id,
+                &[input_a.clone(), input_b.clone()],
+                &p_new,
+                4,
+                None,
+            )
             .await
             .expect("swap protected snapshots");
         assert!(
@@ -11142,6 +12858,9 @@ mod tests {
             min_sequence: seq,
             max_sequence: seq,
             digest: None,
+            recorded_statistics: None,
+            partition_values: None,
+            sketch_pending: false,
         };
 
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
@@ -11267,6 +12986,9 @@ mod tests {
             min_sequence: seq,
             max_sequence: seq,
             digest: None,
+            recorded_statistics: None,
+            partition_values: None,
+            sketch_pending: false,
         };
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
             table_id: table_id.clone(),
@@ -11286,12 +13008,18 @@ mod tests {
             .await
             .expect("seed stats-cache row");
         catalog
-            .set_snapshot_sequence(&table_id, &input_a, 1)
+            .set_snapshot_sequence(&table_id, &input_a, 1, None)
             .await
             .expect("seed roster row");
 
         let swapped = catalog
-            .swap_protected_snapshots(&table_id, &[input_a.clone(), input_b.clone()], &p_new, 4)
+            .swap_protected_snapshots(
+                &table_id,
+                &[input_a.clone(), input_b.clone()],
+                &p_new,
+                4,
+                None,
+            )
             .await
             .expect("swap protected snapshots");
         assert!(
@@ -11375,6 +13103,7 @@ mod tests {
                 table_id: table_id.clone(),
                 partition_key: None,
                 data_ipc: vec![1, 2, 3],
+                encoding: crate::inline_payload::Encoding::ArrowIpc,
                 record_count: 3,
                 sequence_number: 1,
                 created_at: String::new(),
@@ -11436,6 +13165,84 @@ mod tests {
         let _ = std::fs::remove_file(format!("{db_path}-wal"));
     }
 
+    /// An inline flush removes every entry it captured in one mutation. Remove
+    /// more entries than one batched call carries (1,024) and check the rows
+    /// left are exactly the ones not named, so the batch's chunk boundary
+    /// neither skips an id nor removes a neighbour.
+    #[tokio::test]
+    async fn test_inline_mutation_deletes_exactly_the_named_entries_across_statement_chunks() {
+        const ENTRIES: usize = 2_000;
+        const REMOVED: usize = 1_500;
+        let (_table_root, base_path) = test_table_root();
+        let test_db = format!(
+            "sqlite://./.test_inline_mutation_chunks_{}.db",
+            uuid::Uuid::now_v7()
+        );
+        let catalog = CayenneCatalog::new(&test_db).expect("Failed to create catalog");
+        catalog.init().await.expect("Failed to initialize catalog");
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]));
+        let table_id = catalog
+            .create_table(CreateTableOptions {
+                table_name: "inline_mutation_chunks".to_string(),
+                schema,
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: base_path.clone(),
+                partition_column: None,
+                vortex_config: crate::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("Failed to create table");
+        let entry_id = |i: usize| format!("entry-{i:05}");
+        let entries = (0..ENTRIES)
+            .map(|i| InlinedData {
+                inlined_id: entry_id(i),
+                table_id: table_id.clone(),
+                partition_key: None,
+                data_ipc: vec![1, 2, 3],
+                encoding: crate::inline_payload::Encoding::ArrowIpc,
+                record_count: 1,
+                sequence_number: 0,
+                created_at: String::new(),
+            })
+            .collect();
+        catalog
+            .commit_inlined_mutation(&table_id, Vec::new(), Vec::new(), entries, 1, Vec::new())
+            .await
+            .expect("Failed to add the inline entries");
+
+        catalog
+            .commit_inlined_mutation(
+                &table_id,
+                Vec::new(),
+                (0..REMOVED).map(entry_id).collect(),
+                Vec::new(),
+                2,
+                Vec::new(),
+            )
+            .await
+            .expect("Failed to remove the inline entries");
+
+        let mut left: Vec<String> = catalog
+            .get_inlined_data(&table_id)
+            .await
+            .expect("Failed to read the inline entries")
+            .into_iter()
+            .map(|entry| entry.inlined_id)
+            .collect();
+        left.sort_unstable();
+        assert_eq!(left, (REMOVED..ENTRIES).map(entry_id).collect::<Vec<_>>());
+
+        let db_path = test_db.strip_prefix("sqlite://").unwrap_or(&test_db);
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_file(format!("{db_path}-shm"));
+        let _ = std::fs::remove_file(format!("{db_path}-wal"));
+    }
+
     #[tokio::test]
     async fn test_commit_on_conflict_deletions_and_clear_inlined_publishes_sequence_atomically() {
         let (_table_root, base_path) = test_table_root();
@@ -11470,6 +13277,7 @@ mod tests {
                 table_id: table_id.clone(),
                 partition_key: None,
                 data_ipc: vec![1, 2, 3],
+                encoding: crate::inline_payload::Encoding::ArrowIpc,
                 record_count: 3,
                 sequence_number: 1,
                 created_at: String::new(),
@@ -11630,7 +13438,7 @@ mod tests {
         for (idx, id) in folded.iter().chain(std::iter::once(&late)).enumerate() {
             let seq = i64::try_from(idx).expect("test index fits in i64") + 1;
             catalog
-                .set_snapshot_sequence(&table_id, id, seq)
+                .set_snapshot_sequence(&table_id, id, seq, None)
                 .await
                 .expect("Failed to register protected snapshot");
         }
@@ -11645,9 +13453,12 @@ mod tests {
             .commit_compaction_fenced_in_txn(
                 &mut *tx,
                 &table_id,
-                &replaced,
+                ReplacedSnapshot {
+                    snapshot_id: &replaced,
+                    read_files: None,
+                },
                 &new_snapshot_id,
-                i64::MAX,
+                crate::catalog::TombstoneClear::Through(i64::MAX),
                 &folded,
             )
             .await
@@ -11952,7 +13763,7 @@ mod tests {
         use arrow_schema::{DataType, Field, Schema};
         use arrow_tools::metadata_keys::{
             INFERRED_COLUMN_STATS_METADATA_KEY, INFERRED_ROW_COUNT_METADATA_KEY,
-            INFERRED_TABLE_BYTES_METADATA_KEY,
+            INFERRED_SORT_COLUMNS_METADATA_KEY, INFERRED_TABLE_BYTES_METADATA_KEY,
         };
 
         let field = Field::new("id", DataType::Int64, false);
@@ -11960,6 +13771,7 @@ mod tests {
             INFERRED_ROW_COUNT_METADATA_KEY,
             INFERRED_TABLE_BYTES_METADATA_KEY,
             INFERRED_COLUMN_STATS_METADATA_KEY,
+            INFERRED_SORT_COLUMNS_METADATA_KEY,
         ] {
             let schemas = [None, Some("1"), Some("2")].map(|value| {
                 let mut metadata = HashMap::from([("owner".to_string(), "test".to_string())]);
@@ -11982,7 +13794,6 @@ mod tests {
         use arrow_tools::metadata_keys::{
             INFERRED_INDEXES_METADATA_KEY, INFERRED_PRIMARY_KEY_METADATA_KEY,
             INFERRED_ROW_COUNT_METADATA_KEY, INFERRED_SHARD_KEY_METADATA_KEY,
-            INFERRED_SORT_COLUMNS_METADATA_KEY,
         };
 
         let field = Field::new("id", DataType::Int64, false);
@@ -11991,7 +13802,6 @@ mod tests {
             "owner",
             INFERRED_PRIMARY_KEY_METADATA_KEY,
             INFERRED_INDEXES_METADATA_KEY,
-            INFERRED_SORT_COLUMNS_METADATA_KEY,
             INFERRED_SHARD_KEY_METADATA_KEY,
         ] {
             let schema = |value: &str| {
@@ -12202,6 +14012,88 @@ mod tests {
         assert_eq!(
             described(&identity_setting_changes(&stored, &requested)),
             vec!["`primary_key`: none -> ['id']"]
+        );
+    }
+
+    fn partitioned_by(expressions: &[&str]) -> Vec<String> {
+        expressions.iter().map(ToString::to_string).collect()
+    }
+
+    /// Partitions record only their labels, and `bucket(8, id)` and `bucket(3, id)`
+    /// share one (`expr0`), so the recorded expressions are what tells them apart.
+    #[test]
+    fn a_partition_expression_change_defines_different_rows() {
+        let stored = make_test_metadata(
+            vec![],
+            None,
+            None,
+            "table-root",
+            crate::metadata::VortexConfig {
+                partition_by: Some(partitioned_by(&["bucket(8, id)"])),
+                ..Default::default()
+            },
+            id_schema(),
+        );
+        let requested = requested_like(&stored, |options| {
+            options.vortex_config.partition_by = Some(partitioned_by(&["bucket(3, id)"]));
+        });
+        assert_eq!(
+            described(&identity_setting_changes(&stored, &requested)),
+            vec![r#"`partition_by`: ["bucket(8, id)"] -> ["bucket(3, id)"]"#]
+        );
+        let same = requested_like(&stored, |_| {});
+        assert_eq!(
+            identity_setting_changes(&stored, &same),
+            [] as [SettingChange; 0]
+        );
+        let respaced = requested_like(&stored, |options| {
+            options.vortex_config.partition_by = Some(partitioned_by(&["bucket( 8,id )"]));
+        });
+        assert_eq!(
+            identity_setting_changes(&stored, &respaced),
+            [] as [SettingChange; 0]
+        );
+    }
+
+    /// A table written before the expressions were recorded has nothing to compare
+    /// against, and a request without them (a partition child, an unpartitioned
+    /// dataset) asks for nothing: neither may read as a change, or every such table
+    /// would be rebuilt or refused.
+    #[test]
+    fn unrecorded_partition_expressions_are_no_change() {
+        let unrecorded = make_test_metadata(
+            vec![],
+            None,
+            None,
+            "table-root",
+            crate::metadata::VortexConfig::default(),
+            id_schema(),
+        );
+        let requested = requested_like(&unrecorded, |options| {
+            options.vortex_config.partition_by = Some(partitioned_by(&["bucket(3, id)"]));
+        });
+        assert_eq!(
+            identity_setting_changes(&unrecorded, &requested),
+            [] as [SettingChange; 0]
+        );
+
+        let recorded = make_test_metadata(
+            vec![],
+            None,
+            None,
+            "table-root",
+            crate::metadata::VortexConfig {
+                partition_by: Some(partitioned_by(&["bucket(8, id)"])),
+                ..Default::default()
+            },
+            id_schema(),
+        );
+        let unrequested = requested_like(&recorded, |options| {
+            options.vortex_config.partition_by = None;
+        });
+        assert_eq!(
+            identity_setting_changes(&recorded, &unrequested),
+            [] as [SettingChange; 0]
         );
     }
 
@@ -12537,7 +14429,7 @@ mod tests {
         );
         assert_eq!(
             settings_kept_warning("trips", &changes, false),
-            "Dataset 'trips' keeps the settings its existing acceleration was built with, so the changed settings (`primary_key`: none -> ['id']) do not take effect: they cannot be applied to stored rows in place, and an acceleration is rebuilt from the source automatically only when a reload brings back every row it holds (`refresh_mode: full` with `write_mode: write_through`, from a source other than `sink`). To rebuild it with the new settings, restart once with `mode: file_create` (and `write_mode: write_through` if the dataset uses `write_mode: write_back`), then set them back; rows that exist only in the acceleration are not kept. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "Dataset 'trips' keeps the settings its existing acceleration was built with, so the changed settings (`primary_key`: none -> ['id']) do not take effect: they cannot be applied to stored rows in place, and an acceleration is rebuilt from the source automatically only when a reload brings back every row it holds (`refresh_mode: full` with `write_mode: write_through`, from a source other than `sink` or `otlp`). To rebuild it with the new settings, restart once with `mode: file_create` (and `write_mode: write_through` if the dataset uses `write_mode: write_back`), then set them back; rows that exist only in the acceleration are not kept. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
 
         let changes = [SettingChange::new(
@@ -12577,7 +14469,7 @@ mod tests {
 
         assert_eq!(
             schema_kept_warning("trips"),
-            "Dataset 'trips' keeps the schema its existing acceleration was built with, so the changed schema does not take effect. Set `on_schema_change` to evolve the acceleration's schema in place, or `mode: file_update` to rebuild the acceleration with the new schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "Dataset 'trips' keeps the schema its existing acceleration was built with, so the changed schema does not take effect. Set `on_schema_change` to evolve the acceleration's schema in place. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 
@@ -12968,6 +14860,161 @@ mod tests {
             PkConflictDetection::None
         );
         assert!(stored.on_conflict.is_none(), "{:?}", stored.on_conflict);
+
+        let db_path = test_db.strip_prefix("sqlite://").unwrap_or(&test_db);
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_file(format!("{db_path}-shm"));
+        let _ = std::fs::remove_file(format!("{db_path}-wal"));
+    }
+
+    /// A table with no recorded `partition_by` expressions opens under any, records
+    /// them once, keeps the recorded ones from then on, and refuses a different
+    /// expression unless it is rebuilt.
+    #[tokio::test]
+    async fn partition_expressions_are_recorded_then_compared() {
+        async fn recorded(catalog: &CayenneCatalog) -> Option<Vec<String>> {
+            catalog
+                .get_table("partitioned")
+                .await
+                .expect("read the table")
+                .vortex_config
+                .partition_by
+        }
+
+        let (_table_root, base_path) = test_table_root();
+        let test_db = format!(
+            "sqlite://./.test_partition_expressions_{}.db",
+            uuid::Uuid::now_v7()
+        );
+        let catalog = CayenneCatalog::new(&test_db).expect("Failed to create catalog");
+        catalog.init().await.expect("Failed to initialize catalog");
+
+        let options = |partition_by: Option<Vec<String>>, settings_change| CreateTableOptions {
+            table_name: "partitioned".to_string(),
+            schema: id_schema(),
+            primary_key: vec![],
+            on_conflict: None,
+            base_path: base_path.clone(),
+            partition_column: None,
+            vortex_config: crate::metadata::VortexConfig {
+                settings_change,
+                partition_by,
+                ..Default::default()
+            },
+        };
+
+        // A table written before the expressions were recorded.
+        let table_id = catalog
+            .create_table(options(None, SettingsChangeAction::KeepStored))
+            .await
+            .expect("create a table with no recorded expressions");
+        assert_eq!(recorded(&catalog).await, None);
+
+        // Opens under expressions it has nothing to compare against, without recording
+        // them: only the caller knows its partitions were written with them.
+        assert_eq!(
+            catalog
+                .create_table(options(
+                    Some(partitioned_by(&["bucket(8, id)"])),
+                    SettingsChangeAction::KeepStored
+                ))
+                .await
+                .expect("an open with expressions and none recorded is no change"),
+            table_id
+        );
+        assert_eq!(recorded(&catalog).await, None);
+
+        // Recorded as written; recording the same expression respaced keeps the text.
+        for expression in ["bucket(8, id)", "bucket( 8 ,id )"] {
+            catalog
+                .record_partition_expressions("partitioned", Some(&[expression.to_string()]))
+                .await
+                .expect("record the expressions");
+            assert_eq!(
+                recorded(&catalog).await,
+                Some(partitioned_by(&["bucket(8, id)"]))
+            );
+        }
+        // The recorded expressions open, as written or respaced.
+        for expression in ["bucket(8, id)", "bucket(8,id)", " bucket( 8 , id ) "] {
+            assert_eq!(
+                catalog
+                    .create_table(options(
+                        Some(partitioned_by(&[expression])),
+                        SettingsChangeAction::KeepStored
+                    ))
+                    .await
+                    .expect("the recorded expressions open"),
+                table_id,
+                "{expression:?}"
+            );
+        }
+
+        // A different expression is refused rather than kept, naming both.
+        for settings_change in [
+            SettingsChangeAction::KeepStored,
+            SettingsChangeAction::HoldUntilSourceReadable,
+        ] {
+            let error = catalog
+                .create_table(options(
+                    Some(partitioned_by(&["bucket(3, id)"])),
+                    settings_change,
+                ))
+                .await
+                .expect_err("a changed expression is refused");
+            assert!(
+                matches!(
+                    &error,
+                    CatalogError::PartitionExpressionsChanged { stored, requested, .. }
+                        if stored == &["bucket(8, id)"] && requested == &["bucket(3, id)"]
+                ),
+                "{settings_change:?}: {error:?}"
+            );
+        }
+
+        // Or rebuilt, where the caller can afford it.
+        let error = catalog
+            .create_table(options(
+                Some(partitioned_by(&["bucket(3, id)"])),
+                SettingsChangeAction::Rebuild,
+            ))
+            .await
+            .expect_err("a changed expression requires a rebuild");
+        assert_eq!(
+            error.to_string(),
+            r#"the existing acceleration of dataset 'partitioned' was built with settings it cannot adopt in place (`partition_by`: ["bucket(8, id)"] -> ["bucket(3, id)"])"#
+        );
+
+        // An open without expressions keeps the recorded ones.
+        assert_eq!(
+            catalog
+                .create_table(options(None, SettingsChangeAction::KeepStored))
+                .await
+                .expect("an open without expressions is no change"),
+            table_id
+        );
+        assert_eq!(
+            recorded(&catalog).await,
+            Some(partitioned_by(&["bucket(8, id)"]))
+        );
+
+        // Recording none, as an unpartitioned open does, clears them, and a different
+        // expression then opens.
+        catalog
+            .record_partition_expressions("partitioned", None)
+            .await
+            .expect("clear the expressions");
+        assert_eq!(recorded(&catalog).await, None);
+        assert_eq!(
+            catalog
+                .create_table(options(
+                    Some(partitioned_by(&["bucket(3, id)"])),
+                    SettingsChangeAction::KeepStored
+                ))
+                .await
+                .expect("an open with expressions and none recorded is no change"),
+            table_id
+        );
 
         let db_path = test_db.strip_prefix("sqlite://").unwrap_or(&test_db);
         let _ = std::fs::remove_file(db_path);
@@ -13484,6 +15531,9 @@ mod tests {
                 min_sequence: 0,
                 max_sequence: 0,
                 digest: None,
+                recorded_statistics: None,
+                partition_values: None,
+                sketch_pending: false,
             });
         }
         catalog
@@ -13613,6 +15663,516 @@ mod tests {
         }
     }
 
+    /// Leaves under `table_dir` what a flush of the write buffer leaves when it
+    /// stops between its commit and the move of its files: its WAL, naming
+    /// `files` (name and size) for `target_snapshot`, and the files beside it.
+    fn stage_flush_files(
+        table_dir: &std::path::Path,
+        target_snapshot: &str,
+        files: &[(&str, usize)],
+    ) {
+        let write_dir = table_dir
+            .join(crate::provider::constants::STAGING_DIR_NAME)
+            .join(format!("flush-into-{target_snapshot}"));
+        std::fs::create_dir_all(&write_dir).expect("create the flush's staging directory");
+        let wal = crate::provider::staging_wal::StagingWal {
+            table_name: "stored".to_string(),
+            target_snapshot: target_snapshot.to_string(),
+            target_kind: crate::provider::staging_wal::StagingWalTargetKind::CurrentSnapshot,
+            staged_files: files.iter().map(|(name, _)| (*name).to_string()).collect(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            replaces_inlined: vec!["an-inline-entry".to_string()],
+        };
+        std::fs::write(
+            write_dir.join(crate::provider::constants::STAGING_WAL_FILENAME),
+            serde_json::to_vec(&wal).expect("encode the staging WAL"),
+        )
+        .expect("write the staging WAL");
+        for (name, size) in files {
+            std::fs::write(write_dir.join(name), vec![0_u8; *size]).expect("stage a data file");
+        }
+    }
+
+    /// A recorded file that is not in its snapshot's directory is not missing
+    /// when a flush left it staged for the current snapshot, where the table's
+    /// recovery moves it from. Recovery moves a flush's file into no other
+    /// snapshot, so the same staging for a protected snapshot leaves that
+    /// snapshot's file missing.
+    #[tokio::test]
+    async fn a_file_a_flush_staged_counts_for_the_current_snapshot_alone() {
+        let (catalog, base_path, snapshot_dir, _db, _root) =
+            table_with_stored_files("staged_flush").await;
+        let table = catalog.get_table("staged_flush").await.expect("get table");
+        let table_dir = snapshot_dir
+            .parent()
+            .expect("the snapshot directory has a table directory");
+
+        std::fs::remove_file(snapshot_dir.join("b.vortex")).expect("remove a current file");
+        stage_flush_files(table_dir, &table.current_snapshot_id, &[("b.vortex", 20)]);
+        for settings_change in EVERY_SETTINGS_CHANGE {
+            catalog
+                .create_table(reopen_options("staged_flush", &base_path, settings_change))
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{settings_change:?}: a file staged for the current snapshot is not missing: {error}")
+                });
+        }
+
+        // Recovery finishes that flush: its file is in the snapshot, and its
+        // staging is gone.
+        let flush_dir = table_dir
+            .join(crate::provider::constants::STAGING_DIR_NAME)
+            .join(format!("flush-into-{}", table.current_snapshot_id));
+        std::fs::rename(flush_dir.join("b.vortex"), snapshot_dir.join("b.vortex"))
+            .expect("move the staged file into the snapshot");
+        std::fs::remove_dir_all(&flush_dir).expect("remove the flush's staging");
+
+        let protected_id = "protected-snapshot";
+        catalog
+            .set_snapshot_sequence(&table.table_id, protected_id, 7, None)
+            .await
+            .expect("register the protected snapshot");
+        catalog
+            .replace_snapshot_files(
+                &table.table_id,
+                protected_id,
+                &[SnapshotFile {
+                    table_id: table.table_id.clone(),
+                    snapshot_id: protected_id.to_string(),
+                    file_path: "p.vortex".to_string(),
+                    row_count: 1,
+                    file_size_bytes: 5,
+                    min_sequence: 7,
+                    max_sequence: 7,
+                    digest: None,
+                    recorded_statistics: None,
+                    partition_values: None,
+                    sketch_pending: false,
+                }],
+            )
+            .await
+            .expect("record the protected manifest");
+        std::fs::create_dir_all(table_dir.join(protected_id))
+            .expect("create the protected snapshot's directory");
+        stage_flush_files(table_dir, protected_id, &[("p.vortex", 5)]);
+
+        let error = catalog
+            .create_table(reopen_options(
+                "staged_flush",
+                &base_path,
+                SettingsChangeAction::Rebuild,
+            ))
+            .await
+            .expect_err("a file staged for a protected snapshot is missing from it");
+        let CatalogError::StoredDataFilesRequireRebuild { damage, .. } = &error else {
+            panic!("expected StoredDataFilesRequireRebuild, got {error:?}");
+        };
+        assert!(
+            damage.starts_with("1 of the 1 data files the metastore records in '")
+                && damage.contains(protected_id)
+                && damage.ends_with("' are missing: p.vortex"),
+            "{damage}"
+        );
+    }
+
+    /// A staged file counts only when the table's recovery would open the
+    /// table. Recovery refuses a table on a WAL at the top of its staging
+    /// directory, on a WAL whose intact bytes it cannot parse, on a write
+    /// whose target is no longer the current snapshot, and on a write with a
+    /// file in neither its staging directory nor its target; and a staging
+    /// path that is not a directory stages nothing. In each case the recorded
+    /// file is missing, as it is without a staged copy.
+    #[tokio::test]
+    async fn a_staged_file_does_not_count_when_recovery_would_move_none() {
+        for (table_name, block) in [
+            (
+                "blocked_by_top_wal",
+                "a WAL at the top of the staging directory",
+            ),
+            ("blocked_by_unread_wal", "a WAL that does not parse"),
+            (
+                "blocked_by_old_target",
+                "a write into a snapshot that is not current",
+            ),
+            (
+                "blocked_by_lost_file",
+                "a write with a file in neither place",
+            ),
+            ("blocked_by_file", "a staging path that is a file"),
+        ] {
+            let (catalog, base_path, snapshot_dir, _db, _root) =
+                table_with_stored_files(table_name).await;
+            let table = catalog.get_table(table_name).await.expect("get table");
+            let table_dir = snapshot_dir
+                .parent()
+                .expect("the snapshot directory has a table directory");
+            let staging_dir = table_dir.join(crate::provider::constants::STAGING_DIR_NAME);
+            std::fs::remove_file(snapshot_dir.join("b.vortex")).expect("remove a current file");
+            stage_flush_files(table_dir, &table.current_snapshot_id, &[("b.vortex", 20)]);
+            catalog
+                .create_table(reopen_options(
+                    table_name,
+                    &base_path,
+                    SettingsChangeAction::Rebuild,
+                ))
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("precondition ({block}): the staged file counts: {error}")
+                });
+
+            match block {
+                "a WAL at the top of the staging directory" => {
+                    // A WAL that reads, so that its place alone is what counts.
+                    let flush_wal = staging_dir
+                        .join(format!("flush-into-{}", table.current_snapshot_id))
+                        .join(crate::provider::constants::STAGING_WAL_FILENAME);
+                    std::fs::copy(
+                        flush_wal,
+                        staging_dir.join(crate::provider::constants::STAGING_WAL_FILENAME),
+                    )
+                    .expect("copy the flush's WAL to the top of the staging directory");
+                }
+                "a write into a snapshot that is not current" => {
+                    let other_write = staging_dir.join("another-write");
+                    std::fs::create_dir_all(&other_write)
+                        .expect("create another write's directory");
+                    std::fs::write(other_write.join("c.vortex"), [0_u8; 7])
+                        .expect("stage the other write's file");
+                    std::fs::write(
+                        other_write.join(crate::provider::constants::STAGING_WAL_FILENAME),
+                        serde_json::to_vec(&crate::provider::staging_wal::StagingWal {
+                            table_name: "stored".to_string(),
+                            target_snapshot: "an-earlier-snapshot".to_string(),
+                            target_kind:
+                                crate::provider::staging_wal::StagingWalTargetKind::CurrentSnapshot,
+                            staged_files: vec!["c.vortex".to_string()],
+                            created_at: "2026-01-01T00:00:00Z".to_string(),
+                            replaces_inlined: vec![],
+                        })
+                        .expect("encode the other write's WAL"),
+                    )
+                    .expect("write the other write's WAL");
+                }
+                "a write with a file in neither place" => {
+                    let other_write = staging_dir.join("another-write");
+                    std::fs::create_dir_all(&other_write)
+                        .expect("create another write's directory");
+                    std::fs::write(
+                        other_write.join(crate::provider::constants::STAGING_WAL_FILENAME),
+                        serde_json::to_vec(&crate::provider::staging_wal::StagingWal {
+                            table_name: "stored".to_string(),
+                            target_snapshot: table.current_snapshot_id.clone(),
+                            target_kind:
+                                crate::provider::staging_wal::StagingWalTargetKind::CurrentSnapshot,
+                            staged_files: vec!["lost.vortex".to_string()],
+                            created_at: "2026-01-01T00:00:00Z".to_string(),
+                            replaces_inlined: vec![],
+                        })
+                        .expect("encode the other write's WAL"),
+                    )
+                    .expect("write the other write's WAL");
+                }
+                "a WAL that does not parse" => {
+                    let other_write = staging_dir.join("another-write");
+                    std::fs::create_dir_all(&other_write)
+                        .expect("create another write's directory");
+                    std::fs::write(
+                        other_write.join(crate::provider::constants::STAGING_WAL_FILENAME),
+                        b"not a staging WAL",
+                    )
+                    .expect("write a WAL that does not parse");
+                }
+                _ => {
+                    std::fs::remove_dir_all(&staging_dir).expect("remove the staging directory");
+                    std::fs::write(&staging_dir, b"not a directory")
+                        .expect("leave a file at the staging path");
+                }
+            }
+
+            let error = catalog
+                .create_table(reopen_options(
+                    table_name,
+                    &base_path,
+                    SettingsChangeAction::Rebuild,
+                ))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{block}: the recorded file is missing"));
+            let CatalogError::StoredDataFilesRequireRebuild { damage, .. } = &error else {
+                panic!("{block}: expected StoredDataFilesRequireRebuild, got {error:?}");
+            };
+            assert!(
+                damage.starts_with("1 of the 2 data files the metastore records in '")
+                    && damage.ends_with("' are missing: b.vortex"),
+                "{block}: {damage}"
+            );
+        }
+    }
+
+    /// Another write's staging beside a flush's does not stop the flush's file
+    /// counting when recovery handles that write: one whose files are all
+    /// staged, and one whose files are already in the current snapshot.
+    #[tokio::test]
+    async fn a_staged_file_counts_beside_a_write_recovery_handles() {
+        let (catalog, base_path, snapshot_dir, _db, _root) =
+            table_with_stored_files("beside_a_write").await;
+        let table = catalog
+            .get_table("beside_a_write")
+            .await
+            .expect("get table");
+        let table_dir = snapshot_dir
+            .parent()
+            .expect("the snapshot directory has a table directory");
+        let staging_dir = table_dir.join(crate::provider::constants::STAGING_DIR_NAME);
+        std::fs::remove_file(snapshot_dir.join("b.vortex")).expect("remove a current file");
+        stage_flush_files(table_dir, &table.current_snapshot_id, &[("b.vortex", 20)]);
+        for (write, staged_file) in [
+            ("a-staged-append", "c.vortex"),
+            ("a-moved-append", "a.vortex"),
+        ] {
+            let write_dir = staging_dir.join(write);
+            std::fs::create_dir_all(&write_dir).expect("create the write's directory");
+            if staged_file == "c.vortex" {
+                std::fs::write(write_dir.join(staged_file), [0_u8; 7])
+                    .expect("stage the write's file");
+            }
+            std::fs::write(
+                write_dir.join(crate::provider::constants::STAGING_WAL_FILENAME),
+                serde_json::to_vec(&crate::provider::staging_wal::StagingWal {
+                    table_name: "stored".to_string(),
+                    target_snapshot: table.current_snapshot_id.clone(),
+                    target_kind:
+                        crate::provider::staging_wal::StagingWalTargetKind::CurrentSnapshot,
+                    staged_files: vec![staged_file.to_string()],
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                    replaces_inlined: vec![],
+                })
+                .expect("encode the write's WAL"),
+            )
+            .expect("write the write's WAL");
+        }
+        for settings_change in EVERY_SETTINGS_CHANGE {
+            catalog
+                .create_table(reopen_options(
+                    "beside_a_write",
+                    &base_path,
+                    settings_change,
+                ))
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{settings_change:?}: the flush's staged file counts: {error}")
+                });
+        }
+    }
+
+    /// A recorded file that was not in its snapshot a moment ago is found
+    /// where a flush staged it, and in the snapshot again when the flush moved
+    /// it in between the two looks, whether or not the staging listing still
+    /// named it. A file at neither place is not found. A file found staged is
+    /// read from the snapshot when the flush moved it in before the read.
+    #[test]
+    fn a_recorded_file_is_found_staged_or_moved_in() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let in_snapshot = dir.path().join("snapshot.vortex");
+        let in_staging = dir.path().join("staged.vortex");
+        let gone = dir.path().join("gone.vortex");
+        std::fs::write(&in_snapshot, [0_u8; 3]).expect("write the moved-in file");
+        std::fs::write(&in_staging, [0_u8; 4]).expect("write the staged file");
+
+        let found = |staged: Option<&std::path::Path>, snapshot: &std::path::Path| {
+            stat_staged_or_moved_in(
+                staged.map(std::path::Path::to_path_buf),
+                snapshot.to_path_buf(),
+            )
+            .map(|(path, metadata)| (path, metadata.len()))
+            .map_err(|source| source.kind())
+        };
+        assert_eq!(
+            found(Some(&in_staging), &gone),
+            Ok((in_staging.clone(), 4)),
+            "staged"
+        );
+        assert_eq!(
+            found(None, &in_snapshot),
+            Ok((in_snapshot.clone(), 3)),
+            "moved in, and no longer staged when staging was listed"
+        );
+        assert_eq!(
+            found(Some(&gone), &in_snapshot),
+            Ok((in_snapshot.clone(), 3)),
+            "moved in after staging was listed"
+        );
+        assert_eq!(
+            found(Some(&gone), &gone),
+            Err(std::io::ErrorKind::NotFound),
+            "at neither place"
+        );
+
+        let read = |path: &std::path::Path, snapshot: &std::path::Path| {
+            open_staged_or_moved_in(path, snapshot)
+                .and_then(|mut file| {
+                    let mut bytes = Vec::new();
+                    std::io::Read::read_to_end(&mut file, &mut bytes).map(|_| bytes.len())
+                })
+                .map_err(|source| source.kind())
+        };
+        assert_eq!(read(&in_staging, &in_snapshot), Ok(4), "still staged");
+        assert_eq!(
+            read(&gone, &in_snapshot),
+            Ok(3),
+            "moved in after it was found staged"
+        );
+        assert_eq!(
+            read(&gone, &gone),
+            Err(std::io::ErrorKind::NotFound),
+            "at neither place"
+        );
+    }
+
+    /// A snapshot directory that is gone is not damage when a flush left every
+    /// recorded file staged for the current snapshot: recovery creates the
+    /// directory again and moves the files in. With one recorded file not
+    /// staged, the directory is reported missing.
+    #[tokio::test]
+    async fn a_missing_snapshot_directory_is_not_damage_when_a_flush_staged_every_file() {
+        let (catalog, base_path, snapshot_dir, _db, _root) =
+            table_with_stored_files("staged_all").await;
+        let table = catalog.get_table("staged_all").await.expect("get table");
+        let table_dir = snapshot_dir
+            .parent()
+            .expect("the snapshot directory has a table directory");
+        std::fs::remove_dir_all(&snapshot_dir).expect("delete the snapshot directory");
+
+        stage_flush_files(table_dir, &table.current_snapshot_id, &[("b.vortex", 20)]);
+        let error = catalog
+            .create_table(reopen_options(
+                "staged_all",
+                &base_path,
+                SettingsChangeAction::Rebuild,
+            ))
+            .await
+            .expect_err("a recorded file that is neither in the snapshot nor staged is missing");
+        let CatalogError::StoredDataFilesRequireRebuild { damage, .. } = &error else {
+            panic!("expected StoredDataFilesRequireRebuild, got {error:?}");
+        };
+        assert!(
+            damage.starts_with("its snapshot directory '")
+                && damage
+                    .ends_with("' is missing, with the 2 data files the metastore records for it"),
+            "{damage}"
+        );
+
+        std::fs::remove_dir_all(table_dir.join(crate::provider::constants::STAGING_DIR_NAME))
+            .expect("clear the staging directory");
+        stage_flush_files(
+            table_dir,
+            &table.current_snapshot_id,
+            &[("a.vortex", 10), ("b.vortex", 20)],
+        );
+        for settings_change in EVERY_SETTINGS_CHANGE {
+            catalog
+                .create_table(reopen_options("staged_all", &base_path, settings_change))
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{settings_change:?}: every recorded file is staged for the current snapshot: {error}")
+                });
+        }
+        assert!(
+            !snapshot_dir.exists(),
+            "the check creates nothing: the table's recovery creates the directory"
+        );
+    }
+
+    /// Regression test: a data file whose bytes changed but whose size did not
+    /// (bit rot, a partial overwrite, a bad restore) used to open as healthy and
+    /// serve silently wrong aggregates, because only the size was compared.
+    #[tokio::test]
+    async fn reopening_a_table_with_a_same_size_damaged_data_file_does_not_serve_it() {
+        let (catalog, base_path, snapshot_dir, _db, _root) =
+            table_with_stored_files("same_size").await;
+        let table = catalog.get_table("same_size").await.expect("get table");
+        let mut manifest = catalog
+            .get_snapshot_files(&table.table_id, &table.current_snapshot_id)
+            .await
+            .expect("read the manifest");
+        for file in &mut manifest {
+            let bytes =
+                std::fs::read(snapshot_dir.join(&file.file_path)).expect("read a data file");
+            file.digest = Some(crate::provider::file_digest::compute(&bytes));
+        }
+        catalog
+            .replace_snapshot_files(&table.table_id, &table.current_snapshot_id, &manifest)
+            .await
+            .expect("record the digests");
+
+        // Recorded digests that match open the table as it was.
+        for settings_change in EVERY_SETTINGS_CHANGE {
+            catalog
+                .create_table(reopen_options("same_size", &base_path, settings_change))
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("a healthy reopen with {settings_change:?} failed: {error}")
+                });
+        }
+
+        // Flip bytes in the middle of b.vortex, keeping its size.
+        let path = snapshot_dir.join("b.vortex");
+        let mut bytes = std::fs::read(&path).expect("read b.vortex");
+        let size = bytes.len();
+        for byte in &mut bytes[size / 3..size / 3 + 4] {
+            *byte ^= 0xFF;
+        }
+        std::fs::write(&path, &bytes).expect("damage b.vortex");
+        assert_eq!(
+            std::fs::metadata(&path).expect("stat b.vortex").len(),
+            u64::try_from(size).expect("small size")
+        );
+
+        let error = catalog
+            .create_table(reopen_options(
+                "same_size",
+                &base_path,
+                SettingsChangeAction::Rebuild,
+            ))
+            .await
+            .expect_err("a table with a damaged data file is rebuilt");
+        let CatalogError::StoredDataFilesRequireRebuild { table_name, damage } = &error else {
+            panic!("expected StoredDataFilesRequireRebuild, got {error:?}");
+        };
+        assert_eq!(table_name, "same_size");
+        assert!(
+            damage.starts_with("1 of the 2 data files the metastore records in '")
+                && damage.ends_with(
+                    "' do not match the content digest recorded when they were written, so their bytes are damaged: b.vortex"
+                ),
+            "{damage}"
+        );
+
+        // Unlike a missing file, damaged bytes leave rows unreadable, so a table
+        // that cannot be rebuilt is not served either.
+        for settings_change in [
+            SettingsChangeAction::HoldUntilSourceReadable,
+            SettingsChangeAction::KeepStored,
+        ] {
+            let error = catalog
+                .create_table(reopen_options("same_size", &base_path, settings_change))
+                .await
+                .expect_err("a table with a damaged data file is not served");
+            assert!(
+                matches!(error, CatalogError::StoredDataFilesDamaged { .. }),
+                "{settings_change:?}: {error:?}"
+            );
+        }
+
+        // `cayenne_integrity_checksums: false` opts out of the content check.
+        let mut options = reopen_options("same_size", &base_path, SettingsChangeAction::Rebuild);
+        options.vortex_config.data_file_digests = false;
+        catalog
+            .create_table(options)
+            .await
+            .expect("with digests off, only the size is compared");
+    }
+
     /// Regression test: a truncated data file used to open, and fail only the
     /// queries that read it.
     #[tokio::test]
@@ -13665,7 +16225,7 @@ mod tests {
         let table = catalog.get_table("protected").await.expect("get table");
         let protected_id = "protected-snapshot";
         catalog
-            .set_snapshot_sequence(&table.table_id, protected_id, 7)
+            .set_snapshot_sequence(&table.table_id, protected_id, 7, None)
             .await
             .expect("register the protected snapshot");
         catalog
@@ -13681,6 +16241,9 @@ mod tests {
                     min_sequence: 7,
                     max_sequence: 7,
                     digest: None,
+                    recorded_statistics: None,
+                    partition_values: None,
+                    sketch_pending: false,
                 }],
             )
             .await
@@ -13749,19 +16312,19 @@ mod tests {
         let (catalog, _base_path, snapshot_dir, _db, _root) =
             table_with_stored_files("child").await;
         catalog
-            .verify_existing_stored_data_files("child")
+            .verify_existing_stored_data_files("child", true)
             .await
             .expect("a table whose files are in place passes");
 
         std::fs::remove_file(snapshot_dir.join("b.vortex")).expect("remove a data file");
         catalog
-            .verify_existing_stored_data_files("child")
+            .verify_existing_stored_data_files("child", true)
             .await
             .expect("a table only missing files is kept, with a WARN");
 
         std::fs::write(snapshot_dir.join("a.vortex"), vec![0_u8; 3]).expect("truncate a file");
         let error = catalog
-            .verify_existing_stored_data_files("child")
+            .verify_existing_stored_data_files("child", true)
             .await
             .expect_err("a table with a truncated file is refused");
         assert!(
@@ -13812,6 +16375,7 @@ mod tests {
             snapshot_dir_missing: false,
             missing: (0..7).map(|i| format!("{i}.vortex")).collect(),
             resized: vec![],
+            corrupted: vec![],
         };
         assert_eq!(
             damage.to_string(),

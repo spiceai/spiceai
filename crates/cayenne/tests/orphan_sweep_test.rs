@@ -16,13 +16,13 @@ limitations under the License.
 
 //! The orphan sweep of a dataset in the object-native location
 //! (`cayenne::provider::orphan_sweep`), on fault-injecting stores: an
-//! unreferenced object goes only once the store dates it older than the floor
-//! and no write in flight holds it; an object whose commit outcome is unknown,
+//! unreferenced object is retired only once the store dates it older than the
+//! floor and no write in flight holds it, and the retirement sweep deletes it; an object whose commit outcome is unknown,
 //! a reader's snapshot and a committed file the listing misses are kept. A table
 //! that is never written again is swept when it opens, the sweep deletes in
 //! batched requests, and it counts what it reclaimed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
 use std::sync::Arc;
@@ -423,6 +423,17 @@ fn head_of(native: &ObjectNativeCatalog, dataset: &str) -> Path {
         .join("head")
 }
 
+/// The orphan sweep, then the retirement sweep with the retention elapsed, as
+/// the table runs them an hour apart. Returns the orphan sweep's report; what
+/// it retired is deleted by the time this returns.
+async fn sweep_and_reclaim(
+    table: &CayenneTableProvider,
+) -> cayenne::provider::orphan_sweep::OrphanSweep {
+    let swept = table.sweep_orphan_files_now().await.expect("sweep");
+    table.reclaim_retired_snapshots_now().await;
+    swept
+}
+
 async fn eventually<F, Fut>(what: &str, mut condition: F)
 where
     F: FnMut() -> Fut,
@@ -476,10 +487,10 @@ async fn an_orphan_of_a_fenced_writer_is_reclaimed_after_the_floor_and_never_ado
         "the fenced write left files no commit names"
     );
 
-    let young = second.table.sweep_orphan_files_now().await.expect("sweep");
+    let young = sweep_and_reclaim(&second.table).await;
     assert!(
-        young.deleted.is_empty(),
-        "nothing is deleted inside the floor: {young:?}"
+        young.retired.is_empty(),
+        "nothing is retired inside the floor: {young:?}"
     );
     assert!(
         young.kept_young >= orphans.len(),
@@ -493,7 +504,7 @@ async fn an_orphan_of_a_fenced_writer_is_reclaimed_after_the_floor_and_never_ado
         .insert(2001, 2500)
         .await
         .expect("the new writer writes");
-    let swept = second.table.sweep_orphan_files_now().await.expect("sweep");
+    let swept = sweep_and_reclaim(&second.table).await;
     let remaining = rig
         .data_files(&second.data_prefix, |key| key.ends_with(".vortex"))
         .await;
@@ -528,8 +539,8 @@ async fn an_orphan_of_a_fenced_writer_is_reclaimed_after_the_floor_and_never_ado
 }
 
 /// While a commit's outcome is unknown the dataset's state cannot be read, so
-/// the sweep deletes nothing; once it reads its state back, the files of the
-/// commit that landed are named and kept.
+/// the sweep deletes nothing; once it reads its state back, the write learns
+/// that its commit landed, and the commit's files are named and kept.
 #[tokio::test]
 async fn an_upload_whose_commit_outcome_is_unknown_is_not_reclaimed() {
     let rig = Rig::new();
@@ -546,19 +557,30 @@ async fn an_upload_whose_commit_outcome_is_unknown_is_not_reclaimed() {
     let get_head = head.clone();
     rig.faults
         .fail_while(Op::Get, move |path: &Path| path == &get_head);
-    placed
-        .insert(1001, 2000)
-        .await
-        .expect_err("the write is not acknowledged");
+    // The write waits to learn its outcome until the dataset has read its
+    // state back.
+    let mut write = Box::pin(placed.insert(1001, 2000));
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !placed.native.is_reading_back("orders") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dataset reads its state back within 15 s"
+        );
+        tokio::select! {
+            outcome = &mut write => panic!("the write returned before its outcome was known: {outcome:?}"),
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
     let before = rig
         .data_files(&placed.data_prefix, |key| key.ends_with(".vortex"))
         .await;
     let refused = placed.table.sweep_orphan_files_now().await;
+    placed.table.reclaim_retired_snapshots_now().await;
     assert!(
         refused
             .as_ref()
-            .map_or(true, |sweep| sweep.deleted.is_empty()),
-        "the sweep deleted while the outcome was unknown: {refused:?}"
+            .map_or(true, |sweep| sweep.retired.is_empty()),
+        "the sweep retired while the outcome was unknown: {refused:?}"
     );
     assert_eq!(
         rig.data_files(&placed.data_prefix, |key| key.ends_with(".vortex"))
@@ -567,11 +589,15 @@ async fn an_upload_whose_commit_outcome_is_unknown_is_not_reclaimed() {
     );
 
     rig.faults.clear_rules();
+    tokio::time::timeout(Duration::from_secs(70), write)
+        .await
+        .expect("the write learns its outcome")
+        .expect("a write whose commit landed succeeds once it reads that back");
     eventually("the dataset accepts writes again", || async {
         placed.insert(2001, 2100).await.is_ok()
     })
     .await;
-    let swept = placed.table.sweep_orphan_files_now().await.expect("sweep");
+    let swept = sweep_and_reclaim(&placed.table).await;
     let remaining = rig
         .data_files(&placed.data_prefix, |key| key.ends_with(".vortex"))
         .await;
@@ -619,9 +645,10 @@ async fn a_write_in_flight_keeps_its_uploaded_files_whatever_their_age() {
     rig.faults.respond(held).expect("the writer hears it");
     writer.await.expect("join").expect("the write commits");
     let swept = sweeper.await.expect("join the sweep").expect("sweep");
+    placed.table.reclaim_retired_snapshots_now().await;
     assert!(
-        swept.deleted.is_empty(),
-        "the sweep deleted a write's files in flight: {swept:?}"
+        swept.retired.is_empty(),
+        "the sweep retired a write's files in flight: {swept:?}"
     );
     let remaining = rig
         .data_files(&placed.data_prefix, |key| key.ends_with(".vortex"))
@@ -713,7 +740,7 @@ async fn a_reader_that_opened_before_a_sweep_finishes_with_its_rows() {
         "a compaction replaced the snapshot the reader reads"
     );
     placed.table.sweep_retired_snapshot_dirs_now().await;
-    let swept = placed.table.sweep_orphan_files_now().await.expect("sweep");
+    let swept = sweep_and_reclaim(&placed.table).await;
     while let Some(batch) = stream.next().await {
         rows += batch.expect("a later batch").num_rows();
     }
@@ -767,7 +794,7 @@ async fn a_committed_file_the_listing_misses_is_not_dropped() {
         .await
         .expect("drain");
     placed.table.set_orphan_age_floor(Duration::ZERO);
-    let swept = placed.table.sweep_orphan_files_now().await.expect("sweep");
+    let swept = sweep_and_reclaim(&placed.table).await;
     assert_eq!(
         placed.count().await.expect("count"),
         (5000, 5000),
@@ -812,10 +839,13 @@ async fn plant_orphans(rig: &Rig, placed: &Placed, sizes: &[usize]) -> (String, 
             )
             .await
             .expect("plant an orphan");
+        // Dated before the head's last write, which the drain before this can
+        // place up to the table's maintenance debounce (1 s in the state
+        // location) ago: an object stamped after the head is young.
         rig.tracking
             .aged
             .lock()
-            .insert(key.clone(), Duration::from_secs(1));
+            .insert(key.clone(), Duration::from_secs(60));
         keys.push(key);
     }
     (dir, keys)
@@ -823,8 +853,9 @@ async fn plant_orphans(rig: &Rig, placed: &Placed, sizes: &[usize]) -> (String, 
 
 /// A crashed write left objects no commit names, and the dataset is never
 /// written again. Its next open sweeps them on the one-hour floor: the object
-/// the store dates two hours old goes, the one it dates half an hour old stays,
-/// and every committed file and row is kept.
+/// the store dates two hours old is retired, and goes once the retention has
+/// passed; the one it dates half an hour old stays, and every committed file
+/// and row is kept.
 #[tokio::test]
 async fn an_orphan_of_a_table_that_is_not_written_again_is_reclaimed_at_open() {
     let rig = Rig::new();
@@ -869,7 +900,9 @@ async fn an_orphan_of_a_table_that_is_not_written_again_is_reclaimed_at_open() {
     let reopened = rig
         .place(rig.catalog().await, "orders", Some(data_url))
         .await;
+    reopened.table.wait_for_orphan_sweep().await;
     eventually("the orphan older than the floor is reclaimed", || async {
+        reopened.table.reclaim_retired_snapshots_now().await;
         !rig.data_files(&reopened.data_prefix, |key| key.ends_with(".vortex"))
             .await
             .contains(&old)
@@ -894,8 +927,8 @@ async fn an_orphan_of_a_table_that_is_not_written_again_is_reclaimed_at_open() {
     );
 }
 
-/// The sweep deletes what it reclaims in batched requests: 1001 orphans go in
-/// two `DeleteObjects` requests, not one request each.
+/// What the orphan sweep retires is deleted in batched requests: 1001 orphans
+/// go in two `DeleteObjects` requests, not one request each.
 #[tokio::test]
 async fn the_orphan_sweep_deletes_in_batched_requests() {
     const ORPHANS: usize = 1001;
@@ -918,10 +951,10 @@ async fn the_orphan_sweep_deletes_in_batched_requests() {
         "the orphans are stored"
     );
     placed.table.set_orphan_age_floor(Duration::ZERO);
-    let swept = placed.table.sweep_orphan_files_now().await.expect("sweep");
+    let swept = sweep_and_reclaim(&placed.table).await;
     assert_eq!(
         (
-            swept.deleted.len(),
+            swept.retired.len(),
             rig.tracking.delete_requests_under(&dir).len(),
             rig.data_files(
                 dir.rsplit_once('/').map_or("", |(folder, _)| folder),
@@ -932,12 +965,13 @@ async fn the_orphan_sweep_deletes_in_batched_requests() {
             placed.count().await.expect("count"),
         ),
         (ORPHANS, ORPHANS.div_ceil(1000), 0, (1000, 1000)),
-        "orphans deleted, delete requests, orphans left, rows"
+        "orphans retired, delete requests, orphans left, rows"
     );
 }
 
-/// The sweep counts the files and bytes it reclaims in
-/// `cayenne_maintenance_reclaimed_{files,bytes}_total` under its own `op`.
+/// The files and bytes of what the orphan sweep retired count in
+/// `cayenne_maintenance_reclaimed_{files,bytes}_total` under its own `op` when
+/// the retirement sweep deletes them.
 #[tokio::test]
 async fn the_orphan_sweep_counts_what_it_reclaims() {
     crate::common::require_process_per_test("it installs the process-wide meter provider");
@@ -958,9 +992,9 @@ async fn the_orphan_sweep_counts_what_it_reclaims() {
     let sizes = [100, 200, 300];
     let (_dir, keys) = plant_orphans(&rig, &placed, &sizes).await;
     placed.table.set_orphan_age_floor(Duration::ZERO);
-    let swept = placed.table.sweep_orphan_files_now().await.expect("sweep");
-    let mut deleted = swept.deleted.clone();
-    deleted.sort();
+    let swept = sweep_and_reclaim(&placed.table).await;
+    let mut retired = swept.retired.clone();
+    retired.sort();
     let stored = placed.native.get_table("orders").await.expect("table");
     let table_prefix = format!("{}/{}/", placed.data_prefix, stored.table_id);
     let planted: Vec<String> = keys
@@ -969,12 +1003,12 @@ async fn the_orphan_sweep_counts_what_it_reclaims() {
         .collect();
     assert_eq!(
         (
-            deleted,
+            retired,
             reclaimed(&reader, "cayenne_maintenance_reclaimed_files_total"),
             reclaimed(&reader, "cayenne_maintenance_reclaimed_bytes_total"),
         ),
         (planted, 3, 600),
-        "objects the sweep deleted, and the files and bytes it counted"
+        "objects the sweep retired, and the files and bytes counted as reclaimed"
     );
 }
 
@@ -1001,8 +1035,7 @@ fn reclaimed(reader: &telemetry::metrics_reader::MetricsReader, name: &str) -> u
                     point
                         .attributes()
                         .find(|attribute| attribute.key.as_str() == key)
-                        .map(|attribute| attribute.value.as_str().to_string())
-                        .unwrap_or_default()
+                        .map_or_default(|attribute| attribute.value.as_str().to_string())
                 };
                 if label("table") == "orders" && label("op") == "orphan_file_sweep" {
                     total += point.value();
@@ -1028,7 +1061,8 @@ async fn plant(rig: &Rig, key: &str) {
 }
 
 /// A flat data file no commit names, directly under the table's directory, is
-/// kept while the store dates it younger than the floor and deleted after it.
+/// kept while the store dates it younger than the floor, and retired and
+/// deleted after it.
 /// The live files and the files a compaction retired, also flat keys in that
 /// directory, are never deleted, and the rows are unchanged.
 #[tokio::test]
@@ -1090,7 +1124,7 @@ async fn a_flat_orphan_is_reclaimed_after_the_floor_and_live_and_retired_keys_ar
     placed.insert(3001, 3100).await.expect("append");
     let young = placed.table.sweep_orphan_files_now().await.expect("sweep");
     assert!(
-        young.deleted.is_empty() && young.kept_young >= 1,
+        young.retired.is_empty() && young.kept_young >= 1,
         "the orphan is younger than the floor: {young:?}"
     );
     assert!(
@@ -1103,12 +1137,12 @@ async fn a_flat_orphan_is_reclaimed_after_the_floor_and_live_and_retired_keys_ar
     placed.insert(3101, 3200).await.expect("append");
     let swept = placed.table.sweep_orphan_files_now().await.expect("sweep");
     assert_eq!(
-        swept.deleted,
+        swept.retired,
         vec![orphan[dir.len() + 1..].to_string()],
-        "the flat orphan, and only it, is deleted after the floor"
+        "the flat orphan, and only it, is retired after the floor"
     );
+    // The orphan sweep itself deletes nothing: live and retired keys are kept.
     let remaining = rig.data_files(&dir, |key| key.ends_with(".vortex")).await;
-    assert!(!remaining.contains(&orphan));
     let mut lost: Vec<&String> = live
         .iter()
         .chain(&retired)
@@ -1120,6 +1154,17 @@ async fn a_flat_orphan_is_reclaimed_after_the_floor_and_live_and_retired_keys_ar
         Vec::<&String>::new(),
         "live and retired keys are kept"
     );
+    // The retirement sweep deletes the orphan with the compaction's inputs,
+    // and keeps every live file.
+    placed.table.reclaim_retired_snapshots_now().await;
+    let remaining = rig.data_files(&dir, |key| key.ends_with(".vortex")).await;
+    assert!(!remaining.contains(&orphan));
+    let mut lost: Vec<&String> = live
+        .iter()
+        .filter(|key| !retired.contains(key) && !remaining.contains(key))
+        .collect();
+    lost.sort();
+    assert_eq!(lost, Vec::<&String>::new(), "live keys are kept");
     assert_eq!(placed.count().await.expect("count"), (3200, 3200));
 }
 
@@ -1162,7 +1207,7 @@ async fn the_orphan_sweep_writes_no_clock_object() {
 
 /// An object the store dates after the dataset's head is young, however old
 /// the floor would make it: it is kept with no floor at all until a commit
-/// moves the head past it, and deleted then.
+/// moves the head past it, and retired then.
 #[tokio::test]
 async fn an_object_newer_than_the_head_is_kept() {
     let rig = Rig::new();
@@ -1181,7 +1226,7 @@ async fn an_object_newer_than_the_head_is_kept() {
     plant(&rig, &orphan).await;
     let kept = placed.table.sweep_orphan_files_now().await.expect("sweep");
     assert_eq!(
-        (kept.deleted.clone(), kept.kept_young),
+        (kept.retired.clone(), kept.kept_young),
         (Vec::<String>::new(), 1),
         "the object newer than the head is kept: {kept:?}"
     );
@@ -1193,11 +1238,17 @@ async fn an_object_newer_than_the_head_is_kept() {
 
     tokio::time::sleep(Duration::from_millis(20)).await;
     placed.insert(1001, 1100).await.expect("a later write");
-    let swept = placed.table.sweep_orphan_files_now().await.expect("sweep");
+    let swept = sweep_and_reclaim(&placed.table).await;
     assert_eq!(
-        swept.deleted,
+        swept.retired,
         vec![orphan[dir.len() + 1..].to_string()],
-        "deleted once the head is past it"
+        "retired once the head is past it"
+    );
+    assert!(
+        !rig.data_files(&dir, |key| key.ends_with(".vortex"))
+            .await
+            .contains(&orphan),
+        "and deleted after the retention"
     );
     assert_eq!(placed.count().await.expect("count"), (1100, 1100));
 }
@@ -1234,14 +1285,229 @@ async fn the_orphan_sweep_leaves_the_lookup_index_alone() {
         .lock()
         .insert(orphan.clone(), Duration::from_hours(2));
     placed.table.set_orphan_age_floor(Duration::ZERO);
-    let swept = placed.table.sweep_orphan_files_now().await.expect("sweep");
+    let swept = sweep_and_reclaim(&placed.table).await;
     assert_eq!(
-        swept.deleted,
+        swept.retired,
         vec![orphan[dir.len() + 1..].to_string()],
-        "only the flat orphan is deleted"
+        "only the flat orphan is retired"
     );
     let index = rig
         .data_files(&format!("{dir}/_lookup_index"), |_| true)
         .await;
     assert_eq!(index, runs.to_vec(), "the lookup index is untouched");
+}
+
+/// A retired file is deleted once its retention has passed, even when a later
+/// retirement scheduled the table's follow-up sweep for a later time: a sweep
+/// asked for sooner moves the follow-up earlier instead of being dropped.
+///
+/// A restart adopts the files a compaction retired, which wait out their
+/// retention with no sweep scheduled. Partway through it, the orphan sweep
+/// retires an orphan and schedules the follow-up sweep a full retention later.
+/// Another compaction's cleanup then sweeps, and asks for a sweep when the
+/// first inputs' retention ends, which is sooner. Those inputs go when their
+/// own retention ends, and the orphan and the second inputs stay until theirs
+/// do.
+///
+/// The retention runs on the real clock, shortened for this process, because
+/// when the follow-up sweep runs is what the test checks.
+#[test]
+fn a_retired_file_is_deleted_at_its_retention_when_a_later_retirement_scheduled_the_sweep() {
+    crate::common::require_process_per_test("it shortens the process-wide data file retention");
+    // SAFETY: the process runs this test alone (checked above), and the
+    // runtime that starts the other threads is built after the variable is set.
+    unsafe { std::env::set_var("SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS", "36") };
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(retired_file_is_deleted_at_its_retention());
+}
+
+async fn retired_file_is_deleted_at_its_retention() {
+    let reclaim_after = cayenne::metastore_layout::data_file_reclaim_after();
+    assert_eq!(
+        reclaim_after,
+        Duration::from_secs(39),
+        "the shortened retention is in effect: 36 s, plus a twelfth"
+    );
+    let rig = Rig::new();
+    let placed = rig.place(rig.catalog().await, "orders", None).await;
+    for i in 0..3 {
+        placed
+            .insert(i * 1000 + 1, (i + 1) * 1000)
+            .await
+            .expect("append");
+    }
+    placed
+        .table
+        .drain_in_flight_maintenance()
+        .await
+        .expect("drain");
+    for _ in 0..40 {
+        if placed
+            .table
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("compaction")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    placed
+        .table
+        .drain_in_flight_maintenance()
+        .await
+        .expect("drain");
+    let dir = table_dir(&placed).await;
+    let table_id = placed
+        .native
+        .get_table("orders")
+        .await
+        .expect("table")
+        .table_id;
+    let retired: Vec<String> = placed
+        .native
+        .retired_files(&table_id)
+        .await
+        .expect("retired files")
+        .expect("settled");
+    assert!(
+        retired
+            .iter()
+            .filter(|key| key.ends_with(".vortex"))
+            .count()
+            >= 2,
+        "the compaction retired its input data files: {retired:?}"
+    );
+    let inputs: Vec<String> = retired.iter().map(|key| format!("{dir}/{key}")).collect();
+    // The instance stops before the restart, so no sweep of its own runs.
+    placed.table.quiesce().await;
+    let data_url = placed.data_url.clone();
+    drop(placed);
+
+    // The restart adopts the retired inputs as the table opens.
+    let reopened = rig
+        .place(rig.catalog().await, "orders", Some(data_url))
+        .await;
+    let opened = std::time::Instant::now();
+    reopened.table.wait_for_orphan_sweep().await;
+
+    // Halfway through the inputs' retention, the orphan sweep retires an
+    // orphan, and with it schedules the follow-up sweep a retention from now.
+    let orphan = format!("{dir}/{}_00000.vortex", uuid::Uuid::now_v7().simple());
+    plant(&rig, &orphan).await;
+    rig.tracking
+        .aged
+        .lock()
+        .insert(orphan.clone(), Duration::from_hours(2));
+    tokio::time::sleep(reclaim_after / 2).await;
+    let swept = reopened
+        .table
+        .sweep_orphan_files_now()
+        .await
+        .expect("sweep");
+    assert_eq!(
+        swept.retired,
+        vec![orphan[dir.len() + 1..].to_string()],
+        "the orphan sweep retires the orphan"
+    );
+    // More writes, and a compaction of them, whose cleanup sweeps the retired
+    // files and asks for a sweep when the first inputs' retention ends.
+    for i in 3..6 {
+        reopened
+            .insert(i * 1000 + 1, (i + 1) * 1000)
+            .await
+            .expect("append");
+    }
+    reopened
+        .table
+        .drain_in_flight_maintenance()
+        .await
+        .expect("drain");
+    for _ in 0..40 {
+        if reopened
+            .table
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("compaction")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    reopened
+        .table
+        .drain_in_flight_maintenance()
+        .await
+        .expect("drain");
+    let orphan_key = orphan[dir.len() + 1..].to_string();
+    let later: BTreeSet<String> = reopened
+        .native
+        .retired_files(&table_id)
+        .await
+        .expect("retired files")
+        .expect("settled")
+        .into_iter()
+        .filter(|key| !retired.contains(key) && *key != orphan_key)
+        .collect();
+    assert!(
+        later.iter().filter(|key| key.ends_with(".vortex")).count() >= 2,
+        "the second compaction retired its input data files: {later:?}"
+    );
+    let stored = rig.data_files(&dir, |_| true).await;
+    assert!(
+        inputs.iter().all(|key| stored.contains(key)),
+        "the first inputs are kept inside their retention: {inputs:?} in {stored:?}"
+    );
+
+    // The first inputs go once their own retention has passed, and leave the
+    // retirement record: well before the orphan's retention, which the
+    // follow-up sweep was first scheduled for.
+    let deadline = opened + reclaim_after + reclaim_after / 4;
+    let recorded = loop {
+        let stored = rig.data_files(&dir, |_| true).await;
+        let recorded = reopened
+            .native
+            .retired_files(&table_id)
+            .await
+            .expect("retired files");
+        let deleted = inputs.iter().all(|key| !stored.contains(key));
+        let forgotten = recorded
+            .as_ref()
+            .is_some_and(|keys| retired.iter().all(|key| !keys.contains(key)));
+        if deleted && forgotten {
+            break recorded;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the retired inputs are deleted and forgotten within {:?} of the restart, their retention of {reclaim_after:?} and a margin; still stored: {:?}, still retired: {recorded:?}",
+            deadline - opened,
+            inputs
+                .iter()
+                .filter(|key| stored.contains(key))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let mut kept = later;
+    kept.insert(orphan_key);
+    // The retired keys include the table's statistics blobs the compactions'
+    // records replaced, which are kept as data files are: list every object.
+    let stored_objects = rig.data_files(&dir, |_| true).await;
+    assert!(
+        inputs.iter().all(|key| !stored_objects.contains(key)),
+        "the first inputs stay deleted"
+    );
+    assert_eq!(
+        (
+            kept.iter()
+                .all(|key| stored_objects.contains(&format!("{dir}/{key}"))),
+            recorded.map(|keys| keys.into_iter().collect::<BTreeSet<String>>()),
+            reopened.count().await.expect("count")
+        ),
+        (true, Some(kept), (6000, 6000)),
+        "the orphan and the second inputs are kept inside their own retention and are the only files still retired, and every row is kept"
+    );
 }

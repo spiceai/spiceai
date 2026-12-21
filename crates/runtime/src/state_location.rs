@@ -25,15 +25,13 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use app::App;
 use object_store::ObjectStore;
 use object_store::path::Path;
 use runtime_state_location::{
-    CheckError, StateFeature, StateLocationCheck, build_object_store, check_location,
+    CheckError, StateFeature, StateLocationCheck, StateLocationRole, build_object_store,
+    check_location,
 };
-use spicepod::acceleration::SnapshotBehavior;
-use spicepod::component::runtime::{RuntimeState, runtime_state_folder, same_folder};
-use spicepod::component::snapshot::SNAPSHOTS_STATE_FOLDER;
+use spicepod::component::runtime::RuntimeState;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use util::fibonacci_backoff::FibonacciBackoffBuilder;
@@ -79,29 +77,6 @@ pub(crate) fn spawn_check(rt: &Runtime, state: RuntimeState, check: Arc<StateLoc
     });
 }
 
-/// Whether `app`'s datasets keep their snapshots in `runtime.state`: snapshots are
-/// enabled for one of them and its snapshot location is the `snapshots/` folder of
-/// `runtime.state.location`.
-pub(crate) fn snapshots_use_runtime_state(app: &App) -> bool {
-    let Some(state) = app.runtime.state.as_ref() else {
-        return false;
-    };
-    let folder = runtime_state_folder(&state.location, SNAPSHOTS_STATE_FOLDER);
-    runtime_acceleration::snapshot::snapshots_enabled()
-        && app.datasets.iter().any(|dataset| {
-            dataset.acceleration.as_ref().is_some_and(|acceleration| {
-                let snapshots = app.dataset_snapshots(acceleration);
-                acceleration.enabled
-                    && acceleration.snapshots != SnapshotBehavior::Disabled
-                    && snapshots.enabled
-                    && snapshots
-                        .location
-                        .as_deref()
-                        .is_some_and(|location| same_folder(location, &folder))
-            })
-        })
-}
-
 /// Runs `attempt` with backoff until it passes or refuses the location, and
 /// reports the outcome to `check` and `status`.
 async fn run_check<F, Fut>(
@@ -111,16 +86,22 @@ async fn run_check<F, Fut>(
     mut attempt: F,
 ) where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<(), CheckError>>,
+    Fut: Future<Output = Result<StateLocationRole, CheckError>>,
 {
     status.update_component_status(STATUS_KEY, ComponentStatus::Initializing);
     let mut backoff = FibonacciBackoffBuilder::new().max_retries(None).build();
     loop {
         let err = match attempt().await {
-            Ok(()) => {
-                tracing::info!("{}", passed_message(check));
+            Ok(role) => {
+                let message = match &role {
+                    StateLocationRole::Writer => passed_message(check),
+                    StateLocationRole::ReadReplica { recorded_address } => {
+                        replica_message(check.location(), recorded_address)
+                    }
+                };
+                tracing::info!("{message}");
                 status.update_component_status(STATUS_KEY, ComponentStatus::Ready);
-                check.pass();
+                check.pass(role);
                 return;
             }
             Err(err) => err,
@@ -134,6 +115,7 @@ async fn run_check<F, Fut>(
             .next_duration()
             .unwrap_or_else(|| Duration::from_secs(300));
         tracing::warn!("{}", retry_message(check, &err, delay));
+        check.retrying(err);
         tokio::select! {
             () = tokio::time::sleep(delay) => {}
             () = shutdown.cancelled() => return,
@@ -151,6 +133,12 @@ fn passed_message(check: &StateLocationCheck) -> String {
             "Shared state location '{location}' enforces conditional writes. No enabled feature keeps state in it."
         ),
     }
+}
+
+fn replica_message(configured: &str, recorded: &str) -> String {
+    format!(
+        "State location '{configured}' is a copy of '{recorded}', so this instance is a read replica: it serves the accelerated datasets stored there as they arrive, and does not write to the location."
+    )
 }
 
 fn retry_message(check: &StateLocationCheck, err: &CheckError, delay: Duration) -> String {
@@ -343,6 +331,52 @@ mod tests {
             .expect_err("a refused location takes no writes");
     }
 
+    #[tokio::test]
+    async fn spawned_replica_check_is_ready_and_logs_the_startup_message_once() {
+        const COPY: &str = "s3://replicated-bucket/spice";
+        const ORIGINAL: &str = "s3://us-bucket/spice";
+        const MESSAGE: &str = "State location 's3://replicated-bucket/spice' is a copy of 's3://us-bucket/spice', so this instance is a read replica: it serves the accelerated datasets stored there as they arrive, and does not write to the location.";
+        assert_eq!(replica_message(COPY, ORIGINAL), MESSAGE);
+
+        let (sink, _logs) = capture_logs();
+        let dir = tempfile::tempdir().expect("replicated location");
+        let metadata_dir = dir.path().join("_spice");
+        std::fs::create_dir(&metadata_dir).expect("create replicated metadata directory");
+        let format_path = metadata_dir.join("format.json");
+        let format = r#"{"format-version":1,"location":"s3://us-bucket/spice"}"#;
+        std::fs::write(&format_path, format).expect("seed the replicated format file");
+
+        let rt = crate::builder::RuntimeBuilder::new().build().await;
+        let state = RuntimeState {
+            location: format!("file://{}", dir.path().display()),
+            params: None,
+        };
+        let check = StateLocationCheck::new(&state.location);
+        let message = replica_message(&state.location, ORIGINAL);
+        spawn_check(&rt, state, Arc::clone(&check));
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), check.wait_for_role())
+                .await
+                .expect("replica check finishes"),
+            Ok(StateLocationRole::ReadReplica {
+                recorded_address: ORIGINAL.into()
+            })
+        );
+        assert_eq!(component_status(&rt.status()), Some(ComponentStatus::Ready));
+        assert_eq!(
+            std::fs::read_to_string(&format_path).expect("read replica format file"),
+            format
+        );
+        let logged = lines(&sink);
+        let replica_logs: Vec<_> = logged
+            .iter()
+            .filter(|line| line.ends_with(&message))
+            .collect();
+        assert_eq!(replica_logs.len(), 1, "{logged:#?}");
+        assert!(replica_logs[0].contains(" INFO "), "{logged:#?}");
+    }
+
     #[test]
     fn passed_message_without_features() {
         let check = StateLocationCheck::new(LOCATION);
@@ -359,41 +393,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "snapshots")]
-    #[test]
-    fn snapshots_use_runtime_state_when_a_dataset_resolves_to_its_folder() {
-        use spicepod::acceleration::Acceleration;
-        use spicepod::component::dataset::Dataset;
-        use spicepod::component::runtime::Runtime as SpicepodRuntime;
-
-        let app = |snapshots_location: Option<&str>| {
-            let mut dataset = Dataset::new("s3://data-bucket/events/", "events");
-            dataset.acceleration = Some(Acceleration {
-                enabled: true,
-                snapshots: SnapshotBehavior::Enabled,
-                snapshots_location: snapshots_location.map(ToString::to_string),
-                ..Default::default()
-            });
-            app::AppBuilder::new("state")
-                .with_runtime(SpicepodRuntime {
-                    state: Some(RuntimeState {
-                        location: LOCATION.to_string(),
-                        params: None,
-                    }),
-                    ..Default::default()
-                })
-                .with_dataset(dataset)
-                .build()
-        };
-        assert!(snapshots_use_runtime_state(&app(None)));
-        assert!(snapshots_use_runtime_state(&app(Some(
-            "s3://my-bucket/spice/snapshots"
-        ))));
-        assert!(!snapshots_use_runtime_state(&app(Some(
-            "s3://archive-bucket/snapshots/"
-        ))));
-    }
-
     #[tokio::test]
     async fn spawned_check_passes_on_a_file_location_and_writes_format_json() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -402,15 +401,19 @@ mod tests {
             params: None,
         };
         let rt = crate::builder::RuntimeBuilder::new().build().await;
-        let check = StateLocationCheck::new(&state.location);
+        let location = state.location.clone();
+        let check = StateLocationCheck::new(&location);
         spawn_check(&rt, state, Arc::clone(&check));
 
-        assert_eq!(check.finished().await, None);
+        assert_eq!(check.wait_for_role().await, Ok(StateLocationRole::Writer));
         let format = std::fs::read_to_string(dir.path().join("_spice/format.json"))
             .expect("format.json is created");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&format).expect("JSON"),
-            serde_json::json!({ "format-version": runtime_state_location::FORMAT_VERSION })
+            serde_json::json!({
+                "format-version": runtime_state_location::FORMAT_VERSION,
+                "location": location,
+            })
         );
         assert_eq!(component_status(&rt.status()), Some(ComponentStatus::Ready));
     }

@@ -24,6 +24,7 @@ fundu.workspace = true
 futures.workspace = true
 itertools.workspace = true
 globset.workspace = true
+rand.workspace = true
 http.workspace = true
 # `client` gates `rmcp::service`, `serve_client`, `RoleClient` and `ClientServiceExt`,
 # which `mcp::catalog` names; `server` gates `RoleServer`, `ServerHandler` and
@@ -62,6 +63,7 @@ tokio-util = { workspace = true, optional = true }
 uuid.workspace = true
 tracing.workspace = true
 tracing-futures.workspace = true
+redact = { path = "../redact" }
 url.workspace = true
 utoipa = { workspace = true, optional = true }
 util = { path = "../util" }

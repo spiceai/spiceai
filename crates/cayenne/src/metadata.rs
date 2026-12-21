@@ -230,6 +230,41 @@ pub struct DeleteFile {
     /// sequence. Legacy rows (pre-feature) and pure deletes leave this `None` and
     /// fall back to the `cayenne_insert_record` table.
     pub reinsert_sequence: Option<i64>,
+    /// The deletes themselves, for a vector the metastore carries in its commit
+    /// record instead of an object at `path`, which is then a name only and is
+    /// never read, written or deleted. Only a table whose data is in the
+    /// object-native location writes one; the `SQLite` metastore refuses it.
+    #[serde(default)]
+    pub inline: Option<InlineDeletes>,
+}
+
+impl DeleteFile {
+    /// Whether the deletes are carried in the metastore rather than an object.
+    #[must_use]
+    pub fn is_inline(&self) -> bool {
+        self.inline.is_some()
+    }
+}
+
+/// The deletes of a deletion vector carried in the metastore commit record
+/// (`cayenne_metastore_actions::proto::InlineDeletes`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineDeletes {
+    /// How `payload` is encoded.
+    pub encoding: InlineDeletesEncoding,
+    /// The encoded keys or positions.
+    pub payload: Vec<u8>,
+}
+
+/// How [`InlineDeletes::payload`] is encoded
+/// (`cayenne_metastore_actions::proto::InlineDeletesEncoding`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InlineDeletesEncoding {
+    /// Row keys, distinct and ascending, each a varint length then its bytes.
+    SortedKeys,
+    /// File-local row positions, distinct and ascending, each a varint
+    /// difference from the one before.
+    SortedPositions,
 }
 
 /// Metadata about a partition in a table.
@@ -786,6 +821,187 @@ mod scan_concurrency_serde {
     }
 }
 
+/// Whether two `partition_by` expressions are the same expression: the same SQL
+/// tokens, read by the tokenizer of the dialect the runtime parses them with
+/// (PostgreSQL), ignoring whitespace and comments between tokens. So `bucket(8, id)`,
+/// `bucket( 8 ,id )` and `bucket(8,id) -- eight` are the same expression, while
+/// `id is null` and `idisnull` are not, and nothing inside a string, quoted identifier
+/// or other token is ignored. The expressions are recorded as written and tokenized on
+/// each comparison, so nothing compared depends on how an earlier release tokenized
+/// them.
+///
+/// When either expression does not tokenize, the two are compared exactly as written:
+/// any difference then reads as a change, which refuses or rebuilds the table rather
+/// than missing one.
+#[must_use]
+pub fn same_partition_expression(left: &str, right: &str) -> bool {
+    match (sql_tokens(left), sql_tokens(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+/// A `partition_by` entry as a dataset writes it, in YAML flow syntax:
+/// `{"name": "expression"}`, or `"expression"` alone when `name` is the one the entry
+/// has without one (`expr{index}` for an expression, the column's own name for a
+/// column).
+#[must_use]
+pub fn partition_by_entry(index: usize, name: &str, expression: &str) -> String {
+    if name == format!("expr{index}") || name == expression.trim_matches('"') {
+        yaml_string(expression)
+    } else {
+        format!("{{{}: {}}}", yaml_string(name), yaml_string(expression))
+    }
+}
+
+/// `value` as a double-quoted YAML scalar (JSON string syntax), so a `partition_by`
+/// a message shows keeps its commas, quotes and line breaks when copied into a Spicepod.
+#[must_use]
+pub fn yaml_string(value: &str) -> String {
+    serde_json::Value::String(value.to_string()).to_string()
+}
+
+/// The `partition_by` entries a table's partitions were written with: each recorded
+/// expression with the label its partitions record for it, in order
+/// ([`partition_by_entry`]). The expressions alone when `labels` do not pair with them
+/// one to one (unknown, as for a table with no partitions yet).
+#[must_use]
+pub fn stored_partition_by_entries(expressions: &[String], labels: &[String]) -> Vec<String> {
+    if labels.len() != expressions.len() {
+        return expressions
+            .iter()
+            .map(|expression| yaml_string(expression))
+            .collect();
+    }
+    expressions
+        .iter()
+        .zip(labels)
+        .enumerate()
+        .map(|(index, (expression, label))| partition_by_entry(index, label, expression))
+        .collect()
+}
+
+/// The SQL tokens of `expression` without whitespace and comments, or `None` when it
+/// does not tokenize.
+fn sql_tokens(expression: &str) -> Option<Vec<datafusion::sql::sqlparser::tokenizer::Token>> {
+    use datafusion::sql::sqlparser::{
+        dialect::PostgreSqlDialect,
+        tokenizer::{Token, Tokenizer},
+    };
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, expression)
+        .tokenize()
+        .ok()?;
+    Some(
+        tokens
+            .into_iter()
+            .filter(|token| !matches!(token, Token::Whitespace(_)))
+            .collect(),
+    )
+}
+
+/// One field of a table's partition spec: an `acceleration.partition_by`
+/// entry, by its name and its SQL expression over one column.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PartitionSpecField {
+    /// The entry's name.
+    pub name: String,
+    /// The entry's SQL expression, as the Spicepod gives it.
+    pub expression: String,
+    /// The column the expression reads, which is never widened in place.
+    pub column: String,
+}
+
+/// The columns whose type a table never changes in place: its primary key's,
+/// whose typed row encodings would no longer match, and the columns its
+/// partition spec reads, whose file tags were computed at their type.
+#[must_use]
+pub fn constraint_columns(
+    primary_key: &[String],
+    partition_spec: Option<&[PartitionSpecField]>,
+) -> Vec<String> {
+    let mut columns = primary_key.to_vec();
+    for field in partition_spec.unwrap_or_default() {
+        if !columns.contains(&field.column) {
+            columns.push(field.column.clone());
+        }
+    }
+    columns
+}
+
+/// Whether two partition specs tag files alike: the same number of fields, and
+/// each reads the same column through the same expression
+/// ([`same_partition_expression`]). A field's name labels it and plays no part
+/// in a file's tags. `None` and an empty spec are both unpartitioned.
+#[must_use]
+pub fn partition_specs_match(
+    stored: Option<&[PartitionSpecField]>,
+    requested: Option<&[PartitionSpecField]>,
+) -> bool {
+    let stored = stored.unwrap_or_default();
+    let requested = requested.unwrap_or_default();
+    stored.len() == requested.len()
+        && stored.iter().zip(requested).all(|(stored, requested)| {
+            stored.column == requested.column
+                && same_partition_expression(&stored.expression, &requested.expression)
+        })
+}
+
+#[cfg(test)]
+mod partition_spec_tests {
+    use super::{PartitionSpecField, partition_specs_match};
+
+    #[test]
+    fn specs_match_by_column_and_expression_in_order() {
+        let field = |name: &str, expression: &str, column: &str| PartitionSpecField {
+            name: name.to_string(),
+            expression: expression.to_string(),
+            column: column.to_string(),
+        };
+        let spec = [
+            field("t", "tenant", "tenant"),
+            field("h", "ts / 3600", "ts"),
+        ];
+        assert!(
+            partition_specs_match(None, Some(&[])),
+            "no spec is an empty one"
+        );
+        assert!(partition_specs_match(
+            Some(&spec),
+            Some(&[
+                field("renamed", "tenant", "tenant"),
+                field("h", " ts  / 3600", "ts")
+            ])
+        ));
+        for (other, why) in [
+            (
+                vec![
+                    field("h", "ts / 3600", "ts"),
+                    field("t", "tenant", "tenant"),
+                ],
+                "order",
+            ),
+            (vec![field("t", "tenant", "tenant")], "fewer fields"),
+            (
+                vec![
+                    field("t", "tenant", "tenant"),
+                    field("h", "ts / 3600", "ts2"),
+                ],
+                "another column",
+            ),
+            (
+                vec![field("t", "tenant", "tenant"), field("h", "ts / 60", "ts")],
+                "another expression",
+            ),
+        ] {
+            assert!(!partition_specs_match(Some(&spec), Some(&other)), "{why}");
+        }
+        assert!(
+            !partition_specs_match(Some(&spec), None),
+            "a spec against none"
+        );
+    }
+}
+
 /// Configuration for Vortex encodings to optimize compression and performance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -795,6 +1011,14 @@ mod scan_concurrency_serde {
               mapped 1:1 from spicepod params; grouping them into sub-structs would obscure that mapping"
 )]
 pub struct VortexConfig {
+    /// The table's partition spec: the fields whose values each data file
+    /// records, so a scan skips the files of partitions its filters exclude.
+    /// `None` for an unpartitioned table. Only the object-native catalog keeps
+    /// one, in its own record rather than in this configuration's stored
+    /// form, so a change of settings never alters it; it is part of the
+    /// table's identity.
+    #[serde(skip)]
+    pub partition_spec: Option<std::sync::Arc<[PartitionSpecField]>>,
     /// Runtime-global footer metadata cache size in MB, when explicitly configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footer_cache_mb: Option<usize>,
@@ -859,12 +1083,14 @@ pub struct VortexConfig {
     /// When unset, writes use the current `DataFusion` session target partition count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_concurrency: Option<usize>,
-    /// Minimum number of "small" Vortex files that must accumulate in the current
-    /// snapshot before tiered compaction is eligible to run. Files are classified
-    /// as "small" when their size is below `target_vortex_file_size_mb / 4`. The
-    /// compactor also requires that the eligible tier's total size meets the
-    /// per-tier target before rewriting the current snapshot (see
-    /// [`crate::provider::compaction`]).
+    /// Minimum number of files a compaction tier must hold before tiered
+    /// compaction rewrites it: the Small tier holds files below
+    /// `target_vortex_file_size_mb / 4`, the Mid tier files below half the
+    /// target. On a partitioned table only files that can merge within their
+    /// partition count. The tier's total size must also reach its byte target
+    /// (see [`crate::provider::compaction`]), except that a table with no
+    /// primary key also qualifies its Small tier by file count alone when
+    /// it meets both the trigger and the effective pick size.
     ///
     /// Defaults to 8.
     #[serde(default = "default_compaction_trigger_files")]
@@ -899,9 +1125,9 @@ pub struct VortexConfig {
     #[serde(default = "default_compaction_trigger_snapshot_age_ms")]
     pub compaction_trigger_snapshot_age_ms: u64,
     /// Maximum number of consecutive compaction passes that a single trigger can
-    /// run. Each pass picks the smallest eligible tier and rewrites a single
-    /// snapshot. Capping this avoids unbounded write amplification when the
-    /// picker would keep finding work after each promotion.
+    /// run. Each pass picks one eligible tier and rewrites a single snapshot.
+    /// Capping this avoids unbounded write amplification when the picker would
+    /// keep finding work after each promotion.
     ///
     /// Defaults to 3.
     #[serde(default = "default_compaction_max_levels")]
@@ -1132,6 +1358,22 @@ pub struct VortexConfig {
     /// — `#[serde(skip)]`, never persisted and never compared.
     #[serde(skip)]
     pub settings_change: SettingsChangeAction,
+    /// The settings that define the dataset's stored rows, as the Spicepod declares
+    /// them. In a shared state location, the copy records the definition it was built
+    /// from, and a table opens only a copy built from the same one. `None` for a
+    /// table no Spicepod defines (DDL, tests): nothing is recorded or compared.
+    /// Runtime-only — `#[serde(skip)]`, never persisted in this configuration.
+    #[serde(skip)]
+    pub definition: Option<std::sync::Arc<crate::definition::DatasetDefinition>>,
+    /// The dataset's `partition_by` expressions, in order, as the table was written
+    /// with them. A partition records only its labels (a column name, or `expr0`,
+    /// `expr1`, ... for an expression), so this is what tells `bucket(8, id)` from
+    /// `bucket(3, id)`: pruning stored partitions by an expression their rows were not
+    /// written with would skip rows. `None` when nothing is recorded: an unpartitioned
+    /// or partition child table, or one written before this was recorded, which takes
+    /// the requested expressions on its next open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_by: Option<Vec<String>>,
     /// Goal-driven adaptive-tuning setpoints (each `None` = unset → the legacy
     /// signal-driven controller for that metric). When any is set, the closed loop
     /// drives that high-level SLO toward target with small incremental steps,
@@ -1208,6 +1450,22 @@ pub struct VortexConfig {
     /// of this flag, so toggling it (or downgrading) never orphans a WAL.
     #[serde(skip)]
     pub integrity_checksums: bool,
+
+    /// Content digests for Vortex data files in a local data directory, on by
+    /// default. Each file a local table publishes gets an `xxh3-128` digest in
+    /// the manifest (`cayenne_snapshot_file.digest`), and opening the table
+    /// checks every recorded file's bytes against it, alongside the existing
+    /// missing-file and size checks. A file whose bytes no longer match is
+    /// damaged storage: the table is rebuilt from the source, held, or refused
+    /// by [`Self::settings_change`], the same as a truncated file, instead of
+    /// serving silently wrong rows. Queries never re-hash files in this mode.
+    ///
+    /// `cayenne_integrity_checksums: false` turns it off; tables whose data is
+    /// in object storage compute digests only with
+    /// [`Self::integrity_checksums`] on, since computing one reads the file
+    /// back from the store.
+    #[serde(skip)]
+    pub data_file_digests: bool,
 
     // ---- Cold object-store tier (storage-cascade bottom tier; cascade model) ----
     /// Absolute object-store URL prefix for the cold tier (e.g.
@@ -1561,9 +1819,20 @@ impl VortexConfig {
     }
 }
 
+impl VortexConfig {
+    /// Whether opening a table checks its local data files' bytes against the
+    /// content digests the manifest records: on unless both
+    /// [`Self::data_file_digests`] and [`Self::integrity_checksums`] are off.
+    #[must_use]
+    pub fn verifies_data_file_digests(&self) -> bool {
+        self.data_file_digests || self.integrity_checksums
+    }
+}
+
 impl Default for VortexConfig {
     fn default() -> Self {
         Self {
+            partition_spec: None,
             footer_cache_mb: None,
             segment_cache_mb: 256,
             // Derive intra-file decode concurrency from target partitions and the
@@ -1618,6 +1887,8 @@ impl Default for VortexConfig {
             scan_from_manifest: false,
             schema_evolution: SchemaEvolutionMode::default(),
             settings_change: SettingsChangeAction::default(),
+            definition: None,
+            partition_by: None,
             goal_replication_lag_secs: None,
             goal_freshness_secs: None,
             goal_query_latency_ms: None,
@@ -1629,6 +1900,7 @@ impl Default for VortexConfig {
             metastore_storage_write_mbps: None,
             force_view_read_schema: false,
             integrity_checksums: false,
+            data_file_digests: true,
             cold_tier_location: None,
             cluster_by: Vec::new(),
             cold_target_file_size_mb: 512,
@@ -1647,7 +1919,10 @@ impl Default for VortexConfig {
     reason = "these tests assert the defaults against the host the test process sees, which is the value the budget resolves to when nothing is configured"
 )]
 mod tests {
-    use super::{DeletionMode, PkConflictDetection, ScanConcurrency, VortexConfig};
+    use super::{
+        DeletionMode, PkConflictDetection, ScanConcurrency, VortexConfig,
+        same_partition_expression, stored_partition_by_entries,
+    };
 
     #[test]
     fn test_deletion_mode_resolved() {
@@ -1673,6 +1948,108 @@ mod tests {
             DeletionMode::Position.resolved(false),
             ResolvedDeletionMode::Position
         );
+    }
+
+    /// Two `partition_by` expressions are the same when they are the same SQL tokens:
+    /// whitespace and comments between tokens are cosmetic, and nothing inside a
+    /// token is. PostgreSQL block comments nest, as the parser reads them, so
+    /// `/* outer /* inner */ +1 -- */` is one comment.
+    /// A refusal names a `partition_by` entry as a Spicepod writes it: by its name only
+    /// where the Spicepod gave one, so an unnamed entry is not shown under its default
+    /// label, and pairs labels with expressions only one to one.
+    #[test]
+    fn stored_partition_by_entries_name_only_written_names() {
+        let strings = |values: &[&str]| values.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            stored_partition_by_entries(
+                &strings(&["id % 2", "region", "\"Region\"", "bucket(8, id)", "id % 3"]),
+                &strings(&["old_key", "region", "Region", "expr3", "expr0"]),
+            ),
+            [
+                r#"{"old_key": "id % 2"}"#,
+                r#""region""#,
+                r#""\"Region\"""#,
+                r#""bucket(8, id)""#,
+                r#"{"expr0": "id % 3"}"#,
+            ]
+        );
+        assert_eq!(
+            stored_partition_by_entries(&strings(&["id % 2", "w"]), &strings(&["old_key"])),
+            [r#""id % 2""#, r#""w""#],
+            "labels that do not pair one to one are not guessed"
+        );
+        assert_eq!(
+            stored_partition_by_entries(&strings(&["id % 2"]), &[]),
+            [r#""id % 2""#]
+        );
+    }
+
+    #[test]
+    fn same_partition_expression_compares_sql_tokens() {
+        let mut wrong = Vec::new();
+        for (left, right) in [
+            ("bucket(8, id)", "bucket( 8 ,id )"),
+            ("bucket(8, id)", "bucket(8,id)"),
+            ("bucket(8, id)", "bucket(8, id) -- eight"),
+            ("bucket(8, id)", "bucket(8, /* c */ id)"),
+            ("bucket(8, id)", "\n bucket(8,\tid) /* c */"),
+            ("abs(id /* outer /* inner */ +1 -- */\n)", "abs(id)"),
+        ] {
+            if !same_partition_expression(left, right) {
+                wrong.push(format!("{left:?} and {right:?} are the same expression"));
+            }
+        }
+        for (left, right) in [
+            ("bucket(8, id)", "bucket(3, id)"),
+            ("cast(id is null as int)", "cast(idisnull as int)"),
+            ("a or b", "aor b"),
+            ("abs(id --+1\n)", "abs(id --\n+1)"),
+            ("id || $$a + b$$", "id || $$a+b$$"),
+            ("E'a\\n'", "E'a n'"),
+            ("abs(id /* outer /* inner */ +1 -- */\n)", "abs(id +1)"),
+            ("concat('a' 'b')", "concat('a''b')"),
+            ("concat(a, ' x')", "concat(a, 'x')"),
+            ("bucket(4, \"My Col\")", "bucket(4, \"MyCol\")"),
+            ("BUCKET(8, Id)", "bucket(8, id)"),
+        ] {
+            if same_partition_expression(left, right) {
+                wrong.push(format!("{left:?} and {right:?} are different expressions"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        // Text that does not tokenize (an unterminated comment) is compared exactly as
+        // written, so any difference reads as a change.
+        assert!(same_partition_expression("abs(id /* x", "abs(id /* x"));
+        assert!(!same_partition_expression("abs(id /* x", "abs(id  /* x"));
+    }
+
+    /// The recorded `partition_by` expressions survive a metastore round trip, a
+    /// config written before the field existed loads with nothing recorded, and a
+    /// table with nothing recorded writes no field, so an older release reads it as
+    /// it always has.
+    #[test]
+    fn partition_by_round_trips_and_is_absent_when_unrecorded() {
+        let recorded = VortexConfig {
+            partition_by: Some(vec!["bucket(8, id)".to_string(), "region".to_string()]),
+            ..VortexConfig::default()
+        };
+        let json = serde_json::to_string(&recorded).expect("serialize");
+        let back: VortexConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(
+            back.partition_by,
+            Some(vec!["bucket(8, id)".to_string(), "region".to_string()])
+        );
+
+        let unrecorded = serde_json::to_value(VortexConfig::default()).expect("serialize");
+        assert!(
+            unrecorded.get("partition_by").is_none(),
+            "an unrecorded table writes no `partition_by`: {unrecorded}"
+        );
+
+        let older: VortexConfig = serde_json::from_str(r#"{"segment_cache_mb": 64}"#)
+            .expect("a config written before the field existed loads");
+        assert_eq!(older.partition_by, None);
     }
 
     /// `scan_concurrency` must survive a metastore round trip, and a config
@@ -2040,6 +2417,19 @@ pub struct SnapshotFileStatistics {
     pub statistics_blob: Vec<u8>,
 }
 
+/// A top-level column a data file stores as dictionaries in every chunk, and
+/// the most values any one of those dictionaries holds, as its footer lists
+/// them. The count is kept rather than whether it is small
+/// enough for a scan to return the column as a dictionary, so changing that
+/// limit leaves no answer a table holds stale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictionaryColumn {
+    /// The column's name in the file.
+    pub name: String,
+    /// The most values any one of the column's dictionaries in the file holds.
+    pub max_values: u64,
+}
+
 /// One row of the authoritative per-snapshot data-file manifest
 /// (`cayenne_snapshot_file`). Unlike [`SnapshotFileStatistics`] (a best-effort
 /// pruning cache), the manifest is the COMPLETE file set for a snapshot — every
@@ -2071,6 +2461,39 @@ pub struct SnapshotFile {
     /// when `integrity_checksums` is enabled. See
     /// [`crate::provider::file_digest`].
     pub digest: Option<String>,
+    /// The file's footer statistics as its writer recorded them; `None` for a
+    /// file written without them, or in the SQLite metastore, which keeps none.
+    /// With them, `row_count` is their `rows`.
+    pub recorded_statistics: Option<RecordedFileStatistics>,
+    /// The partition values every row of the file shares, one per field of
+    /// the table's partition spec, in the typed partition-key encoding. `None`
+    /// when the file's rows were not split by partition, so a scan must treat
+    /// it as holding any partition; always `None` in the SQLite metastore.
+    pub partition_values: Option<Vec<String>>,
+    /// Its rows are in no published NDV sketch yet: its commit adds it to the
+    /// table's unsketched files. Set only on a file the commit adds; a row
+    /// read back from the metastore never has it.
+    pub sketch_pending: bool,
+}
+
+/// A data file's footer statistics as the writer that wrote it computed them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedFileStatistics {
+    /// The footer's row count.
+    pub rows: i64,
+    /// Serialized as [`SnapshotFileStatistics::statistics_blob`] is, with no
+    /// deletion applied.
+    pub blob: bytes::Bytes,
+    /// [`crate::stats::schema_identity`] of the table schema `blob` is laid out
+    /// as. A scan of any other schema reads the file's footer instead: bounds
+    /// decode by the scan's column types, and a decimal's unscaled bounds would
+    /// decode at another scale.
+    pub schema: u64,
+    /// The top-level columns the file stores as dictionaries in every chunk,
+    /// read from the footer the writer wrote, so a planner knows them without
+    /// the footer. `None` when the writer did not record them: a planner then
+    /// learns them from the footer once a scan has read it.
+    pub dictionary_columns: Option<Vec<DictionaryColumn>>,
 }
 
 /// One row of the cold-tier object-store manifest (`cayenne_cold_tier_file`).
@@ -2162,22 +2585,27 @@ pub struct TableStatistics {
     /// joins and group-bys on integer, string, and temporal (date/time/timestamp)
     /// keys. See [`crate::hll`].
     pub ndv_sketches: Option<Vec<u8>>,
+    /// Keys of the data files whose rows `ndv_sketches` holds and no record
+    /// published before: a record that names them takes them out of the
+    /// table's unsketched files. Empty when read back, and in a record that
+    /// republishes the sketches it read.
+    pub sketched_files: Vec<String>,
 }
 
 /// A persisted secondary index run of a table, recorded in the metastore.
 ///
 /// The run's bytes live in the table's object store at
-/// `<table>/_lookup_index/<index_key>/<run_name>`: the metastore records which
-/// runs exist, so opening a table reads the runs it lists rather than listing
-/// the directory, and a file the metastore does not list is an orphan.
+/// `<table>/_lookup_index/<index_key>/<run_name>` for lookup indexes or at
+/// [`crate::full_text_index::object_path`] for full-text indexes. The metastore
+/// is the authority on committed runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexRunRecord {
     /// Table the run indexes (`UUIDv7`).
     pub table_id: String,
-    /// The index key's directory: a digest of the key's columns, their stored
-    /// types and the run format.
+    /// The index key's directory, derived from the indexed columns and the
+    /// index's encoding and analysis configuration.
     pub index_key: String,
-    /// The run's file name, a digest of its content.
+    /// The run's file name, derived from its contents.
     pub run_name: String,
     /// Rows the run indexes.
     pub row_count: u64,
@@ -2199,8 +2627,13 @@ pub struct InlinedData {
     pub table_id: String,
     /// Partition key (for partitioned tables), `None` for non-partitioned
     pub partition_key: Option<String>,
-    /// Arrow IPC serialized `RecordBatch`
+    /// The entry's rows as stored: an Arrow IPC stream in the form
+    /// [`Self::encoding`] names. Read it with
+    /// [`crate::inline_payload::ipc_stream`].
     pub data_ipc: Vec<u8>,
+    /// How `data_ipc` is encoded. The metastore records it with the entry; the
+    /// SQLite metastore holds only [`crate::inline_payload::Encoding::ArrowIpc`].
+    pub encoding: crate::inline_payload::Encoding,
     /// Number of rows in this batch
     pub record_count: i64,
     /// Sequence number when this data was inlined
@@ -2315,6 +2748,8 @@ pub struct InlinedDataStats {
     pub tombstone_entry_count: i64,
     /// Total serialized tombstone-key bytes stored inline.
     pub tombstone_ipc_bytes: i64,
+    /// The lowest sequence of an inline entry; `None` with none.
+    pub min_sequence: Option<i64>,
 }
 
 /// Metastore bytes a `cayenne_inlined_delete` row costs beyond its `delete_ipc`
@@ -2346,14 +2781,15 @@ impl InlinedData {
     pub(crate) fn pending_catalog_insert(
         table_id: String,
         partition_key: Option<String>,
-        data_ipc: Vec<u8>,
+        stored: crate::inline_payload::Stored,
         record_count: i64,
     ) -> Self {
         Self {
             inlined_id: String::new(),
             table_id,
             partition_key,
-            data_ipc,
+            data_ipc: stored.bytes,
+            encoding: stored.encoding,
             record_count,
             sequence_number: 0,
             created_at: String::new(),

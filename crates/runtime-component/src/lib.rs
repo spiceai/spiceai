@@ -122,31 +122,21 @@ pub fn validate_identifier(identifier: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Helper function that finds the position and length of the first delimiter ('://', ':', or '/')
-#[must_use]
-pub fn find_first_delimiter(from: &str) -> Option<(usize, usize)> {
-    // Find the earliest occurrence of each delimiter
-    let colon_slash_slash = from.find("://");
-    let colon = from.find(':');
-    let slash = from.find('/');
+pub use spicepod::component::find_first_delimiter;
 
-    // Get the position and length of the first delimiter
-    match (colon_slash_slash, colon, slash) {
-        (Some(css), Some(c), Some(s)) => {
-            let min_pos = css.min(c).min(s);
-            Some(if min_pos == css {
-                (css, 3)
-            } else {
-                (min_pos, 1)
-            })
-        }
-        (Some(css), Some(c), None) => Some(if css < c { (css, 3) } else { (c, 1) }),
-        (Some(css), None, Some(s)) => Some(if css < s { (css, 3) } else { (s, 1) }),
-        (None, Some(c), Some(s)) => Some(if c < s { (c, 1) } else { (s, 1) }),
-        (Some(css), None, None) => Some((css, 3)),
-        (None, Some(c), None) => Some((c, 1)),
-        (None, None, Some(s)) => Some((s, 1)),
-        (None, None, None) => None,
+/// `Debug` for a component's params with credentials in URL values redacted, so a
+/// spec printed in an error or log line does not leak a source URL's secrets.
+pub(crate) struct RedactedParams<'a>(pub(crate) &'a std::collections::HashMap<String, String>);
+
+impl std::fmt::Debug for RedactedParams<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(
+                self.0
+                    .iter()
+                    .map(|(key, value)| (key, redact::redact_source_credentials(value))),
+            )
+            .finish()
     }
 }
 
@@ -323,56 +313,4 @@ mod tests {
 }
 pub mod schema_evolution;
 
-/// The role a `spiced` process runs as, selected once at startup with `--role`.
-/// A Spicepod reload cannot change it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
-pub enum Role {
-    /// The default: serves queries over its own datasets.
-    #[default]
-    Server,
-    /// Serves an application's queries beside it, and sends reads from a
-    /// remote Spice runtime as Substrait plans created locally.
-    Sidecar,
-    /// Plans distributed queries and assigns their tasks to executors.
-    Scheduler,
-    /// Joins a scheduler's cluster and runs the tasks it assigns. Implied by
-    /// `--scheduler-address`.
-    Executor,
-}
-
-impl Role {
-    /// The role's cluster membership: `None` for a server or sidecar, which
-    /// do not join a cluster.
-    #[must_use]
-    pub const fn cluster_role(self) -> Option<ClusterRole> {
-        match self {
-            Self::Server | Self::Sidecar => None,
-            Self::Scheduler => Some(ClusterRole::Scheduler),
-            Self::Executor => Some(ClusterRole::Executor),
-        }
-    }
-
-    /// The role as `--role` spells it.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Server => "server",
-            Self::Sidecar => "sidecar",
-            Self::Scheduler => "scheduler",
-            Self::Executor => "executor",
-        }
-    }
-}
-
-impl std::fmt::Display for Role {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// The part of a [`Role`] that joins a cluster: a scheduler or an executor.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClusterRole {
-    Scheduler,
-    Executor,
-}
+pub use runtime_config::{ClusterRole, Role};

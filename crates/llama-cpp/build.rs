@@ -61,6 +61,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_COMPUTE_CAP");
     println!("cargo:rerun-if-env-changed=LLAMA_CPP_RPC_RDMA");
     println!("cargo:rustc-env=LLAMA_CPP_RELEASE={release}");
+    // The vocabularies llama.cpp tests its tokenizers with, for Spice's tests.
+    println!(
+        "cargo:rustc-env=LLAMA_CPP_VOCABULARIES={}",
+        root.join("models").display()
+    );
 
     let rdma = rdma && target_os == "linux";
     let build = cmake_build(&root, cuda, metal, rdma);
@@ -238,6 +243,7 @@ fn bindings(root: &Path) {
         .allowlist_function("spice_dflash_kind")
         .allowlist_function("spice_arch_splits_by_tensor")
         .allowlist_function("spice_json_schema_to_grammar")
+        .allowlist_function("spice_grammar_check")
         .allowlist_function("spice_string_free")
         .allowlist_type("llama_.*")
         .allowlist_type("spice_mtp.*")

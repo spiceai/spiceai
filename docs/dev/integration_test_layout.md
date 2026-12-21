@@ -71,8 +71,12 @@ Only for a reason that one process or one link cannot satisfy. Each separate `[[
 - **A custom `#[global_allocator]`.** Only one can be linked into a binary, so it would apply to every test. Heap-measurement tests that share one counting allocator share one binary (`cayenne`'s `isolated`, `runtime`'s `results_cache_growth`, `vortex`'s `footer_cache_accounting`).
 - **A custom `main`** (`harness = false`).
 - **Libraries that cannot share a process.** chDB and DuckDB cannot both be linked into one process, so `cayenne`'s chDB result-correctness lane is its own binary.
-- **macOS can't load runtime's `integration` binary in the sign-off gate.** On the macOS sign-off runner, loading it aborts with `dyld cache '(null)' not loaded: syscall to map cache into shared region failed`. Tests the gate runs therefore stay out of it (`rate_control`, `metrics`, `cayenne_runtime_tuning`).
-- **A CI step of its own**, with its own credentials, feature set or retry budget (`runtime`'s `integration_aws_sdk`, `integration_snapshot_refresh`, `integration_models`, `retention_oom`).
+- **macOS can't load runtime's `integration` binary in the sign-off gate.** On the macOS sign-off runner, loading it aborts with `dyld cache '(null)' not loaded: syscall to map cache into shared region failed`. Tests the gate runs therefore stay out of it (`runtime`'s `rate_control` and `cayenne_runtime_tuning`, `runtime-http`'s `metrics` and `chat_tool_use`).
+- **A CI step of its own**, with its own credentials, feature set or retry budget (`runtime`'s `integration_aws_sdk` and `retention_oom`, `runtime-http`'s `integration_models`).
+
+## Tests that serve the HTTP API
+
+`runtime` doesn't depend on `runtime-http`, not even as a dev-dependency: a dev-dependency is built before `runtime`'s own unit tests, and every edit to `runtime-http` would rebuild them. So tests that start the HTTP API (`Runtime::start_servers`, or a helper such as the cluster harness that calls it) live in `runtime-http`'s test binaries (`integration`, `integration_models`, `metrics`, `chat_tool_use`). They include `runtime`'s shared helpers (`crates/runtime/tests/utils`, `docker`, `kafka`, `iceberg/fixtures.rs`) with `#[path]`, so a helper has one source. Prefer a spicescript for a new test of an HTTP route (see [`testing.md`](testing.md)).
 
 ## nextest selection and overrides
 
@@ -82,4 +86,4 @@ Select a module of the combined binary by test-name prefix:
 binary_id(=cayenne::integration) & test(/^mutation_property_test::/)
 ```
 
-Use the same form in `NEXTEST_FILTER` (`Makefile`), in workflow `-E` filters, and in `.config/nextest.toml` overrides. `.github/scripts/check_nextest_config.py` keys per-module rules as `<package>::integration::<module>` (for example `runtime::integration::result_correctness`). An override written for a whole binary applies to every module in it.
+Use the same form in `NEXTEST_FILTER` (`Makefile`), in workflow `-E` filters, and in `.config/nextest.toml` overrides. `.github/scripts/check_nextest_config.py` keys per-module rules as `<package>::integration::<module>` (for example `runtime-http::integration::result_correctness`). An override written for a whole binary applies to every module in it.

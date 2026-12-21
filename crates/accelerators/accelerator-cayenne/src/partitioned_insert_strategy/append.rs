@@ -823,7 +823,7 @@ impl CayennePartitionedAppendSink {
                 }
             }
             for receipt in prepared {
-                let recorded = if let Some(manifest) = receipt.deferred_manifest() {
+                let mut recorded = if let Some(manifest) = receipt.deferred_manifest() {
                     catalog
                         .replace_snapshot_files_in_txn(
                             &mut *txn,
@@ -832,15 +832,16 @@ impl CayennePartitionedAppendSink {
                             manifest,
                         )
                         .await
-                } else if receipt.publishes_overlay() {
-                    // A pointer update deletes the exact statistics a replacement
-                    // snapshot no longer matches; an overlay adds rows too.
-                    catalog
-                        .clear_table_statistics_in_txn(&mut *txn, receipt.table_id())
-                        .await
                 } else {
                     Ok(())
                 };
+                if recorded.is_ok() && receipt.publishes_overlay() {
+                    // A pointer update deletes the exact statistics a replacement
+                    // snapshot no longer matches; an overlay adds rows too.
+                    recorded = catalog
+                        .clear_table_statistics_in_txn(&mut *txn, receipt.table_id())
+                        .await;
+                }
                 if let Err(error) = recorded {
                     // Roll back explicitly (not via the transaction's best-effort,
                     // possibly-detached Drop) so the metastore writer lock is released

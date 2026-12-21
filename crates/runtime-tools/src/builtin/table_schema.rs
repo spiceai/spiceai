@@ -47,11 +47,12 @@ use spicepod::semantic::Column;
 use std::collections::HashMap;
 use std::{borrow::Cow, sync::Arc};
 use tokio::sync::RwLock;
-use tools::SpiceModelTool;
+use tools::{SpiceModelTool, ToolAccess};
 use tracing_futures::Instrument;
 
 /// A tool to retrieve the schema of one or more available SQL tables.
 #[derive(Debug, Clone, JsonSchema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TableSchemaToolParams {
     /// Which tables to return the schema of: fully qualified names from `list_datasets`.
     tables: Vec<String>,
@@ -133,7 +134,7 @@ impl TableSchemaTool {
             search,
         } = req;
         let app = self.app.read().await.clone();
-        let words = search.as_deref().map(search_words).unwrap_or_default();
+        let words = search.as_deref().map_or_default(search_words);
         let detail = match output {
             OutputType::Full => ListingDetail::Full,
             OutputType::Minimal => ListingDetail::Minimal,
@@ -340,7 +341,12 @@ impl SpiceModelTool for TableSchemaTool {
         parameters::<TableSchemaToolParams>()
     }
 
-    async fn call(&self, arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    /// Reads the schema of a dataset the caller can query.
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
+    }
+
+    async fn run(&self, arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let req: TableSchemaToolParams = serde_json::from_str(arg)?;
         self.get_schema(&req).await
     }

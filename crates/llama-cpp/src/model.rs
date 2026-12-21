@@ -15,10 +15,12 @@ limitations under the License.
 */
 //! Loading a GGUF model, and its vocabulary.
 
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, c_void};
 use std::marker::PhantomData;
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use snafu::{OptionExt, ResultExt};
 
@@ -34,7 +36,9 @@ use crate::{
 pub struct ModelParams {
     gpu_layers: Option<u32>,
     load_mtp: bool,
+    vocab_only: bool,
     devices: Vec<Device>,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl ModelParams {
@@ -52,6 +56,14 @@ impl ModelParams {
         self
     }
 
+    /// Loads the model's vocabulary and none of its weights, which is enough to split text into
+    /// tokens.
+    #[must_use]
+    pub fn with_vocab_only(mut self, vocab_only: bool) -> Self {
+        self.vocab_only = vocab_only;
+        self
+    }
+
     /// Places the model on `devices` instead of this node's GPUs. One device holds all of it;
     /// across two or more, every tensor is split tensor-parallel, and each device holds and
     /// reads its share of every weight.
@@ -60,6 +72,20 @@ impl ModelParams {
         self.devices = devices;
         self
     }
+
+    /// Ends the load, which then fails, soon after `stop` is set.
+    #[must_use]
+    pub fn with_stop(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+}
+
+/// Called by llama.cpp as it reads a model's weights; the load ends when this returns false.
+unsafe extern "C-unwind" fn keep_loading(_progress: f32, stop: *mut c_void) -> bool {
+    // SAFETY: `Model::load` passes the flag, which it borrows for the whole load.
+    let stop = unsafe { &*stop.cast::<AtomicBool>() };
+    !stop.load(Ordering::Relaxed)
 }
 
 /// A loaded GGUF model.
@@ -89,6 +115,7 @@ impl Model {
             .and_then(|layers| i32::try_from(layers).ok())
             .unwrap_or(-1);
         raw_params.load_mtp = params.load_mtp;
+        raw_params.vocab_only = params.vocab_only;
         // llama.cpp reads the list up to its null entry while it loads, and keeps a copy.
         let mut devices: Vec<sys::ggml_backend_dev_t> =
             params.devices.iter().map(|device| device.0).collect();
@@ -111,9 +138,13 @@ impl Model {
             devices.push(std::ptr::null_mut());
             raw_params.devices = devices.as_mut_ptr();
         }
+        if let Some(stop) = &params.stop {
+            raw_params.progress_callback = Some(keep_loading);
+            raw_params.progress_callback_user_data = Arc::as_ptr(stop).cast_mut().cast();
+        }
         crate::log::clear_last_error();
-        // SAFETY: `c_path` is a NUL-terminated path and `devices` a null-terminated list, both
-        // of which outlive the call.
+        // SAFETY: `c_path` is a NUL-terminated path, `devices` a null-terminated list, and the
+        // callback's data the flag it reads, all of which outlive the call.
         let raw = unsafe { sys::llama_model_load_from_file(c_path.as_ptr(), raw_params) };
         let raw = NonNull::new(raw).with_context(|| LoadModelSnafu {
             path: display,
@@ -272,6 +303,24 @@ impl Vocab<'_> {
     pub fn is_eog(&self, token: Token) -> bool {
         // SAFETY: as above.
         unsafe { sys::llama_vocab_is_eog(self.raw, token.0) }
+    }
+
+    /// What kind of token `token` is, as a set of `llama_token_attr` flags.
+    pub(crate) fn attr(&self, token: Token) -> sys::llama_token_attr {
+        // SAFETY: the vocabulary lives as long as `'m`, and `token` is one of its tokens.
+        unsafe { sys::llama_vocab_get_attr(self.raw, token.0) }
+    }
+
+    /// The text the vocabulary holds for `token`, when it is UTF-8.
+    pub(crate) fn text(&self, token: Token) -> Option<String> {
+        // SAFETY: as above.
+        let text = unsafe { sys::llama_vocab_get_text(self.raw, token.0) };
+        if text.is_null() {
+            return None;
+        }
+        // SAFETY: llama.cpp returns a NUL-terminated string the vocabulary owns.
+        let text = unsafe { CStr::from_ptr(text) };
+        text.to_str().ok().map(str::to_string)
     }
 
     /// Splits `text` into tokens. `parse_special` reads control tokens such as

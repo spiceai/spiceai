@@ -307,6 +307,9 @@ impl FileBasedDeletionSink {
             .invalidate_retired_paths(retired_cache_paths)
             .await;
         self.remove_manifest_rows(&removed_files).await;
+        self.provider
+            .retire_position_deletes_of_removed_files(&removed_files)
+            .await;
         if let Some(error) = delete_error {
             return Err(error);
         }
@@ -498,6 +501,8 @@ impl DeletionSink for FileBasedDeletionSink {
             Some(self.write_lock.lock().await)
         };
         self.provider.ensure_publication_outcome_known()?;
+        // The delete runs until this drops (`crate::provider::hand_over`).
+        let _permit = self.provider.admit_write()?;
         // Materialize pending inline rows in THIS hold so retention sees the
         // same files the later listing scan will delete (#14217).
         self.provider

@@ -3,10 +3,19 @@ tests:
     - spicepod_path: test/spicepods/search/mteb/fiqa/full_text_search-cayenne[file].yaml
       runner_type: spiceai-dev-runners
       ready_wait: 1800
+    - spicepod_path: test/spicepods/search/mteb/fiqa/full_text_search-cayenne[file]-vnext.yaml
+      runner_type: spiceai-dev-runners
+      ready_wait: 1800
     - spicepod_path: test/spicepods/search/mteb/fiqa/hybrid[model2vec[potion-multilingual-128M]]-cayenne[file].yaml
       runner_type: spiceai-dev-runners
       ready_wait: 1800
+    - spicepod_path: test/spicepods/search/mteb/fiqa/hybrid[model2vec[potion-multilingual-128M]]-cayenne[file]-vnext.yaml
+      runner_type: spiceai-dev-runners
+      ready_wait: 1800
     - spicepod_path: test/spicepods/search/mteb/fiqa/model2vec[potion-multilingual-128M]-cayenne[file].yaml
+      runner_type: spiceai-dev-runners
+      ready_wait: 1800
+    - spicepod_path: test/spicepods/search/mteb/fiqa/model2vec[potion-multilingual-128M]-cayenne[file]-vnext.yaml
       runner_type: spiceai-dev-runners
       ready_wait: 1800
     - spicepod_path: test/spicepods/search/mteb/fiqa/model2vec[potion-multilingual-128M]-s3_vectors.yaml

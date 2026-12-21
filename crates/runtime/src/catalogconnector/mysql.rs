@@ -24,6 +24,7 @@ use crate::{
     Runtime,
     component::catalog::{Catalog, table_selector},
     dataconnector::parameters::ConnectorParams,
+    parameters::Parameters,
 };
 use async_trait::async_trait;
 use data_components::RefreshableCatalogProvider;
@@ -74,6 +75,10 @@ impl MySQLCatalog {
 impl CatalogConnector for MySQLCatalog {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn parameters(&self) -> Option<&Parameters> {
+        Some(&self.params.parameters)
     }
 
     async fn refreshable_catalog_provider(
@@ -188,12 +193,10 @@ impl MySQLCatalog {
 
         let user = secret_map
             .get("user")
-            .map(|s| s.expose_secret().to_string())
-            .unwrap_or_default();
+            .map_or_default(|s| s.expose_secret().to_string());
         let pass = secret_map
             .get("pass")
-            .map(|s| s.expose_secret().to_string())
-            .unwrap_or_default();
+            .map_or_default(|s| s.expose_secret().to_string());
         let host = secret_map.get("host").map_or_else(
             || "localhost".to_string(),
             |s| s.expose_secret().to_string(),
@@ -208,8 +211,7 @@ impl MySQLCatalog {
         })?;
         let db = secret_map
             .get("db")
-            .map(|s| s.expose_secret().to_string())
-            .unwrap_or_default();
+            .map_or_default(|s| s.expose_secret().to_string());
 
         let ssl_mode = secret_map.get("sslmode").map_or_else(
             || "required".to_string(),

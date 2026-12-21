@@ -50,6 +50,28 @@ impl AcceleratorEngineRegistry {
         }
     }
 
+    /// Hand every acceleration this instance writes for others on a shared
+    /// location back to them ([`DataAccelerator::release_writer_leases`]).
+    pub async fn release_writer_leases(&self) {
+        let engines: Vec<Arc<dyn DataAccelerator>> = self
+            .accelerator_engine_registry
+            .read()
+            .await
+            .values()
+            .cloned()
+            .collect();
+        futures::future::join_all(engines.iter().map(|engine| engine.release_writer_leases()))
+            .await;
+    }
+
+    /// Tell every engine that dataset `dataset` will not open in this process
+    /// ([`DataAccelerator::dataset_will_not_open`]).
+    pub async fn dataset_will_not_open(&self, dataset: &datafusion::common::TableReference) {
+        for engine in self.accelerator_engine_registry.read().await.values() {
+            engine.dataset_will_not_open(dataset);
+        }
+    }
+
     pub async fn register_accelerator_engine(
         &self,
         engine: Engine,

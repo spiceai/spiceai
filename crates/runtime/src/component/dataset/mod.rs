@@ -22,7 +22,7 @@ use std::sync::Arc;
 use crate::{Runtime, dataaccelerator::AccelerationSource};
 
 pub mod builder;
-pub(crate) mod snapshot_source;
+pub mod snapshot_source;
 
 #[cfg(test)]
 mod moved_tests;
@@ -186,6 +186,10 @@ impl AccelerationSource for Dataset {
         self.app()
     }
 
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>> {
+        self.runtime.state_location_check()
+    }
+
     fn secrets(&self) -> Arc<tokio::sync::RwLock<crate::secrets::Secrets>> {
         self.runtime.secrets()
     }
@@ -212,6 +216,17 @@ impl AccelerationSource for Dataset {
 
     fn on_schema_change(&self) -> Option<OnSchemaChange> {
         Some(self.on_schema_change)
+    }
+
+    fn definition(&self) -> runtime_acceleration::DefinitionFuture<'_> {
+        Box::pin(async move {
+            let connection = crate::dataconnector::parameters::source_identity(self).await?;
+            Ok(Some(runtime_acceleration::SourceDefinition {
+                from: self.from.clone(),
+                connection,
+                reads: Vec::new(),
+            }))
+        })
     }
 
     fn allows_write(&self) -> bool {

@@ -1,4 +1,6 @@
 name: cluster-executors
+duration: 98s
+tags: [long]
 description: >
   A scheduler with two executors answers queries over PostgreSQL, federated
   and accelerated into Cayenne, as PostgreSQL does; while one executor is
@@ -6,13 +8,34 @@ description: >
   a wrong one; the survivor alone then answers every query right, and so do
   both once the killed executor is back. (Losing an executor of a Cayenne
   acceleration answers empty: known-failing/cluster-operations/cluster-executor-loss-cayenne.yaml.)
+  User SQL cannot call `executor_table()`, which only the scheduler may send
+  to an executor. A scheduler with its state in an object store starts with
+  an unpartitioned Cayenne acceleration and a disabled one, is ready, and
+  reads the unpartitioned one from a single executor; an async query of it
+  fails, since async queries do not read unpartitioned accelerations.
 
 sources:
   src: { kind: postgres }
+  lake: { kind: rustfs }
 
 variants:
   federated: {}
   cayenne: { datasets: { '*': { acceleration: { enabled: true, engine: cayenne, mode: file, primary_key: id } } } }
+  # No primary key, so the runner gives the acceleration no `partition_by`.
+  cayenne-state:
+    datasets:
+      t: { acceleration: { enabled: true, engine: cayenne, mode: file } }
+    spicepod:
+      runtime:
+        state:
+          location: s3://${sources.lake.bucket}/state/
+          params:
+            s3_endpoint: ${sources.lake.endpoint}
+            s3_region: us-east-1
+            s3_auth: key
+            s3_key: ${sources.lake.key}
+            s3_secret: ${sources.lake.secret}
+            allow_http: 'true'
 
 spicepod:
   version: v1
@@ -21,6 +44,8 @@ spicepod:
   datasets:
     - { from: 'postgres:t', name: t, params: '${sources.src.params}' }
     - { from: 'postgres:u', name: u, params: '${sources.src.params}' }
+    # A disabled acceleration with no partitions must not stop the scheduler.
+    - { from: 'postgres:u', name: 'off', params: '${sources.src.params}', acceleration: { enabled: false, partition_by: [] } }
 
 defaults:
   cluster: { executors: 2 }
@@ -52,6 +77,33 @@ steps:
           - { name: label, choice: [red, blue, green] }
   - start: {}
   - corpus: corpus/cluster.sql
+
+  # User SQL is refused before any connection is made with the node's cluster identity.
+  - query: SELECT * FROM executor_table('https://127.0.0.1:9', 'spice.public.t')
+    expect-error: 'is not available: it is used only in the queries the cluster scheduler sends to executors'
+
+  # The unpartitioned acceleration: ready, read once from one executor (no union of
+  # executor scans), and refused by async queries.
+  - http: { method: GET, path: /v1/ready }
+    expect: { status: 200 }
+    only: cayenne-state
+  - query: SELECT count(*) AS n, sum(d) AS total FROM t
+    only: cayenne-state
+  - explain: SELECT count(*) AS n FROM t
+    omits: [UnionExec]
+    only: cayenne-state
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT count(*) AS n FROM t"}' }
+    expect: { status: 202 }
+    capture: { unpartitioned: /query_id }
+    only: cayenne-state
+  - http: { method: GET, path: '/v1/queries/${captured.unpartitioned}/status' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /status, equals: FAILED }
+        - { pointer: /error/error_code, equals: EXECUTION_FAILED }
+    eventually: 60s
+    only: cayenne-state
 
   - background:
       id: reader

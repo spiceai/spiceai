@@ -93,8 +93,7 @@ impl ElasticsearchFullTextConnector {
         let raw_params: std::collections::HashMap<String, String> = fts_store
             .params
             .as_ref()
-            .map(spicepod::param::Params::as_string_map)
-            .unwrap_or_default();
+            .map_or_default(spicepod::param::Params::as_string_map);
 
         let secret_sources =
             normalize_elasticsearch_prefix(secret_sources_from_templates(&raw_params));
@@ -219,6 +218,13 @@ impl DataConnector for ElasticsearchFullTextConnector {
         self.inner_connector.metadata_provider(dataset).await
     }
 
+    async fn object_store_scope(
+        &self,
+        dataset: &DatasetSpec,
+    ) -> DataConnectorResult<Option<data_connector_api::ObjectStoreScope>> {
+        self.inner_connector.object_store_scope(dataset).await
+    }
+
     async fn register_object_stores(
         &self,
         dataset: &DatasetSpec,
@@ -231,6 +237,10 @@ impl DataConnector for ElasticsearchFullTextConnector {
 
     fn initialization(&self) -> ComponentInitialization {
         self.inner_connector.initialization()
+    }
+
+    fn user_token_client_id(&self) -> Option<&str> {
+        self.inner_connector.user_token_client_id()
     }
 
     fn metrics_provider(&self) -> Option<Arc<dyn MetricsProvider>> {
@@ -328,6 +338,5 @@ fn on_zero_results(dataset: &DatasetSpec) -> ZeroResultsAction {
     dataset
         .acceleration
         .as_ref()
-        .map(|acceleration| acceleration.on_zero_results.clone())
-        .unwrap_or_default()
+        .map_or_default(|acceleration| acceleration.on_zero_results.clone())
 }

@@ -37,7 +37,8 @@ use spicepod::{
     param::Params,
 };
 
-use crate::acceleration::{count, has_vortex_file, row_count, trigger_refresh};
+use crate::acceleration::{count, row_count, trigger_refresh};
+use crate::utils::has_vortex_file;
 use crate::utils::{runtime_ready_check, test_request_context, wait_until_true};
 
 /// The accelerated table under test.

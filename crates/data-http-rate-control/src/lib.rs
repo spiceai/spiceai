@@ -28,12 +28,13 @@ limitations under the License.
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::num::{NonZeroU32, ParseFloatError};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, RwLock as StdRwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock as StdRwLock};
 use std::time::Duration;
 
 use data_components::rate_limit::{HttpRateLimiter, HttpRateLimiterMetrics};
 use data_connector_types::{ConnectorComponent, DataConnectorError, DataConnectorResult};
+use datafusion_common::TableReference;
 use governor::Quota;
 use object_store::ObjectStore;
 use opentelemetry::KeyValue;
@@ -45,7 +46,7 @@ use runtime_rate_control::{
     AdaptiveRateControlError, DEFAULT_ADAPTIVE_FAILURE_THRESHOLD, JitterConfig,
     LeasedBucketMetrics, RateController, RateControllerMetrics,
 };
-use runtime_state_location::StateFeature;
+use runtime_state_location::{StateFeature, StateLocationCheck, StateLocationRole};
 use tokio::sync::RwLock;
 use url::Url;
 
@@ -88,10 +89,12 @@ static GLOBAL_HTTP_RATE_CONTROL_REGISTRY: LazyLock<Arc<HttpRateControlRegistry>>
 pub struct HttpRateControlRegistry {
     rate_limiters: RwLock<HashMap<String, Arc<HttpRateLimiter>>>,
     rate_controllers: RwLock<HashMap<String, SharedRateControllerEntry>>,
+    next_generation: AtomicU64,
     metrics_by_origin: StdRwLock<HashMap<String, Arc<HttpRateControlMetrics>>>,
     metric_owners: StdRwLock<HashMap<String, String>>,
     persisted_governor_state: Option<HttpRateControlPersistedState>,
-    persistence_task_started: AtomicBool,
+    // The runtime sets this before connectors register their rate controllers.
+    persistence_check: OnceLock<Option<Arc<StateLocationCheck>>>,
 }
 
 impl std::fmt::Debug for HttpRateControlRegistry {
@@ -101,7 +104,7 @@ impl std::fmt::Debug for HttpRateControlRegistry {
             .field("persisted_governor_state", &self.persisted_governor_state)
             .field(
                 "persistence_task_started",
-                &self.persistence_task_started.load(Ordering::Relaxed),
+                &self.persistence_check.get().is_some(),
             )
             .finish_non_exhaustive()
     }
@@ -112,10 +115,11 @@ impl Default for HttpRateControlRegistry {
         Self {
             rate_limiters: RwLock::new(HashMap::new()),
             rate_controllers: RwLock::new(HashMap::new()),
+            next_generation: AtomicU64::new(0),
             metrics_by_origin: StdRwLock::new(HashMap::new()),
             metric_owners: StdRwLock::new(HashMap::new()),
             persisted_governor_state: None,
-            persistence_task_started: AtomicBool::new(false),
+            persistence_check: OnceLock::new(),
         }
     }
 }
@@ -447,14 +451,93 @@ pub struct SharedRateController {
 #[derive(Clone, Debug)]
 struct SharedRateControllerEntry {
     shared: SharedRateController,
-    pending_registrations: usize,
-    active_registrations: usize,
+    /// Distinguishes this entry from one that later replaces it, so a
+    /// rollback only withdraws a registration from the entry it was made on.
+    generation: u64,
+    /// How many registrations each component holds on this origin, by
+    /// [`registration_key`].
+    registrations: HashMap<String, usize>,
+}
+
+/// What registering a component on an origin leads to.
+enum Registration {
+    /// The component shares the origin's existing controller.
+    Joined {
+        shared: SharedRateController,
+        generation: u64,
+    },
+    /// No component holds the origin, so the caller builds its controller.
+    Build,
+    /// Only this component holds the origin, with other settings, so the
+    /// caller builds a controller that replaces them once the component loads.
+    Replace,
+    /// Another component holds the origin with these differing settings.
+    Conflict(Vec<SettingConflict>),
+}
+
+/// Registers `component` on the origin `key` when it can share the origin's
+/// existing controller. With `may_replace`, a component that alone holds the
+/// origin may replace its own settings.
+fn register_component(
+    rate_controllers: &mut HashMap<String, SharedRateControllerEntry>,
+    key: &str,
+    component: &str,
+    config: &HttpRateControlConfig,
+    cluster_window: Option<Duration>,
+    may_replace: bool,
+) -> Registration {
+    let Some(existing) = rate_controllers.get_mut(key) else {
+        return Registration::Build;
+    };
+    let conflicts = existing
+        .shared
+        .config
+        .conflicts_with(config, cluster_window);
+    if conflicts.is_empty() {
+        *existing
+            .registrations
+            .entry(component.to_string())
+            .or_default() += 1;
+        return Registration::Joined {
+            shared: existing.shared.clone(),
+            generation: existing.generation,
+        };
+    }
+    if may_replace
+        && existing
+            .registrations
+            .keys()
+            .all(|registered| registered == component)
+    {
+        return Registration::Replace;
+    }
+    Registration::Conflict(conflicts)
+}
+
+/// Identifies a component in an origin's registrations. Dataset names are
+/// quoted, so `a.b` and `"a.b"` stay two components.
+fn registration_key(connector_component: &ConnectorComponent) -> String {
+    match connector_component {
+        ConnectorComponent::Catalog(catalog) => format!("catalog {}", catalog.name),
+        ConnectorComponent::Dataset(dataset) => dataset_registration_key(&dataset.name),
+    }
+}
+
+fn dataset_registration_key(name: &TableReference) -> String {
+    format!("dataset {}", name.to_quoted_string())
 }
 
 #[derive(Debug)]
 pub struct SharedRateControllerReservation {
     registry: Arc<HttpRateControlRegistry>,
     key: String,
+    component: String,
+    connector_component: ConnectorComponent,
+    dataconnector: &'static str,
+    /// The entry this reservation created or joined, or `None` when it
+    /// replaces the component's own settings, which it installs only on
+    /// [`Self::commit`].
+    generation: Option<u64>,
     shared: SharedRateController,
 }
 
@@ -464,17 +547,82 @@ impl SharedRateControllerReservation {
         &self.shared
     }
 
-    pub async fn commit(self) -> SharedRateController {
-        self.registry
-            .commit_rate_controller_reservation(&self.key)
-            .await;
-        self.shared
+    /// Keeps the registration once the component has loaded. A reservation
+    /// that replaces the component's own settings installs them only now, so
+    /// no other component sees settings whose component failed to load.
+    ///
+    /// # Errors
+    /// Returns an invalid-configuration error when another component has
+    /// registered on the origin with different settings since the reservation.
+    pub async fn commit(self) -> DataConnectorResult<SharedRateController> {
+        if self.generation.is_some() {
+            return Ok(self.shared);
+        }
+        let cluster_window = self
+            .registry
+            .writer_persistence()
+            .await
+            .map(|state| state.refresh_interval);
+        let mut rate_controllers = self.registry.rate_controllers.write().await;
+        if let Some(existing) = rate_controllers.get_mut(&self.key)
+            && existing
+                .registrations
+                .keys()
+                .any(|registered| *registered != self.component)
+        {
+            let conflicts = existing
+                .shared
+                .config
+                .conflicts_with(&self.shared.config, cluster_window);
+            if !conflicts.is_empty() {
+                return conflicting_config_error(
+                    &self.connector_component,
+                    self.dataconnector,
+                    &self.key,
+                    &conflicts,
+                );
+            }
+            // Another component registered these same settings meanwhile. This
+            // component's provider keeps the controller it was built with.
+            *existing.registrations.entry(self.component).or_default() += 1;
+            return Ok(self.shared);
+        }
+        let generation = self
+            .registry
+            .next_generation
+            .fetch_add(1, Ordering::Relaxed);
+        rate_controllers.insert(
+            self.key,
+            SharedRateControllerEntry {
+                shared: self.shared.clone(),
+                generation,
+                registrations: HashMap::from([(self.component, 1)]),
+            },
+        );
+        Ok(self.shared)
     }
 
+    /// Withdraws the registration of a component that failed to load.
     pub async fn rollback(self) {
-        self.registry
-            .rollback_rate_controller_reservation(&self.key)
-            .await;
+        let Some(generation) = self.generation else {
+            return;
+        };
+        let mut rate_controllers = self.registry.rate_controllers.write().await;
+        let Some(current) = rate_controllers.get_mut(&self.key) else {
+            return;
+        };
+        if current.generation != generation {
+            return;
+        }
+        if let Some(count) = current.registrations.get_mut(&self.component) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                current.registrations.remove(&self.component);
+            }
+        }
+        if current.registrations.is_empty() {
+            rate_controllers.remove(&self.key);
+        }
     }
 }
 
@@ -538,24 +686,19 @@ impl HttpRateControlMetrics {
 
     pub fn set_config(&self, config: &HttpRateControlConfig) {
         self.max_concurrent_requests.store(
-            config
-                .max_concurrent_requests
-                .map(usize_to_u64)
-                .unwrap_or_default(),
+            config.max_concurrent_requests.map_or_default(usize_to_u64),
             Ordering::Relaxed,
         );
         self.requests_per_second_limit.store(
             config
                 .requests_per_second
-                .map(|limit| u64::from(limit.get()))
-                .unwrap_or_default(),
+                .map_or_default(|limit| u64::from(limit.get())),
             Ordering::Relaxed,
         );
         self.requests_per_minute_limit.store(
             config
                 .requests_per_minute
-                .map(|limit| u64::from(limit.get()))
-                .unwrap_or_default(),
+                .map_or_default(|limit| u64::from(limit.get())),
             Ordering::Relaxed,
         );
         self.rate_control_jitter_min_ms
@@ -641,7 +784,7 @@ impl HttpRateControlMetrics {
         self.rate_controller
             .read()
             .ok()
-            .map(|controller| {
+            .map_or_default(|controller| {
                 controller.as_ref().map_or_else(Vec::new, |controller| {
                     controller
                         .leased_bucket_metrics()
@@ -650,7 +793,6 @@ impl HttpRateControlMetrics {
                         .collect()
                 })
             })
-            .unwrap_or_default()
     }
 
     fn rate_controller_metric(
@@ -1202,20 +1344,21 @@ impl HttpRateControlRegistry {
         }
     }
 
-    /// The cluster rate-control lease window (`refresh_interval`), or `None`
-    /// when rate control is local to this instance.
-    fn cluster_window(&self) -> Option<Duration> {
-        self.persisted_governor_state
-            .as_ref()
-            .map(|persisted_state| persisted_state.refresh_interval)
+    async fn writer_persistence(&self) -> Option<&HttpRateControlPersistedState> {
+        if let Some(Some(check)) = self.persistence_check.get()
+            && !matches!(check.wait_for_role().await, Ok(StateLocationRole::Writer))
+        {
+            return None;
+        }
+        self.persisted_governor_state.as_ref()
     }
 
-    pub fn start_persistence_task(self: &Arc<Self>) {
+    pub fn start_persistence_task(self: &Arc<Self>, check: Option<Arc<StateLocationCheck>>) {
         let Some(persisted_state) = &self.persisted_governor_state else {
             return;
         };
 
-        if self.persistence_task_started.swap(true, Ordering::AcqRel) {
+        if self.persistence_check.set(check.clone()).is_err() {
             return;
         }
 
@@ -1228,7 +1371,13 @@ impl HttpRateControlRegistry {
         // when nothing has changed (no OCC write).
         let tick_interval = (refresh_interval / 4).max(std::time::Duration::from_millis(100));
         let persistence_task = tokio::spawn(async move {
+            if let Some(check) = check
+                && !matches!(check.wait_for_role().await, Ok(StateLocationRole::Writer))
+            {
+                return;
+            }
             if let Some(registry) = weak_registry.upgrade() {
+                registry.start_cleanup_task();
                 registry.refresh_and_persist_governor_states().await;
             }
 
@@ -1245,7 +1394,12 @@ impl HttpRateControlRegistry {
             }
         });
         drop(persistence_task);
+    }
 
+    fn start_cleanup_task(self: &Arc<Self>) {
+        let Some(persisted_state) = &self.persisted_governor_state else {
+            return;
+        };
         let store = Arc::clone(&persisted_state.store);
         let prefix = persisted_state.base_prefix.clone();
         let weak_registry = Arc::downgrade(self);
@@ -1373,14 +1527,42 @@ impl HttpRateControlRegistry {
             .is_some_and(|existing_owner| existing_owner == owner)
     }
 
+    /// Withdraws a removed dataset's registration on its origin, so another
+    /// component may register other settings there. With cluster rate control
+    /// the origin keeps its settings until a restart, because the leases
+    /// granted to this instance belong to the controller that holds them.
+    pub async fn release_dataset(&self, dataset: &TableReference) {
+        // With no registrations there is nothing to release, so removing a
+        // dataset during startup does not wait for an unreachable store.
+        if self.rate_controllers.read().await.is_empty() {
+            return;
+        }
+        if self.writer_persistence().await.is_some() {
+            return;
+        }
+        let component = dataset_registration_key(dataset);
+        self.rate_controllers.write().await.retain(|_, entry| {
+            entry.registrations.remove(&component);
+            !entry.registrations.is_empty()
+        });
+    }
+
     /// Reserve the controller shared by every component targeting this origin,
-    /// creating it if this is the first. The reservation must be committed or
-    /// rolled back so an abandoned registration does not pin the origin's config.
+    /// creating it if this is the first. Commit the reservation once the
+    /// component has loaded, or roll it back when it fails, so it does not pin
+    /// the origin's config.
+    ///
+    /// A component that alone holds the origin may reserve it again with other
+    /// settings, as a reload does. The reservation then carries a controller
+    /// built from the new settings, and its commit installs them in place of
+    /// the component's own. With cluster rate control the settings stay until
+    /// a restart, because the leases already granted to this instance belong
+    /// to the controller that holds them.
     ///
     /// # Errors
-    /// Returns an invalid-configuration error when the origin already has a
-    /// controller built from different rate-control settings — one origin gets
-    /// one config, so the conflicting component names the values to reconcile.
+    /// Returns an invalid-configuration error when another component holds the
+    /// origin with different rate-control settings — one origin gets one
+    /// config, so the conflicting component names the values to reconcile.
     pub async fn reserve_shared_rate_controller_for_component(
         self: Arc<Self>,
         base_url: &Url,
@@ -1390,15 +1572,20 @@ impl HttpRateControlRegistry {
         dataconnector: &'static str,
     ) -> DataConnectorResult<SharedRateControllerReservation> {
         let key = rate_control_key(base_url);
-        let cluster_window = self.cluster_window();
+        let component = registration_key(connector_component);
+        let persisted_state = self.writer_persistence().await;
+        let cluster_window = persisted_state.map(|state| state.refresh_interval);
         let mut rate_controllers = self.rate_controllers.write().await;
-
-        if let Some(existing) = rate_controllers.get_mut(&key) {
-            let conflicts = existing
-                .shared
-                .config
-                .conflicts_with(config, cluster_window);
-            if !conflicts.is_empty() {
+        let (shared, generation) = match register_component(
+            &mut rate_controllers,
+            &key,
+            &component,
+            config,
+            cluster_window,
+            persisted_state.is_none(),
+        ) {
+            Registration::Joined { shared, generation } => (shared, Some(generation)),
+            Registration::Conflict(conflicts) => {
                 return conflicting_config_error(
                     connector_component,
                     dataconnector,
@@ -1406,55 +1593,36 @@ impl HttpRateControlRegistry {
                     &conflicts,
                 );
             }
-            existing.pending_registrations = existing.pending_registrations.saturating_add(1);
-            let shared = existing.shared.clone();
-            drop(rate_controllers);
-            return Ok(SharedRateControllerReservation {
-                registry: self,
-                key,
-                shared,
-            });
-        }
-
-        let shared = build_shared_rate_controller(
-            &key,
-            spicepod_name,
-            config,
-            self.persisted_governor_state.as_ref(),
-        );
-        rate_controllers.insert(
-            key.clone(),
-            SharedRateControllerEntry {
-                shared: shared.clone(),
-                pending_registrations: 1,
-                active_registrations: 0,
-            },
-        );
-
+            Registration::Build => {
+                let shared =
+                    build_shared_rate_controller(&key, spicepod_name, config, persisted_state);
+                let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                rate_controllers.insert(
+                    key.clone(),
+                    SharedRateControllerEntry {
+                        shared: shared.clone(),
+                        generation,
+                        registrations: HashMap::from([(component.clone(), 1)]),
+                    },
+                );
+                (shared, Some(generation))
+            }
+            Registration::Replace => {
+                let shared =
+                    build_shared_rate_controller(&key, spicepod_name, config, persisted_state);
+                (shared, None)
+            }
+        };
         drop(rate_controllers);
         Ok(SharedRateControllerReservation {
             registry: self,
             key,
+            component,
+            connector_component: connector_component.clone(),
+            dataconnector,
+            generation,
             shared,
         })
-    }
-
-    async fn commit_rate_controller_reservation(&self, key: &str) {
-        let mut rate_controllers = self.rate_controllers.write().await;
-        if let Some(existing) = rate_controllers.get_mut(key) {
-            existing.pending_registrations = existing.pending_registrations.saturating_sub(1);
-            existing.active_registrations = existing.active_registrations.saturating_add(1);
-        }
-    }
-
-    async fn rollback_rate_controller_reservation(&self, key: &str) {
-        let mut rate_controllers = self.rate_controllers.write().await;
-        if let Some(existing) = rate_controllers.get_mut(key) {
-            existing.pending_registrations = existing.pending_registrations.saturating_sub(1);
-            if existing.pending_registrations == 0 && existing.active_registrations == 0 {
-                rate_controllers.remove(key);
-            }
-        }
     }
 
     /// The controller shared by every component targeting this origin, built on
@@ -1474,49 +1642,36 @@ impl HttpRateControlRegistry {
         dataconnector: &'static str,
     ) -> DataConnectorResult<SharedRateController> {
         let key = rate_control_key(base_url);
-        let cluster_window = self.cluster_window();
-        let rate_controllers = self.rate_controllers.read().await;
-        if let Some(existing) = rate_controllers.get(&key) {
-            return resolve_existing_controller(
-                &existing.shared,
-                config,
-                cluster_window,
-                connector_component,
-                dataconnector,
-                &key,
-            );
-        }
-
-        drop(rate_controllers);
+        let component = registration_key(connector_component);
+        let persisted_state = self.writer_persistence().await;
+        let cluster_window = persisted_state.map(|state| state.refresh_interval);
         let mut rate_controllers = self.rate_controllers.write().await;
-        if let Some(existing) = rate_controllers.get(&key) {
-            return resolve_existing_controller(
-                &existing.shared,
-                config,
-                cluster_window,
-                connector_component,
-                dataconnector,
-                &key,
-            );
-        }
-
-        let shared = build_shared_rate_controller(
+        match register_component(
+            &mut rate_controllers,
             &key,
-            spicepod_name,
+            &component,
             config,
-            self.persisted_governor_state.as_ref(),
-        );
-        rate_controllers.insert(
-            key.clone(),
-            SharedRateControllerEntry {
-                shared: shared.clone(),
-                pending_registrations: 0,
-                active_registrations: 1,
-            },
-        );
-
-        drop(rate_controllers);
-        Ok(shared)
+            cluster_window,
+            false,
+        ) {
+            Registration::Joined { shared, .. } => Ok(shared),
+            Registration::Conflict(conflicts) => {
+                conflicting_config_error(connector_component, dataconnector, &key, &conflicts)
+            }
+            Registration::Build | Registration::Replace => {
+                let shared =
+                    build_shared_rate_controller(&key, spicepod_name, config, persisted_state);
+                rate_controllers.insert(
+                    key,
+                    SharedRateControllerEntry {
+                        shared: shared.clone(),
+                        generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
+                        registrations: HashMap::from([(component, 1)]),
+                    },
+                );
+                Ok(shared)
+            }
+        }
     }
 }
 
@@ -1621,22 +1776,6 @@ fn warn_about_inert_cluster_settings(
     tracing::warn!(
         "Cluster rate control is set for origin '{origin}', but no request-rate limit is set. Cluster rate control at `runtime.state.location` applies to `requests_per_second_limit` and `requests_per_minute_limit` only. `max_concurrent_requests` stays local to each instance. See: https://spiceai.org/docs/reference/spicepod/runtime#runtimesource_rate_control"
     );
-}
-
-fn resolve_existing_controller(
-    existing: &SharedRateController,
-    config: &HttpRateControlConfig,
-    cluster_window: Option<Duration>,
-    connector_component: &ConnectorComponent,
-    dataconnector: &'static str,
-    key: &str,
-) -> DataConnectorResult<SharedRateController> {
-    let conflicts = existing.config.conflicts_with(config, cluster_window);
-    if conflicts.is_empty() {
-        return Ok(existing.clone());
-    }
-
-    conflicting_config_error(connector_component, dataconnector, key, &conflicts)
 }
 
 fn parse_optional_nonzero_u32_param<S: BuildHasher>(
@@ -2201,6 +2340,123 @@ mod tests {
                 .all(|holder| holder.starts_with(&identity_prefix)),
             "every lease is named by the instance identity: {holders:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistence_task_respects_the_state_location_role() {
+        use object_store_sim::{Op, fault::FaultStore};
+        use runtime_component::{access::AccessMode, catalog::CatalogSpec};
+        use tracing_subscriber::{Layer, layer::SubscriberExt};
+
+        struct Warnings(Arc<AtomicU64>);
+
+        impl<S: tracing::Subscriber> Layer<S> for Warnings {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _context: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let warnings = Arc::new(AtomicU64::new(0));
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(Warnings(Arc::clone(&warnings))),
+        );
+        let component = ConnectorComponent::Catalog(Arc::new(CatalogSpec {
+            provider: "https".to_string(),
+            catalog_id: None,
+            from: "https://api.example.com/data".to_string(),
+            name: "test".to_string(),
+            access: AccessMode::Read,
+            orig_include: Vec::new(),
+            include: None,
+            orig_exclude: Vec::new(),
+            exclude: None,
+            params: HashMap::new(),
+            dataset_params: HashMap::new(),
+            acceleration: None,
+        }));
+        let url = Url::parse("https://api.example.com/data").expect("origin URL");
+        let refresh = Duration::from_secs(60);
+        for outcome in [
+            Ok(StateLocationRole::ReadReplica {
+                recorded_address: Arc::from("s3://writer/state"),
+            }),
+            Err("state location refused"),
+            Ok(StateLocationRole::Writer),
+        ] {
+            let writer = matches!(outcome, Ok(StateLocationRole::Writer));
+            let check = StateLocationCheck::new("s3://state/test");
+            let requests = Arc::new(FaultStore::new(Arc::new(
+                object_store::memory::InMemory::new(),
+            )));
+            let registry = Arc::new(HttpRateControlRegistry::with_persisted_governor_state(
+                check.guard(
+                    StateFeature::RateControl,
+                    Arc::clone(&requests) as Arc<dyn ObjectStore>,
+                ),
+                "",
+                refresh,
+            ));
+            registry.start_persistence_task(Some(Arc::clone(&check)));
+            check.retrying(runtime_state_location::CheckError::unfinished(
+                "store offline",
+            ));
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                registry.release_dataset(&TableReference::bare("never_loaded")),
+            )
+            .await
+            .expect("removing a dataset with no registrations must not wait for a role");
+            match outcome {
+                Ok(role) => check.pass(role),
+                Err(reason) => check.refuse(reason),
+            }
+            // Let the initial refresh run before adding the controller, so a
+            // writer must persist its state on a tick.
+            tokio::task::yield_now().await;
+            let shared = Arc::clone(&registry)
+                .reserve_shared_rate_controller_for_component(
+                    &url,
+                    &rps_config(10),
+                    "test",
+                    &component,
+                    "https",
+                )
+                .await
+                .expect("reserve rate controller")
+                .commit()
+                .await
+                .expect("register rate controller");
+            for _ in 0..4 {
+                tokio::time::advance(refresh / 4).await;
+                tokio::task::yield_now().await;
+            }
+            let log = requests.log();
+            assert_eq!(
+                log.iter()
+                    .filter(|request| request.op == Op::Create)
+                    .count(),
+                usize::from(writer),
+                "{log:?}",
+            );
+            if !writer {
+                assert_eq!(log.len(), 0, "{log:?}");
+            }
+            assert_eq!(warnings.load(Ordering::Relaxed), 0);
+            let controller = shared.controller.expect("registered rate controller");
+            drop(
+                tokio::time::timeout(Duration::from_secs(1), controller.acquire())
+                    .await
+                    .expect("rate control still admits requests")
+                    .expect("permit"),
+            );
+            assert_eq!(controller.metrics().permits_acquired_total(), 1);
+        }
     }
 
     /// A persisted controller adapts through its leased cluster buckets: once a

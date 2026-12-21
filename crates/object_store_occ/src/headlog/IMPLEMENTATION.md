@@ -1,9 +1,10 @@
-# Head log prototype implementation
+# Head log implementation
 
-This is an internal prototype, separate from `wal/` and `WalStateStore`.
-It is not wired into Cayenne. Its integration tests exercise real memory and
-fsync-enabled local object stores, and optionally S3, rather than a Spicepod:
-there is currently no engine entry point through which a Spicepod can invoke it.
+This is an internal library, separate from `wal/` and `WalStateStore`.
+Cayenne's object-native metastore (`runtime.params.cayenne_vnext`,
+`crates/cayenne/src/metastore/object_native/`) uses it for every dataset log.
+Its own integration tests exercise real memory and fsync-enabled local object
+stores, and optionally S3.
 
 ## Delivered scope
 
@@ -16,11 +17,15 @@ there is currently no engine entry point through which a Spicepod can invoke it.
 - Caller checkpoints, evidence retention, floor publication on the next commit.
 - Conditional-write enforcement probes for creation and writer construction.
 
-**Not implemented:** GC, pins, removal tracking, retirement interlocks,
-predecessor sweeping, reference admission, reference reachability reconstruction,
-or deletion of old batches/checkpoints. No immutable history is deleted. Callers
-are responsible for interpreting opaque actions, applying guards, and checking
-referenced data/page objects. This prototype alone does not implement those
+- Deletion of batches, spilled payloads and checkpoints below the floor
+  (`Collector`, `collect.rs`): each floor is stamped with the store time of a
+  head with a higher commit than the one it was first seen in, and its objects
+  go a retention later.
+
+**Not implemented:** pins, reference admission, or reachability of the
+objects callers' payloads reference; those are the caller's to collect.
+Callers are responsible for interpreting opaque actions, applying guards, and
+checking referenced data/page objects. The head log does not implement those
 Cayenne state-machine responsibilities.
 
 ## Public API
@@ -51,7 +56,11 @@ All operations that access storage are async.
 - `Writer::publish_checkpoint(at, root) -> Result<()>` stages a boundary-aligned
   root. Only the next accepted record publishes its floor.
 - `Reader::open(store, prefix) -> Result<(Reader, Opened)>`, `poll() -> Result<Poll>`,
-  and `state() -> &HeadState`.
+  and `state() -> &HeadState`. An open that finds a listed object collected
+  under a newer floor starts over from the newer head.
+- `Collector::new(store, prefix, retention)` and `collect() -> Result<Option<Collected>>`:
+  one head GET; when a floor is due, a LIST of `wal/`, `records/` and
+  `checkpoints/` and a bulk delete below it.
 - Public data types: `HeadLogConfig`, prost `Head`, `WindowRecord`, `Record`, `Group`,
   serde `PreparedAttempt` with `attempt_id()` accessor, `Outcome`, `HeadState`,
   `ObjectRef`, `RecordWithCommit`, `Opened`, `Poll`, `Error`, and `Result<T>`.
@@ -92,9 +101,9 @@ advance the reader: the caller must cold-open again. Errors never imply rejectio
    recovery. Registering a recovered receipt as pending must happen before I/O,
    including reads that can fail.
 10. Each checkpoint root is a prost envelope containing caller bytes, its
-    incarnation/commit, and retained attempt ids. All accepted ids covered by
-    earlier checkpoints are retained without a horizon in this prototype. A
-    missing id below the floor yields Unresolved. Checkpoint 0 is not published.
+    incarnation/commit, and retained attempt ids with the store time each was
+    first seen. Ids older than the attempt horizon (`DEFAULT_ATTEMPT_HORIZON`,
+    one hour) are dropped. A missing id below the floor yields Unresolved. Checkpoint 0 is not published.
 11. The first batch starts at floor+1, subsequent starts follow the prior end;
     readers validate dense coverage and batch lengths. All listed reads for cold
     open run concurrently with checkpoint loading. Poll fetches only ranges it
@@ -105,10 +114,12 @@ advance the reader: the caller must cold-open again. Errors never imply rejectio
 13. Batch indices contain ends, as specified by both head schemas. No batch digest
     field is invented. ObjectRef includes the caller upload's BLAKE3 digest;
     callers must encode and verify their opaque payload references themselves.
-14. GC and pin behavior have not been approximated. Opaque payloads and the
-    requested refs/removal API do not by themselves specify a restartable state
-    projection for reachability at every protected commit. That contract needs
-    an explicit caller/state-machine interface before safe predecessor deletion.
+14. Only the log's own objects are collected. Opaque payloads do not say
+    which caller objects they reference, so reachability of those needs an
+    explicit caller/state-machine interface.
+15. A spilled payload is named `records/<commit>-<attempt id>`, not by its
+    digest, so no two records share an object and the collector can tell from
+    the name whether it is below a floor. Its digest still verifies the read.
 
 ## Design issue exercised by the tests
 
@@ -120,7 +131,7 @@ third. There is no published successor to finalize the two-record batch and no
 checkpoint boundary. Preparation reports a structured error rather than exceeding
 H or sealing from the unpublished proposal. Choose headroom for the metadata and
 checkpoint before the index consumes it. A complete budgeting contract should
-reserve this overhead explicitly; this prototype does not silently reinterpret H
+reserve this overhead explicitly; the head log does not silently reinterpret H
 as a window-only budget. The test output records the actual encoded sizes.
 
 ## Validation

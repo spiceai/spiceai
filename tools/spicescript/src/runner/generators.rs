@@ -77,8 +77,8 @@ pub(super) async fn random_queries(
         );
         let key = columns
             .iter()
-            .any(|c| c.name == "id")
-            .then(|| "id".to_string());
+            .find(|c| c.name.eq_ignore_ascii_case("id"))
+            .map(|c| c.name.clone());
         tables.push(Table {
             name: name.clone(),
             columns,

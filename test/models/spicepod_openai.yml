@@ -3,7 +3,7 @@ kind: Spicepod
 name: ai-test-spicepod
 
 datasets:
-  - from: s3://spiceai-demo-datasets/taxi_trips/2024/
+  - from: s3://spice-datasets-gjezag77s0hu/taxi_trips_2024_partitioned/
     name: taxi_trips
     description: taxi trips in s3
     params:
@@ -33,7 +33,7 @@ datasets:
           overlap_size: 128
           trim_whitespace: false
 
-  - from: s3://spiceai-public-datasets/tpcds/catalog_page/
+  - from: s3://spice-datasets-gjezag77s0hu/tpcds/catalog_page/
     name: catalog_page
     description: Represents an e-commerce platform's catalog page metadata
     params:

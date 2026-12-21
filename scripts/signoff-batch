@@ -49,7 +49,10 @@ REMOTE = os.environ.get("SIGNOFF_REMOTE", "origin")
 TRUNK = os.environ.get("SIGNOFF_BRANCH", "trunk")
 BATCH_BRANCH = "signoff-batch"
 # GitHub caps a status description at 140 characters, and scripts/signoff puts
-# "Signed off by <login> — " (up to 63) in front of the note.
+# "Signed off by <login> (checks not run, base <base>) — " in front of the note:
+# 41 characters besides the login and the base. A note this long fits whole
+# while the login and the base come to 24 characters together; scripts/signoff
+# cuts a longer one at a word, and keeps the base whole.
 NOTE_MAX_CHARS = 75
 
 

@@ -81,7 +81,7 @@ fn xai(model_id: &str) -> Result<Xai, anyhow::Error> {
     let Ok(api_key) = std::env::var("SPICE_XAI_API_KEY") else {
         return Err(anyhow::anyhow!("SPICE_XAI_API_KEY not set"));
     };
-    Ok(Xai::new(Some(model_id), api_key.as_str()))
+    Ok(Xai::new(Some(model_id), api_key.as_str())?)
 }
 
 pub(crate) fn create_xai(model_id: &str) -> Result<Arc<dyn Chat>, anyhow::Error> {
@@ -111,13 +111,13 @@ async fn openai_token() -> Result<Arc<dyn TokenProvider>, anyhow::Error> {
     let audience =
         env_nonempty("OPENAI_WIF_AUDIENCE").unwrap_or_else(|| "https://api.openai.com".to_string());
     let source = SubjectTokenSource::github_actions_from_env(audience)?;
-    let provider = WorkloadIdentityTokenProvider::try_new(
+    let provider = WorkloadIdentityTokenProvider::shared(
         "test model (openai)",
         source,
         Exchange::openai(provider_id, service_account),
     )
     .await?;
-    Ok(Arc::new(provider))
+    Ok(provider)
 }
 
 async fn openai(model_id: &str) -> Result<Openai<llms::config::HostedModelConfig>, anyhow::Error> {
@@ -149,7 +149,7 @@ pub(crate) async fn create_anthropic(
 ) -> Result<Arc<dyn Chat>, anyhow::Error> {
     let auth = if let Some(rule_id) = env_nonempty("ANTHROPIC_FEDERATION_RULE_ID") {
         let source = SubjectTokenSource::github_actions_from_env(ANTHROPIC_AUDIENCE)?;
-        let provider = WorkloadIdentityTokenProvider::try_new(
+        let provider = WorkloadIdentityTokenProvider::shared(
             "test model (anthropic)",
             source,
             Exchange::anthropic(
@@ -162,7 +162,7 @@ pub(crate) async fn create_anthropic(
             ),
         )
         .await?;
-        GenericAuthMechanism::from_bearer_token_provider(Arc::new(provider))
+        GenericAuthMechanism::from_bearer_token_provider(provider)
     } else if let Some(api_key) = env_nonempty("SPICE_ANTHROPIC_API_KEY") {
         GenericAuthMechanism::from_api_key(api_key)
     } else if let Some(auth_token) = env_nonempty("SPICE_ANTHROPIC_AUTH_TOKEN") {
@@ -225,7 +225,7 @@ pub(crate) async fn create_azure() -> Result<Arc<dyn Chat>, anyhow::Error> {
         Some(&deployment),
         None,
         Some(&api_key),
-    )))
+    )?))
 }
 
 pub(crate) async fn create_hf(model_id: &str) -> Result<Arc<dyn Chat>, ChatError> {

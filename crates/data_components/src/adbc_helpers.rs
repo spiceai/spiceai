@@ -24,13 +24,14 @@ use adbc_core::options::OptionDatabase;
 use arrow::array::{Array, ArrayRef, LargeStringArray, StringArray};
 use datafusion::common::TableReference;
 use datafusion::datasource::TableProvider;
-use datafusion::sql::unparser::dialect::{BigQueryDialect, Dialect};
+use datafusion::sql::unparser::dialect::{BigQueryDialect, DefaultDialect, Dialect};
 use datafusion_table_providers::sql::db_connection_pool::DbConnectionPool;
 use datafusion_table_providers::sql::db_connection_pool::adbcpool::ADBCPool;
 use datafusion_table_providers::sql::db_connection_pool::dbconnection::query_arrow;
 use futures::TryStreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
+use util::sql_string_literal::{BackslashEscapedStrings, QuoteEscape};
 
 use crate::{FieldMetadata, metadata_enriched_table_provider};
 
@@ -316,10 +317,6 @@ pub fn driver_entrypoint(driver_name: &str) -> Option<&'static [u8]> {
 /// message unreadable. Explicit passwords are always collected.
 const MIN_HEURISTIC_SECRET_LEN: usize = 4;
 
-/// Secrets shorter than this are only replaced where they stand alone (not
-/// inside a longer word), so a short password does not mangle the message.
-const MIN_UNBOUNDED_SECRET_LEN: usize = 4;
-
 /// Query-string and `driver_options` keys (after any `adbc.` style prefix)
 /// that name a credential outright, so their values are collected at any
 /// length. Keys that only contain `key` or `auth` keep the length cutoff.
@@ -440,30 +437,7 @@ pub fn connection_secrets(
 /// longer alphanumeric word.
 #[must_use]
 pub fn scrub_connection_secrets(message: &str, secrets: &[String]) -> String {
-    secrets.iter().fold(message.to_string(), |message, secret| {
-        if secret.len() >= MIN_UNBOUNDED_SECRET_LEN {
-            return message.replace(secret.as_str(), "***");
-        }
-        let is_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-        let mut out = String::with_capacity(message.len());
-        let mut last = 0;
-        for (start, _) in message.match_indices(secret.as_str()) {
-            if start < last {
-                continue;
-            }
-            let end = start + secret.len();
-            if is_word(message[..start].chars().next_back())
-                || is_word(message[end..].chars().next())
-            {
-                continue;
-            }
-            out.push_str(&message[last..start]);
-            out.push_str("***");
-            last = end;
-        }
-        out.push_str(&message[last..]);
-        out
-    })
+    redact::scrub_secret_values(message, secrets)
 }
 
 /// Builds the list of ADBC database options from connector parameters.
@@ -513,10 +487,12 @@ pub fn build_db_options(
     opts
 }
 
-/// Returns the SQL dialect for a given ADBC driver name, if a non-default one is
-/// needed.
+/// Returns the SQL dialect for a given ADBC driver name, in any letter case, if
+/// a non-default one is needed.
 ///
-/// These are the stock `DataFusion` dialects, which rewrite no Spice function.
+/// These are the stock `DataFusion` dialects, which rewrite no Spice function,
+/// with string literals written as the engine reads them: `BigQuery` and
+/// Snowflake read `\` as an escape character inside a string literal.
 ///
 /// The catalog connector uses these for drivers other than `DuckDB`. Its
 /// `DuckDB` dialect and function-support policy must stay paired in the runtime.
@@ -524,10 +500,52 @@ pub fn build_db_options(
 /// only be used with its matching policy; the catalog keeps the stock dialect.
 #[must_use]
 pub fn dialect_for_driver(driver_name: &str) -> Option<Arc<dyn Dialect + Send + Sync>> {
-    match driver_name {
-        "bigquery" => Some(Arc::new(BigQueryDialect::new())),
+    match driver_name.to_ascii_lowercase().as_str() {
+        "bigquery" => Some(Arc::new(BackslashEscapedStrings::new(
+            BigQueryDialect::new(),
+            QuoteEscape::Unicode,
+        ))),
+        "snowflake" => Some(Arc::new(BackslashEscapedStrings::new(
+            DefaultDialect {},
+            QuoteEscape::Doubled,
+        ))),
         _ => None,
     }
+}
+
+/// Whether `driver_name` names the `BigQuery` ADBC driver.
+#[must_use]
+pub fn is_bigquery_driver(driver_name: &str) -> bool {
+    driver_name.eq_ignore_ascii_case("bigquery")
+}
+
+/// Whether `dataset` is a `BigQuery` hidden dataset: one whose name starts with
+/// `_`. `BigQuery` rejects a query against a hidden dataset's
+/// `INFORMATION_SCHEMA` ("Cannot use `INFORMATION_SCHEMA` with a hidden
+/// dataset").
+#[must_use]
+pub fn is_bigquery_hidden_dataset(dataset: &str) -> bool {
+    dataset.starts_with('_')
+}
+
+/// The `BigQuery` ADBC driver option that leaves the tables of cached query
+/// results out of `get_objects`, before the driver fetches any table's metadata.
+/// Tables in a user's own hidden datasets are still listed. Only the
+/// `spiceai/bigquery` build of the driver has it.
+pub const BIGQUERY_SKIP_QUERY_RESULT_TABLES: &str = "bigquery.skip_query_result_tables";
+
+/// Turns on [`BIGQUERY_SKIP_QUERY_RESULT_TABLES`] for a `BigQuery` database.
+///
+/// # Errors
+///
+/// When the driver rejects the option, as a driver build without it does.
+pub fn skip_bigquery_query_result_tables(
+    database: &mut impl adbc_core::Optionable<Option = OptionDatabase>,
+) -> adbc_core::error::Result<()> {
+    database.set_option(
+        OptionDatabase::Other(BIGQUERY_SKIP_QUERY_RESULT_TABLES.to_string()),
+        "true".into(),
+    )
 }
 
 /// Enriches a table provider with BigQuery-specific schema metadata (descriptions,
@@ -539,7 +557,15 @@ pub async fn enrich_with_bigquery_metadata(
     table_reference: &TableReference,
     provider: Arc<dyn TableProvider>,
 ) -> Arc<dyn TableProvider> {
-    if !driver_name.eq_ignore_ascii_case("bigquery") {
+    if !is_bigquery_driver(driver_name) {
+        return provider;
+    }
+    // The metadata comes from `INFORMATION_SCHEMA`, which `BigQuery` rejects for
+    // a hidden dataset, so a table in one has none to read.
+    if table_reference
+        .schema()
+        .is_some_and(is_bigquery_hidden_dataset)
+    {
         return provider;
     }
 
@@ -727,6 +753,50 @@ fn bigquery_string_literal(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn driver_dialect_relation_names_read_back_as_their_name() {
+        use datafusion::sql::unparser::Unparser;
+        use util::sql_string_literal::test_support::assert_bigquery_relation_names_read_back;
+
+        let dialect = super::dialect_for_driver("bigquery").expect("dialect");
+        let unparser = Unparser::new(dialect.as_ref());
+        assert_bigquery_relation_names_read_back(|plan| {
+            unparser.plan_to_sql(plan).expect("unparse").to_string()
+        });
+    }
+
+    #[test]
+    fn driver_dialect_string_literals_read_back_as_their_value() {
+        use datafusion::logical_expr::Expr;
+        use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+        use datafusion::sql::unparser::Unparser;
+        use util::sql_string_literal::test_support::{
+            DOUBLED_QUOTE_LITERALS, UNICODE_QUOTE_LITERALS, assert_string_literals, read_bigquery,
+            read_with_tokenizer,
+        };
+
+        let unparse = |driver: &str| {
+            let dialect = super::dialect_for_driver(driver).expect("dialect");
+            move |expr: &Expr| {
+                Unparser::new(dialect.as_ref())
+                    .expr_to_sql(expr)
+                    .expect("unparse")
+                    .to_string()
+            }
+        };
+        for (bigquery, snowflake) in [("bigquery", "snowflake"), ("BigQuery", "Snowflake")] {
+            assert_string_literals(
+                unparse(bigquery),
+                "`c`",
+                UNICODE_QUOTE_LITERALS,
+                read_bigquery,
+            );
+            assert_string_literals(unparse(snowflake), "c", DOUBLED_QUOTE_LITERALS, |sql| {
+                read_with_tokenizer(&SnowflakeDialect, sql)
+            });
+        }
+    }
+
     #[test]
     fn managed_duckdb_version_floor() {
         for (version, expected) in [
@@ -1089,5 +1159,78 @@ mod scrub_tests {
             scrub_connection_secrets("Cannot open file \"/data/sales.db\"", &secrets),
             "Cannot open file \"***\""
         );
+    }
+}
+
+#[cfg(test)]
+mod bigquery_query_result_table_skip_tests {
+    use super::*;
+    use adbc_core::error::{Error as AdbcError, Result as AdbcResult, Status};
+    use adbc_core::options::OptionValue;
+
+    /// A database that records the options set on it, and rejects them the way
+    /// a driver build without the option does when `known` is false.
+    struct Database {
+        known: bool,
+        set: Vec<(String, String)>,
+    }
+
+    impl adbc_core::Optionable for Database {
+        type Option = OptionDatabase;
+
+        fn set_option(&mut self, key: OptionDatabase, value: OptionValue) -> AdbcResult<()> {
+            if !self.known {
+                return Err(AdbcError::with_message_and_status(
+                    format!("Unknown database option '{}'", key.as_ref()),
+                    Status::NotImplemented,
+                ));
+            }
+            let OptionValue::String(value) = value else {
+                panic!("expected a string option value");
+            };
+            self.set.push((key.as_ref().to_string(), value));
+            Ok(())
+        }
+
+        fn get_option_string(&self, _: OptionDatabase) -> AdbcResult<String> {
+            unimplemented!()
+        }
+        fn get_option_bytes(&self, _: OptionDatabase) -> AdbcResult<Vec<u8>> {
+            unimplemented!()
+        }
+        fn get_option_int(&self, _: OptionDatabase) -> AdbcResult<i64> {
+            unimplemented!()
+        }
+        fn get_option_double(&self, _: OptionDatabase) -> AdbcResult<f64> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn a_driver_with_the_option_skips_query_result_tables() {
+        let mut database = Database {
+            known: true,
+            set: Vec::new(),
+        };
+        skip_bigquery_query_result_tables(&mut database).expect("the option is applied");
+        assert_eq!(
+            database.set,
+            vec![(
+                "bigquery.skip_query_result_tables".to_string(),
+                "true".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_driver_without_the_option_rejects_it() {
+        let mut database = Database {
+            known: false,
+            set: Vec::new(),
+        };
+        let error = skip_bigquery_query_result_tables(&mut database)
+            .expect_err("a driver without the option rejects it");
+        assert_eq!(error.status, Status::NotImplemented);
+        assert_eq!(database.set, Vec::<(String, String)>::new());
     }
 }

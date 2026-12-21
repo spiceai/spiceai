@@ -159,7 +159,7 @@ pub struct Searchable<'a> {
 #[must_use]
 pub fn search_score(query_words: &[String], dataset: &Searchable<'_>) -> u32 {
     let name_words = search_words(dataset.name);
-    let description_words = dataset.description.map(search_words).unwrap_or_default();
+    let description_words = dataset.description.map_or_default(search_words);
     let column_name_words: Vec<String> = dataset
         .columns
         .iter()

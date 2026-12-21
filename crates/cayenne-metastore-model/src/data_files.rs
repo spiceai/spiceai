@@ -63,8 +63,33 @@
 //! compaction of every live file applied only by a later resolve commit
 //! (`CommitTx`) or discarded (`AbortTx`); while it is unresolved the table
 //! refuses other changes and both sweeps decline. The orphan sweep treats a
-//! retired file as named until its forget. `lean` runs have no scans, restore
+//! retired file as named until its forget.
+//!
+//! In the `retire` runs the orphan sweep deletes nothing itself: it retires a
+//! file it judges unnamed by a commit (`RetireFiles`), and the retirement
+//! sweep deletes it after T like any retired file. Any writer that believes it
+//! holds the lease runs it, including one another's takeover has fenced
+//! without its knowing: that writer judges from its view, the head as of the
+//! takeover, which misses every file the new holder committed since, so the
+//! judgment alone may name a committed file. The commit is conditional on the
+//! lease generation, so a fenced writer's is refused and it retires nothing;
+//! the refusal tells it it was fenced (`RetireOrphan`). For the lease holder
+//! the `orphan-commits` runs model the whole path: the commit, then the
+//! retirement sweep's timer, delete and forget. The other `retire` runs
+//! collapse it into one step, `Sweep`, that deletes the file when the holder
+//! judges it unnamed: a file no head has named, retired under the current
+//! lease, is never named afterwards (the holder's own writes do not hold it,
+//! every other writer is fenced, and a reserved table declines), and no reader
+//! reads it, so deleting it at once reaches the same states of every checked
+//! property as deleting it after T, at a fraction of the graph. `lean` runs have no scans, restore
 //! points or remote readers, so a larger upload bound stays exhaustive.
+//!
+//! In the `abort-uploads` runs any process, holding the lease or not, can
+//! abort any upload still in flight (`AbortUpload`), as the orphan sweep
+//! aborts a multipart upload a stopped writer left unfinished: the upload
+//! never lands, and a writer that still knows it is told it failed and drops
+//! it. The abort is not fenced, because it can only make an upload fail, and a
+//! commit names only uploads that returned.
 //!
 //! The clock advances only while a holder timer or a local or remote query
 //! is running: every time comparison is between two ticks of one of those, so
@@ -87,7 +112,27 @@
 //! `sweep-uncommitted` plans from the holder's local view, with its removal
 //! applied before the record commits; `orphan-ignores-reservation` lets the
 //! orphan sweep run while a prepared transaction reserves the table, and
-//! `retire-ignores-reservation` lets the retirement sweep do so.
+//! `retire-ignores-reservation` lets the retirement sweep do so;
+//! `orphan-deletes-directly` lets the orphan sweep delete what its writer's
+//! view does not name, with no commit, so a fenced writer unaware of the
+//! takeover deletes a file the new holder committed; `abort-removes-object`
+//! lets an abort also remove an upload that completed (`AbortStored`).
+//!
+//! In the `staged-carry` runs (on top of `retire`) the file a compaction
+//! carries is chosen before the commit is prepared, from the head as it was
+//! then (`StageCarry`), as Cayenne stages table statistics: it reuses the
+//! stored reference to bytes the state already holds (a blob such as
+//! unchanged NDV sketches) before it takes the log's state, so a commit never
+//! waits for an upload. Records can commit in between and retire the file,
+//! and the retirement sweep can delete and forget it. The writer checks the
+//! choice again against the head it commits on, and carries the file only if
+//! that head still names it; otherwise its uploads replace every live file.
+//! Only the lease holder stages: a fenced writer's commit is refused by the
+//! lease condition, so its choice would change only a refused request. A
+//! choice whose file has left the head is one state, `Gone`, whichever file it
+//! was: no file rejoins the head, so the check fails either way.
+//! Control: `carry-unchecked` carries the staged file without that check, so a
+//! commit can name a file already deleted and forgotten.
 use stateright::{Model, Property};
 
 /// Writer processes.
@@ -121,6 +166,8 @@ const TICKS_3: u8 = 2;
 /// Independent controls selected once from the model run's mode.
 #[derive(Clone, Copy, Debug)]
 enum ModeFlag {
+    AbortRemovesObject,
+    AbortUploads,
     AdoptByListing,
     ForgetEarly,
     LocalIgnoresRetention,
@@ -132,6 +179,8 @@ enum ModeFlag {
     NoCommittedRead,
     NoResolveByHead,
     NoUploadBeforeCommit,
+    OrphanCommits,
+    OrphanDeletesDirectly,
     OrphanIgnoresReservation,
     Prepared,
     Remote,
@@ -140,6 +189,8 @@ enum ModeFlag {
     RetiresCarried,
     SweepIgnoresIntent,
     SweepUncommitted,
+    StagedCarry,
+    CarryUnchecked,
     WholeSnapshot,
 }
 
@@ -225,6 +276,24 @@ struct Writer {
     /// In the `retire` runs: each retired file this process's sweep has seen,
     /// with the tick it first saw it (its retention timer).
     timers: Vec<(File, u8)>,
+    /// The head version this process's view of the committed state is as of
+    /// once another writer's takeover has fenced it, unknown to it: the last
+    /// head it could have read. The lease holder's view is the current head.
+    view: u8,
+    /// In the `staged-carry` runs: the live file this process chose, from the
+    /// head as it was then, for its next compaction to carry.
+    staged: Option<Staged>,
+}
+
+/// A carry chosen before its commit ([`Writer::staged`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Staged {
+    /// The chosen file.
+    File(File),
+    /// The chosen file has left the head. No file rejoins the head, so the
+    /// check at the commit fails whichever file it was: the states that
+    /// differ only in that file are merged. Only where the check is made.
+    Gone,
 }
 /// A reclamation pass in one process: the files it will forget, the
 /// generation it runs under, and whether one of its deletes failed.
@@ -298,7 +367,14 @@ pub(crate) struct State {
     fenced_refused: bool,
     /// A fenced writer, still running, had an upload land after the takeover.
     fenced_landed: bool,
+    /// In the `abort-uploads` runs: an abort made an in-flight upload fail.
+    upload_aborted: bool,
     reclaimed: bool,
+    /// In the `retire` runs: the orphan sweep committed a retirement.
+    orphan_retired: bool,
+    /// In the `retire` runs: a fenced writer's orphan sweep judged a file
+    /// unnamed from its view, and the lease generation refused the record.
+    fenced_orphan_refused: bool,
     // The `retire` runs; empty, zero or false otherwise.
     /// The logical clock, in ticks.
     now: u8,
@@ -358,6 +434,12 @@ pub(crate) struct State {
 pub(crate) enum Action {
     StartUpload(usize),
     FinishUpload(usize),
+    /// In the `abort-uploads` runs: any process, holding the lease or not,
+    /// aborts in-flight upload `i`, so it never lands.
+    AbortUpload(usize),
+    /// Control `abort-removes-object`: an abort also removes stored file `i`,
+    /// an upload that had already completed.
+    AbortStored(usize),
     Commit(usize),
     Deliver(usize),
     Drop(usize),
@@ -369,7 +451,13 @@ pub(crate) enum Action {
     Read,
     Fetch,
     Sweep(usize),
+    /// In the `retire` runs: writer `w`'s orphan sweep judges stored file `i`
+    /// unnamed from its own view and retires it by a commit.
+    RetireOrphan(usize, usize),
     Compact(usize),
+    /// In the `staged-carry` runs: writer `w` chooses the oldest live file of
+    /// the current head for its next compaction to carry.
+    StageCarry(usize),
     CompactCarry(usize),
     Remove(usize),
     Prepare(usize),
@@ -389,6 +477,45 @@ pub(crate) enum Action {
     RemoteFetch,
 }
 
+fn key_label(key: Key) -> String {
+    format!("g{}-{}", key.generation, key.id)
+}
+fn files_label(files: &[File]) -> String {
+    if files.is_empty() {
+        return "-".into();
+    }
+    files
+        .iter()
+        .map(|(k, _)| key_label(*k))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn kind_label(kind: CommitKind) -> &'static str {
+    match kind {
+        CommitKind::Append => "AddFiles",
+        CommitKind::Compact => "ReplaceFiles",
+        CommitKind::CompactCarry => "ReplaceFiles carrying the oldest",
+        CommitKind::Remove => "RemoveFiles",
+        CommitKind::Prepare => "prepared compaction",
+    }
+}
+fn request_label(r: &Request) -> String {
+    let mut parts = vec![format!(
+        "attempt {} {} on head v{} gen {}: add {}",
+        r.attempt,
+        kind_label(r.kind),
+        r.base,
+        r.generation,
+        files_label(&r.files)
+    )];
+    if !r.remove.is_empty() {
+        parts.push(format!("remove {}", files_label(&r.remove)));
+    }
+    if !r.carry.is_empty() {
+        parts.push(format!("carry {}", files_label(&r.carry)));
+    }
+    parts.join(", ")
+}
 fn keys(files: &[File]) -> impl Iterator<Item = Key> + '_ {
     files.iter().map(|(k, _)| *k)
 }
@@ -415,6 +542,8 @@ impl Protocol {
     pub(crate) fn new(mode: &str, bound: usize) -> Self {
         Self {
             flags: [
+                (ModeFlag::AbortRemovesObject, "abort-removes-object"),
+                (ModeFlag::AbortUploads, "abort-uploads"),
                 (ModeFlag::AdoptByListing, "adopt-by-listing"),
                 (ModeFlag::ForgetEarly, "forget-early"),
                 (ModeFlag::LocalIgnoresRetention, "local-ignores-retention"),
@@ -426,6 +555,8 @@ impl Protocol {
                 (ModeFlag::NoCommittedRead, "no-committed-read"),
                 (ModeFlag::NoResolveByHead, "no-resolve-by-head"),
                 (ModeFlag::NoUploadBeforeCommit, "no-upload-before-commit"),
+                (ModeFlag::OrphanCommits, "orphan-commits"),
+                (ModeFlag::OrphanDeletesDirectly, "orphan-deletes-directly"),
                 (
                     ModeFlag::OrphanIgnoresReservation,
                     "orphan-ignores-reservation",
@@ -440,6 +571,8 @@ impl Protocol {
                 (ModeFlag::RetiresCarried, "retires-carried"),
                 (ModeFlag::SweepIgnoresIntent, "sweep-ignores-intent"),
                 (ModeFlag::SweepUncommitted, "sweep-uncommitted"),
+                (ModeFlag::StagedCarry, "staged-carry"),
+                (ModeFlag::CarryUnchecked, "carry-unchecked"),
                 (ModeFlag::WholeSnapshot, "whole-snapshot"),
             ]
             .into_iter()
@@ -543,6 +676,23 @@ impl Protocol {
     fn named_for_orphans(&self, s: &State, file: File) -> bool {
         s.head.contains(&file)
             || entry(&s.retired, file).is_some()
+            || s.prepared.is_some() && !self.has(ModeFlag::OrphanIgnoresReservation)
+    }
+    /// Whether writer `w`'s orphan sweep counts `file` as named. The lease
+    /// holder reads the committed state; a writer another's takeover has
+    /// fenced, unknown to it, reads its view: every file live at or before
+    /// its view's version, and every file retired by then.
+    fn named_in_view(&self, s: &State, w: usize, file: File) -> bool {
+        let writer = &s.writers[w];
+        if writer.generation == Some(s.lease) {
+            return self.named_for_orphans(s, file);
+        }
+        let view = usize::from(writer.view);
+        s.history
+            .iter()
+            .take(view + 1)
+            .any(|set| set.contains(&file))
+            || entry(&s.retired, file).is_some_and(|by| by.version <= writer.view)
             || s.prepared.is_some() && !self.has(ModeFlag::OrphanIgnoresReservation)
     }
     /// The retired set the sweeping process reads: the committed one, and in
@@ -667,6 +817,11 @@ impl Protocol {
                 CommitKind::Compact => {
                     self.retiring() && !writer.finished.is_empty() && !s.head.is_empty()
                 }
+                // With nothing live, a compaction whose staged file is gone
+                // replaces nothing.
+                CommitKind::CompactCarry if self.has(ModeFlag::StagedCarry) => {
+                    writer.staged.is_some() && !writer.finished.is_empty()
+                }
                 CommitKind::CompactCarry => {
                     self.retiring() && !writer.finished.is_empty() && s.head.len() >= 2
                 }
@@ -686,9 +841,21 @@ impl Protocol {
                     && s.uploads < self.uploads
             }
             Action::FinishUpload(i) => i < s.puts.len(),
+            Action::AbortUpload(i) => self.has(ModeFlag::AbortUploads) && i < s.puts.len(),
+            Action::AbortStored(i) => self.has(ModeFlag::AbortRemovesObject) && i < s.store.len(),
             Action::Commit(w) => self.commit_enabled(s, w, CommitKind::Append),
             Action::Compact(w) => self.commit_enabled(s, w, CommitKind::Compact),
             Action::CompactCarry(w) => self.commit_enabled(s, w, CommitKind::CompactCarry),
+            // Only the lease holder stages: a fenced writer's commit is refused
+            // by the lease condition, and with one takeover it never holds the
+            // lease again, so its choice changes only a refused request.
+            Action::StageCarry(w) => {
+                self.has(ModeFlag::StagedCarry)
+                    && writer(w).generation == Some(s.lease)
+                    && writer(w).pending.is_none()
+                    && writer(w).staged.is_none()
+                    && !s.head.is_empty()
+            }
             Action::Remove(w) => self.commit_enabled(s, w, CommitKind::Remove),
             Action::Prepare(w) => self.commit_enabled(s, w, CommitKind::Prepare),
             Action::Deliver(i) | Action::Drop(i) => i < s.net.len(),
@@ -722,16 +889,37 @@ impl Protocol {
             // An unnamed file of a fenced generation: no commit naming it can
             // pass the lease condition. In the `intent` runs: an unnamed file
             // the holder's own intent does not protect.
-            Action::Sweep(i) => s.store.get(i).is_some_and(|f| {
-                !self.named_for_orphans(s, *f)
-                    && if self.has(ModeFlag::Intent) {
-                        Self::holder(s).is_some_and(|holder| {
-                            self.has(ModeFlag::SweepIgnoresIntent) || !Self::intends(holder, *f)
-                        })
-                    } else {
-                        f.0.generation < s.lease
-                    }
-            }),
+            Action::Sweep(i) => {
+                !self.has(ModeFlag::OrphanCommits)
+                    && s.store.get(i).is_some_and(|f| {
+                        !self.named_for_orphans(s, *f)
+                            && if self.has(ModeFlag::Intent) {
+                                Self::holder(s).is_some_and(|holder| {
+                                    self.has(ModeFlag::SweepIgnoresIntent)
+                                        || !Self::intends(holder, *f)
+                                })
+                            } else {
+                                f.0.generation < s.lease
+                            }
+                    })
+            }
+            // A writer that believes it holds the lease, with no commit of its
+            // own outstanding: an unnamed file in its view its own writes do
+            // not hold.
+            Action::RetireOrphan(w, i) => {
+                self.retiring()
+                    && writer(w).generation.is_some()
+                    && writer(w).pending.is_none()
+                    // The holder's own pass is the collapsed `Sweep` outside
+                    // the `orphan-commits` runs.
+                    && (writer(w).generation != Some(s.lease)
+                        || self.has(ModeFlag::OrphanCommits))
+                    && s.store.get(i).is_some_and(|f| {
+                        !self.named_in_view(s, w, *f)
+                            && (self.has(ModeFlag::SweepIgnoresIntent)
+                                || !Self::intends(writer(w), *f))
+                    })
+            }
             Action::CommitTx(w) | Action::AbortTx(w) => {
                 s.prepared.is_some()
                     && Self::holder_index(s) == Some(w)
@@ -792,9 +980,12 @@ impl Protocol {
             !matches!(
                 a,
                 Action::StartUpload(_)
+                    | Action::AbortUpload(_)
+                    | Action::AbortStored(_)
                     | Action::Commit(_)
                     | Action::Compact(_)
                     | Action::CompactCarry(_)
+                    | Action::StageCarry(_)
                     | Action::Remove(_)
                     | Action::Prepare(_)
                     | Action::Read
@@ -836,6 +1027,17 @@ impl Protocol {
         let (carry, remove): (Vec<File>, Vec<File>) = match kind {
             CommitKind::Append => (vec![], vec![]),
             CommitKind::Compact | CommitKind::Prepare => (vec![], s.head.clone()),
+            // A staged choice is checked against the head the commit is sent
+            // on, unless a control skips the check.
+            CommitKind::CompactCarry if self.has(ModeFlag::StagedCarry) => match writer.staged? {
+                Staged::File(staged)
+                    if self.has(ModeFlag::CarryUnchecked) || s.head.contains(&staged) =>
+                {
+                    let rest = s.head.iter().filter(|f| **f != staged).copied();
+                    (vec![staged], rest.collect())
+                }
+                Staged::File(_) | Staged::Gone => (vec![], s.head.clone()),
+            },
             CommitKind::CompactCarry => (s.head[..1].to_vec(), s.head[1..].to_vec()),
             CommitKind::Remove => (vec![], s.head[..1].to_vec()),
         };
@@ -851,6 +1053,11 @@ impl Protocol {
         };
         next.attempts += 1;
         let writer = &mut next.writers[w];
+        // A staged choice is spent by the compaction that carries it; the
+        // process's other commits can land in between.
+        if kind == CommitKind::CompactCarry {
+            writer.staged = None;
+        }
         if uploads {
             writer.finished.clear();
         }
@@ -867,6 +1074,9 @@ impl Protocol {
         let base = next.head.clone();
         next.head.retain(|f| !remove.contains(f));
         insert_sorted(&mut next.head, add.iter().copied());
+        // A carried file is live already, but under the `carry-unchecked`
+        // control, which names it again whatever became of it.
+        insert_sorted(&mut next.head, carry.iter().copied());
         if !remove.is_empty() {
             insert_sorted(
                 &mut next.shared,
@@ -941,7 +1151,10 @@ impl Model for Protocol {
             accepted: false,
             fenced_refused: false,
             fenced_landed: false,
+            upload_aborted: false,
             reclaimed: false,
+            orphan_retired: false,
+            fenced_orphan_refused: false,
             now: 0,
             retired: vec![],
             applied: vec![],
@@ -992,6 +1205,7 @@ impl Model for Protocol {
             if self.retiring() {
                 a.extend([
                     Action::Compact(w),
+                    Action::StageCarry(w),
                     Action::CompactCarry(w),
                     Action::Remove(w),
                     Action::Prepare(w),
@@ -1001,11 +1215,18 @@ impl Model for Protocol {
             }
         }
         a.extend((0..s.puts.len()).map(Action::FinishUpload));
+        a.extend((0..s.puts.len()).map(Action::AbortUpload));
+        a.extend((0..s.store.len()).map(Action::AbortStored));
         for i in 0..s.net.len() {
             a.extend([Action::Deliver(i), Action::Drop(i)]);
         }
         a.extend([Action::Read, Action::Fetch]);
         a.extend((0..s.store.len()).map(Action::Sweep));
+        if self.retiring() {
+            for w in 0..WRITERS {
+                a.extend((0..s.store.len()).map(|i| Action::RetireOrphan(w, i)));
+            }
+        }
         if self.retiring() {
             a.extend([
                 Action::Plan,
@@ -1061,9 +1282,31 @@ impl Model for Protocol {
                     next.fenced_landed |= file.0.generation < s.lease;
                 }
             }
+            Action::AbortUpload(i) => {
+                // The abort needs no lease: it can only make the upload fail.
+                // A writer that still knows the upload is told it failed and
+                // drops it; no commit can name it, because a commit names
+                // only uploads that returned.
+                let (w, file) = *s.puts.get(i)?;
+                next.puts.remove(i);
+                next.upload_aborted = true;
+                let writer = &mut next.writers[w];
+                if let Some(at) = writer.started.iter().position(|f| *f == file) {
+                    writer.started.remove(at);
+                }
+                insert_sorted(&mut next.dropped, [file.0]);
+            }
+            Action::AbortStored(i) => {
+                s.store.get(i)?;
+                next.store.remove(i);
+                next.upload_aborted = true;
+            }
             Action::Commit(w) => self.send(s, &mut next, w, CommitKind::Append)?,
             Action::Compact(w) => self.send(s, &mut next, w, CommitKind::Compact)?,
             Action::CompactCarry(w) => self.send(s, &mut next, w, CommitKind::CompactCarry)?,
+            Action::StageCarry(w) => {
+                next.writers[w].staged = Some(Staged::File(*s.head.first()?));
+            }
             Action::Remove(w) => self.send(s, &mut next, w, CommitKind::Remove)?,
             Action::Prepare(w) => self.send(s, &mut next, w, CommitKind::Prepare)?,
             Action::Deliver(i) => {
@@ -1139,7 +1382,13 @@ impl Model for Protocol {
             Action::Takeover(w) => {
                 // A head commit raising the generation; the new holder starts
                 // with nothing of its own (no timers either), and its earlier
-                // sends stay in flight.
+                // sends stay in flight. A previous holder still running keeps
+                // the view it had, unaware it is fenced.
+                if let Some(h) = Self::holder_index(s)
+                    && h != w
+                {
+                    next.writers[h].view = s.version;
+                }
                 next.takes += 1;
                 next.lease += 1;
                 next.version += 1;
@@ -1210,6 +1459,40 @@ impl Model for Protocol {
                 next.store.remove(i);
                 next.reclaimed = true;
             }
+            Action::RetireOrphan(w, i) => {
+                let file = *s.store.get(i)?;
+                if self.has(ModeFlag::OrphanDeletesDirectly) {
+                    // Deleted on the judgment alone, from the writer's view.
+                    self.deleting(s, &mut next, file);
+                    next.store.remove(i);
+                    next.reclaimed = true;
+                } else if s.writers[w].generation == Some(s.lease) {
+                    // One `RetireFiles` record through the writer's fenced log:
+                    // the retirement sweep deletes the file after T.
+                    next.version += 1;
+                    let removal = Removal {
+                        version: next.version,
+                        tick: Some(s.now),
+                    };
+                    insert_first(&mut next.retired, file, removal);
+                    next.history.push(next.head.clone());
+                    next.orphan_retired = true;
+                } else {
+                    // The lease generation refuses the record: the writer
+                    // learns it was fenced, and retires and deletes nothing.
+                    next.fenced_refused = true;
+                    next.fenced_orphan_refused = true;
+                    let writer = &s.writers[w];
+                    insert_sorted(
+                        &mut next.dropped,
+                        keys(&writer.started).chain(keys(&writer.finished)),
+                    );
+                    next.writers[w] = Writer::default();
+                    if s.sweep.as_ref().is_some_and(|sweep| sweep.writer == w) {
+                        Self::end_sweep(&mut next);
+                    }
+                }
+            }
             Action::CommitTx(_) | Action::AbortTx(_) => {
                 let tx = s.prepared.clone()?;
                 next.prepared = None;
@@ -1249,6 +1532,9 @@ impl Model for Protocol {
                 let (file, generation, _) = *s.deletes.get(i)?;
                 next.deletes.remove(i);
                 self.deleting(s, &mut next, file);
+                // A file no head ever named: a retired orphan.
+                next.reclaimed |=
+                    s.store.contains(&file) && !s.history.iter().any(|set| set.contains(&file));
                 if let Ok(at) = next.store.binary_search(&file) {
                     next.store.remove(at);
                 }
@@ -1352,7 +1638,405 @@ impl Model for Protocol {
                 }
             }
         }
+        if self.has(ModeFlag::StagedCarry) && !self.has(ModeFlag::CarryUnchecked) {
+            for writer in &mut next.writers {
+                if let Some(Staged::File(f)) = writer.staged
+                    && !next.head.contains(&f)
+                {
+                    writer.staged = Some(Staged::Gone);
+                }
+            }
+        }
         (next != *s).then_some(next)
+    }
+    fn format_action(&self, action: &Action) -> String {
+        match action {
+            Action::StartUpload(w) => format!("writer {w} starts uploading a file to a fresh key"),
+            Action::FinishUpload(i) => format!("upload {i} lands in the store"),
+            Action::AbortUpload(i) => format!("an abort fails in-flight upload {i}"),
+            Action::AbortStored(i) => format!("an abort removes stored file {i}"),
+            Action::Commit(w) => format!("writer {w} sends AddFiles naming its uploads"),
+            Action::Compact(w) => format!("writer {w} sends a compaction (ReplaceFiles)"),
+            Action::CompactCarry(w) => {
+                format!("writer {w} sends a compaction carrying the oldest file")
+            }
+            Action::StageCarry(w) => {
+                format!("writer {w} chooses the oldest live file for its next compaction to carry")
+            }
+            Action::Remove(w) => format!("writer {w} sends RemoveFiles for the oldest live file"),
+            Action::Prepare(w) => format!("writer {w} sends a prepared compaction"),
+            Action::CommitTx(w) => format!("writer {w} commits the prepared transaction"),
+            Action::AbortTx(w) => format!("writer {w} aborts the prepared transaction"),
+            Action::Deliver(i) => {
+                format!("commit request {i} reaches the head (conditional publication)")
+            }
+            Action::Drop(i) => format!("commit request {i} is lost"),
+            Action::Timeout(w) => format!("writer {w}'s commit response is lost (outcome unknown)"),
+            Action::Retry(w) => format!("writer {w} resends its identical commit request"),
+            Action::Resolve(w) => format!("writer {w} resolves its unknown outcome from the head"),
+            Action::Takeover(w) => format!("writer {w} takes over the lease (head commit)"),
+            Action::Crash(w) => format!("writer {w} crashes"),
+            Action::Read => "a local scan reads the head".into(),
+            Action::Fetch => "the local scan fetches its next file".into(),
+            Action::EndScan => "the local scan ends".into(),
+            Action::Sweep(i) => format!("the orphan sweep deletes stored file {i}"),
+            Action::RetireOrphan(w, i) => {
+                format!("writer {w}'s orphan sweep retires stored file {i}")
+            }
+            Action::Plan => "the retirement sweep plans: starts timers, sends due deletes".into(),
+            Action::DeleteLand(i) => format!("delete {i} lands"),
+            Action::DeleteFail(i) => format!("delete {i} fails"),
+            Action::Forget => "the sweep commits ForgetRetired for its deleted files".into(),
+            Action::RestoreStart => "a restore point starts (holds deletions)".into(),
+            Action::RestoreCopy => "the restore point copies its next file".into(),
+            Action::RestoreEnd => "the restore point ends".into(),
+            Action::Tick => "the clock ticks".into(),
+            Action::RemoteConfirm => "a remote reader confirms the head with a GET".into(),
+            Action::RemoteStart => "the remote reader starts its query".into(),
+            Action::RemoteFetch => "the remote reader fetches its next file".into(),
+        }
+    }
+    fn format_step(&self, last_state: &State, action: Action) -> Option<String> {
+        let s = self.next_state(last_state, action)?;
+        let observed: Vec<String> = s
+            .observed
+            .iter()
+            .map(|(v, k, b)| {
+                format!(
+                    "v{v}:{}={}",
+                    key_label(*k),
+                    b.map_or("MISSING".into(), |b| format!("w{b}"))
+                )
+            })
+            .collect();
+        Some(crate::explorer::summary(&[
+            format!(
+                "head v{} lease gen {}; clock {} (retention {} ticks, remote staleness {})",
+                s.version, s.lease, s.now, RETENTION, STALENESS
+            ),
+            format!(
+                "reads observed: {}",
+                if observed.is_empty() {
+                    "-".into()
+                } else {
+                    observed.join(" ")
+                }
+            ),
+            format!(
+                "forgotten: {}",
+                files_label(&s.forgotten.iter().map(|(f, _)| *f).collect::<Vec<_>>())
+            ),
+            crate::explorer::flags(&[
+                ("accepted", s.accepted),
+                ("fenced commit refused", s.fenced_refused),
+                ("fenced upload landed", s.fenced_landed),
+                ("upload aborted", s.upload_aborted),
+                ("delete landed after takeover", s.landed_after_takeover),
+                ("orphan reclaimed", s.reclaimed),
+                ("orphan retired", s.orphan_retired),
+                ("fenced orphan sweep refused", s.fenced_orphan_refused),
+                ("prepared committed", s.tx_committed),
+                ("prepared aborted", s.tx_aborted),
+                ("BAD early delete", s.early_delete),
+                ("BAD deleted a live file", s.deleted_live),
+                ("BAD remote query missed a file", s.remote_missed),
+                ("BAD local scan missed a file", s.local_missed),
+            ]),
+        ]))
+    }
+    fn as_svg(&self, path: stateright::Path<State, Action>) -> Option<String> {
+        use crate::explorer::{Event, Svg, Timeline, Tone, row, steps};
+        let state = path.last_state().clone();
+        let mut svg = Svg::new();
+        svg.heading(0, 0, "HEAD -> DATA FILES IN THE STORE");
+        let mut lines = vec![format!(
+            "version {} lease gen {}",
+            state.version, state.lease
+        )];
+        let live_at = lines.len();
+        lines.extend(
+            state
+                .head
+                .iter()
+                .map(|(k, _)| format!("live {}", key_label(*k))),
+        );
+        let retired_at = lines.len();
+        lines.extend(
+            state
+                .retired
+                .iter()
+                .map(|((k, _), r)| format!("retired {} at v{}", key_label(*k), r.version)),
+        );
+        let prepared_at = lines.len();
+        if let Some(tx) = &state.prepared {
+            lines.push(format!(
+                "prepared tx {}: add {} remove {}",
+                tx.id,
+                files_label(&tx.files),
+                files_label(&tx.remove)
+            ));
+        }
+        let head = svg.node(0, 22, 0, "HEAD", &lines, Tone::Live);
+        let col = head.right() + 90;
+        let mut store_y = 22;
+        let mut all: Vec<File> = state.store.clone();
+        let prepared_files: Vec<File> = state
+            .prepared
+            .as_ref()
+            .map_or_else(Vec::new, |tx| tx.files.clone());
+        for f in state
+            .head
+            .iter()
+            .chain(state.retired.iter().map(|(f, _)| f))
+            .chain(prepared_files.iter())
+        {
+            if !all.contains(f) {
+                all.push(*f);
+            }
+        }
+        all.sort_unstable();
+        let mut placed = vec![];
+        for f in &all {
+            let stored = state.store.contains(f);
+            let live = state.head.contains(f);
+            let retired = state.retired.iter().any(|(r, _)| r == f);
+            let deleting = state.deletes.iter().any(|(d, _, _)| d == f);
+            let prepared = prepared_files.contains(f);
+            let (tone, note) = match (stored, live, retired) {
+                (false, true, _) => (Tone::Bad, "MISSING (head names it)"),
+                (false, _, true) => (Tone::Gone, "deleted, retirement not yet forgotten"),
+                (false, false, false) if prepared => {
+                    (Tone::Bad, "MISSING (prepared transaction names it)")
+                }
+                (true, true, _) => (Tone::Live, "live"),
+                (true, false, true) => (Tone::Gone, "retired, awaiting retention"),
+                (true, false, false) if prepared => {
+                    (Tone::Staged, "named by the prepared transaction")
+                }
+                _ => (Tone::Staged, "orphan: no committed head names it"),
+            };
+            let mut text = vec![format!("{note}; uploaded by writer {}", f.1)];
+            if deleting {
+                text.push("delete in flight".into());
+            }
+            let file_node = svg.node(col, store_y, 0, &key_label(f.0), &text, tone);
+            store_y = file_node.bottom() + 8;
+            placed.push((*f, file_node));
+        }
+        for (i, f) in state.head.iter().enumerate() {
+            if let Some((_, node)) = placed.iter().find(|(p, _)| p == f) {
+                let tone = if state.store.contains(f) {
+                    Tone::Live
+                } else {
+                    Tone::Bad
+                };
+                svg.arrow(
+                    (head.right(), head.line_y(live_at + i)),
+                    (node.x, node.mid_y()),
+                    tone,
+                    None,
+                );
+            }
+        }
+        for f in &prepared_files {
+            if let Some((_, node)) = placed.iter().find(|(p, _)| p == f) {
+                let tone = if state.store.contains(f) {
+                    Tone::Staged
+                } else {
+                    Tone::Bad
+                };
+                svg.arrow(
+                    (head.right(), head.line_y(prepared_at)),
+                    (node.x, node.mid_y() + 2),
+                    tone,
+                    None,
+                );
+            }
+        }
+        for (i, (f, _)) in state.retired.iter().enumerate() {
+            if let Some((_, node)) = placed.iter().find(|(p, _)| p == f) {
+                svg.arrow(
+                    (head.right(), head.line_y(retired_at + i)),
+                    (node.x, node.mid_y() + 4),
+                    Tone::Gone,
+                    None,
+                );
+            }
+        }
+        let mut boxes: Vec<(String, Vec<String>, Tone)> = state
+            .writers
+            .iter()
+            .enumerate()
+            .map(|(w, wr)| {
+                let mut lines = vec![match wr.generation {
+                    Some(g) if g == state.lease => format!("holds the lease (gen {g})"),
+                    Some(g) => format!("believes gen {g}; FENCED by gen {}", state.lease),
+                    None => "holds no lease".into(),
+                }];
+                lines.push(format!(
+                    "uploading {}; uploaded, unnamed {}",
+                    files_label(&wr.started),
+                    files_label(&wr.finished)
+                ));
+                if let Some((r, unknown)) = &wr.pending {
+                    lines.push(format!(
+                        "{}{}",
+                        request_label(r),
+                        if *unknown { " - OUTCOME UNKNOWN" } else { "" }
+                    ));
+                }
+                let tone = if wr.generation == Some(state.lease) {
+                    Tone::Actor
+                } else {
+                    Tone::Gone
+                };
+                (format!("WRITER {w}"), lines, tone)
+            })
+            .collect();
+        if !state.net.is_empty() {
+            boxes.push((
+                "COMMIT REQUESTS IN FLIGHT".into(),
+                state.net.iter().map(request_label).collect(),
+                Tone::Staged,
+            ));
+        }
+        if let Some(sweep) = &state.sweep {
+            boxes.push((
+                format!("SWEEP (writer {}, gen {})", sweep.writer, sweep.generation),
+                vec![
+                    format!("will forget {}", files_label(&sweep.files)),
+                    if sweep.failed {
+                        "a delete FAILED".into()
+                    } else {
+                        "deletes pending".into()
+                    },
+                ],
+                Tone::Actor,
+            ));
+        }
+        if let Some((v, keys)) = &state.snapshot {
+            boxes.push((
+                format!("LOCAL SCAN of v{v}"),
+                vec![format!(
+                    "files {}; fetched {}",
+                    keys.iter()
+                        .map(|k| key_label(*k))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    state.fetched
+                )],
+                Tone::Actor,
+            ));
+        }
+        if let Some((v, keys, next)) = &state.restore {
+            boxes.push((
+                format!("RESTORE POINT of v{v} (holds deletions)"),
+                vec![format!(
+                    "copies {}; copied {next}",
+                    keys.iter()
+                        .map(|k| key_label(*k))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )],
+                Tone::Actor,
+            ));
+        }
+        if let Some(r) = &state.remote {
+            boxes.push((
+                format!("REMOTE READER of v{}", r.version),
+                vec![
+                    format!(
+                        "confirmed at {}, started {:?}; files {}",
+                        r.confirmed,
+                        r.started,
+                        r.keys
+                            .iter()
+                            .map(|k| key_label(*k))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                    format!("fetched {}", r.next),
+                ],
+                if state.remote_missed {
+                    Tone::Bad
+                } else {
+                    Tone::Actor
+                },
+            ));
+        }
+        let trace_y = row(&mut svg, head.bottom().max(store_y) + 24, &boxes) + 24;
+        let n = state.writers.len();
+        let (lane_head, lane_store, lane_readers) = (n, n + 1, n + 2);
+        let mut lane_names: Vec<String> = (0..n).map(|w| format!("writer {w}")).collect();
+        lane_names.extend(["head", "object store", "readers / sweep"].map(String::from));
+        let mut events = vec![];
+        for (before, action, after) in steps(path) {
+            let label = self.format_action(&action);
+            let event = match action {
+                Action::StartUpload(w) => Event::on(w, label).to(lane_store).tone(Tone::Staged),
+                Action::StageCarry(w)
+                | Action::RetireOrphan(w, _)
+                | Action::CommitTx(w)
+                | Action::AbortTx(w)
+                | Action::Takeover(w) => Event::on(w, label).to(lane_head),
+                Action::FinishUpload(i) => {
+                    let w = before.puts.get(i).map_or(0, |(w, _)| *w);
+                    Event::on(lane_store, label).to(w)
+                }
+                Action::AbortUpload(_) | Action::AbortStored(_) => Event::on(lane_readers, label)
+                    .to(lane_store)
+                    .tone(Tone::Gone),
+                Action::Commit(w)
+                | Action::Compact(w)
+                | Action::CompactCarry(w)
+                | Action::Remove(w)
+                | Action::Prepare(w)
+                | Action::Retry(w) => Event::on(w, label).to(lane_head).tone(Tone::Staged),
+                Action::Deliver(i) => {
+                    let w = before.net.get(i).map_or(0, |r| r.writer);
+                    let ok = after.version > before.version;
+                    Event::on(
+                        w,
+                        if ok {
+                            "commit lands".to_string()
+                        } else {
+                            "commit refused (base or lease moved)".into()
+                        },
+                    )
+                    .to(lane_head)
+                    .tone(if ok { Tone::Live } else { Tone::Gone })
+                }
+                Action::Drop(_) => Event::on(lane_head, label).tone(Tone::Gone),
+                Action::Timeout(w) | Action::Resolve(w) => Event::on(w, label).tone(Tone::Actor),
+                Action::Crash(w) => Event::on(w, "CRASH").tone(Tone::Bad),
+                Action::Read | Action::RemoteConfirm => Event::on(lane_readers, label)
+                    .to(lane_head)
+                    .tone(Tone::Actor),
+                Action::Fetch | Action::RestoreCopy | Action::RemoteFetch => {
+                    Event::on(lane_readers, label)
+                        .to(lane_store)
+                        .tone(Tone::Actor)
+                }
+                Action::Sweep(_) | Action::DeleteLand(_) | Action::DeleteFail(_) => {
+                    Event::on(lane_readers, label).to(lane_store)
+                }
+                Action::Plan | Action::Forget => Event::on(lane_readers, label).to(lane_head),
+                Action::EndScan
+                | Action::RestoreStart
+                | Action::RestoreEnd
+                | Action::RemoteStart => Event::on(lane_readers, label).tone(Tone::Actor),
+                Action::Tick => {
+                    Event::on(lane_readers, format!("clock -> {}", after.now)).tone(Tone::Gone)
+                }
+            };
+            events.push(event.breaking(&crate::explorer::broken(self, &before, &after)));
+        }
+        Timeline {
+            lanes: lane_names,
+            events,
+        }
+        .draw(&mut svg, 0, trace_y);
+        Some(svg.finish())
     }
     #[expect(clippy::too_many_lines, reason = "one entry per property")]
     fn properties(&self) -> Vec<Property<Self>> {
@@ -1447,6 +2131,12 @@ impl Model for Protocol {
         if !self.retiring() {
             return properties;
         }
+        if self.has(ModeFlag::OrphanCommits) {
+            properties.push(Property::sometimes(
+                "orphan retired by a commit",
+                |_, s: &State| s.orphan_retired,
+            ));
+        }
         properties.extend([
             // I15, per file.
             Property::always(
@@ -1491,6 +2181,9 @@ impl Model for Protocol {
             ),
             Property::sometimes("retired file deleted and forgotten", |_, s: &State| {
                 !s.forgotten.is_empty()
+            }),
+            Property::sometimes("fenced writer's orphan sweep refused", |_, s: &State| {
+                s.fenced_orphan_refused
             }),
             Property::sometimes(
                 "file shared across a removal later deleted and forgotten",
@@ -1570,6 +2263,12 @@ impl Model for Protocol {
             | "remote reader past T - S finds a file deleted" => remote,
             _ => true,
         });
+        if self.has(ModeFlag::AbortUploads) {
+            properties.push(Property::sometimes(
+                "in-flight upload aborted",
+                |_, s: &State| s.upload_aborted,
+            ));
+        }
         properties
     }
 }
@@ -1641,8 +2340,19 @@ pub enum Op {
     Fetch { key: Key, found: bool },
     /// `EndScan`: the local scan ends.
     ScanEnded,
-    /// `Sweep(i)`: the orphan sweep deletes an unnamed file.
+    /// `Sweep(i)`: the orphan sweep deletes an unnamed file. In the
+    /// `orphan-deletes-directly` control, `RetireOrphan(w, i)` too.
     Swept { key: Key },
+    /// `RetireOrphan(w, i)`: writer `w`'s orphan sweep, believing it holds
+    /// lease `generation`, judges `key` unnamed and commits a `RetireFiles`
+    /// record for it; `committed` when the generation is still the lease's,
+    /// and otherwise the record is refused and the writer learns it is fenced.
+    OrphanRetired {
+        writer: usize,
+        generation: u8,
+        key: Key,
+        committed: bool,
+    },
     /// `CommitTx(w)` / `AbortTx(w)`: the lease holder commits the resolve
     /// record of the prepared transaction `id`.
     TxResolved { writer: usize, id: u8, commit: bool },
@@ -1728,9 +2438,12 @@ fn parse(text: &str) -> Option<Action> {
     Some(match (name, arguments.as_slice()) {
         ("StartUpload", &[w]) => Action::StartUpload(w),
         ("FinishUpload", &[i]) => Action::FinishUpload(i),
+        ("AbortUpload", &[i]) => Action::AbortUpload(i),
+        ("AbortStored", &[i]) => Action::AbortStored(i),
         ("Commit", &[w]) => Action::Commit(w),
         ("Compact", &[w]) => Action::Compact(w),
         ("CompactCarry", &[w]) => Action::CompactCarry(w),
+        ("StageCarry", &[w]) => Action::StageCarry(w),
         ("Remove", &[w]) => Action::Remove(w),
         ("Prepare", &[w]) => Action::Prepare(w),
         ("CommitTx", &[w]) => Action::CommitTx(w),
@@ -1746,6 +2459,7 @@ fn parse(text: &str) -> Option<Action> {
         ("Fetch", &[]) => Action::Fetch,
         ("EndScan", &[]) => Action::EndScan,
         ("Sweep", &[i]) => Action::Sweep(i),
+        ("RetireOrphan", &[w, i]) => Action::RetireOrphan(w, i),
         ("Plan", &[]) => Action::Plan,
         ("DeleteLand", &[i]) => Action::DeleteLand(i),
         ("DeleteFail", &[i]) => Action::DeleteFail(i),
@@ -1778,6 +2492,12 @@ pub fn steps(mode: &str, bound: usize, actions: &[String]) -> Option<Vec<Step>> 
         let next = protocol.next_state(&state, action.clone())?;
         let pending = |w: usize| state.writers[w].pending.as_ref().map(|(p, _)| p.attempt);
         let op = match action {
+            // Only the `staged-carry` runs choose a carry ahead of the commit,
+            // and none of their traces is replayed against the code. The
+            // replay sends single PUTs; it has no multipart upload to abort.
+            Action::StageCarry(_) | Action::AbortUpload(_) | Action::AbortStored(_) => {
+                return None;
+            }
             Action::StartUpload(w) => Op::PutSent {
                 writer: w,
                 key: next.writers[w].started.last()?.0,
@@ -1865,6 +2585,19 @@ pub fn steps(mode: &str, bound: usize, actions: &[String]) -> Option<Vec<Step>> 
             Action::Sweep(i) => Op::Swept {
                 key: state.store[i].0,
             },
+            Action::RetireOrphan(w, i) => {
+                let key = state.store[i].0;
+                if protocol.has(ModeFlag::OrphanDeletesDirectly) {
+                    Op::Swept { key }
+                } else {
+                    Op::OrphanRetired {
+                        writer: w,
+                        generation: state.writers[w].generation?,
+                        key,
+                        committed: next.version > state.version,
+                    }
+                }
+            }
             Action::CommitTx(w) | Action::AbortTx(w) => Op::TxResolved {
                 writer: w,
                 id: state.prepared.as_ref()?.id,
@@ -1939,4 +2672,41 @@ pub fn steps(mode: &str, bound: usize, actions: &[String]) -> Option<Vec<Step>> 
         state = next;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod explorer_tests {
+    use super::Protocol;
+    use stateright::Model;
+
+    /// Files a prepared transaction names are not orphans: the drawing says so,
+    /// and shows one the store lacks as missing.
+    #[test]
+    fn prepared_files_are_named_and_missing_ones_shown() {
+        let model = Protocol::new("data-files-intent-retire-prepared", 2);
+        let path = crate::explorer::path_to(&model, |s| {
+            s.prepared
+                .as_ref()
+                .is_some_and(|t| t.files.iter().any(|f| s.store.contains(f)))
+        })
+        .expect("a stored prepared file");
+        let svg = model.as_svg(path).expect("data-files draws");
+        assert!(svg.contains("named by the prepared transaction"), "{svg}");
+
+        let model = Protocol::new(
+            "data-files-intent-retire-prepared-orphan-ignores-reservation",
+            2,
+        );
+        let path = crate::explorer::path_to(&model, |s| {
+            s.prepared
+                .as_ref()
+                .is_some_and(|t| t.files.iter().any(|f| !s.store.contains(f)))
+        })
+        .expect("a missing prepared file");
+        let svg = model.as_svg(path).expect("data-files draws");
+        assert!(
+            svg.contains("MISSING (prepared transaction names it)"),
+            "{svg}"
+        );
+    }
 }

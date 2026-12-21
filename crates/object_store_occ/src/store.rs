@@ -33,7 +33,7 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::TryStreamExt;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion};
+use object_store::{ObjectStore, PutMode, PutOptions, UpdateVersion};
 use snafu::{ResultExt, Snafu, ensure};
 use uuid::Uuid;
 
@@ -224,7 +224,7 @@ impl ObjectStoreState {
 #[async_trait]
 impl StateStore for ObjectStoreState {
     async fn read(&self, key: &Path) -> Result<Option<StateRecord>> {
-        let result = match self.store.get(key).await {
+        let result = match crate::immutable::get_durable(self.store.as_ref(), key).await {
             Ok(result) => result,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
             Err(source) => {

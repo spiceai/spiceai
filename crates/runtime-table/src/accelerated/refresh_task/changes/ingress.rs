@@ -237,6 +237,11 @@ impl RefreshTask {
         let mut built: VecDeque<ChangeStreamItem> = VecDeque::new();
         let mut carried: Option<SourceItem> = None;
         let mut source_ended = false;
+        // Set once the acceleration declines the snapshot bulk append, so the rest
+        // of that snapshot takes the sink without probing storage per envelope.
+        // Only a decline is remembered: an acceptance is probed again once pending
+        // writes have published, because those writes can make the table non-empty.
+        let mut snapshot_bulk_declined = false;
         let mut received_timestamp = None;
         let mut metadata_flush_count = 0_u64;
         let mut reload_requests = self.reload_requests.lock().take();
@@ -349,7 +354,60 @@ impl RefreshTask {
                 }
                 Event::Published(await_front(&mut pending).await)
             } else if let Some(envelope) = held.as_ref() {
-                if envelope.history_unavailable() {
+                if !envelope.is_snapshot_rows() {
+                    snapshot_bulk_declined = false;
+                }
+                let bulk_snapshot = envelope.is_snapshot_rows()
+                    && !envelope.history_unavailable()
+                    && !snapshot_bulk_declined
+                    && {
+                        let accepted = self.accelerator_takes_versioned_append().await;
+                        snapshot_bulk_declined = !accepted;
+                        accepted
+                    };
+                if bulk_snapshot {
+                    if pending.is_empty() {
+                        let Some(envelope) = held.take() else {
+                            continue;
+                        };
+                        match self
+                            .consume_snapshot(
+                                envelope,
+                                &mut source,
+                                &mut built,
+                                &mut carried,
+                                source_ended,
+                            )
+                            .await
+                        {
+                            Ok((boundary, rows)) => {
+                                if rows > 0 {
+                                    self.update_last_updated_at();
+                                    if let Some(cache) = context.caching.and_then(Weak::upgrade)
+                                        && let Err(error) = cache
+                                            .invalidate_for_refresh(context.dataset_name.clone())
+                                            .await
+                                        && !self.runtime_status.is_shutdown()
+                                    {
+                                        tracing::error!(
+                                            "Failed to invalidate cached query plans and search results for dataset {} after a refresh, so they may reflect the previous data until they expire: {error}",
+                                            context.dataset_name
+                                        );
+                                    }
+                                }
+                                // Re-enter source handling so heartbeats, readiness,
+                                // and timestamps retain their normal treatment.
+                                built.push_front(Ok(boundary));
+                            }
+                            Err(error) => {
+                                self.source_error(&context, &error).await;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    Event::Published(await_front(&mut pending).await)
+                } else if envelope.history_unavailable() {
                     if pending.is_empty() {
                         let Some(envelope) = held.take() else {
                             continue;
@@ -433,7 +491,7 @@ impl RefreshTask {
                     let timestamp = (!envelope.is_heartbeat())
                         .then(|| envelope.source_commit_ts_ms())
                         .flatten();
-                    let (committer, rows, ready, _) = envelope.into_lazy_parts();
+                    let (committer, rows, ready, _, _) = envelope.into_lazy_parts();
                     let options = WriteOptions {
                         recovery: if committer.supports_deferral() {
                             Recovery::Replayable
@@ -503,7 +561,10 @@ impl RefreshTask {
                             metrics::CDC_SOURCE_ARRIVAL_LAG_MS.record(lag, labels.dataset());
                         }
                     }
-                    if envelope.is_no_op_heartbeat() && !envelope.history_unavailable() {
+                    if envelope.is_no_op_heartbeat()
+                        && !envelope.history_unavailable()
+                        && !envelope.is_snapshot_rows()
+                    {
                         if envelope.is_dataset_ready() {
                             if let Some(last) = pending.back_mut() {
                                 last.ready = true;
@@ -603,6 +664,17 @@ impl RefreshTask {
                 return Ok(false);
             }
         }
+        // A change the indexes could not take is not applied. Stop, as for a change the
+        // sink could not build: the source position stays before it. Reading on would
+        // commit a later position past it.
+        if matches!(error, cdc::StreamError::Index(_)) {
+            let reason = error.to_string();
+            return Err(DataFusionError::Execution(format!(
+                "Changes stream for {} stopped: {}. No later change is applied until the dataset reloads or spiced restarts. If an index or embedding model refused the change, fix that index or model, or remove it from the dataset.",
+                context.dataset_name,
+                reason.trim_end_matches('.')
+            )));
+        }
         if handle_stream_error(error, context.dataset_name) != StreamErrorType::Transient {
             self.set_refresh_status(
                 context.refresh_sql,
@@ -690,7 +762,7 @@ impl RefreshTask {
             return false;
         }
         let no_op = envelope.is_no_op_heartbeat();
-        let (committer, batch, ready, _) = match envelope.into_parts_offloaded().await {
+        let (committer, batch, ready, _, _) = match envelope.into_parts_offloaded().await {
             Ok(parts) => parts,
             Err(error) => {
                 self.source_error(context, &DataFusionError::External(Box::new(error)))

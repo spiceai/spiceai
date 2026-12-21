@@ -373,6 +373,16 @@ pub fn set_global_memory_budget(bytes: u64) {
     GLOBAL_MEMORY_BUDGET.store(bytes, Ordering::Relaxed);
 }
 
+/// Bound the predicate cache and the per-file aggregate cache, which together
+/// may hold `bytes`, evicting what no longer fits. The runtime sizes `bytes`
+/// from its memory and counts it in what it reserves for Cayenne. The predicate
+/// cache takes two thirds and the per-file aggregate cache one third.
+pub fn set_scan_cache_budget(bytes: u64) {
+    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+    super::predicate_cache::set_budget(bytes / 3 * 2);
+    super::file_aggregate_cache::set_budget(bytes / 3);
+}
+
 /// Record whether the host is a T-family burstable EC2 instance (from IMDS).
 /// Idempotent; called by the runtime at table registration.
 pub fn set_cpu_burstable(burstable: bool) {
@@ -1286,6 +1296,12 @@ impl IngestStats {
     /// behind (a bake prunes only tombstones at or below its prefix cutoff, so
     /// this residual is the part of the index it could not remove) and when it
     /// committed.
+    /// The live deletion-index size the last committed bake left behind, or
+    /// `None` before the first one. See [`Self::record_bake`].
+    pub fn bake_residual(&self) -> Option<usize> {
+        self.inner.lock().bake_residual
+    }
+
     pub fn record_bake(&self, deletion_index_len: usize, now_ms: i64) {
         let mut inner = self.inner.lock();
         inner.bake_residual = Some(deletion_index_len);
@@ -3815,7 +3831,7 @@ fn clamp_move_usize(cur: usize, target: usize, (lo, hi): (usize, usize)) -> Opti
 /// tables' indexes grew linearly (`order_line` 3.4 M tombstones after 300 s) while
 /// query throughput rose 23 %, so a larger index costs the merge-on-read probe
 /// far less than the bake's prefix rewrites cost the whole process.
-const BAKE_TRIGGER_RESIDUAL_HEADROOM: usize = 4;
+pub(crate) const BAKE_TRIGGER_RESIDUAL_HEADROOM: usize = 4;
 
 /// The futile-bake backoff shared by both ladders: when the seq-prefix bake is
 /// futile at the current trigger, raise the trigger to

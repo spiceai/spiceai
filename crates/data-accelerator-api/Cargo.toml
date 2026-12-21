@@ -10,6 +10,11 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
+data_components = { path = "../data_components" }
+runtime-cluster = { path = "../runtime-cluster" }
+runtime-request-context = { path = "../runtime-request-context" }
+datafusion-ddl = { path = "../datafusion-ddl" }
+datafusion-dml = { path = "../datafusion-dml" }
 app = { path = "../app" }
 spicepod = { path = "../spicepod" }
 util = { path = "../util" }
@@ -18,6 +23,7 @@ arrow_tools = { path = "../arrow_tools" }
 async-trait.workspace = true
 datafusion.workspace = true
 datafusion-table-providers = { workspace = true }
+fs4.workspace = true
 futures.workspace = true
 hashbrown.workspace = true
 linkme.workspace = true
@@ -32,7 +38,6 @@ runtime-table-partition = { path = "../runtime-table-partition" }
 spice-table = { path = "../spice-table" }
 secrecy.workspace = true
 snafu.workspace = true
-sysinfo.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

@@ -100,11 +100,10 @@ fn date(name: &str) -> Field {
 /// tree from an older generator is regenerated rather than trusted.
 pub fn ensure_tpch_fixture(out_dir: &Path, scale_factor: f64) {
     let revision = super::generator_revision(include_str!("tpch_data.rs"));
-    if super::fixture_is_current(out_dir, &revision) {
-        return;
-    }
-    write_tpch_parquet(out_dir, scale_factor);
-    super::mark_fixture_complete(out_dir, &revision);
+    super::ensure_fixture(out_dir, &revision, |dir| {
+        write_tpch_parquet(dir, scale_factor);
+        true
+    });
 }
 
 pub fn write_tpch_parquet(out_dir: &Path, scale_factor: f64) {
@@ -230,7 +229,7 @@ fn supplier_batch(sf: f64) -> RecordBatch {
         nationkey.push(i32::try_from(s.s_nationkey).expect("s_nationkey fits i32"));
         phone.push(s.s_phone.to_string());
         acctbal.push(i128::from(s.s_acctbal.into_inner()));
-        comment.push(s.s_comment.clone());
+        comment.push(s.s_comment);
     }
     batch(
         vec![
