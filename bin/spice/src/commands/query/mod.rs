@@ -169,7 +169,7 @@ pub async fn execute(ctx: &RuntimeContext, args: &QueryArgs) -> Result<()> {
             &client,
             sql,
             !args.no_wait,
-            args.timeout.map(Into::into),
+            args.timeout,
             args.output,
         )
         .await;
