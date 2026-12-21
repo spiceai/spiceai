@@ -3929,6 +3929,11 @@ pub struct CayenneTableProvider {
     /// commit a merge missing rows.
     #[cfg(test)]
     test_drop_last_merge_group: Arc<AtomicBool>,
+    /// Test-only: while set, a write records no statistics for its files, as when
+    /// their footer statistics cannot be computed, so the catalog records 0 rows
+    /// for them.
+    #[cfg(test)]
+    test_skip_file_statistics: Arc<AtomicBool>,
     /// Test-only: while set, position deletes close the subset rewrite whatever a
     /// pass picks, as they do on a primary-key table that records them, so a test
     /// can drive the whole-table pass of a table with no primary key.
@@ -17818,6 +17823,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_drop_last_merge_group: Arc::default(),
             #[cfg(test)]
+            test_skip_file_statistics: Arc::default(),
+            #[cfg(test)]
             test_subset_rewrite_closed: Arc::default(),
             #[cfg(test)]
             test_fail_deletion_cache_refresh: Arc::default(),
@@ -19369,6 +19376,8 @@ impl CayenneTableProvider {
                     table_name: self.table_name().to_string(),
                     unkeyed_files: std::sync::atomic::AtomicUsize::new(0),
                     sketch: marks_unsketched.then(|| Arc::clone(&stats_accumulator)),
+                    #[cfg(test)]
+                    test_skip_statistics: self.test_skip_file_statistics.load(Ordering::Acquire),
                 },
             ));
         }
@@ -20984,6 +20993,8 @@ impl CayenneTableProvider {
             test_merge_groups: Arc::clone(&self.test_merge_groups),
             #[cfg(test)]
             test_drop_last_merge_group: Arc::clone(&self.test_drop_last_merge_group),
+            #[cfg(test)]
+            test_skip_file_statistics: Arc::clone(&self.test_skip_file_statistics),
             #[cfg(test)]
             test_subset_rewrite_closed: Arc::clone(&self.test_subset_rewrite_closed),
             #[cfg(test)]

@@ -3261,3 +3261,59 @@ async fn a_grouped_pass_missing_a_group_is_not_committed() {
     assert_eq!(scan_sorted_ids(provider).await, expected);
     assert_eq!(placed.ids_after_reopen(NAME).await, expected);
 }
+
+/// A placed table's catalog records 0 rows for a file whose footer statistics
+/// its writer could not compute, though the file holds rows. A pass over such a
+/// file cannot check its rows, so it is neither refused nor split: asked for
+/// groups, it merges as one, and every row of the picked files is there once,
+/// now and after a reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_over_a_file_of_unknown_rows_merges_as_one_group() {
+    const NAME: &str = "placed_unknown_row_count";
+    let placed = PlacedTable::create(NAME, one_file_per_append()).await;
+    let provider = &placed.provider;
+    let schema = id_value_schema();
+    for i in 0..4 {
+        insert_batch(provider, id_value_rows(&schema, i * 50, 50)).await;
+    }
+    provider
+        .test_skip_file_statistics
+        .store(true, Ordering::Release);
+    for i in 4..8 {
+        insert_batch(provider, id_value_rows(&schema, i * 50, 50)).await;
+    }
+    provider
+        .test_skip_file_statistics
+        .store(false, Ordering::Release);
+    let listed = list_current(provider).await;
+    let recorded: Vec<i64> = provider
+        .catalog()
+        .get_snapshot_files(provider.table_id(), &listed.snapshot_id)
+        .await
+        .expect("the snapshot's manifest")
+        .into_iter()
+        .map(|file| file.row_count)
+        .collect();
+    let mut sorted = recorded.clone();
+    sorted.sort_unstable();
+    assert_eq!(
+        (listed.files.len(), sorted),
+        (8, vec![0, 0, 0, 0, 50, 50, 50, 50]),
+        "fixture: eight files, four recorded without their rows: {recorded:?}"
+    );
+
+    provider.test_merge_groups.store(3, Ordering::Release);
+    assert!(
+        rewrite_subset(provider, &whole_set(&listed.files), &listed).await,
+        "the pass commits"
+    );
+
+    let expected: Vec<i64> = (0..400).collect();
+    assert_eq!(scan_sorted_ids(provider).await, expected);
+    assert_eq!(
+        list_current(provider).await.files.len(),
+        1,
+        "the pass merged as one group"
+    );
+    assert_eq!(placed.ids_after_reopen(NAME).await, expected);
+}
