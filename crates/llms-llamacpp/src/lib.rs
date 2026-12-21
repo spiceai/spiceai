@@ -6294,7 +6294,7 @@ mod tests {
     /// `get_weather` with `content` and [`EARLIER_REASONING`], as a client sends that turn back.
     fn earlier_call_prompt(
         template: &str,
-        content: serde_json::Value,
+        content: &serde_json::Value,
     ) -> std::result::Result<String, OpenAIError> {
         let mut request = weather_tools("auto");
         // gpt-oss's template renders each tool's description and fails on a tool without one.
@@ -6324,7 +6324,7 @@ mod tests {
     /// message's `reasoning_content` there.
     #[test]
     fn a_gpt_oss_prompt_renders_an_earlier_calls_reasoning_as_its_analysis() {
-        let prompt = earlier_call_prompt(GPT_OSS_TEMPLATE, serde_json::Value::Null)
+        let prompt = earlier_call_prompt(GPT_OSS_TEMPLATE, &serde_json::Value::Null)
             .expect("the conversation renders");
         assert!(
             prompt.contains(&format!(
@@ -6339,7 +6339,7 @@ mod tests {
     /// reasoning as the analysis.
     #[test]
     fn a_gpt_oss_prompt_renders_the_reasoning_not_the_content_beside_an_earlier_call() {
-        let prompt = earlier_call_prompt(GPT_OSS_TEMPLATE, serde_json::json!("Let me check."))
+        let prompt = earlier_call_prompt(GPT_OSS_TEMPLATE, &serde_json::json!("Let me check."))
             .expect("the conversation renders");
         assert!(
             prompt.contains(&format!(
@@ -6354,7 +6354,7 @@ mod tests {
     /// in a `<think>` block, from the message's `reasoning_content`.
     #[test]
     fn a_qwen3_prompt_renders_an_earlier_calls_reasoning_in_a_think_block() {
-        let prompt = earlier_call_prompt(QWEN3_TEMPLATE, serde_json::Value::Null)
+        let prompt = earlier_call_prompt(QWEN3_TEMPLATE, &serde_json::Value::Null)
             .expect("the conversation renders");
         assert!(
             prompt.contains(&format!(
@@ -6370,7 +6370,7 @@ mod tests {
     #[test]
     fn a_template_other_than_gpt_oss_gets_an_earlier_turns_reasoning_as_reasoning_content() {
         let template = "{% for m in messages %}{% if m.role == 'assistant' %}[{{ m.reasoning_content }}][{{ m.thinking }}][{{ m.content }}]{% endif %}{% endfor %}";
-        let prompt = earlier_call_prompt(template, serde_json::json!("Let me check."))
+        let prompt = earlier_call_prompt(template, &serde_json::json!("Let me check."))
             .expect("the conversation renders");
         assert_eq!(prompt, format!("[{EARLIER_REASONING}][][Let me check.]"));
     }
