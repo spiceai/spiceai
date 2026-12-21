@@ -5668,16 +5668,16 @@ mod tests {
         }
     }
 
-    /// An acceleration whose writes fail.
+    /// An empty acceleration whose writes fail.
     #[derive(Debug)]
     struct FailingWrites {
-        rows: Arc<dyn TableProvider>,
+        schema: SchemaRef,
     }
 
     #[async_trait::async_trait]
     impl TableProvider for FailingWrites {
         fn schema(&self) -> SchemaRef {
-            self.rows.schema()
+            Arc::clone(&self.schema)
         }
 
         fn table_type(&self) -> TableType {
@@ -5686,12 +5686,14 @@ mod tests {
 
         async fn scan(
             &self,
-            state: &dyn Session,
+            _state: &dyn Session,
             projection: Option<&Vec<usize>>,
-            filters: &[Expr],
-            limit: Option<usize>,
+            _filters: &[Expr],
+            _limit: Option<usize>,
         ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-            self.rows.scan(state, projection, filters, limit).await
+            Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+                datafusion::common::project_schema(&self.schema, projection)?,
+            )))
         }
 
         async fn insert_into(
@@ -5745,7 +5747,9 @@ mod tests {
             (
                 "writing the acceleration",
                 one_row(),
-                Arc::new(FailingWrites { rows: empty() }),
+                Arc::new(FailingWrites {
+                    schema: Arc::clone(&schema),
+                }),
             ),
         ];
         for (stopped, source, accelerator) in cases {
