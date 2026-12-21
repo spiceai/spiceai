@@ -2048,6 +2048,26 @@ impl ObjectNativeCatalog {
         &self,
         table_id: &str,
     ) -> crate::catalog::CatalogResult<()> {
+        self.settle_table_once_readable(table_id).await?;
+        self.for_table(table_id)
+            .reopens
+            .send_modify(|requests| *requests = requests.wrapping_add(1));
+        Ok(())
+    }
+
+    /// Settle every change of table `table_id` that is buffered or in
+    /// flight, committed or failed, then read its log's state back, so a
+    /// table opened afterwards sees every change of it that committed and
+    /// none can land later. [`Self::reopen_table_once_readable`] without the
+    /// request to reopen, for a table that is being replaced already.
+    ///
+    /// # Errors
+    ///
+    /// Returns the read's error while the log still cannot serve reads.
+    pub async fn settle_table_once_readable(
+        &self,
+        table_id: &str,
+    ) -> crate::catalog::CatalogResult<()> {
         let domain = self.for_table(table_id);
         // Its outcome does not matter here: a change that failed will never
         // commit, and a log stopped by an unknown outcome is read back below.
@@ -2059,9 +2079,6 @@ impl ObjectNativeCatalog {
             );
         }
         domain.read().await?;
-        domain
-            .reopens
-            .send_modify(|requests| *requests = requests.wrapping_add(1));
         Ok(())
     }
 
