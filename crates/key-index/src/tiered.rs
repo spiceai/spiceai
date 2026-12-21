@@ -1446,18 +1446,27 @@ fn pick_merge_within(runs: &[RunEntry], largest: usize) -> Option<Vec<usize>> {
     })
 }
 
+/// A run is rewritten alone once one in this many of its rows is of a retired
+/// file. A run too large to merge lets go of retired rows only by a rewrite,
+/// so this share is about the most of such a run that is rows no reader can
+/// reach; a rewrite builds at most three rows for each one it drops.
+const REWRITE_RETIRED_ROWS_IN: u128 = 4;
+
 /// The run to rewrite alone, without the rows of its retired files: among the
-/// runs at least half of whose rows are of retired files, the one that gives
-/// the most back. Such a rewrite builds only the rows the run keeps, no more
-/// than those it drops, and it is how an index short of room for a merge
-/// still lets go of rows no reader can reach. Files are weighed by their
-/// rows, not counted: a run can lose most of its files and few of its rows.
+/// runs at least a quarter of whose rows are of retired files
+/// ([`REWRITE_RETIRED_ROWS_IN`]), the one that gives the most back. Such a
+/// rewrite builds only the rows the run keeps, and it is how an index short
+/// of room for a merge still lets go of rows no reader can reach. Files are
+/// weighed by their rows, not counted: a run can lose most of its files and
+/// few of its rows.
 fn pick_rewrite(runs: &[RunEntry]) -> Option<usize> {
     runs.iter()
         .enumerate()
         .filter_map(|(i, entry)| {
             let retired = retired_rows(entry);
-            (retired > 0 && u128::from(retired) * 2 >= entry.run.rows as u128).then(|| {
+            let due = retired > 0
+                && u128::from(retired) * REWRITE_RETIRED_ROWS_IN >= entry.run.rows as u128;
+            due.then(|| {
                 (
                     bytes_of_rows(entry.run.heap_bytes(), retired, entry.run.rows),
                     i,
@@ -2257,8 +2266,8 @@ impl TieredIndex {
     }
 
     /// Merge [`MERGE_FANOUT`] runs of one size tier into one, if a tier has
-    /// that many; when no merge is made, rewrite alone a run at least half of
-    /// whose rows are of retired files, without them; and first rebuild the filter
+    /// that many; when no merge is made, rewrite alone a run at least a quarter
+    /// of whose rows are of retired files, without them; and first rebuild the filter
     /// over every run's keys if it is overfull. Returns whether it did any of
     /// them. Meant for a background task.
     ///
@@ -2323,16 +2332,16 @@ impl TieredIndex {
             .is_some_and(|counted| counted.bytes > largest && counted.is_of(&sources))
     }
 
-    /// Whether at least half of some run's rows are of retired files, so
-    /// that [`Self::rewrite_step_within`] has a run to rewrite.
+    /// Whether at least a quarter of some run's rows are of retired files,
+    /// so that [`Self::rewrite_step_within`] has a run to rewrite.
     #[must_use]
     pub fn rewrite_due(&self) -> bool {
         pick_rewrite(&self.layers.load().runs).is_some()
     }
 
     /// Rewrite alone, without the rows of its retired files, the run that
-    /// has lost at least half its rows and gives the most back, if `budget`
-    /// reserves the new run's bytes. Returns whether it did. Meant for a
+    /// has lost at least a quarter of its rows and gives the most back, if
+    /// `budget` reserves the new run's bytes. Returns whether it did. Meant for a
     /// background task, between the merges [`Self::merge_step_within`] makes.
     ///
     /// # Errors

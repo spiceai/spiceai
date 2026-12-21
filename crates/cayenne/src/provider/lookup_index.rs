@@ -2194,7 +2194,7 @@ impl LookupIndexState {
     /// Folds runs together in the background once a key holds more than
     /// [`MERGE_ABOVE_RUNS`], while the runs to fold are within
     /// [`Self::largest_merge`], so a lookup's cost stays bounded as writes
-    /// add runs; rewrites alone a run at least half of whose rows are of
+    /// add runs; rewrites alone a run at least a quarter of whose rows are of
     /// retired files, so those rows do not stay in memory until a merge
     /// happens to take their run; and rebuilds a key's filter once it is overfull (a
     /// publish never rebuilds it, so no write waits for that). One at a time,

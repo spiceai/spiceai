@@ -1174,20 +1174,24 @@ fn run_over<'a>(runs: &'a [Arc<IndexRun>], files: &[&str]) -> &'a Arc<IndexRun> 
         .unwrap_or_else(|| panic!("no run over {files:?}"))
 }
 
-/// With no merge due, a run that has lost at least half its files is
-/// rewritten alone without their rows: the one that gives the most back
-/// first, each reserved at exactly its new size. A run that lost fewer is
-/// left as it is.
+/// With no merge due, a run that has lost at least a quarter of its rows is
+/// rewritten alone without them: the one that gives the most back first,
+/// each reserved at exactly its new size. A run that lost fewer is left as it
+/// is.
 #[test]
-fn a_run_that_lost_half_its_files_is_rewritten_without_them() {
+fn a_run_that_lost_a_quarter_of_its_rows_is_rewritten_without_them() {
     let index = TieredIndex::new(encoder());
-    index.publish(runs_of_files(3, 4), &[]);
+    index.publish(runs_of_files(3, 5), &[]);
     let before = index.view().run_list();
-    // The first run loses two files, the second three, the third one.
+    // Of five files of fifty rows each, the first run loses two, the second
+    // three, the third one.
     index.publish(vec![], &["r0f0", "r0f1", "r1f0", "r1f1", "r1f3", "r2f2"]);
-    let live: BTreeSet<&str> = ["r0f2", "r0f3", "r1f2", "r2f0", "r2f1", "r2f3"].into();
+    let live: BTreeSet<&str> = [
+        "r0f2", "r0f3", "r0f4", "r1f2", "r1f4", "r2f0", "r2f1", "r2f3", "r2f4",
+    ]
+    .into();
     let rows = live_rows(&before, &live);
-    assert_eq!(rows.len(), 300, "fifty rows of each of the six live files");
+    assert_eq!(rows.len(), 450, "fifty rows of each of the nine live files");
     assert!(index.rewrite_due());
 
     let mut asked = Asked::answering(&index, true);
@@ -1195,11 +1199,11 @@ fn a_run_that_lost_half_its_files_is_rewritten_without_them() {
     assert!(index.rewrite_step_within(&mut asked).expect("rewrite"));
     assert!(
         !index.rewrite_due(),
-        "no run is left that lost half its files"
+        "no run is left that lost a quarter of its rows"
     );
     assert!(
         !index.merge_step_within(&mut asked).expect("no error"),
-        "the run that lost one file of four is left as it is"
+        "the run that lost one file of five is left as it is"
     );
     assert!(!index.rewrite_step_within(&mut asked).expect("no error"));
 
@@ -1207,7 +1211,7 @@ fn a_run_that_lost_half_its_files_is_rewritten_without_them() {
     assert_eq!(after.len(), 3);
     assert!(
         Arc::ptr_eq(
-            run_over(&after, &["r2f0", "r2f1", "r2f2", "r2f3"]),
+            run_over(&after, &["r2f0", "r2f1", "r2f2", "r2f3", "r2f4"]),
             &before[2]
         ),
         "the third run is the same run"
@@ -1215,10 +1219,10 @@ fn a_run_that_lost_half_its_files_is_rewritten_without_them() {
     assert_eq!(
         asked.reserved,
         [
-            (run_over(&after, &["r1f2"]).heap_bytes(), 3),
-            (run_over(&after, &["r0f2", "r0f3"]).heap_bytes(), 3),
+            (run_over(&after, &["r1f2", "r1f4"]).heap_bytes(), 3),
+            (run_over(&after, &["r0f2", "r0f3", "r0f4"]).heap_bytes(), 3),
         ],
-        "the run that lost three of its four files first, each at exactly its new size, and \
+        "the run that lost three of its five files first, each at exactly its new size, and \
          nothing asked for the third"
     );
     assert_eq!(
@@ -1226,7 +1230,7 @@ fn a_run_that_lost_half_its_files_is_rewritten_without_them() {
         rows,
         "every live row, and no other"
     );
-    for files in [&["r1f2"][..], &["r0f2", "r0f3"][..]] {
+    for files in [&["r1f2", "r1f4"][..], &["r0f2", "r0f3", "r0f4"][..]] {
         let run = run_over(&after, files);
         assert_eq!(run.len(), 50 * files.len(), "fifty rows a file");
         let restored = IndexRun::from_bytes(&run.to_bytes()).expect("a rewritten run reads back");
@@ -1418,20 +1422,20 @@ fn a_rewrite_weighs_retired_files_by_their_rows() {
     );
     assert!(!index.rewrite_due());
 
-    // Exactly half the rows: 450 of 900.
+    // Exactly a quarter of the rows: 225 of 900.
     let index = TieredIndex::new(encoder());
     index.publish(
         vec![run_of_keys(&[
-            ("x", (0..450).collect()),
-            ("y", (1_000..1_449).collect()),
+            ("x", (0..675).collect()),
+            ("y", (1_000..1_224).collect()),
             ("z", vec![5_000]),
         ])],
         &[],
     );
     index.publish(vec![], &["y"]);
-    assert!(!index.rewrite_due(), "449 of 900 rows");
+    assert!(!index.rewrite_due(), "224 of 900 rows");
     index.publish(vec![], &["z"]);
-    assert!(index.rewrite_due(), "450 of 900 rows");
+    assert!(index.rewrite_due(), "225 of 900 rows");
 }
 
 /// Four runs of the test below: each two files of `distinct` rows of keys of
@@ -1720,7 +1724,7 @@ fn a_merge_of_runs_that_keep_more_than_the_bound_is_not_made() {
 #[test]
 fn a_merge_that_was_not_made_keeps_its_count_until_its_sources_change() {
     let index = TieredIndex::new(encoder());
-    index.publish(runs_of_files(4, 4), &[]);
+    index.publish(runs_of_files(4, 5), &[]);
     let files: Vec<Arc<str>> = index
         .view()
         .run_list()
@@ -1751,8 +1755,10 @@ fn a_merge_that_was_not_made_keeps_its_count_until_its_sources_change() {
     );
     assert!(index.merging.lock().merge.is_some(), "and it is kept again");
 
-    // One file of one source retires: the kept count is of other sources.
-    index.publish(vec![], &["r3f3"]);
+    // One file of one source retires, a fifth of its rows, so the run is not
+    // rewritten alone: the kept count is of other sources.
+    index.publish(vec![], &["r3f4"]);
+    assert!(!index.rewrite_due());
     assert!(!index.merge_step_within(&mut refusing).expect("no error"));
     let [_, _, (recounted, 4)] = refusing.reserved[..] else {
         panic!("a third reservation: {:?}", refusing.reserved);
@@ -1766,7 +1772,7 @@ fn a_merge_that_was_not_made_keeps_its_count_until_its_sources_change() {
     let merged = index.view().run_list();
     assert_eq!(granting.reserved, [(recounted, 4)]);
     assert_eq!(merged[0].heap_bytes(), recounted, "the true count");
-    assert_eq!(merged[0].len(), 750, "fifty rows of each of fifteen files");
+    assert_eq!(merged[0].len(), 950, "fifty rows of each of nineteen files");
     assert!(
         index.merging.lock().merge.is_none(),
         "a merge made keeps no count"
