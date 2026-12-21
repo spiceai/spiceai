@@ -3349,7 +3349,7 @@ impl TableLayer for AcceleratedTable {
     ) -> Option<&'a Arc<dyn TableProvider>> {
         // Exhaustive on purpose: see `route`.
         match walk {
-            LayerWalk::Index => self.federated.try_table_provider_sync_ref(),
+            LayerWalk::Index => self.federated.index_provider_sync_ref(),
             LayerWalk::Read
             | LayerWalk::Source
             | LayerWalk::CdcDetection

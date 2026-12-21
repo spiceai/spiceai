@@ -176,6 +176,12 @@ pub struct DeferredTableProvider {
     failed_attempts: watch::Receiver<FailedAttempts>,
     /// Wakes the background task from its backoff to try the source again now.
     retry_now: Arc<Notify>,
+    /// The source's provider, for a dataset that keeps serving the rows its acceleration
+    /// holds with refreshes paused because this Spice version reads a column as another
+    /// type. Search finds the indexes over those rows on it (they are kept with the
+    /// connector's provider); nothing scans or refreshes from it. See
+    /// [`FederatedTable::index_provider_sync_ref`].
+    index_side: Arc<OnceLock<Arc<dyn TableProvider>>>,
 }
 
 /// The failed attempts of a [`DeferredTableProvider`]'s background task to get a
@@ -335,7 +341,7 @@ impl FederatedTable {
                         "{}",
                         retyping::paused_warning(&dataset.name.to_string(), &retypes, refused)
                     );
-                    return Self::Deferred(Self::new_deferred_reporting(
+                    let deferred = Self::new_deferred_reporting(
                         Arc::clone(&dataset),
                         source,
                         accelerated_schema,
@@ -343,7 +349,10 @@ impl FederatedTable {
                         engine_type_rewrites,
                         false,
                         None,
-                    ));
+                    );
+                    // Paused, it serves what it held, search indexes included.
+                    let _ = deferred.index_side.set(table_provider);
+                    return Self::Deferred(deferred);
                 }
             }
         }
@@ -705,6 +714,19 @@ impl FederatedTable {
         Some(Arc::clone(self.try_table_provider_sync_ref()?))
     }
 
+    /// The provider whose layers carry the source-side search indexes: the resolved
+    /// provider, or, for a dataset serving its acceleration with refreshes paused, the
+    /// source's provider its indexes are kept with. Index discovery only: reads and
+    /// refreshes go through [`Self::try_table_provider_sync_ref`], which stays `None`
+    /// for a paused dataset.
+    #[must_use]
+    pub fn index_provider_sync_ref(&self) -> Option<&Arc<dyn TableProvider>> {
+        match self {
+            Self::Immediate(table_provider) => Some(table_provider),
+            Self::Deferred(deferred) => deferred.table.get().or_else(|| deferred.index_side.get()),
+        }
+    }
+
     /// Attempts to return the [`TableProvider`] without waiting for a deferred [`TableProvider`] that has not resolved yet.
     ///
     /// Returns `None` until the [`DeferredTableProvider`] has resolved.
@@ -909,6 +931,8 @@ impl FederatedTable {
         let (failed_attempts_tx, failed_attempts) = watch::channel(FailedAttempts::default());
         let retry_now = Arc::new(Notify::new());
         let task_retry_now = Arc::clone(&retry_now);
+        let index_side = Arc::new(OnceLock::new());
+        let task_index_side = Arc::clone(&index_side);
         tokio::spawn(async move {
             let mut backoff = FibonacciBackoffBuilder::new().max_retries(None).build();
             let tracer = OnceTracer::new();
@@ -953,6 +977,9 @@ impl FederatedTable {
                                     retyping::decide(retypes.clone(), &constraint_columns, stored)
                                 });
                                 if let Some(OwnRetyping::Pause { retypes, refused }) = decision {
+                                    // Paused, it serves what it held, search indexes
+                                    // included.
+                                    let _ = task_index_side.set(Arc::clone(&table_provider));
                                     warn_once!(
                                         tracer,
                                         "{}",
@@ -1034,6 +1061,7 @@ impl FederatedTable {
             source_reached,
             failed_attempts,
             retry_now,
+            index_side,
         }
     }
 }
@@ -1126,6 +1154,7 @@ mod tests {
             source_reached: watch::channel(false).1,
             failed_attempts,
             retry_now,
+            index_side: Arc::new(OnceLock::new()),
         });
         (table, tx, task)
     }
