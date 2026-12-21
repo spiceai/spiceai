@@ -1424,7 +1424,10 @@ log until the process restarts. The guards above meet ordinary races instead:
 a delete or an overwrite applied since the compaction read the table. `apply`
 reports them as lost (`ApplyError::Lost`); the writer then changes nothing,
 answers `ChangeOvertaken`, and keeps the log running. The compaction drops its
-outputs, which no record names, and a later pass picks again.
+outputs, which no record names, and a later pass picks again, so a lost replace
+leaves its inputs live and none of its outputs. Only these race guards, and the
+writer's source-live check of a delete below, report lost; every other guard,
+of this record or any other, still stops the log.
 
 **A position delete names a live file.** A delete is planned against the files
 a scan listed. If a compaction retired its target file since, the rows are in
@@ -1437,7 +1440,9 @@ commit. The check is the writer's, not `apply`'s. `apply` also replays the log
 and loads checkpoints, where a refusal fails the dataset's open: a record an
 older build committed, or a checkpoint that keeps a vector whose file has gone,
 must still load. A committed record passed the check when its writer applied
-it. Remapping a lost delete onto the outputs instead of planning it again is
+it. The model checks the same split: the writer refuses the delete, and
+replaying the committed log, where an older build's vector on a retired file
+may sit, accepts it and reaches the writer's rows. Remapping a lost delete onto the outputs instead of planning it again is
 the next step ([Lost races](#lost-races)).
 
 **The commit.** The pass encodes its outputs at final keys with no table lock
@@ -1484,6 +1489,10 @@ replace; the snapshot guard is needed only once a snapshot switch carries files
 while a compaction runs, which no switch does today (cold promotion and full
 rewrites hold the compaction lock). `replace-in-place-no-output-name-guard`
 holds: a resent record's inputs were retired by its first copy.
+`replace-in-place-legacy-log` holds with an older build's deletion vector on a
+retired file in the log; `replace-in-place-legacy-log-check-in-replay`, which
+applies the source-live check in replay too, finds a committed log that no
+longer replays.
 
 ### Deletion vectors under CDC
 

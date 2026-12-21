@@ -3119,6 +3119,20 @@ fn concurrent_maintenance_runs() -> Vec<Run> {
             "no pass deletes a file the head names",
         ),
         (
+            "replace-in-place-legacy-log",
+            "replace-in-place",
+            "legacy-log",
+            1,
+            "",
+        ),
+        (
+            "replace-in-place-legacy-log-check-in-replay",
+            "replace-in-place",
+            "legacy-log-check-in-replay",
+            1,
+            "every committed log replays to the writer's state",
+        ),
+        (
             "replace-in-place-refused-resend-deletes",
             "replace-in-place",
             "refused-resend-deletes",
@@ -4440,6 +4454,9 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             }
             ("replace-in-place", "replace refused after a carrying switch") => {
                 run.mode.contains("carry-switch") && !run.mode.contains("no-snapshot-guard")
+            }
+            ("replace-in-place", "a log with an older build's delete on a retired file replays") => {
+                run.mode.contains("legacy-log")
             }
             ("replace-in-place", "an unknown outcome reads back as landed") => {
                 !run.mode.contains("readback-ignores-head")

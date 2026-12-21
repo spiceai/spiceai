@@ -48,8 +48,10 @@
 //! the output of every accepted replace is live in the current snapshot or
 //! retired, never stranded in a replaced snapshot, where no reader of the
 //! current one finds it and the orphan sweep reclaims it under the writer that
-//! published it; and no pass deletes the object of a file the head names as
-//! live or retired.
+//! published it; no pass deletes the object of a file the head names as live
+//! or retired; and replaying the committed log from the start, under the rules
+//! every reader applies, accepts every entry and reaches the writer's visible
+//! rows.
 //!
 //! Controls: `no-input-guard` accepts a replace whose inputs are no longer
 //! live (two passes over the same file both land); `no-applied-deletes-guard`
@@ -63,7 +65,11 @@
 //! manifest: stranded); `no-output-name-guard` accepts a resent record whose
 //! first copy landed, which the input guard alone refuses, since the first
 //! copy retired its inputs (rule not required: the name guard is the generic
-//! `AddFiles` one); `readback-ignores-head` resolves an unknown outcome as not
+//! `AddFiles` one); `legacy-log` adds a deletion vector an older build
+//! committed on a retired file, which every reader must still replay, since
+//! the source-live check of a new delete is the writer's alone, and
+//! `check-in-replay` makes replay apply that check too (the log no longer
+//! replays); `readback-ignores-head` resolves an unknown outcome as not
 //! landed without reading the head, and deletes a live output.
 //!
 //! Not modelled: keyed tables' key tombstones and per-file sequence ranges,
@@ -110,6 +116,18 @@ enum Record {
     Delete { file: u8, row: u8 },
 }
 
+/// An entry of the committed log, in commit order, as a reader replays it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Logged {
+    Append,
+    Overwrite,
+    CarrySwitch,
+    Record(Record),
+    /// A deletion vector an older build committed on a file a replace had
+    /// already retired: no check refused it when it was written.
+    Legacy { file: u8, row: u8 },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Request {
     record: Record,
@@ -153,6 +171,12 @@ pub(crate) struct State {
     stranded: bool,
     named_deleted: bool,
     requests: Vec<Request>,
+    /// Every committed entry, in order.
+    log: Vec<Logged>,
+    /// Replaying `log` with the rules every reader applies refused an entry or
+    /// reached other visible rows than the writer's.
+    replay_diverged: bool,
+    legacy: bool,
     compactors: Vec<Compactor>,
     deleter: Deleter,
     appends: u8,
@@ -182,6 +206,8 @@ pub(crate) enum Action {
     LoseResponse(usize),
     Resend(usize),
     ReadBack(usize),
+    /// An older build commits a deletion vector on a retired file.
+    LegacyDelete(u8),
 }
 
 impl Protocol {
@@ -225,6 +251,62 @@ impl Protocol {
         let ids = next.files.iter().map(|f| f.id).collect();
         next.replaced.push((next.snapshot, ids));
         next.snapshot += 1;
+    }
+    fn append(next: &mut State) {
+        let row = 2 + next.appends;
+        next.files.push(File {
+            id: next.next_id,
+            rows: vec![row],
+        });
+        next.files.sort();
+        next.next_id += 1;
+        next.appends += 1;
+        next.expected.push(row);
+        next.expected.sort_unstable();
+    }
+    fn overwrite(next: &mut State) {
+        let ids: Vec<u8> = next.files.iter().map(|f| f.id).collect();
+        next.retired.extend(ids);
+        next.retired.sort_unstable();
+        Self::replace_snapshot(next);
+        next.files = vec![File {
+            id: next.next_id,
+            rows: vec![OVERWRITE_ROW],
+        }];
+        next.dvs.clear();
+        next.next_id += 1;
+        next.overwrites += 1;
+        next.expected = vec![OVERWRITE_ROW];
+    }
+    /// The visible rows a reader reaches by replaying `log` from the start
+    /// under the rules every reader applies; `None` when it refuses an entry.
+    fn replay(&self, log: &[Logged]) -> Option<Vec<u8>> {
+        let mut state = self.init_states().into_iter().next()?;
+        for entry in log {
+            match entry {
+                Logged::Append => Self::append(&mut state),
+                Logged::Overwrite => Self::overwrite(&mut state),
+                Logged::CarrySwitch => {
+                    Self::replace_snapshot(&mut state);
+                    state.switches += 1;
+                }
+                Logged::Record(record) => {
+                    if !self.apply_as(&mut state, record, true) {
+                        return None;
+                    }
+                }
+                Logged::Legacy { file, row } => {
+                    let record = Record::Delete {
+                        file: *file,
+                        row: *row,
+                    };
+                    if !self.apply_as(&mut state, &record, true) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(Self::visible(&state.files, &state.dvs))
     }
     fn visible(files: &[File], dvs: &[(u8, u8)]) -> Vec<u8> {
         let mut rows: Vec<u8> = files
@@ -275,6 +357,13 @@ impl Protocol {
     /// Applies `record` to the head when its guards hold; returns whether it
     /// was accepted.
     fn apply(&self, next: &mut State, record: &Record) -> bool {
+        self.apply_as(next, record, false)
+    }
+    /// [`Self::apply`] by a writer, or with `replaying` by a reader replaying
+    /// the log: the source-live check of a new delete is the writer's alone,
+    /// so a reader accepts a delete on a file a replace retired, which an
+    /// older build may have committed.
+    fn apply_as(&self, next: &mut State, record: &Record, replaying: bool) -> bool {
         match record {
             Record::Replace { pass, .. } => {
                 let snapshot_ok = self.has("no-snapshot-guard") || next.snapshot == pass.snapshot;
@@ -334,7 +423,12 @@ impl Protocol {
                 true
             }
             Record::Delete { file, row } => {
-                if !(self.has("delete-no-source-live-guard") || Self::live(next, *file)) {
+                let checked = if replaying {
+                    self.has("check-in-replay")
+                } else {
+                    !self.has("delete-no-source-live-guard")
+                };
+                if checked && !Self::live(next, *file) {
                     return false;
                 }
                 next.dvs.push((*file, *row));
@@ -420,6 +514,9 @@ impl Model for Protocol {
             stranded: false,
             named_deleted: false,
             requests: Vec::new(),
+            log: Vec::new(),
+            replay_diverged: false,
+            legacy: false,
             compactors: vec![Compactor::Idle { passes: PASSES }; self.compactors()],
             deleter: if self.has("no-delete") {
                 Deleter::Done
@@ -442,7 +539,7 @@ impl Model for Protocol {
     }
 
     fn actions(&self, s: &State, actions: &mut Vec<Action>) {
-        if s.broken || s.stranded || s.named_deleted {
+        if s.broken || s.stranded || s.named_deleted || s.replay_diverged {
             return;
         }
         if s.appends < self.append_limit() {
@@ -450,6 +547,11 @@ impl Model for Protocol {
         }
         if s.overwrites < self.overwrite_limit() {
             actions.push(Action::Overwrite);
+        }
+        if self.has("legacy-log") && !s.legacy {
+            for &file in &s.retired {
+                actions.push(Action::LegacyDelete(file));
+            }
         }
         if s.switches < self.switch_limit() {
             actions.push(Action::CarrySwitch);
@@ -507,37 +609,30 @@ impl Model for Protocol {
         let mut next = s.clone();
         match action {
             Action::Append => {
-                let row = 2 + s.appends;
-                next.files.push(File {
-                    id: s.next_id,
-                    rows: vec![row],
-                });
-                next.files.sort();
-                next.next_id += 1;
-                next.appends += 1;
-                next.expected.push(row);
-                next.expected.sort_unstable();
+                Self::append(&mut next);
+                next.log.push(Logged::Append);
                 Self::check(&mut next);
             }
             Action::Overwrite => {
-                for f in &s.files {
-                    next.retired.push(f.id);
-                }
-                next.retired.sort_unstable();
-                Self::replace_snapshot(&mut next);
-                next.files = vec![File {
-                    id: s.next_id,
-                    rows: vec![OVERWRITE_ROW],
-                }];
-                next.dvs.clear();
-                next.next_id += 1;
-                next.overwrites += 1;
-                next.expected = vec![OVERWRITE_ROW];
+                Self::overwrite(&mut next);
+                next.log.push(Logged::Overwrite);
                 Self::check(&mut next);
             }
             Action::CarrySwitch => {
                 Self::replace_snapshot(&mut next);
                 next.switches += 1;
+                next.log.push(Logged::CarrySwitch);
+                Self::check(&mut next);
+            }
+            Action::LegacyDelete(file) => {
+                if s.legacy || !s.retired.contains(&file) {
+                    return None;
+                }
+                // The older build checked nothing, so the vector lands as written.
+                next.dvs.push((file, 0));
+                next.dvs.sort_unstable();
+                next.log.push(Logged::Legacy { file, row: 0 });
+                next.legacy = true;
                 Self::check(&mut next);
             }
             Action::PlanPass(c, mask) => {
@@ -601,6 +696,9 @@ impl Model for Protocol {
                 let record = s.requests.get(i)?.record.clone();
                 let accepted = self.apply(&mut next, &record);
                 next.requests[i].outcome = Some(accepted);
+                if accepted {
+                    next.log.push(Logged::Record(record.clone()));
+                }
                 // Only this pass's own copies name its output, so a refused copy
                 // whose output the head already names lost to its first copy.
                 if !accepted
@@ -735,6 +833,10 @@ impl Model for Protocol {
                     Record::Delete { .. } => true,
                 }
         });
+        if next.log != s.log && self.replay(&next.log) != Some(Self::visible(&next.files, &next.dvs))
+        {
+            next.replay_diverged = true;
+        }
         (next != *s).then_some(next)
     }
 
@@ -752,6 +854,9 @@ impl Model for Protocol {
             Action::LoseResponse(i) => format!("request {i}'s response is lost"),
             Action::Resend(c) => format!("pass {c} resends its record"),
             Action::ReadBack(c) => format!("pass {c} resolves its unknown outcome from the head"),
+            Action::LegacyDelete(file) => {
+                format!("an older build commits a deletion vector on retired file {file}")
+            }
         }
     }
 
@@ -773,6 +878,14 @@ impl Model for Protocol {
             Property::always(
                 "no pass deletes a file the head names",
                 |_, s: &State| !s.named_deleted,
+            ),
+            Property::always(
+                "every committed log replays to the writer's state",
+                |_, s: &State| !s.replay_diverged,
+            ),
+            Property::sometimes(
+                "a log with an older build's delete on a retired file replays",
+                |_, s: &State| s.legacy,
             ),
             Property::sometimes(
                 "replace lands over an append committed after its capture",
