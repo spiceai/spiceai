@@ -1684,7 +1684,7 @@ impl Runtime {
         resolved_refresh_mode: RefreshMode,
         checkpoint_schema: arrow_schema::SchemaRef,
         reason: &SourceUnavailable,
-        engine_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
+        stored: runtime_table::federated::retyping::StoredAcceleration,
     ) -> (Arc<Dataset>, FederatedTable) {
         let ds = Self::apply_inferred_acceleration(
             Arc::clone(ds),
@@ -1716,7 +1716,8 @@ impl Runtime {
             refresh_source,
             checkpoint_schema,
             self.status.shutdown_token(),
-            engine_type_rewrites,
+            stored.engine_type_rewrites,
+            Some(stored),
         );
         if resolved_refresh_mode != RefreshMode::Snapshot {
             reason.log_serving_from_acceleration(&ds.name);
@@ -1730,6 +1731,51 @@ impl Runtime {
     /// not count: registering without the source could build the accelerator without
     /// a key its table has, so that dataset waits for its source once, and its next
     /// checkpoint records the key.
+    /// Whether `ds`'s acceleration, checkpointed with `schema`, can hold a column its
+    /// connector has begun to read as another Arrow type since the checkpoint was written
+    /// ([`DataConnectorFactory::may_hold_retyped_columns`](data_connector_api::DataConnectorFactory::may_hold_retyped_columns)).
+    /// Such a dataset waits for its source before serving, once: registering against its
+    /// source tells the connector's change from the source's, and the dataset's next
+    /// checkpoint records the revision.
+    async fn checkpoint_may_hold_retyped_columns(
+        ds: &Dataset,
+        schema: &arrow_schema::Schema,
+    ) -> bool {
+        // Only a schema that could hold one at all has its recorded revision read.
+        if !crate::dataconnector::connector_may_hold_retyped_columns(ds.source(), schema, 0).await {
+            return false;
+        }
+        // A revision that cannot be read is taken as none: the dataset waits for its
+        // source rather than serve columns that may have been read the old way.
+        let revision = match crate::dataaccelerator::spice_sys::dataset_checkpointer(
+            ds,
+            ds.runtime.accelerator_engine_registry(),
+            runtime_acceleration::sidecar::OpenOption::OpenExisting,
+            runtime_acceleration::snapshot::SnapshotBehavior::Disabled,
+        )
+        .await
+        {
+            Ok(checkpoint) => checkpoint
+                .get_type_mapping_revision()
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0),
+            Err(_) => 0,
+        };
+        if !crate::dataconnector::connector_may_hold_retyped_columns(ds.source(), schema, revision)
+            .await
+        {
+            return false;
+        }
+        tracing::debug!(
+            dataset = %ds.name,
+            "The acceleration checkpoint for dataset {} was written before this Spice version's reading of its source's types, so it waits for its source before serving.",
+            ds.name
+        );
+        true
+    }
+
     async fn existing_acceleration_schema(ds: &Dataset) -> Option<arrow_schema::SchemaRef> {
         // Only a load: a schema recorded for an acceleration no refresh loads is not
         // one, and serving it would hide a dataset whose refresh mode changed.
@@ -1790,14 +1836,22 @@ impl Runtime {
                 .downcast_ref::<ReconnectingConnector>()
                 .is_some_and(|connector| !connector.is_connected())
             && let Some(checkpoint_schema) = Self::existing_acceleration_schema(&ds).await
+            && !Self::checkpoint_may_hold_retyped_columns(&ds, &checkpoint_schema).await
         {
+            let stored = crate::dataaccelerator::stored_acceleration(
+                &self.accelerator_engine_registry,
+                &ds,
+                resolved_refresh_mode,
+                engine_type_rewrites,
+            )
+            .await;
             return Ok(self.defer_to_existing_acceleration(
                 &ds,
                 data_connector,
                 resolved_refresh_mode,
                 checkpoint_schema,
                 &SourceUnavailable::NotContacted,
-                engine_type_rewrites,
+                stored,
             ));
         }
 
@@ -1846,13 +1900,20 @@ impl Runtime {
                 if !snapshot_fallback
                     && let Some(checkpoint_schema) = Self::existing_acceleration_schema(&ds).await
                 {
+                    let stored = crate::dataaccelerator::stored_acceleration(
+                        &self.accelerator_engine_registry,
+                        &ds,
+                        resolved_refresh_mode,
+                        engine_type_rewrites,
+                    )
+                    .await;
                     return Ok(self.defer_to_existing_acceleration(
                         &ds,
                         data_connector,
                         resolved_refresh_mode,
                         checkpoint_schema,
                         &SourceUnavailable::failed(&err),
-                        engine_type_rewrites,
+                        stored,
                     ));
                 }
                 let message = load_failure_status(&ds, &err.to_string());
@@ -4714,6 +4775,18 @@ fn localpod_chain_pending(
 fn localpod_parent(ds: &Dataset) -> Option<ResolvedTableReference> {
     (ds.source() == LOCALPOD_DATACONNECTOR)
         .then(|| resolve_table_reference(TableReference::parse_str(ds.path())))
+}
+
+/// Whether a `localpod` dataset of the app reads through `ds`.
+pub(crate) fn followed_by_localpod(ds: &Dataset) -> bool {
+    let name = resolve_table_reference(ds.name.clone());
+    ds.app.datasets.iter().any(|candidate| {
+        spicepod::component::find_first_delimiter(&candidate.from).is_some_and(|(at, len)| {
+            candidate.from[..at] == *LOCALPOD_DATACONNECTOR
+                && resolve_table_reference(TableReference::parse_str(&candidate.from[at + len..]))
+                    == name
+        })
+    })
 }
 
 /// Whether `name` is a `localpod` dataset queued in `localpod_by_parent`. A queued dataset

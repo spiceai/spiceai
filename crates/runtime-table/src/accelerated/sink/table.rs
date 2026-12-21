@@ -128,7 +128,7 @@ fn narrowing_schema_cast_changes(
 /// the table and no operator action will stop it.
 /// Why a write whose timestamps gained or lost a time zone against the stored ones writes
 /// nothing: a cast between the two keeps each stored number and changes what it means.
-fn zone_change_refusal(dataset: &str, columns: &[String]) -> String {
+pub(super) fn zone_change_refusal(dataset: &str, columns: &[String]) -> String {
     let noun = if columns.len() == 1 {
         "column"
     } else {

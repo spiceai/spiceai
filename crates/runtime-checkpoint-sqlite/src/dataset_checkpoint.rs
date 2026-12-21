@@ -564,8 +564,7 @@ mod tests {
     async fn test_sqlite_type_mapping_revision() {
         let checkpoint = create_in_memory_sqlite_checkpoint().await;
         let schema = Schema::new(vec![Field::new("x", DataType::Float32, true)]);
-        let legacy_json =
-            serde_json::to_string(&schema).expect("a schema serializes to JSON");
+        let legacy_json = serde_json::to_string(&schema).expect("a schema serializes to JSON");
         assert!(
             !legacy_json.contains(arrow_tools::type_mapping::TYPE_MAPPING_REVISION_KEY),
             "the legacy row must not carry the revision: {legacy_json}"

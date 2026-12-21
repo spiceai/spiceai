@@ -24,7 +24,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_schema::SchemaRef;
+use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use data_components::cdc::{AccelerationContents, ChangesStream};
 use datafusion::datasource::TableProvider;
@@ -205,6 +205,21 @@ pub trait DataConnectorFactory: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = NewDataConnectorResult> + Send + 'a>>;
 
     fn supports_unsupported_type_action(&self) -> bool {
+        false
+    }
+
+    /// Whether an acceleration checkpointed with `schema` at type-mapping revision
+    /// `revision` ([`TYPE_MAPPING_REVISION`](arrow_tools::type_mapping::TYPE_MAPPING_REVISION);
+    /// 0 for one recorded before any) can hold a column this connector has since begun to
+    /// read as another Arrow type ([`DataConnector::retyped_columns`]). Such a dataset waits
+    /// for its source when it starts, rather than serve its acceleration first, so that the
+    /// change is recognized as Spice's own before any refresh reads the column. False for a
+    /// connector that never retyped a column.
+    ///
+    /// Never true at a revision when false at an older one: the runtime asks at revision 0
+    /// before it reads the revision a checkpoint records.
+    fn may_hold_retyped_columns(&self, schema: &Schema, revision: u32) -> bool {
+        let _ = (schema, revision);
         false
     }
 

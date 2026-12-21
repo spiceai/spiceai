@@ -342,6 +342,7 @@ impl FederatedTable {
                         shutdown_token,
                         engine_type_rewrites,
                         false,
+                        None,
                     ));
                 }
             }
@@ -630,7 +631,8 @@ impl FederatedTable {
     ///
     /// `engine_type_rewrites` are as for [`Self::new`]: the source the task reaches
     /// serves the acceleration once its schema differs from the checkpoint's by no more
-    /// than them.
+    /// than them. `stored` says what the acceleration could do with a column this build
+    /// reads as another type, so that the warning for one names the right fix.
     #[must_use]
     pub fn new_deferred(
         dataset: Arc<DatasetSpec>,
@@ -638,13 +640,16 @@ impl FederatedTable {
         checkpoint_schema: SchemaRef,
         shutdown_token: CancellationToken,
         engine_type_rewrites: TypeRewriteRules,
+        stored: Option<StoredAcceleration>,
     ) -> Self {
-        let mut deferred = Self::new_deferred_with_schema(
+        let mut deferred = Self::new_deferred_reporting(
             dataset,
             source,
             checkpoint_schema,
             shutdown_token,
             engine_type_rewrites,
+            true,
+            stored,
         );
         deferred.awaits_source = true;
         Self::Deferred(deferred)
@@ -873,12 +878,15 @@ impl FederatedTable {
             shutdown_token,
             engine_type_rewrites,
             true,
+            None,
         )
     }
 
     /// [`Self::new_deferred_with_schema`], which warns once when the source it reaches has
     /// another schema only if `report_mismatch`: a caller that already said why the
-    /// dataset serves its acceleration passes `false`.
+    /// dataset serves its acceleration passes `false`. When the difference is only columns
+    /// this build reads as another type, `stored` decides whether the warning says the
+    /// dataset pauses or that a restart loads the new types; without it, a restart.
     fn new_deferred_reporting(
         dataset: Arc<DatasetSpec>,
         source: Arc<dyn RefreshSource>,
@@ -886,6 +894,7 @@ impl FederatedTable {
         shutdown_token: CancellationToken,
         engine_type_rewrites: TypeRewriteRules,
         report_mismatch: bool,
+        stored: Option<StoredAcceleration>,
     ) -> DeferredTableProvider {
         let constraints =
             crate::accelerated::checkpoint_primary_key::acceleration_primary_key(&schema);
@@ -930,12 +939,32 @@ impl FederatedTable {
                             .await
                             {
                                 // Registered with the stored types before the source
-                                // answered: a refresh would cast the new types to them.
-                                warn_once!(
-                                    tracer,
-                                    "{}",
-                                    retyping::restart_warning(&dataset_name.to_string(), &retypes)
-                                );
+                                // answered: a refresh would cast the new types to them,
+                                // so the dataset keeps serving them. A start that reaches
+                                // the source loads the new types, unless the acceleration
+                                // cannot take them at all.
+                                let name = dataset_name.to_string();
+                                let decision = stored.map(|stored| {
+                                    let constraint_columns = dataset_constraint_columns(
+                                        &dataset,
+                                        table_provider.constraints(),
+                                        &federated_schema,
+                                    );
+                                    retyping::decide(retypes.clone(), &constraint_columns, stored)
+                                });
+                                if let Some(OwnRetyping::Pause { retypes, refused }) = decision {
+                                    warn_once!(
+                                        tracer,
+                                        "{}",
+                                        retyping::paused_warning(&name, &retypes, refused)
+                                    );
+                                } else {
+                                    warn_once!(
+                                        tracer,
+                                        "{}",
+                                        retyping::restart_warning(&name, &retypes)
+                                    );
+                                }
                             } else {
                                 warn_once!(tracer, "{}", error);
                             }

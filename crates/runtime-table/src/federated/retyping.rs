@@ -85,6 +85,9 @@ pub enum ReloadRefused {
     Index,
     /// The column is in the acceleration's primary key or an index.
     KeyColumn,
+    /// `localpod:` datasets load from the acceleration's refreshes into accelerations of
+    /// their own, which keep the types they store.
+    Followed,
 }
 
 impl ReloadRefused {
@@ -108,6 +111,19 @@ impl ReloadRefused {
             Self::KeyColumn => {
                 "the column is part of the acceleration's primary key or of an index, whose type a load cannot change"
             }
+            Self::Followed => {
+                "`localpod` datasets load from its refreshes into accelerations that keep the types they store"
+            }
+        }
+    }
+
+    /// The files to delete for the next start to load the source at the new types.
+    fn files(self) -> &'static str {
+        match self {
+            Self::Followed => {
+                "the acceleration's files, and those of the `localpod` datasets that read through it,"
+            }
+            _ => "the acceleration's files",
         }
     }
 }
@@ -183,7 +199,7 @@ pub async fn recognize(
     Some(decide(retypes, constraint_columns, acceleration))
 }
 
-fn decide(
+pub(crate) fn decide(
     retypes: Vec<OwnRetype>,
     constraint_columns: &[String],
     acceleration: StoredAcceleration,
@@ -209,8 +225,9 @@ fn decide(
 pub fn paused_warning(dataset: &str, retypes: &[OwnRetype], refused: ReloadRefused) -> String {
     let columns = describe(retypes);
     let cause = refused.cause();
+    let files = refused.files();
     format!(
-        "Failed to refresh dataset '{dataset}', so it serves the rows its acceleration holds and loads no new ones. Cause: this Spice version reads {columns}, and {cause}. To keep serving the rows the acceleration holds, leave it as it is. To load the new types, delete the acceleration's files and restart: the acceleration then holds only the rows the source still has. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change"
+        "Failed to refresh dataset '{dataset}', so it serves the rows its acceleration holds and loads no new ones. Cause: this Spice version reads {columns}, and {cause}. To keep serving the rows the acceleration holds, leave it as it is. To load the new types, delete {files} and restart: the acceleration then holds only the rows the source still has. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change"
     )
 }
 
@@ -327,6 +344,15 @@ mod tests {
         assert_eq!(
             paused_warning("odbc_seoul", &[ts(), v()], ReloadRefused::Append),
             "Failed to refresh dataset 'odbc_seoul', so it serves the rows its acceleration holds and loads no new ones. Cause: this Spice version reads column 'ts' (PostgreSQL timestamptz) as Timestamp(µs, \"UTC\"), not as the Timestamp(µs) the acceleration stores; column 'v' (PostgreSQL double precision) as Float64, not as the Float32 the acceleration stores, and an append acceleration holds rows its source may no longer have, so no refresh loads it again. To keep serving the rows the acceleration holds, leave it as it is. To load the new types, delete the acceleration's files and restart: the acceleration then holds only the rows the source still has. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change"
+        );
+    }
+
+    /// A dataset `localpod` datasets read through names their files as well as its own.
+    #[test]
+    fn the_paused_warning_of_a_followed_dataset_names_its_followers_files() {
+        assert_eq!(
+            paused_warning("odbc_seoul", &[v()], ReloadRefused::Followed),
+            "Failed to refresh dataset 'odbc_seoul', so it serves the rows its acceleration holds and loads no new ones. Cause: this Spice version reads column 'v' (PostgreSQL double precision) as Float64, not as the Float32 the acceleration stores, and `localpod` datasets load from its refreshes into accelerations that keep the types they store. To keep serving the rows the acceleration holds, leave it as it is. To load the new types, delete the acceleration's files, and those of the `localpod` datasets that read through it, and restart: the acceleration then holds only the rows the source still has. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change"
         );
     }
 

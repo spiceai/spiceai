@@ -51,6 +51,12 @@ pub(crate) async fn stored_acceleration(
     let Some(acceleration) = ds.acceleration.as_ref() else {
         return StoredAcceleration::unchangeable(engine_type_rewrites, ReloadRefused::Engine);
     };
+    // A refresh writes the same rows into the accelerations of the `localpod` datasets that
+    // follow this one, which keep the types they store: neither a widening nor a load at
+    // the new types may reach them through a cast.
+    if crate::init::dataset::followed_by_localpod(ds) {
+        return StoredAcceleration::unchangeable(engine_type_rewrites, ReloadRefused::Followed);
+    }
     let widens_in_place = refresh_mode != RefreshMode::Caching
         && runtime_component::schema_evolution::engine_supports_in_place_evolution(
             acceleration.engine,

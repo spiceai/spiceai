@@ -365,6 +365,14 @@ impl DataConnectorFactory for ODBCFactory {
         self
     }
 
+    fn may_hold_retyped_columns(&self, schema: &arrow::datatypes::Schema, revision: u32) -> bool {
+        revision < odbcconn::RETYPED_AT
+            && schema
+                .fields()
+                .iter()
+                .any(|field| odbcconn::may_be_retyped(field.data_type()))
+    }
+
     fn create<'a>(
         &'a self,
         params: ConnectorParams,
@@ -497,6 +505,46 @@ mod test {
     use datafusion::logical_expr::cast;
     use datafusion::prelude::col;
     use datafusion::sql::unparser::Unparser;
+
+    /// Which ODBC accelerations wait for their source at the first start after an
+    /// upgrade: one checkpointed before ODBC read PostgreSQL's `timestamptz` and `double
+    /// precision` as other types, holding a column of the type that build read them as (a
+    /// timestamp without a zone, a `Float32`). Any other waits for nothing it could hold.
+    #[test]
+    fn only_an_older_checkpoint_with_a_retypable_column_waits_for_its_source() {
+        use datafusion::arrow::datatypes::{Field, Schema, TimeUnit};
+
+        let factory = ODBCFactory::new();
+        let schema = |data_type: &DataType| {
+            Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("c", data_type.clone(), true),
+            ])
+        };
+        let naive = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let cases = [
+            (naive.clone(), 0, true),
+            (DataType::Timestamp(TimeUnit::Nanosecond, None), 0, true),
+            (DataType::Float32, 0, true),
+            (
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                0,
+                false,
+            ),
+            (DataType::Float64, 0, false),
+            (DataType::Utf8, 0, false),
+            (naive, 1, false),
+            (DataType::Float32, 1, false),
+            (DataType::Float32, 2, false),
+        ];
+        for (data_type, revision, waits) in cases {
+            assert_eq!(
+                factory.may_hold_retyped_columns(&schema(&data_type), revision),
+                waits,
+                "a `{data_type}` column checkpointed at revision {revision}"
+            );
+        }
+    }
 
     #[test]
     fn databricks_string_literals_read_back_as_their_value() {

@@ -102,6 +102,23 @@ pub async fn get_connector_factory(name: &str) -> Option<Arc<dyn DataConnectorFa
     guard.get(name).map(Arc::clone)
 }
 
+/// Whether an acceleration of a dataset from the connector named `name`, checkpointed with
+/// `schema` at type-mapping revision `revision`, can hold a column the connector has since
+/// begun to read as another type
+/// ([`DataConnectorFactory::may_hold_retyped_columns`]); false for a connector that is not
+/// registered.
+pub(crate) async fn connector_may_hold_retyped_columns(
+    name: &str,
+    schema: &arrow::datatypes::Schema,
+    revision: u32,
+) -> bool {
+    DATA_CONNECTOR_FACTORY_REGISTRY
+        .lock()
+        .await
+        .get(name)
+        .is_some_and(|factory| factory.may_hold_retyped_columns(schema, revision))
+}
+
 /// Create a new `DataConnector` by name.
 ///
 /// # Returns
@@ -511,15 +528,12 @@ mod tests {
     async fn every_wrapper_forwards_the_columns_its_source_reads_as_another_type() {
         let runtime = Arc::new(crate::Runtime::builder().build().await);
         let ds = Arc::new(
-            crate::component::dataset::builder::DatasetBuilder::try_new(
-                "odbc:r".into(),
-                "r",
-            )
-            .expect("valid dataset")
-            .with_app(Arc::new(app::AppBuilder::new("retyped_columns").build()))
-            .with_runtime(Arc::clone(&runtime))
-            .build()
-            .expect("valid dataset"),
+            crate::component::dataset::builder::DatasetBuilder::try_new("odbc:r".into(), "r")
+                .expect("valid dataset")
+                .with_app(Arc::new(app::AppBuilder::new("retyped_columns").build()))
+                .with_runtime(Arc::clone(&runtime))
+                .build()
+                .expect("valid dataset"),
         );
         let context = crate::dataconnector::parameters::RuntimeConnectorContext::for_dataset(&ds);
         let inner: Arc<dyn DataConnector> = Arc::new(CapableSource);
@@ -530,9 +544,8 @@ mod tests {
                 Box::pin(async move { Ok(inner) })
             }
         });
-        let reconnecting: Arc<dyn DataConnector> = Arc::new(
-            crate::dataconnector::reconnecting::ReconnectingConnector::new("odbc", build),
-        );
+        let reconnecting: Arc<dyn DataConnector> =
+            Arc::new(crate::dataconnector::reconnecting::ReconnectingConnector::new("odbc", build));
         let wrappers: Vec<(&str, Arc<dyn DataConnector>)> = vec![
             (
                 "DeferredConnector",
@@ -566,10 +579,11 @@ mod tests {
                 retyped_by_the_source(),
                 "{name} must forward the columns its source reads as another type"
             );
-            let refresh_source = crate::dataconnector::refresh_source::ConnectorRefreshSource::new_arc(
-                wrapper,
-                Arc::clone(&ds),
-            );
+            let refresh_source =
+                crate::dataconnector::refresh_source::ConnectorRefreshSource::new_arc(
+                    wrapper,
+                    Arc::clone(&ds),
+                );
             assert_eq!(
                 runtime_table::refresh_source::RefreshSource::retyped_columns(
                     refresh_source.as_ref()

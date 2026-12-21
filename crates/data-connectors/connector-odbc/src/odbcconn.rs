@@ -58,6 +58,19 @@ use util::shutdown_signal;
 
 type Result<T, E = GenericError> = std::result::Result<T, E>;
 
+/// The [`TYPE_MAPPING_REVISION`](arrow_tools::type_mapping::TYPE_MAPPING_REVISION) from
+/// which ODBC reads a PostgreSQL `timestamptz` as a UTC instant and a `double precision`
+/// as a `Float64`.
+pub const RETYPED_AT: u32 = 1;
+
+/// Whether a column stored as `data_type` before [`RETYPED_AT`] can be one ODBC now reads
+/// as another type ([`ResultSchema::retyped_columns`]): a timestamp without a zone, as a
+/// `timestamptz` was read, or a `Float32`, as a `double precision` was.
+#[must_use]
+pub fn may_be_retyped(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Timestamp(_, None) | DataType::Float32)
+}
+
 pub trait ODBCSyncParameter: InputParameter + Sync + Send + DynClone {
     fn as_input_parameter(&self) -> &dyn InputParameter;
 }
@@ -562,8 +575,7 @@ impl ResultSchema {
         }
     }
 
-    /// The columns Spice reads as another type than builds before
-    /// [`TYPE_MAPPING_REVISION`](arrow_tools::type_mapping::TYPE_MAPPING_REVISION) 1 did:
+    /// The columns Spice reads as another type than builds before [`RETYPED_AT`] did:
     /// each `timestamptz`, then read as a timestamp without a zone, and each `double
     /// precision`, then read as a `Float32`.
     pub(crate) fn retyped_columns(&self) -> Vec<arrow_tools::type_mapping::RetypedColumn> {
@@ -586,14 +598,16 @@ impl ResultSchema {
         });
         in_utc
             .chain(doubles)
-            .map(
-                |(field, source_type, previous)| arrow_tools::type_mapping::RetypedColumn {
+            .map(|(field, source_type, previous)| {
+                // The startup check that waits for the source keys off these types.
+                debug_assert!(may_be_retyped(&previous));
+                arrow_tools::type_mapping::RetypedColumn {
                     column: field.name().clone(),
                     source_type: source_type.to_string(),
                     previous,
-                    revision: 1,
-                },
-            )
+                    revision: RETYPED_AT,
+                }
+            })
             .collect()
     }
 

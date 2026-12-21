@@ -8132,6 +8132,7 @@ impl DataFusion {
             checkpoint_schema,
             self.runtime_status().shutdown_token(),
             engine_type_rewrites,
+            None,
         );
         let schema = federated.schema();
         let registration = self
