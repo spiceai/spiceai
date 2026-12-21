@@ -5713,6 +5713,8 @@ mod tests {
     /// would record a checkpoint for rows it may not have written.
     #[tokio::test]
     async fn a_refresh_that_shutdown_stops_reading_or_writing_reports_no_refresh() {
+        // What shutdown stops, the source, and the acceleration.
+        type Case = (&'static str, Arc<dyn TableProvider>, Arc<dyn TableProvider>);
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         let one_row = || {
             Arc::new(
@@ -5735,7 +5737,7 @@ mod tests {
                     .expect("accelerator mem table should be created"),
             ) as Arc<dyn TableProvider>
         };
-        let cases: [(&str, Arc<dyn TableProvider>, Arc<dyn TableProvider>); 2] = [
+        let cases: [Case; 2] = [
             (
                 "reading the source",
                 Arc::new(AlwaysFailingScan {

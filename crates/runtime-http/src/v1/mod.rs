@@ -1178,6 +1178,13 @@ mod tests {
         use runtime_datafusion::error::{
             PlannedColumnChange, PlannedSchemaChanged, ScanSchemaChanged,
         };
+        async fn answer(response: Response) -> (StatusCode, String) {
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("the error body reads");
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
         let expected = "Failed to run the query on dataset 'ev', so it returned no rows. Cause: column 'ts' changed from `Timestamp(µs)` to `Timestamp(µs, \"UTC\")` while the query was planned. Retry the query: it is planned again with the dataset's current columns. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change";
         let naive = DataType::Timestamp(TimeUnit::Microsecond, None);
         let utc = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
@@ -1211,13 +1218,6 @@ mod tests {
                 origin: None,
             }))
         };
-        async fn answer(response: Response) -> (StatusCode, String) {
-            let status = response.status();
-            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
-                .await
-                .expect("the error body reads");
-            (status, String::from_utf8_lossy(&body).into_owned())
-        }
         for error in [planned(), scanned()] {
             let streamed = error.to_string();
             assert_eq!(

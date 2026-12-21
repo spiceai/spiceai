@@ -406,7 +406,7 @@ mod tests {
             );
         }
         assert!(
-            schema_changed_while_planning(&DataFusionError::Plan(text.clone())).is_none(),
+            schema_changed_while_planning(&DataFusionError::Plan(text)).is_none(),
             "only the typed refusal, never its text"
         );
     }

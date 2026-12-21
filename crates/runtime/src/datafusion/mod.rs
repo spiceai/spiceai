@@ -10505,13 +10505,16 @@ mod tests {
         use arrow::datatypes::{DataType, Field};
         use datafusion::logical_expr::LogicalPlanBuilder;
 
+        // The scan's projection, the source's current columns, and the refusal's cause.
+        type Case = (Option<Vec<usize>>, Vec<Field>, &'static str);
+
         let field = |name: &str, data_type: DataType| Field::new(name, data_type, true);
         let planned = Arc::new(Schema::new(vec![
             field("id", DataType::Int32),
             field("v", DataType::Int32),
             field("s", DataType::Utf8),
         ]));
-        let cases: Vec<(Option<Vec<usize>>, Vec<Field>, &str)> = vec![
+        let cases: Vec<Case> = vec![
             (
                 None,
                 vec![
