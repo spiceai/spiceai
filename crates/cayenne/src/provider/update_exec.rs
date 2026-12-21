@@ -315,10 +315,18 @@ async fn apply_update(
         }));
     }
     drop(turn);
-    table
-        .run_under_publish_fences(&fences, after_commit.run())
-        .await;
-    drop(fences);
+    // The change has committed, so its publishes run to the end in their own
+    // task even if this UPDATE is cancelled: dropped, they would leave the
+    // committed rows hidden from readers.
+    let publishing = tokio::spawn(async move {
+        table
+            .run_under_publish_fences(&fences, after_commit.run())
+            .await;
+        drop(fences);
+    });
+    publishing
+        .await
+        .map_err(|source| DataFusionError::External(Box::new(source)))?;
     affected_rows(matched)
 }
 

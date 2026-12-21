@@ -10889,6 +10889,11 @@ impl CayenneTableProvider {
     /// one elsewhere waits for a restart. A caller outside this crate that
     /// knows the table's view may differ from its catalog marks it the same way.
     pub fn mark_publication_outcome_unknown(&self) {
+        // A held change dropped before it reached the log is known not to
+        // have committed.
+        if crate::catalog::abandoned_before_commit() {
+            return;
+        }
         self.publication_outcome_unknown
             .store(true, Ordering::Release);
         self.request_reopen(false);
@@ -64965,9 +64970,11 @@ impl InlinedWritePublish {
         table.run_test_pre_inline_publish_hook().await;
         let statistics_epoch;
         let maintained_aggregate_insert = {
-            let _visibility = table.visibility_lock_arc().lock_owned().await;
-            let _fence = table.lock_listing_fence_write_owned().await;
-            let _view_guard = table.scan_state_lock.write().await;
+            // Through the publish helpers: inside an owner's held fences
+            // ([`Self::run_under_publish_fences`]) they are already held.
+            let _visibility = table.visibility_for_publish().await;
+            let _fence = table.listing_fence_for_publish().await;
+            let _view_guard = table.scan_state_for_publish().await;
             statistics_epoch = table.statistics_epoch();
             table.release_replaced_inlined_entries(&self.awaiting_publish);
             if let Some(commit) = self.commit {
