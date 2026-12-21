@@ -103,8 +103,8 @@ steps:
   # Readers across the load see the four stored rows, 2026-01-01 00:15 UTC read as
   # 09:15 without a zone (1767258900 s), or the five loaded ones, the same row as the
   # instant 1767226500 s; never a mix, and never a value cast from one type to the
-  # other. A query planned before the load commits may be refused instead, as one
-  # whose table, or a column of it, changed schema while it was planned.
+  # other. A query planned before the load commits may be refused instead, with
+  # 409 Conflict, which a client retries.
   - background:
       id: readers
       query: >-
@@ -119,7 +119,7 @@ steps:
   - query: SELECT id, arrow_typeof(ts) AS ty, ts FROM ev
     oracle-sql: SELECT id, 'Timestamp(µs, "UTC")' AS ty, ts AT TIME ZONE 'UTC' AS ts FROM ev
     eventually: 30s
-  - stop-background: { id: readers, allow: ['changed schema while planning the query', 'changed from .* during query planning\. Plan the query again'] }
+  - stop-background: { id: readers, allow: ['409 Conflict: Failed to run the query on dataset ''ev'', so it returned no rows\. Cause: column ''ts'' changed from `Timestamp\(µs\)` to `Timestamp\(µs, "UTC"\)` while the query was planned\. Retry the query'] }
   - query: SELECT id, arrow_typeof(x) AS ty, x FROM r
     oracle-sql: SELECT id, 'Float64' AS ty, x FROM r
     eventually: 30s
