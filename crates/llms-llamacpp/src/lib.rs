@@ -1394,42 +1394,6 @@ fn chat_markup(
     })
 }
 
-/// The template a request renders with, chosen as the mistral.rs engine chooses: of named
-/// templates, `tool_use` for a request with tools and `default` for one without. A request
-/// with tools fails where no template is named `tool_use`.
-fn chosen_template(template: &Template, with_tools: bool) -> std::result::Result<&str, String> {
-    let named = match template {
-        Either::Left(one) => return Ok(one),
-        Either::Right(named) => named,
-    };
-    let has_tool_use = named.iter().any(|entry| {
-        entry.get("name").is_some_and(|name| name == "tool_use") || entry.contains_key("tool_use")
-    });
-    if with_tools && !has_tool_use {
-        return Err(
-            "Tools were provided but this chat template does not handle tool usage".to_string(),
-        );
-    }
-    let mut found = None;
-    for entry in named {
-        if let Some(name) = entry.get("name") {
-            found = entry.get("template");
-            if (name == "tool_use" && with_tools) || (name == "default" && !with_tools) {
-                break;
-            }
-        } else if with_tools && entry.contains_key("tool_use") {
-            found = entry.get("tool_use");
-            break;
-        } else if !with_tools && entry.contains_key("default") {
-            found = entry.get("default");
-            break;
-        }
-    }
-    found.map(String::as_str).ok_or_else(|| {
-        "its `chat_template` list holds no template named `default` or `tool_use`".to_string()
-    })
-}
-
 /// Why `path` did not load. An architecture this release's llama.cpp does not know gets its
 /// own message, since the fix is a different model or Spice release, not a bug report.
 fn load_error(path: &Path, error: llama_cpp::Error) -> ChatError {
@@ -6309,16 +6273,13 @@ mod tests {
 
     /// The engine serving `template`. It renders prompts and decodes nothing.
     fn templated(template: &str) -> LlamaCpp {
+        let (decoder, _queued) = DecodeThread::queue_only("templated");
         LlamaCpp {
-            decoder: DecodeThread {
-                model: "templated".to_string(),
-                jobs: None,
-                stopping: Arc::default(),
-                freed: None,
-            },
+            markup: Arc::new(markup_of(&Either::Left(template.to_string()), &[])),
+            decoder,
             model_name: "templated".to_string(),
-            template: Either::Left(template.to_string()),
-            special: SpecialTokens::default(),
+            template: Arc::new(Either::Left(template.to_string())),
+            special: Arc::default(),
             formats: reply::Formats::default(),
             reasoning_support: ReasoningSupport::default(),
             content_support: ContentSupport::default(),
