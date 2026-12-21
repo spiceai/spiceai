@@ -34,6 +34,7 @@ use chunking::{Chunker, ChunkingConfig, RecursiveSplittingChunker};
 use llms::embeddings::{Embed, EmbeddingInput, Error as EmbedError, Result as EmbedResult};
 use spicepod::component::route::ModelRoute;
 use tokio::sync::{Notify, RwLock};
+use tokio::time::Instant;
 
 use crate::route::{Failure, Route, RouteError};
 
@@ -51,9 +52,14 @@ pub const PROBE_TEXTS: [&str; 3] = [
 /// precision are well above it. Unrelated models are well below it.
 pub const SAME_MODEL_SIMILARITY: f32 = 0.9;
 
-/// The longest a request waits for the check of a target that loaded since the last request.
-/// A target whose check takes longer gets no request until the check passes.
+/// The longest a request waits for the check of a target that loaded since the last request,
+/// and the longest a check may take. A target whose check takes longer gets no request until a
+/// later check passes.
 pub const CHECK_WAIT: Duration = Duration::from_secs(10);
+
+/// How long after a check that could not run the route checks the target again. No request
+/// waits for that check.
+pub const CHECK_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 type EmbeddingStore = Arc<RwLock<HashMap<String, Arc<dyn Embed>>>>;
 
@@ -82,12 +88,16 @@ struct Check {
 
 #[derive(Clone, Debug, PartialEq)]
 enum CheckState {
-    /// The target is embedding the probe texts.
-    Running,
+    /// The target is embedding the probe texts. `retry` is set when an earlier check of the same
+    /// model could not run: requests wait for a first check, not for a retry.
+    Running { retry: bool },
     /// The target makes vectors in the route's space.
     Passed,
     /// The target makes vectors in another space, for the reason given.
     Failed(String),
+    /// The check could not run: the target failed, or took longer than [`CHECK_WAIT`]. The route
+    /// checks the target again from `retry_at`.
+    Unavailable { retry_at: Instant },
 }
 
 impl fmt::Debug for EmbeddingRouter {
@@ -196,7 +206,9 @@ impl EmbeddingRouter {
                 .iter()
                 .map(|(name, model)| model.as_ref().and_then(|model| self.state_of(name, model)))
                 .collect();
-            let running = states.contains(&Some(CheckState::Running));
+            let running = states
+                .iter()
+                .any(|state| matches!(state, Some(CheckState::Running { retry: false })));
             if !running || tokio::time::timeout_at(deadline, checked).await.is_err() {
                 return loaded
                     .into_iter()
@@ -217,21 +229,22 @@ impl EmbeddingRouter {
     }
 
     /// Starts a check of `model`, the instance of the target `name` loaded now, when the target
-    /// has none for this instance.
+    /// has none for this instance, or when its check could not run and is due again.
     fn start_check(&self, name: &str, model: &Arc<dyn Embed>) {
         let instance = Arc::downgrade(model);
         let mut checks = self.checks();
-        if checks
-            .get(name)
-            .is_some_and(|check| Weak::ptr_eq(&check.instance, &instance))
-        {
-            return;
-        }
+        let retry = match checks.get(name) {
+            Some(check) if Weak::ptr_eq(&check.instance, &instance) => match check.state {
+                CheckState::Unavailable { retry_at } if Instant::now() >= retry_at => true,
+                _ => return,
+            },
+            _ => false,
+        };
         checks.insert(
             name.to_string(),
             Check {
                 instance,
-                state: CheckState::Running,
+                state: CheckState::Running { retry },
             },
         );
         drop(checks);
@@ -313,7 +326,7 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 
 /// Checks that `model`, the target `name`, makes vectors in the same space as `reference`,
 /// records the result in `checks`, and notifies `checked`. A target that fails to embed is
-/// checked again on the next request.
+/// checked again after [`CHECK_RETRY_AFTER`].
 async fn check_target(
     route: String,
     name: String,
@@ -322,41 +335,41 @@ async fn check_target(
     checks: Arc<Mutex<HashMap<String, Check>>>,
     checked: Arc<Notify>,
 ) {
-    let state = match probe(model.as_ref()).await {
-        Ok(vectors) => match space_mismatch(&reference, &vectors) {
-            None => Some(CheckState::Passed),
+    let retry_in = CHECK_RETRY_AFTER.as_secs();
+    let state = match tokio::time::timeout(CHECK_WAIT, probe(model.as_ref())).await {
+        Ok(Ok(vectors)) => match space_mismatch(&reference, &vectors) {
+            None => CheckState::Passed,
             Some(reason) => {
                 tracing::warn!(
                     "Route '{route}' passes over model '{name}': {reason}. The targets of an embeddings route must be the same model. Remove '{name}' from the route, or change it to the model of the route's other targets."
                 );
-                Some(CheckState::Failed(reason))
+                CheckState::Failed(reason)
             }
         },
-        Err(e) => {
+        Ok(Err(e)) => {
             tracing::warn!(
-                "Route '{route}' could not check model '{name}', so it passes over the model until a check succeeds: {e}"
+                "Route '{route}' could not check model '{name}', so it passes over the model and checks it again in {retry_in} seconds: {e}"
             );
-            None
+            CheckState::Unavailable {
+                retry_at: Instant::now() + CHECK_RETRY_AFTER,
+            }
+        }
+        Err(_) => {
+            tracing::warn!(
+                "Route '{route}' could not check model '{name}' within {} seconds, so it passes over the model and checks it again in {retry_in} seconds",
+                CHECK_WAIT.as_secs()
+            );
+            CheckState::Unavailable {
+                retry_at: Instant::now() + CHECK_RETRY_AFTER,
+            }
         }
     };
-    let mut checks = lock(&checks);
     let instance = Arc::downgrade(&model);
-    match state {
-        Some(state) => {
-            if let Some(check) = checks.get_mut(&name)
-                && Weak::ptr_eq(&check.instance, &instance)
-            {
-                check.state = state;
-            }
-        }
-        None => {
-            if checks
-                .get(&name)
-                .is_some_and(|check| Weak::ptr_eq(&check.instance, &instance))
-            {
-                checks.remove(&name);
-            }
-        }
+    let mut checks = lock(&checks);
+    if let Some(check) = checks.get_mut(&name)
+        && Weak::ptr_eq(&check.instance, &instance)
+    {
+        check.state = state;
     }
     drop(checks);
     checked.notify_waiters();
@@ -450,6 +463,8 @@ mod tests {
         /// How long the route's check takes.
         check_delay: Option<Duration>,
         requests: Arc<AtomicU32>,
+        /// How many checks the route ran.
+        checks: Arc<AtomicU32>,
     }
 
     impl TestModel {
@@ -461,6 +476,7 @@ mod tests {
                 check_fails: false,
                 check_delay: None,
                 requests: Arc::new(AtomicU32::new(0)),
+                checks: Arc::new(AtomicU32::new(0)),
             }
         }
 
@@ -484,6 +500,9 @@ mod tests {
                 _ => Vec::new(),
             };
             let is_check = texts.iter().map(String::as_str).eq(PROBE_TEXTS);
+            if is_check {
+                self.checks.fetch_add(1, Ordering::Relaxed);
+            }
             if is_check && let Some(delay) = self.check_delay {
                 tokio::time::sleep(delay).await;
             }
@@ -585,7 +604,7 @@ mod tests {
                     .router
                     .checks()
                     .values()
-                    .any(|check| check.state == CheckState::Running);
+                    .any(|check| matches!(check.state, CheckState::Running { .. }));
                 if !running {
                     return;
                 }
@@ -684,6 +703,74 @@ mod tests {
             .await
             .expect("hosted answers once its check passes");
         assert_eq!(hosted_requests.load(Ordering::Relaxed), 1);
+    }
+
+    /// A check that never ends holds up requests for at most [`CHECK_WAIT`] in all: once it
+    /// times out, requests do not wait for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_that_never_ends_holds_up_no_request_after_it_times_out() {
+        let mut hosted = TestModel::new(0.0);
+        hosted.check_delay = Some(Duration::from_secs(3600));
+        let store: EmbeddingStore = Arc::new(RwLock::new(HashMap::from([
+            (
+                "local".to_string(),
+                Arc::new(TestModel::new(0.0)) as Arc<dyn Embed>,
+            ),
+            ("hosted".to_string(), Arc::new(hosted) as Arc<dyn Embed>),
+        ])));
+        let router = EmbeddingRouter::new(
+            "embed".to_string(),
+            &fallback_over(&["local", "hosted"]),
+            store,
+        )
+        .await
+        .expect("the route loads");
+        for _ in 0..2 {
+            let start = tokio::time::Instant::now();
+            router
+                .embed(EmbeddingInput::String("hello".to_string()))
+                .await
+                .expect("local answers");
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "a request waited {:?}",
+                start.elapsed()
+            );
+        }
+    }
+
+    /// A target whose check cannot run is checked again after [`CHECK_RETRY_AFTER`], not on
+    /// each request, and no request waits for that check.
+    #[tokio::test(start_paused = true)]
+    async fn a_target_whose_check_cannot_run_is_checked_again_after_a_while() {
+        let mut hosted = TestModel::new(0.0);
+        hosted.check_fails = true;
+        hosted.check_delay = Some(Duration::from_secs(5));
+        let checks = Arc::clone(&hosted.checks);
+        let fixture = Fixture::new(vec![
+            ("local", Some(TestModel::new(0.0))),
+            ("hosted", Some(hosted)),
+        ])
+        .await
+        .expect("the route loads");
+        fixture.embed().await.expect("local answers");
+        fixture.embed().await.expect("local answers");
+        assert_eq!(checks.load(Ordering::Relaxed), 1, "checked on each request");
+
+        tokio::time::advance(CHECK_RETRY_AFTER).await;
+        let start = tokio::time::Instant::now();
+        fixture.embed().await.expect("local answers");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "a request waited {:?} for a check that failed before",
+            start.elapsed()
+        );
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
+        assert!(matches!(
+            fixture.router.checks()["hosted"].state,
+            CheckState::Unavailable { .. }
+        ));
     }
 
     #[tokio::test]
@@ -793,10 +880,10 @@ mod tests {
         ])
         .await
         .expect("both are loaded");
-        assert!(
-            !fixture.router.checks().contains_key("flaky"),
-            "a check that could not embed is not kept"
-        );
+        assert!(matches!(
+            fixture.router.checks()["flaky"].state,
+            CheckState::Unavailable { .. }
+        ));
 
         let recovered = TestModel::new(0.0);
         let requests = Arc::clone(&recovered.requests);
