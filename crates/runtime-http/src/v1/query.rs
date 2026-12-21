@@ -179,6 +179,10 @@ use super::{ResponseMimeType, current_principal_requires_read_only, sql_to_http_
             String,
             example = "Error reading query: invalid UTF-8 sequence"
         ))),
+        (status = 409, description = "A dataset the query reads changed schema while the query was planned, so nothing ran; retry the query", content((
+            String,
+            example = "Failed to run the query on dataset 'events', so it returned no rows. Cause: column 'ts' changed from `Timestamp(µs)` to `Timestamp(µs, \"UTC\")` while the query was planned. Retry the query: it is planned again with the dataset's current columns. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change"
+        ))),
         (status = 500, description = "Internal server error", content((
             String,
             example = "Unexpected internal server error occurred"

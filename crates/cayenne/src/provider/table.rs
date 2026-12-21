@@ -105879,7 +105879,7 @@ mod tests {
                     .expect("typed schema-change refusal");
                 assert_eq!(
                     drift.to_string(),
-                    "Column 'k' of table 'w' changed from Int32 (nullable: true) to Float64 (nullable: true) during query planning. Plan the query again with the current schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                    "Failed to run the query on dataset 'w', so it returned no rows. Cause: column 'k' changed from `Int32` to `Float64` while the query was planned. Retry the query: it is planned again with the dataset's current columns. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change"
                 );
                 assert_eq!(drift.table, "w");
                 assert_eq!(drift.column, "k");

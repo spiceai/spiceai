@@ -906,7 +906,8 @@ pub(super) fn check_scanned_schemas(
     use datafusion::common::tree_node::TreeNodeRecursion;
     plan.apply_with_subqueries(|node| {
         if let LogicalPlan::TableScan(scan) = node {
-            let mut matches = scan_matches_schema(scan, &scan.source.schema());
+            let mut current = scan.source.schema();
+            let mut matches = scan_matches_schema(scan, &current);
             if matches
                 && let Some(engine) = engine
                 && let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source)
@@ -915,15 +916,84 @@ pub(super) fn check_scanned_schemas(
                 && engine.supports_scan_replanning(raw.as_ref())
             {
                 // An outer layer can advertise a schema that still matches after its storage widens.
-                matches = scan_matches_schema(scan, &raw.schema());
+                current = raw.schema();
+                matches = scan_matches_schema(scan, &current);
             }
             if !matches {
-                return Err(DataFusionError::Plan(format!("Table '{}' changed schema while planning the query, so no result rows were returned.", scan.table_name)));
+                let (column, change) = scan_schema_change(scan, &current);
+                return Err(DataFusionError::External(Box::new(
+                    runtime_datafusion::error::PlannedSchemaChanged {
+                        table: scan.table_name.to_string(),
+                        column,
+                        change,
+                    },
+                )));
             }
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(())
+}
+
+/// The first column `scan` was planned with that `current` no longer matches, and how,
+/// for a scan [`scan_matches_schema`] found changed.
+fn scan_schema_change(
+    scan: &datafusion::logical_expr::logical_plan::TableScan,
+    current: &arrow_schema::Schema,
+) -> (String, runtime_datafusion::error::PlannedColumnChange) {
+    use runtime_datafusion::error::PlannedColumnChange;
+    let planned = scan.projected_schema.fields();
+    let change = |bound: &arrow_schema::FieldRef, live: Option<&arrow_schema::FieldRef>| match live
+    {
+        Some(live)
+            if live.name() == bound.name()
+                && live.data_type() == bound.data_type()
+                && live.is_nullable() == bound.is_nullable() =>
+        {
+            None
+        }
+        Some(live) if live.name() == bound.name() => Some(PlannedColumnChange::Retyped {
+            old_type: bound.data_type().clone(),
+            old_nullable: bound.is_nullable(),
+            new_type: live.data_type().clone(),
+            new_nullable: live.is_nullable(),
+        }),
+        _ => Some(match current.field_with_name(bound.name()) {
+            Ok(_) => PlannedColumnChange::Moved,
+            Err(_) => PlannedColumnChange::Removed,
+        }),
+    };
+    let live_at = |position: usize| match &scan.projection {
+        Some(indices) => indices
+            .get(position)
+            .and_then(|&index| current.fields().get(index)),
+        None => current.fields().get(position),
+    };
+    planned
+        .iter()
+        .enumerate()
+        .find_map(|(position, bound)| {
+            change(bound, live_at(position)).map(|change| (bound.name().clone(), change))
+        })
+        .or_else(|| {
+            // Every planned column is in place, so the table has one more.
+            let extra = match &scan.projection {
+                Some(indices) => indices
+                    .get(planned.len())
+                    .and_then(|&index| current.fields().get(index)),
+                None => current.fields().get(planned.len()),
+            };
+            extra.map(|added| (added.name().clone(), PlannedColumnChange::Added))
+        })
+        .unwrap_or_else(|| {
+            (
+                planned
+                    .iter()
+                    .next()
+                    .map_or_else(String::new, |field| field.name().clone()),
+                PlannedColumnChange::Moved,
+            )
+        })
 }
 
 fn scan_matches_schema(
