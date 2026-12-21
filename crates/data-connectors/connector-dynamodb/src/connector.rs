@@ -1136,7 +1136,7 @@ async fn changes_stream_from_checkpoint(
 
                 tracing::debug!(
                     dataset = %dataset_name,
-                    watermark = watermark.map_or_else(|| "-".to_string(), |w| util::humantime::format_rfc3339(w).to_string()),
+                    watermark = watermark.map_or_else(|| "-".to_string(), util::humantime::format_rfc3339),
                     lag = lag.map_or_else(|| "-".to_string(), |l| util::humantime::format_duration(l).to_string()),
                     shards = checkpoint.shards.len(),
                     records = change_batch.record.num_rows(),
