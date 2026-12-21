@@ -211,6 +211,7 @@ pub async fn search(
     snapshot: &Snapshot<'_>,
     analyzer: &mut TextAnalyzer,
     request: &SearchRequest<'_>,
+    config: &TextSearchConfig,
 ) -> Result<Vec<Hit>> {
     let Some(mut plan) = plan::plan(
         request.query,
@@ -225,7 +226,7 @@ pub async fn search(
         return Ok(Vec::new());
     }
     let total_docs = count_live_rows(snapshot)?;
-    let files = read_postings(store, headers, runs, snapshot, &mut plan).await?;
+    let files = read_postings(store, headers, runs, snapshot, &mut plan, config).await?;
     if total_docs == 0 {
         return Ok(Vec::new());
     }
@@ -276,9 +277,6 @@ pub async fn search(
     }
     Ok(top.into_hits())
 }
-
-/// Object reads in flight at once while a search reads run headers and postings.
-const READ_CONCURRENCY: usize = 16;
 
 // Matches are ordered by row. Read adjacent lengths together without pulling
 // in any rows that did not match.

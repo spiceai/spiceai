@@ -111,9 +111,17 @@ async fn execute(
     limit: usize,
 ) -> Vec<Hit> {
     let request = SearchRequest::new(query, "body", limit);
-    search(store, &headers(), runs, snapshot, &mut analyzer(), &request)
-        .await
-        .expect("execute query")
+    search(
+        store,
+        &headers(),
+        runs,
+        snapshot,
+        &mut analyzer(),
+        &request,
+        &TextSearchConfig::default(),
+    )
+    .await
+    .expect("execute query")
 }
 
 async fn execute_with_regexes(
@@ -125,9 +133,17 @@ async fn execute_with_regexes(
 ) -> Vec<Hit> {
     let mut request = SearchRequest::new(query, "body", limit);
     request.allow_regexes();
-    search(store, &headers(), runs, snapshot, &mut analyzer(), &request)
-        .await
-        .expect("execute query")
+    search(
+        store,
+        &headers(),
+        runs,
+        snapshot,
+        &mut analyzer(),
+        &request,
+        &TextSearchConfig::default(),
+    )
+    .await
+    .expect("execute query")
 }
 
 fn addresses(hits: &[Hit]) -> Vec<(&str, u64)> {
@@ -351,7 +367,8 @@ async fn skips_phrase_positions_for_rows_eliminated_by_required_terms() {
             &runs,
             &snapshot,
             &mut analyzer(),
-            &request
+            &request,
+            &TextSearchConfig::default()
         )
         .await,
         Err(Error::Format {
@@ -384,7 +401,8 @@ async fn missing_coverage_returns_an_error() {
             &[],
             &snapshot,
             &mut analyzer(),
-            &request
+            &request,
+            &TextSearchConfig::default()
         )
         .await,
         Err(Error::InvalidSnapshot {
@@ -415,7 +433,7 @@ async fn truncated_file_run_disagrees_with_published_size() {
     };
     let request = SearchRequest::new("red", "body", 1);
     assert!(matches!(
-        search(&store, &headers(), &[run], &snapshot, &mut analyzer(), &request).await,
+        search(&store, &headers(), &[run], &snapshot, &mut analyzer(), &request, &TextSearchConfig::default()).await,
         Err(Error::ObjectSize { path, expected, actual })
             if path == Path::from("truncated") && expected == published_size && actual == published_size - 1
     ));
@@ -447,7 +465,8 @@ async fn malformed_fetched_row_length_returns_format_error() {
             &[run],
             &snapshot,
             &mut analyzer(),
-            &request
+            &request,
+            &TextSearchConfig::default()
         )
         .await,
         Err(Error::Format {
@@ -799,7 +818,8 @@ async fn predicates_on_other_columns_are_rejected() {
                     std::slice::from_ref(&run),
                     &snapshot,
                     &mut analyzer(),
-                    &request
+                    &request,
+                    &TextSearchConfig::default()
                 )
                 .await,
                 Err(Error::Unsupported {

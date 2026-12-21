@@ -41,7 +41,7 @@ use std::fmt::Write as _;
 use std::num::NonZeroU64;
 
 use cayenne_text_search::query::{
-    FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, search,
+    FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, TextSearchConfig, search,
 };
 use cayenne_text_search::{IndexedFile, IndexedRow, Token, encode_run};
 use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
@@ -316,6 +316,7 @@ async fn compare(regexes_allowed: bool) -> String {
             &snapshot,
             &mut analyzer(),
             &request,
+            &TextSearchConfig::default(),
         )
         .await
         .map(|hits| hits.into_iter().map(|hit| hit.row).collect())

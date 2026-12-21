@@ -332,6 +332,7 @@ impl NativeTextQuery {
                     },
                     &mut demo_analyzer(),
                     &request,
+                    &self.config.text_search,
                 )
                 .await
                 .map_err(external)?

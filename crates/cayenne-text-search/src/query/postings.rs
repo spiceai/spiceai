@@ -31,8 +31,8 @@ use snafu::{OptionExt, ResultExt, ensure};
 use super::headers::{RunHeaderCache, RunIndex, RunTerm};
 use super::plan::Plan;
 use super::{
-    FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, READ_CONCURRENCY, Result,
-    RunObject, Snapshot, invalid_payload, read_ranges,
+    FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, Result, RunObject, Snapshot,
+    TextSearchConfig, invalid_payload, read_ranges,
 };
 use crate::{Input, WORD};
 
@@ -101,12 +101,14 @@ pub(super) async fn read_postings<'a>(
     runs: &[RunObject],
     snapshot: &'a Snapshot<'_>,
     plan: &mut Plan,
+    config: &TextSearchConfig,
 ) -> Result<BTreeMap<String, FilePostings<'a>>> {
+    let read_concurrency = config.read_concurrency.get();
     // Every run's decoded header, read concurrently.
     // Chunks of eagerly built futures: a stream whose closure borrows `store` makes callers'
     // futures fail `Send` inside `async_trait`.
     let mut indexes: Vec<Arc<RunIndex>> = Vec::with_capacity(runs.len());
-    for chunk in runs.chunks(READ_CONCURRENCY) {
+    for chunk in runs.chunks(read_concurrency) {
         indexes.extend(
             futures::future::try_join_all(chunk.iter().map(|run| cache.read(store, run))).await?,
         );
@@ -206,9 +208,9 @@ pub(super) async fn read_postings<'a>(
             requests.push((*run_id, header, file, visible, requested));
         }
     }
-    // Read every file's postings, READ_CONCURRENCY files at a time.
+    // Read every file's postings, `read_concurrency` files at a time.
     let mut fetched: Vec<Vec<Bytes>> = Vec::with_capacity(requests.len());
-    for chunk in requests.chunks(READ_CONCURRENCY) {
+    for chunk in requests.chunks(read_concurrency) {
         let reads = chunk.iter().map(|(run_id, _, _, _, requested)| {
             let ranges = requested
                 .iter()

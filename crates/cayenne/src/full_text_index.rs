@@ -113,6 +113,12 @@ pub struct NativeTextSearchConfig {
     pub output_batch_rows: NonZeroUsize,
     /// When and how a run uploads in parts.
     pub multipart: MultipartUpload,
+    /// Data-file rows per run that a publication stages. Bounds the memory one run takes to
+    /// encode, and lets the runs of a large write encode in parallel. A file is never split.
+    pub run_target_rows: NonZeroUsize,
+    /// Runs a publication encodes and uploads at the same time, at most the available
+    /// parallelism.
+    pub run_max_parallel: NonZeroUsize,
 }
 
 impl Default for NativeTextSearchConfig {
@@ -122,6 +128,8 @@ impl Default for NativeTextSearchConfig {
             hydrate_concurrency: nonzero(8),
             output_batch_rows: nonzero(8192),
             multipart: MultipartUpload::default(),
+            run_target_rows: nonzero(1_000_000),
+            run_max_parallel: nonzero(8),
         }
     }
 }

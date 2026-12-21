@@ -40,19 +40,27 @@ const DEFAULT_MATCH_BATCH_SIZE: NonZeroUsize = match NonZeroUsize::new(16_384) {
     None => panic!("the default match batch size is nonzero"),
 };
 
-/// Tuning for [`matches`].
+const DEFAULT_READ_CONCURRENCY: NonZeroUsize = match NonZeroUsize::new(16) {
+    Some(reads) => reads,
+    None => panic!("the default read concurrency is nonzero"),
+};
+
+/// Tuning for [`matches`] and [`search`](super::search).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextSearchConfig {
     /// Candidate rows per position read in [`matches`]. Larger than the scored search's batch
     /// because [`matches`] reads no row lengths, so each batch costs at most one round trip,
     /// for the positions of its phrase candidates.
     pub match_batch_size: NonZeroUsize,
+    /// Object reads in flight at once while run headers and postings are read.
+    pub read_concurrency: NonZeroUsize,
 }
 
 impl Default for TextSearchConfig {
     fn default() -> Self {
         Self {
             match_batch_size: DEFAULT_MATCH_BATCH_SIZE,
+            read_concurrency: DEFAULT_READ_CONCURRENCY,
         }
     }
 }
@@ -86,7 +94,7 @@ pub async fn matches(
         return Ok(Vec::new());
     }
     count_live_rows(snapshot)?;
-    let files = read_postings(store, headers, runs, snapshot, &mut plan).await?;
+    let files = read_postings(store, headers, runs, snapshot, &mut plan, config).await?;
     let mut matched = Vec::new();
     for (name, file) in &files {
         let path = &runs[file.run_id].path;

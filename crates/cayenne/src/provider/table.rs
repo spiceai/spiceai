@@ -200,11 +200,6 @@ use vortex_datafusion::VortexWriteObserver;
 
 const POST_WRITE_MAINTENANCE_DEBOUNCE: Duration = Duration::from_millis(100);
 
-/// Rows of data files per full-text run a publication stages. Bounds the memory one run
-/// takes to encode, and lets the runs of a large write encode in parallel.
-const FULL_TEXT_RUN_TARGET_ROWS: usize = 1_000_000;
-/// Full-text runs a publication encodes and uploads at the same time.
-const FULL_TEXT_RUN_MAX_PARALLEL: usize = 8;
 /// The post-write maintenance debounce of a table in the state location. Each
 /// pass that persists statistics commits a record to the dataset's log, and the
 /// log takes one commit at a time, so on a steady change stream a 100 ms
@@ -13980,7 +13975,7 @@ impl CayenneTableProvider {
 
     /// Build the runs over this publication's final file keys and upload them
     /// before returning their records for the data commit. Files are grouped into
-    /// runs of about [`FULL_TEXT_RUN_TARGET_ROWS`] rows, encoded in parallel.
+    /// runs of about `NativeTextSearchConfig::run_target_rows` rows, encoded in parallel.
     pub(crate) async fn stage_full_text_run(
         &self,
         write_key: &str,
@@ -14030,11 +14025,13 @@ impl CayenneTableProvider {
                 Ok((self.data_file_key(snapshot_id, name), captured))
             })
             .collect::<Result<Vec<_>>>()?;
-        // Consecutive files, about FULL_TEXT_RUN_TARGET_ROWS rows per group; a file is never split.
+        let search_config = config.search_config();
+        let target_rows = search_config.run_target_rows.get();
+        // Consecutive files, about `target_rows` rows per group; a file is never split.
         let mut groups: Vec<Vec<(String, Arc<crate::full_text_index::ObservedFile>)>> = Vec::new();
         let mut group_rows = 0_usize;
         for input in inputs {
-            if groups.is_empty() || group_rows >= FULL_TEXT_RUN_TARGET_ROWS {
+            if groups.is_empty() || group_rows >= target_rows {
                 groups.push(Vec::new());
                 group_rows = 0;
             }
@@ -14101,7 +14098,7 @@ impl CayenneTableProvider {
             };
         let parallelism = std::thread::available_parallelism()
             .map_or(1, std::num::NonZeroUsize::get)
-            .min(FULL_TEXT_RUN_MAX_PARALLEL);
+            .min(search_config.run_max_parallel.get());
         futures::stream::iter(groups)
             .map(encode_and_upload)
             .buffered(parallelism)

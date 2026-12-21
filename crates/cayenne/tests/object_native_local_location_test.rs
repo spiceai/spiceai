@@ -754,7 +754,8 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     use cayenne::full_text_index::{FullTextWrite, object_path};
     use cayenne::metadata::SettingsChangeAction;
     use cayenne_text_search::query::{
-        FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, search,
+        FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, TextSearchConfig,
+        search,
     };
     use cayenne_text_search::{FullTextColumn, Header};
     use futures::StreamExt;
@@ -985,6 +986,7 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
         },
         &mut TextAnalyzer::from(SimpleTokenizer::default()),
         &SearchRequest::new(r#""blue red""#, "body", 10),
+        &TextSearchConfig::default(),
     )
     .await
     .expect("search the FTS runs written by Cayenne");
