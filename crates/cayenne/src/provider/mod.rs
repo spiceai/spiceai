@@ -454,6 +454,18 @@ pub enum Error {
     ))]
     WritesStillRunning { table: String, waited_secs: u64 },
 
+    /// A delete, update or overwrite waited past its limit for the change-stream
+    /// writes staged before it to commit. Nothing changed; retryable once they
+    /// have committed.
+    #[snafu(display(
+        "Internal error in table '{table}': A change-stream write did not commit within {waited_secs} s, so {write} was not applied; retry it"
+    ))]
+    StagedWritesNotCommitted {
+        table: String,
+        write: &'static str,
+        waited_secs: u64,
+    },
+
     /// A write planned at a schema the table no longer has, other than one its
     /// current schema widens. Nothing changed; retryable once planned again.
     #[snafu(display(

@@ -418,15 +418,17 @@ impl data_accelerator_api::MetadataSchema for CayenneMetadataSchema {
 }
 
 /// A refusal of [`AcceleratedStore::overwrite_with_schema`] that changed nothing and
-/// that the same table gets past once the rows are read again, marked retriable so the
-/// refresh loads them again; any other error as it is. A write conflict is not one: it
+/// that the same table gets past once the rows are read again (a schema change it
+/// raced, or writes it waited past its limit for), marked retriable so the refresh
+/// loads them again; any other error as it is. A write conflict is not one: it
 /// refuses a table another instance took over, which every retry through this one meets.
 fn retyping_overwrite_error(error: cayenne::provider::Error) -> BoxError {
     use cayenne::provider::Error;
     match error {
         Error::TableSchemaChanging { .. }
         | Error::SchemaChangedBeforeRetyping { .. }
-        | Error::WritesStillRunning { .. } => Box::new(RetriableError::DataWriteError {
+        | Error::WritesStillRunning { .. }
+        | Error::StagedWritesNotCommitted { .. } => Box::new(RetriableError::DataWriteError {
             source: Box::new(error),
         }),
         error => Box::new(error),
@@ -495,10 +497,25 @@ mod tests {
                 table: table(),
                 waited_secs: 30,
             },
+            Error::StagedWritesNotCommitted {
+                table: table(),
+                write: "the full refresh or INSERT OVERWRITE",
+                waited_secs: 30,
+            },
         ] {
             let text = error.to_string();
             assert!(retriable(error), "{text}");
         }
+        // The text the drain timeout logged as an internal error, unchanged.
+        assert_eq!(
+            Error::StagedWritesNotCommitted {
+                table: table(),
+                write: "the full refresh or INSERT OVERWRITE",
+                waited_secs: 30,
+            }
+            .to_string(),
+            "Internal error in table 't': A change-stream write did not commit within 30 s, so the full refresh or INSERT OVERWRITE was not applied; retry it"
+        );
         for error in [
             Error::WriteConflict { table: table() },
             Error::InvalidConfiguration {

@@ -11003,16 +11003,14 @@ impl CayenneTableProvider {
     /// committed within the drain timeout.
     pub(crate) async fn lock_write_after_staged_appends(
         &self,
-        write: &str,
+        write: &'static str,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         self.lock_write_once_staged_writes_publish(STAGED_WRITE_DRAIN_TIMEOUT)
             .await
-            .ok_or_else(|| Error::Internal {
+            .ok_or_else(|| Error::StagedWritesNotCommitted {
                 table: self.table_metadata.table_name.clone(),
-                message: format!(
-                    "A change-stream write did not commit within {} s, so {write} was not applied; retry it",
-                    STAGED_WRITE_DRAIN_TIMEOUT.as_secs()
-                ),
+                write,
+                waited_secs: STAGED_WRITE_DRAIN_TIMEOUT.as_secs(),
             })
     }
 
@@ -49499,12 +49497,10 @@ impl CayenneTableProvider {
         .await
         {
             Ok(Ok(_)) => Ok(()),
-            Ok(Err(_)) | Err(_) => Err(Error::Internal {
+            Ok(Err(_)) | Err(_) => Err(Error::StagedWritesNotCommitted {
                 table: self.table_metadata.table_name.clone(),
-                message: format!(
-                    "A change-stream write did not commit within {} s, so this write was not applied; retry it",
-                    STAGED_WRITE_DRAIN_TIMEOUT.as_secs()
-                ),
+                write: "this write",
+                waited_secs: STAGED_WRITE_DRAIN_TIMEOUT.as_secs(),
             }),
         }
     }
