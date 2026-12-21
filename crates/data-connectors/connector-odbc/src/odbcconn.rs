@@ -98,7 +98,7 @@ pub enum Error {
     #[snafu(display(
         "the ODBC driver did not report the type name of result column {column} \
          (`SQL_DESC_TYPE_NAME`), which Spice reads to tell a PostgreSQL `timestamptz` from a \
-         `timestamp`: {message}"
+         `timestamp` and a `double precision` from a `real`: {message}"
     ))]
     ColumnTypeName { column: u16, message: String },
 }
@@ -112,7 +112,7 @@ pub struct ODBCConnection<'a> {
     pub sql_check: Option<SqlCheck>,
     /// The server is `PostgreSQL` and the session runs in UTC
     /// ([`crate::postgres_session::prepare_connection`]), so a `timestamptz` column reads as
-    /// its instant in UTC.
+    /// its instant in UTC, and a `double precision` column as a `Float64` ([`ResultSchema`]).
     pub postgres_session_in_utc: bool,
 }
 
@@ -450,12 +450,24 @@ fn build_odbc_reader<C: Cursor>(
 /// as for a `timestamp`, and reads its value as the time on the session's clock.
 pub(crate) const POSTGRES_TIMESTAMPTZ_TYPE_NAME: &str = "timestamptz";
 
+/// The type name `PostgreSQL`'s ODBC driver reports for a `double precision` result column.
+/// It reports the column's SQL type as `SQL_FLOAT` with a precision of 17 decimal digits,
+/// which arrow-odbc reads as a binary precision of at most 24 bits, so as a `Float32`.
+pub(crate) const POSTGRES_DOUBLE_TYPE_NAME: &str = "float8";
+
 /// The schema arrow-odbc reads a result set in, and the one Spice gives it.
 ///
 /// arrow-odbc types every `SQL_TYPE_TIMESTAMP` column as a timestamp without a zone. On a
 /// `PostgreSQL` session in UTC, the time a `timestamptz` reads as is its instant in UTC, so
 /// Spice types such a column `Timestamp(unit, "UTC")`, as the `PostgreSQL` connector does, and
 /// `DataFusion` evaluates `AT TIME ZONE`, `date_trunc` and comparisons on it as instants.
+/// arrow-odbc types an `SQL_FLOAT` column of precision 24 or less `Float32`, taking the
+/// precision as bits. `PostgreSQL`'s driver reports a `double precision` column that way, with
+/// a precision of 17 decimal digits, and a `Float32` would drop the half of each value's digits
+/// that `PostgreSQL` stores. So arrow-odbc reads such a column as a `Float64`, which the driver
+/// fills with the whole double. A `real` keeps its `Float32`, and so does any column of
+/// another driver.
+///
 /// arrow-odbc's schema and record batches are the workspace Arrow's, so every other column
 /// passes through as it is.
 pub(crate) struct ResultSchema {
@@ -472,19 +484,25 @@ impl ResultSchema {
         prepared: &mut impl odbc_api::ResultSetMetadata,
         postgres_session_in_utc: bool,
     ) -> Result<Self> {
-        let odbc = Arc::new(arrow_schema_from(prepared, None, false)?);
+        let inferred = arrow_schema_from(prepared, None, false)?;
         let mut in_utc = Vec::new();
+        let mut doubles = Vec::new();
         if postgres_session_in_utc {
-            for (index, field) in odbc.fields().iter().enumerate() {
-                if matches!(field.data_type(), DataType::Timestamp(_, None)) {
-                    let column = u16::try_from(index + 1).context(TryFromSnafu)?;
-                    if column_type_name(prepared, column)? == POSTGRES_TIMESTAMPTZ_TYPE_NAME {
-                        in_utc.push(index);
+            for (index, field) in inferred.fields().iter().enumerate() {
+                let (type_name, columns) = match field.data_type() {
+                    DataType::Timestamp(_, None) => {
+                        (POSTGRES_TIMESTAMPTZ_TYPE_NAME, &mut in_utc)
                     }
+                    DataType::Float32 => (POSTGRES_DOUBLE_TYPE_NAME, &mut doubles),
+                    _ => continue,
+                };
+                let column = u16::try_from(index + 1).context(TryFromSnafu)?;
+                if column_type_name(prepared, column)? == type_name {
+                    columns.push(index);
                 }
             }
         }
-        Ok(Self::new(odbc, in_utc))
+        Ok(Self::new(Arc::new(read_as_doubles(inferred, &doubles)), in_utc))
     }
 
     fn new(odbc: SchemaRef, in_utc: Vec<usize>) -> Self {
@@ -559,6 +577,28 @@ impl ResultSchema {
         }
         Ok(RecordBatch::try_new(Arc::clone(&self.spice), columns).context(ArrowSnafu)?)
     }
+}
+
+/// `schema` with the columns at `doubles` typed `Float64`. arrow-odbc binds a buffer of each
+/// field's type, so the driver converts those columns' values to doubles.
+fn read_as_doubles(schema: Schema, doubles: &[usize]) -> Schema {
+    if doubles.is_empty() {
+        return schema;
+    }
+    let fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let field = field.as_ref().clone();
+            if doubles.contains(&index) {
+                field.with_data_type(DataType::Float64)
+            } else {
+                field
+            }
+        })
+        .collect();
+    Schema::new_with_metadata(fields, schema.metadata().clone())
 }
 
 /// The name the driver gives the type of result column `column` (from 1), its

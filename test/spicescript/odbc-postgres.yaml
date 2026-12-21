@@ -12,7 +12,8 @@ description: >
   and of New York. A TRY_CAST, which PostgreSQL does not have, stays in Spice,
   and so does a round of a double, which there breaks a tie, rounds a double
   just below one and reads text out of a double's range as DataFusion does; a
-  round of a cast to a decimal is sent and rounds the cast's value. Needs a
+  round of a cast to a decimal is sent and rounds the cast's value. A double
+  precision column reads as a Float64 and a real as a Float32. Needs a
   spiced built with the odbc feature and a PostgreSQL ODBC driver that the
   driver manager knows by the name in SPICESCRIPT_POSTGRES_ODBC_DRIVER. Run it
   once with a name that holds "postgres", which picks the PostgreSQL profile,
@@ -30,6 +31,7 @@ spicepod:
     - { from: 'odbc:r', name: r, params: '${sources.src.odbc_params}' }
     - { from: 'odbc:rn', name: rn, params: '${sources.src.odbc_params}' }
     - { from: 'odbc:rc', name: rc, params: '${sources.src.odbc_params}' }
+    - { from: 'odbc:rf', name: rf, params: '${sources.src.odbc_params}' }
 defaults:
   expect: { oracle: src }
 steps:
@@ -58,6 +60,8 @@ steps:
           (3, 1.005, '2.5'), (4, 0.5, '-0.5'), (5, 3.5, '10e400');
         CREATE TABLE rc (id int PRIMARY KEY, x double precision NOT NULL);
         INSERT INTO rc VALUES (1, 0.45), (2, 1.45), (3, 2.45), (4, 0.25), (5, 1.5), (6, 2.5);
+        CREATE TABLE rf (id int PRIMARY KEY, r real NOT NULL);
+        INSERT INTO rf VALUES (1, 0.1), (2, 0.3), (3, -2.75), (4, 1234.5);
   - start: {}
 
   - query: SELECT count(*) AS n, min(id) AS first, max(id) AS last FROM ev
@@ -118,6 +122,19 @@ steps:
     oracle-sql: SELECT id, CAST(round(CAST(x AS numeric)) AS double precision) AS v FROM r ORDER BY id
   - query: SELECT id FROM r WHERE round(x) = 3 ORDER BY id
     oracle-sql: SELECT id FROM r WHERE round(CAST(x AS numeric)) = 3 ORDER BY id
+
+  # The driver reports a double precision column as a FLOAT of 17 digits and a
+  # real as a REAL. Spice reads the double precision column as a Float64 that
+  # holds the whole double, and the real as a Float32. The oracle is the
+  # shortest text that reads back as each value, which PostgreSQL writes.
+  - query: SELECT id, arrow_typeof(x) AS ty, arrow_cast(x, 'Utf8') AS t FROM rn ORDER BY id
+    oracle-sql: SELECT id, 'Float64' AS ty, CAST(x AS text) AS t FROM rn ORDER BY id
+    sent:
+      - { place: [], fragment: 'arrow_', sent: false }
+  - query: SELECT id, arrow_typeof(r) AS ty, arrow_cast(r, 'Utf8') AS t FROM rf ORDER BY id
+    oracle-sql: SELECT id, 'Float32' AS ty, CAST(r AS text) AS t FROM rf ORDER BY id
+    sent:
+      - { place: [], fragment: 'arrow_', sent: false }
 
   # A round of a double stays in Spice. PostgreSQL rounds a numeric cast of it,
   # and converts a double to numeric with 15 significant digits, so a double
