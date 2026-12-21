@@ -21399,7 +21399,7 @@ dependencies = [
 [[package]]
 name = "substrait"
 version = "0.63.0"
-source = "git+https://github.com/spiceai/substrait-rs.git?rev=20b6c46da7c05825b296b3bb009e1fcc24d8d841#20b6c46da7c05825b296b3bb009e1fcc24d8d841"
+source = "git+https://github.com/spiceai/substrait-rs.git?rev=663d3dbccea39407df60ff16c2a04abb6f3ea18c#663d3dbccea39407df60ff16c2a04abb6f3ea18c"
 dependencies = [
  "heck 0.5.0",
  "indexmap 2.15.0",

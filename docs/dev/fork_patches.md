@@ -135,7 +135,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [sideway](#dependency-only-forks) | `b8f905453fb3ca49ab3a6f177f3f7824a83f139a` | `spiceai` |
 | [snowflake-rs](#snowflake-rs) | `f5557381f79f1535014e0dc0555c53ac8de1cafc` | `spiceai-59` |
 | [spark-connect-rs](#spark-connect-rs) | `18ae9bd3ac5c447612f292e41bf348a5c6ed9b50` | `spiceai-59-2` |
-| [substrait-rs](#dependency-only-forks) | `20b6c46da7c05825b296b3bb009e1fcc24d8d841` | `spiceai` |
+| [substrait-rs](#dependency-only-forks) | `663d3dbccea39407df60ff16c2a04abb6f3ea18c` | `spiceai` |
 | [text-embeddings-inference](#mistralrs-and-text-embeddings-inference) | `ac4e457936bc11c9b4fee453f2be33133d3146d8` | `spiceai` |
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
 | [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
@@ -1078,7 +1078,7 @@ patch is a build failure, so no behaviour guard applies.
 | `reqwest-eventsource` | `reqwest` 0.13 bound |
 | `arrow-rs-object-store` | Carries upstream `humantime` removal (apache/arrow-rs-object-store#938) on the 0.13 line, so `object_store` 0.13 no longer depends on the unmaintained `humantime` (RUSTSEC-2026-0542) |
 | `sideway` | Lists `tabled` as a dev-dependency only, dropping the unmaintained `proc-macro-error2` (RUSTSEC-2026-0173) from the build |
-| `substrait-rs` | Replaces `serde_yaml` with `yaml_serde`, dropping the unmaintained `unsafe-libyaml` (RUSTSEC-2024-0449) |
+| `substrait-rs` | Replaces `serde_yaml` with `yaml_serde`, dropping the unmaintained `unsafe-libyaml` (RUSTSEC-2024-0449). `build.rs` also falls back to a pinned Substrait version when the submodule has no tags, as in a cargo git checkout; a build failure shows if it is lost |
 | `tokio-rusqlite` | `rusqlite` 0.40 bound |
 | `candle-cublaslt`, `candle-layer-norm`, `candle-rotary` | Windows/MSVC CUDA build fixes and `cudarc`/`candle` version bounds |
 
