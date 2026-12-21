@@ -322,6 +322,17 @@ impl DataConnector for ReconnectingConnector {
         }
     }
 
+    async fn retyped_columns(
+        &self,
+        context: &dyn ConnectorContext,
+        dataset: &DatasetSpec,
+    ) -> super::DataConnectorResult<Vec<arrow_tools::type_mapping::RetypedColumn>> {
+        self.connector(dataset)
+            .await?
+            .retyped_columns(context, dataset)
+            .await
+    }
+
     async fn object_store_scope(
         &self,
         dataset: &DatasetSpec,

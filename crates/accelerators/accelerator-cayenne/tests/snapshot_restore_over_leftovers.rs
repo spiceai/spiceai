@@ -213,6 +213,9 @@ impl DatasetCheckpointer for NoCheckpoint {
     async fn checkpoint(&self, _: &SchemaRef, _: Option<&str>) -> dataset_checkpoint::Result<()> {
         Ok(())
     }
+    async fn get_type_mapping_revision(&self) -> dataset_checkpoint::Result<Option<u32>> {
+        Ok(None)
+    }
     async fn get_schema(&self) -> dataset_checkpoint::Result<Option<SchemaRef>> {
         Ok(None)
     }

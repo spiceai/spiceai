@@ -495,6 +495,25 @@ pub trait DataConnector: Debug + Send + Sync + 'static {
         Ok(())
     }
 
+    /// The columns of `dataset` this build reads as a different Arrow type from the one
+    /// earlier builds read them as, so an acceleration an earlier build stored can tell
+    /// Spice's own change of a column's type from a change at the source
+    /// ([`arrow_tools::type_mapping::own_retypings`]). Asked only when a stored
+    /// acceleration's schema differs from the source's.
+    ///
+    /// Defaults to none, for a connector that has not changed how it reads any type.
+    ///
+    /// **Wrappers must forward this.** Inheriting the default would take Spice's own change
+    /// of a wrapped dataset's column for a change at its source, so the dataset would stop
+    /// loading under `on_schema_change: block` instead of adopting the new type.
+    async fn retyped_columns(
+        &self,
+        _context: &dyn ConnectorContext,
+        _dataset: &DatasetSpec,
+    ) -> DataConnectorResult<Vec<arrow_tools::type_mapping::RetypedColumn>> {
+        Ok(Vec::new())
+    }
+
     /// The objects this connector reads for `dataset` from an object store: the store URL with
     /// its credentials, and the suffix it lists objects by. `None` for a connector that does not
     /// read files from an object store.

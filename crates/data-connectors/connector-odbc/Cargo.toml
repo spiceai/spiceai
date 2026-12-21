@@ -29,6 +29,7 @@ arrow.workspace = true
 arrow-odbc.workspace = true
 async-stream.workspace = true
 async-trait.workspace = true
+arrow_tools = { path = "../../arrow_tools" }
 data-connector-api = { path = "../../data-connector-api" }
 datafusion.workspace = true
 data_components = { path = "../../data_components" }

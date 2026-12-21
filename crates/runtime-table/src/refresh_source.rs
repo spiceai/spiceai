@@ -17,9 +17,11 @@ limitations under the License.
 //! What a federated table needs from the source behind it.
 //!
 //! A [`FederatedTable`](crate::federated::FederatedTable) resolves a
-//! dataset against one source and needs exactly three things of it: the refresh
-//! mode the source prefers, the dataset's `TableProvider`, and the checkpointer
-//! that says whether a stored acceleration schema still matches. It has no
+//! dataset against one source and needs exactly four things of it: the refresh
+//! mode the source prefers, the dataset's `TableProvider`, the checkpointer
+//! that says whether a stored acceleration schema still matches, and the columns
+//! the connector now reads as another type, which tell Spice's own change of a
+//! column's type from the source's. It has no
 //! interest in the rest of a connector — changes streams, object stores,
 //! metadata providers, accelerator hooks — so it asks for the narrow thing it
 //! uses.
@@ -77,6 +79,17 @@ pub trait RefreshSource: std::fmt::Debug + Send + Sync {
     /// not file-accelerated, or the checkpoint has not been created yet — so the
     /// caller has nothing to detect a schema change from.
     async fn checkpointer(&self) -> Option<Arc<dyn DatasetCheckpointer>>;
+
+    /// The columns of the bound dataset this build reads as a different Arrow type from
+    /// the one earlier builds read them as, which tell Spice's own change of a column's
+    /// type from a change at the source. Mirrors `DataConnector::retyped_columns`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the source's own error, boxed, if the source cannot be asked.
+    async fn retyped_columns(
+        &self,
+    ) -> Result<Vec<arrow_tools::type_mapping::RetypedColumn>, RefreshSourceError>;
 }
 
 /// Failure building a source's provider. Boxed rather than typed, so this crate

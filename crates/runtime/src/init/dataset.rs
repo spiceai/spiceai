@@ -1557,6 +1557,7 @@ impl Runtime {
         resolved_refresh_mode: RefreshMode,
         checkpoint_schema: arrow_schema::SchemaRef,
         reason: &SourceUnavailable,
+        engine_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
     ) -> (Arc<Dataset>, FederatedTable) {
         let ds = Self::apply_inferred_acceleration(
             Arc::clone(ds),
@@ -1588,6 +1589,7 @@ impl Runtime {
             refresh_source,
             checkpoint_schema,
             self.status.shutdown_token(),
+            engine_type_rewrites,
         );
         if resolved_refresh_mode != RefreshMode::Snapshot {
             reason.log_serving_from_acceleration(&ds.name);
@@ -1644,6 +1646,14 @@ impl Runtime {
         allow_schema_mismatch: bool,
         snapshot_fallback: bool,
     ) -> Result<(Arc<Dataset>, FederatedTable)> {
+        let engine_type_rewrites = self
+            .accelerator_engine_registry
+            .type_rewrite_rules(
+                ds.acceleration
+                    .as_ref()
+                    .map(|acceleration| acceleration.engine),
+            )
+            .await;
         // A dataset served from its existing acceleration registers before its real
         // connector is built (see `try_load_dataset_once`); the source is contacted in
         // the background.
@@ -1660,6 +1670,7 @@ impl Runtime {
                 resolved_refresh_mode,
                 checkpoint_schema,
                 &SourceUnavailable::NotContacted,
+                engine_type_rewrites,
             ));
         }
 
@@ -1690,6 +1701,13 @@ impl Runtime {
                         ),
                         self.status.shutdown_token(),
                         allow_schema_mismatch,
+                        crate::dataaccelerator::stored_acceleration(
+                            &self.accelerator_engine_registry,
+                            &ds,
+                            resolved_refresh_mode,
+                            engine_type_rewrites,
+                        )
+                        .await,
                     )
                     .await
                 };
@@ -1707,6 +1725,7 @@ impl Runtime {
                         resolved_refresh_mode,
                         checkpoint_schema,
                         &SourceUnavailable::failed(&err),
+                        engine_type_rewrites,
                     ));
                 }
                 let message = load_failure_status(&ds, &err.to_string());

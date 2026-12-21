@@ -23,6 +23,7 @@ use datafusion::{
     datasource::TableProvider,
     sql::unparser::dialect::{Dialect, PostgreSqlDialect},
 };
+use datafusion_table_providers::sql::db_connection_pool::DbConnectionPool;
 use datafusion_table_providers::sql::sql_provider_datafusion::{SqlTable, expr::Engine};
 use datafusion_table_providers::util::zoned_timestamps::ZonedTimestamps;
 use snafu::prelude::*;
@@ -80,6 +81,27 @@ impl ODBCTableFactory {
     pub fn with_function_support(mut self, function_support: FunctionSupport) -> Self {
         self.function_support = Some(function_support);
         self
+    }
+}
+
+impl ODBCTableFactory {
+    /// The columns of `table_reference` Spice reads as another type than earlier builds did:
+    /// on a `PostgreSQL` session in UTC, each `timestamptz` and `double precision` column.
+    pub async fn retyped_columns(
+        &self,
+        table_reference: &TableReference,
+    ) -> Result<
+        Vec<arrow_tools::type_mapping::RetypedColumn>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let connection = self.pool.connect().await?;
+        let Some(connection) = connection
+            .as_any()
+            .downcast_ref::<crate::odbcconn::ODBCConnection<'static>>()
+        else {
+            return Err("an ODBC pool gave a connection that is not an ODBC connection".into());
+        };
+        Ok(connection.retyped_columns(table_reference).await?)
     }
 }
 

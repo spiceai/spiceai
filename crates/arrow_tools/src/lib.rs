@@ -23,4 +23,5 @@ pub mod metadata_keys;
 pub mod record_batch;
 pub mod schema;
 pub mod schema_evolution;
+pub mod type_mapping;
 pub mod type_rewrite;

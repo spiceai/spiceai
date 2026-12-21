@@ -4992,6 +4992,7 @@ version = "2.5.0-unstable"
 dependencies = [
  "arrow",
  "arrow-odbc",
+ "arrow_tools",
  "async-stream",
  "async-trait",
  "data-accelerator-api",

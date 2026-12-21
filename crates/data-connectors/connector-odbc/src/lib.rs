@@ -470,6 +470,23 @@ impl DataConnector for ODBC {
                 })?,
         )
     }
+
+    async fn retyped_columns(
+        &self,
+        _context: &dyn ConnectorContext,
+        dataset: &DatasetSpec,
+    ) -> DataConnectorResult<Vec<arrow_tools::type_mapping::RetypedColumn>> {
+        self.odbc_factory
+            .retyped_columns(&dataset.path().into())
+            .await
+            .map_err(
+                |source| data_connector_api::DataConnectorError::UnableToGetReadProvider {
+                    dataconnector: "odbc".to_string(),
+                    connector_component: ConnectorComponent::from(dataset),
+                    source,
+                },
+            )
+    }
 }
 
 #[cfg(test)]

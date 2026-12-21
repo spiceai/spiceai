@@ -999,6 +999,8 @@ pub struct Refresher {
     is_s3_express_acceleration: bool,
     /// The acceleration engine's own type rewrites, forwarded to the refresh sink.
     engine_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
+    /// The columns the next full refresh loads again at their new types.
+    reload_retypes: std::sync::Arc<[arrow_tools::type_mapping::OwnRetype]>,
     /// Per-dataset `cdc_*` parameter overrides drawn from `dataset.acceleration.params`.
     cdc_param_overrides: Option<Arc<HashMap<String, String>>>,
     /// The status an existing acceleration starts with, applied by [`Self::start`] once the
@@ -1075,6 +1077,7 @@ impl Refresher {
             last_updated_at: Arc::new(AtomicI64::from(0)),
             is_s3_express_acceleration: false,
             engine_type_rewrites: &[],
+            reload_retypes: Arc::from([]),
             cdc_param_overrides: None,
             data_update_publisher: None,
             initial_status: None,
@@ -1267,6 +1270,15 @@ impl Refresher {
         rules: arrow_tools::type_rewrite::TypeRewriteRules,
     ) -> &mut Self {
         self.engine_type_rewrites = rules;
+        self
+    }
+
+    /// Declare the columns the next full refresh loads again at their new types.
+    pub fn with_reload_retypes(
+        &mut self,
+        retypes: std::sync::Arc<[arrow_tools::type_mapping::OwnRetype]>,
+    ) -> &mut Self {
+        self.reload_retypes = retypes;
         self
     }
 
@@ -1719,6 +1731,8 @@ impl Refresher {
 
         refresh_task_runner =
             refresh_task_runner.with_engine_type_rewrites(self.engine_type_rewrites);
+        refresh_task_runner =
+            refresh_task_runner.with_reload_retypes(Arc::clone(&self.reload_retypes));
 
         refresh_task_runner =
             refresh_task_runner.with_source_schema_evolution(self.source_schema_evolution.clone());
@@ -2727,6 +2741,12 @@ mod tests {
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // Not needed for this test
             Ok(())
+        }
+
+        async fn get_type_mapping_revision(
+            &self,
+        ) -> Result<Option<u32>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(None)
         }
 
         async fn get_schema(

@@ -120,6 +120,33 @@ impl ODBCConnection<'_> {
     fn check_sql(&self, sql: &str) -> std::result::Result<(), DataFusionError> {
         self.sql_check.map_or(Ok(()), |check| check(sql))
     }
+
+    /// The columns of `table_reference` Spice reads as another type than earlier builds did
+    /// ([`ResultSchema::retyped_columns`]), from the result set `get_schema` reads.
+    pub(crate) async fn retyped_columns(
+        &self,
+        table_reference: &TableReference,
+    ) -> Result<Vec<arrow_tools::type_mapping::RetypedColumn>, dbconnection::Error> {
+        if !self.postgres_session_in_utc {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT * FROM {} LIMIT 1",
+            table_reference.to_quoted_string()
+        );
+        self.check_sql(&sql)
+            .map_err(|e| dbconnection::Error::UnableToGetSchema {
+                source: Box::new(e),
+            })?;
+        let cxn = self.conn.lock().await;
+        let mut prepared = cxn
+            .prepare(&sql)
+            .boxed()
+            .map_err(|e| dbconnection::Error::UnableToGetSchema { source: e })?;
+        let schema = ResultSchema::read(&mut prepared, self.postgres_session_in_utc)
+            .map_err(|e| dbconnection::Error::UnableToGetSchema { source: e })?;
+        Ok(schema.retyped_columns())
+    }
 }
 
 impl<'a> DbConnection<Connection<'a>, ODBCParameter> for ODBCConnection<'a>
@@ -477,6 +504,8 @@ pub(crate) struct ResultSchema {
     pub(crate) spice: SchemaRef,
     /// The columns that are `timestamptz` instants in UTC.
     in_utc: Vec<usize>,
+    /// The `double precision` columns read as `Float64`.
+    doubles: Vec<usize>,
 }
 
 impl ResultSchema {
@@ -490,9 +519,7 @@ impl ResultSchema {
         if postgres_session_in_utc {
             for (index, field) in inferred.fields().iter().enumerate() {
                 let (type_name, columns) = match field.data_type() {
-                    DataType::Timestamp(_, None) => {
-                        (POSTGRES_TIMESTAMPTZ_TYPE_NAME, &mut in_utc)
-                    }
+                    DataType::Timestamp(_, None) => (POSTGRES_TIMESTAMPTZ_TYPE_NAME, &mut in_utc),
                     DataType::Float32 => (POSTGRES_DOUBLE_TYPE_NAME, &mut doubles),
                     _ => continue,
                 };
@@ -502,10 +529,14 @@ impl ResultSchema {
                 }
             }
         }
-        Ok(Self::new(Arc::new(read_as_doubles(inferred, &doubles)), in_utc))
+        Ok(Self::new(
+            Arc::new(read_as_doubles(inferred, &doubles)),
+            in_utc,
+            doubles,
+        ))
     }
 
-    fn new(odbc: SchemaRef, in_utc: Vec<usize>) -> Self {
+    fn new(odbc: SchemaRef, in_utc: Vec<usize>, doubles: Vec<usize>) -> Self {
         let spice = if in_utc.is_empty() {
             Arc::clone(&odbc)
         } else {
@@ -527,7 +558,43 @@ impl ResultSchema {
             odbc,
             spice,
             in_utc,
+            doubles,
         }
+    }
+
+    /// The columns Spice reads as another type than builds before
+    /// [`TYPE_MAPPING_REVISION`](arrow_tools::type_mapping::TYPE_MAPPING_REVISION) 1 did:
+    /// each `timestamptz`, then read as a timestamp without a zone, and each `double
+    /// precision`, then read as a `Float32`.
+    pub(crate) fn retyped_columns(&self) -> Vec<arrow_tools::type_mapping::RetypedColumn> {
+        let fields = self.odbc.fields();
+        let in_utc = self.in_utc.iter().filter_map(|&index| {
+            let field = fields.get(index)?;
+            match field.data_type() {
+                DataType::Timestamp(unit, None) => Some((
+                    field,
+                    "PostgreSQL timestamptz",
+                    DataType::Timestamp(*unit, None),
+                )),
+                _ => None,
+            }
+        });
+        let doubles = self.doubles.iter().filter_map(|&index| {
+            fields
+                .get(index)
+                .map(|field| (field, "PostgreSQL double precision", DataType::Float32))
+        });
+        in_utc
+            .chain(doubles)
+            .map(
+                |(field, source_type, previous)| arrow_tools::type_mapping::RetypedColumn {
+                    column: field.name().clone(),
+                    source_type: source_type.to_string(),
+                    previous,
+                    revision: 1,
+                },
+            )
+            .collect()
     }
 
     /// A batch arrow-odbc read, in Spice's schema. Giving the instants their zone shares the
@@ -721,7 +788,7 @@ mod tests {
         ));
         let batch = RecordBatch::try_new(Arc::clone(&odbc), columns.clone()).expect("a batch");
 
-        let schema = ResultSchema::new(Arc::clone(&odbc), vec![0, 1, 2, 3]);
+        let schema = ResultSchema::new(Arc::clone(&odbc), vec![0, 1, 2, 3], vec![]);
         let read = schema
             .to_spice(&batch)
             .expect("the batch in Spice's schema");
@@ -751,9 +818,53 @@ mod tests {
             assert_eq!(read.nulls(), odbc.nulls(), "{index}");
         }
 
-        let unchanged = ResultSchema::new(Arc::clone(&odbc), vec![]);
+        let unchanged = ResultSchema::new(Arc::clone(&odbc), vec![], vec![]);
         assert_eq!(unchanged.spice, odbc);
         assert_eq!(unchanged.to_spice(&batch).expect("the batch"), batch);
+        assert_eq!(unchanged.retyped_columns(), []);
+    }
+
+    /// Each `timestamptz` column names the zoneless timestamp of its unit earlier builds
+    /// read it as, and each `double precision` column the `Float32`, both at revision 1;
+    /// no other column is named.
+    #[test]
+    fn the_columns_read_as_another_type_name_the_type_they_were_read_as() {
+        use arrow_tools::type_mapping::RetypedColumn;
+        let odbc = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+            Field::new("v", DataType::Float64, true),
+            Field::new("r", DataType::Float32, true),
+            Field::new(
+                "nts",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                true,
+            ),
+            Field::new("ms", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+        ]));
+        let schema = ResultSchema::new(odbc, vec![1, 5], vec![2]);
+        let retyped = |column: &str, source_type: &str, previous| RetypedColumn {
+            column: column.to_string(),
+            source_type: source_type.to_string(),
+            previous,
+            revision: 1,
+        };
+        assert_eq!(
+            schema.retyped_columns(),
+            [
+                retyped(
+                    "at",
+                    "PostgreSQL timestamptz",
+                    DataType::Timestamp(TimeUnit::Microsecond, None)
+                ),
+                retyped(
+                    "ms",
+                    "PostgreSQL timestamptz",
+                    DataType::Timestamp(TimeUnit::Millisecond, None)
+                ),
+                retyped("v", "PostgreSQL double precision", DataType::Float32),
+            ]
+        );
     }
 
     // This test crudely validates that parameters are being received by the ODBC driver.

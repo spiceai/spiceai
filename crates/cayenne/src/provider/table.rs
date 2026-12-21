@@ -23625,6 +23625,18 @@ impl CayenneTableProvider {
         ))
     }
 
+    /// A write clone of this provider that writes as the session `config`
+    /// carries a write: counting the rows it receives but does not keep, and
+    /// keeping each key's newest version when the session orders them.
+    #[must_use]
+    pub fn clone_for_session_write(&self, config: &datafusion::prelude::SessionConfig) -> Self {
+        let mut table = self
+            .clone_for_write()
+            .with_superseded_rows(util::session_state::superseded_rows(config));
+        table.row_versions = util::session_state::row_versions(config);
+        table
+    }
+
     /// This provider, counting into `rows` the rows its writes receive but do
     /// not keep.
     #[must_use]
@@ -64436,10 +64448,7 @@ impl TableProvider for CayenneTableProvider {
         // - Overwrite: new snapshot creation, catalog commit, state updates, cleanup
         // - Append: write lock, PK validation, on-conflict deletions, new snapshot
         //   when needed, retention filters, sort-and-rewrite, listing table refresh
-        let mut table = self
-            .clone_for_write()
-            .with_superseded_rows(util::session_state::superseded_rows(state.config()));
-        table.row_versions = util::session_state::row_versions(state.config());
+        let table = self.clone_for_session_write(state.config());
         let sink = Arc::new(CayenneDataSink::new(
             table,
             overwrite,

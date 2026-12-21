@@ -671,18 +671,19 @@ and commits the reload as an overwrite that also sets the schema
   that does not widen the one it serves, so it would refuse queries until it
   loads the dataset again, and a writer cannot tell which other instances have
   a copy in the shared location open. The runtime retypes only a copy whose
-  stored data is not shared; a shared copy keeps serving its rows with
-  refreshes paused, as an append or CDC dataset does, and the runtime logs the
-  choice once per start. Cayenne enforces the same line: a table whose data is
-  in the object-native location retypes only if its opener declared the copy
-  private to this instance (`CayenneTableProviderBuilder::private_to_this_instance`,
-  as the runtime does for a copy in the instance's own location); a table on
-  the `SQLite` catalog is one instance's by construction. The declaration is
-  the runtime's because the location cannot check it: a replica writes nothing
+  stored data is not shared (`stored_data_is_shared`, which every instance
+  sharing a location reads the same way); a shared copy keeps serving its rows
+  with refreshes paused, as an append or CDC dataset does, and the runtime logs
+  the choice once per start. A widening is not a retyping: the copy's writer
+  widens a shared copy in place, as for a widening at the source. Cayenne
+  enforces the same line: a table whose data is in the object-native location
+  retypes only if its opener declared the copy private to this instance
+  (`CayenneTableProviderBuilder::private_to_this_instance`); a table on the
+  `SQLite` catalog is one instance's by construction. The declaration is the
+  opener's because the location cannot check it: a replica writes nothing
   there, so the location holds no record of who has a copy open. The runtime
-  makes it from the copy's placement (`stored_data_is_shared`), which every
-  instance sharing a location reads the same way, so a copy in the shared state
-  location is never declared private. Cayenne also refuses
+  declares no copy private, so a copy in the shared state location is never
+  retyped. Cayenne also refuses
   the retyping on a replica, on a memory-mode table, on a partitioned table,
   for a key or partition column, for a nested column, and for columns renamed
   or reordered; a refusal changes nothing.

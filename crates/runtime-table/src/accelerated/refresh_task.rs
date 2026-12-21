@@ -116,6 +116,43 @@ use util::{RetryError, retry};
 
 pub mod append_cursor;
 pub mod changes;
+
+/// The store a full refresh replaces together with its stored schema, and that schema
+/// ([`RefreshTask::retyping_target`]).
+type RetypingTarget = (Arc<dyn data_accelerator_api::AcceleratedStore>, SchemaRef);
+
+/// Replaces every row of `store` with `data`, read at `target`, which the table stores
+/// from the same commit on: a full refresh that loads columns again at new types.
+async fn retype_into(
+    store: &Arc<dyn data_accelerator_api::AcceleratedStore>,
+    data: std::pin::Pin<Box<dyn datafusion::physical_plan::RecordBatchStream + Send>>,
+    target: SchemaRef,
+    write: &super::sink::RefreshWrite,
+) -> Result<(), RetryError<super::Error>> {
+    let cast_to = Arc::clone(&target);
+    let conformed = data.map(move |batch| {
+        batch.and_then(|batch| {
+            try_cast_to(batch, Arc::clone(&cast_to)).map_err(DataFusionError::from)
+        })
+    });
+    let stream: datafusion::execution::SendableRecordBatchStream = Box::pin(
+        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+            Arc::clone(&target),
+            conformed,
+        ),
+    );
+    let state = write.state(&util::session_state::session_context().state());
+    store
+        .overwrite_with_schema(&state, stream, &target)
+        .await
+        .map(|_| ())
+        .map_err(|source| {
+            RetryError::permanent(super::Error::FailedToWriteData {
+                source: DataFusionError::External(source),
+            })
+        })
+}
+
 #[cfg(test)]
 mod deletion;
 mod latest_by_time;
@@ -279,6 +316,8 @@ pub struct RefreshTaskBuilder {
     /// The acceleration engine's own type rewrites, forwarded to the sink so an
     /// engine-imposed type is not reported as a stale acceleration schema.
     engine_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
+    /// The columns the next full refresh loads again at their new types.
+    reload_retypes: std::sync::Arc<[arrow_tools::type_mapping::OwnRetype]>,
     /// State for `refresh_mode: snapshot`. Required when the refresh mode is
     /// [`RefreshMode::Snapshot`]; ignored otherwise.
     snapshot_refresh_state: Option<crate::accelerated::snapshots::SnapshotRefreshState>,
@@ -335,6 +374,7 @@ impl RefreshTaskBuilder {
             initial_load_completed: None,
             is_s3_express_acceleration: false,
             engine_type_rewrites: &[],
+            reload_retypes: Arc::from([]),
             snapshot_refresh_state: None,
             cdc_param_overrides: None,
             reload_requests: None,
@@ -471,6 +511,18 @@ impl RefreshTaskBuilder {
         self
     }
 
+    /// Declare the columns this build reads as a type the stored table does not widen
+    /// to: the next full refresh replaces the stored rows and schema together, loading
+    /// them at their new types.
+    #[must_use]
+    pub fn with_reload_retypes(
+        mut self,
+        retypes: std::sync::Arc<[arrow_tools::type_mapping::OwnRetype]>,
+    ) -> RefreshTaskBuilder {
+        self.reload_retypes = retypes;
+        self
+    }
+
     /// Provide the snapshot-refresh state required for `RefreshMode::Snapshot`.
     #[must_use]
     pub fn with_snapshot_refresh_state(
@@ -589,6 +641,7 @@ impl RefreshTaskBuilder {
             initial_load_completed: self.initial_load_completed,
             is_s3_express_acceleration: self.is_s3_express_acceleration,
             engine_type_rewrites: self.engine_type_rewrites,
+            reload_retypes: self.reload_retypes,
             snapshot_refresh_state: self.snapshot_refresh_state,
             change_sink: tokio::sync::OnceCell::new_with(self.change_sink),
             cache_write_sender: self.cache_write_sender,
@@ -681,6 +734,10 @@ pub struct RefreshTask {
     /// engine-imposed type is not classified as drift.
     pub(crate) engine_type_rewrites:
         &'static [&'static dyn arrow_tools::type_rewrite::TypeRewriteRule],
+    /// The columns this build reads as a type the stored table does not widen to; the
+    /// next full refresh replaces the stored rows and schema together
+    /// ([`Self::retyping_target`]).
+    reload_retypes: std::sync::Arc<[arrow_tools::type_mapping::OwnRetype]>,
     /// Per-dataset state required for `RefreshMode::Snapshot`. `None` for all
     /// other refresh modes.
     snapshot_refresh_state: Option<crate::accelerated::snapshots::SnapshotRefreshState>,
@@ -1312,6 +1369,66 @@ impl RefreshTask {
         }
     }
 
+    /// The table a full refresh replaces together with its stored schema, and that
+    /// schema: the stored one with each column this build reads as a type the stored one
+    /// does not widen to ([`Self::reload_retypes`]) at its new type. `None` when there is
+    /// no such column, or the table already stores the new types.
+    ///
+    /// # Errors
+    ///
+    /// When the table cannot be replaced together with its schema: it is not one engine
+    /// table, or accelerations that follow this one would be written at the old types.
+    fn retyping_target(
+        &self,
+        sink: &AccelerationSink,
+    ) -> Result<Option<RetypingTarget>, super::Error> {
+        if self.reload_retypes.is_empty() {
+            return Ok(None);
+        }
+        let refuse = |reason: &str| super::Error::FailedToWriteData {
+            source: DataFusionError::Execution(format!(
+                "Failed to load dataset '{}' at the types this Spice version reads its source as, so it keeps serving the rows its acceleration holds: {reason}. Delete the acceleration's files and restart to load it again. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change",
+                self.dataset_name
+            )),
+        };
+        let Some(store) =
+            data_accelerator_api::find_engine_store(self.accelerator.as_ref(), LayerWalk::Write)
+        else {
+            return Err(refuse("its acceleration is not a single table"));
+        };
+        let stored = store.table_schema();
+        let mut retyped = false;
+        let fields: Vec<_> = stored
+            .fields()
+            .iter()
+            .map(|field| {
+                match self
+                    .reload_retypes
+                    .iter()
+                    .find(|retype| retype.column == *field.name())
+                {
+                    Some(retype) if *field.data_type() == retype.stored => {
+                        retyped = true;
+                        Arc::new(field.as_ref().clone().with_data_type(retype.source.clone()))
+                    }
+                    _ => Arc::clone(field),
+                }
+            })
+            .collect();
+        if !retyped {
+            return Ok(None);
+        }
+        if !sink.synchronized_tables().is_empty() {
+            return Err(refuse(
+                "accelerations that follow it store the types it has now",
+            ));
+        }
+        Ok(Some((
+            store,
+            Arc::new(Schema::new_with_metadata(fields, stored.metadata().clone())),
+        )))
+    }
+
     async fn write_streaming_data_update(
         &self,
         start_time: Option<SystemTime>,
@@ -1454,10 +1571,35 @@ impl RefreshTask {
             superseded: table_counts.then(|| Arc::clone(&superseded)),
             row_versions,
         };
+        // A column this build reads as a type the stored table does not widen to is
+        // loaded again by the next full refresh, which replaces the stored rows and
+        // schema together.
+        let retyping = if overwrite == InsertOp::Overwrite {
+            match self.retyping_target(&sink_lock) {
+                Ok(retyping) => retyping,
+                Err(e) => {
+                    self.set_refresh_status(
+                        sql,
+                        status::ComponentStatus::error_with_message(e.to_string()),
+                    )
+                    .await;
+                    return Err(RetryError::permanent(e));
+                }
+            }
+        } else {
+            None
+        };
         let insert = async move {
-            sink_lock
-                .insert_into(record_batch_stream, overwrite, &write)
-                .await
+            match retyping {
+                Some((store, target)) => {
+                    retype_into(&store, record_batch_stream, target, &write).await
+                }
+                None => {
+                    sink_lock
+                        .insert_into(record_batch_stream, overwrite, &write)
+                        .await
+                }
+            }
         };
         // The write is CPU-heavy (sort, encode): run it on the dedicated refresh runtime, when
         // provided, to keep it off the main runtime, which serves queries.

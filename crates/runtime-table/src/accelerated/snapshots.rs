@@ -968,6 +968,9 @@ mod tests {
             }
             Ok(())
         }
+        async fn get_type_mapping_revision(&self) -> CheckpointResult<Option<u32>> {
+            Ok(None)
+        }
         async fn get_schema(&self) -> CheckpointResult<Option<SchemaRef>> {
             Ok(None)
         }

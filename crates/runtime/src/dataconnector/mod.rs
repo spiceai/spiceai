@@ -483,6 +483,103 @@ mod tests {
         fn user_token_client_id(&self) -> Option<&str> {
             Some("client")
         }
+
+        async fn retyped_columns(
+            &self,
+            _context: &dyn ConnectorContext,
+            _dataset: &DatasetSpec,
+        ) -> DataConnectorResult<Vec<arrow_tools::type_mapping::RetypedColumn>> {
+            Ok(retyped_by_the_source())
+        }
+    }
+
+    fn retyped_by_the_source() -> Vec<arrow_tools::type_mapping::RetypedColumn> {
+        vec![arrow_tools::type_mapping::RetypedColumn {
+            column: "x".to_string(),
+            source_type: "PostgreSQL double precision".to_string(),
+            previous: datafusion::arrow::datatypes::DataType::Float32,
+            revision: 1,
+        }]
+    }
+
+    /// `retyped_columns` has a default that answers "none", so a wrapper that forgets
+    /// to forward it compiles cleanly and the dataset under it takes Spice's own change
+    /// of a column's type for the source's: `on_schema_change: block` then holds a
+    /// dataset an upgrade should have widened. Each wrapper a dataset can stand behind,
+    /// and the refresh source over the outermost, must answer what the source answers.
+    #[tokio::test]
+    async fn every_wrapper_forwards_the_columns_its_source_reads_as_another_type() {
+        let runtime = Arc::new(crate::Runtime::builder().build().await);
+        let ds = Arc::new(
+            crate::component::dataset::builder::DatasetBuilder::try_new(
+                "odbc:r".into(),
+                "r",
+            )
+            .expect("valid dataset")
+            .with_app(Arc::new(app::AppBuilder::new("retyped_columns").build()))
+            .with_runtime(Arc::clone(&runtime))
+            .build()
+            .expect("valid dataset"),
+        );
+        let context = crate::dataconnector::parameters::RuntimeConnectorContext::for_dataset(&ds);
+        let inner: Arc<dyn DataConnector> = Arc::new(CapableSource);
+        let build: crate::dataconnector::reconnecting::ConnectorBuilder = Arc::new({
+            let inner = Arc::clone(&inner);
+            move || {
+                let inner = Arc::clone(&inner);
+                Box::pin(async move { Ok(inner) })
+            }
+        });
+        let reconnecting: Arc<dyn DataConnector> = Arc::new(
+            crate::dataconnector::reconnecting::ReconnectingConnector::new("odbc", build),
+        );
+        let wrappers: Vec<(&str, Arc<dyn DataConnector>)> = vec![
+            (
+                "DeferredConnector",
+                Arc::new(crate::dataconnector::deferred::DeferredConnector::new(
+                    Arc::clone(&inner),
+                )),
+            ),
+            ("ReconnectingConnector", Arc::clone(&reconnecting)),
+            (
+                "FullTextConnector",
+                Arc::new(crate::search::full_text::connector::FullTextConnector::new(
+                    Arc::clone(&reconnecting),
+                )),
+            ),
+            (
+                "EmbeddingConnector",
+                Arc::new(crate::embeddings::connector::EmbeddingConnector::new(
+                    Arc::clone(&reconnecting),
+                    Arc::new(RwLock::new(std::collections::HashMap::new())),
+                    Arc::new(RwLock::new(Secrets::default())),
+                    crate::status::RuntimeStatus::new(),
+                )),
+            ),
+        ];
+        for (name, wrapper) in wrappers {
+            assert_eq!(
+                wrapper
+                    .retyped_columns(&context, &ds)
+                    .await
+                    .expect("the wrapper answers"),
+                retyped_by_the_source(),
+                "{name} must forward the columns its source reads as another type"
+            );
+            let refresh_source = crate::dataconnector::refresh_source::ConnectorRefreshSource::new_arc(
+                wrapper,
+                Arc::clone(&ds),
+            );
+            assert_eq!(
+                runtime_table::refresh_source::RefreshSource::retyped_columns(
+                    refresh_source.as_ref()
+                )
+                .await
+                .expect("the refresh source answers"),
+                retyped_by_the_source(),
+                "the refresh source over {name} must forward them"
+            );
+        }
     }
 
     /// `supports_durable_write_back_delivery` and `user_token_client_id` have

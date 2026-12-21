@@ -128,6 +128,14 @@ impl DataConnector for FullTextConnector {
         self.inner_connector.metadata_provider(dataset).await
     }
 
+    async fn retyped_columns(
+        &self,
+        context: &dyn ConnectorContext,
+        dataset: &DatasetSpec,
+    ) -> DataConnectorResult<Vec<arrow_tools::type_mapping::RetypedColumn>> {
+        self.inner_connector.retyped_columns(context, dataset).await
+    }
+
     async fn object_store_scope(
         &self,
         dataset: &DatasetSpec,

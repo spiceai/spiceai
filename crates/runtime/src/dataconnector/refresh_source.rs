@@ -92,6 +92,18 @@ impl RefreshSource for ConnectorRefreshSource {
         .await
         .ok()
     }
+
+    async fn retyped_columns(
+        &self,
+    ) -> Result<Vec<arrow_tools::type_mapping::RetypedColumn>, RefreshSourceError> {
+        self.connector
+            .retyped_columns(
+                &RuntimeConnectorContext::for_dataset(&self.dataset),
+                &self.dataset,
+            )
+            .await
+            .map_err(|source| Box::new(source) as RefreshSourceError)
+    }
 }
 
 /// How often a dataset served from its existing acceleration reports that its
@@ -242,6 +254,12 @@ impl RefreshSource for ReportingRefreshSource {
 
     async fn checkpointer(&self) -> Option<Arc<dyn DatasetCheckpointer>> {
         self.inner.checkpointer().await
+    }
+
+    async fn retyped_columns(
+        &self,
+    ) -> Result<Vec<arrow_tools::type_mapping::RetypedColumn>, RefreshSourceError> {
+        self.inner.retyped_columns().await
     }
 }
 

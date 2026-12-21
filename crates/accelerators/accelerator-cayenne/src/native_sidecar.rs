@@ -33,7 +33,7 @@ use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use cayenne::metastore::object_native::ObjectNativeCatalog;
 use runtime_acceleration::{
-    dataset_checkpoint::{DatasetCheckpointer, deserialize_schema, serialize_schema},
+    dataset_checkpoint::{DatasetCheckpointer, deserialize_schema_and_revision, serialize_schema},
     sidecar::{AcceleratorSidecar, SourcePositions},
     snapshot::SnapshotBehavior,
 };
@@ -499,6 +499,22 @@ impl MySqlBinlogStore for NativeMySqlBinlogStore {
 /// `{ "schema_json", "refresh_sql", "updated_at" }`, as the `SQLite` checkpoint row.
 struct NativeDatasetCheckpointer(Values);
 
+impl NativeDatasetCheckpointer {
+    /// The recorded schema and the revision of the type mappings it was read with.
+    async fn schema_and_revision(
+        &self,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<Option<(SchemaRef, Option<u32>)>> {
+        let Some(value) = self.0.get().await? else {
+            return Ok(None);
+        };
+        let json = value
+            .get("schema_json")
+            .and_then(Value::as_str)
+            .ok_or_else(|| store_error("dataset checkpoint has no schema"))?;
+        Ok(Some(deserialize_schema_and_revision(json)?))
+    }
+}
+
 #[async_trait]
 impl DatasetCheckpointer for NativeDatasetCheckpointer {
     async fn exists(&self) -> bool {
@@ -525,14 +541,16 @@ impl DatasetCheckpointer for NativeDatasetCheckpointer {
     async fn get_schema(
         &self,
     ) -> runtime_acceleration::dataset_checkpoint::Result<Option<SchemaRef>> {
-        let Some(value) = self.0.get().await? else {
-            return Ok(None);
-        };
-        let json = value
-            .get("schema_json")
-            .and_then(Value::as_str)
-            .ok_or_else(|| store_error("dataset checkpoint has no schema"))?;
-        Ok(Some(deserialize_schema(json)?))
+        Ok(self.schema_and_revision().await?.map(|(schema, _)| schema))
+    }
+
+    async fn get_type_mapping_revision(
+        &self,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<Option<u32>> {
+        Ok(self
+            .schema_and_revision()
+            .await?
+            .and_then(|(_, revision)| revision))
     }
 
     async fn last_checkpoint_time(

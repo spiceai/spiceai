@@ -25,6 +25,17 @@ pub trait DatasetCheckpointer: Send + Sync {
     async fn exists(&self) -> bool;
     async fn checkpoint(&self, schema: &SchemaRef, refresh_sql: Option<&str>) -> Result<()>;
     async fn get_schema(&self) -> Result<Option<SchemaRef>>;
+
+    /// The revision of the mappings from source types to Arrow types the recorded schema
+    /// was read with ([`arrow_tools::type_mapping::TYPE_MAPPING_REVISION`]): `None` when no
+    /// schema is recorded, or it was recorded before any revision. Tells a column the
+    /// connector now reads as another type from a column whose source changed.
+    ///
+    /// Deliberately has no default implementation, for the reason [`Self::set_schema`]
+    /// gives: a default `None` would take every checkpoint for one written before any
+    /// revision.
+    async fn get_type_mapping_revision(&self) -> Result<Option<u32>>;
+
     async fn last_checkpoint_time(&self) -> Result<Option<SystemTime>>;
     async fn get_refresh_sql(&self) -> Result<Option<String>>;
 
@@ -85,22 +96,39 @@ where
     Arc::new(move || Box::pin(f()))
 }
 
-/// Encodes a schema for the checkpoint's `schema_json` column.
+/// Encodes a schema for the checkpoint's `schema_json` column, with the revision of the
+/// type mappings this build reads with
+/// ([`arrow_tools::type_mapping::stamp_type_mapping_revision`]).
 ///
 /// # Errors
 ///
 /// Returns the serde failure when the schema cannot be encoded.
 pub fn serialize_schema(schema: &SchemaRef) -> Result<String> {
-    serde_json::to_string(schema).map_err(|source| Box::new(source) as _)
+    serde_json::to_string(&arrow_tools::type_mapping::stamp_type_mapping_revision(
+        schema,
+    ))
+    .map_err(|source| Box::new(source) as _)
 }
 
-/// Decodes a schema previously written by [`serialize_schema`].
+/// Decodes a schema previously written by [`serialize_schema`], without the revision it
+/// recorded.
 ///
 /// # Errors
 ///
 /// Returns the serde failure when the stored JSON is not a schema.
 pub fn deserialize_schema(schema_json: &str) -> Result<SchemaRef> {
+    deserialize_schema_and_revision(schema_json).map(|(schema, _)| schema)
+}
+
+/// Decodes a schema previously written by [`serialize_schema`], and the revision of the type
+/// mappings it was read with: `None` for one written before any revision.
+///
+/// # Errors
+///
+/// Returns the serde failure when the stored JSON is not a schema.
+pub fn deserialize_schema_and_revision(schema_json: &str) -> Result<(SchemaRef, Option<u32>)> {
     let schema: arrow::datatypes::Schema = serde_json::from_str(schema_json)
         .map_err(|source| -> Box<dyn std::error::Error + Send + Sync> { Box::new(source) })?;
-    Ok(Arc::new(schema))
+    let (schema, revision) = arrow_tools::type_mapping::take_type_mapping_revision(schema);
+    Ok((Arc::new(schema), revision))
 }

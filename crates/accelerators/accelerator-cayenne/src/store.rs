@@ -165,6 +165,20 @@ impl AcceleratedStore for CayenneStore {
         self.0.table_schema()
     }
 
+    async fn overwrite_with_schema(
+        &self,
+        state: &dyn datafusion::catalog::Session,
+        data: SendableRecordBatchStream,
+        schema: &SchemaRef,
+    ) -> Result<u64, BoxError> {
+        let target_partitions = state.config().target_partitions();
+        Ok(self
+            .0
+            .clone_for_session_write(state.config())
+            .overwrite_with_schema(data, target_partitions, schema)
+            .await?)
+    }
+
     async fn evolve_schema(
         &self,
         plan: &WideningPlan,

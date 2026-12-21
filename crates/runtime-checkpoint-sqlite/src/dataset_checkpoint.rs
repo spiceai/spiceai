@@ -35,7 +35,7 @@ use datafusion_table_providers::sql::db_connection_pool::{
     dbconnection::sqliteconn::SqliteConnection, sqlitepool::SqliteConnectionPool,
 };
 use runtime_acceleration::dataset_checkpoint::{
-    DatasetCheckpointer, deserialize_schema, serialize_schema,
+    DatasetCheckpointer, deserialize_schema_and_revision, serialize_schema,
 };
 use runtime_checkpoint_api::CheckpointError;
 
@@ -302,6 +302,15 @@ impl SqliteDatasetCheckpointer {
     }
 
     async fn get_schema_inner(&self) -> Result<Option<SchemaRef>, CheckpointError> {
+        Ok(self
+            .get_schema_and_revision_inner()
+            .await?
+            .map(|(schema, _)| schema))
+    }
+
+    async fn get_schema_and_revision_inner(
+        &self,
+    ) -> Result<Option<(SchemaRef, Option<u32>)>, CheckpointError> {
         let pool = &self.pool;
         let dataset_name = self.dataset_name.clone();
 
@@ -329,7 +338,9 @@ impl SqliteDatasetCheckpointer {
             .map_err(store_error)?;
 
         match schema_json {
-            Some(json) => Ok(Some(deserialize_schema(&json).map_err(store_error)?)),
+            Some(json) => Ok(Some(
+                deserialize_schema_and_revision(&json).map_err(store_error)?,
+            )),
             None => Ok(None),
         }
     }
@@ -374,6 +385,15 @@ impl DatasetCheckpointer for SqliteDatasetCheckpointer {
         &self,
     ) -> runtime_acceleration::dataset_checkpoint::Result<Option<SchemaRef>> {
         self.get_schema_inner().await.map_err(Into::into)
+    }
+
+    async fn get_type_mapping_revision(
+        &self,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<Option<u32>> {
+        Ok(self
+            .get_schema_and_revision_inner()
+            .await?
+            .and_then(|(_, revision)| revision))
     }
 
     async fn last_checkpoint_time(
@@ -534,6 +554,76 @@ mod tests {
             .expect("Schema should exist");
 
         assert_eq!(&schema, retrieved_schema.as_ref());
+    }
+
+    /// A checkpoint written before Spice recorded which type mappings it read its
+    /// source with carries no revision, and Spice takes the difference to the types it
+    /// reads now as its own change; a checkpoint this build writes carries the current
+    /// revision. Neither returns the key in the schema it stores.
+    #[tokio::test]
+    async fn test_sqlite_type_mapping_revision() {
+        let checkpoint = create_in_memory_sqlite_checkpoint().await;
+        let schema = Schema::new(vec![Field::new("x", DataType::Float32, true)]);
+        let legacy_json =
+            serde_json::to_string(&schema).expect("a schema serializes to JSON");
+        assert!(
+            !legacy_json.contains(arrow_tools::type_mapping::TYPE_MAPPING_REVISION_KEY),
+            "the legacy row must not carry the revision: {legacy_json}"
+        );
+        let pool = Arc::clone(&checkpoint.pool);
+        let conn_sync = pool.connect_sync();
+        let conn = conn_sync
+            .as_any()
+            .downcast_ref::<SqliteConnection>()
+            .expect("sqlite connection");
+        conn.conn
+            .call(move |conn| {
+                conn.execute(
+                    &format!(
+                        "INSERT INTO {CHECKPOINT_TABLE_NAME} (dataset_name, schema_json) VALUES (?1, ?2)"
+                    ),
+                    ["test_dataset", legacy_json.as_str()],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .await
+            .expect("Failed to write the legacy checkpoint");
+
+        assert_eq!(
+            checkpoint
+                .get_type_mapping_revision()
+                .await
+                .expect("Failed to read the revision"),
+            None
+        );
+        assert_eq!(
+            checkpoint
+                .get_schema()
+                .await
+                .expect("Failed to get schema")
+                .expect("Schema should exist")
+                .as_ref(),
+            &schema
+        );
+
+        checkpoint
+            .checkpoint(&Arc::new(schema.clone()), None)
+            .await
+            .expect("Failed to save schema");
+        assert_eq!(
+            checkpoint
+                .get_type_mapping_revision()
+                .await
+                .expect("Failed to read the revision"),
+            Some(arrow_tools::type_mapping::TYPE_MAPPING_REVISION)
+        );
+        let stored = checkpoint
+            .get_schema()
+            .await
+            .expect("Failed to get schema")
+            .expect("Schema should exist");
+        assert_eq!(stored.as_ref(), &schema);
+        assert!(stored.metadata().is_empty());
     }
 
     #[tokio::test]

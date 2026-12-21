@@ -198,6 +198,29 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
         source: &dyn AccelerationSource,
     ) -> Result<(), BoxError>;
 
+    /// Replaces every stored row with `data`, and the table's stored schema with `schema`
+    /// in the same commit: a full refresh that loads columns again at types the stored ones
+    /// do not widen to. Until the commit, reads see the stored rows at the stored types;
+    /// a query planned before it reads its own snapshot or fails with a retryable error,
+    /// never a value cast between them. `schema` names the stored columns in their order.
+    /// The write runs as `state` carries it, as an `insert_into` planned in it would.
+    /// The caller holds the dataset's write lock. Returns the rows written.
+    ///
+    /// Deliberately has no default implementation: a default that wrote at the stored
+    /// types would cast the loaded values back to them.
+    ///
+    /// # Errors
+    /// Returns an error, having changed nothing, if the table cannot change its stored
+    /// schema this way (its copy is shared, it is partitioned or in memory, or `schema`
+    /// changes a key column), if a write the replacement waited for changed the schema,
+    /// or if the rows cannot be written or committed.
+    async fn overwrite_with_schema(
+        &self,
+        state: &dyn datafusion::catalog::Session,
+        data: SendableRecordBatchStream,
+        schema: &SchemaRef,
+    ) -> Result<u64, BoxError>;
+
     fn runtime_env(&self) -> Arc<RuntimeEnv>;
 
     /// Signalled each time a committed transaction leaves new undelivered

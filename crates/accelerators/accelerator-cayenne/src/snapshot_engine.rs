@@ -3497,6 +3497,9 @@ mod tests {
                 *self.probe.lock().expect("probe") = Some((finished, sweep));
                 Ok(())
             }
+            async fn get_type_mapping_revision(&self) -> Result<Option<u32>> {
+                Ok(None)
+            }
             async fn get_schema(&self) -> Result<Option<arrow_schema::SchemaRef>> {
                 Ok(None)
             }

@@ -4573,6 +4573,10 @@ mod tests {
             Ok(())
         }
 
+        async fn get_type_mapping_revision(&self) -> DatasetCheckpointResult<Option<u32>> {
+            Ok(None)
+        }
+
         async fn get_schema(&self) -> DatasetCheckpointResult<Option<SchemaRef>> {
             Ok(Some(Arc::clone(&self.schema)))
         }
@@ -9902,6 +9906,10 @@ mod tests {
         ) -> DatasetCheckpointResult<()> {
             *self.checkpointed.lock().await = Some(Arc::clone(schema));
             Ok(())
+        }
+
+        async fn get_type_mapping_revision(&self) -> DatasetCheckpointResult<Option<u32>> {
+            Ok(None)
         }
 
         async fn get_schema(&self) -> DatasetCheckpointResult<Option<SchemaRef>> {

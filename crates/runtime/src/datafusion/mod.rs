@@ -458,6 +458,12 @@ pub enum Error {
         evolving_policy: Option<OnSchemaChange>,
     },
 
+    #[snafu(display("{}", own_retyping_not_widened_message(dataset_name, reason)))]
+    OwnRetypingNotWidened {
+        dataset_name: String,
+        reason: String,
+    },
+
     #[snafu(display("{}", shared_settings_recreate_message(dataset_name, reason)))]
     SharedSettingsRecreate {
         dataset_name: String,
@@ -969,6 +975,14 @@ fn policy_that_evolves_in_place(
     .find(|candidate| evolution_allowed(*candidate, &plan))
 }
 
+/// Why a dataset whose acceleration this build cannot widen to the types it reads the
+/// source as does not load.
+fn own_retyping_not_widened_message(dataset_name: &str, reason: &str) -> String {
+    format!(
+        "Failed to load dataset '{dataset_name}', so it serves no rows. Cause: this Spice version reads some of its source's columns as wider types than its acceleration stores, and the acceleration could not widen them in place ({reason}). To load the new types, delete the acceleration's files and restart: the acceleration then holds only the rows the source still has. To keep the rows the acceleration holds, run the Spice version that stored them. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change"
+    )
+}
+
 fn shared_schema_recreate_message(
     dataset: &str,
     reason: &str,
@@ -1455,6 +1469,20 @@ fn construction_error(error: DataFusionError, dataset_name: String) -> Error {
             source: error,
         },
     }
+}
+
+/// What registration did with the columns this build reads as another type than the build
+/// that stored a dataset's acceleration ([`DataFusion::own_retyping`]).
+enum OwnRetypingAtRegistration {
+    /// Widened in place, or left to the instance that writes a shared copy; the dataset
+    /// registers with this schema.
+    Widened(SchemaRef),
+    /// Left to the next full refresh, which loads them again at their new types. The
+    /// dataset registers with `schema`, the stored types, until then.
+    Reload {
+        retypes: Vec<arrow_tools::type_mapping::OwnRetype>,
+        schema: SchemaRef,
+    },
 }
 
 struct AccelerationSetup {
@@ -4795,15 +4823,39 @@ impl DataFusion {
         // A deferred provider reports the primary key the checkpoint recorded, so an
         // acceleration registered while its source is down keeps its existing key.
         let source_constraints = source_table_provider.constraints();
-        let evolved_schema = self
-            .handle_schema_difference(
+        // Columns this build reads as another type than the build that stored the
+        // acceleration are Spice's own change, not the source's: the dataset's
+        // `on_schema_change` policy does not apply to them.
+        let own_retyping = self
+            .own_retyping(
                 dataset,
                 &acceleration_settings,
+                &source,
                 &refresh_schema,
                 refresh_mode,
                 &constraint_columns,
             )
             .await?;
+        let mut reload_retypes: Arc<[arrow_tools::type_mapping::OwnRetype]> = Arc::from([]);
+        let evolved_schema = match own_retyping {
+            Some(OwnRetypingAtRegistration::Widened(schema)) => Some(schema),
+            // Registers with the stored types, which queries read until the next full
+            // refresh replaces the stored rows and schema together.
+            Some(OwnRetypingAtRegistration::Reload { retypes, schema }) => {
+                reload_retypes = retypes.into();
+                Some(schema)
+            }
+            None => {
+                self.handle_schema_difference(
+                    dataset,
+                    &acceleration_settings,
+                    &refresh_schema,
+                    refresh_mode,
+                    &constraint_columns,
+                )
+                .await?
+            }
+        };
 
         // Rebind the registration schema to the canonical schema (evolved, or
         // reordered to checkpoint order) BEFORE constraints/storage_schema/Refresh
@@ -5625,6 +5677,7 @@ impl DataFusion {
             |accel| accel.type_rewrite_rules(),
         );
         accelerated_table_builder.engine_type_rewrites(engine_type_rewrites);
+        accelerated_table_builder.reload_retypes(reload_retypes);
         accelerated_table_builder.change_sink_engine(change_sink_engine);
         accelerated_table_builder.cache_memory_pool(Arc::clone(self.ctx.task_ctx().memory_pool()));
 
@@ -5742,6 +5795,191 @@ impl DataFusion {
     // Schema-evolution comparisons restrict the (canonical, possibly fuller) checkpoint
     // schema to the materialized refresh-schema columns via `restrict_schema_to` so that
     // non-materialized `refresh_sql` columns are not mis-classified as removed.
+    /// What registration does with the columns this build reads as another type than the
+    /// build that stored `dataset`'s acceleration, when those are the only difference
+    /// between the stored schema and `refresh_schema`
+    /// ([`runtime_table::federated::retyping::recognize`]): widens them in place and
+    /// returns the widened schema, or leaves them to the next full refresh, which loads
+    /// them again. `None` when there are none, or the dataset pauses its refreshes for
+    /// them (its federated table already serves the stored schema), or the schemas differ
+    /// in anything else, which the dataset's `on_schema_change` policy handles.
+    ///
+    /// # Errors
+    ///
+    /// When the stored table cannot be widened in place, rather than write the wider
+    /// values into the narrower stored type.
+    async fn own_retyping(
+        &self,
+        dataset: &Dataset,
+        acceleration_settings: &Acceleration,
+        source: &Arc<dyn DataConnector>,
+        refresh_schema: &SchemaRef,
+        refresh_mode: RefreshMode,
+        constraint_columns: &[String],
+    ) -> Result<Option<OwnRetypingAtRegistration>, Error> {
+        use runtime_table::federated::retyping::{OwnRetyping, recognize};
+        // A recreate policy reloads the table for any change, Spice's own included.
+        if recreates_on_schema_mismatch(
+            acceleration_settings,
+            dataset.on_schema_change,
+            refresh_mode,
+        ) || (acceleration_settings.mode == Mode::FileUpdate
+            && refresh_mode != RefreshMode::Disabled)
+        {
+            return Ok(None);
+        }
+        let Ok(checkpoint) = dataset_checkpointer(
+            dataset,
+            self.accelerator_engine_registry(),
+            OpenOption::OpenExisting,
+            SnapshotBehavior::Disabled,
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        if !checkpoint.exists().await {
+            return Ok(None);
+        }
+        let Some(existing_schema) = checkpoint.get_schema().await.ok().flatten() else {
+            return Ok(None);
+        };
+        let stored_schema = if dataset.refresh_sql().is_some() {
+            restrict_schema_to(&existing_schema, refresh_schema)
+        } else {
+            existing_schema
+        };
+        let engine_type_rewrites = self
+            .accelerator_engine_registry
+            .type_rewrite_rules(Some(acceleration_settings.engine))
+            .await;
+        // Asking the source which columns it retyped takes a round trip; only a
+        // difference can be one. A dataset that registered with the stored schema (its
+        // source unreachable, or its refreshes paused) shows none here.
+        if arrow_tools::schema::stored_schema_difference(
+            &stored_schema,
+            refresh_schema,
+            engine_type_rewrites,
+        )
+        .is_none()
+            && matches!(
+                arrow_tools::schema_evolution::classify(
+                    &stored_schema,
+                    refresh_schema,
+                    &EvolutionContext { constraint_columns },
+                ),
+                SchemaEvolution::Identical
+            )
+        {
+            return Ok(None);
+        }
+        let acceleration = crate::dataaccelerator::stored_acceleration(
+            &self.accelerator_engine_registry,
+            dataset,
+            refresh_mode,
+            engine_type_rewrites,
+        )
+        .await;
+        let refresh_source =
+            ConnectorRefreshSource::new_arc(Arc::clone(source), Arc::new(dataset.clone()));
+        let Some(retyping) = recognize(
+            dataset.on_schema_change,
+            refresh_source.as_ref(),
+            checkpoint.as_ref(),
+            &stored_schema,
+            refresh_schema,
+            constraint_columns,
+            acceleration,
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        let OwnRetyping::Adopt(retypes) = retyping else {
+            return Ok(None);
+        };
+        // A copy other instances share changes only through its writer; an instance
+        // that does not write it registers with the stored schema, as for any change.
+        let accelerator = self
+            .accelerator_engine_registry
+            .get_accelerator_engine(acceleration_settings.engine)
+            .await
+            .ok_or_else(|| Error::ExpectedAccelerationSettings {
+                name: dataset.name.to_string(),
+            })?;
+        if accelerator
+            .stored_data_is_shared(dataset)
+            .await
+            .map_err(|source| dataaccelerator::Error::AccelerationCreationFailed { source })
+            .context(UnableToCreateDataAcceleratorSnafu)?
+            && accelerator
+                .writer_role(dataset)
+                .await
+                .is_some_and(|role| !*role.writes.borrow())
+        {
+            return Ok(Some(OwnRetypingAtRegistration::Widened(stored_schema)));
+        }
+        if !(acceleration.widens_in_place
+            && retypes
+                .iter()
+                .all(arrow_tools::type_mapping::OwnRetype::widens))
+        {
+            let as_stored = Arc::new(runtime_table::federated::retyping::as_stored(
+                refresh_schema,
+                &retypes,
+            ));
+            let schema =
+                reorder_to_checkpoint_order(&stored_schema, &as_stored).unwrap_or(as_stored);
+            return Ok(Some(OwnRetypingAtRegistration::Reload { retypes, schema }));
+        }
+        // Only the retyped columns change: whatever else the source's schema differs in
+        // by no more than `block` ignores (a column that became nullable, say) stays as
+        // it is stored, as for any dataset under `block`.
+        let widened = Arc::new(runtime_table::federated::retyping::as_read(
+            &stored_schema,
+            &retypes,
+        ));
+        let plan = match arrow_tools::schema_evolution::classify(
+            &stored_schema,
+            &widened,
+            &EvolutionContext { constraint_columns },
+        ) {
+            SchemaEvolution::Widening(plan) => plan,
+            SchemaEvolution::Identical => return Ok(None),
+            SchemaEvolution::Incompatible { reason } => {
+                return Err(Error::OwnRetypingNotWidened {
+                    dataset_name: dataset.name.to_string(),
+                    reason,
+                });
+            }
+        };
+        if let Err(e) = self
+            .evolve_accelerated_table_schema(
+                dataset,
+                acceleration_settings,
+                checkpoint.as_ref(),
+                &plan,
+            )
+            .await
+        {
+            return Err(Error::OwnRetypingNotWidened {
+                dataset_name: dataset.name.to_string(),
+                reason: e.to_string(),
+            });
+        }
+        tracing::info!(
+            dataset = %dataset.name,
+            "Dataset '{}' widened its acceleration in place to the types this Spice version reads its source as: {}",
+            dataset.name,
+            plan.describe(),
+        );
+        // The table schema changed; cached plans are obsolete.
+        self.clear_cached_plans().await;
+        Ok(Some(OwnRetypingAtRegistration::Widened(Arc::clone(
+            &plan.evolved_schema,
+        ))))
+    }
+
     async fn handle_schema_difference(
         &self,
         dataset: &Dataset,
@@ -6067,8 +6305,11 @@ impl DataFusion {
         // not evolve falls back to snapshot + drop + recreate with the new schema (under
         // `block`, this is `file_update`'s today's-behavior-verbatim contract).
         if allow_recreate
-            && let Some(diff) =
-                arrow_tools::schema::schema_difference(&comparison_schema, refresh_schema)
+            && let Some(diff) = arrow_tools::schema::stored_schema_difference(
+                &comparison_schema,
+                refresh_schema,
+                accelerator.type_rewrite_rules(),
+            )
         {
             refuse_shared_recreate(&diff)?;
             let dataset_name = dataset.name.to_string();
@@ -7657,11 +7898,20 @@ impl DataFusion {
             self.runtime_status(),
             served_schema,
         );
+        let engine_type_rewrites = self
+            .accelerator_engine_registry
+            .type_rewrite_rules(
+                view.acceleration
+                    .as_ref()
+                    .map(|acceleration| acceleration.engine),
+            )
+            .await;
         let federated = FederatedTable::new_deferred(
             Arc::new(spec),
             Arc::clone(&source) as Arc<dyn runtime_table::refresh_source::RefreshSource>,
             checkpoint_schema,
             self.runtime_status().shutdown_token(),
+            engine_type_rewrites,
         );
         let schema = federated.schema();
         let registration = self
@@ -9945,6 +10195,18 @@ mod tests {
             }
             .to_string(),
             expected
+        );
+    }
+
+    #[test]
+    fn own_retyping_not_widened_message_names_the_dataset_the_cause_and_both_choices() {
+        assert_eq!(
+            Error::OwnRetypingNotWidened {
+                dataset_name: "odbc_seoul".to_string(),
+                reason: "the table is partitioned".to_string(),
+            }
+            .to_string(),
+            "Failed to load dataset 'odbc_seoul', so it serves no rows. Cause: this Spice version reads some of its source's columns as wider types than its acceleration stores, and the acceleration could not widen them in place (the table is partitioned). To load the new types, delete the acceleration's files and restart: the acceleration then holds only the rows the source still has. To keep the rows the acceleration holds, run the Spice version that stored them. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change"
         );
     }
 
