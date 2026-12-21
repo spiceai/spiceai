@@ -24,7 +24,7 @@ use arrow::array::{ArrayRef, AsArray, Float64Array, RecordBatch, RecordBatchOpti
 use arrow::datatypes::{DataType, Field, Fields, Int64Type, Schema, SchemaRef};
 use async_trait::async_trait;
 use cayenne_text_search::query::{
-    FileVisibility, RunObject, SearchRequest, Snapshot, matches, search,
+    FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, matches, search,
 };
 use cayenne_text_search::{Header, object_path};
 use datafusion::catalog::{Session, TableProvider};
@@ -319,7 +319,7 @@ impl NativeTextQuery {
         let hits: Vec<(String, u64, Option<f32>)> = match self.query {
             LocalTextQuery::Search { .. } => {
                 let total_field_bytes =
-                    live_field_bytes(store.as_ref(), &runs, &visibility).await?;
+                    live_field_bytes(store.as_ref(), run_headers, &runs, &visibility).await?;
                 search(
                     store.as_ref(),
                     run_headers,
@@ -645,18 +645,14 @@ impl TableProvider for NativeTextQuery {
 /// the row lengths the runs record. Fails when a live file has no run.
 async fn live_field_bytes(
     store: &dyn ObjectStore,
+    headers: &RunHeaderCache,
     runs: &[RunObject],
     files: &BTreeMap<String, FileVisibility<'_>>,
 ) -> Result<u64> {
     let mut counted = std::collections::HashSet::new();
     let mut sum = 0_u64;
     for run in runs {
-        let prefix = store.get_range(&run.path, 0..16).await.map_err(external)?;
-        let size = Header::byte_len(&prefix, run.size_bytes).map_err(external)?;
-        let bytes = store
-            .get_range(&run.path, 0..size)
-            .await
-            .map_err(external)?;
+        let bytes = headers.read(store, run).await.map_err(external)?;
         let header = Header::decode(&bytes, run.size_bytes).map_err(external)?;
         for file in header.files {
             let Some(live) = files.get(file.name) else {

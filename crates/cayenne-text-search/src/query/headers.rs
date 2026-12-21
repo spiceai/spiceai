@@ -49,8 +49,13 @@ impl RunHeaderCache {
         }
     }
 
-    /// The encoded header of `run`, from the cache or the store.
-    pub(super) async fn read(&self, store: &dyn ObjectStore, run: &RunObject) -> Result<Bytes> {
+    /// The encoded header of `run`, from the cache or the store. On a miss, it checks the
+    /// object size against `run.size_bytes` and caches the header.
+    ///
+    /// # Errors
+    /// Returns an error if the object size differs from `run.size_bytes`, the header prefix is
+    /// invalid, or the store read fails.
+    pub async fn read(&self, store: &dyn ObjectStore, run: &RunObject) -> Result<Bytes> {
         if let Some(bytes) = self.headers.get(&run.path) {
             return Ok(bytes);
         }
