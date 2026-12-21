@@ -732,6 +732,16 @@ pub async fn run(
 
             rt.datafusion().set_cpu_runtime(cpu_runtime);
 
+            if ingests_otlp_records {
+                let ingest_runtime = ManagedTokioRuntime::builder()
+                    .with_thread_name("otlp-ingest")
+                    .with_worker_threads(cpu_budget::cpu_budget().ingest_runtime_worker_threads())
+                    .build()
+                    .boxed()
+                    .context(UnableToInitializeDatafusionTokioRuntimeSnafu)?;
+                rt.datafusion().set_ingest_runtime(ingest_runtime);
+            }
+
             // Queries that read a bounded set of rows by primary key run on their own
             // runtime, so a lookup does not queue behind the analytical queries
             // that keep the CPU runtime's workers busy.

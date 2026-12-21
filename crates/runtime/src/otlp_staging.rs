@@ -421,7 +421,7 @@ impl Stager {
 }
 
 /// The stager of `dataset`'s `signal` exports, started on first use. Its lanes
-/// run on the query runtime, as commits do: staging encodes the rows into data
+/// run on the ingest runtime, as commits do: staging encodes the rows into data
 /// files.
 ///
 /// A dataset has one stager per signal, and its lanes stage and commit a
@@ -439,7 +439,7 @@ fn stager(df: &Arc<DataFusion>, dataset: &str, signal: OtlpSignal) -> Arc<Stager
         stager.name.set(dataset);
         return Arc::clone(stager);
     }
-    let runtime = df.cpu_runtime().unwrap_or(&df.io_runtime);
+    let runtime = df.ingest_runtime();
     let stager = Arc::new(Stager {
         name: DatasetName::new(dataset),
         waiting: parking_lot::Mutex::new(Waiting::default()),
@@ -1447,7 +1447,7 @@ mod tests {
     }
 
     /// A batch this instance commits itself waits for a commit's turn (the
-    /// bound on commits kept for the query runtime): while every turn is
+    /// bound on commits kept for the ingest runtime): while every turn is
     /// held, its send gives up at the batch's deadline, so its exports get
     /// their retryable failure.
     #[tokio::test]
