@@ -59,6 +59,24 @@ impl MetadataCatalog for Domain {
         self.group_flush(Some(table_id)).await
     }
 
+    async fn table_change_revision(&self, table_id: &str) -> Option<u64> {
+        Some(self.inner.take().await.table_change_revision(table_id))
+    }
+
+    async fn commit_held(
+        &self,
+        table_id: &str,
+        base: u64,
+        actions: Vec<Action>,
+    ) -> CatalogResult<bool> {
+        let mut inner = self.inner.take().await;
+        if inner.table_change_revision(table_id) != base {
+            return Ok(false);
+        }
+        inner.commit_held(actions).await?;
+        Ok(true)
+    }
+
     async fn settle_changes(&self) -> CatalogResult<()> {
         // A change applies to the in-process state before it is written, and
         // every read returns that state, so a change whose caller went away is

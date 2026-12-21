@@ -6907,9 +6907,11 @@ struct PositionRewriteGuards {
 /// The scan fences a delete is published under
 /// ([`CayenneTableProvider::lock_delete_publish`]); held only for their `Drop`.
 pub(crate) struct DeletePublishFences {
-    _visibility: tokio::sync::OwnedMutexGuard<()>,
-    _fence: tokio::sync::OwnedRwLockWriteGuard<()>,
-    _view: tokio::sync::OwnedRwLockWriteGuard<()>,
+    /// Each `None` when taken inside
+    /// [`CayenneTableProvider::run_under_publish_fences`], whose owner holds it.
+    _visibility: Option<tokio::sync::OwnedMutexGuard<()>>,
+    _fence: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    _view: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
 }
 
 /// Appends reconciled while the subset rewrite holds writers off.
@@ -26768,10 +26770,80 @@ impl CayenneTableProvider {
     /// Scans of the table wait for such a commit, its retries included.
     pub(crate) async fn lock_delete_publish(&self) -> DeletePublishFences {
         DeletePublishFences {
-            _visibility: self.visibility_lock_arc().lock_owned().await,
-            _fence: self.lock_listing_fence_write_owned().await,
-            _view: Arc::clone(&self.scan_state_lock).write_owned().await,
+            _visibility: self.visibility_for_publish().await,
+            _fence: self.listing_fence_for_publish().await,
+            _view: self.scan_state_for_publish().await,
         }
+    }
+
+    /// Run `publishes`, the deferred publishes of a write whose owner holds
+    /// `fences` across its commit, with those fences: a publish inside it that
+    /// takes them through [`Self::visibility_for_publish`],
+    /// [`Self::listing_fence_for_publish`] or
+    /// [`Self::scan_state_for_publish`] uses the owner's hold instead, so
+    /// every publish of the write lands under one hold and a scan sees all of
+    /// them or none.
+    pub(crate) async fn run_under_publish_fences<F: std::future::Future>(
+        &self,
+        _fences: &DeletePublishFences,
+        publishes: F,
+    ) -> F::Output {
+        PUBLISH_FENCES_HELD
+            .scope(self.publish_fences_identity(), publishes)
+            .await
+    }
+
+    fn publish_fences_identity(&self) -> usize {
+        Arc::as_ptr(&self.visibility_lock) as usize
+    }
+
+    /// Whether the current task runs inside [`Self::run_under_publish_fences`]
+    /// for this table.
+    fn publish_fences_held(&self) -> bool {
+        PUBLISH_FENCES_HELD
+            .try_with(|held| *held == self.publish_fences_identity())
+            .unwrap_or(false)
+    }
+
+    /// The visibility lock for a publish, or `None` when the publish runs
+    /// under its owner's fences ([`Self::run_under_publish_fences`]).
+    pub(crate) async fn visibility_for_publish(
+        &self,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        if self.publish_fences_held() {
+            return None;
+        }
+        Some(self.visibility_lock_arc().lock_owned().await)
+    }
+
+    /// The listing fence, for writing, for a publish, or `None` when the
+    /// publish runs under its owner's fences.
+    pub(crate) async fn listing_fence_for_publish(
+        &self,
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        if self.publish_fences_held() {
+            return None;
+        }
+        Some(self.lock_listing_fence_write_owned().await)
+    }
+
+    /// The scan-state lock, for writing, for a publish, or `None` when the
+    /// publish runs under its owner's fences.
+    pub(crate) async fn scan_state_for_publish(
+        &self,
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        if self.publish_fences_held() {
+            return None;
+        }
+        Some(Arc::clone(&self.scan_state_lock).write_owned().await)
+    }
+
+    /// A turn to publish, after every write that took one before it: an
+    /// UPDATE takes one before its legs take theirs, and waits for it
+    /// ([`OwnerPublishTurn::wait`]) before taking the scan fences, so a
+    /// publish it would wait for never waits on those fences.
+    pub(crate) fn take_publish_turn(&self) -> OwnerPublishTurn {
+        OwnerPublishTurn(PublishTurn::take(&self.publish_order))
     }
 
     /// [`Self::publish_delete`] under `fences`, which the caller took with
@@ -64953,6 +65025,23 @@ impl Default for PublishOrder {
             next: AtomicU64::new(1),
             ended: tokio::sync::watch::Sender::new((0, std::collections::BTreeSet::new())),
         }
+    }
+}
+
+tokio::task_local! {
+    /// The table whose publish fences the current task's owner holds
+    /// ([`CayenneTableProvider::run_under_publish_fences`]).
+    static PUBLISH_FENCES_HELD: usize;
+}
+
+/// A turn to publish ([`CayenneTableProvider::take_publish_turn`]); ends when
+/// dropped.
+pub(crate) struct OwnerPublishTurn(PublishTurn);
+
+impl OwnerPublishTurn {
+    /// Wait until every earlier turn has ended.
+    pub(crate) async fn wait(&self) {
+        self.0.wait().await;
     }
 }
 

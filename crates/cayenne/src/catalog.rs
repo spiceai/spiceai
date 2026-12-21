@@ -1407,6 +1407,38 @@ impl AfterCommit {
             .await
     }
 
+    /// Hand `held`, the change a [`with_one_change_commits`] scope held back,
+    /// to `catalog` as one change of `table_id`'s log ([`MetadataCatalog::commit_held`])
+    /// and commit it, answering for the scope's changes as
+    /// [`Self::commit_pending_for`] does. `Ok(false)`, with nothing applied or
+    /// committed, when the table's state changed since `base`, the
+    /// [`MetadataCatalog::table_change_revision`] the scope's writes read it
+    /// at: the held change was built on a state the table no longer has.
+    ///
+    /// # Errors
+    ///
+    /// The catalog's error when the change is refused or its commit is not
+    /// accepted.
+    pub async fn commit_held(
+        &self,
+        catalog: &dyn MetadataCatalog,
+        table_id: &str,
+        base: u64,
+        held: &HeldChanges,
+    ) -> CatalogResult<bool> {
+        SCOPE_CHANGES
+            .scope(Arc::clone(&self.changes), async {
+                if let Some((_, actions)) = held.take()
+                    && !catalog.commit_held(table_id, base, actions).await?
+                {
+                    return Ok(false);
+                }
+                catalog.commit_pending_for(table_id).await?;
+                Ok(true)
+            })
+            .await
+    }
+
     /// Publish the writes' rows, in the order the writes left them, then send
     /// the deletes in the order they were left, stopping at the first that
     /// fails: a later delete may depend on an earlier one (a staging WAL goes
@@ -1558,6 +1590,130 @@ pub async fn with_same_record_commits<F: std::future::Future>(work: F) -> (F::Ou
     same_record_scope(Arc::new(AfterCommit::default()), work).await
 }
 
+tokio::task_local! {
+    static HELD_CHANGES: Arc<HeldChanges>;
+}
+
+/// The metastore changes of a [`with_one_change_commits`] scope, which its
+/// writes hand to this instead of the dataset's log, so none of them is
+/// applied or buffered until the scope's owner hands them over together
+/// ([`MetadataCatalog::commit_held`]). Dropped unhanded, they never reach the
+/// log.
+#[derive(Debug, Default)]
+pub struct HeldChanges {
+    held: parking_lot::Mutex<Option<(String, Vec<cayenne_metastore_actions::Action>)>>,
+}
+
+impl HeldChanges {
+    /// Hold `actions`, a change to `dataset`'s log.
+    ///
+    /// # Errors
+    ///
+    /// When the scope already holds a change to another dataset: one change
+    /// cannot span two logs.
+    pub(crate) fn hold(
+        &self,
+        dataset: &str,
+        actions: Vec<cayenne_metastore_actions::Action>,
+    ) -> CatalogResult<()> {
+        let mut held = self.held.lock();
+        match held.as_mut() {
+            Some((held_dataset, _)) if held_dataset != dataset => {
+                Err(CatalogError::InvalidOperationNoSource {
+                    message: format!(
+                        "A statement changed datasets '{held_dataset}' and '{dataset}' in one commit, which one log cannot hold."
+                    ),
+                })
+            }
+            Some((_, held_actions)) => {
+                held_actions.extend(actions);
+                Ok(())
+            }
+            None => {
+                *held = Some((dataset.to_string(), actions));
+                Ok(())
+            }
+        }
+    }
+
+    /// Take the held change: its dataset and its actions, oldest first.
+    pub(crate) fn take(&self) -> Option<(String, Vec<cayenne_metastore_actions::Action>)> {
+        self.held.lock().take()
+    }
+}
+
+/// The [`HeldChanges`] of the [`with_one_change_commits`] scope the current
+/// task is in.
+pub(crate) fn held_changes() -> Option<Arc<HeldChanges>> {
+    HELD_CHANGES.try_with(Arc::clone).ok()
+}
+
+/// [`with_same_record_commits`], where the metastore changes of `work` are
+/// held back from the dataset's log entirely ([`HeldChanges`]) instead of
+/// being applied and buffered as they are made. The owner hands them over as
+/// one change with [`AfterCommit::commit_held`], so no other writer's flush
+/// can commit part of them, and dropping the scope's result unhanded drops
+/// them without anything reaching the log. A later write of `work` therefore
+/// reads the catalog without the earlier writes' changes: use it only where
+/// each write's catalog reads do not depend on another's change.
+pub async fn with_one_change_commits<F: std::future::Future>(
+    work: F,
+) -> (F::Output, AfterCommit, Arc<HeldChanges>) {
+    let held = Arc::new(HeldChanges::default());
+    let (output, after) =
+        same_record_scope(Arc::new(AfterCommit::default()), HELD_CHANGES.scope(Arc::clone(&held), work))
+            .await;
+    (output, after, held)
+}
+
+/// The commit scope of the current task, to run a task it spawns in
+/// ([`Self::enter`]): a task-local does not cross `tokio::spawn`, so without
+/// it the spawned part of a write would commit on its own.
+#[derive(Clone)]
+pub(crate) struct CommitScopeHandle {
+    deferred: Option<CommitScope>,
+    changes: Option<Arc<ScopeChanges>>,
+    after: Option<Arc<AfterCommit>>,
+    held: Option<Arc<HeldChanges>>,
+}
+
+impl CommitScopeHandle {
+    /// The current task's commit scope, if any.
+    pub(crate) fn current() -> Self {
+        Self {
+            deferred: DEFERRED_COMMITS.try_with(|scope| *scope).ok(),
+            changes: SCOPE_CHANGES.try_with(Arc::clone).ok(),
+            after: AFTER_COMMIT.try_with(Arc::clone).ok(),
+            held: HELD_CHANGES.try_with(Arc::clone).ok(),
+        }
+    }
+
+    /// Run `work` in this scope.
+    pub(crate) fn enter<'a, F>(self, work: F) -> futures::future::BoxFuture<'a, F::Output>
+    where
+        F: std::future::Future + Send + 'a,
+        F::Output: Send + 'a,
+    {
+        use futures::FutureExt;
+        let work = match self.held {
+            Some(held) => HELD_CHANGES.scope(held, work).boxed(),
+            None => work.boxed(),
+        };
+        let work = match self.after {
+            Some(after) => AFTER_COMMIT.scope(after, work).boxed(),
+            None => work,
+        };
+        let work = match self.changes {
+            Some(changes) => SCOPE_CHANGES.scope(changes, work).boxed(),
+            None => work,
+        };
+        match self.deferred {
+            Some(deferred) => DEFERRED_COMMITS.scope(deferred, work).boxed(),
+            None => work,
+        }
+    }
+}
+
 async fn same_record_scope<F: std::future::Future>(
     after: Arc<AfterCommit>,
     work: F,
@@ -1700,6 +1856,26 @@ pub trait MetadataCatalog: Send + Sync {
     /// single dataset's acknowledgement depends on. Changes to other tables may
     /// stay pending. No default, as for [`Self::commit_pending`].
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()>;
+
+    /// A number that changes whenever `table_id`'s state in this catalog
+    /// changes, including a change applied and not committed yet. `None` when
+    /// the catalog commits every change as it is made, so it holds no change
+    /// back for [`Self::commit_held`]. No default, as for
+    /// [`Self::commit_pending`].
+    async fn table_change_revision(&self, table_id: &str) -> Option<u64>;
+
+    /// Apply `actions`, which a [`with_one_change_commits`] scope held back,
+    /// as one change of `table_id`'s log, unless the table's state changed
+    /// since `base` ([`Self::table_change_revision`]): then nothing is applied
+    /// and this returns `Ok(false)`. A change the log refuses is an error for
+    /// this caller alone; it does not stop the log. Commit it with
+    /// [`Self::commit_pending_for`]. No default, as for [`Self::commit_pending`].
+    async fn commit_held(
+        &self,
+        table_id: &str,
+        base: u64,
+        actions: Vec<cayenne_metastore_actions::Action>,
+    ) -> CatalogResult<bool>;
 
     /// Wait until every change this catalog has begun has finished or been
     /// abandoned, a change whose caller stopped waiting for it included, so a

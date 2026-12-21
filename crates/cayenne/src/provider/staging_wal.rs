@@ -377,6 +377,27 @@ impl CayenneStagedAppend {
 
         let commit_start = Instant::now();
         self.remove_wal().await?;
+        if crate::catalog::held_changes().is_some() {
+            // The move's catalog change is held for the scope's owner, so the
+            // files are not committed yet: they become visible only once the
+            // owner commits it, under the publish fences the owner then holds.
+            drop(fence);
+            drop(visibility_guard);
+            record_cayenne_write_phase(self.table.table_name(), "publish_commit", commit_start);
+            let table = self.table.clone_for_write();
+            self.table
+                .publish_when_committed(async move {
+                    let visibility_guard = table.visibility_for_publish().await;
+                    let fence = table.listing_fence_for_publish().await;
+                    table.publish_current_snapshot_files_changed_under_held_fence();
+                    table.mark_maintained_aggregates_stale();
+                    drop(fence);
+                    drop(visibility_guard);
+                    record_staged_append_digests(&table, &moved_into, staged_digests).await;
+                })
+                .await;
+            return Ok(());
+        }
         self.table
             .publish_current_snapshot_files_changed_under_held_fence();
         self.table.mark_maintained_aggregates_stale();
@@ -384,20 +405,10 @@ impl CayenneStagedAppend {
         drop(fence);
         drop(visibility_guard);
 
-        // The rows are already visible, so a failure here does not fail the
-        // append: post-write maintenance records the files, hashing them then.
-        if let Err(error) = self
-            .table
-            .record_staged_plain_append_digests(&moved_into, staged_digests)
-            .await
-        {
-            tracing::warn!(
-                "Failed to record the digests of an append's data files for table {}; post-write maintenance records them: {error}",
-                self.table.table_name(),
-            );
-        }
+        record_staged_append_digests(&self.table, &moved_into, staged_digests).await;
         Ok(())
     }
+
 
     /// Commits the staged append, making the new rows visible to readers.
     ///
@@ -3437,6 +3448,25 @@ mod record_tests {
                 .to_string()
                 .contains("an inline flush's staging WAL names no staged file"),
             "{refused}"
+        );
+    }
+}
+
+/// Record an append's data-file digests once its rows are visible. A failure
+/// does not fail the append: post-write maintenance records the files,
+/// hashing them then.
+async fn record_staged_append_digests(
+    table: &CayenneTableProvider,
+    moved_into: &str,
+    staged_digests: Vec<(String, u64, String)>,
+) {
+    if let Err(error) = table
+        .record_staged_plain_append_digests(moved_into, staged_digests)
+        .await
+    {
+        tracing::warn!(
+            "Failed to record the digests of an append's data files for table {}; post-write maintenance records them: {error}",
+            table.table_name(),
         );
     }
 }

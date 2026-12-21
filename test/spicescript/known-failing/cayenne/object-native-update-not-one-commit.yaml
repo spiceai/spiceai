@@ -1,0 +1,78 @@
+# Known failing (#17673): an UPDATE of an object-native Cayenne dataset without
+# a primary key commits its delete before its insert, so a reader sees the
+# matched rows missing and a failed insert loses them.
+name: object-native-update-not-one-commit
+duration: 141s
+description: >
+  An UPDATE of an object-native Cayenne dataset without a primary key is one
+  statement, so it changes every row it matches or none of them, and a reader
+  never sees it in part. It is written as a delete and then an insert of the
+  replacement rows, each committed on its own: while the insert runs, a query
+  finds the matched rows missing, and when the state location stops answering
+  before the insert commits, the UPDATE fails having deleted the matched rows
+  without storing their replacements. Once the location answers again, the
+  dataset serves fewer rows than its source holds.
+
+sources:
+  src: { kind: postgres }
+  lake: { kind: rustfs, latency: 250ms }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-update-not-one-commit
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h, write_mode: acceleration }
+
+defaults:
+  single-node: a cluster scheduler refuses every UPDATE of an acceleration-only dataset, which its executors hold
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE items (id integer NOT NULL, v bigint NOT NULL, pad text NOT NULL);
+        INSERT INTO items SELECT i, i * 10, md5(i::text) || md5((i + 1)::text) FROM generate_series(1, 2000000) AS i;
+  - start: {}
+  - query: SELECT count(*) AS n FROM items
+    expect: { rows: [['2000000']] }
+    eventually: 120s
+
+  # The UPDATE matches half the rows.
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: text/plain }
+      body: UPDATE items SET v = v + 1 WHERE id <= 1000000
+      background: update
+  # A reader sees the UPDATE in part: the matched rows are deleted, and their
+  # replacements are not stored yet.
+  - query: SELECT count(*) AS n FROM items
+    expect: { rows: [['1000000']] }
+    eventually: 60s
+  # The location stops answering before the replacements commit.
+  - source-exec: { lake: proxy-disable }
+  - stop-background: update
+  - source-exec: { lake: proxy-enable }
+
+  # Expected: every row, updated or not; the source still holds all of them.
+  - query: SELECT count(*) AS n FROM items
+    expect: { rows: [['2000000']] }
+    eventually: 60s
+  - query: SELECT count(*) AS n FROM items WHERE id <= 1000000
+    expect: { rows: [['1000000']] }
+    eventually: 60s

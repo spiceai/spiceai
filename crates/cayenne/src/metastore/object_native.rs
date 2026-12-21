@@ -210,6 +210,14 @@ struct Unconfirmed {
     attempt: Option<object_store_occ::headlog::PreparedAttempt>,
 }
 
+/// Source of [`Inner::table_change_revision`] numbers: unique in this process,
+/// so a table's number never repeats across reads back or reopens.
+static NEXT_TABLE_CHANGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_table_change() -> u64 {
+    NEXT_TABLE_CHANGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 struct Inner {
     /// Shared with the state published for reads until the next change, which
     /// copies it first if it is still shared: a copy shares the state's
@@ -286,6 +294,13 @@ struct Inner {
     outcomes: group_commit::BufferOutcomes,
     /// Commit every change when it is made, even inside a deferred scope.
     immediate: bool,
+    /// For each table, a number drawn from [`NEXT_TABLE_CHANGE`] when a change
+    /// to its rows, files or deletes last applied here
+    /// ([`Inner::table_change_revision`]).
+    table_changes: std::collections::HashMap<String, u64>,
+    /// Drawn when the state was last read back, so a table with no change
+    /// since then gets a number no earlier state had.
+    table_changes_base: u64,
     /// Deletes the log's objects below its floor, off the commit path: at
     /// most one collection runs at a time, started after a checkpoint.
     collector: Arc<tokio::sync::Mutex<Collector>>,

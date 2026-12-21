@@ -6509,3 +6509,228 @@ async fn an_unreadable_unsketched_file_leaves_only_itself_unsketched() {
     }
     table.quiesce().await;
 }
+
+/// The conditional writes to `setup`'s dataset that applied since `from`
+/// entries of the request log: the dataset's own head writes.
+fn dataset_head_writes(setup: &Setup, from: usize) -> Vec<String> {
+    let dataset = setup
+        .data_prefix
+        .strip_suffix("/data")
+        .expect("the data prefix ends in /data")
+        .to_string();
+    setup.faults.log()[from..]
+        .iter()
+        .filter(|applied| applied.op == Op::Cas && applied.result.is_ok())
+        .map(|applied| applied.path.to_string())
+        .filter(|path| path.starts_with(&dataset) && path.ends_with("head"))
+        .collect()
+}
+
+
+/// The action kinds of each record in `dataset`'s log window, oldest first.
+async fn log_action_kinds(store: &Arc<dyn ObjectStore>, dataset: &str) -> Vec<Vec<String>> {
+    use prost::Message;
+    let log = cayenne::metastore::object_native::dataset_log_at(
+        Arc::clone(store),
+        &Path::from(CATALOG),
+        dataset,
+    )
+    .await
+    .expect("read the registry")
+    .expect("the dataset has a log");
+    let (reader, _) = object_store_occ::headlog::Reader::open(Arc::clone(store), log)
+        .await
+        .expect("open the head log");
+    reader
+        .state()
+        .head
+        .window
+        .iter()
+        .map(|entry| {
+            let record = object_store_occ::headlog::Record::decode(entry.encoded.as_ref())
+                .expect("log record");
+            object_store_occ::headlog::Group::decode(record.payload)
+                .expect("group")
+                .payloads
+                .into_iter()
+                .flat_map(|payload| {
+                    cayenne_metastore_actions::Record::decode(payload)
+                        .expect("catalog record")
+                        .actions
+                })
+                .map(|action| {
+                    let kind = format!("{:?}", action.kind);
+                    kind.split(['(', ' ']).nth(1).unwrap_or(&kind).to_string()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// A keyless UPDATE whose replacement rows cannot be uploaded changes no row:
+/// its tombstones and its replacements commit together or not at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyless_update_whose_upload_fails_changes_no_row() {
+    let (setup, _catalog, _table, ctx) = create("ledger").await;
+    run(
+        &ctx,
+        "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+    )
+    .await;
+    assert_eq!(count_and_sum(&ctx, "ledger").await, (100, expected_sum(1, 100)));
+    for op in [Op::Put, Op::MultipartComplete] {
+        let data_prefix = setup.data_prefix.clone();
+        setup.faults.arm(
+            op,
+            move |path: &Path| {
+                path.as_ref().starts_with(&data_prefix) && path.as_ref().ends_with(".vortex")
+            },
+            Fault::Fail,
+        );
+    }
+    let from = setup.faults.log().len();
+    let failed = ctx
+        .sql("UPDATE ledger SET v = v + 1 WHERE id <= 10")
+        .await
+        .expect("plan")
+        .collect()
+        .await;
+    eprintln!(
+        "update: {:?}; head writes {:?}",
+        failed.as_ref().map(|_| ()),
+        dataset_head_writes(&setup, from)
+    );
+    assert!(failed.is_err(), "the UPDATE whose upload failed reports an error");
+    setup.faults.clear_rules();
+    assert_eq!(
+        count_and_sum(&ctx, "ledger").await,
+        (100, expected_sum(1, 100)),
+        "a failed UPDATE changes no row"
+    );
+}
+
+/// A keyless UPDATE publishes the dataset head once, and a reader that runs
+/// while that head write is in flight sees the table before the UPDATE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyless_update_is_one_head_write_and_readers_never_see_it_in_part() {
+    let mut failures = Vec::new();
+    let upsert = || {
+        Some(OnConflict::Upsert(
+            ColumnReference::new(vec!["id".to_string()]),
+        ))
+    };
+    let set_v = "UPDATE ledger SET v = v + 1 WHERE id <= 10";
+    let move_key = "UPDATE ledger SET id = id + 1000, v = v + 1 WHERE id <= 10";
+    // Moves ids 1..=10 onto the existing ids 11..=20, which the upsert then
+    // replaces: the insert leg's conflict delete lands in the same files or
+    // inline rows the UPDATE's own delete leg changed.
+    let onto_existing = "UPDATE ledger SET id = id + 10, v = v + 1 WHERE id <= 10";
+    let changed = (100, expected_sum(1, 100) + 10);
+    // Spec: rows 1..=10 (v = 10 * id) leave, and rows 11..=20 are replaced
+    // by v = 10 * (id - 10) + 1: 90 rows, whose sum is 48,960.
+    let onto_existing_after = (
+        90,
+        expected_sum(1, 100) - expected_sum(1, 10) - expected_sum(11, 20)
+            + expected_sum(1, 10)
+            + 10,
+    );
+    let cases: Vec<(&str, Vec<&str>, Option<OnConflict>, VortexConfig, &str, _)> = vec![
+        ("keyless files", vec![], None, vortex_config(), set_v, changed),
+        ("keyless inline", vec![], None, VortexConfig::default(), set_v, changed),
+        ("keyed keep-first files", vec!["id"], None, vortex_config(), set_v, changed),
+        ("keyed upsert, key assigned, files", vec!["id"], upsert(), vortex_config(), move_key, changed),
+        ("keyed upsert, key assigned onto existing keys, files", vec!["id"], upsert(), vortex_config(), onto_existing, onto_existing_after),
+        ("keyed upsert, key assigned onto existing keys, inline", vec!["id"], upsert(), VortexConfig::default(), onto_existing, onto_existing_after),
+        ("keyed upsert files (one-record path today)", vec!["id"], upsert(), vortex_config(), set_v, changed),
+    ];
+    for (label, key, on_conflict, config, update_sql, after) in cases {
+        let (setup, _catalog, _table, ctx) =
+            create_keyed_with_config("ledger", &key, on_conflict, config).await;
+        run(
+            &ctx,
+            "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+        )
+        .await;
+        let before = (100, expected_sum(1, 100));
+        assert_eq!(count_and_sum(&ctx, "ledger").await, before);
+
+        let records_before = log_action_kinds(&setup.store, "ledger").await;
+        let from = setup.faults.log().len();
+        let dataset = setup
+            .data_prefix
+            .strip_suffix("/data")
+            .expect("data prefix")
+            .to_string();
+        let is_head = move |path: &Path| {
+            path.as_ref().starts_with(&dataset) && path.as_ref().ends_with("head")
+        };
+        setup.faults.arm(Op::Cas, is_head.clone(), Fault::Hold);
+        let update = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                ctx.sql(update_sql).await?.collect().await
+            }
+        });
+        let wait = std::time::Duration::from_secs(5);
+        let mut seen = Vec::new();
+        let mut between_reads = Vec::new();
+        let mut after_held = None;
+        loop {
+            let held = match tokio::time::timeout(wait, setup.faults.wait_held(after_held)).await {
+                Ok(held) => held,
+                Err(_) => break,
+            };
+            let reader = tokio::spawn({
+                let ctx = ctx.clone();
+                async move { count_and_sum(&ctx, "ledger").await }
+            });
+            let read = tokio::time::timeout(wait, reader).await;
+            eprintln!("{label}: held head write {held}; reader {read:?}");
+            seen.push(read.ok().map(|joined| joined.expect("reader task")));
+            setup.faults.arm(Op::Cas, is_head.clone(), Fault::Hold);
+            let delivered = tokio::time::timeout(wait, setup.faults.deliver(held)).await;
+            let responded = setup.faults.respond(held);
+            let between = tokio::time::timeout(wait, tokio::spawn({
+                let ctx = ctx.clone();
+                async move { count_and_sum(&ctx, "ledger").await }
+            }))
+            .await;
+            eprintln!("{label}: delivered {held}: {delivered:?}; responded {responded:?}; reader after it {between:?}");
+            between_reads.push(between.ok().map(|joined| joined.expect("reader task")));
+            after_held = Some(held);
+        }
+        setup.faults.clear_rules();
+        tokio::time::timeout(std::time::Duration::from_secs(30), update)
+            .await
+            .expect("the UPDATE ends")
+            .expect("update task")
+            .expect("the UPDATE succeeds");
+        let writes = dataset_head_writes(&setup, from);
+        let records_after = log_action_kinds(&setup.store, "ledger").await;
+        let new_records = records_after[records_before.len()..].to_vec();
+        let data_records: Vec<_> = new_records
+            .iter()
+            .filter(|record| record.iter().any(|kind| kind != "SetTableStats"))
+            .collect();
+        eprintln!("{label}: records the UPDATE and its maintenance added {new_records:?}");
+        eprintln!("{label}: reader during held head writes saw {seen:?}; head writes {}", writes.len());
+        let final_state = count_and_sum(&ctx, "ledger").await;
+        if final_state != after {
+            failures.push(format!("{label}: final {final_state:?} != {after:?}"));
+        }
+        if !seen.iter().all(|seen| *seen == Some(before)) {
+            failures.push(format!("{label}: a reader during a held head write saw {seen:?}"));
+        }
+        eprintln!("{label}: readers after each delivered head write saw {between_reads:?}");
+        if between_reads
+            .iter()
+            .any(|read| read.is_some_and(|read| read != before && read != after))
+        {
+            failures.push(format!("{label}: a reader between head writes saw {between_reads:?}"));
+        }
+        if data_records.len() != 1 {
+            failures.push(format!("{label}: the UPDATE's rows and deletes span {} records: {data_records:?}", data_records.len()));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

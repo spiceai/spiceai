@@ -1339,6 +1339,38 @@ impl Inner {
         if let Some(scope) = crate::catalog::scope_changes() {
             scope.ensure_kept()?;
         }
+        // Inside a one-change scope the change waits for the scope's owner,
+        // who hands every change of the scope over at once (`commit_held`).
+        // A sequence reservation applies now: the scope's later reservations
+        // read it, and it changes no row.
+        if let Some(held) = crate::catalog::held_changes()
+            && !actions
+                .iter()
+                .all(|action| matches!(action.kind, Some(Kind::AdvanceSeq(_))))
+        {
+            return held.hold(&self.dataset, actions);
+        }
+        self.commit_applied(actions, true).await
+    }
+
+    /// Apply `actions`, which a one-change scope held back, as one change and
+    /// buffer it. A refused change is this caller's error alone: it never
+    /// applied, so the log goes on.
+    pub(super) async fn commit_held(&mut self, actions: Vec<Action>) -> CatalogResult<()> {
+        self.ensure_accepting()?;
+        if let Some(scope) = crate::catalog::scope_changes() {
+            scope.ensure_kept()?;
+        }
+        self.commit_applied(actions, false).await
+    }
+
+    /// Apply `actions` as the next change and buffer it. A refused change
+    /// stops the log when `stop_on_refusal`.
+    async fn commit_applied(
+        &mut self,
+        actions: Vec<Action>,
+        stop_on_refusal: bool,
+    ) -> CatalogResult<()> {
         let mut actions = actions;
         self.stamp(&mut actions);
         // The record applies to this state next, so its files may be named by
@@ -1357,6 +1389,12 @@ impl Inner {
         // A refused record is a guard this catalog's own checks should have
         // caught, so the log stops until the process restarts.
         if let Err(error) = applied {
+            if !stop_on_refusal {
+                return Err(invalid(format!(
+                    "Failed to apply a change to dataset '{}', so the change was not made: {error}",
+                    self.dataset
+                )));
+            }
             self.stop = Some(Stop::Refused);
             let message = refused_change_message(&self.dataset, &error.to_string());
             tracing::error!("{message}");
@@ -1421,6 +1459,9 @@ impl Inner {
             self.revision += 1;
             self.advance_state(state);
         });
+        if applied.is_ok() {
+            self.note_table_changes(&actions);
+        }
         Ok((
             Record {
                 committed_unix_ms: 0,
@@ -1505,6 +1546,33 @@ impl Inner {
     fn replace_state(&mut self, state: DatasetState) {
         self.committed = None;
         self.reader = Arc::new(self.reader.with_state(state));
+        self.table_changes.clear();
+        self.table_changes_base = super::next_table_change();
+    }
+
+    /// Record that `actions` applied: each table whose rows, files or deletes
+    /// they change gets a new [`Self::table_change_revision`]. Statistics and
+    /// sequence reservations change none of them.
+    fn note_table_changes(&mut self, actions: &[Action]) {
+        for action in actions {
+            match action.kind.as_ref() {
+                None | Some(Kind::SetTableStats(_) | Kind::AdvanceSeq(_)) => {}
+                Some(_) => {
+                    let table = action.table_id().unwrap_or_default().to_string();
+                    self.table_changes.insert(table, super::next_table_change());
+                }
+            }
+        }
+    }
+
+    /// A number that changes whenever a change to `table_id`'s rows, files
+    /// or deletes applies to this log's state, committed or not, or the state
+    /// is read back.
+    pub(super) fn table_change_revision(&self, table_id: &str) -> u64 {
+        self.table_changes
+            .get(table_id)
+            .copied()
+            .unwrap_or(self.table_changes_base)
     }
 
     /// Set the commit time on the actions that keep one.
@@ -2846,6 +2914,8 @@ impl Inner {
                 committed: None,
                 outcomes: super::group_commit::BufferOutcomes::default(),
                 immediate,
+                table_changes: std::collections::HashMap::new(),
+                table_changes_base: super::next_table_change(),
             },
             opened,
         )

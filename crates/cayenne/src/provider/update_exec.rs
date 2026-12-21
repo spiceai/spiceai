@@ -254,14 +254,103 @@ async fn apply_update(
     upsert_only: bool,
     context: Arc<TaskContext>,
 ) -> Result<RecordBatch, DataFusionError> {
+    // On an upsert-on-key table the insert leg alone supersedes each matched
+    // row in one change. Otherwise the statement is a delete leg and an insert
+    // leg, which must commit as one change and become visible together. A
+    // catalog that commits every change as it is made (`None`) holds nothing
+    // back, so there the legs commit one after the other.
+    let catalog = Arc::clone(table.catalog());
+    let base = if upsert_only {
+        None
+    } else {
+        catalog.table_change_revision(table.table_id()).await
+    };
+    let Some(base) = base else {
+        let matched = apply_legs(
+            &logical_plan,
+            &table,
+            &session_state,
+            filters,
+            validator.as_deref(),
+            upsert_only,
+            context,
+        )
+        .await?;
+        return affected_rows(matched);
+    };
+
+    // This statement's turn to publish, taken before its legs take theirs:
+    // every earlier write publishes first, and the legs publish once it ends.
+    let turn = table.take_publish_turn();
+    // Every change the legs make is held back from the dataset's log and
+    // handed over below as one change, so no flush of another write can
+    // commit one leg without the other, and an UPDATE that fails or is
+    // dropped before then leaves nothing in the log. The legs leave what
+    // makes their rows visible for after that commit.
+    let (matched, after_commit, held) = crate::catalog::with_one_change_commits(apply_legs(
+        &logical_plan,
+        &table,
+        &session_state,
+        filters,
+        validator.as_deref(),
+        false,
+        context,
+    ))
+    .await;
+    let matched = matched?;
+    turn.wait().await;
+    // A scan waits from here until the change has committed and both legs are
+    // visible, so it sees the table before the UPDATE or after it.
+    let fences = table.lock_delete_publish().await;
+    let committed = after_commit
+        .commit_held(catalog.as_ref(), table.table_id(), base, &held)
+        .await
+        .map_err(|source| DataFusionError::External(Box::new(source)))?;
+    if !committed {
+        // Something else changed the table while the legs ran (maintenance
+        // that does not wait for the write lock). The held change was built
+        // on the state before it, so it is dropped, unapplied.
+        return Err(DataFusionError::from(super::Error::WriteConflict {
+            table: table.table_name().to_string(),
+        }));
+    }
+    drop(turn);
+    table
+        .run_under_publish_fences(&fences, after_commit.run())
+        .await;
+    drop(fences);
+    affected_rows(matched)
+}
+
+/// The UPDATE's result: the number of rows its predicate matched.
+fn affected_rows(matched: u64) -> Result<RecordBatch, DataFusionError> {
+    RecordBatch::try_from_iter_with_nullable(vec![(
+        "count",
+        Arc::new(UInt64Array::from(vec![matched])) as ArrayRef,
+        false,
+    )])
+    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+}
+
+/// Run the UPDATE's delete leg (unless `upsert_only`) and its insert leg, and
+/// return the number of rows the predicate matched.
+async fn apply_legs(
+    logical_plan: &LogicalPlan,
+    table: &CayenneTableProvider,
+    session_state: &SessionState,
+    filters: Vec<Expr>,
+    validator: Option<&dyn UpdateValidator>,
+    upsert_only: bool,
+    context: Arc<TaskContext>,
+) -> Result<u64, DataFusionError> {
     // Always rematerialize under the already-held `write_lock`. Prepare-time
     // rows are a stale capture: an inline write does not rotate `snapshot_id`,
     // so a "rematerialize if the snapshot changed" check would miss it.
     let rows = materialize_from_logical(
-        &logical_plan,
-        &session_state,
-        &table,
-        validator.as_deref(),
+        logical_plan,
+        session_state,
+        table,
+        validator,
         Arc::clone(&context),
     )
     .await?;
@@ -271,9 +360,7 @@ async fn apply_update(
     // UPDATE already re-inserted.
     let matched: u64 = rows.iter().map(|b| b.num_rows() as u64).sum();
     // A replacement row whose partition key cannot be computed is refused
-    // before the rows it replaces are deleted: the insert leg would refuse it
-    // only after the delete leg had committed, and the statement would have
-    // removed rows without storing their replacements.
+    // before the rows it replaces are deleted.
     table
         .check_partition_key_computes(&rows)
         .await
@@ -281,12 +368,8 @@ async fn apply_update(
     let provider: Arc<dyn TableProvider> = Arc::new(table.clone_for_write());
     let target_schema = provider.schema();
 
-    // A separate delete leg publishes the tombstones in their own commit, so a
-    // reader resolving the snapshot between that commit and the insert sees
-    // the matched rows missing. On an upsert-on-key table the insert leg alone
-    // supersedes each matched row by key in a single commit.
     if !upsert_only {
-        let delete_plan = provider.delete_from(&session_state, filters).await?;
+        let delete_plan = provider.delete_from(session_state, filters).await?;
         let delete_stream = execute_stream(delete_plan, Arc::clone(&context))?;
         let _delete_batches: Vec<RecordBatch> = delete_stream.try_collect().await?;
     }
@@ -295,18 +378,12 @@ async fn apply_update(
         let input_exec =
             MemorySourceConfig::try_new_exec(&[rows], Arc::clone(&target_schema), None)?;
         let insert_plan = provider
-            .insert_into(&session_state, input_exec, InsertOp::Append)
+            .insert_into(session_state, input_exec, InsertOp::Append)
             .await?;
         let insert_stream = execute_stream(insert_plan, context)?;
         let _insert_batches: Vec<RecordBatch> = insert_stream.try_collect().await?;
     }
-
-    RecordBatch::try_from_iter_with_nullable(vec![(
-        "count",
-        Arc::new(UInt64Array::from(vec![matched])) as ArrayRef,
-        false,
-    )])
-    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+    Ok(matched)
 }
 
 async fn materialize_from_logical(

@@ -2892,6 +2892,24 @@ impl MetadataCatalog for CayenneCatalog {
         Ok(())
     }
 
+    async fn table_change_revision(&self, _table_id: &str) -> Option<u64> {
+        // Every change commits as it is made, so none is held back.
+        None
+    }
+
+    async fn commit_held(
+        &self,
+        table_id: &str,
+        _base: u64,
+        _actions: Vec<cayenne_metastore_actions::Action>,
+    ) -> CatalogResult<bool> {
+        Err(CatalogError::InvalidOperationNoSource {
+            message: format!(
+                "The SQLite metastore holds no change back, so table '{table_id}' has none to commit."
+            ),
+        })
+    }
+
     async fn settle_changes(&self) -> CatalogResult<()> {
         // A write or transaction whose caller went away still runs on the
         // file's writer thread to its end (its `COMMIT` included, once
