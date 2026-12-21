@@ -1778,10 +1778,8 @@ pub struct DataFusion {
     /// to them at write time, so the tables need not exist yet. Absent when
     /// unconfigured.
     pub(crate) drasi_forwarders: OnceLock<Arc<crate::drasi::internal::InternalForwarders>>,
-    /// One permit per commit of a staged batch this instance keeps for its
-    /// query runtime, waiting or running, whoever sent the batch: another
-    /// instance through `PublisherService` or this instance itself (see
-    /// [`crate::staged_ingest`]).
+    /// One permit per queued or running commit, shared by local and remote
+    /// senders (see [`crate::staged_ingest`]).
     pub(crate) staged_commit_admission: Arc<tokio::sync::Semaphore>,
 
     /// Signalled after each completed streaming write; the cluster executor
@@ -1812,6 +1810,7 @@ pub struct DataFusion {
     pub(crate) task_history_captured_output: bool,
     // Dedicated runtime for CPU-bound DataFusion queries
     cpu_runtime: OnceLock<ManagedTokioRuntime>,
+    ingest_runtime: OnceLock<ManagedTokioRuntime>,
     // Dedicated runtime for queries that read a bounded set of rows by primary key
     // (`point_lookup::is_bounded_key_lookup`), so a lookup does not queue behind
     // analytical work on `cpu_runtime`.
@@ -2775,6 +2774,22 @@ impl DataFusion {
     #[must_use]
     pub fn cpu_runtime(&self) -> Option<&tokio::runtime::Handle> {
         self.cpu_runtime.get().map(ManagedTokioRuntime::handle)
+    }
+
+    /// Install the default-priority runtime for staged OTLP writes once at startup.
+    pub fn set_ingest_runtime(&self, runtime: ManagedTokioRuntime) {
+        let installed = self.ingest_runtime.set(runtime);
+        debug_assert!(installed.is_ok(), "OTLP ingest runtime already set");
+    }
+
+    /// Staging and publishing share a pool. A pod without one uses the query
+    /// pool, or the main runtime when dedicated pools are disabled.
+    pub(crate) fn ingest_runtime(&self) -> &tokio::runtime::Handle {
+        self.ingest_runtime
+            .get()
+            .map(ManagedTokioRuntime::handle)
+            .or_else(|| self.cpu_runtime())
+            .unwrap_or(&self.io_runtime)
     }
 
     /// Set the runtime that queries reading a bounded set of rows by primary key
