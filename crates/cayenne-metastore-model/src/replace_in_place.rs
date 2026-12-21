@@ -119,8 +119,10 @@ enum Record {
 /// An entry of the committed log, in commit order, as a reader replays it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Logged {
-    Append,
-    Overwrite,
+    /// The id is the writer's: a pass reserves its output's id before it
+    /// commits, so a reader's next id differs.
+    Append(u8),
+    Overwrite(u8),
     CarrySwitch,
     Record(Record),
     /// A deletion vector an older build committed on a file a replace had
@@ -287,8 +289,14 @@ impl Protocol {
         let mut state = self.init_states().into_iter().next()?;
         for entry in log {
             match entry {
-                Logged::Append => Self::append(&mut state),
-                Logged::Overwrite => Self::overwrite(&mut state),
+                Logged::Append(id) => {
+                    state.next_id = *id;
+                    Self::append(&mut state);
+                }
+                Logged::Overwrite(id) => {
+                    state.next_id = *id;
+                    Self::overwrite(&mut state);
+                }
                 Logged::CarrySwitch => {
                     Self::replace_snapshot(&mut state);
                     state.switches += 1;
@@ -618,12 +626,12 @@ impl Model for Protocol {
         match action {
             Action::Append => {
                 Self::append(&mut next);
-                next.log.push(Logged::Append);
+                next.log.push(Logged::Append(s.next_id));
                 Self::check(&mut next);
             }
             Action::Overwrite => {
                 Self::overwrite(&mut next);
-                next.log.push(Logged::Overwrite);
+                next.log.push(Logged::Overwrite(s.next_id));
                 Self::check(&mut next);
             }
             Action::CarrySwitch => {
