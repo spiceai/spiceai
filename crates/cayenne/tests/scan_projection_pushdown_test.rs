@@ -284,22 +284,15 @@ impl ScanShape {
             if let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() {
                 let source = config.file_source();
                 self.vortex_projections.push(
-                    FileSource::projection(source.as_ref())
-                        .map(|projection| {
-                            projection
-                                .iter()
-                                .map(|projected| projected.alias.clone())
-                                .collect()
-                        })
-                        .unwrap_or_default(),
+                    FileSource::projection(source.as_ref()).map_or_default(|projection| {
+                        projection
+                            .iter()
+                            .map(|projected| projected.alias.clone())
+                            .collect()
+                    }),
                 );
-                self.vortex_predicates.push(
-                    source
-                        .filter()
-                        .as_ref()
-                        .map(ToString::to_string)
-                        .unwrap_or_default(),
-                );
+                self.vortex_predicates
+                    .push(source.filter().as_ref().map_or_default(ToString::to_string));
             } else if scan
                 .data_source()
                 .downcast_ref::<MemorySourceConfig>()

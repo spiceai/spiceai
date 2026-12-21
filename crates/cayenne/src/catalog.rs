@@ -31,6 +31,12 @@ use snafu::Snafu;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+fn catalog_not_arrived_message(location: &str) -> String {
+    format!(
+        "The accelerated datasets have not arrived in '{location}' yet. Check that replication into this location is running; the instance retries."
+    )
+}
+
 /// Error type for catalog operations.
 #[expect(missing_docs)]
 #[derive(Debug, Snafu)]
@@ -45,6 +51,17 @@ pub enum CatalogError {
         /// location from one that refused the request.
         source: object_store::Error,
     },
+
+    /// The copy has received the location's format record but no catalog head.
+    #[snafu(display("{}", catalog_not_arrived_message(location)))]
+    CatalogNotArrived { location: Arc<str> },
+
+    /// The copy does not hold a complete version of this dataset yet: its
+    /// log head or some of its files have not arrived.
+    #[snafu(display(
+        "Dataset '{dataset}' (cayenne) has no complete version in '{location}' yet. Check that replication into this location is running; the instance retries."
+    ))]
+    DatasetNotArrived { dataset: String, location: Arc<str> },
 
     /// Database error
     #[snafu(display("Database error: {message}"))]
@@ -229,12 +246,12 @@ pub enum CatalogError {
     NotImplemented { function: String },
 
     #[snafu(display(
-        "Cayenne metadata schema mismatch for table '{table}'. The metadata database format has changed and is incompatible with this version. To continue, clear your acceleration data (delete the Cayenne metadata directory) so it can be recreated. Existing accelerated data will be re-synced from the source. A `sink` dataset has no source, so clearing deletes its rows: run the version of Spice that wrote them instead, or restore a backup."
+        "Cayenne metadata schema mismatch for table '{table}'. The metadata database format has changed and is incompatible with this version. To continue, clear your acceleration data (delete the Cayenne metadata directory) so it can be recreated. Existing accelerated data will be re-synced from the source. A `sink` or `otlp` dataset has no source, so clearing deletes its rows: run the version of Spice that wrote them instead, or restore a backup."
     ))]
     SchemaMismatch { table: String },
 
     #[snafu(display(
-        "Cayenne acceleration metadata was written by a newer version of Spice (metadata schema version {found}, this build supports up to {supported}). Opening it with this build could silently drop rows from query results. Upgrade Spice to a build that supports metadata schema version {found} or newer, or clear the Cayenne acceleration data (delete the Cayenne metadata directory) so it can be recreated from the source. A `sink` dataset has no source, so clearing deletes its rows: upgrade Spice instead, or restore a backup. See: https://spiceai.org/docs/components/data-accelerators"
+        "Cayenne acceleration metadata was written by a newer version of Spice (metadata schema version {found}, this build supports up to {supported}). Opening it with this build could silently drop rows from query results. Upgrade Spice to a build that supports metadata schema version {found} or newer, or clear the Cayenne acceleration data (delete the Cayenne metadata directory) so it can be recreated from the source. A `sink` or `otlp` dataset has no source, so clearing deletes its rows: upgrade Spice instead, or restore a backup. See: https://spiceai.org/docs/components/data-accelerators"
     ))]
     IncompatibleSchemaVersion { found: i64, supported: i64 },
 
@@ -444,6 +461,25 @@ pub enum ColdTombstoneKeep<'a> {
     },
 }
 
+/// The data files a delete takes out of a snapshot whole, because it deletes
+/// every row they hold. Each path is a row of the snapshot's manifest, as
+/// [`MetadataCatalog::get_snapshot_files`] returns it.
+#[derive(Debug, Clone, Default)]
+pub struct RemovedDataFiles {
+    /// The snapshot the files leave, which must still be the table's current one.
+    pub snapshot_id: String,
+    /// The manifest paths of the files.
+    pub paths: Vec<String>,
+}
+
+impl RemovedDataFiles {
+    /// Whether no file is removed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+}
+
 /// Snapshot sequence metadata to commit atomically with a related catalog mutation.
 #[derive(Debug, Clone)]
 pub struct SnapshotSequenceCommit {
@@ -473,6 +509,7 @@ pub struct DataWriteGate {
     state: std::sync::Arc<GateState>,
     /// The generation a table's gate was bound at; `None` for the log's own.
     bound: Option<u64>,
+    read_only: bool,
 }
 
 #[derive(Debug)]
@@ -514,6 +551,7 @@ impl DataWriteGate {
                 names: std::sync::OnceLock::new(),
             }),
             bound: None,
+            read_only: false,
         }
     }
 
@@ -529,6 +567,17 @@ impl DataWriteGate {
         Self::with(false)
     }
 
+    pub(crate) fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// This instance never writes the table. A closed gate can open when
+    /// the instance becomes the writer.
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     /// This gate for a table opening now: it allows writes only while the
     /// instance stays the writer it is at this generation.
     #[must_use]
@@ -540,6 +589,7 @@ impl DataWriteGate {
                     .generation
                     .load(std::sync::atomic::Ordering::Acquire),
             ),
+            read_only: self.read_only,
         }
     }
 
@@ -795,6 +845,10 @@ pub struct MemTierDurableCommit {
     /// its manifest, so its files and the clear of the rows they hold commit
     /// together.
     pub manifest_files: Vec<SnapshotFile>,
+    /// Full-text run for the Vortex files written by this checkpoint.
+    pub full_text_run: Option<IndexRunRecord>,
+    /// Lookup runs uploaded for the manifest files in this commit.
+    pub lookup_runs: Vec<IndexRunRecord>,
     /// The snapshot the table must still serve as current for the commit to
     /// land, when it names files in that snapshot's manifest: the commit fails
     /// with [`CatalogError::SnapshotReplaced`], changing nothing, once another
@@ -861,6 +915,10 @@ pub struct CatalogPublication<'a> {
     /// The protected snapshot's data files, named in the same commit that makes
     /// it live. Empty when the writer names them in a commit of its own.
     pub files: &'a [SnapshotFile],
+    /// Full-text run covering the newly published data files.
+    pub full_text_run: Option<&'a IndexRunRecord>,
+    /// Lookup runs uploaded for the manifest files in this commit.
+    pub lookup_runs: &'a [IndexRunRecord],
 }
 
 /// Fails with [`CatalogError::SnapshotFilesChanged`] when `manifest`, the
@@ -940,6 +998,27 @@ pub(crate) fn ensure_table_state_read<'a>(
         });
     }
     Ok(())
+}
+
+/// The last sequence number of a page of inline entries, given each entry's
+/// sequence number and stored bytes in sequence order: that of the first entry
+/// that brings the page to `max_bytes`, or of the last entry. An entry with the
+/// same sequence number as the last one taken is always taken too, since the
+/// entries of one write share its sequence number. `None` when there is none.
+pub(crate) fn inlined_page_end(
+    entries: impl IntoIterator<Item = (i64, usize)>,
+    max_bytes: usize,
+) -> Option<i64> {
+    let mut bytes = 0_usize;
+    let mut end = None;
+    for (sequence, size) in entries {
+        if bytes >= max_bytes && end.is_some_and(|end| end != sequence) {
+            break;
+        }
+        bytes = bytes.saturating_add(size);
+        end = Some(sequence);
+    }
+    end
 }
 
 /// Fails unless every row of `files` belongs to `table_id` and `snapshot_id`,
@@ -1540,6 +1619,51 @@ pub struct FollowedCommits {
     /// when the caller serves every commit read (or this instance alone
     /// writes the metastore).
     pub oldest_unserved_ms: Option<u64>,
+    /// The latest served revision with a recorded commit time, and that time.
+    pub timed_revision: Option<(u64, u64)>,
+}
+
+/// The tombstones a fenced compaction commit clears
+/// ([`MetadataCatalog::commit_compaction_fenced`]).
+#[derive(Debug, Clone, Copy)]
+pub enum TombstoneClear<'a> {
+    /// Every delete file and insert record whose sequence number is at or below
+    /// this cutoff.
+    Through(i64),
+    /// Exactly the delete files `retire` lists, by id, and no insert record: the
+    /// position deletes a rewrite of some of a table's files applied. Each
+    /// `relink` pair names a delete file that stays, by id, and the path of the
+    /// data file it now applies to: the rewrite's link of the file it named in
+    /// the new snapshot's folder. Only a catalog whose data files live in
+    /// per-snapshot folders takes a relink.
+    DeleteFiles {
+        /// The ids of the delete files the commit removes.
+        retire: &'a [String],
+        /// Delete files the commit keeps, by id, each with the data file path it
+        /// now applies to.
+        relink: &'a [(String, String)],
+    },
+}
+
+/// A snapshot's data files and the index runs uploaded for them.
+#[derive(Clone, Copy)]
+pub struct SnapshotManifest<'a> {
+    /// Physical files in the new snapshot.
+    pub files: &'a [SnapshotFile],
+    /// The uploaded full-text run, when the table indexes text.
+    pub full_text_run: Option<&'a IndexRunRecord>,
+    /// Lookup runs uploaded for the manifest files in this commit.
+    pub lookup_runs: &'a [IndexRunRecord],
+}
+
+impl<'a> From<&'a [SnapshotFile]> for SnapshotManifest<'a> {
+    fn from(files: &'a [SnapshotFile]) -> Self {
+        Self {
+            files,
+            full_text_run: None,
+            lookup_runs: &[],
+        }
+    }
 }
 
 /// Trait for metadata catalog operations.
@@ -1709,6 +1833,7 @@ pub trait MetadataCatalog: Send + Sync {
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()>;
 
     /// Increment the table's sequence number and return the new value.
@@ -1757,6 +1882,15 @@ pub trait MetadataCatalog: Send + Sync {
     /// from its data file replaces the earlier ones for that file. They are
     /// removed in the same transaction, so no reader sees a file's deletions
     /// missing or counted from two rows.
+    ///
+    /// `removed_files` names data files the delete takes out of the current
+    /// snapshot whole, in the same commit; their earlier vectors must be among
+    /// `replaced_delete_file_ids`. The commit fails, changing nothing, with
+    /// [`CatalogError::SnapshotReplaced`] once the snapshot is no longer current
+    /// and with [`CatalogError::InvalidOperationCausedBy`] when it does not name
+    /// one of the files. Only a catalog that keeps the retirement record
+    /// ([`Self::keeps_retirement_record`]) removes files; any other refuses a
+    /// non-empty `removed_files`.
     async fn commit_delete_files_with_inlined_rewrite(
         &self,
         delete_files: Vec<DeleteFile>,
@@ -1764,6 +1898,7 @@ pub trait MetadataCatalog: Send + Sync {
         updated_data: Vec<InlinedData>,
         deleted_inlined_ids: Vec<String>,
         replaced_delete_file_ids: Vec<String>,
+        removed_files: RemovedDataFiles,
     ) -> CatalogResult<()>;
 
     /// Atomically persist all metadata effects of one mem-tier seal or checkpoint.
@@ -2044,7 +2179,8 @@ pub trait MetadataCatalog: Send + Sync {
     /// that ran concurrently with writers.
     ///
     /// In one transaction, in this order (matching `commit_compaction`'s
-    /// crash-safety ordering):
+    /// crash-safety ordering), with `clear` as [`TombstoneClear::Through`] a
+    /// `cutoff`:
     /// 1. `DELETE FROM cayenne_delete_file       WHERE table_id = ? AND sequence_number <= cutoff`
     /// 2. `DELETE FROM cayenne_insert_record     WHERE table_id = ? AND sequence_number <= cutoff`
     /// 3. `DELETE FROM cayenne_snapshot_sequence WHERE table_id = ? AND snapshot_id IN (protected_snapshot_ids_to_clear)`
@@ -2065,14 +2201,23 @@ pub trait MetadataCatalog: Send + Sync {
     /// writer that merged or removed it since the rewrite folded it would
     /// otherwise leave the rewritten rows registered twice. `read_files` is
     /// checked as in [`Self::set_current_snapshot`].
+    ///
+    /// With [`TombstoneClear::DeleteFiles`], steps 1 and 2 instead delete exactly
+    /// the listed delete files and no insert record, and point each relinked
+    /// delete file at its new data file path.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The replacement manifest is optional and independent of the snapshot and sequence guards"
+    )]
     async fn commit_compaction_fenced(
         &self,
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
-        cutoff: i64,
+        clear: TombstoneClear<'_>,
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()>;
 
     /// Atomically swap a subset of protected snapshots for a single merged
@@ -2102,7 +2247,7 @@ pub trait MetadataCatalog: Send + Sync {
         old_snapshot_ids: &[String],
         new_snapshot_id: &str,
         new_sequence_number: i64,
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<bool>;
 
     /// Atomically commit an overwrite: update the snapshot pointer, clear all
@@ -2146,7 +2291,7 @@ pub trait MetadataCatalog: Send + Sync {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()>;
 
@@ -2167,6 +2312,12 @@ pub trait MetadataCatalog: Send + Sync {
 
     /// Clear table-level aggregate statistics for a table.
     async fn clear_table_statistics(&self, table_id: &str) -> CatalogResult<()>;
+
+    /// The table's data files whose rows are in no published NDV sketch,
+    /// which a writer opening the table sketches again (see
+    /// [`TableStatistics::sketched_files`]). Empty for a metastore that does
+    /// not track them.
+    async fn unsketched_files(&self, table_id: &str) -> CatalogResult<Vec<String>>;
 
     /// Upsert per-file footer statistics for listing-time pruning.
     async fn upsert_snapshot_file_statistics(
@@ -2277,6 +2428,12 @@ pub trait MetadataCatalog: Send + Sync {
     /// [`Self::retired_files`] reads.
     fn keeps_retirement_record(&self) -> bool;
 
+    /// Whether [`Self::upsert_snapshot_file_statistics`] saves the statistics
+    /// a scan read from a data file's footer. A catalog that records a file's
+    /// statistics only in the commit that adds it does not, and a scan does
+    /// not offer them.
+    fn saves_scan_file_statistics(&self) -> bool;
+
     /// How many committed files of snapshot `snapshot_id` of `table_id` are below
     /// `size` bytes, with a stamp of that snapshot's file set, as the catalog's
     /// state keeps them while records apply
@@ -2375,6 +2532,36 @@ pub trait MetadataCatalog: Send + Sync {
     ) -> CatalogResult<()> {
         self.verify_existing_stored_data_files(table_name, verify_digests)
             .await
+    }
+
+    /// Publish a protected snapshot, its files and its uploaded index runs.
+    ///
+    /// Catalog wrappers must forward this method through their write fence.
+    async fn publish_protected_with_index_runs(
+        &self,
+        _snapshot_id: &str,
+        _sequence: i64,
+        _table_id: &str,
+        _manifest: SnapshotManifest<'_>,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::InvalidOperationNoSource {
+            message: "Index run publication requires the object-native catalog".to_owned(),
+        })
+    }
+
+    /// Name the appended files and their uploaded run in the same mutation.
+    ///
+    /// Catalog wrappers must forward this method through their write fence.
+    async fn append_with_index_runs(
+        &self,
+        _snapshot_id: &str,
+        _table_id: &str,
+        _manifest: SnapshotManifest<'_>,
+        _requires_current: bool,
+    ) -> CatalogResult<()> {
+        Err(CatalogError::InvalidOperationNoSource {
+            message: "Index run publication requires the object-native catalog".to_owned(),
+        })
     }
 
     /// List every cold-tier file for a table (the cold scan's file source).
@@ -2512,6 +2699,36 @@ pub trait MetadataCatalog: Send + Sync {
     ) -> CatalogResult<Vec<InlinedData>> {
         let mut all = self.get_inlined_data(table_id).await?;
         all.retain(|entry| entry.sequence_number > after_sequence);
+        Ok(all)
+    }
+
+    /// A page of a table's inlined data entries, ordered by
+    /// `sequence_number`: the oldest whose `sequence_number` is above
+    /// `after_sequence` and at most `through_sequence`, up to about `max_bytes`
+    /// of stored payload ([`inlined_page_end`]). The page ends at a sequence
+    /// number boundary, so it holds every entry of each write it holds.
+    ///
+    /// An inline flush that cannot use the decoded inline view reads the corpus
+    /// in these pages, so it never holds every entry's payload at once. The
+    /// default implementation reads the full corpus; implementors override it
+    /// to read only the page.
+    async fn get_inlined_data_range(
+        &self,
+        table_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+        max_bytes: usize,
+    ) -> CatalogResult<Vec<InlinedData>> {
+        let mut all = self.get_inlined_data(table_id).await?;
+        all.retain(|entry| {
+            entry.sequence_number > after_sequence && entry.sequence_number <= through_sequence
+        });
+        let end = inlined_page_end(
+            all.iter()
+                .map(|entry| (entry.sequence_number, entry.data_ipc.len())),
+            max_bytes,
+        );
+        all.retain(|entry| end.is_some_and(|end| entry.sequence_number <= end));
         Ok(all)
     }
 

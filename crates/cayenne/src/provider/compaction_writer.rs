@@ -1237,8 +1237,7 @@ mod tests {
             "abort must not publish the destination"
         );
         let staging: Vec<_> = std::fs::read_dir(dir.path().join("snap"))
-            .map(|rd| rd.filter_map(Result::ok).collect())
-            .unwrap_or_default();
+            .map_or_default(|rd| rd.filter_map(Result::ok).collect());
         assert!(
             staging.is_empty(),
             "abort must remove the staging file, found {staging:?}"

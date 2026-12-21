@@ -119,8 +119,7 @@ pub(super) fn describe(action: &Action) -> String {
             h.path,
             h.body
                 .as_deref()
-                .map(|b| format!(": {}", one_line(b, 60)))
-                .unwrap_or_default()
+                .map_or_default(|b| format!(": {}", one_line(b, 60)))
         ),
         Action::SpiceCli { args, .. } => format!("spice {}", one_line(&args.join(" "), 80)),
         Action::MarkMetrics(m) => format!("mark-metrics {m}"),
@@ -1087,10 +1086,10 @@ async fn run_step(
         Action::SourceQuery {
             source,
             sql,
-            rows,
+            expect,
             timing,
         } => {
-            let shown = source_query(instance, sources, source, sql, rows, timing).await?;
+            let shown = source_query(instance, sources, source, sql, expect, timing).await?;
             return Ok(format!(
                 " ({:.1}s) {shown}",
                 started.elapsed().as_secs_f64()

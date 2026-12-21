@@ -310,11 +310,8 @@ impl SpiceTest<NotStarted> {
 
         let shutdown_token = tokio_util::sync::CancellationToken::new();
 
-        let row_count_validation_skip_queries: Vec<String> = self
-            .state
-            .query_set_type
-            .as_ref()
-            .map(|qs| {
+        let row_count_validation_skip_queries: Vec<String> =
+            self.state.query_set_type.as_ref().map_or_default(|qs| {
                 qs.get_row_count_validation_skip_queries(
                     self.state.query_overrides,
                     self.state.scale_factor,
@@ -322,8 +319,7 @@ impl SpiceTest<NotStarted> {
                 .into_iter()
                 .map(String::from)
                 .collect()
-            })
-            .unwrap_or_default();
+            });
 
         // ONE pacer shared by every worker: the target is a fleet-wide issue
         // rate, not a per-worker one.
