@@ -466,6 +466,20 @@ async fn a_clustered_keyed_table_merges_only_the_keys_that_hold_two_files_and_ke
     .await;
 }
 
+/// A sorted keyed table's merge needs no sort, so it may split its pass into
+/// merge groups; each key's files still merge into one file in order, never one
+/// file per group.
+#[tokio::test]
+async fn a_sorted_keyed_table_asked_for_merge_groups_still_merges_each_key_into_one_file() {
+    merges_only_the_keys_that_hold_two_files_in_order(
+        "sorted_keyed_subset_grouped",
+        Layout::SortedByV,
+        Rows::AppendOnly,
+        3,
+    )
+    .await;
+}
+
 /// A clustered table's merge sorts each key's rows, so asked to split its pass
 /// into merge groups, whose sorts would each size themselves to the same free
 /// memory, it merges as one group: each key still ends with one file in order.
