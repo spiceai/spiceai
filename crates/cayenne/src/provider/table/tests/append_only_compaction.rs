@@ -3677,3 +3677,63 @@ async fn a_delete_during_a_compaction_in_place_aborts_it_only_on_a_picked_file()
         assert_eq!(fixture.reopened_ids().await, live, "{name}: rows after a reopen");
     }
 }
+
+/// A pass whose merged rows were all deleted writes no file, so its read-back
+/// decides by its inputs alone. When the store refuses its record, the snapshot
+/// still names every input: the pass did not land, and the table keeps taking
+/// work. When the record lands and its answer is lost, the snapshot names no
+/// input: the pass landed, and its deletes are retired with its inputs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_in_place_that_writes_no_file_reads_back_by_its_inputs() {
+    use object_store_sim::Op;
+    use object_store_sim::fault::Fault;
+    for (name, lost_answer) in [
+        ("in_place_empty_refused", false),
+        ("in_place_empty_answer_lost", true),
+    ] {
+        let fixture = InPlaceFixture::new(name).await;
+        let provider = &fixture.provider;
+        // Every row of the first two files.
+        delete_ids(provider, &fixture.ctx, 0, 200).await;
+        let listed = list_current(provider).await;
+        let candidate = subset_candidate_of_first_two(&listed.files);
+        let picked: BTreeSet<String> = candidate.paths.iter().map(|p| (*p).to_string()).collect();
+        let named_before = fixture.named().await;
+        if lost_answer {
+            fixture.faults.arm(Op::Cas, is_head, Fault::DropResponse);
+            fixture.faults.arm(Op::Get, is_head, Fault::Fail);
+        } else {
+            for _ in 0..3 {
+                fixture.faults.arm(Op::Cas, is_head, Fault::Fail);
+            }
+        }
+        let outcome = provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await;
+        let named = fixture.named().await;
+        let live: Vec<i64> = (200..400).collect();
+        assert_eq!(
+            (
+                outcome.as_ref().ok().copied(),
+                named == named_before,
+                picked.intersection(&named).count(),
+                provider.refuses_work_until_reload(),
+                scan_sorted_ids(provider).await,
+            ),
+            (
+                lost_answer.then_some(true),
+                !lost_answer,
+                if lost_answer { 0 } else { 2 },
+                false,
+                live.clone(),
+            ),
+            "{name}: outcome ({outcome:?}), the manifest unchanged, the picked files named, refusing work, rows"
+        );
+        assert_eq!(fixture.reopened_ids().await, live, "{name}: rows after a reopen");
+    }
+}

@@ -33032,10 +33032,11 @@ impl CayenneTableProvider {
     /// `error`, landed, read back once the log has recovered from the failure:
     /// the recovery takes the log over at a new generation, so no copy of the
     /// record still in flight lands after the read. It landed when the current
-    /// snapshot names every output, and did not when it still names every
-    /// input. Anything else, such as a later replace by another writer that
-    /// retired the outputs, is an error that leaves the table reloading from its
-    /// catalog.
+    /// snapshot names every output, or, for a pass whose merged rows were all
+    /// deleted and that wrote none, no input; it did not when the snapshot names
+    /// every input and no output. Anything else, such as a later replace by
+    /// another writer that retired the outputs, is an error that leaves the
+    /// table reloading from its catalog.
     async fn replace_in_place_landed(
         &self,
         snapshot_id: &str,
@@ -33057,8 +33058,17 @@ impl CayenneTableProvider {
             Ok(rows) => rows.into_iter().map(|row| row.file_path).collect(),
             Err(read_error) => return Err(unresolved(&read_error)),
         };
-        let outputs_named = outputs.iter().all(|row| named.contains(&row.file_path));
-        let inputs_named = inputs.iter().all(|name| named.contains(name));
+        let outputs_named = outputs
+            .iter()
+            .filter(|row| named.contains(&row.file_path))
+            .count();
+        let inputs_named = inputs.iter().filter(|name| named.contains(*name)).count();
+        let landed = if outputs.is_empty() {
+            inputs_named == 0
+        } else {
+            outputs_named == outputs.len()
+        };
+        let not_landed = outputs_named == 0 && inputs_named == inputs.len();
         tracing::debug!(
             target: "cayenne::compaction",
             table,
@@ -33067,14 +33077,14 @@ impl CayenneTableProvider {
             %error,
             "Read back the outcome of a compaction committed in place that reported a failure"
         );
-        match (outputs_named, inputs_named) {
+        match (landed, not_landed) {
             (true, false) => Ok(true),
             (false, true) => Ok(false),
             _ => Err(unresolved(&CatalogError::InvalidOperationNoSource {
                 message: format!(
-                    "the current snapshot names {} of the compaction's outputs and {} of its inputs",
-                    if outputs_named { "every one" } else { "not every one" },
-                    if inputs_named { "every one" } else { "not every one" },
+                    "the current snapshot names {outputs_named} of the compaction's {} outputs and {inputs_named} of its {} inputs",
+                    outputs.len(),
+                    inputs.len(),
                 ),
             })),
         }
