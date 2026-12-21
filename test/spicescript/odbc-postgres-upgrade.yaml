@@ -218,11 +218,20 @@ steps:
       count: { "Failed to refresh dataset 'ev'": 1, "Failed to refresh dataset 'r'": 1 }
     only: [localpod]
   # Paused: asked to refresh, it serves the stored rows, without the new one, and
-  # says why, once.
+  # says why, once. The refresh waits on the source the pause never resolves, so
+  # none runs, where the refreshes of r are recorded.
   - refresh: { dataset: kd, wait: false }
     except: [localpod]
   - query: SELECT id, arrow_typeof(id) AS ty, note FROM kd
     oracle-sql: SELECT CAST(CAST(id AS real) AS double precision) AS id, 'Float32' AS ty, note FROM kd WHERE id <> 7.25
+    consistently: 5s
+    except: [localpod]
+  - query: SELECT count(*) > 0 AS ran FROM runtime.task_history WHERE task = 'acceleration_refresh' AND input = 'r'
+    expect: { rows: [['true']] }
+    eventually: 30s
+    only: [full, append]
+  - query: SELECT count(*) AS n FROM runtime.task_history WHERE task = 'acceleration_refresh' AND input = 'kd'
+    expect: { rows: [['0']] }
     consistently: 5s
     except: [localpod]
   - assert-log:
