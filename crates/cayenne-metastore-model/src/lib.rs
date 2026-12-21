@@ -5062,8 +5062,9 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 14] = [
+    const TEXT_ONLY: [&str; 15] = [
         "action-compatibility",
+        "checkpoint-packs",
         "checkpoint-pages",
         "group-commit",
         "publisher",
