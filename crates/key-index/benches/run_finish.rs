@@ -28,6 +28,8 @@ limitations under the License.
 //!   of the id, like the `spiced` freshness bench's `'svc-' || md5(id)`.
 //! - `tenant_service`: `(id % 997 i64, SV{id:032x} utf8)`.
 //! - `id`: the id as one `Int64`, an exact word.
+//! - `tenant`: `id % 64` as one `Int64`: 64 keys, each with a sixty-fourth of
+//!   the rows, so a run is almost all posting lists.
 //! - `bytes`: 16 bytes of a hash of the id as one `Binary`, like a UUID
 //!   stored as `bytea`; about one value in eight holds a byte that needs
 //!   escaping.
@@ -56,7 +58,10 @@ use key_index::tiered::{IndexRun, RunBuilder, TieredIndex};
 use key_index::{KeyEncoder, KeyField};
 
 mod common;
-use common::{env, mix};
+use common::{Counting, env, mix, peak, reset_peak};
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
 
 /// Present keys each finish rep probes.
 const PROBES: usize = 200_000;
@@ -70,6 +75,11 @@ fn id_key() -> bool {
     std::env::var("RUN_FINISH_KEY").is_ok_and(|key| key == "id")
 }
 
+/// A single `Int64` key of 64 values, the id modulo 64.
+fn tenant_key() -> bool {
+    std::env::var("RUN_FINISH_KEY").is_ok_and(|key| key == "tenant")
+}
+
 /// A single `Binary` key of 16 hashed bytes.
 fn bytes_key() -> bool {
     std::env::var("RUN_FINISH_KEY").is_ok_and(|key| key == "bytes")
@@ -78,7 +88,7 @@ fn bytes_key() -> bool {
 fn encoder() -> KeyEncoder {
     let fields = if bytes_key() {
         vec![KeyField::new(DataType::Binary, false)]
-    } else if id_key() {
+    } else if id_key() || tenant_key() {
         vec![KeyField::new(DataType::Int64, false)]
     } else if tenant_service() {
         vec![
@@ -120,6 +130,11 @@ fn columns(chunk: &[i64]) -> Vec<ArrayRef> {
     }
     if id_key() {
         return vec![Arc::new(Int64Array::from(chunk.to_vec()))];
+    }
+    if tenant_key() {
+        return vec![Arc::new(Int64Array::from(
+            chunk.iter().map(|id| id % 64).collect::<Vec<_>>(),
+        ))];
     }
     if tenant_service() {
         return vec![
@@ -303,6 +318,41 @@ fn merge(ids: &[i64], file_rows: usize, reps: usize) {
     println!(
         "  merge_all (one pass)          {}",
         per_row(&mut merge_all, rows)
+    );
+    // What one merge holds beside the runs it starts from, which stay until
+    // the merged run replaces them.
+    let index = TieredIndex::new(encoder());
+    index.publish(
+        ids.chunks(file_rows)
+            .enumerate()
+            .map(|(file_no, file)| {
+                let mut builder = RunBuilder::new(encoder());
+                add(&mut builder, &format!("f{file_no}.vortex"), file);
+                builder.finish().expect("finish")
+            })
+            .collect(),
+        &[],
+    );
+    let heap = |index: &TieredIndex| -> usize {
+        index
+            .view()
+            .run_list()
+            .iter()
+            .map(|run| run.heap_bytes())
+            .sum()
+    };
+    let sources = heap(&index);
+    let start = reset_peak();
+    index.merge_all().expect("merge all");
+    let above = (peak() - start).max(0) as f64;
+    let merged = heap(&index);
+    let mib = |bytes: f64| bytes / f64::from(1_u32 << 20);
+    println!(
+        "  merge_all memory              sources {:.1} MiB, merged run {:.1} MiB, peak beside the sources {:.1} MiB ({:.2} x the merged run)",
+        mib(sources as f64),
+        mib(merged as f64),
+        mib(above),
+        above / merged as f64
     );
 }
 
