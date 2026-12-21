@@ -3726,7 +3726,7 @@ pub struct CayenneTableProvider {
     /// opened. Closed on a replica, and on a table whose instance stopped
     /// writing the dataset since; such a table's queries confirm the dataset
     /// head when they build a scan view (see [`Self::serves_from_writer`]).
-    table_writes: crate::catalog::DataWriteGate,
+    pub(super) table_writes: crate::catalog::DataWriteGate,
     /// When a query last planned a scan of this table, as nanoseconds since
     /// [`scan_view_clock_epoch`]; `u64::MAX` until one does (a query in the
     /// epoch's first nanosecond stores 0). A replica's background refresh runs only
@@ -4046,6 +4046,16 @@ pub struct CayenneTableProvider {
     /// compaction in between. Consumed on first fire.
     #[cfg(test)]
     test_append_target_chosen_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after a staged round has checked its batches and
+    /// reserved their sequences, and before it records any of them, so a test
+    /// can move the dataset's writer in between. Consumed on first fire.
+    #[cfg(test)]
+    test_staged_round_checked_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after a staged round's commit returned and before
+    /// the round takes the listing fence to make its rows visible, so a test
+    /// can scan in between. Consumed on first fire.
+    #[cfg(test)]
+    test_staged_round_committed_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after the small-file subset rewrite has captured the
     /// files it picked and before its scan opens them, so a test can unlink one of
     /// them in that window. Consumed on first fire.
@@ -10380,7 +10390,9 @@ impl CayenneTableProvider {
     /// flips the current snapshot inside one `listing_fence.write()`
     /// ([`Self::pinned_final_key_append_open_into`]), so a pinned append that
     /// begins here either begins before that check, which then sees it, or
-    /// after the flip, and writes into the new snapshot.
+    /// after the flip, and writes into the new snapshot. A staged batch, whose
+    /// commit names the snapshot current at its commit, begins without the
+    /// fence instead ([`Self::begin_staged_batch_write`]).
     pub(crate) async fn begin_append_into_current_snapshot(
         &self,
         staging_snapshot_id: &str,
@@ -10409,6 +10421,57 @@ impl CayenneTableProvider {
             follows_rewrites.then_some(lineage),
         );
         (target_snapshot_id, Some(write))
+    }
+
+    /// The snapshot a staged batch's write at final keys begins in, and the
+    /// table's snapshot lineage read with it, for [`Self::begin_staged_batch_write`];
+    /// `None` on a table whose appends do not follow rewrites
+    /// ([`Self::appends_follow_rewrites`]), which cannot stage a batch. Both are
+    /// read under the snapshot id's lock, which every replacement of the current
+    /// snapshot holds while it moves them, so they are read together.
+    pub(crate) fn staged_batch_write_target(
+        &self,
+    ) -> Option<(String, super::uncommitted_files::SnapshotLineageStamp)> {
+        if !self.appends_follow_rewrites() {
+            return None;
+        }
+        let current = self.current_snapshot_id.read();
+        Some((
+            current.clone(),
+            super::uncommitted_files::SnapshotLineageStamp::read(&self.snapshot_lineage),
+        ))
+    }
+
+    /// Begins the write of a staged batch ([`Self::stage_append_files`]) at its
+    /// final keys in the table's directory, following rewrites
+    /// ([`super::uncommitted_files::FinalKeyTarget::FollowsRewrites`]) from
+    /// `target`, read by [`Self::staged_batch_write_target`].
+    ///
+    /// Unlike [`Self::begin_append_into_current_snapshot`] it takes no
+    /// `listing_fence`, so staging never queues behind a commit that holds the
+    /// fence. The fence orders a write's choice of snapshot and its begin
+    /// against a compaction's check for pinned writes and its flip; a staged
+    /// batch needs neither. Its commit names the snapshot current when it
+    /// commits, never the one in `target`, so the directory recorded here only
+    /// names the table's one directory. Its stamp was read with the snapshot id,
+    /// so it counts as pinned only once a replacement other than a rewrite moved
+    /// the current snapshot off that id, and a compaction replaces only the
+    /// current snapshot. The write begins before its first upload, as with the
+    /// fence: from then on the orphan sweep keeps each file it closes by name (a
+    /// flat table's holds are by name), and an upload still open by the
+    /// open-upload record
+    /// ([`super::uncommitted_files::UncommittedFiles::holds_open_upload`]).
+    pub(crate) fn begin_staged_batch_write(
+        &self,
+        write_key: &str,
+        (directory, lineage): (String, super::uncommitted_files::SnapshotLineageStamp),
+    ) -> super::uncommitted_files::FinalKeyWriteGuard {
+        super::uncommitted_files::FinalKeyWriteGuard::begin(
+            Arc::clone(&self.uncommitted_files),
+            write_key,
+            &directory,
+            Some(lineage),
+        )
     }
 
     /// Begins the staged append `staging_snapshot_id` as a write at final keys
@@ -17902,6 +17965,10 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_append_target_chosen_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_staged_round_checked_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_staged_round_committed_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_subset_rewrite_pre_scan_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_after_small_file_list_hook: Arc::new(ParkingMutex::new(None)),
@@ -21071,6 +21138,10 @@ impl CayenneTableProvider {
             test_inline_flush_post_write_hook: Arc::clone(&self.test_inline_flush_post_write_hook),
             #[cfg(test)]
             test_append_target_chosen_hook: Arc::clone(&self.test_append_target_chosen_hook),
+            #[cfg(test)]
+            test_staged_round_checked_hook: Arc::clone(&self.test_staged_round_checked_hook),
+            #[cfg(test)]
+            test_staged_round_committed_hook: Arc::clone(&self.test_staged_round_committed_hook),
             #[cfg(test)]
             test_subset_rewrite_pre_scan_hook: Arc::clone(&self.test_subset_rewrite_pre_scan_hook),
             #[cfg(test)]
@@ -46673,8 +46744,28 @@ impl CayenneTableProvider {
     /// Fire (and consume) the test-only append-target hook, if one is
     /// installed. See [`Self::test_append_target_chosen_hook`].
     #[cfg(test)]
-    async fn run_test_append_target_chosen_hook(&self) {
+    pub(super) async fn run_test_append_target_chosen_hook(&self) {
         let hook = self.test_append_target_chosen_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only checked-round hook, if one is
+    /// installed. See [`Self::test_staged_round_checked_hook`].
+    #[cfg(test)]
+    pub(super) async fn run_test_staged_round_checked_hook(&self) {
+        let hook = self.test_staged_round_checked_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only staged-round hook, if one is
+    /// installed. See [`Self::test_staged_round_committed_hook`].
+    #[cfg(test)]
+    pub(super) async fn run_test_staged_round_committed_hook(&self) {
+        let hook = self.test_staged_round_committed_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }
@@ -47581,6 +47672,22 @@ impl CayenneTableProvider {
         let sorted = self.current_sorted_snapshot.load_full();
         self.publish_current_snapshot_files_changed_under_held_fence();
         self.current_sorted_snapshot.store(sorted);
+    }
+
+    /// Withdraw what scans assume of the current snapshot's file set, before a
+    /// write that adds files to it without the listing fence records them: the
+    /// claim that the files form one sorted run, and the maintained aggregates'
+    /// currency. A scan lists the snapshot from the catalog's manifest, which
+    /// holds the added files once their commit is accepted, before the write's
+    /// fenced publish; both name the snapshot or an epoch, not the files, so
+    /// they must be withdrawn by then. The caller holds the write lock, under
+    /// which alone a sorted rewrite sets the claim. A commit that fails leaves
+    /// the claim withdrawn until the next sorted rewrite and the aggregates
+    /// stale until they are rebuilt: plans lose the order or the shortcut,
+    /// never rows.
+    pub(crate) fn withdraw_file_set_claims_before_files_added(&self) {
+        self.current_sorted_snapshot.store(Arc::new(None));
+        self.mark_maintained_aggregates_stale();
     }
 
     /// Publish file additions/removals in the current snapshot without
