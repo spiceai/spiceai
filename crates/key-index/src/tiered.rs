@@ -149,12 +149,31 @@ fn word_hash(word: u64) -> u64 {
 /// full, ascending, with positions in range; and the postings add up to
 /// `rows`. A stream that ended early would skip rows after the damage, and two
 /// words sharing one would give the second the first's rows.
-fn postings_intact(files: usize, slots: &[u32], postings: &[u8], rows: usize) -> bool {
+///
+/// Returns the postings each file has, in the files' order, or `None` when
+/// the run is not laid out so.
+fn intact_file_rows(
+    files: usize,
+    slots: &[u32],
+    postings: &[u8],
+    rows: usize,
+) -> Option<Box<[u64]>> {
     // A posting names one of the run's files, so a run of none holds none.
     if files == 0 {
-        return slots.is_empty() && postings.is_empty() && rows == 0;
+        return (slots.is_empty() && postings.is_empty() && rows == 0).then(Box::default);
     }
+    let mut file_rows = vec![0_u64; files].into_boxed_slice();
     let files = files as u64;
+    let mut count = |posting: u64| {
+        let (file, _) = word_proof::decode_posting(posting, files);
+        // A file id is below `files`, so the row is one of `file_rows`.
+        if let Some(rows) = usize::try_from(file)
+            .ok()
+            .and_then(|file| file_rows.get_mut(file))
+        {
+            *rows += 1;
+        }
+    };
     // Where the next word's stream has to start.
     let mut end = 0_usize;
     let mut total = 0_usize;
@@ -162,37 +181,37 @@ fn postings_intact(files: usize, slots: &[u32], postings: &[u8], rows: usize) ->
         // A lone posting is below `MULTI`, so its position is in range.
         if word_proof::slot_is_lone(slot) {
             total += 1;
+            count(u64::from(slot));
             continue;
         }
         if word_proof::slot_offset(slot) as usize != end {
-            return false;
+            return None;
         }
-        let Some(mut stream) = varint::PostingList::at(postings, end) else {
-            return false;
-        };
+        let mut stream = varint::PostingList::at(postings, end)?;
         // Postings strictly ascend: a repeated one is a gap of zero.
         let mut greatest: Option<u64> = None;
         for posting in stream.by_ref() {
             match posting {
                 Ok(posting) if greatest.is_none_or(|before| posting > before) => {
                     greatest = Some(posting);
+                    count(posting);
                 }
-                _ => return false,
+                _ => return None,
             }
         }
         // The last posting holds the largest position; none at all is an
         // empty list, which a word never has. Each posting took at least one
         // byte, so the count fits a `usize` and the total cannot overflow.
-        let (Some(greatest), Ok(count)) = (greatest, usize::try_from(stream.postings())) else {
-            return false;
+        let (Some(greatest), Ok(listed)) = (greatest, usize::try_from(stream.postings())) else {
+            return None;
         };
         if greatest / files > POSITION_MASK {
-            return false;
+            return None;
         }
-        total += count;
+        total += listed;
         end = stream.end();
     }
-    end == postings.len() && total == rows
+    (end == postings.len() && total == rows).then_some(file_rows)
 }
 
 /// An immutable index over exactly the files one write produced: every
@@ -213,6 +232,9 @@ pub struct IndexRun {
     postings: Box<[u8]>,
     /// Postings the run holds.
     rows: usize,
+    /// Postings of each file, in the files' order: what a merge or a rewrite
+    /// weighs a run's retired files by. Derived; never persisted.
+    file_rows: Box<[u64]>,
     /// `words[i * DIRECTORY_STRIDE]`, so a lookup searches a small array
     /// before one stretch of `words`. Derived; never persisted.
     directory: Box<[u64]>,
@@ -229,6 +251,7 @@ impl IndexRun {
         slots: Box<[u32]>,
         postings: Box<[u8]>,
         rows: usize,
+        file_rows: Box<[u64]>,
     ) -> Self {
         let directory = words.iter().step_by(DIRECTORY_STRIDE).copied().collect();
         // Built from the words, never stored: a filter read back from disk
@@ -242,6 +265,7 @@ impl IndexRun {
             slots,
             postings,
             rows,
+            file_rows,
             directory,
             filter,
         }
@@ -315,6 +339,7 @@ impl IndexRun {
             + self.directory.len() * size_of::<u64>()
             + self.filter.memory_usage_bytes()
             + file_names_bytes(&self.files)
+            + self.file_rows.len() * size_of::<u64>()
     }
 
     /// Where word `word` is in `words`, if the run holds it.
@@ -624,10 +649,11 @@ impl IndexRun {
         let postings_len = reader.len()?;
         let postings = reader.bytes(postings_len)?.to_vec();
         let ordered = words.windows(2).all(|pair| pair[0] < pair[1]);
-        if !ordered || !reader.is_empty() || !postings_intact(files.len(), &slots, &postings, rows)
-        {
+        if !ordered || !reader.is_empty() {
             return Err(Error::Corrupt);
         }
+        let file_rows =
+            intact_file_rows(files.len(), &slots, &postings, rows).ok_or(Error::Corrupt)?;
         Ok(Self::from_parts(
             encoding,
             files.into(),
@@ -635,6 +661,7 @@ impl IndexRun {
             slots.into(),
             postings.into(),
             rows,
+            file_rows,
         ))
     }
 }
@@ -730,6 +757,7 @@ impl RunSize {
             + self.words.div_ceil(DIRECTORY_STRIDE) * size_of::<u64>()
             + SplitBlockBloomFilter::memory_usage_bytes_for(self.words)
             + file_names_bytes(files)
+            + size_of_val(files) / size_of::<Arc<str>>() * size_of::<u64>()
     }
 }
 
@@ -796,7 +824,11 @@ impl RunWriter {
         }
     }
 
-    fn finish(self, files: Box<[Arc<str>]>) -> IndexRun {
+    /// The run written, over `files`, which hold `file_rows` of its postings
+    /// each.
+    fn finish(self, files: Box<[Arc<str>]>, file_rows: Box<[u64]>) -> IndexRun {
+        debug_assert_eq!(files.len(), file_rows.len());
+        debug_assert_eq!(file_rows.iter().sum::<u64>(), self.rows as u64);
         IndexRun::from_parts(
             self.encoding,
             files,
@@ -804,6 +836,7 @@ impl RunWriter {
             self.slots.into(),
             self.postings.into(),
             self.rows,
+            file_rows,
         )
     }
 }
@@ -1038,14 +1071,24 @@ impl RunBuilder {
         let by_word = || entries.chunk_by(|a, b| a.0 == b.0);
         let mut writer = RunWriter::with_capacity(self.encoder.word_identity(), by_word().count());
         let mut group: Vec<u64> = Vec::new();
+        let mut file_rows = vec![0_u64; self.files.len()].into_boxed_slice();
         for rows in by_word() {
             group.clear();
             group.extend(rows.iter().map(|&(_, posting)| posting));
             // A row added twice is stored once.
             group.dedup();
+            for &posting in &group {
+                let (file, _) = word_proof::decode_posting(posting, files);
+                if let Some(rows) = usize::try_from(file)
+                    .ok()
+                    .and_then(|file| file_rows.get_mut(file))
+                {
+                    *rows += 1;
+                }
+            }
             writer.push(rows[0].0, &group)?;
         }
-        Ok(writer.finish(self.files.into_boxed_slice()))
+        Ok(writer.finish(self.files.into_boxed_slice(), file_rows))
     }
 }
 
@@ -1355,21 +1398,44 @@ fn pick_merge(runs: &[RunEntry]) -> Option<Vec<usize>> {
         })
 }
 
-/// About the bytes `entry` keeps: its run's bytes by its share of live files.
-fn live_bytes(entry: &RunEntry) -> usize {
-    let bytes = entry.run.heap_bytes();
-    let files = entry.files.len();
-    let live = entry.files.iter().filter(|state| state.is_live()).count();
-    bytes
-        .checked_div(files)
-        .map_or(bytes, |per_file| per_file * live + bytes % files)
+/// The postings of `entry`'s retired files: the rows a merge or a rewrite of
+/// it drops.
+fn retired_rows(entry: &RunEntry) -> u64 {
+    entry
+        .files
+        .iter()
+        .zip(entry.run.file_rows.iter())
+        .filter(|(state, _)| !state.is_live())
+        .map(|(_, &rows)| rows)
+        .sum()
 }
 
-/// [`pick_merge`], unless the runs it picks keep more than `largest` bytes
-/// between them. Runs that large stay apart: a merge holds its run beside
-/// the runs it replaces, so the largest merge a caller allows is the most
-/// memory merging ever takes at once. Tiers above the one picked hold larger
-/// runs still, so no other merge is looked for.
+/// `share` of `rows` of a run of `bytes` bytes, rounded up: about the bytes
+/// those rows take, were every row of the run the same size.
+fn bytes_of_rows(bytes: usize, share: u64, rows: usize) -> usize {
+    if rows == 0 {
+        return bytes;
+    }
+    let part = (bytes as u128 * u128::from(share)).div_ceil(rows as u128);
+    usize::try_from(part).map_or(bytes, |part| part.min(bytes))
+}
+
+/// About the bytes `entry` keeps: its run's bytes by the share of its rows
+/// that are of live files. An estimate, since a run's rows are not all the
+/// same size: only counting a merge says what its run takes.
+fn live_bytes(entry: &RunEntry) -> usize {
+    let bytes = entry.run.heap_bytes();
+    bytes - bytes_of_rows(bytes, retired_rows(entry), entry.run.rows)
+}
+
+/// [`pick_merge`], unless the runs it picks keep about more than `largest`
+/// bytes between them ([`live_bytes`]). Runs that large stay apart: a merge
+/// holds its run beside the runs it replaces, so the largest run a caller
+/// allows a merge to make is the most memory merging ever takes at once. The
+/// pick is by estimate, so that runs far over the bound are not read to be
+/// counted; the merge is made only if its run, once counted, is within the
+/// bound too. Tiers above the one picked hold larger runs still, so no other
+/// merge is looked for.
 fn pick_merge_within(runs: &[RunEntry], largest: usize) -> Option<Vec<usize>> {
     pick_merge(runs).filter(|picked| {
         picked
@@ -1381,18 +1447,22 @@ fn pick_merge_within(runs: &[RunEntry], largest: usize) -> Option<Vec<usize>> {
 }
 
 /// The run to rewrite alone, without the rows of its retired files: among the
-/// runs at least half of whose files are retired, the one that gives the most
-/// back. Such a rewrite builds only what the run keeps, so it takes no more
-/// than it frees, and it is how an index short of room for a merge still lets
-/// go of rows no reader can reach.
+/// runs at least half of whose rows are of retired files, the one that gives
+/// the most back. Such a rewrite builds only the rows the run keeps, no more
+/// than those it drops, and it is how an index short of room for a merge
+/// still lets go of rows no reader can reach. Files are weighed by their
+/// rows, not counted: a run can lose most of its files and few of its rows.
 fn pick_rewrite(runs: &[RunEntry]) -> Option<usize> {
     runs.iter()
         .enumerate()
         .filter_map(|(i, entry)| {
-            let files = entry.files.len();
-            let retired = entry.files.iter().filter(|state| !state.is_live()).count();
-            (retired > 0 && retired * 2 >= files)
-                .then(|| (entry.run.heap_bytes() / files * retired, i))
+            let retired = retired_rows(entry);
+            (retired > 0 && u128::from(retired) * 2 >= entry.run.rows as u128).then(|| {
+                (
+                    bytes_of_rows(entry.run.heap_bytes(), retired, entry.run.rows),
+                    i,
+                )
+            })
         })
         // The same choice on the writer and on replicas, whatever order
         // their runs arrived in.
@@ -1413,11 +1483,11 @@ fn pick_rewrite(runs: &[RunEntry]) -> Option<usize> {
 /// are read from the sources in order, never gathered. The same holds for
 /// the rewrite of one run without its retired files.
 pub trait MergeBudget {
-    /// The most bytes the runs of one merge may keep between them, by their
-    /// bytes and their share of live files: runs that keep more are left
-    /// apart. `usize::MAX` for no bound. It bounds merges only: the rewrite of
-    /// one run without its retired files builds less than the run it
-    /// replaces.
+    /// The most bytes of the run a merge may make
+    /// ([`IndexRun::heap_bytes`]): runs that would make a larger one are
+    /// left apart. `usize::MAX` for no bound. It bounds merges only: the
+    /// rewrite of one run without its retired files builds less than the run
+    /// it replaces.
     fn largest(&self) -> usize;
 
     /// Whether to build the new run, of exactly `bytes`
@@ -1511,6 +1581,8 @@ struct MergePlan<'a> {
     sources: &'a [&'a RunEntry],
     /// The merged run's files: each source's live files, in source order.
     files: Vec<Arc<str>>,
+    /// The postings of each of `files`: a file that is kept keeps every row.
+    file_rows: Vec<u64>,
     /// Per source, each file's id in the merged run, or `None` once retired.
     ids: Vec<Vec<Option<u64>>>,
     /// Per source, whether every file of it is live, so it keeps every row.
@@ -1520,12 +1592,16 @@ struct MergePlan<'a> {
 impl<'a> MergePlan<'a> {
     fn new(sources: &'a [&'a RunEntry]) -> Result<Self> {
         let mut files: Vec<Arc<str>> = Vec::new();
+        let mut file_rows: Vec<u64> = Vec::new();
         let mut ids: Vec<Vec<Option<u64>>> = Vec::with_capacity(sources.len());
         for source in sources {
             let mut source_ids = Vec::with_capacity(source.run.files.len());
-            for (file, state) in source.run.files.iter().zip(source.files.iter()) {
+            let rows = source.run.file_rows.iter().copied();
+            for ((file, state), rows) in source.run.files.iter().zip(source.files.iter()).zip(rows)
+            {
                 source_ids.push(state.is_live().then(|| {
                     files.push(Arc::clone(file));
+                    file_rows.push(rows);
                     files.len() as u64 - 1
                 }));
             }
@@ -1539,6 +1615,7 @@ impl<'a> MergePlan<'a> {
         Ok(Self {
             sources,
             files,
+            file_rows,
             ids,
             intact,
         })
@@ -1581,7 +1658,10 @@ impl<'a> MergePlan<'a> {
         debug_assert_eq!(writer.size(), *size);
         // The merged run's words are its sources', already in the index's
         // filter.
-        Ok(writer.finish(self.files.into_boxed_slice()))
+        Ok(writer.finish(
+            self.files.into_boxed_slice(),
+            self.file_rows.into_boxed_slice(),
+        ))
     }
 
     /// Gives `sink` the merged run: every word a source holds for a live
@@ -1668,16 +1748,19 @@ impl<'a> MergePlan<'a> {
 struct Counted {
     sources: Vec<(Weak<IndexRun>, Weak<[FileState]>)>,
     size: RunSize,
+    /// The bytes of the run counted ([`IndexRun::heap_bytes`]).
+    bytes: usize,
 }
 
 impl Counted {
-    fn of(sources: &[&RunEntry], size: RunSize) -> Self {
+    fn of(sources: &[&RunEntry], size: RunSize, bytes: usize) -> Self {
         Self {
             sources: sources
                 .iter()
                 .map(|source| (Arc::downgrade(&source.run), Arc::downgrade(&source.files)))
                 .collect(),
             size,
+            bytes,
         }
     }
 
@@ -1695,7 +1778,8 @@ impl Counted {
 }
 
 /// What a background step keeps between calls: the count of the merge and of
-/// the rewrite it last planned and did not make.
+/// the rewrite it last planned and did not make. A step that merges or
+/// rewrites other runs leaves them.
 #[derive(Debug, Default)]
 struct Planned {
     merge: Option<Counted>,
@@ -2173,8 +2257,8 @@ impl TieredIndex {
     }
 
     /// Merge [`MERGE_FANOUT`] runs of one size tier into one, if a tier has
-    /// that many; when no merge is made, rewrite alone a run that has lost at
-    /// least half its files, without their rows; and first rebuild the filter
+    /// that many; when no merge is made, rewrite alone a run at least half of
+    /// whose rows are of retired files, without them; and first rebuild the filter
     /// over every run's keys if it is overfull. Returns whether it did any of
     /// them. Meant for a background task.
     ///
@@ -2217,22 +2301,37 @@ impl TieredIndex {
 
     /// Whether [`Self::merge_step_within`] has runs to merge for a budget
     /// whose [`MergeBudget::largest`] is `largest`: some size tier holds
-    /// [`MERGE_FANOUT`] runs, and the smallest of them keep no more than
-    /// that between them.
+    /// [`MERGE_FANOUT`] runs, the smallest of them keep about no more than
+    /// that between them, and their merge has not been counted, since they
+    /// last changed, and found to make a larger run.
     #[must_use]
     pub fn merge_due(&self, largest: usize) -> bool {
-        pick_merge_within(&self.layers.load().runs, largest).is_some()
+        let current = self.layers.load();
+        let Some(picked) = pick_merge_within(&current.runs, largest) else {
+            return false;
+        };
+        // A step in flight holds the plan: it is deciding this very merge.
+        let Some(planned) = self.merging.try_lock() else {
+            return true;
+        };
+        let sources: Vec<&RunEntry> = picked.iter().map(|&i| &current.runs[i]).collect();
+        // Counted since its runs last changed and found over the bound, the
+        // merge is not due until one of them changes.
+        !planned
+            .merge
+            .as_ref()
+            .is_some_and(|counted| counted.bytes > largest && counted.is_of(&sources))
     }
 
-    /// Whether some run has lost at least half its files, so that
-    /// [`Self::rewrite_step_within`] has a run to rewrite.
+    /// Whether at least half of some run's rows are of retired files, so
+    /// that [`Self::rewrite_step_within`] has a run to rewrite.
     #[must_use]
     pub fn rewrite_due(&self) -> bool {
         pick_rewrite(&self.layers.load().runs).is_some()
     }
 
     /// Rewrite alone, without the rows of its retired files, the run that
-    /// has lost at least half its files and gives the most back, if `budget`
+    /// has lost at least half its rows and gives the most back, if `budget`
     /// reserves the new run's bytes. Returns whether it did. Meant for a
     /// background task, between the merges [`Self::merge_step_within`] makes.
     ///
@@ -2279,12 +2378,21 @@ impl TieredIndex {
     ) -> Result<bool> {
         let sources: Vec<&RunEntry> = picked.iter().map(|&i| &current.runs[i]).collect();
         let plan = MergePlan::new(&sources)?;
-        let size = match counted.take().filter(|counted| counted.is_of(&sources)) {
+        // A count of other runs is left where it is: while the runs of a
+        // tier are over the bound, the merges of the tiers below go on, and
+        // none of them changes what those runs make.
+        let size = match counted.take_if(|counted| counted.is_of(&sources)) {
             Some(counted) => counted.size,
             None => plan.size()?,
         };
-        if !budget.reserve(size.heap_bytes(&plan.files)) {
-            *counted = Some(Counted::of(&sources, size));
+        let bytes = size.heap_bytes(&plan.files);
+        // The runs were picked by an estimate of what they keep. Counted,
+        // the run they make is known: a merge over the bound is not made,
+        // and its count is kept so that it is not counted again while its
+        // runs stay as they are. The budget is not asked.
+        let over = picked.len() > 1 && bytes > budget.largest();
+        if over || !budget.reserve(bytes) {
+            *counted = Some(Counted::of(&sources, size, bytes));
             return Ok(false);
         }
         let merged = plan.write(self.encoder.word_identity(), &size)?;

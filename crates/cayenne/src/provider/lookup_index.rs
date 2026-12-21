@@ -2194,9 +2194,9 @@ impl LookupIndexState {
     /// Folds runs together in the background once a key holds more than
     /// [`MERGE_ABOVE_RUNS`], while the runs to fold are within
     /// [`Self::largest_merge`], so a lookup's cost stays bounded as writes
-    /// add runs; rewrites alone a run that has lost at least half its files, so
-    /// the rows of retired files do not stay in memory until a merge happens
-    /// to take their run; and rebuilds a key's filter once it is overfull (a
+    /// add runs; rewrites alone a run at least half of whose rows are of
+    /// retired files, so those rows do not stay in memory until a merge
+    /// happens to take their run; and rebuilds a key's filter once it is overfull (a
     /// publish never rebuilds it, so no write waits for that). One at a time,
     /// and each merge or rewrite only within its [`MergeReservation`].
     /// Returns whether it started the work.
@@ -2229,8 +2229,13 @@ impl LookupIndexState {
         true
     }
 
-    /// The most bytes the runs of one merge may keep between them:
-    /// [`MERGE_POOL_DIVISOR`] of the query memory pool's limit.
+    /// The most bytes of the run one merge may make: [`MERGE_POOL_DIVISOR`]
+    /// of the query memory pool's limit. The runs a key holds therefore
+    /// grow with the index's size and not with the number of writes: the
+    /// smallest four runs of a tier merge while their run is within the
+    /// bound, so all but three of the runs that no longer merge hold more
+    /// than a quarter of it, and an index that fills the pool holds about
+    /// four times [`MERGE_POOL_DIVISOR`] of them.
     fn largest_merge(&self) -> usize {
         self.account
             .pool_limit()
