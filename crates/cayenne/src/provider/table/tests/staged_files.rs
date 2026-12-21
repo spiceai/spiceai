@@ -6067,9 +6067,8 @@ async fn a_batch_checked_before_a_takeover_and_a_take_back_commits_only_held_fil
         !acknowledged || stored.iter().all(|(_, size)| size.is_some()),
         "the batch was acknowledged as committed with files the store no longer holds: {answer:?}, stored: {stored:?}"
     );
-    let expected = runtime_status::write_stopped_unconfirmed_writer_message(
-        "staged_checked_across_takeovers",
-    );
+    let expected =
+        runtime_status::write_stopped_unconfirmed_writer_message("staged_checked_across_takeovers");
     assert!(
         matches!(
             &answer,
@@ -6078,6 +6077,8 @@ async fn a_batch_checked_before_a_takeover_and_a_take_back_commits_only_held_fil
             }) if *message == expected
         ),
         "the batch is refused by its table's write gate: {answer:?}"
+    );
+}
 
 /// Staging takes no table lock: a batch stages while another task holds the
 /// listing fence for writing, as a staged commit round holds it across its

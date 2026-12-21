@@ -472,9 +472,10 @@ impl Model for Protocol {
             Property::sometimes("a batch is refused for its stamp's age", |_, s: &State| {
                 s.refused_for_age
             }),
-            Property::sometimes("a batch is refused by its table's write gate", |_, s: &State| {
-                s.refused_by_gate
-            }),
+            Property::sometimes(
+                "a batch is refused by its table's write gate",
+                |_, s: &State| s.refused_by_gate,
+            ),
             Property::sometimes(
                 "a batch is acknowledged after its process took the dataset back",
                 |_, s: &State| s.acked_after_retake,
