@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use object_store::ObjectStore;
 use object_store::path::Path;
-use snafu::{OptionExt, ResultExt};
+use snafu::ResultExt;
 
 use super::{FormatSnafu, Result, RunObject, read_prefix, read_range};
 use crate::Header;
