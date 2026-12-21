@@ -4947,8 +4947,9 @@ pub struct CayenneTableProvider {
     /// ([`Self::whole_table_reclaim_permit`]), a position-delete merge's wait for
     /// the visibility lock, the deletion-vector count's catalog read
     /// ([`Self::refresh_key_deletion_vector_count`]), a manifest-rebuild retry's
-    /// backoff ([`Self::schedule_manifest_rebuild_retry`]), and the write-driven
-    /// task's merge-selection read ([`Self::protected_merge_would_select`]) and
+    /// backoff ([`Self::schedule_manifest_rebuild_retry`]), a file read to
+    /// rebuild missing sketches ([`Self::sketch_unsketched_files_except`]), and
+    /// the write-driven task's read ([`Self::protected_merge_would_select`]) and
     /// its wait for `write_lock` ([`Self::write_lock_unless_maintenance_closes`]).
     /// `maintenance_closed` stays the flag every path checks; this only ends a
     /// wait early.
@@ -33880,15 +33881,17 @@ impl CayenneTableProvider {
         // File by file, so one that cannot be read leaves only itself
         // unsketched, for the next open to try again.
         let mut sketched = Vec::with_capacity(keys.len());
+        let mut closed = self.maintenance_close.subscribe();
         for key in keys {
-            // A quiesce waits for this pass; the files left stay unsketched.
-            if pass == ResketchPass::Background && self.is_maintenance_closed() {
-                return Ok(0);
-            }
-            match self
-                .sketch_file(&ctx, &format!("{snapshot_dir_url}{key}"), &accumulator)
-                .await
-            {
+            // Quiesce waits for both passes. Drop the whole accumulator on
+            // close so a partial file is never published as sketched.
+            let url = format!("{snapshot_dir_url}{key}");
+            let result = tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => return Ok(0),
+                result = self.sketch_file(&ctx, &url, &accumulator) => result,
+            };
+            match result {
                 Ok(()) => sketched.push(key),
                 Err(error) => tracing::debug!(
                     table = self.table_name(),
@@ -34097,11 +34100,12 @@ impl CayenneTableProvider {
     /// Closing maintenance ends these waits at once: a bake's wait for the bake
     /// slot, a whole-table reclaim's wait for its permit, a position-delete
     /// merge's wait for the visibility lock, the deletion-vector count's catalog
-    /// read, a manifest-rebuild retry's backoff, and the write-driven task's
-    /// merge-selection read and its wait for `write_lock`. A cold-tier GC reads
-    /// no further and issues no further delete. The rest of the maintenance this
-    /// waits for runs to its end, even where it waits for a writer, a publish or
-    /// a catalog read: a step holding `compaction_lock` (a position-delete
+    /// read, a file read to rebuild missing sketches, a manifest-rebuild
+    /// retry's backoff, and the write-driven task's merge-selection read and
+    /// its wait for `write_lock`. A cold-tier GC reads no further and issues no
+    /// further delete. The rest of the maintenance this waits for runs to its
+    /// end, even where it waits for a writer, a publish or a catalog read:
+    /// a step holding `compaction_lock` (a position-delete
     /// rewrite's waits for writers and publishes included), a scheduled inline
     /// checkpoint, which takes `write_lock`, a cold-tier tick's promotion and
     /// datalake merge, a GC delete already issued, an orphaned-DV sweep, a
