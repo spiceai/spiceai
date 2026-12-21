@@ -11193,8 +11193,7 @@ mod tests {
         metadata
             .datasets
             .get(dataset)
-            .map(|dataset| dataset.snapshots.clone())
-            .unwrap_or_default()
+            .map_or_default(|dataset| dataset.snapshots.clone())
     }
 
     /// The URI a publish records resolves to the object the publish wrote, for dataset
