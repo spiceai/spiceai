@@ -3929,9 +3929,10 @@ pub struct CayenneTableProvider {
     /// commit a merge missing rows.
     #[cfg(test)]
     test_drop_last_merge_group: Arc<AtomicBool>,
-    /// Test-only: while set, planning a split pass's merge groups fails, as a plan
-    /// only the narrower groups cannot build would, so a test sees the pass merge
-    /// as one group instead of failing.
+    /// Test-only: once set, planning the next split pass's merge groups fails, as a
+    /// plan only the narrower groups cannot build would, and clears it, so a test
+    /// sees the failure was injected and the pass merged as one group instead of
+    /// failing.
     #[cfg(test)]
     test_fail_merge_group_planning: Arc<AtomicBool>,
     /// Test-only: how many merge groups the last subset rewrite that reached its
@@ -31829,7 +31830,10 @@ impl CayenneTableProvider {
                 .plan_subset_merge_groups(&state, scan_snapshot_id, &scan_ordering, &order, &groups)
                 .await;
             #[cfg(test)]
-            let planned = if self.test_fail_merge_group_planning.load(Ordering::Acquire) {
+            let planned = if self
+                .test_fail_merge_group_planning
+                .swap(false, Ordering::AcqRel)
+            {
                 Err(Error::Internal {
                     table: self.table_metadata.table_name.clone(),
                     message: "test: planning the merge groups failed".to_string(),

@@ -3343,6 +3343,17 @@ async fn a_pass_whose_merge_groups_fail_to_plan_merges_as_one_group() {
         "the pass commits"
     );
 
+    assert_eq!(
+        (
+            provider
+                .test_fail_merge_group_planning
+                .load(Ordering::Acquire),
+            provider.test_last_merge_group_count.load(Ordering::Acquire),
+        ),
+        (false, 1),
+        "the pass split its pick, its groups' planning failed, and it merged as one group"
+    );
+
     let expected: Vec<i64> = (0..400).collect();
     assert_eq!(scan_sorted_ids(provider).await, expected);
     assert_eq!(
