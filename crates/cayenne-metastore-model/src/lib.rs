@@ -5,6 +5,7 @@ use stateright::{Checker, Expectation, Model};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 mod action_compatibility;
+mod checkpoint_packs;
 mod checkpoint_pages;
 mod commits;
 mod concurrent;
@@ -1074,6 +1075,46 @@ pub fn runs() -> Vec<Run> {
             name: "checkpoint-pages-collect-trusts-recreated",
             family: "checkpoint-pages",
             mode: "checkpoint-pages-collect-trusts-recreated",
+            bound: 2,
+            seed: None,
+            failure: "retained checkpoints are whole",
+        },
+        Run {
+            name: "checkpoint-packs",
+            family: "checkpoint-packs",
+            mode: "checkpoint-packs",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "checkpoint-packs-collect-below-floor",
+            family: "checkpoint-packs",
+            mode: "checkpoint-packs-collect-below-floor",
+            bound: 2,
+            seed: None,
+            failure: "retained checkpoints are whole",
+        },
+        Run {
+            name: "checkpoint-packs-reuse-older-floor",
+            family: "checkpoint-packs",
+            mode: "checkpoint-packs-reuse-older-floor",
+            bound: 2,
+            seed: None,
+            failure: "retained checkpoints are whole",
+        },
+        Run {
+            name: "checkpoint-packs-collect-ignores-floor",
+            family: "checkpoint-packs",
+            mode: "checkpoint-packs-collect-ignores-floor",
+            bound: 2,
+            seed: None,
+            failure: "retained checkpoints are whole",
+        },
+        Run {
+            name: "checkpoint-packs-collect-trusts-recreated",
+            family: "checkpoint-packs",
+            mode: "checkpoint-packs-collect-trusts-recreated",
             bound: 2,
             seed: None,
             failure: "retained checkpoints are whole",
@@ -4651,6 +4692,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "index-runs" => v.visit(index_runs::Protocol::new(r.mode), r, None),
         "action-compatibility" => v.visit(action_compatibility::Protocol::new(r.mode), r, None),
         "checkpoint-pages" => v.visit(checkpoint_pages::Protocol::new(r.mode), r, None),
+        "checkpoint-packs" => v.visit(checkpoint_packs::Protocol::new(r.mode), r, None),
         "retention" if r.mode.contains("deadline") => {
             v.visit(retention::deadline::Protocol::new(r.mode), r, None)
         }
@@ -5133,7 +5175,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 40, "{:?}", render.families);
+        assert_eq!(render.families.len(), 41, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",
