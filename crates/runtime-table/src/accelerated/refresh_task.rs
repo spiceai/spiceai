@@ -122,7 +122,9 @@ pub mod changes;
 type RetypingTarget = (Arc<dyn data_accelerator_api::AcceleratedStore>, SchemaRef);
 
 /// Replaces every row of `store` with `data`, read at `target`, which the table stores
-/// from the same commit on: a full refresh that loads columns again at new types.
+/// from the same commit on: a full refresh that loads columns again at new types. A
+/// refusal the store marks retriable changed nothing, and the refresh is retried with the
+/// rows read again.
 async fn retype_into(
     store: &Arc<dyn data_accelerator_api::AcceleratedStore>,
     data: std::pin::Pin<Box<dyn datafusion::physical_plan::RecordBatchStream + Send>>,
@@ -147,9 +149,12 @@ async fn retype_into(
         .await
         .map(|_| ())
         .map_err(|source| {
-            RetryError::permanent(super::Error::FailedToWriteData {
-                source: DataFusionError::External(source),
-            })
+            let source = DataFusionError::External(source);
+            if is_retriable_error(&source) {
+                RetryError::transient(super::Error::FailedToWriteData { source })
+            } else {
+                RetryError::permanent(super::Error::FailedToWriteData { source })
+            }
         })
 }
 

@@ -213,7 +213,10 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
     /// Returns an error, having changed nothing, if the table cannot change its stored
     /// schema this way (its copy is shared, it is partitioned or in memory, or `schema`
     /// changes a key column), if a write the replacement waited for changed the schema,
-    /// or if the rows cannot be written or committed.
+    /// or if the rows cannot be written or committed. A refusal that a call with the rows
+    /// read again gets past (a write the replacement waited for changed the schema or ran
+    /// on too long) is marked retriable, as
+    /// `datafusion_table_providers::util::retriable_error::RetriableError::DataWriteError`.
     async fn overwrite_with_schema(
         &self,
         state: &dyn datafusion::catalog::Session,

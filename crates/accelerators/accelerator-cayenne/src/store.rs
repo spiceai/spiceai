@@ -35,6 +35,7 @@ use datafusion::common::Statistics;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion_table_providers::util::retriable_error::RetriableError;
 
 use crate::CayenneAccelerator;
 
@@ -172,11 +173,11 @@ impl AcceleratedStore for CayenneStore {
         schema: &SchemaRef,
     ) -> Result<u64, BoxError> {
         let target_partitions = state.config().target_partitions();
-        Ok(self
-            .0
+        self.0
             .clone_for_session_write(state.config())
             .overwrite_with_schema(data, target_partitions, schema)
-            .await?)
+            .await
+            .map_err(retyping_overwrite_error)
     }
 
     async fn evolve_schema(
@@ -416,6 +417,22 @@ impl data_accelerator_api::MetadataSchema for CayenneMetadataSchema {
     }
 }
 
+/// A refusal of [`AcceleratedStore::overwrite_with_schema`] that changed nothing and
+/// succeeds once read again, marked retriable so the refresh loads the rows again;
+/// any other error as it is.
+fn retyping_overwrite_error(error: cayenne::provider::Error) -> BoxError {
+    use cayenne::provider::Error;
+    match error {
+        Error::TableSchemaChanging { .. }
+        | Error::SchemaChangedBeforeRetyping { .. }
+        | Error::WritesStillRunning { .. }
+        | Error::WriteConflict { .. } => Box::new(RetriableError::DataWriteError {
+            source: Box::new(error),
+        }),
+        error => Box::new(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +475,33 @@ mod tests {
             .is_err(),
             "a commit that stopped mid-way leaves its outcome unknown"
         );
+    }
+
+    /// A replacement of the rows and schema that was refused before it changed
+    /// anything, and succeeds once the rows are read again, is retried by the
+    /// refresh; a refusal no retry changes, such as a key column's new type, is not.
+    #[test]
+    fn a_retyping_overwrite_marks_only_refusals_a_retry_gets_past_as_retriable() {
+        use datafusion_table_providers::util::retriable_error::is_retriable_error;
+        let table = || "t".to_string();
+        let retriable = |error: Error| {
+            is_retriable_error(&DataFusionError::External(retyping_overwrite_error(error)))
+        };
+        for error in [
+            Error::TableSchemaChanging { table: table() },
+            Error::SchemaChangedBeforeRetyping { table: table() },
+            Error::WritesStillRunning {
+                table: table(),
+                waited_secs: 30,
+            },
+            Error::WriteConflict { table: table() },
+        ] {
+            let text = error.to_string();
+            assert!(retriable(error), "{text}");
+        }
+        assert!(!retriable(Error::InvalidConfiguration {
+            table: table(),
+            message: "column 'id' is part of the table's key or partition spec".to_string(),
+        }));
     }
 }

@@ -188,8 +188,8 @@ impl WriteAdmission {
     ///
     /// [`Error::WriteConflict`] once a replacement took the table over;
     /// [`Error::TableSchemaChanging`] while another write runs alone; and
-    /// [`Error::Internal`] when the writes admitted before it are still
-    /// running after `timeout`. Each refuses before anything changed, and
+    /// [`Error::WritesStillRunning`] when the writes admitted before it are
+    /// still running after `timeout`. Each refuses before anything changed, and
     /// admits other writes again.
     pub(crate) async fn admit_alone(
         self: &Arc<Self>,
@@ -232,12 +232,9 @@ impl WriteAdmission {
                 let _ = report.send(());
             }
             if tokio::time::timeout_at(deadline, idle).await.is_err() {
-                return Err(Error::Internal {
+                return Err(Error::WritesStillRunning {
                     table: table.to_string(),
-                    message: format!(
-                        "writes to the table were still running after {} s, so its rows and schema were not replaced; retry",
-                        timeout.as_secs()
-                    ),
+                    waited_secs: timeout.as_secs(),
                 });
             }
         }
@@ -1971,12 +1968,9 @@ mod tests {
         let admission = admission();
         let earlier = admission.admit("t").expect("an earlier write is admitted");
         match admission.admit_alone("t", Duration::from_secs(30)).await {
-            Err(Error::Internal { table, message }) => assert_eq!(
-                (table.as_str(), message.as_str()),
-                (
-                    "t",
-                    "writes to the table were still running after 30 s, so its rows and schema were not replaced; retry"
-                )
+            Err(error @ Error::WritesStillRunning { .. }) => assert_eq!(
+                error.to_string(),
+                "Table 't' still had writes running after 30 s, so a replacement of its rows and schema changed nothing; retry it once they have finished"
             ),
             other => panic!("expected the wait to give up, got {other:?}"),
         }

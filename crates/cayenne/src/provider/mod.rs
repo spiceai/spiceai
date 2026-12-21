@@ -446,6 +446,14 @@ pub enum Error {
     ))]
     SchemaChangedBeforeRetyping { table: String },
 
+    /// An overwrite that replaces the table's rows and stored schema together
+    /// waited past its limit for the writes admitted before it to end. Nothing
+    /// changed; retryable once they have ended.
+    #[snafu(display(
+        "Table '{table}' still had writes running after {waited_secs} s, so a replacement of its rows and schema changed nothing; retry it once they have finished"
+    ))]
+    WritesStillRunning { table: String, waited_secs: u64 },
+
     /// A write planned at a schema the table no longer has, other than one its
     /// current schema widens. Nothing changed; retryable once planned again.
     #[snafu(display(
