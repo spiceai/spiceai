@@ -1321,9 +1321,11 @@ write, the object-native placement did not show the file. The same test counted
   its check. Model: `staged-stamps-gate-2-exhaust`, and its controls
   `staged-stamps-reservation-gate-only-2-exhaust` (the gate checked only at
   the reservation), `staged-stamps-gate-unbound-2-exhaust` (the record checks
-  only that the instance writes, not its generation) and
+  only that the instance writes, not its generation),
   `staged-stamps-gate-ignores-generation-2-exhaust` (the swept time kept
-  across generations), each of which names a deleted file.
+  across generations) and `staged-stamps-takeover-keeps-buffer-2-exhaust`
+  (a takeover keeping the changes buffered before it), each of which names a
+  deleted file.
 - **Recovery has nothing to finish.** After a crash, a keyed write is either in
   a committed record or not at all. Files it uploaded with no record are
   orphans. At open, an inactive tombstone stays inactive, because no record

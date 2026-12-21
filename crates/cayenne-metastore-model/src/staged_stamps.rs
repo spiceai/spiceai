@@ -28,9 +28,9 @@
 //! round reserves the batch's sequence through the gate, then buffers the
 //! batch in the log, and its commit, through the fenced log, refuses a file
 //! the log names as retired and acknowledges the batch once a record names
-//! its file. A takeover drops what its process buffered and did not commit,
-//! so buffering and committing are one step here. A process reopens its
-//! table at the generation it writes at, any time after a takeover.
+//! its file. A takeover by a process drops what that process buffered and
+//! did not commit. A takeover and a commit do not overlap. A process reopens
+//! its table at the generation it writes at, any time after a takeover.
 //!
 //! A takeover is two steps: it begins, and later installs a new generation
 //! for its process. A process learns that another took the dataset over only
@@ -46,6 +46,8 @@
 //!   at the generation the batch's table was opened at.
 //! - `gate-ignores-generation` (control): as `gate`, with the swept time
 //!   cached across generations.
+//! - `takeover-keeps-buffer` (control): as `gate`, with a takeover keeping
+//!   what its process buffered.
 
 use stateright::{Model, Property};
 
@@ -93,6 +95,8 @@ pub enum Step {
     Checked(u8),
     /// Its sequence was reserved through that table's gate.
     Reserved(u8),
+    /// It is buffered in the log, to be committed.
+    Buffered,
 }
 
 /// A batch its publisher holds and has not committed.
@@ -145,6 +149,7 @@ pub struct State {
     refused_by_gate: bool,
     acked_after_retake: bool,
     unnamed_deleted: bool,
+    dropped_by_takeover: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,7 +161,9 @@ pub enum Action {
     Check(usize, usize),
     /// A process reserves a checked arrival's sequence through its table's gate.
     Reserve(usize, usize),
-    /// A process buffers and commits one of its reserved arrivals.
+    /// A process buffers one of its reserved arrivals in the log.
+    Buffer(usize, usize),
+    /// A process commits one of its buffered arrivals.
     Commit(usize, usize),
     /// A process reopens its table at the generation it writes at.
     Reopen(usize),
@@ -185,6 +192,10 @@ impl Protocol {
     }
     fn keys_by_generation(&self) -> bool {
         self.mode != "gate-ignores-generation"
+    }
+    /// Whether a takeover drops what its process buffered.
+    fn takeover_drops_buffer(&self) -> bool {
+        self.mode != "takeover-keeps-buffer"
     }
 }
 
@@ -233,6 +244,7 @@ impl Model for Protocol {
             refused_by_gate: false,
             acked_after_retake: false,
             unnamed_deleted: false,
+            dropped_by_takeover: false,
         }]
     }
 
@@ -249,6 +261,9 @@ impl Model for Protocol {
                     Step::Arrived if !process.taking_over => actions.push(Action::Check(p, i)),
                     Step::Checked(_) => actions.push(Action::Reserve(p, i)),
                     Step::Reserved(_) if !process.taking_over => {
+                        actions.push(Action::Buffer(p, i));
+                    }
+                    Step::Buffered if !process.taking_over => {
                         actions.push(Action::Commit(p, i));
                     }
                     _ => {}
@@ -331,7 +346,7 @@ impl Model for Protocol {
                     refuse(&mut state, p, i);
                 }
             }
-            Action::Commit(p, i) => {
+            Action::Buffer(p, i) => {
                 let Step::Reserved(opened) = state.processes[p].arrivals[i].step else {
                     return None;
                 };
@@ -346,6 +361,12 @@ impl Model for Protocol {
                         refuse(&mut state, p, i);
                         return Some(state);
                     }
+                }
+                state.processes[p].arrivals[i].step = Step::Buffered;
+            }
+            Action::Commit(p, i) => {
+                if state.processes[p].arrivals[i].step != Step::Buffered {
+                    return None;
                 }
                 let now = current_generation(&state);
                 if state.processes[p].known != Some(now) || writer(&state) != p {
@@ -423,6 +444,16 @@ impl Model for Protocol {
                 process.taking_over = false;
                 process.known = Some(generation);
                 state.head_time = state.clock;
+                if self.takeover_drops_buffer() {
+                    while let Some(i) = state.processes[p]
+                        .arrivals
+                        .iter()
+                        .position(|a| a.step == Step::Buffered)
+                    {
+                        state.dropped_by_takeover = true;
+                        refuse(&mut state, p, i);
+                    }
+                }
             }
         }
         Some(state)
@@ -451,6 +482,10 @@ impl Model for Protocol {
             Property::sometimes("an unnamed file is deleted", |_, s: &State| {
                 s.unnamed_deleted
             }),
+            Property::sometimes(
+                "a takeover drops a batch its process buffered",
+                |_, s: &State| s.dropped_by_takeover,
+            ),
         ]
     }
 }

@@ -2400,6 +2400,14 @@ pub fn runs() -> Vec<Run> {
             failure: "a named file is never retired or deleted",
         },
         Run {
+            name: "staged-stamps-takeover-keeps-buffer-2-exhaust",
+            family: "staged-stamps",
+            mode: "takeover-keeps-buffer",
+            bound: 2,
+            seed: None,
+            failure: "a named file is never retired or deleted",
+        },
+        Run {
             name: "group-commit-ordered-4-exhaust",
             family: "group-commit",
             mode: "ordered",
