@@ -49,7 +49,6 @@ use tantivy::tokenizer::TextAnalyzer;
 
 use crate::WORD;
 use candidates::{ROW_BATCH_SIZE, find_candidates};
-use headers::HeaderCache;
 use postings::{candidate_rows, read_postings};
 use scoring::Weights;
 

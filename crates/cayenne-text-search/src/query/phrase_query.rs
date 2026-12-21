@@ -28,7 +28,7 @@ limitations under the License.
 //! `u64`, so the slop limit holds at any size. Two-term phrases, and phrases
 //! with a slop of 255 or less, count exactly as in Tantivy.
 
-use snafu::{OptionExt, ResultExt};
+use snafu::OptionExt;
 
 use super::candidates::{PrefixCount, possible_phrase, possible_prefix_phrase};
 use super::plan::{Phrase, Plan};

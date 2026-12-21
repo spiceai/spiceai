@@ -100,11 +100,11 @@ impl RowSource for FilePostings {
 /// alone ([`Plan::matches_by_rows`]). Decoded straight from the posting lists, without
 /// building a posting per row.
 pub(super) struct FileRows {
-    row_count: u64,
-    deleted: Arc<[u64]>,
+    pub(super) row_count: u64,
+    pub(super) deleted: Arc<[u64]>,
     /// Per term id; `None` for a term that is not a leaf of the query.
-    terms: Vec<Option<RowBits>>,
-    expansions: Vec<RowBits>,
+    pub(super) terms: Vec<Option<RowBits>>,
+    pub(super) expansions: Vec<RowBits>,
 }
 
 impl RowSource for FileRows {

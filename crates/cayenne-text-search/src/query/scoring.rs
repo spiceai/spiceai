@@ -62,7 +62,7 @@ pub(super) struct Weights {
 }
 
 impl Weights {
-    fn new<'a>(
+    pub(super) fn new<'a>(
         plan: &Plan,
         files: impl Iterator<Item = &'a FilePostings>,
         docs: u64,
@@ -133,7 +133,7 @@ impl Weights {
         })
     }
 
-    fn score(&self, plan: &Plan, file: &FilePostings, hit: &Candidate, length: u64) -> Result<f32> {
+    pub(super) fn score(&self, plan: &Plan, file: &FilePostings, hit: &Candidate, length: u64) -> Result<f32> {
         // Tantivy quantizes all lengths above its largest fieldnorm to the same
         // ID, including lengths above the u32 input range of the encoder.
         let norm = FieldNormReader::fieldnorm_to_id(u32::try_from(length).unwrap_or(u32::MAX));

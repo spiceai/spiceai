@@ -79,16 +79,16 @@ impl std::fmt::Debug for HeaderCache {
 /// can keep it. Dictionary blocks are read on demand.
 pub struct RunIndex {
     /// Physical files in file ID order.
-    files: Vec<RunFile>,
-    dictionary: DictionaryIndex,
+    pub(super) files: Vec<RunFile>,
+    pub(super) dictionary: DictionaryIndex,
     /// Bytes the decoded index holds in memory, approximately.
     memory_bytes: usize,
 }
 
-struct RunFile {
-    name: Box<str>,
-    row_count: u64,
-    row_lengths: Range<u64>,
+pub(super) struct RunFile {
+    pub(super) name: Box<str>,
+    pub(super) row_count: u64,
+    pub(super) row_lengths: Range<u64>,
 }
 
 impl RunIndex {

@@ -340,8 +340,10 @@ impl NativeTextQuery {
     /// Column statistics for the captured files that carry none, as an ordinary scan with
     /// `collect_statistics` gets them: from the table's cache, its persisted rows, or the
     /// file footers. Only for files captured with the table's current position deletes,
-    /// since the statistics are adjusted for those and then cached for every scan. A file
-    /// whose statistics fail to load is left out, which keeps it in every pruning check.
+    /// the deletes the statistics are collected under. The statistics are from before any
+    /// delete, so their bounds can only be wider than the live rows' and pruning stays
+    /// safe. A file whose statistics fail to load is left out, which keeps it in every
+    /// pruning check.
     async fn file_statistics(
         &self,
         state: &dyn Session,
@@ -351,8 +353,6 @@ impl NativeTextQuery {
         let table = &self.table;
         let current = table.pk_deletion_strategy.position_cache().load();
         let schema = table.table_schema();
-        let format: &dyn datafusion::datasource::file_format::FileFormat =
-            table.context.file_format().as_ref();
         let pending: Vec<(&str, &datafusion::datasource::listing::PartitionedFile)> = captured
             .iter()
             .filter(|(files, _, _)| Arc::ptr_eq(&files.positions, &current))
@@ -370,15 +370,16 @@ impl NativeTextQuery {
             .into_iter()
             .map(|(snapshot_id, file)| {
                 let schema = &schema;
+                let current = &current;
                 async move {
                     let statistics = table
                         .collect_scan_file_statistics(
                             state,
                             snapshot_id,
                             store,
-                            format,
                             file,
                             schema,
+                            current,
                         )
                         .await;
                     match statistics {
@@ -944,7 +945,7 @@ impl TableProvider for NativeTextQuery {
         // `text_match` rows are unordered: they stream from the session's partitions, so the
         // plan above the scan (for example a GROUP BY) runs in parallel. `text_search` keeps
         // its score order in one partition.
-        if self.query == LocalTextQuery::Match {
+        if matches!(self.query, LocalTextQuery::Match) {
             return self.match_exec(state, projection, filters, limit).await;
         }
         let batches = self.search_batches(state, projection).await?;

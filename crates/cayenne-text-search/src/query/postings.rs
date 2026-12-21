@@ -39,7 +39,7 @@ use super::{
 };
 use crate::{Dictionary, PostingList, read_varint};
 
-struct Posting {
+pub(super) struct Posting {
     row: u64,
     /// Index of the row's first position in [`FilePostings::positions`], when the term's
     /// positions were decoded.
@@ -49,7 +49,7 @@ struct Posting {
 }
 
 impl Posting {
-    fn frequency(&self) -> u64 {
+    pub(super) fn frequency(&self) -> u64 {
         u64::from(self.frequency)
     }
 }
@@ -59,7 +59,7 @@ impl Posting {
 pub(super) struct RowBits(Vec<u64>);
 
 impl RowBits {
-    fn new(row_count: u64) -> Self {
+    pub(super) fn new(row_count: u64) -> Self {
         Self(vec![
             0;
             usize::try_from(row_count.div_ceil(64)).unwrap_or(0)
@@ -67,7 +67,7 @@ impl RowBits {
     }
 
     /// The rows of every posting in `lists`.
-    fn union<'p>(row_count: u64, lists: impl IntoIterator<Item = &'p [Posting]>) -> Self {
+    pub(super) fn union<'p>(row_count: u64, lists: impl IntoIterator<Item = &'p [Posting]>) -> Self {
         let mut bits = Self::new(row_count);
         for list in lists {
             for posting in list {
@@ -77,7 +77,7 @@ impl RowBits {
         bits
     }
 
-    fn insert(&mut self, row: u64) {
+    pub(super) fn insert(&mut self, row: u64) {
         if let Some(word) = usize::try_from(row / 64)
             .ok()
             .and_then(|i| self.0.get_mut(i))
@@ -86,7 +86,7 @@ impl RowBits {
         }
     }
 
-    fn contains(&self, row: u64) -> bool {
+    pub(super) fn contains(&self, row: u64) -> bool {
         usize::try_from(row / 64)
             .ok()
             .and_then(|i| self.0.get(i))
@@ -94,7 +94,7 @@ impl RowBits {
     }
 
     /// Every row of a file with `row_count` rows except `deleted`.
-    fn live(row_count: u64, deleted: &[u64]) -> Self {
+    pub(super) fn live(row_count: u64, deleted: &[u64]) -> Self {
         let mut bits = Self(vec![
             u64::MAX;
             usize::try_from(row_count.div_ceil(64)).unwrap_or(0)
@@ -115,26 +115,26 @@ impl RowBits {
         bits
     }
 
-    fn and(&mut self, other: &Self) {
+    pub(super) fn and(&mut self, other: &Self) {
         for (word, other) in self.0.iter_mut().zip(&other.0) {
             *word &= other;
         }
     }
 
-    fn or(&mut self, other: &Self) {
+    pub(super) fn or(&mut self, other: &Self) {
         for (word, other) in self.0.iter_mut().zip(&other.0) {
             *word |= other;
         }
     }
 
-    fn and_not(&mut self, other: &Self) {
+    pub(super) fn and_not(&mut self, other: &Self) {
         for (word, other) in self.0.iter_mut().zip(&other.0) {
             *word &= !other;
         }
     }
 
     /// The set rows, ascending.
-    fn rows(&self) -> Vec<u64> {
+    pub(super) fn rows(&self) -> Vec<u64> {
         let count: u32 = self.0.iter().map(|word| word.count_ones()).sum();
         let mut rows = Vec::with_capacity(count as usize);
         for (index, &word) in self.0.iter().enumerate() {
@@ -151,17 +151,17 @@ impl RowBits {
 
 /// The decoded postings of one live file. Owned, so a blocking thread can match it.
 pub(super) struct FilePostings {
-    run_id: usize,
-    row_count: u64,
-    deleted: Arc<[u64]>,
-    lengths: Range<u64>,
-    terms: Vec<Vec<Posting>>,
+    pub(super) run_id: usize,
+    pub(super) row_count: u64,
+    pub(super) deleted: Arc<[u64]>,
+    pub(super) lengths: Range<u64>,
+    pub(super) terms: Vec<Vec<Posting>>,
     /// Per term, whether its positions are in `positions`. Only phrase terms need them.
     positional: Arc<[bool]>,
     /// Positions of every posting of a positional term in `terms`.
     positions: Vec<u64>,
     /// Per plan expansion, the rows with any of its terms.
-    expansions: Vec<RowBits>,
+    pub(super) expansions: Vec<RowBits>,
     /// Per term, the index in `terms` where the last lookup ended. Lookups mostly come in
     /// ascending row order, so the next one usually starts at or just after it.
     cursors: Vec<std::sync::atomic::AtomicUsize>,
@@ -176,7 +176,7 @@ impl FilePostings {
 
     /// The positions of `term` in `row`, when the row has the term and its positions were
     /// decoded.
-    fn positions_of(&self, row: u64, term: usize) -> Option<&[u64]> {
+    pub(super) fn positions_of(&self, row: u64, term: usize) -> Option<&[u64]> {
         if !self.positional[term] {
             return None;
         }
@@ -186,7 +186,7 @@ impl FilePostings {
         self.positions.get(start..end)
     }
 
-    fn posting(&self, row: u64, term: usize) -> Option<&Posting> {
+    pub(super) fn posting(&self, row: u64, term: usize) -> Option<&Posting> {
         use std::sync::atomic::Ordering::Relaxed;
         let postings = &self.terms[term];
         let cursor = &self.cursors[term];
@@ -214,8 +214,8 @@ impl FilePostings {
 /// One live file's postings to read: its run, visibility, row lengths, and the byte range
 /// of each plan term's posting list in the run.
 pub(super) struct FileRead {
-    run_id: usize,
-    name: Arc<str>,
+    pub(super) run_id: usize,
+    pub(super) name: Arc<str>,
     row_count: u64,
     deleted: Arc<[u64]>,
     lengths: Range<u64>,
@@ -230,13 +230,13 @@ pub(super) struct DecodeShape {
     /// Per term id, whether the query names it as a leaf.
     leaves: Vec<bool>,
     /// Whether the query matches by rows alone, so a match can decode [`FileRows`](super::matching::FileRows).
-    by_rows: bool,
+    pub(super) by_rows: bool,
     /// Per plan expansion, its term ids.
     expansions: Vec<Vec<usize>>,
 }
 
 impl DecodeShape {
-    fn new(plan: &Plan) -> Self {
+    pub(super) fn new(plan: &Plan) -> Self {
         Self {
             terms: plan.terms.len(),
             positional: plan.positional_terms().into(),
