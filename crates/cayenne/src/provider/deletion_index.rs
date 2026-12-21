@@ -566,7 +566,7 @@ where
                 fused.insert(*key, m.entry);
             }
         }
-        for (key, entry) in self.active.iter() {
+        for (key, entry) in &self.active {
             let m = merged_entry(fused.get(key).copied(), entry.delete_seq, entry.insert_seq);
             fused.insert(*key, m.entry);
         }
@@ -659,7 +659,7 @@ where
                 }
                 _ => {
                     let fresh = SplitBlockBloomFilter::new(bloom_capacity_for(active.len()));
-                    for (key, _) in active.iter() {
+                    for (key, _) in &active {
                         fresh.insert(bloom_hash_of(key));
                     }
                     Arc::new(fresh)
@@ -678,7 +678,7 @@ where
                     }
                 }
             }
-            for (key, entry) in active.iter() {
+            for (key, entry) in &active {
                 if entry.delete_seq != SEQUENCE_ABSENT {
                     fresh.insert(bloom_hash_of(key));
                 }
@@ -707,7 +707,7 @@ where
                 .filter(|(_, e)| e.delete_seq != SEQUENCE_ABSENT)
                 .count();
             let run_bloom = SplitBlockBloomFilter::new(bloom_capacity_for(active_deletes.max(1)));
-            for (key, entry) in active.iter() {
+            for (key, entry) in &active {
                 if entry.delete_seq != SEQUENCE_ABSENT {
                     if entry.delete_seq > run_max {
                         run_max = entry.delete_seq;
@@ -880,7 +880,7 @@ where
                 fused.insert(*key, m.entry);
             }
         }
-        for (key, entry) in self.active.iter() {
+        for (key, entry) in &self.active {
             let m = merged_entry(fused.get(key).copied(), entry.delete_seq, entry.insert_seq);
             fused.insert(*key, m.entry);
         }
@@ -1056,7 +1056,7 @@ where
                 tail.insert(*key, m.entry);
             }
         }
-        for (key, entry) in self.active.iter() {
+        for (key, entry) in &self.active {
             let m = merged_entry(tail.get(key).copied(), entry.delete_seq, entry.insert_seq);
             tail.insert(*key, m.entry);
         }
