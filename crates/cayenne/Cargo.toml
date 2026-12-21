@@ -53,6 +53,7 @@ hash-index = { path = "../hash-index" }
 key-index = { path = "../key-index" }
 range-rescale = { path = "../range-rescale" }
 im = "15.1"
+memchr = "2"
 object_store = { workspace = true }
 object-store-cache = { path = "../object-store-cache" }
 parking_lot = { workspace = true }

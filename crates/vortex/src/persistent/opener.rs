@@ -3605,6 +3605,7 @@ mod tests {
                 file,
                 &self.conjunct,
                 self.known.clone(),
+                None,
                 move |rows, reused, covered, matches| {
                     assert_eq!(rows, expected_rows);
                     let mut observed = observed.lock();

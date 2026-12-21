@@ -132,20 +132,25 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
     /// Evicts the least recently used entries until `bytes` more fit.
     fn make_room(&mut self, bytes: usize) {
         while self.bytes + bytes > self.budget {
-            let Some((_, oldest)) = self.recency.pop_first() else {
+            if self.evict_oldest().is_none() {
                 break;
-            };
-            if let Some(evicted) = self.unlink(&oldest) {
-                self.bytes -= evicted.bytes;
             }
         }
     }
 
-    fn remove(&mut self, key: &K) {
-        if let Some(entry) = self.unlink(key) {
-            self.recency.remove(&entry.last_used);
-            self.bytes -= entry.bytes;
-        }
+    /// Make room for an in-progress fill charged before publication.
+    pub(crate) fn evict_oldest(&mut self) -> Option<V> {
+        let (_, oldest) = self.recency.pop_first()?;
+        let entry = self.unlink(&oldest)?;
+        self.bytes -= entry.bytes;
+        Some(entry.value)
+    }
+
+    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+        let entry = self.unlink(key)?;
+        self.recency.remove(&entry.last_used);
+        self.bytes -= entry.bytes;
+        Some(entry.value)
     }
 
     /// Takes `key`'s entry out of the entries and the file index; the caller

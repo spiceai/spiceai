@@ -112,6 +112,8 @@ use vortex_scan::selection::Selection;
 
 use super::scan_cache_store::{Store, StoreKey};
 
+pub(crate) mod decoded_body;
+
 /// Bytes of cached positions every table together may hold until the runtime
 /// sets the budget (see [`set_budget`]).
 const DEFAULT_BUDGET_BYTES: usize = 64 * 1024 * 1024;
@@ -624,6 +626,7 @@ impl Default for PredicateCache {
 
 impl Drop for PredicateCache {
     fn drop(&mut self) {
+        decoded_body::CACHE.drop_table(self.id);
         self.drop_entries();
     }
 }
@@ -651,6 +654,7 @@ impl PredicateCache {
         if names.is_empty() {
             return;
         }
+        decoded_body::CACHE.retire(self.id, &names);
         self.store.lock().demote_files(self.id, &names);
         let abandoned = self
             .fills
@@ -825,6 +829,7 @@ impl PredicateCache {
             None => None,
         };
         self.counters.scan_fills.fetch_add(1, Ordering::Relaxed);
+        let filter = decoded_body::CACHE.probe(self.id, &key.name, key.size);
         let accumulator = ScanFill {
             cache: Arc::clone(self),
             key,
@@ -834,6 +839,7 @@ impl PredicateCache {
             file,
             conjunct,
             known,
+            filter,
             move |row_count, reused, covered, matches| {
                 let counters = &accumulator.cache.counters;
                 if reused != 0 {

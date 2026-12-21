@@ -471,6 +471,19 @@ impl RuntimeBuilder {
         // user-visible segment cache to report at startup.
         let cayenne_configured = cayenne_configured_for_startup_log(self.app.as_ref());
         install_segment_cache(cayenne_segment_cache_mb, cayenne_configured);
+        let CayenneMemoryBudgetPlan {
+            cayenne_workload,
+            compaction_memory_fraction,
+            dedicated_thread_pools_enabled,
+        } = plan_cayenne_memory_budgets(self.app.as_ref(), &spicepod_rt.params);
+
+        let (cayenne_reservation_bytes, decoded_cache_budget_bytes) =
+            estimate_cayenne_reservation_bytes(
+                self.app.as_ref(),
+                &spicepod_rt.params,
+                memory_limit,
+                dedicated_thread_pools_enabled && cayenne_workload.uses_cdc_tier(),
+            );
         // `configure` registers the node disk cache decision: the first
         // object-native catalog opens the cache and wraps its data store with
         // it, so it is registered before a catalog can be added through DDL or a
@@ -480,6 +493,7 @@ impl RuntimeBuilder {
                 runtime_params: &spicepod_rt.params,
                 state: spicepod_rt.state.as_ref(),
                 cluster_role: role.cluster_role().as_ref(),
+                decoded_cache_budget_bytes,
                 scan_cache_budget_bytes: scan_cache_budget_bytes(
                     crate::resource_monitor::get_total_memory(),
                 ),
@@ -503,21 +517,6 @@ impl RuntimeBuilder {
         );
         let cayenne_optimizer_rules =
             parse_cayenne_optimizer_rules(&spicepod_rt.params, cayenne_filter_propagation_enabled);
-
-        let CayenneMemoryBudgetPlan {
-            cayenne_workload,
-            compaction_memory_fraction,
-            dedicated_thread_pools_enabled,
-        } = plan_cayenne_memory_budgets(self.app.as_ref(), &spicepod_rt.params);
-
-        // Estimate the off-pool per-table Cayenne cache reservation, summed over
-        // every enabled Cayenne table. The DataFusion builder reduces the
-        // query-memory default by it — by the excess over the host/10 headroom the
-        // CDC base already reserves, or in full on the standard base, which reserves
-        // no such slice — so the query pool + the in-memory tier + the per-table
-        // caches stay within host RAM as the table count grows.
-        let cayenne_reservation_bytes =
-            estimate_cayenne_reservation_bytes(self.app.as_ref(), &spicepod_rt.params);
 
         let caching = Runtime::init_caching(Some(&spicepod_rt.caching));
         // Invalid `warmup` + `cache_key_type: sql` is rejected when the spicepod
@@ -1574,6 +1573,9 @@ pub(crate) fn cayenne_write_profile(
 /// * The **scan caches** (predicate positions and per-file aggregate states) are
 ///   process-wide too, and counted once beside the segment cache at
 ///   [`scan_cache_budget_bytes`], under the same gate.
+/// * The decoded string cache shares one byte limit across tables. Its
+///   reservation includes allocator overhead. The second return value is the
+///   payload limit installed on the accelerator, allocated only on demand.
 /// * The **PK keyset and CDC coalesce buffer** are write-path state that only a
 ///   table on the in-memory CDC tier (the small-write profile) populates, so they
 ///   are counted only for those.
@@ -1605,7 +1607,9 @@ pub(crate) fn cayenne_write_profile(
 fn estimate_cayenne_reservation_bytes(
     app: Option<&Arc<app::App>>,
     runtime_params: &HashMap<String, String>,
-) -> u64 {
+    explicit_limit: Option<u64>,
+    cdc: bool,
+) -> (u64, u64) {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
     // Auto-derived per-table cap fractions (mirror of the accelerator's autotune).
@@ -1622,7 +1626,7 @@ fn estimate_cayenne_reservation_bytes(
     }
 
     let Some(app) = app else {
-        return 0;
+        return (0, 0);
     };
     let total_memory = crate::resource_monitor::get_total_memory();
     // Global CDC coalesce-buffer size (default 128 MiB); a per-dataset
@@ -1714,8 +1718,15 @@ fn estimate_cayenne_reservation_bytes(
         total = total
             .saturating_add(vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0))
             .saturating_add(scan_cache_budget_bytes(total_memory));
+        let (budget, reservation) = crate::datafusion::builder::decoded_cache_budget(
+            total_memory,
+            explicit_limit,
+            cdc,
+            total,
+        );
+        return (total.saturating_add(reservation), budget);
     }
-    total
+    (total, 0)
 }
 
 fn parse_f64_runtime_param(params: &HashMap<String, String>, key: &str) -> Option<f64> {
@@ -2042,7 +2053,7 @@ mod test {
                 .build(),
         );
         assert_eq!(
-            estimate_cayenne_reservation_bytes(Some(&app), &HashMap::new()),
+            estimate_cayenne_reservation_bytes(Some(&app), &HashMap::new(), None, false).0,
             0,
             "a pod with no Cayenne table reserves nothing, segment cache included"
         );
@@ -2094,14 +2105,76 @@ mod test {
     fn assert_cayenne_reservation(app: &Arc<app::App>, write_path: u64) {
         let scan_caches = scan_cache_budget_bytes(crate::resource_monitor::get_total_memory());
         let cache_before = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
-        let estimate = estimate_cayenne_reservation_bytes(Some(app), &HashMap::new());
+        let total = crate::resource_monitor::get_total_memory();
+        let (estimate, budget) =
+            estimate_cayenne_reservation_bytes(Some(app), &HashMap::new(), None, false);
+        let (explicit, disabled) =
+            estimate_cayenne_reservation_bytes(Some(app), &HashMap::new(), Some(total), false);
+        assert_eq!(disabled, 0);
         let cache_after = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
-        let expected = write_path + scan_caches;
+        let fixed = write_path + scan_caches;
+        assert!(explicit == fixed + cache_before || explicit == fixed + cache_after);
+        let expected = fixed + budget + budget.div_ceil(16);
+        let target = (total / 3).min(24 << 30);
+        if total > 16 << 30 && fixed + cache_after + target + target.div_ceil(16) < total * 40 / 100
+        {
+            assert_eq!(budget, target);
+        }
         assert!(
             estimate == expected + cache_before || estimate == expected + cache_after,
             "expected {write_path} bytes of write-path state, {scan_caches} of scan caches \
              and the segment cache ({cache_before} or {cache_after} bytes), got {estimate}"
         );
+    }
+
+    #[test]
+    fn decoded_cache_respects_the_query_floor_and_explicit_headroom() {
+        use crate::datafusion::builder::{decoded_cache_budget, effective_query_memory_limit};
+
+        const GIB: u64 = 1 << 30;
+        for gib in [0, 4, 8, 16] {
+            assert_eq!(decoded_cache_budget(gib * GIB, None, false, 0), (0, 0));
+        }
+        let total = 48 * GIB;
+        // One append sink with default segment and scan caches, two 64 MiB
+        // admission buffers and an 8 MiB inline memtable.
+        let existing = total / 64 + scan_cache_budget_bytes(total) + (136 << 20);
+        assert_eq!(
+            decoded_cache_budget(total, None, false, existing),
+            (16 * GIB, 17 * GIB)
+        );
+        for cdc in [false, true] {
+            assert_eq!(decoded_cache_budget(256 * GIB, None, cdc, 0).0, 24 * GIB);
+            assert_eq!(decoded_cache_budget(total, Some(37 * GIB), cdc, 0), (0, 0));
+            assert_eq!(
+                decoded_cache_budget(total, Some(33 * GIB), cdc, 2 * GIB).0,
+                16 * GIB / 17
+            );
+            assert_eq!(decoded_cache_budget(total, None, cdc, total), (0, 0));
+            let room = if cdc {
+                total * 70 / 100 + total / 10
+            } else {
+                total * 90 / 100
+            } - total / 2;
+            assert_eq!(decoded_cache_budget(total, None, cdc, room - 18), (16, 17));
+            assert_eq!(decoded_cache_budget(total, None, cdc, room - 17), (15, 16));
+            let (payload, charged) = decoded_cache_budget(total, None, cdc, existing);
+            assert_eq!(charged, payload + payload.div_ceil(16));
+            assert!(charged + existing < room);
+            if cdc {
+                assert!(payload < 16 * GIB);
+                assert!(charged + existing >= room - 2);
+            }
+
+            let host = crate::resource_monitor::get_total_memory();
+            let (_, cache) = decoded_cache_budget(host, None, cdc, host / 10);
+            let base = effective_query_memory_limit(None, cdc, host / 10);
+            assert_eq!(
+                effective_query_memory_limit(None, cdc, host / 10 + cache),
+                base - cache
+            );
+            assert_eq!(effective_query_memory_limit(Some(total), cdc, cache), total);
+        }
     }
 
     /// Small hosts hold 192 MiB of scan caches, 64 MiB of it per-file aggregate
@@ -2128,7 +2201,7 @@ mod test {
             "a `from: cayenne` catalog must be recognized"
         );
         assert!(
-            estimate_cayenne_reservation_bytes(Some(&app), &HashMap::new()) > 0
+            estimate_cayenne_reservation_bytes(Some(&app), &HashMap::new(), None, false).0 > 0
                 || vortex_datafusion::process_segment_cache_capacity_bytes().is_none(),
             "a catalog-only pod reserves the shared cache when one is installed"
         );
@@ -2935,8 +3008,8 @@ mod test {
             // The catalog's own accelerator params reach the budget, so a per-table
             // cap the catalog sets is the cap the reservation is sized against.
             assert_eq!(
-                estimate_cayenne_reservation_bytes(Some(&catalog), &HashMap::new()),
-                estimate_cayenne_reservation_bytes(Some(&dataset), &HashMap::new()),
+                estimate_cayenne_reservation_bytes(Some(&catalog), &HashMap::new(), None, false).0,
+                estimate_cayenne_reservation_bytes(Some(&dataset), &HashMap::new(), None, false).0,
                 "{mode:?}"
             );
         }
@@ -2956,7 +3029,7 @@ mod test {
             "mode: memory never writes a Vortex file for compaction to consolidate"
         );
         assert!(
-            estimate_cayenne_reservation_bytes(Some(&memory), &HashMap::new()) > 0,
+            estimate_cayenne_reservation_bytes(Some(&memory), &HashMap::new(), None, false).0 > 0,
             "a catalog-only pod holds off-pool Cayenne caches, so the query pool must be reduced for them"
         );
 
@@ -2973,7 +3046,7 @@ mod test {
         let plain = catalog_test_app(test_catalog(None));
         assert!(!cayenne_workload(Some(&plain)).is_configured());
         assert_eq!(
-            estimate_cayenne_reservation_bytes(Some(&plain), &HashMap::new()),
+            estimate_cayenne_reservation_bytes(Some(&plain), &HashMap::new(), None, false).0,
             0
         );
     }

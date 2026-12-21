@@ -3677,6 +3677,7 @@ dependencies = [
  "key-index",
  "libc",
  "loom",
+ "memchr",
  "object-store-cache",
  "object_store 0.13.2",
  "object_store_occ",

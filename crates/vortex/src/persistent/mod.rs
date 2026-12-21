@@ -5,6 +5,7 @@
 mod access_plan;
 mod cache;
 mod conjunct_evaluator;
+pub use conjunct_evaluator::{VortexCachedFilter, VortexFilterFactory};
 mod write_observer;
 pub use cache::CachedVortexMetadata;
 pub use cache::synthetic_object_meta;

@@ -647,6 +647,8 @@ pub struct EngineConfig<'a> {
     /// Bytes the engine's process-wide scan caches may hold together. The
     /// runtime counts them in the memory it reserves for the engine.
     pub scan_cache_budget_bytes: u64,
+    /// Maximum decoded string payload and offsets across all tables.
+    pub decoded_cache_budget_bytes: u64,
 }
 
 /// A `DataAccelerator` knows how to read, write and create new tables.

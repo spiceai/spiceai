@@ -31724,14 +31724,22 @@ impl CayenneTableProvider {
                 super::delta_encoding::WritePolicy::MAINTENANCE,
             )
         };
+        let decoded = self.context.predicate_cache().decoded_subset_write(
+            self.context.target_file_size_bytes(),
+            candidate.tier,
+            candidate.total_bytes,
+        );
         let write_result = self
-            .write_to_snapshot(
+            .write_to_snapshot_with_schema(
                 stream,
                 self.context.target_file_size_bytes(),
                 &new_snapshot_id,
                 target_partitions,
                 estimated_bytes,
                 write_policy,
+                None,
+                decoded.observer(),
+                self.table_schema(),
             )
             .await;
 
@@ -32156,6 +32164,7 @@ impl CayenneTableProvider {
                 return Err(Error::Catalog { source: e });
             }
 
+            decoded.commit();
             if native_manifest.is_some() {
                 self.uncommitted_files.forget(&new_snapshot_id);
             }
@@ -38404,8 +38413,12 @@ impl CayenneTableProvider {
             write_policy
         };
         let target_size_bytes = self.context.target_file_size_bytes();
+        let decoded = self
+            .context
+            .predicate_cache()
+            .decoded_write(target_size_bytes, None);
         let write_result = self
-            .write_to_snapshot(
+            .write_to_snapshot_with_schema(
                 stream,
                 target_size_bytes,
                 &new_snapshot_id,
@@ -38414,6 +38427,9 @@ impl CayenneTableProvider {
                 // no size estimate.
                 None,
                 write_policy,
+                None,
+                decoded.observer(),
+                self.table_schema(),
             )
             .await;
 
@@ -38789,6 +38805,7 @@ impl CayenneTableProvider {
                 }
                 return Err(Error::Catalog { source: e });
             }
+            decoded.commit();
             if native_manifest.is_some() {
                 self.uncommitted_files.forget(&new_snapshot_id);
             }
@@ -41846,8 +41863,12 @@ impl CayenneTableProvider {
         // resolved above, where the shard count they produce is needed to cut the
         // range bounds for the encoders the write will actually create.
         let write_start = std::time::Instant::now();
+        let decoded = self
+            .context
+            .predicate_cache()
+            .decoded_write(target_size_bytes, Some(total_input_bytes));
         let write_result = self
-            .write_to_snapshot_range_partitioned(
+            .write_to_snapshot_with_schema(
                 stream,
                 target_size_bytes,
                 &new_snapshot_id,
@@ -41873,6 +41894,8 @@ impl CayenneTableProvider {
                     run_sort_bytes: None,
                     bounds_estimated: false,
                 }),
+                decoded.observer(),
+                self.table_schema(),
             )
             .await;
 
@@ -41979,6 +42002,7 @@ impl CayenneTableProvider {
             );
             return Ok(false);
         }
+        decoded.commit();
         self.uncommitted_files.forget(&new_snapshot_id);
 
         #[cfg(test)]
@@ -42902,8 +42926,12 @@ impl CayenneTableProvider {
             ))
             .await
         };
+        let decoded = self
+            .context
+            .predicate_cache()
+            .decoded_write(target_size_bytes, Some(total_input_bytes));
         let write_result = self
-            .write_to_snapshot_range_partitioned(
+            .write_to_snapshot_with_schema(
                 stream,
                 target_size_bytes,
                 &new_snapshot_id,
@@ -42911,6 +42939,8 @@ impl CayenneTableProvider {
                 estimated_bytes,
                 bake_policy,
                 range_plan.as_ref().map(OverwriteRangePlan::partitioning),
+                decoded.observer(),
+                self.table_schema(),
             )
             .await;
         let (total_rows, _writer_ops, _stats_acc) = match write_result {
@@ -43004,6 +43034,7 @@ impl CayenneTableProvider {
             );
             return Ok(false);
         }
+        decoded.commit();
         self.uncommitted_files.forget(&new_snapshot_id);
 
         #[cfg(test)]

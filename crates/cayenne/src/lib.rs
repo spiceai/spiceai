@@ -134,6 +134,9 @@ pub mod lookup_index {
 #[doc(hidden)]
 pub mod predicate_cache {
     pub use crate::provider::predicate_cache::PredicateCacheCounters;
+    pub use crate::provider::predicate_cache::decoded_body::{
+        DecodedCacheCounters, decoded_cache_counters, set_decoded_cache_budget,
+    };
 }
 
 /// Per-file aggregate cache accounting, so a check can prove a query answered

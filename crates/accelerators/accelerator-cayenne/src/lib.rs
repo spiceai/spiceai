@@ -5228,6 +5228,7 @@ impl DataAccelerator for CayenneAccelerator {
         let runtime_params = config.runtime_params;
         disk_cache::install(runtime_params, config.state, config.cluster_role);
         cayenne::set_scan_cache_budget(config.scan_cache_budget_bytes);
+        cayenne::predicate_cache::set_decoded_cache_budget(config.decoded_cache_budget_bytes);
         let mut metastore_cfg = cayenne::SqliteMetastoreConfig::default();
         if let Some(v) = parse_usize_runtime_param(runtime_params, CAYENNE_METASTORE_CACHE_MB_PARAM)
         {

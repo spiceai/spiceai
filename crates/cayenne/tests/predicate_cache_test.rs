@@ -1665,3 +1665,116 @@ mod passive {
         Ok(())
     }
 }
+
+/// Query a string column before and after the rewrite. Require the same
+/// rows as the in-memory oracle and an actual decoded hit for each LIKE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decoded_body_rewrite_matches_uncached_substrings() -> TestResult {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use cayenne::predicate_cache::{decoded_cache_counters, set_decoded_cache_budget};
+
+    common::require_process_per_test("it changes the shared decoded cache budget");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("message", DataType::Utf8, true),
+    ]));
+    let mut fixture = Fixture::create(
+        "messages",
+        Arc::clone(&schema),
+        vec![],
+        None,
+        VortexConfig {
+            target_vortex_file_size_mb: 256,
+            write_concurrency: Some(1),
+            segment_cache_mb: 0,
+            ..VortexConfig::default()
+        },
+    )
+    .await?;
+    fixture.table.init_scan_view_cache();
+    // Keep more than 128 MiB of distinct data after encoding.
+    let mut seed = 20_261_221_u64;
+    eprintln!("seed={seed}");
+    for part in 0..2 {
+        let ids: Vec<i64> = (part * 76_000..(part + 1) * 76_000).collect();
+        let messages = StringArray::from_iter(ids.iter().map(|id| {
+            let mut bytes = [0_u8; 1024];
+            for chunk in bytes.chunks_exact_mut(8) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                chunk.copy_from_slice(&seed.to_le_bytes());
+            }
+            match id % 4096 {
+                0 => None,
+                1 => Some(String::new()),
+                2 => Some("a-Échec-b".to_string()),
+                3 => Some("a-Other-b".to_string()),
+                _ => Some(STANDARD.encode(bytes)),
+            }
+        }));
+        fixture
+            .insert(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(ids)), Arc::new(messages)],
+            )?)
+            .await?;
+    }
+    let queries = [
+        "SELECT id FROM t WHERE message LIKE '%-Échec-%' ORDER BY id",
+        "SELECT id FROM t WHERE message LIKE '%-Other-%' OR message LIKE '%-Échec-%' ORDER BY id",
+        "SELECT id FROM t WHERE message ILIKE '%-other-%' ORDER BY id",
+    ];
+    let mut uncached = Vec::new();
+    for query in queries {
+        uncached.push(fixture.check(query).await?);
+    }
+    assert_eq!(decoded_cache_counters().charged, 0);
+    set_decoded_cache_budget(256 << 20);
+    assert_eq!(decoded_cache_counters().charged, 0);
+    assert!(fixture.table.force_full_compaction().await?);
+    assert!(decoded_cache_counters().fills > 0);
+    for (query, expected) in queries.into_iter().zip(uncached) {
+        let before = decoded_cache_counters().hits;
+        for _ in 0..2 {
+            assert_eq!(fixture.cayenne(query).await?, expected);
+        }
+        let hits = decoded_cache_counters().hits;
+        assert_eq!(
+            hits > before,
+            !query.contains("ILIKE"),
+            "{query}: {before} -> {hits}"
+        );
+    }
+    // Compact to a tiny file. A plan holding the previous snapshot keeps
+    // its strings alive until the scan ends and cleanup runs.
+    let pinned = fixture
+        .table
+        .scan(&fixture.ctx.state(), None, &[], None)
+        .await?;
+    let charged = decoded_cache_counters().charged;
+    assert!(charged > 0);
+    fixture
+        .delete(col("id").gt_eq(lit(128_i64)), "id >= 128")
+        .await?;
+    assert!(fixture.table.force_full_compaction().await?);
+    fixture.table.sweep_retired_files_now().await;
+    assert_eq!(decoded_cache_counters().charged, charged);
+    drop(pinned);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while decoded_cache_counters().charged != 0 {
+            fixture.table.sweep_retired_files_now().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert_eq!(decoded_cache_counters().charged, 0);
+    assert_eq!(
+        decoded_cache_counters().retires,
+        decoded_cache_counters().fills
+    );
+    fixture.check(queries[0]).await?;
+    set_decoded_cache_budget(0);
+    assert_eq!(decoded_cache_counters().charged, 0);
+    Ok(())
+}

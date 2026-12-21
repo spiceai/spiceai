@@ -61,12 +61,22 @@ use crate::persistent::opener::shared_layout_reader;
 use crate::persistent::reader::VortexReaderFactory;
 use crate::persistent::segment_cache::SharedSegmentCache;
 
+type PendingConjunct = (PhysicalExprRef, Option<VortexFilterFactory>, ConjunctCache);
+
 /// A runtime provider registers its cache on this open's copy of the file.
 /// An immutable file can have many concurrent opens with different filters.
 #[derive(Default)]
-pub(super) struct ConjunctCaches(Mutex<Vec<(PhysicalExprRef, ConjunctCache)>>);
+pub(super) struct ConjunctCaches(Mutex<Vec<PendingConjunct>>);
+
+/// Optional evaluator for the missing rows of one split. A miss uses the file.
+pub type VortexCachedFilter = Box<dyn Fn(u64, &Range<u64>, &Mask) -> Option<Mask> + Send + Sync>;
+
+/// Prepare a cached evaluator only after adapting the predicate to the file.
+pub type VortexFilterFactory =
+    Box<dyn Fn(&PhysicalExprRef) -> Option<VortexCachedFilter> + Send + Sync>;
 
 struct ConjunctCache {
+    filter: Option<VortexCachedFilter>,
     known: Option<(Arc<RoaringTreemap>, Arc<RoaringTreemap>)>,
     record: Arc<dyn Fn(u64, u64, RoaringTreemap, RoaringTreemap) + Send + Sync>,
 }
@@ -81,18 +91,23 @@ impl VortexAccessPlan {
     /// TRUE subset. On a hit the latter two sets are empty. All positions
     /// are absolute. Neither a skipped split nor a masked row is reported.
     ///
+    /// The optional filter can evaluate uncovered rows using the file-adapted
+    /// predicate. Returning `None` uses the ordinary file reader.
     /// The conjunct stays in the filter. A scan that cannot match it to the
     /// bound Vortex expression simply evaluates it normally.
     pub fn cache_conjunct(
         file: &PartitionedFile,
         conjunct: &PhysicalExprRef,
         known: Option<(Arc<RoaringTreemap>, Arc<RoaringTreemap>)>,
+        filter: Option<VortexFilterFactory>,
         record: impl Fn(u64, u64, RoaringTreemap, RoaringTreemap) + Send + Sync + 'static,
     ) {
         if let Some(caches) = file.extensions.get::<ConjunctCaches>() {
             caches.0.lock().push((
                 Arc::clone(conjunct),
+                filter,
                 ConjunctCache {
+                    filter: None,
                     known,
                     record: Arc::new(record),
                 },
@@ -113,7 +128,7 @@ impl ConjunctCaches {
     ) -> DFResult<Arc<dyn LayoutReader>> {
         let pending = std::mem::take(&mut *self.0.lock());
         let mut caches = Vec::with_capacity(pending.len());
-        for (conjunct, cache) in pending {
+        for (conjunct, filter, mut cache) in pending {
             if contains_dynamic_filter(&conjunct) {
                 continue;
             }
@@ -125,6 +140,7 @@ impl ConjunctCaches {
                     .map_err(|e| {
                         exec_datafusion_err!("Failed to bind the Vortex filter to the file: {e}")
                     })?;
+                cache.filter = filter.and_then(|prepare| prepare(&adapted));
                 // Point reads optimize the bound predicate recursively.
                 // Ordinary scans may still pass the original expression.
                 let optimized = bound.try_optimize_recursive().ok().flatten();
@@ -252,7 +268,15 @@ impl LayoutReader for CachingReader {
         } else {
             MaskFuture::ready(missing.clone())
         };
-        let evaluated = self.inner.filter_evaluation(range, expr, mask)?;
+        let evaluated = if let Some(result) = cache
+            .filter
+            .as_ref()
+            .and_then(|evaluate| evaluate(self.row_count(), range, &missing))
+        {
+            MaskFuture::ready(result)
+        } else {
+            self.inner.filter_evaluation(range, expr, mask)?
+        };
         let range = range.clone();
         let rows = self.row_count();
         let record = Arc::clone(&cache.record);

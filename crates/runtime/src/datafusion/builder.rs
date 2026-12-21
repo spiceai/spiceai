@@ -687,9 +687,12 @@ impl DataFusionBuilder {
         let query_memory_pool_bytes = effective_memory_limit;
         let mem_tier_budget_bytes = cayenne_cdc_active.then(|| {
             let total_memory = crate::resource_monitor::get_total_memory();
+            // The floating tier ceiling must not reclaim bytes the query
+            // pool yielded to caches beyond the shared headroom.
+            let off_pool = self.cayenne_reservation_bytes.saturating_sub(total_memory / MEM_TIER_HEADROOM_FRACTION);
             let budget = coordinated_mem_tier_budget(
                 total_memory,
-                query_memory_pool_bytes,
+                query_memory_pool_bytes.saturating_add(off_pool),
                 compaction_memory_bytes.unwrap_or(0),
             );
             // The tier floor (available/32) can exceed the coordinated remainder when the
@@ -1423,6 +1426,40 @@ const CAYENNE_QUERY_MEMORY_PERCENT: u64 = 70;
 /// cannot starve queries. Beyond it, the mem-tier install-time check warns and
 /// memory mode leans on the per-table caps + spill/durable backstops.
 const CAYENNE_QUERY_MEMORY_FLOOR_PERCENT: u64 = 50;
+
+/// Payload and allocator-inclusive reservation for decoded strings. Keep a
+/// quarter of memory free beside an operator-selected query limit.
+pub(crate) fn decoded_cache_budget(
+    total: u64,
+    explicit: Option<u64>,
+    cdc: bool,
+    existing: u64,
+) -> (u64, u64) {
+    const GIB: u64 = 1 << 30;
+    if total <= 16 * GIB {
+        return (0, 0);
+    }
+    let room = if let Some(limit) = explicit {
+        total.saturating_sub(limit).saturating_sub(total / 4)
+    } else {
+        let floor = total.saturating_mul(CAYENNE_QUERY_MEMORY_FLOOR_PERCENT) / 100;
+        let base = if cdc {
+            total.saturating_mul(CAYENNE_QUERY_MEMORY_PERCENT) / 100
+                + total / MEM_TIER_HEADROOM_FRACTION
+        } else {
+            total.saturating_mul(DEFAULT_QUERY_MEMORY_PERCENT) / 100
+        };
+        // Do not trigger the floor warning for an automatically sized cache.
+        base.saturating_sub(floor).saturating_sub(1)
+    }
+    .saturating_sub(existing);
+    // Charge string data, offsets and slab capacity to the cache. Allow an
+    // extra 1/16 for allocator overhead. The payload fits in 16/17 of the
+    // remaining room, rounded down so the reservation never crosses the floor.
+    let payload_room = room - room.div_ceil(17);
+    let budget = (total / 3).min(24 * GIB).min(payload_room);
+    (budget, budget + budget.div_ceil(16))
+}
 
 pub(crate) fn effective_query_memory_limit(
     memory_limit: Option<u64>,
