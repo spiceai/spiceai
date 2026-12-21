@@ -620,6 +620,7 @@ pub struct CayenneAccelerator {
     /// sibling when another instance already owned it).
     isolated_dirs: parking_lot::Mutex<HashMap<String, String>>,
     footer_cache_mb: Option<usize>,
+    spill_compression: datafusion::config::SpillCompression,
     /// The cluster membership of this process. A scheduler or executor keeps the
     /// SQLite metastore under `cayenne_vnext` (see [`Self::metastore_type_for`]).
     cluster_role: Option<runtime_component::ClusterRole>,
@@ -2283,6 +2284,7 @@ impl CayenneAccelerator {
     #[must_use]
     pub fn from_runtime_config(config: &data_accelerator_api::CayenneRuntimeConfig) -> Self {
         let mut accelerator = Self::with_footer_cache_mb(config.footer_cache_mb);
+        accelerator.spill_compression = config.spill_compression;
         accelerator.cluster_role.clone_from(&config.cluster_role);
         accelerator
     }
@@ -2307,6 +2309,7 @@ impl CayenneAccelerator {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             isolated_dirs: parking_lot::Mutex::new(HashMap::new()),
             footer_cache_mb,
+            spill_compression: datafusion::config::SpillCompression::default(),
             cluster_role: None,
             compaction_semaphore: cayenne::compaction_budget(),
             inherited_snapshot_dir_pins: parking_lot::Mutex::new(HashMap::new()),
@@ -3890,6 +3893,7 @@ impl CayenneAccelerator {
             &workload,
         )
         .await?;
+        vortex_config.spill_compression = self.spill_compression;
         if layout == PartitionLayout::FileTags
             && let Some(acceleration) = acceleration
         {
@@ -6240,6 +6244,7 @@ impl DataAccelerator for CayenneAccelerator {
                 &workload,
             )
             .await?;
+            vortex_config.spill_compression = self.spill_compression;
             // Partitioned tables are excluded from v1 schema evolution
             // (per-partition catalog tables would evolve lazily as each
             // partition opens, leaving mixed schemas across partitions); keep
@@ -8521,7 +8526,7 @@ mod tests {
         let configured = |mb| {
             CayenneAccelerator::from_runtime_config(&CayenneRuntimeConfig {
                 footer_cache_mb: mb,
-                cluster_role: None,
+                ..CayenneRuntimeConfig::default()
             })
             .footer_cache_mb
         };
@@ -8565,6 +8570,7 @@ mod tests {
         let built =
             (registration.constructor)(&AcceleratorRuntimeConfig::Cayenne(CayenneRuntimeConfig {
                 footer_cache_mb: Some(321),
+                spill_compression: datafusion::config::SpillCompression::Zstd,
                 cluster_role: None,
             }))
             .expect("the Cayenne registration accepts Cayenne configuration");
@@ -8573,6 +8579,10 @@ mod tests {
             .downcast_ref::<CayenneAccelerator>()
             .expect("the Cayenne registration builds a CayenneAccelerator");
 
+        assert_eq!(
+            cayenne.spill_compression,
+            datafusion::config::SpillCompression::Zstd
+        );
         assert_eq!(
             cayenne.footer_cache_mb(),
             Some(321),
@@ -9211,8 +9221,8 @@ mod tests {
 
         let executor =
             CayenneAccelerator::from_runtime_config(&data_accelerator_api::CayenneRuntimeConfig {
-                footer_cache_mb: None,
                 cluster_role: Some(runtime_component::ClusterRole::Executor),
+                ..data_accelerator_api::CayenneRuntimeConfig::default()
             });
         executor
             .validate_init(&source)

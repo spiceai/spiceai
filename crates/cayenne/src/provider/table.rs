@@ -18749,7 +18749,7 @@ impl CayenneTableProvider {
         input_bytes: Option<u64>,
     ) -> Result<Option<util::stream_utils::ReservedSort>> {
         let task_ctx = SessionContext::new_with_config_rt(
-            util::session_state::session_config(),
+            self.context.session_config().clone(),
             super::compaction::compaction_runtime_env()
                 .unwrap_or_else(|| Arc::clone(self.context.runtime_env())),
         )
@@ -40210,9 +40210,12 @@ impl CayenneTableProvider {
         // session's `ColdScanFiles` extension supplies its cold branch no files,
         // so no existing cold file is read: each is carried forward as is.
         let ctx = self.create_compaction_session_context_with_config(
-            util::session_state::session_config().with_extension(Arc::new(
-                super::cold_partition::ColdScanFiles(Arc::new(Vec::new())),
-            )),
+            self.context
+                .session_config()
+                .clone()
+                .with_extension(Arc::new(super::cold_partition::ColdScanFiles(Arc::new(
+                    Vec::new(),
+                )))),
         );
         let (plan, replaced_snapshot_id, read) = self.rewrite_scan_plan(&ctx).await?;
         tracing::debug!(
@@ -43673,7 +43676,7 @@ impl CayenneTableProvider {
     /// `cayenne_upload_concurrency`.
     pub(crate) fn create_session_context(&self) -> SessionContext {
         SessionContext::new_with_config_rt(
-            util::session_state::session_config(),
+            self.context.session_config().clone(),
             Arc::clone(self.context.runtime_env()),
         )
     }
@@ -43720,9 +43723,8 @@ impl CayenneTableProvider {
         })?;
         registry.register_store(&file_url, wrapped);
 
-        let runtime_env = RuntimeEnvBuilder::default()
+        let runtime_env = RuntimeEnvBuilder::from_runtime_env(shared)
             .with_object_store_registry(registry)
-            .with_memory_pool(Arc::clone(&shared.memory_pool))
             .build_arc()
             .map_err(|e| Error::Internal {
                 table: self.table_metadata.table_name.clone(),
@@ -43730,7 +43732,7 @@ impl CayenneTableProvider {
             })?;
 
         Ok(SessionContext::new_with_config_rt(
-            util::session_state::session_config(),
+            self.context.session_config().clone(),
             runtime_env,
         ))
     }
@@ -44402,7 +44404,7 @@ impl CayenneTableProvider {
     /// snapshot rewrite cannot starve concurrent queries. Falls back to the
     /// shared query environment when no dedicated compaction env is set.
     fn create_compaction_session_context(&self) -> SessionContext {
-        self.create_compaction_session_context_with_config(util::session_state::session_config())
+        self.create_compaction_session_context_with_config(self.context.session_config().clone())
     }
 
     /// [`Self::create_compaction_session_context`] with an explicit config —
@@ -83626,6 +83628,51 @@ mod tests {
             session_partitions, cores,
             "the writer session bounds the shards the sink builds"
         );
+    }
+
+    #[tokio::test]
+    async fn cayenne_maintenance_sessions_use_the_runtime_spill_settings() {
+        use datafusion::config::SpillCompression;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let ctx = SessionContext::new();
+        let (mut provider, _temp_dir) = create_cayenne_table_with_config(
+            "spill_settings",
+            schema,
+            VortexConfig::default(),
+            vec![],
+            ctx.runtime_env(),
+        )
+        .await;
+        // The accelerator supplies the running engine's context on every open.
+        provider.context = CayenneContext::new(
+            &VortexConfig {
+                spill_compression: SpillCompression::Zstd,
+                ..provider.table_metadata.vortex_config.clone()
+            },
+            ctx.runtime_env(),
+            "spill_settings",
+        );
+        let writer = provider
+            .compaction_session_context(
+                crate::provider::compaction_writer::CompactionWriterConfig::for_ebs_tier(),
+                256 * 1024 * 1024,
+            )
+            .expect("custom compaction writer");
+        assert!(Arc::ptr_eq(
+            &writer.runtime_env().disk_manager,
+            &ctx.runtime_env().disk_manager
+        ));
+        for session in [
+            provider.create_session_context(),
+            provider.create_compaction_session_context(),
+            writer,
+        ] {
+            assert_eq!(
+                session.state().config().spill_compression(),
+                SpillCompression::Zstd
+            );
+        }
     }
 
     #[tokio::test]
