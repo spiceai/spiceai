@@ -83,7 +83,7 @@ pub enum ReloadRefused {
     Engine,
     /// The acceleration keeps an index, or a search index, over its rows.
     Index,
-    /// The column is in the acceleration's primary key or an index.
+    /// The column is in the acceleration's primary key, an index or its `partition_by`.
     KeyColumn,
     /// `localpod:` datasets load from the acceleration's refreshes into accelerations of
     /// their own, which keep the types they store.
@@ -109,7 +109,7 @@ impl ReloadRefused {
                 "the acceleration keeps an index or a search index over its rows, which a load at the new types would leave behind"
             }
             Self::KeyColumn => {
-                "the column is part of the acceleration's primary key or of an index, whose type a load cannot change"
+                "a column it reads as another type is in the acceleration's primary key, an index or its `partition_by`, which keep the types the acceleration stores"
             }
             Self::Followed => {
                 "`localpod` datasets load from its refreshes into accelerations that keep the types they store"
@@ -204,16 +204,18 @@ pub(crate) fn decide(
     constraint_columns: &[String],
     acceleration: StoredAcceleration,
 ) -> OwnRetyping {
-    let widens = retypes.iter().all(OwnRetype::widens);
-    if widens && acceleration.widens_in_place {
+    // A key, index or partition column keeps the type it stores: the engine neither
+    // widens it in place (a widened key no longer equals the one the source sends for
+    // the same row) nor reloads it at another type.
+    let key_column = retypes
+        .iter()
+        .any(|retype| constraint_columns.contains(&retype.column));
+    if !key_column && acceleration.widens_in_place && retypes.iter().all(OwnRetype::widens) {
         return OwnRetyping::Adopt(retypes);
     }
-    let refused = acceleration.reload_refused.or_else(|| {
-        retypes
-            .iter()
-            .any(|retype| !retype.widens() && constraint_columns.contains(&retype.column))
-            .then_some(ReloadRefused::KeyColumn)
-    });
+    let refused = acceleration
+        .reload_refused
+        .or_else(|| key_column.then_some(ReloadRefused::KeyColumn));
     match refused {
         None => OwnRetyping::Adopt(retypes),
         Some(refused) => OwnRetyping::Pause { retypes, refused },
@@ -356,6 +358,15 @@ mod tests {
         );
     }
 
+    /// A dataset whose key holds a retyped column says the key keeps the stored types.
+    #[test]
+    fn the_paused_warning_of_a_retyped_key_column_names_the_key() {
+        assert_eq!(
+            paused_warning("odbc_seoul", &[v(), ts()], ReloadRefused::KeyColumn),
+            "Failed to refresh dataset 'odbc_seoul', so it serves the rows its acceleration holds and loads no new ones. Cause: this Spice version reads column 'v' (PostgreSQL double precision) as Float64, not as the Float32 the acceleration stores; column 'ts' (PostgreSQL timestamptz) as Timestamp(µs, \"UTC\"), not as the Timestamp(µs) the acceleration stores, and a column it reads as another type is in the acceleration's primary key, an index or its `partition_by`, which keep the types the acceleration stores. To keep serving the rows the acceleration holds, leave it as it is. To load the new types, delete the acceleration's files and restart: the acceleration then holds only the rows the source still has. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change"
+        );
+    }
+
     #[test]
     fn the_restart_warning_names_the_dataset_each_column_and_the_fix() {
         assert_eq!(
@@ -365,7 +376,7 @@ mod tests {
     }
 
     /// Widenings alone are applied in place when the table can; anything else is loaded
-    /// again unless a reload is refused, and a key column refuses one.
+    /// again unless a reload is refused. A key column refuses both.
     #[test]
     fn each_acceleration_adopts_or_pauses_as_it_can() {
         let full = StoredAcceleration {
@@ -410,8 +421,24 @@ mod tests {
                 refused: ReloadRefused::KeyColumn
             }
         );
+        // Widening a key column in place is refused (a widened key no longer equals
+        // the one the source sends for the same row), and so is reloading it.
         assert_eq!(
             decide(vec![v()], &["v".to_string()], full),
+            OwnRetyping::Pause {
+                retypes: vec![v()],
+                refused: ReloadRefused::KeyColumn
+            }
+        );
+        assert_eq!(
+            decide(vec![ts(), v()], &["v".to_string()], full),
+            OwnRetyping::Pause {
+                retypes: vec![ts(), v()],
+                refused: ReloadRefused::KeyColumn
+            }
+        );
+        assert_eq!(
+            decide(vec![v()], &["ts".to_string()], full),
             OwnRetyping::Adopt(vec![v()])
         );
     }
