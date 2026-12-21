@@ -4051,6 +4051,11 @@ pub struct CayenneTableProvider {
     /// can move the dataset's writer in between. Consumed on first fire.
     #[cfg(test)]
     test_staged_round_checked_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after a staged round's commit returned and before
+    /// the round takes the listing fence to make its rows visible, so a test
+    /// can scan in between. Consumed on first fire.
+    #[cfg(test)]
+    test_staged_round_committed_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after the small-file subset rewrite has captured the
     /// files it picked and before its scan opens them, so a test can unlink one of
     /// them in that window. Consumed on first fire.
@@ -17830,6 +17835,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_staged_round_checked_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_staged_round_committed_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_subset_rewrite_pre_scan_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_after_small_file_list_hook: Arc::new(ParkingMutex::new(None)),
@@ -21000,6 +21007,8 @@ impl CayenneTableProvider {
             test_append_target_chosen_hook: Arc::clone(&self.test_append_target_chosen_hook),
             #[cfg(test)]
             test_staged_round_checked_hook: Arc::clone(&self.test_staged_round_checked_hook),
+            #[cfg(test)]
+            test_staged_round_committed_hook: Arc::clone(&self.test_staged_round_committed_hook),
             #[cfg(test)]
             test_subset_rewrite_pre_scan_hook: Arc::clone(&self.test_subset_rewrite_pre_scan_hook),
             #[cfg(test)]
@@ -46609,6 +46618,16 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Fire (and consume) the test-only staged-round hook, if one is
+    /// installed. See [`Self::test_staged_round_committed_hook`].
+    #[cfg(test)]
+    pub(super) async fn run_test_staged_round_committed_hook(&self) {
+        let hook = self.test_staged_round_committed_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
     /// Fire (and consume) the test-only subset-rewrite pre-scan hook, if one is
     /// installed. See [`Self::test_subset_rewrite_pre_scan_hook`].
     #[cfg(test)]
@@ -47510,6 +47529,22 @@ impl CayenneTableProvider {
         let sorted = self.current_sorted_snapshot.load_full();
         self.publish_current_snapshot_files_changed_under_held_fence();
         self.current_sorted_snapshot.store(sorted);
+    }
+
+    /// Withdraw what scans assume of the current snapshot's file set, before a
+    /// write that adds files to it without the listing fence records them: the
+    /// claim that the files form one sorted run, and the maintained aggregates'
+    /// currency. A scan lists the snapshot from the catalog's manifest, which
+    /// holds the added files once their commit is accepted, before the write's
+    /// fenced publish; both name the snapshot or an epoch, not the files, so
+    /// they must be withdrawn by then. The caller holds the write lock, under
+    /// which alone a sorted rewrite sets the claim. A commit that fails leaves
+    /// the claim withdrawn until the next sorted rewrite and the aggregates
+    /// stale until they are rebuilt: plans lose the order or the shortcut,
+    /// never rows.
+    pub(crate) fn withdraw_file_set_claims_before_files_added(&self) {
+        self.current_sorted_snapshot.store(Arc::new(None));
+        self.mark_maintained_aggregates_stale();
     }
 
     /// Publish file additions/removals in the current snapshot without

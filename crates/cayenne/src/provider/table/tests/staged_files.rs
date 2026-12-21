@@ -131,6 +131,37 @@ impl Fixture {
         catalog: NativeCatalogConfig,
         key: Vec<crate::provider::partition_key::PartitionKeyField>,
     ) -> Self {
+        Self::built(name, ctx, config, bucket, catalog, key, Vec::new()).await
+    }
+
+    /// [`Self::with_config`], maintaining the aggregates `aggregates`.
+    async fn with_aggregates(
+        name: &'static str,
+        ctx: &SessionContext,
+        config: VortexConfig,
+        aggregates: Vec<crate::maintained_aggregate::MaintainedAggregateSpec>,
+    ) -> Self {
+        Self::built(
+            name,
+            ctx,
+            config,
+            Arc::new(InMemory::new()),
+            NativeCatalogConfig::default(),
+            Vec::new(),
+            aggregates,
+        )
+        .await
+    }
+
+    async fn built(
+        name: &'static str,
+        ctx: &SessionContext,
+        config: VortexConfig,
+        bucket: Arc<dyn ObjectStore>,
+        catalog: NativeCatalogConfig,
+        key: Vec<crate::provider::partition_key::PartitionKeyField>,
+        aggregates: Vec<crate::maintained_aggregate::MaintainedAggregateSpec>,
+    ) -> Self {
         let catalog = open_catalog_with(&bucket, catalog).await;
         let data_url = format!(
             "s3://bucket/{}/{}/data",
@@ -140,6 +171,7 @@ impl Fixture {
         let provider = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
             .with_object_store(Self::store_config(&bucket, &data_url))
             .with_partition_key(key.clone())
+            .with_maintained_aggregates(aggregates)
             .create(CreateTableOptions {
                 table_name: name.to_string(),
                 schema: schema(),
@@ -6208,5 +6240,223 @@ async fn replaced_while_staging(name: &'static str, replacement: ReplacedWhileSt
         collect_id_value_pairs(&restart_ctx, &restarted, name).await,
         expected,
         "a restart reads the same rows"
+    );
+}
+
+/// The ids `SELECT id ... ORDER BY id` returns from `provider`, in the order
+/// returned, on a cold listing, with files grouped by their statistics, so a
+/// claim that the snapshot is one sorted run lets the plan drop its sort.
+async fn ordered_ids_on_a_cold_listing(provider: &CayenneTableProvider, name: &str) -> Vec<i64> {
+    use arrow::array::Int64Array;
+    let mut config = datafusion::prelude::SessionConfig::new();
+    config
+        .options_mut()
+        .execution
+        .split_file_groups_by_statistics = true;
+    let ctx = SessionContext::new_with_config(config);
+    // Cold as after the last publish invalidated them with no scan since: the
+    // scan builds its view again, listing the snapshot from the catalog's
+    // manifest.
+    provider.notify_scan_input_change();
+    provider.clear_scan_file_statistics_cache();
+    CayenneTableProvider::invalidate_list_files_cache(
+        provider.context.runtime_env(),
+        &CayenneTableProvider::snapshot_dir_url(
+            provider.data_root(),
+            provider.table_id(),
+            &provider.get_current_snapshot_id(),
+        ),
+    );
+    ctx.register_table(name, Arc::new(provider.clone_for_write()))
+        .expect("register the table");
+    let batches = ctx
+        .sql(&format!("SELECT id FROM {name} ORDER BY id"))
+        .await
+        .expect("plan the ordered read")
+        .collect()
+        .await
+        .expect("run the ordered read");
+    batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id is Int64")
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
+/// A round's commit is accepted before it takes the listing fence to make its
+/// rows visible, so a scan that lists the snapshot from the catalog's
+/// manifest in between reads the round's files. The table's files were one
+/// sorted run, and the batch's ids fall between theirs, unsorted: the claim
+/// that the snapshot is one sorted run is gone before the commit, so that
+/// scan sorts and returns its ids in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_between_a_rounds_commit_and_its_publish_keeps_order_by_correct() {
+    const NAME: &str = "staged_sorted_window";
+    let ctx = SessionContext::new();
+    let fixture = Fixture::with_config(
+        NAME,
+        &ctx,
+        VortexConfig {
+            sort_columns: vec!["id".to_string()],
+            sort_columns_origin: crate::metadata::SortColumnsOrigin::Inferred,
+            inline_max_buffer_bytes: 0,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    let provider = &fixture.provider;
+    for ids in [[40, 10], [30, 20]] {
+        let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+        insert_batch(provider, id_value_batch(schema(), &ids, &values)).await;
+    }
+    assert!(
+        provider
+            .force_full_compaction()
+            .await
+            .expect("compact the table"),
+        "precondition: the full compaction committed"
+    );
+    let sorted_snapshot = provider.get_current_snapshot_id();
+    assert_eq!(
+        provider.current_sorted_snapshot.load_full().as_deref(),
+        Some(sorted_snapshot.as_str()),
+        "precondition: the sorted rewrite claims its snapshot is one sorted run"
+    );
+    assert_eq!(
+        ordered_ids_on_a_cold_listing(provider, NAME).await,
+        vec![10, 20, 30, 40],
+        "precondition: the sorted table reads in order"
+    );
+
+    let batch = fixture.stage(&[35, 15, 25]).await;
+    let batch_names = names(&batch);
+    let scanner = provider.clone_for_write();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    *provider.test_staged_round_committed_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let manifest: Vec<String> = scanner
+                .catalog()
+                .get_snapshot_files(scanner.table_id(), &scanner.get_current_snapshot_id())
+                .await
+                .expect("read the manifest")
+                .into_iter()
+                .map(|file| file.file_path)
+                .collect();
+            let listed = batch_names
+                .iter()
+                .all(|name| manifest.iter().any(|path| path.ends_with(name.as_str())));
+            let ids = ordered_ids_on_a_cold_listing(&scanner, NAME).await;
+            let _ = seen_tx.send((listed, ids));
+        })
+    }));
+    // The scan in the hook takes the listing fence, so a round holding it
+    // across its commit never ends.
+    tokio::time::timeout(std::time::Duration::from_secs(60), fixture.commit(batch))
+        .await
+        .expect("the round commits within a minute while a scan reads in its window");
+    let (listed, ids) = tokio::time::timeout(std::time::Duration::from_secs(60), seen_rx)
+        .await
+        .expect("the round reached its publish within a minute")
+        .expect("the hook scanned between the commit and the publish");
+    assert_eq!(
+        (listed, ids),
+        (true, vec![10, 15, 20, 25, 30, 35, 40]),
+        "(the manifest held the batch's files before its publish, and the scan there \
+         returned every committed id in order)"
+    );
+    assert_eq!(
+        ordered_ids_on_a_cold_listing(provider, NAME).await,
+        vec![10, 15, 20, 25, 30, 35, 40],
+        "the ordered read after the publish"
+    );
+}
+
+/// A round's commit is accepted before its publish, and a scan that lists the
+/// snapshot then reads the round's rows. The table maintains `COUNT(*)`, which
+/// a query is answered from only while the registry is current at the scan's
+/// epoch: the round marks it stale before it records anything, so no scan in
+/// that window is answered from a count that lacks the round's rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintained_aggregates_are_stale_between_a_rounds_commit_and_its_publish() {
+    use crate::maintained_aggregate::{
+        MaintainedAggregateExpr, MaintainedAggregateFunction, MaintainedAggregateSpec,
+    };
+    const NAME: &str = "staged_aggregate_window";
+    let ctx = SessionContext::new();
+    let fixture = Fixture::with_aggregates(
+        NAME,
+        &ctx,
+        VortexConfig {
+            inline_max_buffer_bytes: 0,
+            ..VortexConfig::default()
+        },
+        vec![MaintainedAggregateSpec {
+            group_by: Vec::new(),
+            aggregates: vec![MaintainedAggregateExpr {
+                function: MaintainedAggregateFunction::Count,
+                column: None,
+            }],
+            filter: None,
+        }],
+    )
+    .await;
+    let provider = &fixture.provider;
+    insert_batch(
+        provider,
+        id_value_batch(schema(), &[1, 2, 3, 4], &[10, 20, 30, 40]),
+    )
+    .await;
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the write's maintenance");
+    provider
+        .rebuild_maintained_aggregates_from_visible_state()
+        .await
+        .expect("rebuild the maintained aggregates");
+    assert!(
+        !provider.maintained_aggregates.is_stale(),
+        "precondition: the maintained count is current before the round"
+    );
+
+    let batch = fixture.stage(&[5, 6, 7]).await;
+    let batch_names = names(&batch);
+    let scanner = provider.clone_for_write();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    *provider.test_staged_round_committed_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let manifest: Vec<String> = scanner
+                .catalog()
+                .get_snapshot_files(scanner.table_id(), &scanner.get_current_snapshot_id())
+                .await
+                .expect("read the manifest")
+                .into_iter()
+                .map(|file| file.file_path)
+                .collect();
+            let listed = batch_names
+                .iter()
+                .all(|name| manifest.iter().any(|path| path.ends_with(name.as_str())));
+            let _ = seen_tx.send((listed, scanner.maintained_aggregates.is_stale()));
+        })
+    }));
+    tokio::time::timeout(std::time::Duration::from_secs(60), fixture.commit(batch))
+        .await
+        .expect("the round commits within a minute");
+    let seen = tokio::time::timeout(std::time::Duration::from_secs(60), seen_rx)
+        .await
+        .expect("the round reached its publish within a minute")
+        .expect("the hook ran between the commit and the publish");
+    assert_eq!(
+        seen,
+        (true, true),
+        "(the manifest held the batch's files before its publish, and the maintained \
+         count was stale there)"
     );
 }

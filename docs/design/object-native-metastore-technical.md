@@ -1332,6 +1332,21 @@ write, the object-native placement did not show the file. The same test counted
   across generations) and `staged-stamps-takeover-keeps-buffer-2-exhaust`
   (a takeover keeping the changes buffered before it), each of which names a
   deleted file.
+- **A keyless commit round holds the listing fence only to publish.** The
+  round holds the write lock and the visibility lock throughout. On a keyless
+  table every change to the current snapshot or its files takes one of them,
+  so nothing else changes them during the round. The round records and
+  commits without the fence, so scans do not wait on its storage requests.
+  Once the head accepts the record, the catalog's manifest names the round's
+  files, so a scan that lists the snapshot then (a cold listing) reads those
+  committed rows before the round's in-memory publish. Every fact a scan
+  derives from the file set must therefore change before the record is
+  buffered, because any commit of the log may carry a buffered change. Two
+  such facts name the snapshot or an epoch rather than the files: the claim
+  that the snapshot is one sorted run, and the maintained aggregates'
+  currency. The round withdraws both before it records anything. A failed
+  commit costs only the claim, until the next sorted rewrite, and an
+  aggregate rebuild.
 - **Recovery has nothing to finish.** After a crash, a keyed write is either in
   a committed record or not at all. Files it uploaded with no record are
   orphans. At open, an inactive tombstone stays inactive, because no record
