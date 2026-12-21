@@ -1086,10 +1086,10 @@ async fn run_step(
         Action::SourceQuery {
             source,
             sql,
-            rows,
+            expect,
             timing,
         } => {
-            let shown = source_query(instance, sources, source, sql, rows, timing).await?;
+            let shown = source_query(instance, sources, source, sql, expect, timing).await?;
             return Ok(format!(
                 " ({:.1}s) {shown}",
                 started.elapsed().as_secs_f64()

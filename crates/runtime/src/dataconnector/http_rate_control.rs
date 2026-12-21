@@ -161,8 +161,8 @@ mod tests {
             "",
             Duration::from_millis(20),
         ));
-        registry.start_persistence_task();
-        registry.start_persistence_task();
+        registry.start_persistence_task(None);
+        registry.start_persistence_task(None);
 
         let dataset = test_dataset().await;
         let config = persisted_test_config();

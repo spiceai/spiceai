@@ -31,6 +31,7 @@ use cayenne::metastore::object_native::{
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::TableProvider;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
 use object_store::memory::InMemory;
@@ -329,6 +330,17 @@ impl Instance {
         self.ctx
             .sql(&format!(
                 "INSERT INTO {TABLE} SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"
+            ))
+            .await?
+            .collect()
+            .await
+            .map(|_| ())
+    }
+
+    async fn overwrite(&self, first: i64, last: i64) -> datafusion::error::Result<()> {
+        self.ctx
+            .sql(&format!(
+                "INSERT OVERWRITE {TABLE} SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"
             ))
             .await?
             .collect()
@@ -2223,10 +2235,53 @@ const INDEX_WRITER_DIRECTORY: &str = "CAYENNE_TEST_REPLICA_INDEX_WRITER_DIRECTOR
 const INDEX_TEST_LEASE: Duration = Duration::from_secs(120);
 // Four merged Int64 runs exceed the 64 KiB header probe.
 const INDEX_MERGE_FILE_ROWS: i64 = 2_000;
+// One row above DEFER_FINISH_ROWS, where appends that cannot register runs
+// in their commit defer sorting.
+const LARGE_APPEND_ROWS: i64 = (1 << 20) + 1;
 // A unique Int64 key uses 12 bytes per row, so this run exceeds 32 MiB.
 const RANGED_RUN_ROWS: i64 = 3_000_000;
 
+/// How long the test waits for the writer process to reach a step while that
+/// process is still running. Every wait inside the writer is bounded, so this
+/// ceiling only ends a writer that hangs.
+const WRITER_STEP_TIMEOUT: Duration = Duration::from_secs(120);
+
 struct IndexTestWriter(Child);
+
+impl IndexTestWriter {
+    /// Waits for the writer process to signal `step`.
+    ///
+    /// A step can take the writer a long time: the large-run check writes and
+    /// indexes millions of rows first, and on a loaded machine that alone
+    /// outlasts a short fixed budget. So this keeps waiting while the writer
+    /// runs, and fails at once, with its exit status, if it exits without
+    /// signaling.
+    async fn wait_for_step(&mut self, directory: &FsPath, step: &str) {
+        let path = directory.join(step);
+        crate::common::lookup_index::poll_until(
+            WRITER_STEP_TIMEOUT,
+            Duration::from_millis(50),
+            async || {
+                // Read the exit status before the signal: a writer that signals
+                // and then exits is seen with its signal, never as a failure.
+                let exited = self.0.try_wait().expect("check the writer process");
+                if tokio::fs::try_exists(&path)
+                    .await
+                    .expect("check the writer's signal")
+                {
+                    return Ok(());
+                }
+                assert!(
+                    exited.is_none(),
+                    "the writer process exited ({exited:?}) without signaling {step}"
+                );
+                Err(())
+            },
+            |()| format!("the writer process is still running but never signaled {step}"),
+        )
+        .await;
+    }
+}
 
 impl Drop for IndexTestWriter {
     fn drop(&mut self) {
@@ -2273,22 +2328,30 @@ fn index_test_builder(instance: &Instance, data_url: &str) -> CayenneTableProvid
         .with_secondary_indexes(vec![vec!["OrderId".to_string()]])
 }
 
-async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
-    use crate::common::lookup_index::poll_until;
+async fn create_indexed_writer(a: &Instance) -> Arc<CayenneTableProvider> {
+    create_indexed_writer_with_key(a, false).await
+}
 
-    let compact = matches!(check, ReplicaIndexCheck::Compaction);
-    let objects = index_test_store(directory);
-    let a = Instance::start(&objects, "a", check.lease()).await;
+async fn create_indexed_writer_with_key(a: &Instance, keyed: bool) -> Arc<CayenneTableProvider> {
+    use datafusion_table_providers::util::{
+        column_reference::ColumnReference, on_conflict::OnConflict,
+    };
+
+    let key = if keyed {
+        vec!["OrderId".to_string()]
+    } else {
+        Vec::new()
+    };
     let writer = Arc::new(
-        index_test_builder(&a, &a.data_url)
+        index_test_builder(a, &a.data_url)
             .create(CreateTableOptions {
                 table_name: TABLE.to_string(),
                 schema: Arc::new(Schema::new(vec![
                     Field::new("OrderId", DataType::Int64, false),
                     Field::new("v", DataType::Int64, false),
                 ])),
-                primary_key: Vec::new(),
-                on_conflict: None,
+                on_conflict: keyed.then(|| OnConflict::Upsert(ColumnReference::new(key.clone()))),
+                primary_key: key,
                 base_path: a.data_url.clone(),
                 partition_column: None,
                 vortex_config: VortexConfig {
@@ -2303,11 +2366,80 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
     a.ctx
         .register_table(TABLE, Arc::clone(&writer) as Arc<dyn TableProvider>)
         .expect("register A's table");
+    writer
+}
+
+fn assert_lookup_runs_share_data_record(
+    records: &[object_store_occ::headlog::RecordWithCommit],
+    table_id: &str,
+    expected_rows: i64,
+) {
+    use cayenne_metastore_actions::{Kind, Record};
+    use object_store_occ::headlog::Group;
+    use prost::Message;
+
+    let mut data_and_index_rows = Vec::new();
+    let mut standalone_runs = 0;
+    let payloads = records.iter().flat_map(|entry| {
+        Group::decode(entry.record.payload.clone())
+            .expect("decode the durable group")
+            .payloads
+    });
+    for payload in payloads {
+        let record = Record::decode(payload).expect("decode the dataset record");
+        let mut adds_data = false;
+        let mut index_rows = 0;
+        for action in record.actions {
+            match action.kind {
+                Some(Kind::AddFiles(files))
+                    if files.table_id == table_id && !files.files.is_empty() =>
+                {
+                    adds_data = true;
+                }
+                Some(Kind::AddFilesFrom(files)) if files.table_id == table_id => {
+                    adds_data = true;
+                }
+                Some(Kind::AddIndexRun(run)) if run.table_id == table_id => {
+                    index_rows += i64::try_from(run.rows).expect("test row count fits i64");
+                }
+                _ => {}
+            }
+        }
+        if adds_data {
+            data_and_index_rows.push(index_rows);
+        } else if index_rows != 0 {
+            standalone_runs += 1;
+        }
+    }
+    assert_eq!(
+        (data_and_index_rows, standalone_runs),
+        (vec![expected_rows], 0),
+        "one durable record adds the data files and all their lookup rows"
+    );
+}
+
+async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
+    use crate::common::lookup_index::poll_until;
+
+    let compact = matches!(check, ReplicaIndexCheck::Compaction);
+    let objects = index_test_store(directory);
+    let a = Instance::start(&objects, "a", check.lease()).await;
+    // Only a load into an empty keyed table takes the first-load path.
+    let keyed = matches!(check, ReplicaIndexCheck::FirstLoad);
+    let writer = create_indexed_writer_with_key(&a, keyed).await;
     let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
     assert!(a.writes_dataset());
     assert_eq!(registered_runs(&a, &table_id).await, Vec::<String>::new());
     if check.starts_with_saved_run() {
-        a.insert(1, 100).await.expect("write the initial file");
+        let last = if matches!(
+            check,
+            ReplicaIndexCheck::UploadFailure | ReplicaIndexCheck::FullRefresh
+        ) {
+            50
+        } else {
+            100
+        };
+        a.insert(1, last).await.expect("write the initial file");
         wait_for_runs(&a, &objects, &table_id, "persist initial run", |r, _| {
             r.len() == 1
         })
@@ -2403,6 +2535,65 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
         return;
     }
 
+    if matches!(
+        check,
+        ReplicaIndexCheck::Reuse
+            | ReplicaIndexCheck::FirstLoad
+            | ReplicaIndexCheck::FullRefresh
+            | ReplicaIndexCheck::LargeAppend
+            | ReplicaIndexCheck::UploadFailure
+    ) {
+        // The snapshot hold owns the same lock as background persistence.
+        let hold = writer.persist_lookup_index_for_snapshot().await;
+        assert!(
+            hold.is_held(),
+            "the snapshot hold acquired the persistence lock"
+        );
+        let log = a.native.dataset_log(TABLE).expect("dataset log");
+        let (mut log, _) = object_store_occ::headlog::Reader::open(Arc::clone(&objects), log)
+            .await
+            .expect("read the head before the write");
+        let last = if matches!(check, ReplicaIndexCheck::LargeAppend) {
+            LARGE_APPEND_ROWS
+        } else {
+            100
+        };
+        let first = if matches!(check, ReplicaIndexCheck::UploadFailure) {
+            a.requests.fail_while(Op::Put, is_lookup_run);
+            51
+        } else {
+            1
+        };
+        let result = if matches!(check, ReplicaIndexCheck::FullRefresh) {
+            a.overwrite(first, last).await
+        } else {
+            a.insert(first, last).await
+        };
+        if matches!(check, ReplicaIndexCheck::UploadFailure) {
+            eprintln!("append with a refused lookup-run upload: {result:?}");
+            assert!(
+                result
+                    .expect_err("a refused lookup-run upload fails the append")
+                    .to_string()
+                    .contains("put failed before I/O")
+            );
+            assert_replica_rows(&a, 50).await;
+        } else {
+            result.expect("commit the write while background sync is held");
+            let object_store_occ::headlog::Poll::Records(records) = log
+                .poll()
+                .await
+                .expect("read the durable records after the write")
+            else {
+                panic!("the write did not advance the dataset log");
+            };
+            assert_lookup_runs_share_data_record(&records, &table_id, last - first + 1);
+        }
+        signal_index_test_step(directory, "runs-registered").await;
+        wait_for_index_test_step(directory, "replica-checked").await;
+        return;
+    }
+
     let missing_at_open = if matches!(check, ReplicaIndexCheck::ConcurrentBuild) {
         registered_runs(&a, &table_id).await.into_iter().next()
     } else {
@@ -2487,6 +2678,7 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
     }
     if compact {
         wait_for_index_test_step(directory, "replica-followed-inserts").await;
+        let hold = writer.persist_lookup_index_for_snapshot().await;
         poll_until(
             Duration::from_secs(20),
             Duration::from_millis(100),
@@ -2501,11 +2693,14 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
             |()| "A never committed a full compaction".to_string(),
         )
         .await;
+        signal_index_test_step(directory, "compaction-committed").await;
+        wait_for_index_test_step(directory, "replica-probed-compaction").await;
+        drop(hold);
         let (after, _) = wait_for_runs(
             &a,
             &objects,
             &table_id,
-            "A saves the compacted run",
+            "retire the replaced runs",
             |r, f| {
                 r.len() == 1
                     && !before.contains(&r[0])
@@ -2514,7 +2709,8 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
         )
         .await;
         eprintln!("A's registered run after compaction: {after:?}");
-        signal_index_test_step(directory, "compact-run-registered").await;
+        wait_for_index_test_step(directory, "replica-checked").await;
+        return;
     }
     if matches!(check, ReplicaIndexCheck::Corrupt) {
         for version in 1..=3 {
@@ -2536,6 +2732,10 @@ async fn write_saved_indexes(directory: &FsPath, check: ReplicaIndexCheck) {
 #[derive(Clone, Copy)]
 enum ReplicaIndexCheck {
     Reuse,
+    FirstLoad,
+    FullRefresh,
+    LargeAppend,
+    UploadFailure,
     NoWrites,
     Compaction,
     Loading,
@@ -2564,6 +2764,8 @@ impl ReplicaIndexCheck {
                 | Self::PanickedLoad
                 | Self::ConcurrentBuild
                 | Self::ScratchRefused
+                | Self::UploadFailure
+                | Self::FullRefresh
         ) || self.fails_fetch()
     }
 
@@ -2583,6 +2785,7 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
     use crate::common::lookup_index::poll_until;
 
     const POOL_BYTES: usize = 64 * 1024 * 1024;
+    let started = Instant::now();
     let compact = matches!(check, ReplicaIndexCheck::Compaction);
     if let Some(directory) = std::env::var_os(INDEX_WRITER_DIRECTORY) {
         write_saved_indexes(&PathBuf::from(directory), check).await;
@@ -2603,7 +2806,7 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
             .spawn()
             .expect("start the writer process"),
     );
-    wait_for_index_test_step(path, "table-created").await;
+    writer.wait_for_step(path, "table-created").await;
 
     let objects = index_test_store(path);
     let initial_runs = if check.starts_with_saved_run() {
@@ -2641,7 +2844,15 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
     assert!(!b.writes_dataset());
     assert_eq!(b.named_writer().as_deref(), Some("a"));
     if check.starts_with_saved_run() {
-        assert_eq!(b.count_and_sum().await, expected(1..=100));
+        let last = if matches!(
+            check,
+            ReplicaIndexCheck::UploadFailure | ReplicaIndexCheck::FullRefresh
+        ) {
+            50
+        } else {
+            100
+        };
+        assert_eq!(b.count_and_sum().await, expected(1..=last));
         replica.set_replica_view_lag(Duration::from_millis(1));
     } else {
         assert_eq!(b.count_and_sum().await, (0, 0));
@@ -2655,7 +2866,11 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
         // Keep automatic refresh from following a head before the writer drains maintenance.
         b.requests
             .gate_polls(move |path| path == &head || is_lookup_run(path));
-    } else if check.starts_with_saved_run()
+    } else if (check.starts_with_saved_run()
+        && !matches!(
+            check,
+            ReplicaIndexCheck::UploadFailure | ReplicaIndexCheck::FullRefresh
+        ))
         || matches!(
             check,
             ReplicaIndexCheck::RefusedRun | ReplicaIndexCheck::Missing | ReplicaIndexCheck::Corrupt
@@ -2664,17 +2879,29 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
         b.requests.gate_reads(is_lookup_run);
     }
     signal_index_test_step(path, "replica-open").await;
-    wait_for_index_test_step(path, "runs-registered").await;
+    writer.wait_for_step(path, "runs-registered").await;
 
     let last = if compact { 200 } else { 100 };
     if matches!(
         check,
-        ReplicaIndexCheck::Reuse | ReplicaIndexCheck::NoWrites | ReplicaIndexCheck::Compaction
+        ReplicaIndexCheck::NoWrites | ReplicaIndexCheck::Compaction
     ) {
         assert_eq!(b.count_and_sum().await, expected(1..=last));
     }
     match check {
-        ReplicaIndexCheck::Reuse => assert_replica_reuses_saved_index(&b, &replica, 37).await,
+        ReplicaIndexCheck::Reuse => assert_replica_uses_committed_run(&b, &replica, 37).await,
+        ReplicaIndexCheck::FirstLoad | ReplicaIndexCheck::FullRefresh => {
+            assert_replica_uses_committed_run(&b, &replica, 37).await;
+            assert_eq!(b.count_and_sum().await, expected(1..=100));
+        }
+        ReplicaIndexCheck::LargeAppend => {
+            assert_replica_uses_committed_run(&b, &replica, LARGE_APPEND_ROWS).await;
+            assert_eq!(b.count_and_sum().await, expected(1..=LARGE_APPEND_ROWS));
+        }
+        ReplicaIndexCheck::UploadFailure => {
+            replica.set_replica_view_lag(Duration::ZERO);
+            assert_replica_rows(&b, 50).await;
+        }
         ReplicaIndexCheck::NoWrites => {
             assert_replica_index_writes(&b, &replica).await;
             let stored = stored_run_files(&objects).await;
@@ -2703,10 +2930,11 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
         ReplicaIndexCheck::Compaction => {
             let original_snapshot = replica.current_snapshot_id();
             signal_index_test_step(path, "replica-followed-inserts").await;
-            wait_for_index_test_step(path, "compact-run-registered").await;
+            writer.wait_for_step(path, "compaction-committed").await;
+            assert_replica_uses_committed_run(&b, &replica, 137).await;
             assert_eq!(b.count_and_sum().await, expected(1..=last));
             assert_ne!(replica.current_snapshot_id(), original_snapshot);
-            assert_replica_reuses_saved_index(&b, &replica, 137).await;
+            signal_index_test_step(path, "replica-probed-compaction").await;
         }
         ReplicaIndexCheck::Loading => {
             let before = replica
@@ -2815,7 +3043,7 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                     .await
                     .expect("the strict query's head was read and the run is in flight");
                 signal_index_test_step(path, "query-waiting").await;
-                wait_for_index_test_step(path, "head-moved").await;
+                writer.wait_for_step(path, "head-moved").await;
                 b.requests
                     .gate_reads(move |path| is_lookup_run(path) && path.as_ref() != loading_run);
             };
@@ -3025,14 +3253,14 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 ).await;
             }
             assert_replica_rows(&b, 200).await;
-            assert_eq!(replica.replica_lag(), Some(Duration::ZERO));
+            assert_replica_lag_settled(&replica, started).await;
             let coverage = replica
                 .verify_lookup_index_against_read_back()
                 .await
                 .expect("verify the successful run was kept");
             assert_eq!((coverage.files, coverage.uncovered_files), (2, 1));
             eprintln!(
-                "Replica adopted revision {expected_revision} with rows 1..=200, two indexed files, one uncovered file and zero lag"
+                "Replica adopted revision {expected_revision} with rows 1..=200, two indexed files, one uncovered file and no version waiting"
             );
             assert_replica_index_writes(&b, &replica).await;
         }
@@ -3122,7 +3350,7 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 .await
                 .expect("verify coverage after admission refusal");
             assert_eq!((coverage.files, coverage.uncovered_files), (0, 1));
-            assert_eq!(replica.replica_lag(), Some(Duration::ZERO));
+            assert_replica_lag_settled(&replica, started).await;
             eprintln!(
                 "Replica adopted rows 1..=100 with one uncovered file and {full_gets} full run GETs after memory refusal"
             );
@@ -3192,7 +3420,9 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 replica.set_replica_view_lag(Duration::ZERO);
                 for version in 1..=3 {
                     signal_index_test_step(path, &format!("corrupt-checked-{}", version - 1)).await;
-                    wait_for_index_test_step(path, &format!("new-version-{version}")).await;
+                    writer
+                        .wait_for_step(path, &format!("new-version-{version}"))
+                        .await;
                     assert_replica_rows(&b, 100 + version).await;
                     assert_eq!(
                         full_gets(),
@@ -3315,7 +3545,7 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
             let before = registered_runs(&b, &table_id).await;
             assert_eq!(before.len(), 8);
             signal_index_test_step(path, "replica-followed-inserts").await;
-            wait_for_index_test_step(path, "merge-registered").await;
+            writer.wait_for_step(path, "merge-registered").await;
             assert_eq!(
                 b.count_and_sum().await,
                 expected(1..=9 * INDEX_MERGE_FILE_ROWS + 1)
@@ -3389,14 +3619,14 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
             );
             assert_replica_index_writes(&b, &replica).await;
             signal_index_test_step(path, "replica-ready-for-takeover").await;
-            wait_for_index_test_step(path, "merge-unlisted").await;
+            writer.wait_for_step(path, "merge-unlisted").await;
             replica.set_replica_view_lag(Duration::ZERO);
             let before = replica
                 .follow_committed_revision()
                 .await
                 .expect("follow without the registration");
             signal_index_test_step(path, "replica-followed-unlisted").await;
-            wait_for_index_test_step(path, "merge-relisted").await;
+            writer.wait_for_step(path, "merge-relisted").await;
             let after = replica
                 .follow_committed_revision()
                 .await
@@ -3518,6 +3748,26 @@ async fn assert_replica_point_lookup(replica: &Instance, id: i64) {
     );
 }
 
+/// A replica that serves every version it has read reports the commit-to-serve
+/// delay of the last one, which stays fixed. One with a version still waiting
+/// reports that version's age, which grows.
+///
+/// `before_commits` was read before the writer made any commit, so it bounds
+/// the delay from outside the code under test.
+async fn assert_replica_lag_settled(replica: &CayenneTableProvider, before_commits: Instant) {
+    let settled = replica.replica_lag().expect("replica lag");
+    assert!(
+        settled > Duration::ZERO && settled <= before_commits.elapsed(),
+        "commit-to-serve delay {settled:?} is not within the time since the test started"
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(
+        replica.replica_lag(),
+        Some(settled),
+        "the replica's lag still grows, so a version is still waiting"
+    );
+}
+
 async fn assert_replica_rows(replica: &Instance, last: i64) {
     let sql = format!("SELECT \"OrderId\", v FROM {TABLE} ORDER BY \"OrderId\"");
     let expected: Vec<_> = (1..=last).map(|id| (Some(id), Some(id * 10))).collect();
@@ -3546,6 +3796,35 @@ async fn replica_lookup_rows(replica: &Instance, sql: &str) -> Vec<(Option<i64>,
             column(0).iter().zip(column(1).iter())
         })
         .collect()
+}
+
+async fn assert_replica_uses_committed_run(
+    replica: &Instance,
+    table: &Arc<CayenneTableProvider>,
+    id: i64,
+) {
+    use crate::common::lookup_index::counters;
+
+    table.set_replica_view_lag(Duration::ZERO);
+    let before = counters(table);
+    assert_replica_point_lookup(replica, id).await;
+    let after = counters(table);
+    eprintln!(
+        "B returned ({id}, {}) with lookup counters {after:?}",
+        id * 10
+    );
+    assert_eq!(
+        after.builds_started, 0,
+        "the replica never rebuilt the writer's run"
+    );
+    assert_eq!(after.full - before.full, 1);
+    assert_eq!(after.candidate_rows - before.candidate_rows, 1);
+    let coverage = table
+        .verify_lookup_index_against_read_back()
+        .await
+        .expect("check committed coverage");
+    assert_eq!(coverage.uncovered_files, 0);
+    assert!(coverage.agrees());
 }
 
 async fn assert_replica_reuses_saved_index(
@@ -3650,6 +3929,450 @@ async fn a_replica_loads_the_writers_saved_index_after_compaction() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_loads_the_writers_saved_index_for_a_large_append() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_loads_the_writers_saved_index_for_a_large_append",
+        ReplicaIndexCheck::LargeAppend,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_loads_the_writers_saved_index_with_the_first_load() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_loads_the_writers_saved_index_with_the_first_load",
+        ReplicaIndexCheck::FirstLoad,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_loads_the_writers_saved_index_with_a_full_refresh() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_replica_loads_the_writers_saved_index_with_a_full_refresh",
+        ReplicaIndexCheck::FullRefresh,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_lookup_run_upload_leaves_committed_rows_unchanged() {
+    check_replica_saved_index(
+        "object_native_writer_lease_test::a_refused_lookup_run_upload_leaves_committed_rows_unchanged",
+        ReplicaIndexCheck::UploadFailure,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn query_completes_during_lookup_run_upload() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Arc::new(Instance::start(&objects, "a", LEASE).await);
+    let writer = create_indexed_writer(&a).await;
+    a.insert(1, 50).await.expect("commit initial rows");
+    let _hold = writer.persist_lookup_index_for_snapshot().await;
+    a.requests.arm(Op::Put, is_lookup_run, Fault::Hold);
+    let append = tokio::spawn({
+        let a = Arc::clone(&a);
+        async move { a.insert(51, 100).await }
+    });
+    let upload = tokio::time::timeout(Duration::from_secs(15), a.requests.wait_held(None))
+        .await
+        .expect("append reaches the lookup-run PUT");
+    let query = tokio::time::timeout(Duration::from_secs(3), assert_replica_rows(&a, 50)).await;
+    a.requests.deliver(upload).await.expect("deliver the PUT");
+    a.requests.answer(upload).expect("release the PUT response");
+    tokio::time::timeout(Duration::from_secs(15), append)
+        .await
+        .expect("append completes after the PUT")
+        .expect("append task")
+        .expect("append commits");
+    query.expect("query completes while the lookup-run PUT is held");
+    assert_replica_rows(&a, 100).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_index_retires_merged_inputs_during_ingest() {
+    use crate::common::lookup_index::poll_until;
+
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Arc::new(Instance::start(&objects, "a", LEASE).await);
+    let writer = create_indexed_writer(&a).await;
+    let hold = writer.persist_lookup_index_for_snapshot().await;
+    assert!(hold.is_held());
+    let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
+    for file in 0..8 {
+        a.insert(
+            file * INDEX_MERGE_FILE_ROWS + 1,
+            (file + 1) * INDEX_MERGE_FILE_ROWS,
+        )
+        .await
+        .expect("write a merge input");
+    }
+    let before = registered_runs(&a, &table_id).await;
+    assert_eq!(before.len(), 8);
+    let trigger_end = 9 * INDEX_MERGE_FILE_ROWS + 1;
+    a.insert(8 * INDEX_MERGE_FILE_ROWS + 1, trigger_end)
+        .await
+        .expect("trigger a merge while persistence is held");
+
+    a.requests.arm(Op::Put, is_lookup_run, Fault::Hold);
+    let append = tokio::spawn({
+        let a = Arc::clone(&a);
+        async move { a.insert(trigger_end + 1, trigger_end + 2).await }
+    });
+    let upload = tokio::time::timeout(Duration::from_secs(15), a.requests.wait_held(None))
+        .await
+        .expect("next append reaches its run PUT");
+    drop(hold);
+
+    let merged_rows = u64::try_from(4 * INDEX_MERGE_FILE_ROWS).expect("positive row count");
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(25),
+        async || {
+            let records = a
+                .catalog
+                .list_index_runs(&table_id)
+                .await
+                .expect("list runs");
+            let merges = records
+                .iter()
+                .filter(|run| run.row_count == merged_rows)
+                .count();
+            (merges == 1).then_some(()).ok_or(merges)
+        },
+        |merges| format!("expected one committed four-file merge during ingest, found {merges}"),
+    )
+    .await;
+    let _sync = writer.persist_lookup_index_for_snapshot().await;
+    let during = registered_runs(&a, &table_id).await;
+    let retired = before.iter().filter(|run| !during.contains(run)).count();
+    a.requests
+        .deliver(upload)
+        .await
+        .expect("deliver the pending PUT");
+    a.requests.answer(upload).expect("release the PUT response");
+    tokio::time::timeout(Duration::from_secs(15), append)
+        .await
+        .expect("append completes after the PUT")
+        .expect("append task")
+        .expect("append commits");
+    assert_eq!(
+        retired, 4,
+        "four merged inputs retire while a later append is pending"
+    );
+    assert_eq!(
+        during.len(),
+        6,
+        "keep the merged run and the five inputs it did not replace"
+    );
+    assert_replica_rows(&a, trigger_end + 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_index_large_upload_uses_multipart_and_aborts_a_failed_part() {
+    const ROWS: i64 = 1_500_000;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", INDEX_TEST_LEASE).await;
+    let writer = create_indexed_writer(&a).await;
+    let hold = writer.persist_lookup_index_for_snapshot().await;
+    assert!(hold.is_held());
+    a.requests
+        .arm(Op::MultipartPart, is_lookup_run, Fault::Fail);
+    let error = a
+        .insert(1, ROWS)
+        .await
+        .expect_err("a failed lookup-run part must fail the write");
+    assert!(
+        error
+            .to_string()
+            .contains("MultipartPart failed before I/O"),
+        "{error}"
+    );
+    let uploads = || {
+        a.requests
+            .log()
+            .into_iter()
+            .filter(|request| is_lookup_run(&request.path))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        uploads()
+            .iter()
+            .filter(|request| request.op == Op::MultipartAbort && request.result.is_ok())
+            .count(),
+        1
+    );
+    assert_eq!(
+        registered_runs(&a, writer.table_id()).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(stored_run_files(&objects).await, Vec::<String>::new());
+    assert_eq!(a.count_and_sum().await, (0, 0));
+    a.insert(1, ROWS).await.expect("retry the multipart write");
+    assert_eq!(
+        uploads()
+            .iter()
+            .filter(|request| request.op == Op::MultipartComplete && request.result.is_ok())
+            .count(),
+        1
+    );
+    assert_eq!(
+        uploads()
+            .iter()
+            .filter(|request| request.op == Op::Put)
+            .count(),
+        0
+    );
+    assert_eq!(a.count_and_sum().await, expected(1..=ROWS));
+    let reopened = index_test_builder(&a, &a.data_url).open(TABLE);
+    drop(hold);
+    let replica = reopened.await.expect("load the saved multipart run");
+    let coverage = replica
+        .verify_lookup_index_against_read_back()
+        .await
+        .expect("verify saved coverage");
+    assert_eq!(coverage.uncovered_files, 0);
+    assert_eq!(
+        coverage.keys_compared,
+        usize::try_from(ROWS).expect("positive row count")
+    );
+    assert!(coverage.agrees(), "{coverage:?}");
+}
+
+#[derive(Debug, Default)]
+struct RefuseIndexEncodingPool {
+    inner: datafusion::execution::memory_pool::UnboundedMemoryPool,
+    builder: std::sync::OnceLock<usize>,
+    refused: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Display for RefuseIndexEncodingPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("lookup-run encoding fault pool")
+    }
+}
+
+impl datafusion::execution::memory_pool::MemoryPool for RefuseIndexEncodingPool {
+    fn name(&self) -> &'static str {
+        "lookup-run encoding fault pool"
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, bytes: usize) {
+        self.inner.shrink(reservation, bytes);
+    }
+
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion::error::Result<()> {
+        let consumer = reservation.consumer();
+        // Admit the one write observer and the published index. Refuse the
+        // separate build reservation taken to serialize that run for upload.
+        if consumer.name() == "cayenne_index_build:orders"
+            && *self.builder.get_or_init(|| consumer.id()) != consumer.id()
+        {
+            self.refused
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(datafusion::error::DataFusionError::ResourcesExhausted(
+                "injected lookup-run encoding refusal".into(),
+            ));
+        }
+        self.inner.try_grow(reservation, additional)
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_index_encoding_refusal_keeps_writer_coverage() {
+    use crate::common::lookup_index::{counters, poll_until};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut a = Instance::start(&objects, "a", LEASE).await;
+    let pool = Arc::new(RefuseIndexEncodingPool::default());
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool) as _)
+        .build_arc()
+        .expect("runtime with encoding refusal");
+    a.ctx = SessionContext::new_with_config_rt(datafusion::prelude::SessionConfig::new(), runtime);
+    let writer = create_indexed_writer(&a).await;
+    let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
+    let hold = writer.persist_lookup_index_for_snapshot().await;
+    a.insert(1, 100).await.expect("commit without a saved run");
+    assert_eq!(pool.refused.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(registered_runs(&a, &table_id).await, Vec::<String>::new());
+    assert_replica_rows(&a, 100).await;
+    assert_replica_point_lookup(&a, 43).await;
+    let counts = counters(&writer);
+    eprintln!("After the encoding refusal, writer lookup counters: {counts:?}");
+    assert_eq!((counts.full, counts.none, counts.builds_started), (1, 0, 0));
+
+    drop(hold);
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(25),
+        async || {
+            let records = a
+                .catalog
+                .list_index_runs(&table_id)
+                .await
+                .expect("list runs");
+            let rows: Vec<_> = records.iter().map(|run| run.row_count).collect();
+            (rows == [100]).then_some(()).ok_or(rows)
+        },
+        |rows| format!("background sync did not register the local run: {rows:?}"),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trimmed_lookup_index_matches_replica_scan() {
+    use crate::common::lookup_index::counters;
+    use arrow::record_batch::RecordBatch;
+    use cayenne::metadata::DeletionMode;
+    use datafusion_table_providers::util::{
+        column_reference::ColumnReference, on_conflict::OnConflict,
+    };
+
+    const SEED: u64 = 0x17625;
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("OrderId", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let writer = index_test_builder(&a, &a.data_url)
+        .create(CreateTableOptions {
+            table_name: TABLE.to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: vec!["OrderId".to_string()],
+            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                "OrderId".to_string(),
+            ]))),
+            base_path: a.data_url.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                deletion_mode: DeletionMode::Key,
+                target_vortex_file_size_mb: 512,
+                write_concurrency: Some(2),
+                compaction_background_interval_ms: 0,
+                compaction_trigger_files: usize::MAX,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create the indexed primary-key table");
+
+    // Shuffle a non-NULL key domain reproducibly. Only keys from the first
+    // batch repeat, so one of the two source files survives the fold.
+    let mut random = SEED;
+    let mut keys: Vec<i64> = (1..=128).collect();
+    for last in (1..keys.len()).rev() {
+        random = random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let pick = usize::try_from((random >> 32) % (last as u64 + 1)).expect("shuffle index");
+        keys.swap(last, pick);
+    }
+    let batch = |keys: &[i64], delta: i64| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(keys.iter().copied())),
+                Arc::new(Int64Array::from_iter_values(
+                    keys.iter().map(|key| key * 10 + delta),
+                )),
+            ],
+        )
+        .expect("seeded input batch")
+    };
+    let _hold = writer.persist_lookup_index_for_snapshot().await;
+    crate::common::insert_batches(
+        &writer,
+        vec![
+            batch(&keys[..64], 0),
+            batch(&keys[64..], 0),
+            batch(&keys[..16], 1),
+        ],
+    )
+    .await
+    .expect("ingest repeated keys under key deletion");
+    let uploads = a
+        .requests
+        .log()
+        .iter()
+        .filter(|request| uploaded_data_file(request))
+        .count();
+    assert_eq!(
+        uploads, 3,
+        "two input files and one folded file (seed {SEED})"
+    );
+
+    let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
+    let records = a
+        .catalog
+        .list_index_runs(&table_id)
+        .await
+        .expect("committed runs");
+    assert_eq!(
+        records.len(),
+        2,
+        "one trimmed and one folded run (seed {SEED})"
+    );
+    assert_eq!(records.iter().map(|run| run.row_count).sum::<u64>(), 128);
+
+    let b = Instance::start(&objects, "b", LEASE).await;
+    let replica = Arc::new(
+        index_test_builder(&b, &a.data_url)
+            .open(TABLE)
+            .await
+            .expect("open replica"),
+    );
+    b.ctx
+        .register_table(TABLE, Arc::clone(&replica) as Arc<dyn TableProvider>)
+        .expect("register replica");
+    replica.set_replica_view_lag(Duration::ZERO);
+    let full_scan = replica_lookup_rows(
+        &b,
+        &format!("SELECT \"OrderId\", v FROM {TABLE} ORDER BY \"OrderId\""),
+    )
+    .await;
+    let expected: Vec<_> = (1..=128)
+        .map(|key| {
+            (
+                Some(key),
+                Some(key * 10 + i64::from(keys[..16].contains(&key))),
+            )
+        })
+        .collect();
+    assert_eq!(full_scan, expected, "full scan for seed {SEED}");
+    for row in full_scan {
+        let key = row.0.expect("non-null key");
+        let point = replica_lookup_rows(
+            &b,
+            &format!("SELECT \"OrderId\", v FROM {TABLE} WHERE \"OrderId\" = {key}"),
+        )
+        .await;
+        assert_eq!(point, [row], "key {key}, seed {SEED}");
+    }
+    let counts = counters(&replica);
+    eprintln!("Trimmed run replica counters for seed {SEED}: {counts:?}");
+    assert_eq!((counts.full, counts.builds_started), (128, 0));
+}
+
 fn is_lookup_run(path: &Path) -> bool {
     path.as_ref().contains("/_lookup_index/")
         && FsPath::new(path.as_ref())
@@ -3663,6 +4386,141 @@ async fn a_replica_serves_the_previous_version_while_a_saved_run_loads() {
         "object_native_writer_lease_test::a_replica_serves_the_previous_version_while_a_saved_run_loads",
         ReplicaIndexCheck::Loading,
     ).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_reports_lag_until_its_saved_index_loads() {
+    use crate::common::lookup_index::poll_until;
+    use crate::object_native_replica_test::{mirror_copy_test_objects, open_read_replica};
+
+    if let Some(directory) = std::env::var_os(INDEX_WRITER_DIRECTORY) {
+        write_saved_indexes(&PathBuf::from(directory), ReplicaIndexCheck::Loading).await;
+        return;
+    }
+    let directory = tempfile::tempdir().expect("temporary writer location");
+    let path = directory.path();
+    tokio::fs::create_dir(path.join("objects"))
+        .await
+        .expect("create the writer's store directory");
+    let mut writer = IndexTestWriter(
+        Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--nocapture",
+                "--exact",
+                "object_native_writer_lease_test::a_copy_reports_lag_until_its_saved_index_loads",
+            ])
+            .env(INDEX_WRITER_DIRECTORY, path)
+            .spawn()
+            .expect("start the writer process"),
+    );
+    wait_for_index_test_step(path, "table-created").await;
+    let writer_store = index_test_store(path);
+    let copy_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    mirror_copy_test_objects(&writer_store, &copy_store).await;
+    let requests = Arc::new(FaultStore::new(Arc::clone(&copy_store)));
+    let store = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let native = Arc::new(
+        open_read_replica(Arc::clone(&store))
+            .await
+            .expect("open the replicated catalog"),
+    );
+    let metadata = native.get_table(TABLE).await.expect("copy metadata");
+    let copy = Instance {
+        requests,
+        store,
+        catalog: Arc::clone(&native) as Arc<dyn MetadataCatalog>,
+        native,
+        ctx: SessionContext::new(),
+        data_url: metadata.path,
+    };
+    let replica = Arc::new(
+        index_test_builder(&copy, &copy.data_url)
+            .open(TABLE)
+            .await
+            .expect("open the indexed copy"),
+    );
+    copy.ctx
+        .register_table(TABLE, Arc::clone(&replica) as Arc<dyn TableProvider>)
+        .expect("register the copy's table");
+    assert_replica_rows(&copy, 100).await;
+    let first_revision = replica
+        .follow_committed_revision()
+        .await
+        .expect("select the initial copy revision");
+    let initial_runs = registered_runs(&copy, &metadata.table_id).await;
+    assert_eq!(initial_runs.len(), 1);
+    replica.set_replica_view_lag(Duration::from_millis(1));
+    copy.requests.gate_reads(is_lookup_run);
+    signal_index_test_step(path, "replica-open").await;
+    wait_for_index_test_step(path, "runs-registered").await;
+    mirror_copy_test_objects(&writer_store, &copy_store).await;
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        async || {
+            let runs = registered_runs(&copy, &metadata.table_id).await;
+            if runs.len() == 2 && runs.contains(&initial_runs[0]) {
+                Ok(())
+            } else {
+                Err(runs)
+            }
+        },
+        |runs| format!("the follower did not publish the new run: {runs:?}"),
+    )
+    .await;
+    assert_eq!(
+        replica
+            .follow_committed_revision()
+            .await
+            .expect("confirm the new version without waiting for the run"),
+        first_revision
+    );
+    tokio::time::timeout(Duration::from_secs(3), copy.requests.wait_gated(1))
+        .await
+        .expect("the copy started fetching the new run");
+    tokio::time::timeout(Duration::from_secs(2), assert_replica_rows(&copy, 100))
+        .await
+        .expect("the previous rows stay readable during the blocked load");
+
+    let first_start = Instant::now();
+    let first_lag = replica.replica_lag().expect("initial blocked lag");
+    let first_end = Instant::now();
+    // Measure the change in lag while the same GET is held at the gate.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let second_start = Instant::now();
+    let second_lag = replica.replica_lag().expect("later blocked lag");
+    let second_end = Instant::now();
+    copy.requests.open_reads();
+    replica.set_replica_view_lag(Duration::ZERO);
+    tokio::time::timeout(Duration::from_secs(10), assert_replica_rows(&copy, 200))
+        .await
+        .expect("the copy serves the new rows after loading the run");
+    let settled = replica.replica_lag().expect("settled lag");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled_later = replica.replica_lag().expect("later settled lag");
+    signal_index_test_step(path, "replica-checked").await;
+    assert!(writer.0.wait().expect("wait for writer").success());
+
+    let increment = second_lag.saturating_sub(first_lag);
+    let shortest = second_start.duration_since(first_end);
+    let longest = second_end.duration_since(first_start);
+    let resolution = Duration::from_millis(1);
+    assert!(
+        (shortest.saturating_sub(resolution)..=longest + resolution).contains(&increment),
+        "the lag should grow while the run is blocked: {first_lag:?} -> {second_lag:?} over {shortest:?}"
+    );
+    assert_eq!(
+        settled, settled_later,
+        "the lag stops growing after adoption"
+    );
+    assert!(
+        settled >= shortest,
+        "settled lag {settled:?} should include at least {shortest:?} of blocked loading"
+    );
+    assert!(
+        settled >= second_lag,
+        "settled lag {settled:?} should include the last waiting age {second_lag:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

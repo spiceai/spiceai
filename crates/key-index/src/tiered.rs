@@ -259,6 +259,30 @@ impl IndexRun {
         &self.files
     }
 
+    /// Rewrite this run over the files present in the final manifest.
+    /// This preserves file-local row positions and drops postings for discarded files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selected files and postings cannot be encoded in a run.
+    pub fn restrict_to_files(self: &Arc<Self>, files: &HashSet<&str>) -> Result<Self> {
+        let entry = RunEntry {
+            run: Arc::clone(self),
+            files: self
+                .files
+                .iter()
+                .map(|file| {
+                    if files.contains(file.as_ref()) {
+                        FileState::Seen
+                    } else {
+                        FileState::Retired
+                    }
+                })
+                .collect(),
+        };
+        merge_runs(self.encoding, &[&entry])
+    }
+
     /// Number of `(key, row)` entries.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -1130,7 +1154,7 @@ impl Layers {
     fn filter_after_publish(
         current: &Arc<TableFilter>,
         kept: &[RunEntry],
-        add: &[IndexRun],
+        add: &[Arc<IndexRun>],
         prefilled: Option<&Prefilled>,
     ) -> Arc<TableFilter> {
         if let Some(Prefilled {
@@ -1146,7 +1170,7 @@ impl Layers {
             return Arc::clone(filter);
         }
         if kept.is_empty() {
-            return Arc::new(TableFilter::of_runs(add.iter()));
+            return Arc::new(TableFilter::of_runs(add.iter().map(Arc::as_ref)));
         }
         // The preparation already put the keys into this very filter.
         if let Some(Prefilled {
@@ -1542,17 +1566,27 @@ impl TieredIndex {
     /// the files in `retired`, dropping each run once all its files are. One
     /// atomic swap: call it where the write becomes visible.
     pub fn publish(&self, add: Vec<IndexRun>, retired: &[&str]) {
-        self.publish_retiring(add, retired, None);
+        self.publish_retiring(add.into_iter().map(Arc::new).collect(), retired, None);
     }
 
     /// [`Self::publish`] of runs whose keys [`Self::prefill`] inserted.
     pub fn publish_prefilled(&self, add: Vec<IndexRun>, retired: &[&str], prefilled: &Prefilled) {
+        self.publish_shared_prefilled(add.into_iter().map(Arc::new).collect(), retired, prefilled);
+    }
+
+    /// Publish shared runs, which a pending data commit may also hold.
+    pub fn publish_shared_prefilled(
+        &self,
+        add: Vec<Arc<IndexRun>>,
+        retired: &[&str],
+        prefilled: &Prefilled,
+    ) {
         self.publish_retiring(add, retired, Some(prefilled));
     }
 
     fn publish_retiring(
         &self,
-        add: Vec<IndexRun>,
+        add: Vec<Arc<IndexRun>>,
         retired: &[&str],
         prefilled: Option<&Prefilled>,
     ) {
@@ -1613,7 +1647,7 @@ impl TieredIndex {
         prefilled: Option<&Prefilled>,
     ) {
         self.publish_runs(
-            add,
+            add.into_iter().map(Arc::new).collect(),
             |_, state| state,
             |file| {
                 if live.contains(file) {
@@ -1640,7 +1674,7 @@ impl TieredIndex {
     /// files no other run covers are read in full.
     fn publish_runs(
         &self,
-        add: Vec<IndexRun>,
+        add: Vec<Arc<IndexRun>>,
         retire: impl Fn(&str, FileState) -> FileState,
         initial: impl Fn(&str) -> FileState,
         admit: impl Fn(&[FileState]) -> bool,
@@ -1663,7 +1697,7 @@ impl TieredIndex {
                     .map(|(file, _)| Arc::clone(file))
             })
             .collect();
-        let mut admitted: Vec<(IndexRun, Arc<[FileState]>)> = Vec::with_capacity(add.len());
+        let mut admitted: Vec<(Arc<IndexRun>, Arc<[FileState]>)> = Vec::with_capacity(add.len());
         for run in add.into_iter().filter(|run| run.encoding == encoding) {
             let mut overlaps = false;
             let states: Arc<[FileState]> = run
@@ -1692,15 +1726,17 @@ impl TieredIndex {
             );
             admitted.push((run, states));
         }
-        let (add, states): (Vec<IndexRun>, Vec<Arc<[FileState]>>) = admitted.into_iter().unzip();
+        let (add, states): (Vec<Arc<IndexRun>>, Vec<Arc<[FileState]>>) =
+            admitted.into_iter().unzip();
         // Into the filter before the runs are visible, so no reader sees a
         // run whose keys the filter rejects.
         let filter = Layers::filter_after_publish(&current.filter, &runs, &add, prefilled);
         runs.reserve(add.len());
-        runs.extend(add.into_iter().zip(states).map(|(run, files)| RunEntry {
-            run: Arc::new(run),
-            files,
-        }));
+        runs.extend(
+            add.into_iter()
+                .zip(states)
+                .map(|(run, files)| RunEntry { run, files }),
+        );
         self.layers.store(Arc::new(Layers::new(runs, filter)));
     }
 

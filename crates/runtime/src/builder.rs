@@ -772,6 +772,7 @@ impl RuntimeBuilder {
         }
 
         let mut df = df_builder.build();
+        df.state_location_check.clone_from(&state_location_check);
 
         if let Some(callback) = self.datafusion_configuration_fn {
             callback(&mut df);
@@ -982,7 +983,7 @@ async fn build_http_rate_control_registry(
                 base_prefix,
                 refresh_interval,
             ));
-            registry.start_persistence_task();
+            registry.start_persistence_task(state_location_check.cloned());
             registry
         }
         Err(error) => {

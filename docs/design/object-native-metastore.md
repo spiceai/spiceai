@@ -161,6 +161,13 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   ("add these files", "replace these files with their compaction"). Data files
   and bulk content, such as file manifests and the primary-key (PK) index, are
   immutable objects that actions reference.
+- **Lookup indexes follow the data commit.** An append or rewrite that builds a
+  lookup-index run uploads its file before committing and records the run with
+  the files it indexes. The first reader of that version can load the run as
+  it follows the head. The model checks that registered run objects exist and
+  the files covered by a data commit's run are live in that record (model:
+  `index-runs`, `index-runs-register-before-files-live`). Read-back
+  builds and runtime merges register their runs separately.
 - **Acknowledgement points.** Writers buffer changes and commit only when
   something must be acknowledged: a CDC source position every ~2 s, a SQL
   `COMMIT`, or a freshness bound. Remote writes scale with acknowledgements,
@@ -558,7 +565,7 @@ and SlateDB all write data files this way.
   makes each compaction copy every file it does not rewrite, about one copy per
   file in the table, and the copies run one request at a time (a 128 MB copy
   measured P99 2.2 s on S3 Standard). Copied files lose their caches, and
-  position deletes do not survive a copy. None of Iceberg, Delta Lake,
+  each copy's position deletes must be pointed at it. None of Iceberg, Delta Lake,
   DuckLake, Lance, Hudi or Paimon keeps a folder per version.
 - *Alternative: keep staging and copying.* Correct, but each staged file adds a
   write-ahead file, a copy, two deletes and about eight sequential round trips,
@@ -850,14 +857,19 @@ the drop landed in [#16917](https://github.com/spiceai/spiceai/pull/16917).
 
 ## Multi-region
 
-Not in any scope above. Replicating data, and the state one way, works with a
-single writer (decision G1). These rules keep the rest possible:
+Replicating data, and the state one way, works with a single writer
+(decision G1).
 
-- **Write in one region, read in others.** Regional read-only replicas are a
-  separate Enhancement. Writers, the lease and GC use the source. Regional
-  readers wait for replication by default: a reader adopts a head only once
-  every object it newly references is in its replica, so no query reads across
-  regions.
+- **Write in one region, read in others.** An instance whose configured state
+  location differs from the address recorded in the format file serves as a
+  read replica. Writers, the lease and GC use the source. The replica serves
+  the copy as the objects arrive and the source's deletes reclaim it through
+  replication. The replica waits for one version at a time: the newest commit
+  it has read, served once its whole state is present.
+  A query is protected from source deletion for the writer's retention minus
+  the copy's lag, if positive. An older head version shown last can hide
+  unread final commits until the writer commits again. See the
+  [technical design](object-native-metastore-technical.md#future-multi-region).
 - **Writers in several regions** over disjoint keys use one bucket; overlapping
   keys need key ownership; no commit is atomic across regions.
 

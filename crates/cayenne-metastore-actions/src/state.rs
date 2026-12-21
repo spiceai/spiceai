@@ -239,16 +239,10 @@ impl TableState {
     /// ([`Self::blob_keys`]).
     #[must_use]
     pub fn live_keys(&self) -> BTreeSet<String> {
-        let live = self.live_snapshots();
-        self.files
-            .keys()
-            .filter(|(snapshot, _)| live.contains(snapshot.as_ref()))
-            .map(|(_, path)| Self::file_key(path))
+        self.live_data_keys()
+            .map(Self::file_key)
             .chain(
-                self.delete_files
-                    .values()
-                    // An inline vector has no object to read or retire.
-                    .filter(|dv| dv.inline.is_none())
+                self.object_delete_files()
                     .map(|dv| self.delete_file_key(dv)),
             )
             .chain(self.blob_keys().map(str::to_string))
@@ -262,14 +256,7 @@ impl TableState {
     /// that drops a reference
     /// retires its key, as it retires a data file it takes out of the live set.
     pub fn blob_keys(&self) -> impl Iterator<Item = &str> {
-        self.schema
-            .iter()
-            .chain(
-                self.stats
-                    .iter()
-                    .flat_map(|s| std::iter::once(&s.blob).chain(&s.ndv)),
-            )
-            .chain(self.pk_index.iter().map(|(_, index)| index))
+        self.table_blobs()
             .chain(
                 self.cold
                     .values()
@@ -278,16 +265,43 @@ impl TableState {
             .filter_map(ObjRef::key)
     }
 
+    /// The schema, table statistics, NDV sketches and PK index, including
+    /// references carried inline or stored by digest.
+    pub fn table_blobs(&self) -> impl Iterator<Item = &ObjRef> {
+        self.schema
+            .iter()
+            .chain(
+                self.stats
+                    .iter()
+                    .flat_map(|s| std::iter::once(&s.blob).chain(&s.ndv)),
+            )
+            .chain(self.pk_index.iter().map(|(_, index)| index))
+    }
+
+    /// Deletion vectors with an object to read or retire.
+    pub fn object_delete_files(&self) -> impl Iterator<Item = &DvEntry> {
+        self.delete_files.values().filter(|dv| dv.inline.is_none())
+    }
+
+    /// The paths of the data files of the live snapshots.
+    pub fn live_data_keys(&self) -> impl Iterator<Item = &str> {
+        self.live_file_entries().map(|((_, path), _)| path.as_ref())
+    }
+
     /// The live data files by path, with the snapshot that holds each. This is
     /// the design's live-file collection.
     #[must_use]
     pub fn live_files(&self) -> BTreeMap<&str, (&str, &FileEntry)> {
+        self.live_file_entries()
+            .map(|((snapshot, path), entry)| (path.as_ref(), (snapshot.as_ref(), &**entry)))
+            .collect()
+    }
+
+    fn live_file_entries(&self) -> impl Iterator<Item = (&FileKey, &Arc<FileEntry>)> {
         let live = self.live_snapshots();
         self.files
             .iter()
-            .filter(|((snapshot, _), _)| live.contains(snapshot.as_ref()))
-            .map(|((snapshot, path), entry)| (path.as_ref(), (snapshot.as_ref(), &**entry)))
-            .collect()
+            .filter(move |((snapshot, _), _)| live.contains(snapshot.as_ref()))
     }
 }
 
@@ -1030,6 +1044,10 @@ impl DatasetState {
                     files,
                     upsert: false,
                 })))?;
+            }
+            // Keep the table guard. File statistics come from the file entry or its footer.
+            Kind::RetiredSetFileStats(a) | Kind::RetiredRemoveFileStats(a) => {
+                self.table(name, &a.table_id)?;
             }
             Kind::RemoveFiles(a) => {
                 let table = self.table(name, &a.table_id)?;
@@ -1882,6 +1900,79 @@ mod tests {
                 .collect(),
             upsert: false,
         }))
+    }
+
+    #[test]
+    fn retired_file_stats_in_a_checkpoint_leave_the_file_intact() {
+        let mut expected = DatasetState::default();
+        expected.apply(&one(create("t"))).expect("create");
+        expected
+            .apply(&one(files("t", "s", &["f"])))
+            .expect("add file");
+
+        // Append a page containing SetFileStats (tag 9) with a blob reference for s/f.
+        let mut pages = crate::state_as_root_pages(&expected, 1);
+        pages.push(
+            b"\x0a\x37\x4a\x35\x0a\x01t\x12\x30\x0a\x01s\x12\x01f\x18\x01\x20\x01\
+              \x2a\x24\x0a\x200123456789abcdef0123456789abcdef\x10\x01"
+                .to_vec(),
+        );
+        let root = pages.concat();
+        let mut state = DatasetState::default();
+        state
+            .apply(&Record::decode(root.as_slice()).expect("decode pages"))
+            .expect("load checkpoint");
+        assert_eq!(state, expected);
+    }
+
+    #[test]
+    fn retired_file_stats_in_the_log_do_not_hide_unknown_actions() {
+        // A stored RemoveFileStats (tag 10) selecting all but one snapshot.
+        let id = "01a28e93-1378-7490-96fa-72dc1e48b264";
+        let remove = b"\x0a\x50\x52\x4e\x0a\x2401a28e93-1378-7490-96fa-72dc1e48b264\
+                       \x10\x02\x1a\x2401a28e95-a3dd-76a2-85f4-889b51cf0d15";
+        let mut state = DatasetState::default();
+        state.apply(&one(create(id))).expect("create");
+        state.apply(&one(files(id, "s", &["f"]))).expect("add file");
+        let mut expected = state.clone();
+        let wal = Record::decode(remove.as_slice()).expect("decode WAL");
+        state.apply(&wal).expect("replay WAL");
+        assert_eq!(state, expected);
+
+        // A prepared record must still identify the table it reserves.
+        let mut actions = remove.to_vec();
+        actions.extend(one(advance(id, 7)).encode_to_vec());
+        state
+            .apply(&one(Action::new(Kind::Prepare(Prepare {
+                txn: "txn".into(),
+                footprint: vec![id.into()],
+                actions,
+            }))))
+            .expect("prepare");
+        let checkpoint = crate::state_as_root(&state);
+        let mut state = DatasetState::default();
+        state.apply(&checkpoint).expect("restore prepare");
+        state
+            .apply(&one(resolve("txn", &[id], true)))
+            .expect("commit");
+        expected.apply(&one(advance(id, 7))).expect("advance");
+        assert_eq!(state, expected);
+
+        assert_eq!(
+            DatasetState::default().apply(&wal),
+            Err(ApplyError::NoTable {
+                action: "RemoveFileStats",
+                table_id: id.into(),
+            })
+        );
+
+        // Tag 100 is unknown. A missing kind must fail the same way.
+        for bytes in [b"\x0a\x03\xa2\x06\x00".as_slice(), b"\x0a\x00"] {
+            let mut record = one(advance(id, 8));
+            record.merge(bytes).expect("decode record");
+            assert_eq!(state.apply(&record), Err(ApplyError::EmptyAction));
+            assert_eq!(state, expected);
+        }
     }
 
     /// A table with flat data files and snapshot-relative deletion vectors.
