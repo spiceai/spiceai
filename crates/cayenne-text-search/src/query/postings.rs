@@ -26,7 +26,7 @@ use std::ops::Range;
 use object_store::ObjectStore;
 use snafu::{OptionExt, ResultExt, ensure};
 
-use super::headers::read_header;
+use super::headers::RunHeaderCache;
 use super::plan::Plan;
 use super::{
     FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, Result, RunObject, Snapshot,
@@ -70,6 +70,7 @@ impl FilePostings<'_> {
 // dictionary expansions against them, then read the postings of every term.
 pub(super) async fn read_postings<'a>(
     store: &dyn ObjectStore,
+    headers: &RunHeaderCache,
     runs: &[RunObject],
     snapshot: &'a Snapshot<'_>,
     plan: &mut Plan,
@@ -81,7 +82,7 @@ pub(super) async fn read_postings<'a>(
         if owned.len() == snapshot.files.len() {
             break;
         }
-        let bytes = read_header(store, run).await?;
+        let bytes = headers.read(store, run).await?;
         let header = Header::decode(&bytes, run.size_bytes).context(FormatSnafu)?;
         let mut file_ids = Vec::new();
         for (id, file) in header.files.iter().enumerate() {

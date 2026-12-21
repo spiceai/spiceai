@@ -24,7 +24,7 @@ use tantivy::tokenizer::TextAnalyzer;
 
 use super::candidates::find_candidates;
 use super::postings::{candidate_rows, read_postings};
-use super::{Result, RunObject, SearchRequest, Snapshot, count_live_rows, plan};
+use super::{Result, RunHeaderCache, RunObject, SearchRequest, Snapshot, count_live_rows, plan};
 
 /// A row that matches a query: its table-relative file and physical row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +66,7 @@ impl Default for TextSearchConfig {
 /// As for [`search`](super::search).
 pub async fn matches(
     store: &dyn ObjectStore,
+    headers: &RunHeaderCache,
     runs: &[RunObject],
     snapshot: &Snapshot<'_>,
     analyzer: &mut TextAnalyzer,
@@ -85,7 +86,7 @@ pub async fn matches(
         return Ok(Vec::new());
     }
     count_live_rows(snapshot)?;
-    let files = read_postings(store, runs, snapshot, &mut plan).await?;
+    let files = read_postings(store, headers, runs, snapshot, &mut plan).await?;
     let mut matched = Vec::new();
     for (name, file) in &files {
         let path = &runs[file.run_id].path;

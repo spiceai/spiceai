@@ -19,7 +19,8 @@ limitations under the License.
 //! The snapshot is authoritative for live files, deletion vectors, and total
 //! field bytes. The executor reads headers and term postings from the supplied
 //! object store, fetches phrase positions only for possible matches, and fetches
-//! lengths only for surviving rows. The caller can supply a caching object store.
+//! lengths only for surviving rows. The caller can supply a caching object store,
+//! and supplies a [`RunHeaderCache`] that keeps decoded run headers between searches.
 //! Results address Vortex rows directly by table-relative path and physical row.
 //!
 //! The query analyzer must be the same pipeline used to create the runs. This
@@ -53,6 +54,7 @@ use postings::{candidate_rows, read_postings};
 use scoring::Weights;
 use top_hits::TopHits;
 
+pub use headers::RunHeaderCache;
 pub use matching::{MatchedRow, TextSearchConfig, matches};
 
 /// One immutable run object named by the index metastore.
@@ -204,6 +206,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// by the query, and object-store failures.
 pub async fn search(
     store: &dyn ObjectStore,
+    headers: &RunHeaderCache,
     runs: &[RunObject],
     snapshot: &Snapshot<'_>,
     analyzer: &mut TextAnalyzer,
@@ -222,7 +225,7 @@ pub async fn search(
         return Ok(Vec::new());
     }
     let total_docs = count_live_rows(snapshot)?;
-    let files = read_postings(store, runs, snapshot, &mut plan).await?;
+    let files = read_postings(store, headers, runs, snapshot, &mut plan).await?;
     if total_docs == 0 {
         return Ok(Vec::new());
     }

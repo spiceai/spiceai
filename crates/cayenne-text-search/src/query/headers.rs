@@ -17,7 +17,8 @@ limitations under the License.
 //! Index run headers read for a search, and the cache that keeps them decoded
 //! between searches.
 
-use std::sync::LazyLock;
+use std::fmt;
+use std::num::NonZeroU64;
 
 use bytes::Bytes;
 use object_store::ObjectStore;
@@ -27,26 +28,45 @@ use snafu::{OptionExt, ResultExt};
 use super::{FormatSnafu, Result, RunObject, read_prefix, read_range};
 use crate::Header;
 
-/// Bytes of run headers kept in memory across searches.
-const HEADER_CACHE_BYTES: u64 = 1 << 30;
+/// Encoded run headers by object path, kept between searches.
+///
+/// A run's name is the hash of its bytes, so the object at a path never changes and a cached
+/// header never goes stale.
+#[derive(Clone)]
+pub struct RunHeaderCache {
+    headers: moka::sync::Cache<Path, Bytes>,
+}
 
-/// Run headers by object path. A run's name is the hash of its bytes, so the object at a path
-/// never changes and a cached header never goes stale.
-static HEADERS: LazyLock<moka::sync::Cache<Path, Bytes>> = LazyLock::new(|| {
-    moka::sync::Cache::builder()
-        .weigher(|_, bytes: &Bytes| u32::try_from(bytes.len()).unwrap_or(u32::MAX))
-        .max_capacity(HEADER_CACHE_BYTES)
-        .build()
-});
-
-/// The encoded header of `run`, from the cache or the store.
-pub(super) async fn read_header(store: &dyn ObjectStore, run: &RunObject) -> Result<Bytes> {
-    if let Some(bytes) = HEADERS.get(&run.path) {
-        return Ok(bytes);
+impl RunHeaderCache {
+    /// A cache that holds at most `max_bytes` of encoded headers.
+    #[must_use]
+    pub fn new(max_bytes: NonZeroU64) -> Self {
+        Self {
+            headers: moka::sync::Cache::builder()
+                .weigher(|_, bytes: &Bytes| u32::try_from(bytes.len()).unwrap_or(u32::MAX))
+                .max_capacity(max_bytes.get())
+                .build(),
+        }
     }
-    let prefix = read_prefix(store, run).await?;
-    let size = Header::byte_len(&prefix, run.size_bytes).context(FormatSnafu)?;
-    let bytes = read_range(store, &run.path, 0..size).await?;
-    HEADERS.insert(run.path.clone(), bytes.clone());
-    Ok(bytes)
+
+    /// The encoded header of `run`, from the cache or the store.
+    pub(super) async fn read(&self, store: &dyn ObjectStore, run: &RunObject) -> Result<Bytes> {
+        if let Some(bytes) = self.headers.get(&run.path) {
+            return Ok(bytes);
+        }
+        let prefix = read_prefix(store, run).await?;
+        let size = Header::byte_len(&prefix, run.size_bytes).context(FormatSnafu)?;
+        let bytes = read_range(store, &run.path, 0..size).await?;
+        self.headers.insert(run.path.clone(), bytes.clone());
+        Ok(bytes)
+    }
+}
+
+impl fmt::Debug for RunHeaderCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunHeaderCache")
+            .field("entries", &self.headers.entry_count())
+            .field("bytes", &self.headers.weighted_size())
+            .finish()
+    }
 }

@@ -314,6 +314,7 @@ impl NativeTextQuery {
                 size_bytes: run.size_bytes,
             })
             .collect();
+        let run_headers = table.context.full_text_index().run_headers();
         // (file, physical row, score) per hit, in output order.
         let hits: Vec<(String, u64, Option<f32>)> = match self.query {
             LocalTextQuery::Search { .. } => {
@@ -321,6 +322,7 @@ impl NativeTextQuery {
                     live_field_bytes(store.as_ref(), &runs, &visibility).await?;
                 search(
                     store.as_ref(),
+                    run_headers,
                     &runs,
                     &Snapshot {
                         files: &visibility,
@@ -340,6 +342,7 @@ impl NativeTextQuery {
                 let request = self.query.request(&self.text, &self.column);
                 matches(
                     store.as_ref(),
+                    run_headers,
                     &runs,
                     &Snapshot {
                         files: &visibility,

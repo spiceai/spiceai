@@ -29,7 +29,7 @@ limitations under the License.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, LargeStringArray, RecordBatch, StringArray, StringViewArray};
@@ -37,7 +37,7 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use parking_lot::Mutex;
 
 use crate::provider::uncommitted_files::UncommittedFiles;
-use cayenne_text_search::query::TextSearchConfig;
+use cayenne_text_search::query::{RunHeaderCache, TextSearchConfig};
 use cayenne_text_search::{EncodedRun, FullTextColumn};
 use object_store::path::Path;
 
@@ -64,6 +64,45 @@ const fn nonzero(value: usize) -> NonZeroUsize {
     match NonZeroUsize::new(value) {
         Some(value) => value,
         None => panic!("value must be nonzero"),
+    }
+}
+
+/// Full-text index state shared by every table on one [`CayenneContext`](crate::CayenneContext).
+#[derive(Debug)]
+pub(crate) struct FullTextIndexState {
+    run_headers: RunHeaderCache,
+}
+
+impl FullTextIndexState {
+    pub(crate) fn new(config: FullTextIndexConfig) -> Self {
+        Self {
+            run_headers: RunHeaderCache::new(config.run_header_cache_bytes),
+        }
+    }
+
+    /// Decoded run headers kept between native searches.
+    pub(crate) fn run_headers(&self) -> &RunHeaderCache {
+        &self.run_headers
+    }
+}
+
+const DEFAULT_RUN_HEADER_CACHE_BYTES: NonZeroU64 = match NonZeroU64::new(1 << 30) {
+    Some(bytes) => bytes,
+    None => panic!("the default run header cache size is nonzero"),
+};
+
+/// Sizes of the full-text index state that a [`CayenneContext`](crate::CayenneContext) holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullTextIndexConfig {
+    /// Bytes of encoded run headers kept in memory between searches.
+    pub run_header_cache_bytes: NonZeroU64,
+}
+
+impl Default for FullTextIndexConfig {
+    fn default() -> Self {
+        Self {
+            run_header_cache_bytes: DEFAULT_RUN_HEADER_CACHE_BYTES,
+        }
     }
 }
 
