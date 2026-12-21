@@ -45,6 +45,11 @@ const DEFAULT_READ_CONCURRENCY: NonZeroUsize = match NonZeroUsize::new(16) {
     None => panic!("the default read concurrency is nonzero"),
 };
 
+const DEFAULT_EAGER_POSITIONS_BYTES: NonZeroUsize = match NonZeroUsize::new(1 << 20) {
+    Some(bytes) => bytes,
+    None => panic!("the default eager positions size is nonzero"),
+};
+
 /// Tuning for [`matches`] and [`search`](super::search).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextSearchConfig {
@@ -54,6 +59,9 @@ pub struct TextSearchConfig {
     pub match_batch_size: NonZeroUsize,
     /// Object reads in flight at once while run headers and postings are read.
     pub read_concurrency: NonZeroUsize,
+    /// A phrase term's POSITIONS slice up to this size is read in the same request as its
+    /// ROWS slice. A larger slice is read later, only for the blocks that hold candidates.
+    pub eager_positions_bytes: NonZeroUsize,
 }
 
 impl Default for TextSearchConfig {
@@ -61,6 +69,7 @@ impl Default for TextSearchConfig {
         Self {
             match_batch_size: DEFAULT_MATCH_BATCH_SIZE,
             read_concurrency: DEFAULT_READ_CONCURRENCY,
+            eager_positions_bytes: DEFAULT_EAGER_POSITIONS_BYTES,
         }
     }
 }

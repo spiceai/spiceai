@@ -875,28 +875,30 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
         let offset = usize::try_from(offset).expect("test offset");
         u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("u64 word"))
     };
-    assert_eq!(word(header.files[0].row_lengths.start), 12);
+    assert_eq!(word(header.files[0].row_lengths_bytes.start), 12);
     assert_eq!(
         header
             .terms
             .iter()
-            .map(|entry| entry.term)
+            .map(|entry| entry.term.as_str())
             .collect::<Vec<_>>(),
         vec!["blue", "red"],
     );
     let posting = &header.terms[1].listings[0];
-    let offset = posting.bytes.start;
-    let positions = word(offset + 16);
+    let slice = |range: &std::ops::Range<u64>| {
+        let start = usize::try_from(range.start).expect("test offset");
+        let end = usize::try_from(range.end).expect("test offset");
+        bytes[start..end].to_vec()
+    };
+    // One posting: row 0 and frequency 2 (stored minus one), then positions 0 and 2 (stored
+    // as the gap 2 - 0 - 1).
     assert_eq!(
         (
             posting.file_id,
-            posting.bytes.end - offset,
-            word(offset),
-            word(offset + 8),
-            word(positions),
-            word(positions + 8)
+            slice(&posting.rows_bytes),
+            slice(&posting.positions_bytes)
         ),
-        (0, 24, 0, 2, 0, 2)
+        (0, vec![1, 0, 1], vec![0, 1])
     );
 
     store.fail_while(Op::Create, |path: &Path| {
@@ -1070,7 +1072,8 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     assert_eq!(replacement.row_count, 1);
     assert!(header.terms.is_empty(), "NULL produces no postings");
     assert_eq!(
-        &bytes[usize::try_from(header.files[0].row_lengths.start).expect("row length offset")..],
+        &bytes[usize::try_from(header.files[0].row_lengths_bytes.start)
+            .expect("row length offset")..],
         &0_u64.to_le_bytes()
     );
 

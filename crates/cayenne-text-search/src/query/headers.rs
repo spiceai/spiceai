@@ -86,8 +86,6 @@ pub struct RunIndex {
     pub(super) files: Vec<RunFile>,
     /// Terms in UTF-8 byte order.
     pub(super) terms: Vec<RunTerm>,
-    /// Byte range of the entire positions section.
-    pub(super) positions: Range<u64>,
     /// Size of the encoded header.
     encoded_bytes: usize,
 }
@@ -102,7 +100,7 @@ impl RunIndex {
                 .map(|file| RunFile {
                     name: file.name.into(),
                     row_count: file.row_count,
-                    row_lengths: file.row_lengths,
+                    row_lengths_bytes: file.row_lengths_bytes,
                 })
                 .collect(),
             terms: header
@@ -113,7 +111,6 @@ impl RunIndex {
                     listings: entry.listings,
                 })
                 .collect(),
-            positions: header.positions,
             encoded_bytes: bytes.len(),
         })
     }
@@ -132,7 +129,7 @@ pub struct RunFile {
     /// Physical row count of the file.
     pub row_count: u64,
     /// Byte range of the file's row lengths in the run object.
-    pub row_lengths: Range<u64>,
+    pub row_lengths_bytes: Range<u64>,
 }
 
 pub(super) struct RunTerm {

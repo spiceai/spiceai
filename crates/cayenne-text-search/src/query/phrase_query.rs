@@ -34,14 +34,14 @@ use snafu::OptionExt;
 
 use super::candidates::{PrefixCount, possible_phrase, possible_prefix_phrase};
 use super::plan::{Phrase, Plan};
-use super::postings::FilePostings;
+use super::postings::{FilePostings, PositionsKey};
 use super::{InvalidSnapshotSnafu, OverflowSnafu, Result};
 
 pub(super) async fn phrase_count(
     file: &FilePostings<'_>,
     row: u64,
     phrase: &Phrase,
-    positions: &BTreeMap<u64, Vec<u64>>,
+    positions: &BTreeMap<PositionsKey, Vec<u64>>,
 ) -> Result<u64> {
     if !possible_phrase(file, row, phrase) {
         return Ok(0);
@@ -50,7 +50,7 @@ pub(super) async fn phrase_count(
     for &(term, offset) in &phrase.terms {
         let tokens = file
             .posting(row, term)
-            .and_then(|posting| positions.get(&posting.positions.start))
+            .and_then(|posting| positions.get(&posting.positions))
             .context(InvalidSnapshotSnafu {
                 reason: "missing phrase positions",
             })?;
@@ -236,7 +236,7 @@ pub(super) fn prefix_phrase_count(
     row: u64,
     plan: &Plan,
     id: usize,
-    positions: &BTreeMap<u64, Vec<u64>>,
+    positions: &BTreeMap<PositionsKey, Vec<u64>>,
 ) -> Result<PrefixCount> {
     if !possible_prefix_phrase(file, row, plan, id) {
         return Ok(PrefixCount::default());
@@ -244,7 +244,7 @@ pub(super) fn prefix_phrase_count(
     let prefix = &plan.prefix_phrases[id];
     let tokens = |term: usize| {
         file.posting(row, term)
-            .and_then(|posting| positions.get(&posting.positions.start))
+            .and_then(|posting| positions.get(&posting.positions))
             .context(InvalidSnapshotSnafu {
                 reason: "missing phrase positions",
             })

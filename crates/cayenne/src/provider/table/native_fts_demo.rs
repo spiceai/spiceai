@@ -760,7 +760,7 @@ async fn live_field_bytes(
                 ));
             }
             let lengths = store
-                .get_range(&run.path, file.row_lengths.clone())
+                .get_range(&run.path, file.row_lengths_bytes.clone())
                 .await
                 .map_err(external)?;
             for (row, word) in (0_u64..).zip(lengths.as_chunks::<8>().0) {
