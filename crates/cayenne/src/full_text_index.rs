@@ -341,7 +341,7 @@ pub(crate) struct ObservedFile {
 impl ObservedFile {
     /// Physical rows captured for the file.
     pub(crate) fn row_count(&self) -> usize {
-        self.arrays.iter().map(|array| array.len()).sum()
+        self.arrays.iter().map(arrow::array::Array::len).sum()
     }
 }
 

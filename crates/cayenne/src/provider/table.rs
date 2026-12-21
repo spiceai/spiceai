@@ -14100,8 +14100,8 @@ impl CayenneTableProvider {
                     Ok::<_, Error>(record)
                 }
             };
-        let parallelism = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
+        let parallelism = cpu_budget::cpu_budget()
+            .cayenne_write_concurrency_ceiling()
             .min(search_config.run_max_parallel.get());
         futures::stream::iter(groups)
             .map(encode_and_upload)
