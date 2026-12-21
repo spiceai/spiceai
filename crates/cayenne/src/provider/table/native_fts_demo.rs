@@ -186,8 +186,7 @@ impl NativeTextQuery {
                 let mut deleted: Vec<u64> = files
                     .positions
                     .get(&location.to_string())
-                    .map(|vector| vector.to_bitmap().iter().map(u64::from).collect())
-                    .unwrap_or_default();
+                    .map_or_default(|vector| vector.to_bitmap().iter().map(u64::from).collect());
                 deleted.extend(
                     key_deleted_rows(table, store, &location, &view.merged_deletions, rule).await?,
                 );
@@ -382,7 +381,7 @@ async fn key_deleted_rows(
                     ),
                 };
                 let keys = converter.convert_columns(batch.columns())?;
-                for key in keys.iter() {
+                for key in &keys {
                     if !is_pk_visible_row_key(key.as_ref(), tombstones, handling, min_sequence) {
                         deleted.push(row);
                     }
