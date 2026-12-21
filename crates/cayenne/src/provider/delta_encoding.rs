@@ -1263,31 +1263,66 @@ mod tests {
         }
     }
 
+    /// Writes `batch` with the full tier plus [`StringSearchCounter`], with or without plan reuse,
+    /// and returns the file and how many times its string column was searched.
+    async fn write_counting_string_searches(
+        batch: &arrow::array::RecordBatch,
+        plan_reuse: bool,
+    ) -> (vortex::buffer::ByteBuffer, usize) {
+        let mut strategy = write_strategy(
+            full_compressor_for(&CompressionStrategy::Btrblocks)
+                .with_new_scheme(&StringSearchCounter),
+        );
+        if !plan_reuse {
+            strategy = strategy.with_plan_reuse(None);
+        }
+        let before = STRING_SEARCHES.load(std::sync::atomic::Ordering::Relaxed);
+        let (file, _) = write_file(Some(strategy), batch).await;
+        let searches = STRING_SEARCHES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        (file, searches)
+    }
+
     /// A maintenance write (the full tier) chooses a column's encodings on its first data block
     /// and replays them on the next ones while they fit, instead of searching every block: the
     /// Vortex fork's per-column plan reuse (`docs/dev/fork_patches.md`, vortex). Each 8,192-row
     /// block of ~200-byte strings is a data block of its own (over the 1 MiB target, under the
-    /// 4 MiB cap), so without reuse each of the 40 searches. The file reads back as written.
+    /// 4 MiB cap), so the same write without reuse searches each of the 40. Both files read back
+    /// as written, are compressed, and the reusing one is no more than 5% larger.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_maintenance_write_reuses_encoding_choices_across_data_blocks() {
         let blocks = 40;
-        let batch = keyed_strings(blocks * 8192, 200);
+        let width = 200;
+        let batch = keyed_strings(blocks * 8192, width);
 
-        let before = STRING_SEARCHES.load(std::sync::atomic::Ordering::Relaxed);
-        let (file, _) = write_file(
-            Some(write_strategy(
-                full_compressor_for(&CompressionStrategy::Btrblocks)
-                    .with_new_scheme(&StringSearchCounter),
-            )),
-            &batch,
-        )
-        .await;
-        let searches = STRING_SEARCHES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        let (searched, searched_every_block) = write_counting_string_searches(&batch, false).await;
+        assert!(
+            searched_every_block >= blocks,
+            "without plan reuse {blocks} data blocks of one string column were searched only \
+             {searched_every_block} times, so the counter does not see each block's search"
+        );
+        let (reused, searches) = write_counting_string_searches(&batch, true).await;
         assert!(
             searches <= blocks / 2,
             "{blocks} data blocks of one string column searched {searches} times"
         );
-        assert_eq!(read_file(file, &batch).await, batch);
+
+        let raw_string_bytes = blocks * 8192 * width;
+        for (name, file) in [("reusing", &reused), ("searching", &searched)] {
+            assert!(
+                file.len() * 2 < raw_string_bytes,
+                "the {name} write is {} bytes for {raw_string_bytes} bytes of strings, so it did \
+                 not compress them",
+                file.len()
+            );
+        }
+        assert!(
+            reused.len() * 100 <= searched.len() * 105,
+            "the reusing write is {} bytes against {} for searching every block",
+            reused.len(),
+            searched.len()
+        );
+        assert_eq!(read_file(reused, &batch).await, batch);
+        assert_eq!(read_file(searched, &batch).await, batch);
     }
 
     /// Reads a file written by [`write_file`] back as one batch with `like`'s schema.
