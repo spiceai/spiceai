@@ -6,9 +6,7 @@ description: >
   and C store the exports they take through staged batches sent to A
   (`runtime.params.cayenne_vnext: enabled`). B stages every batch as data
   files (a test control), so each of its lanes keeps several batches in
-  flight; C's small batches carry their rows, one in flight a lane, once the
-  instance that writes the dataset has answered that it commits such a
-  batch, or once C writes it.
+  flight; C's small batches carry their rows, one in flight a lane.
   `kill: publisher`: A is killed (SIGKILL) while B and C take exports;
   their batches wait, are sent again until another instance takes writing
   over, and every export is acknowledged once its batch, and every batch

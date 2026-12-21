@@ -1781,10 +1781,6 @@ pub struct DataFusion {
     /// One permit per queued or running commit, shared by local and remote
     /// senders (see [`crate::staged_ingest`]).
     pub(crate) staged_commit_admission: Arc<tokio::sync::Semaphore>,
-    /// The other instances this one has seen answer that they commit a
-    /// staged batch that carries its rows, by dataset (see
-    /// [`crate::staged_ingest`]).
-    pub(crate) staged_rows_writers: crate::staged_ingest::RowsWriters,
 
     /// Signalled after each completed streaming write; the cluster executor
     /// statistics reporter listens so scheduler-side stats (and the COUNT(*)

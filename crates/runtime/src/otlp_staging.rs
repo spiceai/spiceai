@@ -47,18 +47,13 @@ limitations under the License.
 //! keeps up to [`DEPTH`] batches staging or sent and not yet answered, and
 //! stages one at a time, in number order.
 //!
-//! A batch carries its rows only to a writer known to commit such a batch
-//! ([`staged_ingest::RowsWriters`]): this instance, or another one that has
-//! said so in an answer. Until then every batch is written as data files,
-//! which every writer commits. A writer can still refuse a batch of rows it
-//! was sent: one that took writing over between the batch's staging and its
-//! send and was built before such batches existed, or one whose dataset no
-//! longer keeps the rows as they were staged. The refusal is definite and
-//! nothing of the batch committed, so the lane does not fail its exports:
-//! it stages them again, with those of the slice's later batches, as data
-//! files in a new slice, and keeps to data files until a batch of it
-//! commits. A batch of files that is refused fails its exports, as before,
-//! so no export is staged a third time.
+//! A batch that carries its rows goes to whichever instance writes the
+//! dataset. A writer can refuse one: its dataset no longer keeps the rows as
+//! they were staged. The refusal is definite and nothing of the batch
+//! committed, so the lane does not fail its exports: it stages them again,
+//! with those of the slice's later batches, as data files in a new slice, and
+//! keeps to data files until a batch of it commits. A batch of files that is
+//! refused fails its exports, as before, so no export is staged a third time.
 //!
 //! The first lane takes whatever is waiting whenever it has room. The others
 //! open with the load: one takes a batch only when at least [`OPEN_ROWS`]
@@ -1101,7 +1096,6 @@ impl Lane {
                     self.slice(),
                     self.dataset
                 );
-                staged_ingest::staged_rows_refused(&self.df, &self.dataset.get());
                 // Nothing of the batch committed, and no later batch of the
                 // slice commits after it: none of them is sent again.
                 let mut again = exports;
