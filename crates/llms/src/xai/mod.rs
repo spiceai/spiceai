@@ -107,6 +107,7 @@ impl Xai {
 
         // Use name of xAI model, not spicepod model.
         req.model.clone_from(&self.model);
+        crate::chat::drop_earlier_reasoning(&mut req.messages);
 
         req.messages.iter_mut().for_each(|m| {
             if let ChatCompletionRequestMessage::Assistant(
