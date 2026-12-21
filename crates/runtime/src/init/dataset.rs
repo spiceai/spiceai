@@ -76,6 +76,7 @@ use futures::StreamExt;
 use futures::future::join_all;
 use opentelemetry::KeyValue;
 use runtime_metrics::{self as metrics, components::register_component_metric};
+use runtime_state_location::RUNTIME_STATE_DOCS;
 use runtime_table::accelerated::checkpoint_primary_key::records_acceleration_primary_key;
 use snafu::prelude::*;
 use tokio::sync::Semaphore;
@@ -479,7 +480,9 @@ impl Runtime {
                 }
             };
 
-            if let Some(parent) = localpod_parent(ds) {
+            if let Some(parent) = localpod_parent(ds)
+                && self.status.dataset_read_replica(&ds.name).is_none()
+            {
                 localpod_by_parent.entry(parent).or_default().push((
                     Arc::clone(ds),
                     bootstrap_status,
@@ -877,6 +880,121 @@ impl Runtime {
         }
     }
 
+    async fn stored_replica_table(
+        &self,
+        ds: &Dataset,
+    ) -> std::result::Result<
+        data_accelerator_api::StoredReplicaTable,
+        data_accelerator_api::StoredReplicaTableError,
+    > {
+        use data_accelerator_api::StoredReplicaTable;
+        let Some(settings) = ds
+            .acceleration
+            .as_ref()
+            .filter(|a| a.enabled && a.engine == Engine::Cayenne)
+        else {
+            return Ok(StoredReplicaTable::NotReplicated);
+        };
+        if self.state_location_check().is_none() {
+            return Ok(StoredReplicaTable::NotReplicated);
+        }
+        let accelerator = self
+            .accelerator_engine_registry
+            .get_accelerator_engine(settings.engine)
+            .await
+            .ok_or(data_accelerator_api::StoredReplicaTableError::Unsupported)?;
+        accelerator.stored_replica_table(ds, &ds.from).await
+    }
+
+    fn report_replica_load_error(
+        &self,
+        ds: &Dataset,
+        source: data_accelerator_api::StoredReplicaTableError,
+    ) -> Error {
+        let message = replica_dataset_load_error_message(&ds.name.to_string(), &source);
+        self.status.update_dataset(
+            &ds.name,
+            status::ComponentStatus::error_with_message(&message),
+        );
+        warn_spaced!(
+            self.spaced_tracer,
+            key = load_failure_log_key(&ds.name),
+            "{message}"
+        );
+        Error::StoredReplicaTable {
+            dataset: ds.name.clone(),
+            source,
+        }
+    }
+
+    async fn load_replica_dataset(
+        &self,
+        ds: &Dataset,
+        stored: std::result::Result<
+            data_accelerator_api::StoredReplicaTable,
+            data_accelerator_api::StoredReplicaTableError,
+        >,
+    ) -> Result<()> {
+        use data_accelerator_api::StoredReplicaTable;
+        match stored.map_err(|source| self.report_replica_load_error(ds, source))? {
+            StoredReplicaTable::Present {
+                schema,
+                primary_key,
+                recorded_address,
+            } => {
+                let replaces_table = self.df.table_exists(&ds.name);
+                self.df
+                    .register_read_replica(
+                        ds,
+                        schema,
+                        primary_key,
+                        recorded_address,
+                        self.secrets(),
+                    )
+                    .await
+                    .inspect_err(|source| {
+                        warn_spaced!(
+                            self.spaced_tracer,
+                            key = load_failure_log_key(&ds.name),
+                            "{source}"
+                        );
+                    })
+                    .map_err(|source| Error::UnableToCreateAcceleratedTable {
+                        dataset: ds.name.clone(),
+                        source: Box::new(source),
+                    })?;
+                if replaces_table {
+                    self.df.clear_cached_plans().await;
+                    self.invalidate_cached_results_for(&ds.name).await;
+                } else {
+                    metrics::datasets::COUNT.add(1, &[KeyValue::new("engine", "cayenne")]);
+                }
+                Ok(())
+            }
+            StoredReplicaTable::NotArrived {
+                recorded_address,
+                configured_address,
+            } => {
+                let error = Error::ReplicaTableNotArrived {
+                    dataset: ds.name.clone(),
+                    configured_address,
+                };
+                let message = error.to_string();
+                if self.status.dataset_waiting_for_arrival(&ds.name).is_none() {
+                    tracing::info!("{message}");
+                }
+                self.status
+                    .set_dataset_read_replica(&ds.name, recorded_address, Some(message));
+                if !self.df.table_exists(&ds.name) {
+                    self.status
+                        .update_dataset(&ds.name, status::ComponentStatus::Initializing);
+                }
+                Err(error)
+            }
+            StoredReplicaTable::NotReplicated => Ok(()),
+        }
+    }
+
     async fn try_load_dataset_once(
         &self,
         ds: Arc<Dataset>,
@@ -887,6 +1005,14 @@ impl Runtime {
         let spaced_tracer = Arc::clone(&self.spaced_tracer);
 
         preflight_dataset(&ds, self.role(), &self.status, &spaced_tracer)?;
+
+        let stored = self.stored_replica_table(&ds).await;
+        if !matches!(
+            stored,
+            Ok(data_accelerator_api::StoredReplicaTable::NotReplicated)
+        ) {
+            return self.load_replica_dataset(&ds, stored).await;
+        }
 
         // Deferred path. Each connector factory decides via
         // `static_schema()` whether the dataset can be registered
@@ -1145,7 +1271,8 @@ impl Runtime {
         // from its acceleration, and then it does not wait.
         let waits_for_source = parking_lot::Mutex::new(match Self::waits_for_source_reason(&ds) {
             Some(reason)
-                if !bootstrap_status.is_pending()
+                if self.status.dataset_read_replica(&ds.name).is_none()
+                    && !bootstrap_status.is_pending()
                     && crate::dataconnector::sink::recorded_checkpoint_schema(&ds)
                         .await
                         .is_some() =>
@@ -2362,6 +2489,25 @@ impl Runtime {
         // starts after it and still lands on the old registration.
         self.invalidate_cached_results_for(&ds.name).await;
 
+        if !matches!(
+            self.stored_replica_table(&ds).await,
+            Ok(data_accelerator_api::StoredReplicaTable::NotReplicated)
+        ) {
+            // A replacement may have been an instance-local acceleration with a schedule.
+            if let Err(error) = Arc::clone(&self)
+                .remove_dataset_or_view_schedule(&ds.name)
+                .await
+            {
+                tracing::warn!(
+                    "Failed to remove the old refresh schedule for dataset '{}': {error}",
+                    ds.name
+                );
+            }
+            // The caller queues the normal load with cancellation and backoff.
+            // Its generation is installed over the table currently serving.
+            return Some(bootstrap);
+        }
+
         // A `mode: file_create` that waited for this instance to write the
         // dataset drops the acceleration now that it does: the accelerator
         // initializes the dataset again, rather than the table being swapped
@@ -3309,6 +3455,11 @@ impl Runtime {
                         }
                         continue;
                     }
+                    // A failed check returns before the generation lock that revokes the
+                    // superseded load's bootstrap, and that load may be asleep in backoff.
+                    if retrying_state_location(err) && still_loading.contains(&ds.name) {
+                        self.df.revoke_accelerator_bootstrap(&ds.name);
+                    }
                     self.df.awaiting_accelerator_reinitialization(&ds.name)
                 }
                 None => {
@@ -3326,6 +3477,7 @@ impl Runtime {
                 // unloaded here and queued behind the parent's load below, exactly like a
                 // newly added child.
                 if let Some(parent) = localpod_parent(ds)
+                    && self.status.dataset_read_replica(&ds.name).is_none()
                     && (added_futures.contains_key(&parent)
                         || is_queued_localpod(&localpod_by_parent, &parent))
                 {
@@ -3464,7 +3616,9 @@ impl Runtime {
                 && existing_datasets
                     .iter()
                     .any(|current| current.name == ds.name);
-            if let Some(parent) = localpod_parent(ds) {
+            if let Some(parent) = localpod_parent(ds)
+                && self.status.dataset_read_replica(&ds.name).is_none()
+            {
                 localpod_by_parent.entry(parent).or_default().push((
                     Arc::clone(ds),
                     bootstrap_status,
@@ -3651,6 +3805,8 @@ impl Runtime {
         &self,
         datasets: &[Arc<Dataset>],
     ) -> HashMap<TableReference, Result<AcceleratorBootstrap>> {
+        use data_accelerator_api::StoredReplicaTableError;
+
         let spaced_tracer = Arc::clone(&self.spaced_tracer);
 
         let init_futures = datasets.iter().map(|ds| {
@@ -3696,6 +3852,40 @@ impl Runtime {
                         return (ds.name.clone(), Err(err));
                     }
                 };
+
+                // A copy's load retries catalog and table arrival. Initializing
+                // here would run writer bootstrap before those retries start.
+                match self.stored_replica_table(&ds).await {
+                    Ok(data_accelerator_api::StoredReplicaTable::NotReplicated) => {}
+                    Ok(
+                        data_accelerator_api::StoredReplicaTable::Present {
+                            recorded_address, ..
+                        }
+                        | data_accelerator_api::StoredReplicaTable::NotArrived {
+                            recorded_address,
+                            ..
+                        },
+                    ) => {
+                        status.set_dataset_read_replica(&ds.name, recorded_address, None);
+                        return (ds.name.clone(), Ok(BootstrapStatus::None.into()));
+                    }
+                    // A writer still needs its full bootstrap when the check recovers.
+                    Err(source @ StoredReplicaTableError::StateLocationCheck { .. }) => {
+                        metrics::datasets::LOAD_ERROR.add(1, &[]);
+                        return (
+                            ds.name.clone(),
+                            Err(self.report_replica_load_error(&ds, source)),
+                        );
+                    }
+                    // The dataset load repeats this check and reports the failure.
+                    Err(source) => {
+                        tracing::debug!(
+                            "Skipping acceleration bootstrap for dataset '{}': {source}",
+                            ds.name
+                        );
+                        return (ds.name.clone(), Ok(BootstrapStatus::None.into()));
+                    }
+                }
 
                 match df
                     .initialize_accelerator(Arc::clone(&ds), accelerator)
@@ -3984,12 +4174,44 @@ fn newest_by_time_without_overlap_warning(dataset_name: &str, time_column: &str)
     )
 }
 
+fn replica_dataset_load_error_message(
+    dataset: &str,
+    source: &data_accelerator_api::StoredReplicaTableError,
+) -> String {
+    match source {
+        data_accelerator_api::StoredReplicaTableError::StateLocationCheck { source } => {
+            source.to_string()
+        }
+        data_accelerator_api::StoredReplicaTableError::Storage { source } => format!(
+            "Failed to load dataset '{dataset}' (cayenne) from its state location. Check that `runtime.state.location` is correct and accessible. See {RUNTIME_STATE_DOCS}. Cause: {source}"
+        ),
+        data_accelerator_api::StoredReplicaTableError::Unsupported => {
+            format!("Failed to load dataset '{dataset}' (cayenne): {source}")
+        }
+    }
+}
+
+/// Whether `err` is a load that failed because the state location's startup check has not
+/// passed yet.
+fn retrying_state_location(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::StoredReplicaTable {
+            source: data_accelerator_api::StoredReplicaTableError::StateLocationCheck { .. },
+            ..
+        }
+    )
+}
+
 /// Whether a dataset whose accelerator failed to initialize with `err` retries the
 /// initialization: the failure is an object store request a retry can clear, such
 /// as `runtime.state.location` being unreachable at startup, or a read waiting
 /// for reconciliation of a write whose outcome is unknown. The latter retries
 /// initialization, never the original write.
 pub(super) fn retries_initialization(err: &Error) -> bool {
+    if retrying_state_location(err) {
+        return true;
+    }
     matches!(err, Error::AcceleratorInitializationFailed { .. })
         && (runtime_acceleration::is_transient_object_store_failure(err)
             || std::iter::successors(Some(err as &dyn std::error::Error), |error| error.source())
@@ -4651,6 +4873,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn replica_storage_load_error_explains_how_to_check_the_state_location() {
+        let error = data_accelerator_api::StoredReplicaTableError::Storage {
+            source: "permission denied".into(),
+        };
+        assert_eq!(
+            replica_dataset_load_error_message("orders", &error),
+            "Failed to load dataset 'orders' (cayenne) from its state location. Check that `runtime.state.location` is correct and accessible. See https://spiceai.org/docs/reference/spicepod/runtime#runtimestate. Cause: permission denied"
+        );
+    }
 
     #[test]
     fn initialization_retries_pending_recovery_but_never_an_untyped_ambiguous_write() {
@@ -5449,6 +5682,7 @@ mod tests {
     };
     use crate::parameters::ParameterSpec;
     use async_trait::async_trait;
+    use data_accelerator_api::{StoredReplicaTable, StoredReplicaTableError};
     use datafusion::datasource::TableProvider;
     use std::any::Any;
     use std::future::Future;
@@ -5457,6 +5691,7 @@ mod tests {
 
     struct CountingConnectorFactory {
         creates: Arc<AtomicUsize>,
+        connector: Arc<dyn DataConnector>,
     }
 
     impl DataConnectorFactory for CountingConnectorFactory {
@@ -5470,9 +5705,10 @@ mod tests {
             _context: &'a dyn crate::dataconnector::ConnectorContext,
         ) -> Pin<Box<dyn Future<Output = NewDataConnectorResult> + Send + 'a>> {
             let creates = Arc::clone(&self.creates);
+            let connector = Arc::clone(&self.connector);
             Box::pin(async move {
                 creates.fetch_add(1, Ordering::SeqCst);
-                Ok(Arc::new(CountingConnector) as Arc<dyn DataConnector>)
+                Ok(connector)
             })
         }
 
@@ -5521,6 +5757,7 @@ mod tests {
             "counting_on_demand",
             Arc::new(CountingConnectorFactory {
                 creates: Arc::clone(&creates),
+                connector: Arc::new(CountingConnector),
             }),
         )
         .await;
@@ -5545,6 +5782,517 @@ mod tests {
             Some(&status::ComponentStatus::Ready)
         );
         assert!(runtime.df.has_pending_initializations());
+    }
+
+    #[tokio::test]
+    async fn unusable_state_location_retries_the_edited_dataset_and_cancels_removal() {
+        let directory = tempfile::tempdir().expect("isolated state location");
+        let state = directory.path().join("state");
+        std::fs::write(&state, "blocks directory creation").expect("block state location");
+        let cause = std::fs::create_dir_all(&state).expect_err("state is a file");
+        let expected = format!(
+            "Acceleration initialization failed: Failed to initialize local filesystem for shared state location check at {}: {cause}",
+            state.display()
+        );
+        let accelerated = |from, name| {
+            let mut ds = spicepod_dataset(from, name);
+            ds.acceleration = Some(spicepod::acceleration::Acceleration {
+                enabled: true,
+                engine: Some("cayenne".into()),
+                mode: spicepod::acceleration::Mode::File,
+                ..Default::default()
+            });
+            ds
+        };
+        let mut app = app::AppBuilder::new("startup_retry")
+            .with_dataset(accelerated("unavailable:old", "orders"))
+            .with_dataset(accelerated("unavailable:gone", "removed"))
+            .build();
+        app.runtime
+            .params
+            .insert("cayenne_vnext".into(), "enabled".into());
+        app.runtime.state = Some(spicepod::component::runtime::RuntimeState {
+            location: url::Url::from_file_path(&state)
+                .expect("state URL")
+                .to_string(),
+            params: None,
+        });
+        let runtime = Arc::new(
+            crate::Runtime::builder()
+                .with_app(app.clone())
+                .build()
+                .await,
+        );
+        runtime
+            .accelerator_engine_registry
+            .register_accelerator_engine(
+                Engine::Cayenne,
+                Arc::new(accelerator_cayenne::CayenneAccelerator::new()),
+            )
+            .await;
+        Arc::clone(&runtime).set_components_initializing().await;
+        let loading = tokio::spawn(Arc::clone(&runtime).load_datasets());
+        let orders = TableReference::bare("orders");
+        let removed = TableReference::bare("removed");
+        assert!(
+            test_framework::utils::wait_until_true(Duration::from_secs(5), || async {
+                [&orders, &removed].iter().all(|name| {
+                    runtime.dataset_loads.is_active(name)
+                        && matches!(runtime.status.get_dataset_status(name), Some(status::ComponentStatus::Error(Some(message))) if message == expected)
+                })
+            })
+            .await,
+            "both loads should report the check error while retrying: {:?}",
+            runtime.status.get_dataset_statuses()
+        );
+
+        register_connector_factory("schema_only", Arc::new(SchemaOnlyConnectorFactory)).await;
+        app.datasets = vec![accelerated("schema_only:new", "orders")];
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                Arc::clone(&runtime).apply_app(Arc::new(app))
+            )
+            .await
+            .expect("edits must not wait for store recovery")
+        );
+        tokio::time::timeout(Duration::from_secs(5), loading)
+            .await
+            .expect("both original loads were superseded")
+            .expect("join startup");
+        assert!(!runtime.dataset_loads.is_active(&removed));
+        assert!(
+            runtime.dataset_loads.is_active(&orders),
+            "the replacement must own a retry"
+        );
+        assert_eq!(
+            runtime
+                .status
+                .get_dataset_status(&orders)
+                .as_ref()
+                .and_then(status::ComponentStatus::error_message),
+            Some(expected.as_str())
+        );
+
+        std::fs::remove_file(&state).expect("unblock the writer");
+        assert!(
+            test_framework::utils::wait_until_true(Duration::from_secs(30), || async {
+                runtime.df.table_exists(&orders)
+            })
+            .await,
+            "the edited source must load after recovery: {:?}",
+            runtime.status.get_dataset_statuses()
+        );
+        let table = runtime.df.get_table(&orders).await.expect("edited table");
+        assert_eq!(table.schema().fields(), empty_table().schema().fields());
+        assert!(!runtime.df.table_exists(&removed));
+        runtime.status.mark_shutdown();
+    }
+
+    #[tokio::test]
+    async fn read_replica_loads_full_changes_and_append_with_zero_connector_calls() {
+        use arrow_schema::{DataType, Field, Schema};
+        use datafusion::common::{Constraint, Constraints};
+        use spicepod::{
+            acceleration::{Mode, RefreshMode},
+            component::runtime::RuntimeState,
+        };
+
+        let creates = Arc::new(AtomicUsize::new(0));
+        register_connector_factory(
+            "replica_never_connect",
+            Arc::new(CountingConnectorFactory {
+                creates: Arc::clone(&creates),
+                connector: Arc::new(CountingConnector),
+            }),
+        )
+        .await;
+
+        let local_creates = Arc::new(AtomicUsize::new(0));
+        register_connector_factory(
+            "replica_local_test",
+            Arc::new(CountingConnectorFactory {
+                creates: Arc::clone(&local_creates),
+                connector: Arc::new(SchemaOnlyConnector),
+            }),
+        )
+        .await;
+
+        let directory = tempfile::tempdir().expect("isolated state location");
+        let location = url::Url::from_directory_path(directory.path())
+            .expect("state location URL")
+            .to_string();
+        let build_app = |with_missing_secrets: bool| {
+            let mut builder = app::AppBuilder::new("copy_load");
+            for (name, refresh_mode) in [
+                ("orders_full", RefreshMode::Full),
+                ("orders_changes", RefreshMode::Changes),
+                ("orders_append", RefreshMode::Append),
+                ("orders_late", RefreshMode::Full),
+            ] {
+                let mut dataset = spicepod_dataset("replica_never_connect:orders", name);
+                if with_missing_secrets {
+                    dataset.params =
+                        Some(spicepod::param::Params::from_string_map(HashMap::from([(
+                            "password".into(),
+                            "${ env:SPICE_REPLICA_TEST_MISSING_PASSWORD }".into(),
+                        )])));
+                }
+                dataset.acceleration = Some(spicepod::acceleration::Acceleration {
+                    enabled: true,
+                    engine: Some("cayenne".into()),
+                    mode: Mode::File,
+                    refresh_check_interval: (refresh_mode == RefreshMode::Full)
+                        .then(|| "10m".into()),
+                    refresh_mode: Some(refresh_mode),
+                    refresh_on_startup: spicepod::acceleration::RefreshOnStartup::Always,
+                    ..Default::default()
+                });
+                builder = builder.with_dataset(dataset);
+            }
+            if with_missing_secrets {
+                builder = builder
+                    .with_dataset(spicepod_dataset("replica_local_test:any", "instance_local"));
+            }
+            let mut app = builder.build();
+            app.runtime
+                .params
+                .insert("cayenne_vnext".into(), "enabled".into());
+            app.runtime.state = Some(RuntimeState {
+                location: location.clone(),
+                params: None,
+            });
+            app
+        };
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "OrderId",
+            DataType::Int64,
+            false,
+        )]));
+        let constraints = Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]);
+        let writer_app = build_app(false);
+        let writer = Arc::new(
+            crate::Runtime::builder()
+                .with_app(writer_app.clone())
+                .build()
+                .await,
+        );
+        writer
+            .accelerator_engine_registry
+            .register_accelerator_engine(
+                Engine::Cayenne,
+                Arc::new(accelerator_cayenne::CayenneAccelerator::new()),
+            )
+            .await;
+        let writer_datasets =
+            Arc::clone(&writer).get_valid_datasets(&Arc::new(writer_app), LogErrors(false));
+        let store_orders = |dataset: Arc<Dataset>| {
+            let writer = Arc::clone(&writer);
+            let schema = Arc::clone(&schema);
+            let constraints = constraints.clone();
+            async move {
+                let settings = dataset.acceleration.as_ref().expect("file acceleration");
+                let provider = writer
+                    .accelerator_engine_registry
+                    .create_accelerator_table(
+                        dataset.name.clone(),
+                        Arc::clone(&schema),
+                        Some(&constraints),
+                        settings,
+                        writer.secrets(),
+                        Some(dataset.as_ref()),
+                        Arc::clone(&writer.df.ctx),
+                    )
+                    .await
+                    .expect("create writer table");
+                writer
+                    .df
+                    .ctx
+                    .register_table(dataset.name.clone(), provider)
+                    .expect("register writer table");
+                writer
+                    .df
+                    .ctx
+                    .sql(&format!("INSERT INTO {} VALUES (7), (42)", dataset.name))
+                    .await
+                    .expect("plan test insert")
+                    .collect()
+                    .await
+                    .expect("commit two rows");
+            }
+        };
+        for dataset in &writer_datasets {
+            if dataset.name.table() != "orders_late" {
+                store_orders(Arc::clone(dataset)).await;
+            }
+        }
+
+        let change_source = writer_datasets
+            .iter()
+            .find(|dataset| dataset.name.table() == "orders_changes")
+            .expect("writer change-feed dataset");
+        assert_eq!(
+            crate::Runtime::waits_for_source_reason(change_source).as_deref(),
+            Some("`refresh_mode: changes`")
+        );
+        assert!(matches!(
+            writer
+                .try_load_dataset_once(Arc::clone(change_source), BootstrapStatus::None, None)
+                .await,
+            Err(crate::Error::AcceleratedTableInvalidChanges { .. })
+        ));
+        assert_eq!(
+            creates.swap(0, Ordering::SeqCst),
+            1,
+            "the writer attempted its source"
+        );
+
+        // Present the committed local objects under a copy role, just as a
+        // moved format record would be seen on a replicated location.
+        std::fs::write(
+            directory.path().join("_spice/format.json"),
+            r#"{"format-version":1,"location":"s3://us-bucket/spice"}"#,
+        )
+        .expect("write the copied format record");
+        let replica = Arc::new(
+            crate::Runtime::builder()
+                .with_app(build_app(true))
+                .build()
+                .await,
+        );
+        replica
+            .accelerator_engine_registry
+            .register_accelerator_engine(
+                Engine::Cayenne,
+                Arc::new(
+                    super::super::dataset_initialization::tests::FlakyInitAccelerator::new(
+                        Arc::new(accelerator_cayenne::CayenneAccelerator::new()),
+                    ),
+                ),
+            )
+            .await;
+        Arc::clone(&replica).set_components_initializing().await;
+        let loading = tokio::spawn(Arc::clone(&replica).load_datasets());
+        let late = TableReference::bare("orders_late");
+        assert!(
+            test_framework::utils::wait_until_true(Duration::from_secs(15), || async {
+                replica.status.dataset_waiting_for_arrival(&late).is_some()
+            })
+            .await,
+            "late table remains initializing while it arrives"
+        );
+        assert_eq!(
+            replica.status.dataset_waiting_for_arrival(&late),
+            Some(format!(
+                "Dataset 'orders_late' (cayenne) has not arrived in '{location}' yet. Check that replication into this location is running; the instance retries."
+            ))
+        );
+        assert_eq!(
+            replica.status.get_dataset_statuses().get(&late),
+            Some(&status::ComponentStatus::Initializing)
+        );
+        assert!(!replica.df.table_exists(&late));
+        assert_eq!(creates.load(Ordering::SeqCst), 0);
+
+        let late_dataset = writer_datasets
+            .iter()
+            .find(|dataset| dataset.name == late)
+            .expect("writer dataset held back");
+        store_orders(Arc::clone(late_dataset)).await;
+
+        for name in [
+            "orders_full",
+            "orders_changes",
+            "orders_append",
+            "orders_late",
+        ] {
+            let table_ref = TableReference::bare(name);
+            assert!(
+                test_framework::utils::wait_until_true(Duration::from_secs(15), || async {
+                    replica.status.get_dataset_statuses().get(&table_ref)
+                        == Some(&status::ComponentStatus::Ready)
+                })
+                .await,
+                "{name} must be serving, statuses: {:?}",
+                replica.status.get_dataset_statuses()
+            );
+            let table = replica
+                .df
+                .get_table(&table_ref)
+                .await
+                .expect("replica table");
+            assert_eq!(table.schema().fields(), schema.fields());
+            assert_eq!(table.constraints(), Some(&constraints));
+            assert_eq!(
+                replica.status.dataset_writer(&table_ref),
+                status::WriterKnown::ReadReplica("s3://us-bucket/spice".into()),
+            );
+            assert_eq!(
+                replica.status.dataset_freshness(&table_ref).next_refresh,
+                None
+            );
+            let accelerated = spice_table::find_layer::<crate::accelerated::AcceleratedTable>(
+                table.as_ref(),
+                spice_table::LayerWalk::Read,
+            )
+            .expect("read-only acceleration registered");
+            assert!(accelerated.refresh_trigger().is_none());
+            let refresh_error = format!(
+                "Failed to refresh dataset '{name}' (cayenne): this instance is a read replica of 's3://us-bucket/spice' and does not refresh datasets. Refresh it on the deployment that writes that location."
+            );
+            assert_eq!(
+                replica
+                    .df
+                    .refresh_table(&table_ref, None)
+                    .await
+                    .expect_err("refuse API refresh")
+                    .to_string(),
+                refresh_error
+            );
+            assert_eq!(
+                accelerated
+                    .trigger_refresh(None)
+                    .await
+                    .expect_err("refuse direct refresh")
+                    .to_string(),
+                refresh_error
+            );
+            assert_eq!(
+                accelerated
+                    .trigger_reload()
+                    .await
+                    .expect_err("refuse direct reload trigger")
+                    .to_string(),
+                refresh_error
+            );
+            assert_eq!(
+                replica
+                    .df
+                    .update_refresh_sql(table_ref.clone(), "invalid SQL".to_string())
+                    .await
+                    .expect_err("refuse changing refresh SQL")
+                    .to_string(),
+                refresh_error
+            );
+            assert_eq!(
+                replica
+                    .df
+                    .update_partition_filters(table_ref.clone(), None)
+                    .await
+                    .expect_err("refuse changing refresh partitions")
+                    .to_string(),
+                refresh_error
+            );
+            let write_error = format!(
+                "Failed to write to dataset '{name}' (cayenne): this instance is a read replica of 's3://us-bucket/spice' and does not write to datasets. Write to it on the deployment that writes that location."
+            );
+            assert_eq!(
+                replica
+                    .df
+                    .write_data(
+                        &table_ref,
+                        crate::dataupdate::DataUpdate {
+                            schema: Arc::clone(&schema),
+                            data: vec![],
+                            update_type: crate::dataupdate::UpdateType::Append,
+                        }
+                    )
+                    .await
+                    .expect_err("refuse write API")
+                    .to_string(),
+                write_error
+            );
+            let write = replica
+                .df
+                .ctx
+                .sql(&format!("INSERT INTO {name} VALUES (99)"))
+                .await
+                .expect("plan insert against the read replica");
+            assert!(
+                write
+                    .collect()
+                    .await
+                    .expect_err("refuse SQL insert")
+                    .to_string()
+                    .ends_with(&write_error)
+            );
+            let rows = replica
+                .df
+                .ctx
+                .sql(&format!(
+                    r#"SELECT "OrderId" FROM {name} ORDER BY "OrderId""#
+                ))
+                .await
+                .expect("plan stored query")
+                .collect()
+                .await
+                .expect("query copied rows");
+            assert_eq!(
+                arrow::util::pretty::pretty_format_batches(&rows)
+                    .expect("format rows")
+                    .to_string(),
+                "+---------+\n| OrderId |\n+---------+\n| 7       |\n| 42      |\n+---------+"
+            );
+        }
+        assert_eq!(replica.status.dataset_waiting_for_arrival(&late), None);
+        let app = replica.read_app().await.expect("replica Spicepod");
+        let configured = Arc::clone(&replica).get_valid_datasets(&app, LogErrors(false));
+        let info = crate::dataset_info::dataset_infos(&replica.df, &configured, true);
+        let orders = info
+            .iter()
+            .find(|info| info.name == "orders_full")
+            .expect("orders listed in status");
+        assert_eq!(orders.writer, None);
+        tokio::time::timeout(Duration::from_secs(10), loading)
+            .await
+            .expect("late arrival finishes load")
+            .expect("dataset load task");
+        assert_eq!(local_creates.load(Ordering::SeqCst), 1);
+        let local = replica
+            .df
+            .get_table(&TableReference::bare("instance_local"))
+            .await
+            .expect("instance-local source provider");
+        assert_eq!(local.schema().field(0).name(), "id");
+
+        let mut reloaded = build_app(true);
+        let changed = reloaded
+            .datasets
+            .iter_mut()
+            .find(|dataset| dataset.name == "orders_full")
+            .expect("full dataset");
+        changed
+            .acceleration
+            .as_mut()
+            .expect("configured acceleration")
+            .on_zero_results = spicepod::acceleration::ZeroResultsAction::UseSource;
+        assert!(Arc::clone(&replica).apply_app(Arc::new(reloaded)).await);
+        let full = TableReference::bare("orders_full");
+        assert!(
+            test_framework::utils::wait_until_true(Duration::from_secs(15), || async {
+                replica.status.get_dataset_statuses().get(&full)
+                    == Some(&status::ComponentStatus::Ready)
+            })
+            .await,
+            "reloaded copy is ready"
+        );
+        let fallback = replica
+            .df
+            .ctx
+            .sql(r#"SELECT "OrderId" FROM orders_full WHERE "OrderId" = 0"#)
+            .await
+            .expect("plan a fallback query")
+            .collect()
+            .await
+            .expect_err("refuse source fallback");
+        assert!(fallback.to_string().contains(
+            "this instance is a read replica of 's3://us-bucket/spice' and does not read the source."
+        ), "{fallback}");
+        assert_eq!(creates.load(Ordering::SeqCst), 0);
+        assert_eq!(local_creates.load(Ordering::SeqCst), 1);
+        replica.status.mark_shutdown();
+        writer.status.mark_shutdown();
     }
 
     #[tokio::test]
@@ -6943,6 +7691,14 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
     #[async_trait::async_trait]
     impl data_accelerator_api::DataAccelerator for RecordingAccelerator {
+        async fn stored_replica_table(
+            &self,
+            _source: &dyn runtime_acceleration::AccelerationSource,
+            _declared_from: &str,
+        ) -> std::result::Result<StoredReplicaTable, StoredReplicaTableError> {
+            Err(StoredReplicaTableError::Unsupported)
+        }
+
         fn supports_scan_replanning(
             &self,
             _provider: &dyn datafusion::catalog::TableProvider,
