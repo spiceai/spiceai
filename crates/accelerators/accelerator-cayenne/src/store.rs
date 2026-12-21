@@ -418,15 +418,15 @@ impl data_accelerator_api::MetadataSchema for CayenneMetadataSchema {
 }
 
 /// A refusal of [`AcceleratedStore::overwrite_with_schema`] that changed nothing and
-/// succeeds once read again, marked retriable so the refresh loads the rows again;
-/// any other error as it is.
+/// that the same table gets past once the rows are read again, marked retriable so the
+/// refresh loads them again; any other error as it is. A write conflict is not one: it
+/// refuses a table another instance took over, which every retry through this one meets.
 fn retyping_overwrite_error(error: cayenne::provider::Error) -> BoxError {
     use cayenne::provider::Error;
     match error {
         Error::TableSchemaChanging { .. }
         | Error::SchemaChangedBeforeRetyping { .. }
-        | Error::WritesStillRunning { .. }
-        | Error::WriteConflict { .. } => Box::new(RetriableError::DataWriteError {
+        | Error::WritesStillRunning { .. } => Box::new(RetriableError::DataWriteError {
             source: Box::new(error),
         }),
         error => Box::new(error),
@@ -479,7 +479,8 @@ mod tests {
 
     /// A replacement of the rows and schema that was refused before it changed
     /// anything, and succeeds once the rows are read again, is retried by the
-    /// refresh; a refusal no retry changes, such as a key column's new type, is not.
+    /// refresh; a refusal no retry through this table gets past, such as a key
+    /// column's new type or a table another instance took over, is not.
     #[test]
     fn a_retyping_overwrite_marks_only_refusals_a_retry_gets_past_as_retriable() {
         use datafusion_table_providers::util::retriable_error::is_retriable_error;
@@ -494,14 +495,19 @@ mod tests {
                 table: table(),
                 waited_secs: 30,
             },
-            Error::WriteConflict { table: table() },
         ] {
             let text = error.to_string();
             assert!(retriable(error), "{text}");
         }
-        assert!(!retriable(Error::InvalidConfiguration {
-            table: table(),
-            message: "column 'id' is part of the table's key or partition spec".to_string(),
-        }));
+        for error in [
+            Error::WriteConflict { table: table() },
+            Error::InvalidConfiguration {
+                table: table(),
+                message: "column 'id' is part of the table's key or partition spec".to_string(),
+            },
+        ] {
+            let text = error.to_string();
+            assert!(!retriable(error), "{text}");
+        }
     }
 }
