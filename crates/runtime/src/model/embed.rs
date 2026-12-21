@@ -21,8 +21,8 @@ use crate::token_providers::databricks::{
     model_error,
 };
 use bytes::Bytes;
-use cache::CacheProvider;
 use cache::result::embeddings::CachedEmbeddingResult;
+use cache::{CacheProvider, ScopedCache};
 #[cfg(feature = "models")]
 use itertools::Itertools;
 use llms::HealthCheck;
@@ -79,6 +79,12 @@ pub async fn try_to_embedding(
     token_provider_registry: Arc<TokenProviderRegistry>,
     embeddings_cache: Option<Arc<dyn CacheProvider<CachedEmbeddingResult> + Send + Sync>>,
 ) -> Result<Arc<dyn Embed>, EmbedError> {
+    // Two models can name the same provider model and reach different endpoints, which can
+    // serve different models, so each model reads only the entries it wrote.
+    let embeddings_cache = embeddings_cache.map(|cache| {
+        Arc::new(ScopedCache::new(cache, component.name.as_str()))
+            as Arc<dyn CacheProvider<CachedEmbeddingResult> + Send + Sync>
+    });
     let string_params: HashMap<String, String> = component
         .params
         .iter()

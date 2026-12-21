@@ -27,7 +27,12 @@ use llms::embeddings::{Embed, Error as EmbedError};
 use opentelemetry::KeyValue;
 use runtime_metrics as metrics;
 use snafu::prelude::*;
-use spicepod::component::embeddings::{EmbeddingPrefix, Embeddings};
+use spicepod::component::{
+    embeddings::{EmbeddingPrefix, Embeddings},
+    route::ModelRoute,
+};
+
+use super::model::{RouteSection, route_problems};
 
 /// How long a Spicepod change waits for each model it loads before it applies the rest of the
 /// change. The datasets that use a model still loading retry until it loads; the views fail.
@@ -48,6 +53,11 @@ impl Runtime {
             for in_embed in &app.embeddings {
                 self.status
                     .update_embedding(&in_embed.name, status::ComponentStatus::Initializing);
+            }
+            // Routes last: a route loads once one of its targets loads.
+            let (routes, models): (Vec<&Embeddings>, Vec<&Embeddings>) =
+                app.embeddings.iter().partition(|e| e.route.is_some());
+            for in_embed in models.into_iter().chain(routes) {
                 self.load_embedding(in_embed, None).await;
             }
         }
@@ -87,7 +97,11 @@ impl Runtime {
 
     /// One attempt to load `in_embed`, reported in its status, metrics and logs.
     async fn try_load_embedding(&self, in_embed: &Embeddings) -> Result<()> {
-        match self.build_embedding(in_embed).await {
+        let built = match &in_embed.route {
+            Some(route) => self.build_embedding_route(in_embed, route).await,
+            None => self.build_embedding(in_embed).await,
+        };
+        match built {
             Ok(e) => {
                 self.embeds
                     .write()
@@ -151,12 +165,50 @@ impl Runtime {
             .context(UnableToInitializeEmbeddingModelSnafu)
     }
 
+    /// The route `route` of `in_embed`. It fails, and the load retries, while none of its targets
+    /// is loaded.
+    async fn build_embedding_route(
+        &self,
+        in_embed: &Embeddings,
+        route: &ModelRoute,
+    ) -> Result<TaskEmbed> {
+        let embeddings = self
+            .read_app()
+            .await
+            .map_or_default(|app| app.embeddings.clone());
+        let entries: Vec<(&str, Option<&ModelRoute>)> = embeddings
+            .iter()
+            .map(|e| (e.name.as_str(), e.route.as_ref()))
+            .collect();
+        let problems = route_problems(
+            RouteSection::Embeddings,
+            &in_embed.name,
+            &in_embed.from,
+            route,
+            &entries,
+        );
+        if !problems.is_empty() {
+            return Err(crate::Error::InvalidEmbeddingRoute {
+                problems: problems.join(" "),
+            });
+        }
+        let router =
+            workers::EmbeddingRouter::new(in_embed.name.clone(), route, Arc::clone(&self.embeds))
+                .await
+                .boxed()
+                .context(UnableToInitializeEmbeddingModelSnafu)?;
+        TaskEmbed::new(in_embed.name.as_str(), Arc::new(router))
+            .await
+            .boxed()
+            .context(UnableToInitializeEmbeddingModelSnafu)
+    }
+
     async fn remove_embedding(&self, in_embed: &Embeddings) {
         if self.embeds.write().await.remove(&in_embed.name).is_some() {
             tracing::info!("Embedding Model {} has been unloaded", in_embed.name);
             metrics::embeddings::COUNT.add(-1, &embedding_labels(in_embed));
         }
-        // Cached embeddings are keyed by model name or provider model id, not by configuration.
+        // Each model's cached embeddings are scoped by its name, not by its configuration.
         if let Some(cache) = self.datafusion().embeddings_cache_provider() {
             cache.invalidate_all().await;
         }
@@ -225,12 +277,14 @@ pub(crate) fn changed_embeddings(current_app: &App, new_app: &App) -> HashSet<St
 }
 
 fn embedding_labels(in_embed: &Embeddings) -> [KeyValue; 2] {
+    let source = if in_embed.route.is_some() {
+        "route".to_string()
+    } else {
+        in_embed.get_prefix().map_or_default(|x| x.to_string())
+    };
     [
         KeyValue::new("embeddings", in_embed.name.clone()),
-        KeyValue::new(
-            "source",
-            in_embed.get_prefix().map_or_default(|x| x.to_string()),
-        ),
+        KeyValue::new("source", source),
     ]
 }
 
@@ -247,8 +301,10 @@ fn embedding_endpoint_param(embedding: &Embeddings) -> &'static str {
 /// Returns `true` when an embedding model load failure is a mistake in the Spicepod, which no
 /// retry can clear. A Spicepod change loads the model again.
 fn is_permanent_embedding_failure(err: &crate::Error) -> bool {
-    // Only a new endpoint clears a refused redirect.
-    if http_egress::refused_redirect(err).is_some() {
+    // Only a new endpoint clears a refused redirect, and only a Spicepod change a bad route.
+    if http_egress::refused_redirect(err).is_some()
+        || matches!(err, crate::Error::InvalidEmbeddingRoute { .. })
+    {
         return true;
     }
     let crate::Error::UnableToInitializeEmbeddingModel { source } = err else {
@@ -405,6 +461,142 @@ pub(crate) mod tests {
             Some(status::ComponentStatus::Ready)
         ));
         assert!(rt.status.is_ready());
+    }
+
+    fn embedding_route(name: &str, targets: &[&str]) -> Embeddings {
+        let targets: Vec<Value> = targets.iter().map(|t| json!({"model": t})).collect();
+        serde_json::from_value(json!({"name": name, "route": {"targets": targets}}))
+            .expect("a valid embeddings route")
+    }
+
+    /// Two models that name the same provider model at different endpoints each embed with
+    /// their own endpoint, even for input the other answered first.
+    #[tokio::test]
+    async fn models_that_name_one_provider_model_keep_their_own_cached_embeddings() {
+        let first = Provider::accepting();
+        let second = Provider::accepting();
+        let app = AppBuilder::new("embedding_cache_scope")
+            .with_embedding(embedding("first", &serve(&first).await))
+            .with_embedding(embedding("second", &serve(&second).await))
+            .build();
+        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+        rt.load_embeddings().await;
+        let model = async |name: &str| {
+            rt.embeds()
+                .read()
+                .await
+                .get(name)
+                .cloned()
+                .expect("the model is loaded")
+        };
+        let hello = || EmbeddingInput::String("hello".to_string());
+
+        let before = first.requests.load(Ordering::SeqCst);
+        model("first")
+            .await
+            .embed(hello())
+            .await
+            .expect("first embeds");
+        model("first")
+            .await
+            .embed(hello())
+            .await
+            .expect("first embeds again");
+        assert_eq!(
+            first.requests.load(Ordering::SeqCst),
+            before + 1,
+            "the second request must come from the cache"
+        );
+
+        let before = second.requests.load(Ordering::SeqCst);
+        model("second")
+            .await
+            .embed(hello())
+            .await
+            .expect("second embeds");
+        assert_eq!(
+            second.requests.load(Ordering::SeqCst),
+            before + 1,
+            "second must ask its own endpoint, not read what first cached"
+        );
+    }
+
+    /// A route listed before its target loads after it, and embeds with it.
+    #[tokio::test]
+    async fn an_embeddings_route_loads_after_its_targets_and_embeds_with_them() {
+        let provider = Provider::accepting();
+        let app = AppBuilder::new("embedding_route")
+            .with_embedding(embedding_route("embed", &["hosted"]))
+            .with_embedding(embedding("hosted", &serve(&provider).await))
+            .build();
+        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+
+        rt.load_embeddings().await;
+        assert!(matches!(
+            rt.status.get_embedding_status("embed"),
+            Some(status::ComponentStatus::Ready)
+        ));
+        let route = rt
+            .embeds()
+            .read()
+            .await
+            .get("embed")
+            .cloned()
+            .expect("the route is loaded");
+        assert_eq!(route.size(), 1536);
+        let before = provider.requests.load(Ordering::SeqCst);
+        let vectors = route
+            .embed(EmbeddingInput::String("hello".to_string()))
+            .await
+            .expect("hosted embeds");
+        assert_eq!(vectors[0].len(), 1536);
+        assert!(provider.requests.load(Ordering::SeqCst) > before);
+    }
+
+    /// A route waits for a target that does not load yet, and loads once it does.
+    #[tokio::test]
+    async fn an_embeddings_route_loads_once_a_target_loads() {
+        let provider = Arc::new(Provider::default());
+        let app = AppBuilder::new("embedding_route_waits")
+            .with_embedding(embedding("hosted", &serve(&provider).await))
+            .with_embedding(embedding_route("embed", &["hosted"]))
+            .build();
+        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+
+        rt.load_embeddings().await;
+        let status = rt.status.get_embedding_status("embed");
+        assert!(
+            matches!(&status, Some(status::ComponentStatus::Error(Some(message))) if message.contains("No model in embeddings route 'embed' is loaded yet")),
+            "{status:?}"
+        );
+
+        provider.accepting.store(true, Ordering::SeqCst);
+        wait_until(
+            "the route never loaded after its target loaded",
+            async || rt.embeds().read().await.contains_key("embed"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_embeddings_route_with_a_problem_is_not_retried() {
+        let rt = Runtime::builder()
+            .with_app(
+                AppBuilder::new("embedding_route_problem")
+                    .with_embedding(embedding_route("embed", &["missing"]))
+                    .build(),
+            )
+            .build()
+            .await;
+        let err = rt
+            .try_load_embedding(&embedding_route("embed", &["missing"]))
+            .await
+            .expect_err("no such target");
+        assert!(is_permanent_embedding_failure(&err), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "Route 'embed' lists 'missing', which is not an embedding model in this Spicepod. Set the target to the name of a model under embeddings."
+        );
     }
 
     /// A mistake in the Spicepod ends the load; a refusal from the provider does not.

@@ -38,6 +38,10 @@ pub enum RouteStrategy {
     Weighted,
     /// Each target in turn. When one fails, the next one in turn gets the request.
     RoundRobin,
+    /// The target with the lowest recent time to first token, as a moving average. A target
+    /// with no request for a while gets the next one, so the route sees a target that got
+    /// faster. When the pick fails, the others get the request from fastest to slowest.
+    LowestLatency,
 }
 
 impl RouteStrategy {
@@ -48,6 +52,7 @@ impl RouteStrategy {
             Self::Fallback => "fallback",
             Self::Weighted => "weighted",
             Self::RoundRobin => "round_robin",
+            Self::LowestLatency => "lowest_latency",
         }
     }
 }
@@ -245,6 +250,7 @@ mod tests {
             ("fallback", RouteStrategy::Fallback),
             ("weighted", RouteStrategy::Weighted),
             ("round_robin", RouteStrategy::RoundRobin),
+            ("lowest_latency", RouteStrategy::LowestLatency),
         ] {
             let parsed = route(&format!("strategy: {name}\ntargets:\n  - model: a\n"));
             assert_eq!(parsed.strategy, strategy);

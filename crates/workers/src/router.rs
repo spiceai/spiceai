@@ -22,134 +22,25 @@ use async_openai::{
 };
 use chat_api::ApiErrorKind;
 use futures::{TryStreamExt, stream::StreamExt};
-use llms::{
-    chat::{Chat, nsql::SqlGeneration},
-    progress::Progress,
-};
+use llms::chat::{Chat, nsql::SqlGeneration};
 use model_capabilities::{Capability, CapabilityStore, require};
-use rand::{
-    Rng,
-    distr::{Distribution, weighted::WeightedIndex},
-    rng,
-};
-use spicepod::component::route::{ModelRoute, RouteStrategy};
-use std::{
-    collections::HashMap,
-    future::Future,
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::{Duration, Instant},
-};
+use spicepod::component::route::ModelRoute;
+use std::{collections::HashMap, future::Future, sync::Arc};
 use tokio::sync::RwLock;
 use tracing::{Instrument, Span};
 
-use crate::metrics::{self, Outcome};
+use crate::route::{Failure, Route, RouteError};
 
-/// How many requests in a row a target may fail before the route passes over it.
-pub const FAILURES_BEFORE_PASSED_OVER: u32 = 3;
-
-/// How long the route passes over a target that failed [`FAILURES_BEFORE_PASSED_OVER`]
-/// requests in a row.
-pub const PASSED_OVER_FOR: Duration = Duration::from_secs(30);
-
-/// A model that sends each request to one of its targets, other models of the Spicepod.
+/// A chat model that sends each request to one of its targets, other chat models of the
+/// Spicepod.
 ///
 /// The strategy picks the order in which the targets get the request. A target that fails
 /// before its first token, or sends none within the route's timeout, hands the request to the
 /// next target in that order. After the first token, the route stays with that target.
 pub struct RouterModel {
-    pub router_name: String,
-    strategy: RouteStrategy,
-    first_token_timeout: Option<Duration>,
-    targets: Vec<Target>,
-    /// The round robin turn: which target the next request starts with.
-    turn: AtomicUsize,
+    route: Route,
     models: Arc<RwLock<HashMap<String, Arc<dyn Chat>>>>,
     capabilities: Arc<RwLock<CapabilityStore>>,
-}
-
-struct Target {
-    model: String,
-    weight: u32,
-    health: Health,
-}
-
-/// A target's recent failures, so the route passes over a target that keeps failing.
-#[derive(Default)]
-struct Health(Mutex<HealthState>);
-
-#[derive(Default)]
-struct HealthState {
-    failures_in_a_row: u32,
-    passed_over_until: Option<Instant>,
-}
-
-impl Health {
-    fn state(&self) -> MutexGuard<'_, HealthState> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn passed_over(&self, now: Instant) -> bool {
-        self.state()
-            .passed_over_until
-            .is_some_and(|until| now < until)
-    }
-
-    fn succeeded(&self) {
-        *self.state() = HealthState::default();
-    }
-
-    /// Records a failed request. Returns whether it is the failure that makes the route pass
-    /// over the target.
-    fn failed(&self, now: Instant) -> bool {
-        let mut state = self.state();
-        state.failures_in_a_row += 1;
-        if state.failures_in_a_row < FAILURES_BEFORE_PASSED_OVER {
-            return false;
-        }
-        state.failures_in_a_row = 0;
-        state.passed_over_until = Some(now + PASSED_OVER_FOR);
-        true
-    }
-}
-
-/// Why a target did not answer a request.
-#[derive(Debug)]
-struct Failure {
-    outcome: Outcome,
-    reason: String,
-    /// Whether the failure says something about the target, so that it counts toward passing
-    /// over the target. A request the target refuses as invalid says something about the
-    /// request: the next request can succeed.
-    counts_against_target: bool,
-}
-
-impl Failure {
-    fn of(error: &OpenAIError) -> Self {
-        let kind = match error {
-            OpenAIError::ApiError(api_error) => ApiErrorKind::of(api_error),
-            _ => None,
-        };
-        Self {
-            outcome: if kind == Some(ApiErrorKind::RateLimited) {
-                Outcome::RateLimited
-            } else {
-                Outcome::Error
-            },
-            reason: error.to_string(),
-            counts_against_target: kind != Some(ApiErrorKind::InvalidRequest),
-        }
-    }
-
-    fn timed_out(limit: Duration) -> Self {
-        Self {
-            outcome: Outcome::Timeout,
-            reason: format!("sent no first token within {}", humanize(limit)),
-            counts_against_target: true,
-        }
-    }
 }
 
 impl RouterModel {
@@ -162,27 +53,21 @@ impl RouterModel {
         capabilities: Arc<RwLock<CapabilityStore>>,
     ) -> Self {
         Self {
-            router_name,
-            strategy: route.strategy,
-            first_token_timeout: route.first_token_timeout().ok().flatten(),
-            targets: route
-                .targets
-                .iter()
-                .map(|target| Target {
-                    model: target.model.clone(),
-                    weight: target.weight(),
-                    health: Health::default(),
-                })
-                .collect(),
-            turn: AtomicUsize::new(0),
+            route: Route::new(router_name, route),
             models,
             capabilities,
         }
     }
 
+    /// The name clients call the route by.
+    #[must_use]
+    pub fn router_name(&self) -> &str {
+        &self.route.name
+    }
+
     /// The names of the route's targets, in the order the Spicepod lists them.
     pub fn target_names(&self) -> impl Iterator<Item = &str> {
-        self.targets.iter().map(|target| target.model.as_str())
+        self.route.target_names()
     }
 
     /// The chat model the router sends a request to, if `name` serves chat.
@@ -197,184 +82,48 @@ impl RouterModel {
         .ok()
     }
 
-    /// The order in which the loaded targets get a request: the strategy's pick first. A target
-    /// the route passes over after repeated failures gets the request only when every loaded
-    /// target is passed over.
-    fn attempt_order(&self, loaded: &[bool], now: Instant, rng: &mut impl Rng) -> Vec<usize> {
-        let (healthy, passed_over): (Vec<usize>, Vec<usize>) = (0..self.targets.len())
-            .filter(|&i| loaded[i])
-            .partition(|&i| !self.targets[i].health.passed_over(now));
-        let mut pool = if healthy.is_empty() {
-            passed_over
-        } else {
-            healthy
-        };
-        match self.strategy {
-            RouteStrategy::Fallback => pool,
-            RouteStrategy::RoundRobin => {
-                if !pool.is_empty() {
-                    let start = self.turn.fetch_add(1, Ordering::Relaxed) % pool.len();
-                    pool.rotate_left(start);
-                }
-                pool
-            }
-            RouteStrategy::Weighted => {
-                let weights: Vec<u32> = pool.iter().map(|&i| self.targets[i].weight).collect();
-                weighted_order(&pool, &weights, rng)
-            }
-        }
-    }
-
     /// Sends a request to the targets in turn, with `attempt`, until one answers.
-    async fn serve<T, F, Fut>(&self, mut attempt: F) -> Result<T, OpenAIError>
+    async fn serve<T, F, Fut>(&self, attempt: F) -> Result<T, OpenAIError>
     where
         F: FnMut(Arc<dyn Chat>) -> Fut,
         Fut: Future<Output = Result<T, Failure>>,
     {
-        let mut models = Vec::with_capacity(self.targets.len());
-        for target in &self.targets {
-            let model = self.chat_model(&target.model).await;
-            if model.is_none() {
-                report_unloaded_target(&target.model);
-            }
-            models.push(model);
+        let mut models = Vec::new();
+        for name in self.route.target_names() {
+            models.push(self.chat_model(name).await);
         }
-        let loaded: Vec<bool> = models.iter().map(Option::is_some).collect();
-        let order = self.attempt_order(&loaded, Instant::now(), &mut rng());
-        for (i, target) in self.targets.iter().enumerate() {
-            if !order.contains(&i) {
-                metrics::record(&self.router_name, &target.model, Outcome::Skipped);
-            }
-        }
-        if order.is_empty() {
-            return Err(no_loaded_target(&self.router_name));
-        }
-
-        let mut failures = Vec::new();
-        for i in order {
-            let target = &self.targets[i];
-            let Some(model) = models[i].clone() else {
-                continue;
-            };
-            tracing::info!(
-                target: "task_history",
-                progress = Progress::log().title(format!(
-                    "Route '{}' sends the request to model '{}'", self.router_name, target.model
-                )).to_jsonl(),
-            );
-            let started = Instant::now();
-            let answer = match self.first_token_timeout {
-                Some(limit) => tokio::time::timeout(limit, attempt(model))
-                    .await
-                    .unwrap_or_else(|_| Err(Failure::timed_out(limit))),
-                None => attempt(model).await,
-            };
-            match answer {
-                Ok(answer) => {
-                    target.health.succeeded();
-                    metrics::record(&self.router_name, &target.model, Outcome::Ok);
-                    metrics::record_first_token(
-                        &self.router_name,
-                        &target.model,
-                        started.elapsed(),
-                    );
-                    tracing::info!(target: "task_history", route_target = %target.model, "labels");
-                    return Ok(answer);
-                }
-                Err(failure) => {
-                    metrics::record(&self.router_name, &target.model, failure.outcome);
-                    tracing::error!(
-                        target: "task_history",
-                        progress = Progress::error()
-                            .title(format!("Error occured in model '{}'", target.model))
-                            .content(failure.reason.clone())
-                            .to_jsonl(),
-                    );
-                    if failure.counts_against_target && target.health.failed(Instant::now()) {
-                        tracing::warn!(
-                            "Route '{}' passes over model '{}' for {}: it failed {FAILURES_BEFORE_PASSED_OVER} requests in a row.",
-                            self.router_name,
-                            target.model,
-                            humanize(PASSED_OVER_FOR),
-                        );
-                    }
-                    failures.push((target.model.as_str(), failure));
-                }
-            }
-        }
-        Err(all_failed(&self.router_name, &failures))
+        self.route
+            .serve(models, "sent no first token", attempt)
+            .await
+            .map_err(|e| route_error(&self.route.name, &e))
     }
 }
 
-/// `pool` in the order a weighted route tries it: one target drawn at random in proportion to
-/// `weights` (the weight of each target of `pool`), then the others by weight, highest first.
-/// When no target has a weight above zero, the order is by weight alone, which is list order.
-fn weighted_order(pool: &[usize], weights: &[u32], rng: &mut impl Rng) -> Vec<usize> {
-    let mut rest: Vec<(usize, u32)> = pool.iter().copied().zip(weights.iter().copied()).collect();
-    // A stable sort, so targets of equal weight keep their list order.
-    rest.sort_by_key(|&(_, weight)| std::cmp::Reverse(weight));
-    let first = WeightedIndex::new(weights)
-        .ok()
-        .map(|dist| pool[dist.sample(rng)]);
-    first
-        .into_iter()
-        .chain(
-            rest.into_iter()
-                .map(|(i, _)| i)
-                .filter(|&i| Some(i) != first),
-        )
-        .collect()
-}
-
-fn no_loaded_target(router_name: &str) -> OpenAIError {
-    OpenAIError::ApiError(ApiError {
-        message: format!(
-            "No model in model router '{router_name}' is loaded. Check logging for the reason each model did not load"
-        ),
-        r#type: None,
-        param: None,
-        code: None,
-    })
-}
-
-/// The error when every target the route tried failed. It names each target and why it
-/// failed. When every one of them was rate limited, the error is a rate limit too.
-fn all_failed(router_name: &str, failures: &[(&str, Failure)]) -> OpenAIError {
-    let reasons = failures
-        .iter()
-        .map(|(model, failure)| format!("'{model}' {}", failure.reason))
-        .collect::<Vec<_>>()
-        .join("; ");
-    let rate_limited = !failures.is_empty()
-        && failures
-            .iter()
-            .all(|(_, failure)| failure.outcome == Outcome::RateLimited);
-    OpenAIError::ApiError(ApiError {
-        message: format!("All models in model router '{router_name}' failed: {reasons}"),
-        r#type: rate_limited.then(|| ApiErrorKind::RateLimited.error_type().to_string()),
-        param: None,
-        code: None,
-    })
-}
-
-/// A target that is not loaded is passed over: the next target gets the request.
-fn report_unloaded_target(name: &str) {
-    tracing::error!(
-        target: "task_history",
-        progress = Progress::error()
-            .title(format!("Model '{name}' is not loaded, so the router passes over it"))
-            .to_jsonl(),
-    );
-}
-
-/// A duration as a Spicepod writes one, such as `20s` or `500ms`.
-fn humanize(duration: Duration) -> String {
-    let millis = duration.as_millis();
-    if millis.is_multiple_of(1000) {
-        format!("{}s", millis / 1000)
-    } else {
-        format!("{millis}ms")
+/// Why a chat target did not answer: a rate limit, a request it refused as invalid, or another
+/// error.
+fn failure_of(error: &OpenAIError) -> Failure {
+    let kind = match error {
+        OpenAIError::ApiError(api_error) => ApiErrorKind::of(api_error),
+        _ => None,
+    };
+    match kind {
+        Some(ApiErrorKind::RateLimited) => Failure::rate_limited(error.to_string()),
+        Some(ApiErrorKind::InvalidRequest) => Failure::refused(error.to_string()),
+        _ => Failure::error(error.to_string()),
     }
+}
+
+/// The error a client gets when no target answered. When every target the route tried was
+/// rate limited, the error is a rate limit too.
+fn route_error(router_name: &str, error: &RouteError) -> OpenAIError {
+    OpenAIError::ApiError(ApiError {
+        message: error.message(router_name),
+        r#type: error
+            .rate_limited()
+            .then(|| ApiErrorKind::RateLimited.error_type().to_string()),
+        param: None,
+        code: None,
+    })
 }
 
 /// Opens `model`'s stream and waits for its first item, so a target that fails at once fails
@@ -388,10 +137,10 @@ async fn first_chunk(
         .chat_stream(req)
         .instrument(span)
         .await
-        .map_err(|e| Failure::of(&e))?;
+        .map_err(|e| failure_of(&e))?;
     let mut peekable = Box::pin(stream.peekable());
     if let Some(Err(e)) = peekable.as_mut().peek().await {
-        return Err(Failure::of(e));
+        return Err(failure_of(e));
     }
     Ok(peekable)
 }
@@ -403,9 +152,9 @@ impl Chat for RouterModel {
     async fn token_limits(&self) -> llms::chat::TokenLimits {
         let routed: Option<Vec<Arc<dyn Chat>>> = {
             let models = self.models.read().await;
-            self.targets
-                .iter()
-                .map(|target| models.get(&target.model).map(Arc::clone))
+            self.route
+                .target_names()
+                .map(|name| models.get(name).map(Arc::clone))
                 .collect()
         };
         let Some(routed) = routed.filter(|routed| !routed.is_empty()) else {
@@ -428,7 +177,7 @@ impl Chat for RouterModel {
         req: CreateChatCompletionRequest,
     ) -> Result<ChatCompletionResponseStream, OpenAIError> {
         let span = Span::current();
-        let public_name = self.router_name.clone();
+        let public_name = self.route.name.clone();
         let stream = self
             .serve(|model| first_chunk(model, req.clone(), span.clone()))
             .await?;
@@ -452,11 +201,11 @@ impl Chat for RouterModel {
                         .chat_request(req)
                         .instrument(span)
                         .await
-                        .map_err(|e| Failure::of(&e))
+                        .map_err(|e| failure_of(&e))
                 }
             })
             .await?;
-        response.model.clone_from(&self.router_name);
+        response.model.clone_from(&self.route.name);
         Ok(response)
     }
 
@@ -468,10 +217,12 @@ impl Chat for RouterModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::route::FAILURES_BEFORE_PASSED_OVER;
     use async_openai::types::chat::CreateChatCompletionStreamResponse;
-    use rand::{SeedableRng, rngs::StdRng};
+    use spicepod::component::route::RouteStrategy;
     use spicepod::component::route::RouteTarget;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
 
     /// How a test model answers.
     #[derive(Clone, Copy)]
@@ -798,6 +549,7 @@ mod tests {
                 RouteStrategy::Fallback,
                 RouteStrategy::Weighted,
                 RouteStrategy::RoundRobin,
+                RouteStrategy::LowestLatency,
             ] {
                 let fixture = Fixture::new(strategy, None, &[("local", None, NOT_LOADED)]);
                 let error = fixture.answer().await.expect_err("nothing can answer");
@@ -852,36 +604,6 @@ mod tests {
             );
         }
 
-        #[test]
-        fn a_passed_over_target_gets_requests_again_after_the_cooldown() {
-            let health = Health::default();
-            let now = Instant::now();
-            assert!(!health.failed(now));
-            assert!(!health.failed(now));
-            assert!(health.failed(now), "the third failure in a row");
-            assert!(health.passed_over(now));
-            let just_before = PASSED_OVER_FOR
-                .checked_sub(Duration::from_millis(1))
-                .expect("the cooldown is longer than 1ms");
-            assert!(health.passed_over(now + just_before));
-            assert!(!health.passed_over(now + PASSED_OVER_FOR));
-            // Back in the rotation with a clean count: one more failure does not pass it over.
-            assert!(!health.failed(now + PASSED_OVER_FOR));
-            assert!(!health.passed_over(now + PASSED_OVER_FOR));
-        }
-
-        #[test]
-        fn an_answer_clears_the_count_of_failures() {
-            let health = Health::default();
-            let now = Instant::now();
-            assert!(!health.failed(now));
-            assert!(!health.failed(now));
-            health.succeeded();
-            assert!(!health.failed(now));
-            assert!(!health.failed(now));
-            assert!(!health.passed_over(now));
-        }
-
         #[tokio::test]
         async fn when_every_target_is_passed_over_they_still_get_requests() {
             let fixture = Fixture::new(
@@ -933,45 +655,47 @@ mod tests {
             }
             assert_eq!(fixture.stream().await.expect("hosted streams"), "hosted");
         }
+    }
 
-        #[test]
-        fn picks_follow_the_weights() {
-            let weights = [1_u32, 2, 4];
-            let pool = [0_usize, 1, 2];
-            let total: u32 = weights.iter().sum();
-            let draws = 70_000_u32;
-            let mut rng = StdRng::seed_from_u64(17);
-            let mut picks = [0_u32; 3];
-            for _ in 0..draws {
-                let order = weighted_order(&pool, &weights, &mut rng);
-                assert_eq!(order.len(), pool.len(), "every target is in the order once");
-                picks[order[0]] += 1;
+    mod lowest_latency {
+        use super::*;
+
+        #[tokio::test]
+        async fn once_each_target_answered_the_fastest_gets_the_requests() {
+            let fixture = Fixture::new(
+                RouteStrategy::LowestLatency,
+                None,
+                &[
+                    (
+                        "slow",
+                        None,
+                        Some(Behavior::Slow(Duration::from_millis(30))),
+                    ),
+                    ("fast", None, ANSWERS),
+                ],
+            );
+            let mut answers = Vec::new();
+            for _ in 0..10 {
+                answers.push(fixture.answer().await.expect("an answer"));
             }
-            for (i, weight) in weights.iter().enumerate() {
-                let expected = f64::from(draws) * f64::from(*weight) / f64::from(total);
-                let share = f64::from(picks[i]);
-                assert!(
-                    (share - expected).abs() < expected * 0.05,
-                    "target {i}: {share} picks, expected about {expected}"
-                );
-            }
+            assert_eq!(
+                answers[..2],
+                ["slow", "fast"],
+                "each target gets a first request"
+            );
+            assert!(answers[2..].iter().all(|a| a == "fast"), "{answers:?}");
         }
 
-        #[test]
-        fn after_the_pick_the_others_follow_by_weight() {
-            let mut rng = StdRng::seed_from_u64(3);
-            for _ in 0..100 {
-                let order = weighted_order(&[0, 1, 2, 3], &[5, 0, 9, 5], &mut rng);
-                let mut by_weight = vec![2, 0, 3, 1];
-                by_weight.retain(|i| *i != order[0]);
-                assert_eq!(order[1..], by_weight[..], "pick {}", order[0]);
+        #[tokio::test]
+        async fn a_failed_pick_hands_the_request_to_the_next_fastest() {
+            let fixture = Fixture::new(
+                RouteStrategy::LowestLatency,
+                None,
+                &[("a", None, FAILS), ("b", None, ANSWERS)],
+            );
+            for _ in 0..3 {
+                assert_eq!(fixture.answer().await.expect("b answers"), "b");
             }
-        }
-
-        #[test]
-        fn with_no_weight_above_zero_the_order_is_the_list() {
-            let order = weighted_order(&[4, 7], &[0, 0], &mut StdRng::seed_from_u64(1));
-            assert_eq!(order, vec![4, 7]);
         }
     }
 

@@ -76,6 +76,10 @@ use tokio::sync::RwLock;
             String = "text/plain",
             example = json!("`input` has 2049 items, and a request may embed at most 2048. Split the input across requests.")
         ))),
+        (status = 429, description = "The model's provider, or every target of a route, refused the request with a rate limit", content((
+            String = "text/plain",
+            example = json!("Embedding rate limit exceeded. All models in model router 'embed' failed: 'local' Embedding rate limit exceeded. Rate limit reached.")
+        ))),
         (status = 404, description = "Model not found", content((
             String = "application/json",
             example = json!({
@@ -108,6 +112,9 @@ pub(crate) async fn post(
 
     match model.embed_request(req).await {
         Ok(response) => Json(response).into_response(),
+        Err(e @ llms::embeddings::Error::RateLimited { .. }) => {
+            (StatusCode::TOO_MANY_REQUESTS, e.to_string()).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

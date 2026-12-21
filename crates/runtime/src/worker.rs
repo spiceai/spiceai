@@ -197,7 +197,7 @@ impl LoadBalanceWorker {
 
 impl Worker for LoadBalanceWorker {
     fn name(&self) -> Cow<'_, str> {
-        self.model.router_name.clone().into()
+        self.model.router_name().to_string().into()
     }
 
     fn description(&self) -> Option<Cow<'_, str>> {

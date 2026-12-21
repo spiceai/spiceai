@@ -15,8 +15,9 @@ description: >
   load. `/v1/models` lists each route with its strategy and its targets, each
   with its status. A `workers` load balancer still routes, logs that it is
   deprecated with the equivalent `models` entry, and is listed as a route too.
-  The `model_route_*` metrics and the task history record each request's
-  target. A mock server stands in for both providers, one path each.
+  A lowest_latency route tries each target once, then sends each request to
+  the fastest. The `model_route_*` metrics and the task history record each
+  request's target. A mock server stands in for both providers, one path each.
 
 sources:
   api: { kind: mock-http }
@@ -84,6 +85,12 @@ spicepod:
       route:
         targets:
           - model: loop-a
+    - name: quick
+      route:
+        strategy: lowest_latency
+        targets:
+          - model: local
+          - model: hosted
   workers:
     - name: legacy
       load_balance:
@@ -122,9 +129,11 @@ steps:
         - { pointer: /data/5/route/targets/0/weight, equals: 1 }
         - { pointer: /data/5/route/targets/1/weight, equals: 0 }
         - { pointer: /data/6/route/strategy, equals: round_robin }
-        - { pointer: /data/12/id, equals: legacy }
-        - { pointer: /data/12/route/strategy, equals: fallback }
-        - { pointer: /data/12/route/targets/1/model, equals: hosted }
+        - { pointer: /data/12/id, equals: quick }
+        - { pointer: /data/12/route/strategy, equals: lowest_latency }
+        - { pointer: /data/13/id, equals: legacy }
+        - { pointer: /data/13/route/strategy, equals: fallback }
+        - { pointer: /data/13/route/targets/1/model, equals: hosted }
     eventually: 30s
 
   # The broken routes name their problem, and nothing else failed to load.
@@ -210,6 +219,41 @@ steps:
       contains:
         - "Worker 'legacy' sets load_balance, which is deprecated. Define the route as a model instead"
         - "  - name: legacy"
+
+  # `local` answers after 300ms. A lowest_latency route tries each target once, in list order,
+  # then sends each request to the faster one.
+  - source-exec:
+      api:
+        - |
+          path: /local/v1/chat/completions
+          headers: { content-type: application/json }
+          delay-ms: 300
+          body: '{"id":"l3","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"answered by local"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "quick", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by local }
+        - { pointer: /model, equals: quick }
+  - &quick
+    http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "quick", "messages": [{"role": "user", "content": "hi"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: answered by hosted }
+  - *quick
+  - *quick
+  - *quick
+  - wait-metric: { name: model_route_requests, labels: { model: quick, target: local, outcome: ok }, above: 0.5, timeout: 30s }
+  - wait-metric: { name: model_route_requests, labels: { model: quick, target: local, outcome: ok }, below: 1.5, timeout: 5s }
 
   - mark-metrics: before-failures
 

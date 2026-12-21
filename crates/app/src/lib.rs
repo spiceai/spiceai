@@ -630,14 +630,20 @@ pub fn zero_data_retention_conflicts(
             kind.to_lowercase()
         )
     };
+    // A route sends requests only to its targets, which are checked as models of their own.
     let models = models
         .iter()
-        .filter(|m| !runs_in_process(&m.from, &[]) && !declares_provider_zero_retention(&m.params))
+        .filter(|m| {
+            m.route.is_none()
+                && !runs_in_process(&m.from, &[])
+                && !declares_provider_zero_retention(&m.params)
+        })
         .map(|m| hosted("Model", &m.name, &m.from));
     let embeddings = embeddings
         .iter()
         .filter(|e| {
-            !runs_in_process(&e.from, &["model2vec"])
+            e.route.is_none()
+                && !runs_in_process(&e.from, &["model2vec"])
                 && !declares_provider_zero_retention(&e.params)
         })
         .map(|e| hosted("Embedding model", &e.name, &e.from));
@@ -1340,6 +1346,44 @@ mod tests {
                 "Reranker 'rerank' sends requests to cohere, and runtime.data_retention is zero. Set params.zero_data_retention: true on 'rerank' if your account with cohere has a zero data retention agreement, or remove the reranker.",
                 "Tool 'tickets' sends the model's tool arguments to a remote MCP server, and runtime.data_retention is zero. Set params.zero_data_retention: true on 'tickets' if the server keeps no request content, or remove the tool.",
                 "Dataset 'notes' is a memory store, and runtime.data_retention is zero. The memory tool keeps model output in this dataset. Remove the dataset.",
+            ]
+        );
+    }
+
+    #[test]
+    fn zero_retention_checks_the_targets_of_a_route_and_not_the_route() {
+        let route = || {
+            use spicepod::component::route::{ModelRoute, RouteTarget};
+            Some(ModelRoute {
+                strategy: spicepod::component::route::RouteStrategy::Fallback,
+                timeout: None,
+                targets: ["local", "gpt"]
+                    .map(|model| RouteTarget {
+                        model: model.to_string(),
+                        weight: None,
+                    })
+                    .to_vec(),
+            })
+        };
+        let mut chat = Model::new("", "chat");
+        chat.route = route();
+        let mut embed = Embeddings::new("", "embed");
+        embed.route = route();
+        let conflicts = zero_data_retention_conflicts(
+            &[
+                Model::new("huggingface:huggingface.co/Qwen/Qwen3-8B-GGUF", "local"),
+                Model::new("openai:gpt-5-mini", "gpt"),
+                chat,
+            ],
+            &[embed],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            conflicts,
+            vec![
+                "Model 'gpt' sends requests to openai, and runtime.data_retention is zero. Set params.zero_data_retention: true on 'gpt' if your account with openai has a zero data retention agreement, or remove the model.",
             ]
         );
     }

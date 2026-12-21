@@ -303,9 +303,12 @@ impl Runtime {
         let models = self
             .read_app()
             .await
-            .map(|app| app.models.clone())
-            .unwrap_or_default();
-        let problems = route_problems(m, route, &models);
+            .map_or_default(|app| app.models.clone());
+        let entries: Vec<(&str, Option<&ModelRoute>)> = models
+            .iter()
+            .map(|model| (model.name.as_str(), model.route.as_ref()))
+            .collect();
+        let problems = route_problems(RouteSection::Models, &m.name, &m.from, route, &entries);
         if !problems.is_empty() {
             let err = Error::InvalidRoute {
                 name: m.name.clone(),
@@ -697,35 +700,72 @@ fn source_label(m: &SpicepodModel) -> String {
     }
 }
 
-/// Each problem with `route`, the route of `m`, as a sentence that says what to change: the
-/// route's own problems, a `from` beside it, a target that is not one of `models`, and a chain
-/// of routes that leads back to `m`.
-fn route_problems(m: &SpicepodModel, route: &ModelRoute, models: &[SpicepodModel]) -> Vec<String> {
+/// The section of the Spicepod a route and its targets are in.
+#[derive(Clone, Copy)]
+pub(crate) enum RouteSection {
+    Models,
+    Embeddings,
+}
+
+impl RouteSection {
+    fn component(self) -> &'static str {
+        match self {
+            Self::Models => "Model",
+            Self::Embeddings => "Embedding model",
+        }
+    }
+
+    fn a_target(self) -> &'static str {
+        match self {
+            Self::Models => "a model",
+            Self::Embeddings => "an embedding model",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Models => "models",
+            Self::Embeddings => "embeddings",
+        }
+    }
+}
+
+/// Each problem with `route`, the route of the component `name` in `section`, as a sentence
+/// that says what to change: the route's own problems, a `from` beside it, a target that is not
+/// one of the section's `entries` (each one's name and route, if it is a route), and a chain of
+/// routes that leads back to `name`.
+pub(crate) fn route_problems(
+    section: RouteSection,
+    name: &str,
+    from: &str,
+    route: &ModelRoute,
+    entries: &[(&str, Option<&ModelRoute>)],
+) -> Vec<String> {
     let mut problems = Vec::new();
-    if !m.from.trim().is_empty() {
+    if !from.trim().is_empty() {
         problems.push(format!(
-            "Model '{}' sets both from and route. Remove one of them.",
-            m.name
+            "{} '{name}' sets both from and route. Remove one of them.",
+            section.component()
         ));
     }
-    problems.extend(route.problems(&m.name));
+    problems.extend(route.problems(name));
     for target in &route.targets {
-        let name = target.model.trim();
-        if name.is_empty() || name == m.name {
+        let target = target.model.trim();
+        if target.is_empty() || target == name {
             // `ModelRoute::problems` reports these.
             continue;
         }
-        if !models.iter().any(|model| model.name == name) {
+        if !entries.iter().any(|(entry, _)| *entry == target) {
             problems.push(format!(
-                "Route '{}' lists '{name}', which is not a model in this Spicepod. Set the target to the name of a model under models.",
-                m.name
+                "Route '{name}' lists '{target}', which is not {} in this Spicepod. Set the target to the name of a model under {}.",
+                section.a_target(),
+                section.key()
             ));
         }
     }
-    if let Some(path) = route_loop(&m.name, models) {
+    if let Some(path) = route_loop(name, entries) {
         problems.push(format!(
-            "Route '{}' leads back to itself through other routes: {}. Remove a target so that no route reaches itself.",
-            m.name,
+            "Route '{name}' leads back to itself through other routes: {}. Remove a target so that no route reaches itself.",
             path.join(" -> ")
         ));
     }
@@ -734,13 +774,13 @@ fn route_problems(m: &SpicepodModel, route: &ModelRoute, models: &[SpicepodModel
 
 /// A chain of routes from `start` through at least one other route back to `start`, if there
 /// is one. A route that lists itself is not reported here: `ModelRoute::problems` reports it.
-fn route_loop(start: &str, models: &[SpicepodModel]) -> Option<Vec<String>> {
+fn route_loop(start: &str, entries: &[(&str, Option<&ModelRoute>)]) -> Option<Vec<String>> {
     let targets_of = |name: &str| -> Vec<String> {
-        models
+        entries
             .iter()
-            .find(|model| model.name == name)
-            .and_then(|model| model.route.as_ref())
-            .map(|route| {
+            .find(|(entry, _)| *entry == name)
+            .and_then(|(_, route)| *route)
+            .map_or_default(|route| {
                 route
                     .targets
                     .iter()
@@ -748,7 +788,6 @@ fn route_loop(start: &str, models: &[SpicepodModel]) -> Option<Vec<String>> {
                     .filter(|target| target != name)
                     .collect()
             })
-            .unwrap_or_default()
     };
     let mut visited = HashSet::new();
     let mut stack: Vec<Vec<String>> = targets_of(start)
@@ -1254,7 +1293,17 @@ mod tests {
     }
 
     fn problems_of(m: &SpicepodModel, models: &[SpicepodModel]) -> Vec<String> {
-        route_problems(m, m.route.as_ref().expect("a route"), models)
+        let entries: Vec<(&str, Option<&ModelRoute>)> = models
+            .iter()
+            .map(|model| (model.name.as_str(), model.route.as_ref()))
+            .collect();
+        route_problems(
+            RouteSection::Models,
+            &m.name,
+            &m.from,
+            m.route.as_ref().expect("a route"),
+            &entries,
+        )
     }
 
     #[test]

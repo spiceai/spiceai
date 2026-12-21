@@ -32,8 +32,7 @@ use chunking::{
 };
 
 use crate::embeddings::{
-    Embed, Error as EmbedError, FailedToAcquireRateControllerPermitSnafu,
-    FailedToCreateEmbeddingSnafu, Result as EmbedResult,
+    Embed, Error as EmbedError, FailedToAcquireRateControllerPermitSnafu, Result as EmbedResult,
 };
 use async_openai::types::embeddings::{
     CreateEmbeddingRequest, CreateEmbeddingRequestArgs, CreateEmbeddingResponse, EmbeddingInput,
@@ -146,8 +145,13 @@ impl<C: Config + Sync + Send + Debug + Clone> Embed for OpenaiEmbed<C> {
             .embeddings()
             .create(inner_req)
             .await
-            .boxed()
-            .context(FailedToCreateEmbeddingSnafu)?;
+            .map_err(|err| {
+                if is_throttling_error(&err) {
+                    EmbedError::RateLimited { source: err.into() }
+                } else {
+                    EmbedError::FailedToCreateEmbedding { source: err.into() }
+                }
+            })?;
         drop(permit);
 
         resp.model = outer_model;
@@ -280,6 +284,7 @@ fn is_retriable_error(err: &OpenAIError) -> bool {
         OpenAIError::ApiError(api_err) => {
             // Supported error codes: https://platform.openai.com/docs/guides/error-codes/api-errors
             matches!(api_err.code.as_deref(), None | Some("429" | "500" | "503"))
+                || is_throttling_error(err)
         }
         OpenAIError::JSONDeserialize(..) => true,
         OpenAIError::Reqwest(request) => {
@@ -307,6 +312,7 @@ fn is_throttling_error(err: &OpenAIError) -> bool {
         OpenAIError::ApiError(api_err) => {
             // Supported error codes: https://platform.openai.com/docs/guides/error-codes/api-errors
             matches!(api_err.code.as_deref(), Some("429"))
+                || chat_api::ApiErrorKind::of(api_err) == Some(chat_api::ApiErrorKind::RateLimited)
         }
         OpenAIError::Reqwest(request) => {
             matches!(request.status(), Some(StatusCode::TOO_MANY_REQUESTS))
@@ -360,6 +366,28 @@ fn chunk_embedding_input(input: &EmbeddingInput) -> Vec<EmbeddingInput> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The body `OpenAI` sends with HTTP 429 names the rate limit in `code`.
+    #[test]
+    fn a_rate_limit_is_throttling_and_is_retried() {
+        let rate_limited = OpenAIError::ApiError(async_openai::error::ApiError {
+            message: "Rate limit reached for text-embedding-3-small".to_string(),
+            r#type: Some("requests".to_string()),
+            param: None,
+            code: Some("rate_limit_exceeded".to_string()),
+        });
+        assert!(is_throttling_error(&rate_limited));
+        assert!(is_retriable_error(&rate_limited));
+
+        let invalid = OpenAIError::ApiError(async_openai::error::ApiError {
+            message: "This model's maximum context length is 8192 tokens".to_string(),
+            r#type: Some("invalid_request_error".to_string()),
+            param: None,
+            code: Some("context_length_exceeded".to_string()),
+        });
+        assert!(!is_throttling_error(&invalid));
+        assert!(!is_retriable_error(&invalid));
+    }
 
     #[test]
     fn test_chunk_embedding_input_single_batch() {

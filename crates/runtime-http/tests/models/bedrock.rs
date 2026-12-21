@@ -69,6 +69,7 @@ pub(crate) mod embeddings {
             datasets: vec![],
             depends_on: vec![],
             metrics: None,
+            route: None,
         }
     }
 
@@ -90,6 +91,7 @@ pub(crate) mod embeddings {
             datasets: vec![],
             depends_on: vec![],
             metrics: None,
+            route: None,
         }
     }
 
@@ -114,6 +116,7 @@ pub(crate) mod embeddings {
             datasets: vec![],
             depends_on: vec![],
             metrics: None,
+            route: None,
         }
     }
 
@@ -138,6 +141,7 @@ pub(crate) mod embeddings {
             datasets: vec![],
             depends_on: vec![],
             metrics: None,
+            route: None,
         }
     }
 

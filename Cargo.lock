@@ -26299,6 +26299,7 @@ dependencies = [
  "async-openai",
  "async-trait",
  "chat-api",
+ "chunking",
  "futures",
  "llms",
  "model-capabilities",

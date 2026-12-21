@@ -253,6 +253,10 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    /// An embeddings route that the Spicepod sets up wrong. Each problem says what to change.
+    #[snafu(display("{problems}"))]
+    InvalidEmbeddingRoute { problems: String },
+
     #[snafu(display("Failed to initialize LLM tool: {source}"))]
     UnableToInitializeLlmTool {
         source: Box<dyn std::error::Error + Send + Sync>,
