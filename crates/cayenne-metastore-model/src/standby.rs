@@ -31,6 +31,12 @@
 //! control serves that buffer from the writer's table too, the visibility
 //! #16238 removed; `keeps-buffer` also keeps it after demotion.
 //!
+//! In the `slow-load` runs a new holder loads its logs between acquiring the
+//! lease and taking the head over, for as many ticks as that takes, and renews
+//! its lease meanwhile. The `slow-load-renew-after-load` control renews only
+//! once it has taken the head over, so a load that outlasts the lease lets it
+//! lapse.
+//!
 //! In the `restart` runs an instance that restarts takes over, at once, a live
 //! lease that names its own identity, the first time it sees it, rather than
 //! wait for the lease to lapse (#17298). Each instance has its own identity, so
@@ -272,6 +278,11 @@ impl Protocol {
             Self::ingester(s, i) && !s.instances[i].partitioned && s.consumer.is_none_or(|c| c == i)
         })
     }
+    /// Whether instance `n` renews its lease only once it has taken the head
+    /// over, in the `slow-load-renew-after-load` control.
+    fn renews_after_load(&self, n: &Instance) -> bool {
+        self.has("renew-after-load") && n.generation == 0
+    }
     /// Whether instance `i` releases the consumer at its own lease expiry.
     fn self_fences(&self, s: &State, i: usize) -> bool {
         let n = &s.instances[i];
@@ -298,7 +309,8 @@ impl Protocol {
         v
     }
     /// An action no tick may overtake: a due renewal, an acquisition of an
-    /// expired lease, or a takeover commit after acquisition.
+    /// expired lease, or a takeover commit after acquisition, unless the
+    /// holder loads its logs first (`slow-load`).
     /// A partitioned instance can do none of these; under the design rule its
     /// self-fencing at expiry is urgent instead.
     fn urgent(&self, s: &State) -> bool {
@@ -306,8 +318,11 @@ impl Protocol {
             self.self_fences(s, i)
                 || n.status == Status::Running
                     && !n.partitioned
-                    && (n.epoch > 0 && n.left <= 1 && !self.has("no-renew")
-                        || n.epoch > 0 && n.generation == 0
+                    && (n.epoch > 0
+                        && n.left <= 1
+                        && !self.has("no-renew")
+                        && !self.renews_after_load(n)
+                        || n.epoch > 0 && n.generation == 0 && !self.has("slow-load")
                         || s.lease.handoff == Some(i) && n.epoch != s.lease.epoch
                         || s.lease.left == 0 && n.epoch != s.lease.epoch && s.lease.epoch < EPOCHS)
         })
@@ -593,6 +608,7 @@ impl Model for Protocol {
                     || n.epoch == 0
                     || n.left >= DURATION
                     || self.has("no-renew")
+                    || self.renews_after_load(n)
                 {
                     return None;
                 }
@@ -1282,14 +1298,18 @@ impl Model for Protocol {
                         <= 1
                 }),
                 Property::always("healthy holder keeps its lease", |_, s: &State| !s.churn),
-                Property::always(
-                    "ingesting again within the lease duration",
-                    |_, s: &State| s.waiting <= DURATION,
-                ),
                 Property::sometimes("outage lasts the full lease duration", |_, s: &State| {
                     s.waiting == DURATION
                 }),
             ]);
+            // A holder that loads its logs ingests once they load, however
+            // long that takes.
+            if !self.has("slow-load") {
+                p.push(Property::always(
+                    "ingesting again within the lease duration",
+                    |_, s: &State| s.waiting <= DURATION,
+                ));
+            }
         } else {
             p.push(Property::sometimes(
                 "two instances ingest on unexpired leases",

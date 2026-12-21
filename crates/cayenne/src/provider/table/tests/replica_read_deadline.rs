@@ -747,6 +747,95 @@ async fn a_write_statements_read_of_a_replica_confirms_the_head_within_the_lag()
     );
 }
 
+/// The replica's view build publishes its view for other queries whether or
+/// not the query that started it is still there. A query that reuses that view
+/// within the lag reads it: the head was confirmed before the build, so its
+/// files are kept for the retention from then.
+#[test]
+fn a_view_whose_first_query_went_away_still_serves_the_next() {
+    // One blocking thread, so occupying it holds the view build back.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("a runtime with one blocking thread")
+        .block_on(async {
+            let (_writer, replica, table) = writer_and_replica().await;
+            table.set_replica_view_lag(Duration::from_hours(1));
+            // Views build in the background, as on a served table.
+            table
+                .weak_self
+                .set(Arc::downgrade(&table))
+                .expect("the table has no self-reference yet");
+
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            *table.test_post_scan_input_validation_hook.lock() = Some(Box::new(move || {
+                Box::pin(async move {
+                    task::spawn_blocking(move || held.recv());
+                })
+            }));
+            let mut first = Box::pin(plan_scan(&replica));
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while table.scan_view_cache.in_flight.lock().is_empty() {
+                    assert!(
+                        futures::poll!(first.as_mut()).is_pending(),
+                        "precondition: the first query waits for its view"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the first query starts a view build");
+            drop(first);
+            assert!(
+                table.scan_view_cache.latest_complete.load().is_none(),
+                "precondition: the first query went away before its view was built"
+            );
+            release.send(()).expect("release the view build");
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while table.scan_view_cache.latest_complete.load().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the build publishes its view without the first query");
+            assert_ne!(
+                cached_view(&table).raw.scan_guard.current_at_boot_ns(),
+                0,
+                "the view was published without when its files were known current"
+            );
+            let rows = tokio::time::timeout(Duration::from_secs(30), plan_and_run(&replica))
+                .await
+                .expect("the second query finishes")
+                .expect("a query of the published view");
+            assert_eq!(rows, ROWS);
+        });
+}
+
+/// A view captured without a head read, as one under way when the table lost
+/// its write lease is, proves nothing about its files. A replica's query
+/// confirms the head rather than reuse it, whatever its age, and answers.
+#[tokio::test]
+async fn a_replica_query_never_reuses_a_view_captured_without_a_head_read() {
+    let (_writer, replica, table) = writer_and_replica().await;
+    table.set_replica_view_lag(Duration::from_hours(1));
+    table
+        .scan_view_at_current_input(ScanViewReuse::WithinLag(Duration::ZERO))
+        .await
+        .expect("capture a view without a head read");
+    assert_eq!(
+        cached_view(&table).raw.scan_guard.current_at_boot_ns(),
+        0,
+        "precondition: the cached view was never known current"
+    );
+    assert_eq!(
+        plan_and_run(&replica)
+            .await
+            .expect("a query after an unconfirmed capture"),
+        ROWS
+    );
+}
+
 /// Plan the replica's scan of every row and run it.
 async fn plan_and_run(replica: &SessionContext) -> datafusion_common::Result<usize> {
     let plan = replica
@@ -755,4 +844,137 @@ async fn plan_and_run(replica: &SessionContext) -> datafusion_common::Result<usi
         .create_physical_plan()
         .await?;
     run(replica, &plan).await
+}
+
+async fn mirror_copy_objects(source: &Arc<dyn ObjectStore>, copy: &Arc<dyn ObjectStore>) {
+    let keys: Vec<_> = source
+        .list(None)
+        .map_ok(|meta| meta.location)
+        .try_collect()
+        .await
+        .expect("list writer objects");
+    for key in keys {
+        let bytes = source
+            .get(&key)
+            .await
+            .expect("read writer object")
+            .bytes()
+            .await
+            .expect("read writer bytes");
+        copy.put(&key, bytes.into())
+            .await
+            .expect("replicate object");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_confirms_the_published_revision_after_a_query_arrives() {
+    use crate::metastore::object_native::ReplicatedLocation;
+
+    let (writer_store, _, writer, _) = writer().await;
+    let copy_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    mirror_copy_objects(&writer_store, &copy_store).await;
+    let replica = SessionContext::new();
+    let catalog = ObjectNativeCatalog::open_read_replica_at(
+        Arc::clone(&copy_store),
+        ObjectStorePath::from(CATALOG_PREFIX),
+        ReplicatedLocation {
+            recorded_address: Arc::from("s3://bucket/state"),
+            configured_address: Arc::from("s3://copy/state"),
+        },
+        NativeCatalogConfig::default(),
+    )
+    .await
+    .expect("open the copy's catalog");
+    let data_url = catalog.get_table(TABLE).await.expect("copy metadata").path;
+    let table = Arc::new(
+        builder(&copy_store, &data_url, catalog, &replica)
+            .open(TABLE)
+            .await
+            .expect("open the copy's table"),
+    );
+    assert!(table.follows_late_arrival());
+    assert!(table.replica_catalog_view.load().is_none());
+    replica
+        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register the copy's table");
+    table.set_replica_view_lag(Duration::ZERO);
+    assert_eq!(
+        run(&replica, &plan_scan(&replica).await)
+            .await
+            .expect("read the first published version"),
+        ROWS
+    );
+    let first = table.loaded_revision.load(Ordering::Acquire);
+    let arrival = Instant::now();
+    {
+        let _write = table.write_lock.lock().await;
+        let _build = table.scan_view_cache.build_lock.lock().await;
+        let _publication = table
+            .read_late_arrival_publication()
+            .await
+            .expect("lock the copy's publication");
+        assert!(matches!(
+            table.confirm_head(Some(Instant::now())).await,
+            Ok(HeadConfirmation::Current)
+        ));
+    }
+
+    writer
+        .sql(&format!("INSERT INTO {TABLE} VALUES (101, 1010)"))
+        .await
+        .expect("plan the second write")
+        .collect()
+        .await
+        .expect("commit the second write");
+    let table_id = &table.table_metadata.table_id;
+    // The copy advances its own revision once when it publishes the new version.
+    let expected = first + 1;
+    mirror_copy_objects(&writer_store, &copy_store).await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let published = table
+                .catalog
+                .follow_commits(table_id, first)
+                .await
+                .expect("read the copy's published revision")
+                .revision;
+            if published == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the follower publishes the second revision");
+
+    let catalog = table
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("the copy uses the object-native catalog");
+    {
+        let _write = table.write_lock.lock().await;
+        let _build = table.scan_view_cache.build_lock.lock().await;
+        let _publication = table
+            .read_late_arrival_publication()
+            .await
+            .expect("lock the copy's publication");
+        let published = catalog
+            .published_late_arrival_commits(table_id, first)
+            .await
+            .revision;
+        assert_eq!(published, expected);
+        assert_eq!(table.loaded_revision.load(Ordering::Acquire), first);
+        assert!(matches!(
+            table.confirm_head(Some(arrival)).await,
+            Ok(HeadConfirmation::Current)
+        ));
+        assert_eq!(
+            table.loaded_revision.load(Ordering::Acquire),
+            published,
+            "the query's caches must match the follower's published revision"
+        );
+    }
 }

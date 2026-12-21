@@ -221,8 +221,7 @@ impl JsonAssertion {
                     reached.len(),
                     failing
                         .first()
-                        .map(|(_, why)| format!("; first failure: {why}"))
-                        .unwrap_or_default()
+                        .map_or_default(|(_, why)| format!("; first failure: {why}"))
                 )
             }),
         }

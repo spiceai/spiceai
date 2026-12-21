@@ -94,8 +94,13 @@ fn dataset_on(
             host.join("data").to_string_lossy().into_owned(),
         ));
     }
+    let check = runtime_state_location::StateLocationCheck::new(
+        &app.runtime.state.as_ref().expect("state location").location,
+    );
+    check.pass(runtime_state_location::StateLocationRole::Writer);
     TestAccelerationSource::new(name)
         .with_app(Arc::new(app))
+        .with_state_location_check(check)
         .with_acceleration(Acceleration {
             enabled: true,
             engine: Engine::Cayenne,
@@ -117,19 +122,32 @@ async fn start_with(
     accelerator: Arc<CayenneAccelerator>,
     source: &TestAccelerationSource,
 ) -> (Arc<CayenneAccelerator>, Arc<dyn TableProvider>) {
+    let table = create_with(&accelerator, source, schema())
+        .await
+        .expect("create the table");
+    (accelerator, table)
+}
+
+/// A start whose source has `schema`: `init`, then the create the runtime runs,
+/// which reopens a table that exists.
+async fn create_with(
+    accelerator: &Arc<CayenneAccelerator>,
+    source: &TestAccelerationSource,
+    schema: SchemaRef,
+) -> data_accelerator_api::Result<Arc<dyn TableProvider>> {
     let registry = Arc::new(AcceleratorEngineRegistry::new());
     registry
         .register_accelerator_engine(
             Engine::Cayenne,
-            Arc::clone(&accelerator) as Arc<dyn DataAccelerator>,
+            Arc::clone(accelerator) as Arc<dyn DataAccelerator>,
         )
         .await;
     accelerator.init(source).await.expect("init");
     let acceleration = source.acceleration().expect("acceleration").clone();
-    let table = registry
+    registry
         .create_accelerator_table(
             TableReference::bare(source.name().to_string()),
-            schema(),
+            schema,
             None,
             &acceleration,
             source.secrets(),
@@ -137,8 +155,6 @@ async fn start_with(
             Arc::new(SessionContext::new()),
         )
         .await
-        .expect("create the table");
-    (accelerator, table)
 }
 
 /// A flag change must refuse the existing acceleration until explicitly recreated.
@@ -407,7 +423,9 @@ async fn a_new_object_native_table_does_not_resume_from_a_dropped_tables_offsets
         })
         .await
         .expect("record the offsets");
-    let native = Arc::clone(accelerator.native_catalog.get().expect("native catalog"));
+    let native = accelerator
+        .opened_native_catalog(&flag_on)
+        .expect("native catalog");
     assert!(
         cayenne::MetadataCatalog::drop_table(native.as_ref(), name)
             .await
@@ -461,8 +479,13 @@ fn in_location(base: &Path, name: &str, flag: &str, mode: Mode) -> TestAccelerat
         location: "s3://bucket/state/".to_string(),
         params: None,
     });
+    let check = runtime_state_location::StateLocationCheck::new(
+        &app.runtime.state.as_ref().expect("state location").location,
+    );
+    check.pass(runtime_state_location::StateLocationRole::Writer);
     TestAccelerationSource::new(name)
         .with_app(Arc::new(app))
+        .with_state_location_check(check)
         .with_acceleration(Acceleration {
             enabled: true,
             engine: Engine::Cayenne,
@@ -498,7 +521,13 @@ async fn placed_accelerator(store: &Arc<dyn ObjectStore>) -> Arc<CayenneAccelera
         .expect("init the catalog");
     let accelerator = Arc::new(CayenneAccelerator::new());
     assert!(
-        accelerator.native_catalog.set(Arc::new(catalog)).is_ok(),
+        accelerator
+            .native_catalogs
+            .write()
+            .entry("s3://bucket/state".to_string())
+            .or_default()
+            .set(Arc::new(catalog))
+            .is_ok(),
         "the location's catalog is the accelerator's"
     );
     accelerator
@@ -517,6 +546,177 @@ async fn data_files_in_location(store: &Arc<dyn ObjectStore>, name: &str) -> usi
         }
     }
     data_files
+}
+
+async fn state_objects(
+    store: &dyn ObjectStore,
+    label: &str,
+) -> std::collections::BTreeMap<StorePath, (u64, bytes::Bytes)> {
+    use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
+
+    let mut listing = store.list(None);
+    let mut objects = std::collections::BTreeMap::new();
+    while let Some(meta) = listing.try_next().await.expect("list the state objects") {
+        let contents = store
+            .get(&meta.location)
+            .await
+            .expect("get the state object")
+            .bytes()
+            .await
+            .expect("read the state object");
+        objects.insert(meta.location, (meta.size, contents));
+    }
+    eprintln!("{label} state objects (key, bytes):");
+    for (key, (size, _)) in &objects {
+        eprintln!("  {key} {size}");
+    }
+    objects
+}
+
+#[tokio::test]
+async fn dropping_a_table_on_a_read_replica_preserves_its_saved_state() {
+    use cayenne::metastore::object_native::{
+        NativeCatalogConfig, ObjectNativeCatalog, ReplicatedLocation,
+    };
+    use object_store::ObjectStoreExt;
+    use runtime_state_location::{StateFeature, StateLocationCheck, StateLocationRole};
+
+    const TABLE: &str = "orders";
+    const COPY: &str = "s3://copy/state";
+    let writer_dir = tempfile::tempdir().expect("writer directory");
+    let replica_dir = tempfile::tempdir().expect("replica directory");
+    let writer_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let replica_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer_address: Arc<str> = Arc::from("s3://bucket/state");
+    let writer_source = placed_dataset(writer_dir.path(), TABLE, Mode::File);
+    let (writer, table) = start_with(placed_accelerator(&writer_store).await, &writer_source).await;
+    load(&writer, &writer_source, &table, 1..4).await;
+
+    let writer_objects = state_objects(writer_store.as_ref(), "writer").await;
+    assert!(
+        writer_objects
+            .keys()
+            .any(|key| key.as_ref().ends_with(".vortex")),
+        "the writer must have stored a data file in the state location"
+    );
+    for (key, (_, contents)) in &writer_objects {
+        replica_store
+            .put(key, contents.clone().into())
+            .await
+            .expect("replicate the state object");
+    }
+
+    let replica_source = placed_dataset(replica_dir.path(), TABLE, Mode::File);
+    let mut app = replica_source.app().as_ref().clone();
+    app.runtime.state.as_mut().expect("state location").location = COPY.to_string();
+    let mut acceleration = replica_source
+        .acceleration()
+        .expect("file acceleration")
+        .clone();
+    acceleration.params.insert(
+        "cayenne_file_path".to_string(),
+        replica_dir
+            .path()
+            .join("local-data")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let check = StateLocationCheck::new(COPY);
+    check.pass(StateLocationRole::ReadReplica {
+        recorded_address: Arc::clone(&writer_address),
+    });
+    let catalog = ObjectNativeCatalog::open_read_replica_at(
+        check.guard(StateFeature::CayenneMetastore, Arc::clone(&replica_store)),
+        StorePath::from("state/cayenne/v1/catalog"),
+        ReplicatedLocation {
+            recorded_address: Arc::clone(&writer_address),
+            configured_address: Arc::from(COPY),
+        },
+        NativeCatalogConfig::default(),
+    )
+    .await
+    .expect("open the copied catalog")
+    .with_data_store(check.guard(StateFeature::CayenneData, Arc::clone(&replica_store)));
+    cayenne::MetadataCatalog::init(&catalog)
+        .await
+        .expect("init the copied catalog");
+    let replica_source = replica_source
+        .with_app(app)
+        .with_acceleration(acceleration)
+        .with_state_location_check(check);
+    let replica = Arc::new(CayenneAccelerator::new());
+    assert!(
+        replica
+            .native_catalogs
+            .write()
+            .entry(COPY.to_string())
+            .or_default()
+            .set(Arc::new(catalog))
+            .is_ok(),
+        "the copied catalog is the replica accelerator's"
+    );
+    let role = replica
+        .writer_role(&replica_source)
+        .await
+        .expect("replica role");
+    assert!(!*role.writes.borrow());
+    assert_eq!(role.read_replica_of.as_ref(), Some(&writer_address));
+
+    let local_data = replica
+        .cayenne_data_dir(&replica_source)
+        .expect("local data path");
+    let local_data = Path::new(&local_data);
+    std::fs::create_dir_all(local_data).expect("create a local data directory");
+    let marker = local_data.join("keep");
+    std::fs::write(&marker, b"keep").expect("mark the local data directory");
+
+    let before = state_objects(replica_store.as_ref(), "before drop").await;
+    assert_eq!(before, writer_objects);
+    let error = replica
+        .drop_table(TABLE, &replica_source)
+        .await
+        .expect_err("drop must fail on a replicated copy");
+    eprintln!("drop error: {error}");
+
+    let after = state_objects(replica_store.as_ref(), "after drop").await;
+    assert_eq!(after, before);
+    assert_eq!(
+        std::fs::read(&marker).expect("local data survives the drop"),
+        b"keep"
+    );
+    eprintln!("local data directory marker: keep");
+
+    let table = create_with(&replica, &replica_source, schema())
+        .await
+        .expect("open the replica table after the drop");
+    let ctx = SessionContext::new();
+    let plan = table
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .expect("plan the replica scan");
+    let batches = collect(plan, ctx.task_ctx())
+        .await
+        .expect("scan the replica");
+    let expected = [
+        "+----+----+",
+        "| id | v  |",
+        "+----+----+",
+        "| 1  | 10 |",
+        "| 2  | 20 |",
+        "| 3  | 30 |",
+        "+----+----+",
+    ];
+    datafusion::assert_batches_sorted_eq!(expected, &batches);
+    eprintln!(
+        "replica rows after drop:\n{}",
+        arrow::util::pretty::pretty_format_batches(&batches).expect("format the replica rows")
+    );
+
+    assert_eq!(
+        error.to_string(),
+        "Invalid operation: Dataset 'orders' (cayenne) is written by another Spice instance; this instance serves its queries from the saved state and accepts no change."
+    );
 }
 
 /// A dataset whose data files go to the state location has no local data directory:
@@ -1329,6 +1529,112 @@ async fn a_partitioned_dataset_in_the_location_evolves_in_place_except_its_key_c
     );
 }
 
+/// A dataset under `runtime.params.cayenne_vnext` refuses to gain a column under
+/// the prefix of the columns its files store for JSON keys, at a restart that
+/// evolves its schema and at a reopen that widens it: the files written before
+/// it would read the stored values for it instead of NULL.
+#[tokio::test]
+async fn a_dataset_in_the_location_refuses_a_column_under_the_json_key_column_prefix() {
+    use arrow_tools::schema_evolution::WideningPlan;
+
+    let base = tempfile::tempdir().expect("temp dir");
+    let name = "reserved";
+    let source = dataset(base.path(), name, "enabled", Mode::File);
+    let (accelerator, table) = start(&source).await;
+    load(&accelerator, &source, &table, 0..100).await;
+
+    let reserved = "__cayenne_json_key:v1:10:attributes:url.path";
+    let add_reserved = WideningPlan {
+        added_columns: vec![Arc::new(Field::new(reserved, DataType::Utf8, true))],
+        widened_columns: Vec::new(),
+        relaxed_nullability: Vec::new(),
+        evolved_schema: Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+            Field::new(reserved, DataType::Utf8, true),
+        ])),
+    };
+    let error = accelerator
+        .evolve_table_schema(name, &source, &add_reserved)
+        .await
+        .expect_err("a column under the reserved prefix is refused");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Invalid Cayenne acceleration configuration: Cannot evolve Cayenne schema for '{name}' in place: column '{reserved}' starts with `__cayenne_json_key:`, a prefix Cayenne reserves for the columns it stores for JSON keys. Rename the column in the source. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        ),
+    );
+
+    let stored = accelerator
+        .catalog_for_source(&source)
+        .await
+        .expect("the dataset's catalog")
+        .get_table(name)
+        .await
+        .expect("the dataset's table");
+    assert!(
+        cayenne::metastore_layout::is_object_native_data_path(&stored.path),
+        "the dataset's data is in the location: {}",
+        stored.path
+    );
+    let fields: Vec<(&str, &DataType)> = stored
+        .schema
+        .fields()
+        .iter()
+        .map(|field| (field.name().as_str(), field.data_type()))
+        .collect();
+    assert_eq!(
+        fields,
+        vec![("id", &DataType::Int64), ("v", &DataType::Int64)],
+        "a refused schema change leaves the stored schema as it was"
+    );
+
+    // A start whose source has gained the column, under a policy that evolves
+    // the schema, reopens the table with it: the reopen refuses it too.
+    drop(table);
+    drop(accelerator);
+    let evolving = dataset(base.path(), name, "enabled", Mode::File)
+        .with_on_schema_change(runtime_acceleration::OnSchemaChange::AppendNewColumns);
+    let Err(error) = create_with(
+        &Arc::new(CayenneAccelerator::new()),
+        &evolving,
+        Arc::clone(&add_reserved.evolved_schema),
+    )
+    .await
+    else {
+        panic!("a reopen that adds a column under the reserved prefix is refused");
+    };
+    let refusal = format!(
+        "Invalid operation: Cannot evolve the schema of table '{name}' in place: column '{reserved}' starts with `__cayenne_json_key:`, a prefix Cayenne reserves for the columns it stores for JSON keys. Rename the column in the source. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    );
+    assert!(
+        error.to_string().contains(&refusal),
+        "the reopen's refusal names the column and the fix: {error}"
+    );
+
+    // The table opens as it was, with its rows.
+    let (accelerator, table) = start(&source).await;
+    assert_eq!(row_count(&table).await, 100, "the table keeps its rows");
+    let stored = accelerator
+        .catalog_for_source(&source)
+        .await
+        .expect("the dataset's catalog")
+        .get_table(name)
+        .await
+        .expect("the dataset's table");
+    let fields: Vec<(&str, &DataType)> = stored
+        .schema
+        .fields()
+        .iter()
+        .map(|field| (field.name().as_str(), field.data_type()))
+        .collect();
+    assert_eq!(
+        fields,
+        vec![("id", &DataType::Int64), ("v", &DataType::Int64)],
+        "a refused reopen leaves the stored schema as it was"
+    );
+}
+
 /// A partitioned dataset under `runtime.params.cayenne_vnext` keeps the key its
 /// files are tagged with. A reformatted expression is the same key; any other key,
 /// or none, is refused with the fix unless the dataset is rebuilt from its source,
@@ -1512,4 +1818,365 @@ async fn a_partitioned_key_update_checks_a_partition_created_after_it_was_planne
         "{error}"
     );
     assert_eq!(scanned_ids(&table).await, vec![1, 2]);
+}
+
+/// Log-shaped rows for an append-only log table, hourly partitions, clustered
+/// on one string column: a timestamp, a severity, a body of a few hundred bytes,
+/// a scope name (the cluster column), resource and log attributes rendered as
+/// JSON text, and trace and span ids. Seeded, so every run writes the same rows.
+mod log_rows {
+    use super::{Arc, Field, RecordBatch, Schema, SchemaRef};
+    use arrow::array::{Int32Array, StringArray, TimestampMicrosecondArray};
+    use arrow::datatypes::{DataType, TimeUnit};
+
+    pub(super) const SCOPES: [&str; 8] = [
+        "io.opentelemetry.http-server",
+        "io.opentelemetry.grpc-client",
+        "io.opentelemetry.jdbc",
+        "app.checkout.service",
+        "app.inventory.worker",
+        "app.payments.gateway",
+        "app.search.indexer",
+        "app.auth.session",
+    ];
+    const SERVICES: [&str; 6] = [
+        "checkout",
+        "inventory",
+        "payments",
+        "search",
+        "auth",
+        "frontend",
+    ];
+    const SEVERITIES: [(&str, i32); 4] = [("INFO", 9), ("WARN", 13), ("ERROR", 17), ("DEBUG", 5)];
+    const PHRASES: [&str; 6] = [
+        "upstream responded after retry with a partial payload and the cache was refreshed",
+        "connection pool saturated, request queued behind in-flight work for the same tenant",
+        "user session validated against the identity provider and the token was renewed",
+        "background job checkpointed its cursor and scheduled the next batch of work items",
+        "slow query detected on the primary replica, plan cached for subsequent executions",
+        "rate limiter admitted the request after the burst window drained to its floor",
+    ];
+
+    pub(super) fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("severity_text", DataType::Utf8, false),
+            Field::new("severity_number", DataType::Int32, false),
+            Field::new("body", DataType::Utf8, false),
+            Field::new("scope_name", DataType::Utf8, false),
+            Field::new("service_name", DataType::Utf8, false),
+            Field::new("resource_attributes", DataType::Utf8, false),
+            Field::new("log_attributes", DataType::Utf8, false),
+            Field::new("trace_id", DataType::Utf8, false),
+            Field::new("span_id", DataType::Utf8, false),
+        ]))
+    }
+
+    /// `SplitMix64`: deterministic, dependency-free.
+    fn mix(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+
+    fn pick<T: Copy>(values: &[T], r: u64) -> T {
+        values[usize::try_from(r % values.len() as u64).expect("index fits")]
+    }
+
+    /// The timestamp of row `row` of a corpus of `total` rows spread evenly
+    /// over `hours` hours, in microseconds: distinct for every row while
+    /// `total` is below one row per microsecond, so it identifies the row.
+    pub(super) fn timestamp_micros(row: u64, total: u64, hours: u64) -> i64 {
+        const BASE_MICROS: i64 = 1_765_000_800_000_000; // an hour boundary
+        BASE_MICROS + i64::try_from(row * (hours * 3_600_000_000) / total).expect("fits")
+    }
+
+    /// Rows `first..first + count` of a corpus of `total` rows whose
+    /// timestamps spread evenly over `hours` hours.
+    pub(super) fn batch(seed: u64, first: u64, count: u64, total: u64, hours: u64) -> RecordBatch {
+        let capacity = usize::try_from(count).expect("a row count that fits in memory");
+        let mut ts = Vec::with_capacity(capacity);
+        let mut sev_text = Vec::with_capacity(capacity);
+        let mut sev_num = Vec::with_capacity(capacity);
+        let mut body = Vec::with_capacity(capacity);
+        let mut scope = Vec::with_capacity(capacity);
+        let mut service = Vec::with_capacity(capacity);
+        let mut resource = Vec::with_capacity(capacity);
+        let mut attrs = Vec::with_capacity(capacity);
+        let mut trace = Vec::with_capacity(capacity);
+        let mut span = Vec::with_capacity(capacity);
+        for row in first..first + count {
+            let r = mix(seed ^ row);
+            let r2 = mix(r);
+            let r3 = mix(r2);
+            ts.push(timestamp_micros(row, total, hours));
+            let (text, number) = pick(&SEVERITIES, r);
+            sev_text.push(text);
+            sev_num.push(number);
+            let svc = pick(&SERVICES, r >> 8);
+            service.push(svc);
+            scope.push(pick(&SCOPES, r >> 16));
+            body.push(format!(
+                "{svc}: {} {} /api/v1/orders/{} status={} duration_ms={} tenant=t-{:04} region=us-west-{} attempt={} detail=\"{}; {}\"",
+                pick(&["GET", "POST", "PUT", "DELETE"], r >> 24),
+                pick(&["completed", "failed", "retried"], r >> 28),
+                r2 % 10_000_000,
+                pick(&[200, 201, 204, 400, 404, 500, 503], r >> 32),
+                r2 % 5_000,
+                r3 % 2_000,
+                r3 % 3,
+                r3 % 4,
+                pick(&PHRASES, r2 >> 8),
+                pick(&PHRASES, r3 >> 8),
+            ));
+            resource.push(format!(
+                "{{\"service.name\":\"{svc}\",\"service.version\":\"1.{}.{}\",\"host.name\":\"node-{:03}\",\"k8s.pod.name\":\"{svc}-{:08x}\",\"k8s.namespace.name\":\"prod\",\"cloud.region\":\"us-west-{}\"}}",
+                r % 7, r2 % 20, r3 % 128, r3 >> 32, r3 % 3
+            ));
+            attrs.push(format!(
+                "{{\"http.method\":\"GET\",\"http.status_code\":{},\"thread.id\":{},\"code.function\":\"handle_{}\"}}",
+                pick(&[200, 404, 500], r2 >> 40),
+                r3 % 512,
+                r2 % 64
+            ));
+            trace.push(format!("{r:016x}{r2:016x}"));
+            span.push(format!("{r3:016x}"));
+        }
+        RecordBatch::try_new(
+            schema(),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(ts).with_timezone("UTC")),
+                Arc::new(StringArray::from(sev_text)),
+                Arc::new(Int32Array::from(sev_num)),
+                Arc::new(StringArray::from(body)),
+                Arc::new(StringArray::from(scope)),
+                Arc::new(StringArray::from(service)),
+                Arc::new(StringArray::from(resource)),
+                Arc::new(StringArray::from(attrs)),
+                Arc::new(StringArray::from(trace)),
+                Arc::new(StringArray::from(span)),
+            ],
+        )
+        .expect("log batch")
+    }
+}
+
+/// An append-only log table under `runtime.params.cayenne_vnext`: hourly
+/// partitions on `date_trunc('hour', timestamp)`, clustered on `scope_name`,
+/// with `extra` acceleration params.
+fn log_table(base: &Path, name: &str, extra: &[(&str, &str)]) -> TestAccelerationSource {
+    let mut source = partitioned_in_location(
+        base,
+        name,
+        Mode::File,
+        RefreshMode::Append,
+        &["date_trunc('hour', timestamp)"],
+    );
+    let mut acceleration = source.acceleration().expect("acceleration").clone();
+    acceleration
+        .params
+        .insert("cayenne_cluster_by".to_string(), "scope_name".to_string());
+    for (key, value) in extra {
+        acceleration
+            .params
+            .insert((*key).to_string(), (*value).to_string());
+    }
+    source.set_acceleration(acceleration);
+    // A `sink:` dataset, as the OTLP logs endpoint writes: its appends take the
+    // stream-append write profile, which inlines them.
+    source.with_connector_name("sink")
+}
+
+/// The inline tier's own counts, read from the metastore.
+async fn inline_stats(
+    accelerator: &CayenneAccelerator,
+    source: &TestAccelerationSource,
+) -> (cayenne::metadata::InlinedDataStats, usize) {
+    let catalog = accelerator
+        .catalog_for_source(source)
+        .await
+        .expect("the dataset's catalog");
+    let table = catalog
+        .get_table(&source.name().to_string())
+        .await
+        .expect("the dataset's table");
+    let stats = catalog
+        .get_inlined_data_stats(&table.table_id)
+        .await
+        .expect("inline stats");
+    let files = catalog
+        .get_snapshot_files(&table.table_id, &table.current_snapshot_id)
+        .await
+        .expect("the snapshot's files")
+        .len();
+    (stats, files)
+}
+
+/// Regression test for #17599: reopening an append-only log table (hourly
+/// partitions, clustered on one string column) whose inline tier holds far more
+/// rows than its flush caps allow.
+///
+/// The inline tier is filled while its flush caps are raised out of reach, the
+/// state a flush that stopped moving rows leaves behind. The table is then
+/// reopened with the default caps, as a restart would, and scanned once.
+/// Decoding the whole inline tier into the inline view cache takes about six
+/// times its stored bytes for these rows, and nothing bounded it, so a large
+/// enough tier exhausted the process at every start. After the reopen and a
+/// scan, the scan returns every appended row exactly once, the cache holds at
+/// most four times the stored bytes, and a further reopen still returns every
+/// row exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reopening_a_large_inline_tier_keeps_the_inline_cache_within_budget() {
+    const ROWS: u64 = 250_000;
+    const ROWS_PER_APPEND: u64 = 4_096;
+    const HOURS: u64 = 3;
+    const BUDGET_PER_STORED_BYTE: u64 = 4;
+    // Large enough that no cap trips while filling.
+    const NEVER: &str = "1000000000000";
+    let base = tempfile::tempdir().expect("temp dir");
+    let name = "otel_logs";
+    let holding = log_table(
+        base.path(),
+        name,
+        &[
+            ("cayenne_inline_flush_max_rows", NEVER),
+            ("cayenne_inline_flush_max_segments", NEVER),
+            ("cayenne_inline_flush_max_bytes", NEVER),
+        ],
+    );
+    let accelerator = Arc::new(CayenneAccelerator::new());
+    let table = create_with(&accelerator, &holding, log_rows::schema())
+        .await
+        .expect("create the log table");
+    // The change-stream append the OTLP sink drives (`change_sink.rs`).
+    let writer = spice_table::find_concrete::<cayenne::CayenneTableProvider>(
+        table.as_ref(),
+        spice_table::LayerWalk::Passthrough,
+    )
+    .expect("the dataset is a Cayenne table");
+    let ctx = SessionContext::new();
+    let mut first = 0;
+    while first < ROWS {
+        let count = ROWS_PER_APPEND.min(ROWS - first);
+        let batch = log_rows::batch(0x5EED, first, count, ROWS, HOURS);
+        let input: datafusion::physical_plan::SendableRecordBatchStream = Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                log_rows::schema(),
+                futures::stream::iter([Ok(batch)]),
+            ),
+        );
+        writer
+            .write_cdc_append_stream(input, &ctx.task_ctx())
+            .await
+            .expect("append")
+            .finish()
+            .await
+            .expect("finish the append");
+        first += count;
+    }
+    let (stats, files_before) = inline_stats(&accelerator, &holding).await;
+    assert_eq!(
+        (
+            u64::try_from(stats.record_count).expect("non-negative"),
+            files_before
+        ),
+        (ROWS, 0),
+        "every appended row must be in the inline tier, and none in a data file, before the \
+         reopen, or this test does not reach the state it is about"
+    );
+    // The process the inline tier outlives: everything in memory is gone.
+    drop((table, accelerator));
+    let budget_bytes =
+        u64::try_from(stats.ipc_bytes).expect("non-negative") * BUDGET_PER_STORED_BYTE;
+
+    let reopened = log_table(base.path(), name, &[]);
+    let accelerator = Arc::new(CayenneAccelerator::new());
+    let table = create_with(&accelerator, &reopened, log_rows::schema())
+        .await
+        .expect("reopen the log table");
+    let ctx = SessionContext::new();
+    ctx.register_table("otel_logs", Arc::clone(&table))
+        .expect("register");
+    // The rows' identities: the seeded timestamps are distinct, so the scan
+    // must return exactly the appended timestamps, each once. A missing row and
+    // a duplicated one cannot offset.
+    let expected: std::collections::HashSet<i64> = (0..ROWS)
+        .map(|row| log_rows::timestamp_micros(row, ROWS, HOURS))
+        .collect();
+    assert_eq!(
+        expected.len(),
+        usize::try_from(ROWS).expect("fits"),
+        "the seeded timestamps must be distinct to identify the rows"
+    );
+    assert_eq!(
+        row_identities(&ctx).await,
+        (expected.clone(), 0),
+        "the first scan after the reopen must see every appended row exactly once"
+    );
+    let provider = spice_table::find_concrete::<cayenne::CayenneTableProvider>(
+        table.as_ref(),
+        spice_table::LayerWalk::Passthrough,
+    )
+    .expect("the dataset is a Cayenne table");
+    let cache_bytes = provider.inline_cache_resident_bytes();
+    let (after, files_after) = inline_stats(&accelerator, &reopened).await;
+    assert!(
+        cache_bytes <= budget_bytes,
+        "after reopening {ROWS} inline rows ({} stored bytes) and scanning them, the inline \
+         cache holds {cache_bytes} bytes against a {budget_bytes} byte budget, with {} rows \
+         still inline and {} data files",
+        stats.ipc_bytes,
+        after.record_count,
+        files_after,
+    );
+
+    // Whatever the reopen moved out of the inline tier is durable: a further
+    // reopen still sees every row exactly once.
+    drop((ctx, table, accelerator));
+    let accelerator = Arc::new(CayenneAccelerator::new());
+    let table = create_with(&accelerator, &reopened, log_rows::schema())
+        .await
+        .expect("reopen the log table again");
+    let ctx = SessionContext::new();
+    ctx.register_table("otel_logs", Arc::clone(&table))
+        .expect("register");
+    assert_eq!(
+        row_identities(&ctx).await,
+        (expected, 0),
+        "a second reopen must see every appended row exactly once"
+    );
+}
+
+/// The distinct timestamps `otel_logs` returns, in microseconds, and how many
+/// rows repeated one. Streams the scan, so the test holds no copy of the rows
+/// beside the inline cache it measures.
+async fn row_identities(ctx: &SessionContext) -> (std::collections::HashSet<i64>, u64) {
+    let mut stream = ctx
+        .sql("SELECT timestamp FROM otel_logs")
+        .await
+        .expect("plan the identity scan")
+        .execute_stream()
+        .await
+        .expect("start the identity scan");
+    let mut seen = std::collections::HashSet::new();
+    let mut repeated = 0_u64;
+    while let Some(batch) = futures::StreamExt::next(&mut stream).await {
+        let batch = batch.expect("scan batch");
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+            .expect("a microsecond timestamp column");
+        for value in values {
+            if !seen.insert(value.expect("timestamps are not null")) {
+                repeated += 1;
+            }
+        }
+    }
+    (seen, repeated)
 }

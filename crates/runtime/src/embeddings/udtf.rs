@@ -316,13 +316,17 @@ impl VectorSearchTableFunc {
         let (positional, named) = split_named_args(args);
 
         // Extract distance_metric from named args (vector_search-specific).
-        let distance_metric = named
-            .get("distance_metric")
-            .and_then(|e| match e {
-                Expr::Literal(ScalarValue::Utf8(Some(s)), _) => Some(DistanceMetric::parse(s)),
-                _ => None,
-            })
-            .transpose()?;
+        // A non-string value is an error, so the search never silently runs
+        // with the default metric instead of the requested one.
+        let distance_metric = match named.get("distance_metric") {
+            None => None,
+            Some(Expr::Literal(ScalarValue::Utf8(Some(s)), _)) => Some(DistanceMetric::parse(s)?),
+            Some(other) => {
+                return Err(DataFusionError::Plan(format!(
+                    "Named 'distance_metric' argument must be a string literal, got {other}."
+                )));
+            }
+        };
 
         let mut pos = positional.into_iter();
 
@@ -662,6 +666,7 @@ impl TableFunctionImpl for VectorSearchTableFunc {
                 .search(args.query)?
             };
             return Ok(Arc::new(TopKByScoreProvider {
+                searched_table: args.tbl.clone(),
                 candidates: alias_value_to_match(table)?,
                 base_columns: table_provider
                     .schema()
@@ -1035,6 +1040,20 @@ fn alias_value_to_match(
     Ok(Arc::new(ViewTable::new(bldr.project(cols)?.build()?, None)))
 }
 
+/// The table a provider built by [`VectorSearchTableFunc`] searches, or `None` for any
+/// other provider. The index-backed providers are [`search::provider::SearchQueryProvider`]s,
+/// which carry the table in their `udtf_source`.
+pub(crate) fn searched_table(
+    provider: &dyn TableProvider,
+) -> Option<datafusion::common::TableReference> {
+    if let Some(provider) = provider.downcast_ref::<VectorSearchUDTFProvider>() {
+        return Some(provider.args.tbl.clone());
+    }
+    provider
+        .downcast_ref::<TopKByScoreProvider>()
+        .map(|provider| provider.searched_table.clone())
+}
+
 /// A [`TableProvider`] that returns a candidate table's best `limit` rows by `_score`.
 ///
 /// The chunked and multi-vector `vector_search` paths take their candidates from
@@ -1046,6 +1065,8 @@ fn alias_value_to_match(
 /// (`_score`, `_match`, `_value`, ...) is left above the limit.
 #[derive(Debug)]
 struct TopKByScoreProvider {
+    /// The table `vector_search` was called on.
+    searched_table: datafusion::common::TableReference,
     candidates: Arc<dyn TableProvider>,
     base_columns: HashSet<String>,
     limit: Option<usize>,
@@ -1581,6 +1602,30 @@ mod tests {
         let parsed =
             VectorSearchTableFunc::parse_args(&exprs).expect("Named distance_metric should parse");
         assert_eq!(parsed.distance_metric, Some(super::DistanceMetric::Dot));
+    }
+
+    #[test]
+    fn parse_args_named_non_literal_arguments_are_rejected() {
+        // `limit => k` or `distance_metric => m` where the value did not
+        // plan to a literal must fail, not silently fall back to a default.
+        for name in ["limit", "include_score", "distance_metric"] {
+            let meta = FieldMetadata::new(BTreeMap::from([(
+                "spice.parameter_name".to_string(),
+                name.to_string(),
+            )]));
+            let exprs = vec![
+                Expr::Column(datafusion::common::Column::new_unqualified("docs")),
+                lit_utf8("hello"),
+                Expr::Column(datafusion::common::Column::new_unqualified("k"))
+                    .alias_with_metadata(name, Some(meta)),
+            ];
+            let err = VectorSearchTableFunc::parse_args(&exprs)
+                .expect_err("Non-literal named argument should be rejected");
+            assert!(
+                matches!(&err, DataFusionError::Plan(message) if message.contains(&format!("Named '{name}' argument must be"))),
+                "unexpected error for {name}: {err:?}"
+            );
+        }
     }
 
     #[test]

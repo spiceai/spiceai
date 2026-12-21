@@ -69,10 +69,12 @@ pub mod planning;
 pub mod store;
 pub use catalog::MetadataSchema;
 pub use planning::{
-    CayenneOptimizerRules, EnginePhysicalCodec, LocalMergePlanInput, OptimizerConfigSettings,
-    TableProviderPredicate,
+    AccelerationRead, AccelerationReadLookup, CayenneOptimizerRules, EnginePhysicalCodec,
+    LocalMergePlanInput, OptimizerConfigSettings, TableProviderPredicate,
 };
-pub use store::{AcceleratedStore, EngineTransaction, StagedAppend, TransactionCommitError};
+pub use store::{
+    AcceleratedStore, EngineTransaction, PublishOutcome, StagedAppend, TransactionCommitError,
+};
 
 pub mod keep_first;
 pub mod pk_write_guard;
@@ -566,10 +568,45 @@ impl AcceleratorEngineRegistry {
     }
 }
 
+/// Availability of a dataset's stored schema and key on a replicated state location.
+#[derive(Debug)]
+pub enum StoredReplicaTable {
+    /// The dataset's acceleration is not on a replicated copy.
+    NotReplicated,
+    /// The catalog or table has not arrived. Carries the writer and copy addresses.
+    NotArrived {
+        recorded_address: Arc<str>,
+        configured_address: String,
+    },
+    /// The table's Arrow schema and primary key column names, with the writer's address.
+    Present {
+        schema: SchemaRef,
+        primary_key: Vec<String>,
+        recorded_address: Arc<str>,
+    },
+}
+
+#[derive(Debug, Snafu)]
+pub enum StoredReplicaTableError {
+    #[snafu(display("This accelerator does not support reading a replicated table definition"))]
+    Unsupported,
+    /// The state location is still being checked. Retry bootstrap once its role is known.
+    #[snafu(display("{source}"))]
+    StateLocationCheck {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[snafu(display("Failed to read the replicated table definition: {source}"))]
+    Storage {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
 /// Which instance writes an acceleration shared with other instances, and
 /// when it must be reopened; see [`DataAccelerator::writer_role`].
 #[derive(Clone, Debug)]
 pub struct WriterRole {
+    /// Where the writer keeps its state when this instance serves a replicated copy.
+    pub read_replica_of: Option<Arc<str>>,
     /// `true` while this instance writes the acceleration.
     pub writes: tokio::sync::watch::Receiver<bool>,
     /// The instance that writes it, by its instance ID (`SPICE_INSTANCE_ID`):
@@ -607,11 +644,23 @@ pub struct EngineConfig<'a> {
     pub runtime_params: &'a HashMap<String, String>,
     pub state: Option<&'a spicepod::component::runtime::RuntimeState>,
     pub cluster_role: Option<&'a runtime_component::ClusterRole>,
+    /// Bytes the engine's process-wide scan caches may hold together. The
+    /// runtime counts them in the memory it reserves for the engine.
+    pub scan_cache_budget_bytes: u64,
 }
 
 /// A `DataAccelerator` knows how to read, write and create new tables.
 #[async_trait]
 pub trait DataAccelerator: Send + Sync {
+    /// Read the schema and primary key recorded with a dataset on a copy, without
+    /// consulting the source or attempting to create the table. `declared_from`
+    /// is the literal `from` in the Spicepod.
+    async fn stored_replica_table(
+        &self,
+        source: &dyn AccelerationSource,
+        declared_from: &str,
+    ) -> Result<StoredReplicaTable, StoredReplicaTableError>;
+
     /// Whether this exact provider is native storage whose read-only physical
     /// scan preparation can be repeated before execution. The caller must also
     /// establish that the whole plan consists of one such scan and pure operations.
@@ -631,12 +680,6 @@ pub trait DataAccelerator: Send + Sync {
     /// Installs the process-wide write and memory budgets. They apply to every
     /// engine table, including ones created later through DDL.
     fn install_budgets(&self, budgets: &EngineBudgets);
-
-    /// The engine's default inline limits, in bytes, as
-    /// `(inline_max_bytes, inline_max_buffer_bytes)`: the largest serialized
-    /// entry kept inline, and the most memory one inline write stream may
-    /// buffer.
-    fn inline_buffer_defaults(&self) -> (u64, u64);
 
     /// The Tokio runtime (and optional `DataFusion` runtime environment) the
     /// engine's background maintenance runs on.
@@ -692,12 +735,17 @@ pub trait DataAccelerator: Send + Sync {
         on_keys: &[(String, String)],
         assignment_sql: &[(String, String)],
     ) -> datafusion::error::Result<LocalMergePlanInput>;
+    /// Adds the engine's logical rules to `rules`. `is_engine_table` tells a
+    /// rule whether a scan reads one of the engine's tables, and
+    /// `acceleration_read` finds the accelerated table a scan reads through,
+    /// whose acceleration a rule may then plan against directly.
     fn install_logical_rules(
         &self,
         rules: &mut Vec<Arc<dyn datafusion::optimizer::OptimizerRule + Send + Sync>>,
         flags: CayenneOptimizerRules,
         cte: spicepod::component::runtime::CteMaterialization,
         is_engine_table: TableProviderPredicate,
+        acceleration_read: AccelerationReadLookup,
     );
     fn install_physical_rules(
         &self,
@@ -709,6 +757,14 @@ pub trait DataAccelerator: Send + Sync {
         &self,
     ) -> Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>>;
     fn physical_codec(&self) -> Arc<dyn EnginePhysicalCodec>;
+
+    /// Starts, off the async runtime, the CPU work an append of `batches` to
+    /// one of the engine's tables does inside that table's serialized write, so
+    /// the append finds it done while it waits its turn. The append matches
+    /// the work by the batches' buffers: one handed other batches, or that
+    /// takes another write path, does the work itself and leaves this unused.
+    /// An engine with no such work does nothing.
+    fn prepare_append(&self, batches: &[arrow::array::RecordBatch]);
 
     /// Starts a multi-statement transaction over this engine's tables.
     fn begin_transaction(&self) -> Arc<dyn EngineTransaction>;
@@ -909,7 +965,9 @@ pub trait DataAccelerator: Send + Sync {
     ///
     /// `unset_refresh_mode` is what an absent `refresh_mode` resolves to for the source's
     /// connector, which the caller resolves because only it knows the `from:` value (see
-    /// `runtime_acceleration::acceleration::unset_refresh_mode_for_connector`).
+    /// `runtime_acceleration::acceleration::unset_refresh_mode_for_connector`), and
+    /// `connector` is that connector's name (`sink`, `postgres`, …), or `None` for an
+    /// acceleration with no `from:` of its own (a catalog's).
     ///
     /// Asked of the engine rather than recomputed by the runtime so the budget cannot
     /// disagree with the tables it is budgeting for: the same classification configures
@@ -918,6 +976,7 @@ pub trait DataAccelerator: Send + Sync {
         &self,
         _acceleration: &spicepod::acceleration::Acceleration,
         _unset_refresh_mode: runtime_acceleration::acceleration::RefreshMode,
+        _connector: Option<&str>,
     ) -> Option<SpicepodWriteProfile> {
         None
     }
@@ -1277,15 +1336,12 @@ impl AcceleratorExternalTableBuilder {
     /// Returns an error if the accumulated acceleration settings are invalid for the
     /// selected engine.
     pub fn build(self) -> Result<CreateExternalTable> {
-        let mut options: HashMap<String, String> = self
-            .options
-            .map(|x| x.to_secret_map())
-            .map(|x| {
+        let mut options: HashMap<String, String> =
+            self.options.map(|x| x.to_secret_map()).map_or_default(|x| {
                 x.into_iter()
                     .map(|(k, v)| (k, v.expose_secret().to_string()))
                     .collect::<HashMap<_, _>>()
-            })
-            .unwrap_or_default();
+            });
 
         options.insert("data_directory".to_string(), spice_data_base_path());
 
@@ -1568,6 +1624,12 @@ pub struct SpicepodWriteProfile {
     /// Small writes are inlined rather than written straight through, which needs a write
     /// buffer sized per table.
     pub inlines_small_writes: bool,
+    /// The largest inline entry, in serialized bytes, the engine admits when no param
+    /// sets it; 0 when it inlines nothing.
+    pub inline_max_bytes: usize,
+    /// The most bytes the engine buffers while deciding whether to inline a write, when no
+    /// param sets it; 0 when it inlines nothing.
+    pub inline_max_buffer_bytes: usize,
 }
 
 #[cfg(test)]

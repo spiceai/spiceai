@@ -134,7 +134,7 @@ use tokio_util::sync::CancellationToken;
 use crate::Result;
 use crate::block_store::codec::{HEADER_LEN, entry_len};
 use crate::block_store::{
-    BlockHeat, BlockKey, BlockStore, Digest, ObjectInfo, ObjectKey, StoredMeta,
+    BlockHeat, BlockKey, BlockStore, Digest, ObjectInfo, ObjectKey, StoredMeta, Stream,
 };
 use crate::error::{InvalidConfigSnafu, IoSnafu, NoRuntimeSnafu};
 use crate::frequency::FrequencySketch;
@@ -208,19 +208,20 @@ const UPLOAD_BLOCKS_IN_FLIGHT: usize = 64;
 /// upload anyway; past this the cache's disk is behind the store, and a
 /// payload that would exceed it is not cached rather than hold more memory.
 const WRITE_THROUGH_BACKLOG_BYTES: u64 = 256 << 20;
-/// Where earlier versions staged multipart uploads; removed when the cache
-/// opens.
-const LEGACY_STAGING_DIR: &str = "staging";
-/// Written, and synced, before a change goes ahead whose eviction could not
-/// be made durable; the next open discards the cache's entries while it is
-/// there, so entries that should have been removed are never served again.
+/// The blocks' folder in the cache directory: the directory is the warm tier's
+/// root, which holds the lock for the whole tier and one folder per component.
+pub const BLOCKS_DIR: &str = "blocks";
+/// Written in the blocks' folder, and synced, before a change goes ahead whose
+/// eviction could not be made durable; the next open discards the cache's
+/// entries while it is there, so entries that should have been removed are
+/// never served again.
 const DISCARD_MARKER: &str = "DISCARD";
 
 /// Where the cache lives and how much it may hold.
 #[derive(Debug, Clone)]
 pub struct NodeCacheConfig {
-    /// Directory for the cache's files; created if missing, readable by its
-    /// owner only.
+    /// The warm tier's root: the cache keeps its lock here and its files under
+    /// `blocks/`; created if missing, readable by its owner only.
     pub dir: PathBuf,
     /// Bytes on disk the cache may use at most, entry headers and space not
     /// yet reclaimed included. Less when the volume is short of free space.
@@ -231,6 +232,11 @@ pub struct NodeCacheConfig {
     /// found a container runtime): the free space the cache leaves on it has
     /// no maximum ([`volume_floor_bytes`]).
     pub in_container: bool,
+    /// The size in bytes of each new slab file of both write streams, a
+    /// multiple of 4 KiB from one entry up to an eighth of `budget_bytes`;
+    /// `None`: [`slab_bytes`] of the budget. Files already on disk keep their
+    /// size.
+    pub file_bytes: Option<u64>,
 }
 
 impl NodeCacheConfig {
@@ -243,6 +249,7 @@ impl NodeCacheConfig {
             budget_bytes,
             volume: Arc::new(Statvfs),
             in_container: false,
+            file_bytes: None,
         }
     }
 }
@@ -284,6 +291,115 @@ pub struct Tuning {
     pub budget_check_interval: Duration,
     /// `None`: the free space [`volume_floor_bytes`] names for the config.
     pub volume_reserve: Option<Reserve>,
+    /// Write streams with an active slab of their own: 2 (uploads and fills
+    /// apart), or 1 (every write shares one slab), for comparisons.
+    #[cfg(any(test, feature = "test-util"))]
+    pub streams: usize,
+    /// The upload stream's slab size, and the only stream's with one stream;
+    /// `None`: [`slab_bytes`] of the budget.
+    #[cfg(any(test, feature = "test-util"))]
+    pub slab_bytes: Option<u64>,
+    /// The fill stream's slab size; `None`: as the upload stream's.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fill_slab_bytes: Option<u64>,
+    /// Uploads through the wrapper are copied into the cache.
+    #[cfg(feature = "test-util")]
+    pub write_through: bool,
+    /// A read waits on another read's fetch of the same block instead of
+    /// fetching it again.
+    #[cfg(feature = "test-util")]
+    pub single_flight: bool,
+    #[cfg(feature = "test-util")]
+    pub eviction: Eviction,
+    /// Run before each blocking read of the slab store.
+    #[cfg(all(unix, feature = "test-util"))]
+    pub read_hook: Option<crate::block_store::slab::ReadHook>,
+}
+
+/// Which slab a reclaim takes first.
+#[cfg(feature = "test-util")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Eviction {
+    /// The least worth per byte by the read-frequency sketch (shipped).
+    #[default]
+    ValuePerByte,
+    /// The slab whose most recently read live block was read longest ago.
+    LeastRecentlyRead,
+}
+
+/// Per block, the read clock of its latest read, in a fixed array indexed by
+/// digest bits like the frequency sketch: no lock, no growth, so nothing to
+/// prune on eviction. Blocks sharing a slot share the latest clock, which can
+/// only make a block look more recently read than it is.
+#[cfg(feature = "test-util")]
+#[derive(Debug)]
+struct Recency {
+    clock: std::sync::atomic::AtomicU32,
+    slots: Box<[std::sync::atomic::AtomicU32]>,
+    mask: usize,
+}
+
+#[cfg(feature = "test-util")]
+impl Recency {
+    /// Four slots per block of the budget, a power of two from 1,024 to 2^24.
+    fn new(blocks: u64) -> Self {
+        let width = usize::try_from(blocks.saturating_mul(4))
+            .unwrap_or(1 << 24)
+            .clamp(1 << 10, 1 << 24)
+            .next_power_of_two();
+        Self {
+            clock: std::sync::atomic::AtomicU32::new(0),
+            slots: (0..width)
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
+            mask: width - 1,
+        }
+    }
+
+    fn slot(&self, d: &Digest) -> &std::sync::atomic::AtomicU32 {
+        let word = u64::from_le_bytes([
+            d.0[8], d.0[9], d.0[10], d.0[11], d.0[12], d.0[13], d.0[14], d.0[15],
+        ]);
+        #[expect(clippy::cast_possible_truncation, reason = "masked to the slot count")]
+        let i = word as usize & self.mask;
+        &self.slots[i]
+    }
+
+    fn record(&self, digests: &[Digest]) {
+        let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        for d in digests {
+            self.slot(d).fetch_max(now, Ordering::Relaxed);
+        }
+    }
+
+    fn last(&self, d: &Digest) -> u32 {
+        self.slot(d).load(Ordering::Relaxed)
+    }
+}
+
+/// The test-only knobs, as shipped when the `test-util` feature is off.
+impl Tuning {
+    #[cfg_attr(
+        not(feature = "test-util"),
+        expect(clippy::unused_self, reason = "reads the knob only with `test-util`")
+    )]
+    fn writes_through(&self) -> bool {
+        #[cfg(feature = "test-util")]
+        return self.write_through;
+        #[cfg(not(feature = "test-util"))]
+        true
+    }
+
+    #[cfg_attr(
+        not(feature = "test-util"),
+        expect(clippy::unused_self, reason = "reads the knob only with `test-util`")
+    )]
+    fn single_flight_on(&self) -> bool {
+        #[cfg(feature = "test-util")]
+        return self.single_flight;
+        #[cfg(not(feature = "test-util"))]
+        true
+    }
 }
 
 impl Default for Tuning {
@@ -299,6 +415,20 @@ impl Default for Tuning {
             write_through_backlog_bytes: WRITE_THROUGH_BACKLOG_BYTES,
             budget_check_interval: BUDGET_CHECK_INTERVAL,
             volume_reserve: None,
+            #[cfg(any(test, feature = "test-util"))]
+            streams: 2,
+            #[cfg(any(test, feature = "test-util"))]
+            slab_bytes: None,
+            #[cfg(any(test, feature = "test-util"))]
+            fill_slab_bytes: None,
+            #[cfg(feature = "test-util")]
+            write_through: true,
+            #[cfg(feature = "test-util")]
+            single_flight: true,
+            #[cfg(feature = "test-util")]
+            eviction: Eviction::ValuePerByte,
+            #[cfg(all(unix, feature = "test-util"))]
+            read_hook: None,
         }
     }
 }
@@ -372,7 +502,7 @@ pub struct NodeCacheStats {
     /// not verify; their blocks are read from the store.
     pub quarantined_slabs: u64,
     /// Slabs scanned when the cache was opened because they had no index, as
-    /// the slab being written has after a stop that did not close the cache.
+    /// the slabs being written have after a stop that did not close the cache.
     pub rescanned_slabs: u64,
     /// Slabs found when the cache was opened, quarantined ones included.
     pub slabs_at_open: u64,
@@ -415,6 +545,21 @@ pub(crate) enum DroppedReason {
     Changed,
 }
 
+/// True when `meta` names an e-tag or a version, not only a size.
+fn names_version(meta: &StoredMeta) -> bool {
+    meta.e_tag.is_some() || meta.version.is_some()
+}
+
+/// What an entry write did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Put {
+    Written,
+    /// The block was already listed from a copy of the same version.
+    Skipped,
+    /// The object's version changed or the write was no longer admitted.
+    Refused,
+}
+
 /// What a cache error interrupted, as counted in [`NodeCacheStats`].
 #[derive(Debug, Clone, Copy)]
 enum ErrorOp {
@@ -451,6 +596,82 @@ struct Counters {
 
 fn add(counter: &AtomicU64, n: u64) {
     counter.fetch_add(n, Ordering::Relaxed);
+}
+
+/// Where bytes counted as [`DroppedReason::QueueFull`] were dropped.
+#[derive(Debug, Clone, Copy)]
+enum QueueFull {
+    /// A read's fetched blocks: the fill queue had no room.
+    FillQueue,
+    /// Uploaded bytes: the write-through backlog had no room.
+    Backlog,
+    /// Uploaded bytes of a block a backlog gap cut short.
+    AfterGap,
+}
+
+/// The write path's internals for the benchmark (the `test-util` feature
+/// only; no metric or log carries them): queue-full drops by where they
+/// happened, the write-through backlog's peak, waits for the upload lane, and
+/// how long after an upload's commit its last block was inserted.
+#[cfg(feature = "test-util")]
+#[derive(Debug, Default)]
+struct WriteDiagnostics {
+    dropped: [AtomicU64; 3],
+    backlog_peak: AtomicU64,
+    lane_waits: AtomicU64,
+    lane_wait_us: AtomicU64,
+    commit_to_insert_us: Mutex<Vec<u64>>,
+}
+
+/// What [`take_write_path`] returns. Drop and wait counts run from the
+/// cache's open; the backlog peak and the commit samples run from the
+/// previous take.
+#[cfg(feature = "test-util")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WritePath {
+    /// Fetched blocks dropped because the fill queue was full.
+    pub dropped_fill_queue_bytes: u64,
+    /// Uploaded bytes dropped because the write-through backlog was full.
+    pub dropped_backlog_full_bytes: u64,
+    /// Uploaded bytes dropped because a backlog gap cut their block short.
+    pub dropped_partial_after_gap_bytes: u64,
+    /// Bytes held in the write-through backlog now.
+    pub backlog_held_bytes: u64,
+    /// The most bytes the backlog held since the previous take.
+    pub backlog_peak_bytes: u64,
+    /// Upload blocks that found the upload lane full and waited for room
+    /// (counted when the wait starts), and the µs of the waits that ended.
+    pub upload_lane_waits: u64,
+    pub upload_lane_wait_us: u64,
+    /// Per upload whose last block was inserted since the previous take: µs
+    /// from the store's answer to that insert.
+    pub commit_to_insert_us: Vec<u64>,
+}
+
+/// The write path's diagnostics; see [`WritePath`].
+#[cfg(feature = "test-util")]
+#[must_use]
+pub fn take_write_path(cache: &NodeCache) -> WritePath {
+    let core = &cache.core;
+    let d = &core.diag;
+    let held = core.write_through_backlog.load(Ordering::Acquire);
+    let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    WritePath {
+        dropped_fill_queue_bytes: load(&d.dropped[0]),
+        dropped_backlog_full_bytes: load(&d.dropped[1]),
+        dropped_partial_after_gap_bytes: load(&d.dropped[2]),
+        backlog_held_bytes: held,
+        backlog_peak_bytes: d.backlog_peak.swap(held, Ordering::AcqRel).max(held),
+        upload_lane_waits: load(&d.lane_waits),
+        upload_lane_wait_us: load(&d.lane_wait_us),
+        commit_to_insert_us: std::mem::take(&mut *d.commit_to_insert_us.lock()),
+    }
+}
+
+/// Elapsed µs since `t`, saturated.
+#[cfg(feature = "test-util")]
+fn micros_since(t: Instant) -> u64 {
+    u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 /// The state of one block being fetched.
@@ -695,6 +916,7 @@ impl Hold {
         gate.generation += 1;
         ticket.generation.store(gate.generation, Ordering::SeqCst);
         ticket.owns_hold.store(false, Ordering::SeqCst);
+        let _ = ticket.committed.set(meta.clone());
         let store = &self.core.store;
         if store
             .object_info(&object.store, &object.path, object.block_size)
@@ -755,6 +977,9 @@ struct Core {
     fill_queue: Mutex<()>,
     idle: Notify,
     sketch: Arc<FrequencySketch>,
+    /// Read recency for [`Eviction::LeastRecentlyRead`]; `None` otherwise.
+    #[cfg(feature = "test-util")]
+    recency: Option<Arc<Recency>>,
     limits: Mutex<Limits>,
     /// Bytes of entry writes admitted under the budget and not yet finished.
     admitted: Mutex<u64>,
@@ -773,6 +998,8 @@ struct Core {
     turned_off: Notify,
     /// Uploaded bytes held for write-through and not yet copied into blocks.
     write_through_backlog: AtomicU64,
+    #[cfg(feature = "test-util")]
+    diag: WriteDiagnostics,
     /// Set once the discard marker is durable.
     discard_marked: AtomicBool,
     /// Cancelled when the cache is closed or dropped: queued entry writes are
@@ -897,6 +1124,11 @@ struct Ticket {
     /// Set while the ticket is an upload's that owns the hold of its path:
     /// its writes are admitted with that one hold held.
     owns_hold: AtomicBool,
+    /// Set once, for an upload's ticket, when the store has committed the
+    /// upload: its size and version. The ticket's blocks that name none (all
+    /// but the last) are written with it, so a copy a read filled meanwhile
+    /// is proven identical and kept.
+    committed: OnceLock<StoredMeta>,
 }
 
 impl Ticket {
@@ -989,6 +1221,9 @@ struct WriteJob {
     /// The read's claim on the block; uploads take none.
     _slot: Option<SlotGuard>,
     _pending: Pending,
+    /// An upload's last block: when the store answered the upload.
+    #[cfg(feature = "test-util")]
+    committed: Option<Instant>,
 }
 
 /// Where an entry write's bytes came from.
@@ -998,6 +1233,16 @@ enum WriteCause {
     Fetch,
     /// An upload through the wrapper.
     Upload,
+}
+
+impl WriteCause {
+    /// The block store's write stream for the entry.
+    fn stream(&self) -> Stream {
+        match self {
+            WriteCause::Fetch => Stream::Fill,
+            WriteCause::Upload => Stream::Upload,
+        }
+    }
 }
 
 /// Why a cached read did not produce bytes.
@@ -1302,8 +1547,8 @@ async fn get_pinned(
     Ok((bytes, meta))
 }
 
-/// Opens the cache in `config.dir` with `tuning`: the block store under
-/// `slabs/`, the directory locked against other caches.
+/// Opens the cache in `config.dir` with `tuning`: the directory locked
+/// against other caches, the block store under `blocks/slabs/`.
 ///
 /// # Errors
 ///
@@ -1314,6 +1559,7 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
     {
         use crate::block_store::slab::SlabStore;
         use crate::error::JoinSnafu;
+        use crate::util::owner_dir;
         // Locked before anything in the directory is touched: the slab
         // store's open removes temporary files another cache could be
         // writing.
@@ -1321,24 +1567,27 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
         let lock = tokio::task::spawn_blocking(move || DirLock::acquire(&dir))
             .await
             .context(JoinSnafu)??;
-        // Entries an earlier process failed to evict are never served.
-        let marked = config.dir.clone();
-        tokio::task::spawn_blocking(move || discard_if_marked(&marked))
-            .await
-            .context(JoinSnafu)??;
-        // Upload parts the previous format staged here; uploads now write
-        // blocks directly, so nothing reads the directory.
-        let staging = config.dir.join(LEGACY_STAGING_DIR);
+        // The blocks touch only their own folder: other components of the
+        // tier may keep folders beside it in the locked directory.
+        let blocks = config.dir.join(BLOCKS_DIR);
+        let marked = blocks.clone();
         tokio::task::spawn_blocking(move || {
-            not_found_ok(std::fs::remove_dir_all(&staging)).context(IoSnafu {
-                action: "remove the upload staging left in",
-                path: staging,
-            })
+            owner_dir(&marked).context(IoSnafu {
+                action: "create",
+                path: marked.clone(),
+            })?;
+            // Entries an earlier process failed to evict are never served.
+            discard_if_marked(&marked)
         })
         .await
         .context(JoinSnafu)??;
-        let slab_bytes = slab_bytes(config.budget_bytes, tuning.block_bytes);
-        let store = SlabStore::open(&config.dir, slab_bytes).await?;
+        let layout = slab_layout(&config, &tuning);
+        let store = SlabStore::open_with_layout(&blocks, layout).await?;
+        #[cfg(feature = "test-util")]
+        {
+            store.set_read_hook(tuning.read_hook.clone());
+            store.set_least_recently_read(tuning.eviction == Eviction::LeastRecentlyRead);
+        }
         let unindexed = (
             store.counters().unindexed_slabs,
             store.unindexed_cause().map(str::to_string),
@@ -1364,7 +1613,8 @@ pub async fn open_with(config: NodeCacheConfig, tuning: Tuning) -> Result<Arc<No
 
 /// A cache over a block store the caller built (tests wrap the slab store
 /// with injected faults). `config.dir` is not locked; it is only where the
-/// volume's free space is read.
+/// volume's free space is read, and its `blocks/` where a discard marker is
+/// written.
 ///
 /// # Errors
 ///
@@ -1451,6 +1701,9 @@ impl NodeCache {
         let sketch = Arc::new(FrequencySketch::new(
             config.budget_bytes / tuning.block_bytes,
         ));
+        #[cfg(feature = "test-util")]
+        let recency = (tuning.eviction == Eviction::LeastRecentlyRead)
+            .then(|| Arc::new(Recency::new(cap / tuning.block_bytes)));
         let core = Arc::new(Core {
             config,
             tuning,
@@ -1462,6 +1715,8 @@ impl NodeCache {
             idle: Notify::new(),
             fill_queue: Mutex::new(()),
             sketch,
+            #[cfg(feature = "test-util")]
+            recency,
             limits: Mutex::new(Limits {
                 marks: watermarks(cap, LOW_WATERMARK_PERMILLE, 0, None, reserve),
                 at: None,
@@ -1476,6 +1731,8 @@ impl NodeCache {
             last_error: Mutex::new(None),
             turned_off: Notify::new(),
             write_through_backlog: AtomicU64::new(0),
+            #[cfg(feature = "test-util")]
+            diag: WriteDiagnostics::default(),
             discard_marked: AtomicBool::new(false),
             closed: CancellationToken::new(),
             _dir_lock: lock,
@@ -1613,15 +1870,15 @@ impl NodeCache {
     }
 
     /// Closes the cache cleanly: skips entry writes still queued, waits for
-    /// those running, then seals the slab being written and writes its index,
-    /// so the next open reads indexes only and does not rescan it. Reads keep
-    /// working afterwards, without filling the cache. Dropping the cache
-    /// without closing it leaves the slab being written to be rescanned at the
-    /// next open.
+    /// those running, then seals the slabs being written and writes their
+    /// indexes, so the next open reads indexes only and does not rescan them.
+    /// Reads keep working afterwards, without filling the cache. Dropping the
+    /// cache without closing it leaves the slabs being written to be rescanned
+    /// at the next open.
     ///
     /// # Errors
     ///
-    /// An I/O error writing an index; the slab is then rescanned at the next
+    /// An I/O error writing an index; its slab is then rescanned at the next
     /// open.
     pub async fn close(&self) -> Result<()> {
         self.core.closed.cancel();
@@ -1760,6 +2017,7 @@ impl NodeCache {
                 changes: gate.changes,
                 upload: true,
                 owns_hold: AtomicBool::new(true),
+                committed: OnceLock::new(),
             })
         };
         let object = object_key(ns, location, core.tuning.block_bytes);
@@ -2383,6 +2641,8 @@ impl FillPart {
                 cause: WriteCause::Fetch,
                 _slot: Some(slot),
                 _pending: Pending::new(core),
+                #[cfg(feature = "test-util")]
+                committed: None,
             });
             out.push((j, block));
         }
@@ -2403,6 +2663,7 @@ impl FillPart {
         if queued == Err(mpsc::error::TrySendError::Full(())) {
             let dropped = jobs.iter().map(|job| job.bytes.len() as u64).sum();
             core.count_dropped(DroppedReason::QueueFull, dropped);
+            core.diagnose_queue_full(QueueFull::FillQueue, dropped);
         }
         drop(jobs);
         Ok((out, meta))
@@ -2422,6 +2683,18 @@ impl Core {
             DroppedReason::Changed => &self.counters.dropped_changed,
         };
         add(counter, bytes);
+    }
+
+    /// Records where queue-full `bytes` were dropped (`test-util` only).
+    #[cfg_attr(
+        not(feature = "test-util"),
+        expect(clippy::unused_self, reason = "records only with `test-util`")
+    )]
+    fn diagnose_queue_full(&self, site: QueueFull, bytes: u64) {
+        #[cfg(feature = "test-util")]
+        add(&self.diag.dropped[site as usize], bytes);
+        #[cfg(not(feature = "test-util"))]
+        let _ = (site, bytes);
     }
 
     /// The namespace's state, created if this is its first use.
@@ -2491,7 +2764,7 @@ impl Core {
             ErrorOp::Read,
             reads.len(),
             format!(
-                "A cache part read returned {} results for {} blocks",
+                "A read of warm tier blocks returned {} results for {} blocks",
                 parts.found.len(),
                 reads.len()
             ),
@@ -2503,11 +2776,18 @@ impl Core {
     /// when it has no room for them.
     fn reserve_backlog(self: &Arc<Self>, len: u64) -> Option<Backlog> {
         let limit = self.tuning.write_through_backlog_bytes;
-        self.write_through_backlog
+        let held = self
+            .write_through_backlog
             .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                 held.checked_add(len).filter(|total| *total <= limit)
             })
             .ok()?;
+        #[cfg(feature = "test-util")]
+        self.diag
+            .backlog_peak
+            .fetch_max(held + len, Ordering::AcqRel);
+        #[cfg(not(feature = "test-util"))]
+        let _ = held;
         Some(Backlog {
             core: Arc::clone(self),
             bytes: len,
@@ -2521,6 +2801,10 @@ impl Core {
         let mut due = false;
         for d in digests {
             due |= self.sketch.record(d);
+        }
+        #[cfg(feature = "test-util")]
+        if let Some(recency) = &self.recency {
+            recency.record(digests);
         }
         if due {
             let sketch = Arc::clone(&self.sketch);
@@ -2546,7 +2830,9 @@ impl Core {
         let mut inflight = self.inflight.lock();
         for (j, digest) in digests.into_iter().enumerate() {
             let key = (digest, generation);
-            if let Some((_, rx)) = inflight.map.get(&key) {
+            if self.tuning.single_flight_on()
+                && let Some((_, rx)) = inflight.map.get(&key)
+            {
                 wait.push((j, rx.clone()));
                 continue;
             }
@@ -2587,6 +2873,7 @@ impl Core {
             changes,
             upload: false,
             owns_hold: AtomicBool::new(false),
+            committed: OnceLock::new(),
         })
     }
 
@@ -2624,12 +2911,23 @@ impl Core {
         key: &BlockKey,
         bytes: Bytes,
         meta: &StoredMeta,
-    ) -> Result<bool> {
+        stream: Stream,
+    ) -> Result<Put> {
         let Some(_putting) = self.begin_put(ticket) else {
-            return Ok(false);
+            return Ok(Put::Refused);
         };
-        match self.store.put(key, bytes, meta).await {
-            Ok(()) => {
+        // Admitted only under the ticket's current generation, which a later
+        // change of the path advances: the identity is this upload's alone. A
+        // put admitted just before the release may take it too: the bytes are
+        // the same upload's, the commit succeeded, and no read fill can be
+        // listed while the path was held.
+        let committed = ticket.committed.get().filter(|_| !names_version(meta));
+        match self
+            .store
+            .put(key, bytes, committed.unwrap_or(meta), stream)
+            .await
+        {
+            Ok(written) => {
                 let mut gates = self.gates.lock();
                 if let Some(gate) = gates.get_mut(&ticket.ns.name, &ticket.path)
                     && let Some((generation, noted)) = gate.noted.take()
@@ -2638,9 +2936,9 @@ impl Core {
                 {
                     self.store.note_meta(key.object(), &noted);
                 }
-                Ok(true)
+                Ok(if written { Put::Written } else { Put::Skipped })
             }
-            Err(crate::Error::OtherVersion { .. }) => Ok(false),
+            Err(crate::Error::OtherVersion { .. }) => Ok(Put::Refused),
             Err(e) => Err(e),
         }
     }
@@ -2675,10 +2973,10 @@ impl Core {
                 self.disable(ns, &e);
                 // Survives a restart, which forgets the namespace is off.
                 if let Err(source) = self.mark_for_discard(&e).await {
-                    self.record_error(ErrorOp::Evict, format!(
-                        "Failed to record in {} that the node cache must be discarded when it next opens, so after a restart it may list blocks of objects it could not evict. Check that the cache directory's disk is writable: {source}",
-                        self.config.dir.display()
-                    ));
+                    self.record_error(
+                        ErrorOp::Evict,
+                        discard_marker_failed_message(&self.config.dir.join(BLOCKS_DIR), &source),
+                    );
                 }
                 Err(e)
             }
@@ -2690,7 +2988,7 @@ impl Core {
         if self.discard_marked.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let dir = self.config.dir.clone();
+        let dir = self.config.dir.join(BLOCKS_DIR);
         let reason = cause.to_string();
         let written = tokio::task::spawn_blocking(move || write_discard_marker(&dir, &reason))
             .await
@@ -2708,10 +3006,7 @@ impl Core {
         if ns.disabled.set(cause.to_string()).is_ok() {
             self.turned_off.notify_one();
         }
-        self.record_error(ErrorOp::Evict, format!(
-            "Failed to evict objects of namespace '{}' from the node cache, so the cache is off for that namespace until it is opened again: {cause}",
-            ns.name
-        ));
+        self.record_error(ErrorOp::Evict, eviction_failed_message(&ns.name, cause));
     }
 
     /// Waits until no entry write of any of the objects at `paths` is
@@ -2778,6 +3073,8 @@ impl Core {
             cause,
             _slot: slot,
             _pending: pending,
+            #[cfg(feature = "test-util")]
+            committed,
         } = job;
         // Declared in this order so the claim is released before the write
         // stops counting as running: once `wait_idle` returns, no block of a
@@ -2793,21 +3090,30 @@ impl Core {
             self.count_dropped(DroppedReason::NoRoom, len);
             return;
         };
-        let put = self.put_entry(&ticket, &key, bytes, &meta).await;
+        let put = self
+            .put_entry(&ticket, &key, bytes, &meta, cause.stream())
+            .await;
         // The store counts the entry as settled from the moment `put` returns;
         // the admission ends here too, so the entry is counted twice for as
         // short a time as possible.
         drop(admitted);
         match put {
-            Ok(true) => {
+            Ok(Put::Written) => {
                 add(&self.counters.fill_bytes, len);
                 if matches!(cause, WriteCause::Upload) {
                     add(&self.counters.written_through, len);
+                    #[cfg(feature = "test-util")]
+                    if let Some(at) = committed {
+                        self.diag.commit_to_insert_us.lock().push(micros_since(at));
+                    }
                 } else {
                     add(&self.counters.read_fill_bytes, len);
                 }
             }
-            Ok(false) => self.count_dropped(DroppedReason::Changed, len),
+            // The block was already listed from a copy of the same version:
+            // nothing was added to the cache.
+            Ok(Put::Skipped) => {}
+            Ok(Put::Refused) => self.count_dropped(DroppedReason::Changed, len),
             Err(e) => self.record_error(ErrorOp::Fill, e.to_string()),
         }
     }
@@ -2865,7 +3171,7 @@ impl Core {
                 self.record_error(
                     ErrorOp::Fill,
                     format!(
-                        "failed to read the free space of the volume holding {}, so the cache does not grow until it can: {e}",
+                        "failed to read the free space of the volume holding {}, so the warm tier does not grow until it can: {e}",
                         self.config.dir.display()
                     ),
                 );
@@ -2947,6 +3253,14 @@ impl Core {
     async fn reclaim_while(&self, over: impl Fn(&Self) -> bool + Send + Sync) -> u64 {
         let sketch = Arc::clone(&self.sketch);
         let heat: BlockHeat = Arc::new(move |d: &Digest| sketch.estimate(d));
+        #[cfg(feature = "test-util")]
+        let heat: BlockHeat = match &self.recency {
+            Some(recency) => {
+                let recency = Arc::clone(recency);
+                Arc::new(move |d: &Digest| recency.last(d))
+            }
+            None => heat,
+        };
         let reclaimed = self.store.reclaim(heat, &|| over(self)).await;
         add(&self.counters.evicted_size, reclaimed.evicted_bytes);
         if let Some(e) = reclaimed.error {
@@ -3110,6 +3424,8 @@ enum Feed {
     Last {
         meta: Arc<StoredMeta>,
         _pending: Pending,
+        #[cfg(feature = "test-util")]
+        committed: Instant,
     },
 }
 
@@ -3142,6 +3458,8 @@ async fn feed_upload(
         cause: WriteCause::Upload,
         _slot: None,
         _pending: Pending::new(&core),
+        #[cfg(feature = "test-util")]
+        committed: None,
     };
     let none = Arc::new(StoredMeta::NONE);
     while let Some(item) = fed.recv().await {
@@ -3156,16 +3474,15 @@ async fn feed_upload(
                         if at < skip_to {
                             let n = to_usize(skip_to - at).min(rest.len());
                             core.count_dropped(DroppedReason::QueueFull, n as u64);
+                            core.diagnose_queue_full(QueueFull::AfterGap, n as u64);
                             at += n as u64;
                             rest = &rest[n..];
                             continue;
                         }
                         if carry.len() as u64 == b {
                             let block = std::mem::take(&mut carry).freeze();
-                            if lane
-                                .send(emit(carry_index, block, Arc::clone(&none)))
+                            if !to_lane(&core, &lane, emit(carry_index, block, Arc::clone(&none)))
                                 .await
-                                .is_err()
                             {
                                 return;
                             }
@@ -3184,28 +3501,57 @@ async fn feed_upload(
                 // A whole block before the gap is kept; a part of one is not.
                 if carry.len() as u64 == b {
                     let block = std::mem::take(&mut carry).freeze();
-                    if lane
-                        .send(emit(carry_index, block, Arc::clone(&none)))
-                        .await
-                        .is_err()
-                    {
+                    if !to_lane(&core, &lane, emit(carry_index, block, Arc::clone(&none))).await {
                         return;
                     }
                 }
                 core.count_dropped(DroppedReason::QueueFull, carry.len() as u64);
+                core.diagnose_queue_full(QueueFull::AfterGap, carry.len() as u64);
                 carry.clear();
                 skip_to = offset.saturating_add(len).div_ceil(b).saturating_mul(b);
             }
-            Feed::Last { meta, .. } => {
+            Feed::Last {
+                meta,
+                #[cfg(feature = "test-util")]
+                committed,
+                ..
+            } => {
                 let end = carry_index * b + carry.len() as u64;
                 if !carry.is_empty() && meta.size == Some(end) {
                     let block = std::mem::take(&mut carry).freeze();
-                    let _ = lane.send(emit(carry_index, block, meta)).await;
+                    #[cfg_attr(
+                        not(feature = "test-util"),
+                        expect(unused_mut, reason = "stamped only with `test-util`")
+                    )]
+                    let mut job = emit(carry_index, block, meta);
+                    #[cfg(feature = "test-util")]
+                    {
+                        job.committed = Some(committed);
+                    }
+                    to_lane(&core, &lane, job).await;
                 }
                 return;
             }
         }
     }
+}
+
+/// Hands an upload's block to the upload lane, waiting while the lane is
+/// full; `false` once the writer is gone. With `test-util`, a wait is
+/// counted and timed.
+async fn to_lane(core: &Core, lane: &mpsc::Sender<WriteJob>, job: WriteJob) -> bool {
+    #[cfg(feature = "test-util")]
+    if lane.capacity() == 0 {
+        // Counted when the wait starts, so a wait still running shows.
+        add(&core.diag.lane_waits, 1);
+        let at = Instant::now();
+        let sent = lane.send(job).await.is_ok();
+        add(&core.diag.lane_wait_us, micros_since(at));
+        return sent;
+    }
+    #[cfg(not(feature = "test-util"))]
+    let _ = core;
+    lane.send(job).await.is_ok()
 }
 
 /// Whether `gate` admits an entry write under `ticket`: the object was not
@@ -3261,7 +3607,11 @@ impl Upload {
         let offset = self.fed;
         let len = payload.content_length() as u64;
         self.fed = self.fed.saturating_add(len);
-        let Some(feed) = &self.feed else {
+        let Some(feed) = self
+            .feed
+            .as_ref()
+            .filter(|_| self.core.tuning.writes_through())
+        else {
             return;
         };
         if len == 0 {
@@ -3277,6 +3627,7 @@ impl Upload {
             }
         } else {
             self.core.count_dropped(DroppedReason::QueueFull, len);
+            self.core.diagnose_queue_full(QueueFull::Backlog, len);
             Feed::Gap {
                 offset,
                 len,
@@ -3309,6 +3660,8 @@ impl Upload {
             let _ = feed.send(Feed::Last {
                 meta: Arc::new(meta),
                 _pending: Pending::new(&self.core),
+                #[cfg(feature = "test-util")]
+                committed: Instant::now(),
             });
         }
         self.hold = None;
@@ -3372,7 +3725,7 @@ fn write_discard_marker(dir: &std::path::Path, reason: &str) -> std::io::Result<
     sync_dir(dir)
 }
 
-/// With the discard marker in `dir`, removes every entry,
+/// With the discard marker in the blocks' folder `dir`, removes every entry,
 /// then the marker, so the cache opens empty; a crash part-way repeats it.
 fn discard_if_marked(dir: &std::path::Path) -> Result<()> {
     let marker = dir.join(DISCARD_MARKER);
@@ -3438,6 +3791,20 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
                 .to_string(),
         }
     );
+    if let Some(bytes) = config.file_bytes {
+        ensure!(
+            bytes >= entry_len(tuning.block_bytes)
+                && bytes <= config.budget_bytes / 8
+                && bytes % HEADER_LEN as u64 == 0,
+            InvalidConfigSnafu {
+                reason: format!(
+                    "a slab file of {bytes} bytes must hold one entry, be at most an eighth of the budget (a reclaim frees a whole file), and be a multiple of 4 KiB"
+                ),
+            }
+        );
+    }
+    #[cfg(any(test, feature = "test-util"))]
+    validate_streams(config, tuning)?;
     ensure!(
         !tuning.budget_check_interval.is_zero()
             && tuning
@@ -3450,14 +3817,109 @@ fn validate(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
     Ok(())
 }
 
-/// The slab size: a quarter of `budget`, at most 256 MiB, at least one entry
-/// of `block_bytes`.
+/// The test-only stream count and slab size overrides.
+#[cfg(any(test, feature = "test-util"))]
+fn validate_streams(config: &NodeCacheConfig, tuning: &Tuning) -> Result<()> {
+    ensure!(
+        matches!(tuning.streams, 1 | 2),
+        InvalidConfigSnafu {
+            reason: format!("{} write streams; 1 or 2 are supported", tuning.streams),
+        }
+    );
+    ensure!(
+        tuning
+            .slab_bytes
+            .into_iter()
+            .chain(tuning.fill_slab_bytes)
+            .all(|s| {
+                s >= entry_len(tuning.block_bytes)
+                    && s <= config.budget_bytes / 2
+                    && s % HEADER_LEN as u64 == 0
+            }),
+        InvalidConfigSnafu {
+            reason: "a slab must hold one entry, be at most half the budget (a reclaim \
+                     frees a whole slab), and be a multiple of 4 KiB"
+                .to_string(),
+        }
+    );
+    Ok(())
+}
+
+/// Each stream's slab size: `config.file_bytes`, else [`slab_bytes`] of the
+/// budget, unless a test overrides it.
 #[cfg(unix)]
+fn slab_layout(config: &NodeCacheConfig, tuning: &Tuning) -> crate::block_store::slab::Layout {
+    use crate::block_store::slab::Layout;
+    let block = tuning.block_bytes;
+    let default = config.file_bytes.map_or_else(
+        || slab_bytes(config.budget_bytes, block),
+        |bytes| aligned_slab_bytes(bytes, block),
+    );
+    #[cfg(any(test, feature = "test-util"))]
+    {
+        let upload_slab_bytes = tuning
+            .slab_bytes
+            .map_or(default, |bytes| aligned_slab_bytes(bytes, block));
+        Layout {
+            upload_slab_bytes,
+            fill_slab_bytes: tuning
+                .fill_slab_bytes
+                .map_or(upload_slab_bytes, |bytes| aligned_slab_bytes(bytes, block)),
+            one_stream: tuning.streams == 1,
+        }
+    }
+    #[cfg(not(any(test, feature = "test-util")))]
+    Layout {
+        upload_slab_bytes: default,
+        fill_slab_bytes: default,
+    }
+}
+
+/// The size in bytes of each slab file a cache of `budget_bytes` uses when
+/// `NodeCacheConfig::file_bytes` is unset.
+#[must_use]
+pub fn default_file_bytes(budget_bytes: u64) -> u64 {
+    slab_bytes(budget_bytes, BLOCK_BYTES)
+}
+
+/// The slab size of each write stream: [`SLAB_BYTES`], at most an eighth of
+/// `budget`, at least one entry of `block_bytes`. Both streams' active slabs
+/// count against the budget and cannot be reclaimed while written, so a
+/// budget under 128 MiB takes an eighth, as that leaves six sealed slabs to
+/// reclaim from. Slabs already on disk keep their size: only new slabs take
+/// a new one.
 fn slab_bytes(budget: u64, block_bytes: u64) -> u64 {
-    let entry = entry_len(block_bytes);
-    let quarter = (budget / 4).min(crate::block_store::slab::DEFAULT_SLAB_BYTES);
-    let aligned = quarter - quarter % HEADER_LEN as u64;
-    aligned.max(entry)
+    aligned_slab_bytes(SLAB_BYTES.min(budget / 8), block_bytes)
+}
+
+/// The same at every budget, so nodes with different volumes evict alike. A
+/// reclaim frees a whole slab: a small one costs few hot blocks, and more
+/// files.
+const SLAB_BYTES: u64 = 16 << 20;
+
+/// `bytes` down to a whole number of 4 KiB pages, at least one entry of
+/// `block_bytes`.
+fn aligned_slab_bytes(bytes: u64, block_bytes: u64) -> u64 {
+    let aligned = bytes - bytes % HEADER_LEN as u64;
+    aligned.max(entry_len(block_bytes))
+}
+
+/// The error recorded when the discard marker cannot be written in `blocks`.
+fn discard_marker_failed_message(
+    blocks: &std::path::Path,
+    source: &dyn std::fmt::Display,
+) -> String {
+    format!(
+        "Failed to record in {} that the warm tier's blocks must be discarded when it next opens, so after a restart it may list blocks of objects it could not remove. Check that the disk that holds the warm tier is writable: {source}",
+        blocks.display()
+    )
+}
+
+/// The error recorded when removing the objects of namespace `ns` failed.
+fn eviction_failed_message(ns: &str, cause: &dyn std::fmt::Display) -> String {
+    format!(
+        "Failed to remove objects of namespace '{ns}' from the warm tier's blocks, so the warm tier serves nothing for that namespace until it is opened again: {cause}"
+    )
 }
 
 #[cfg(test)]
@@ -3465,11 +3927,147 @@ fn slab_bytes(budget: u64, block_bytes: u64) -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn eviction_error_messages_name_the_warm_tier_in_full() {
+        assert_eq!(
+            discard_marker_failed_message(
+                std::path::Path::new("/srv/.spice/data/warm/blocks"),
+                &"disk full"
+            ),
+            "Failed to record in /srv/.spice/data/warm/blocks that the warm tier's blocks must be discarded when it next opens, so after a restart it may list blocks of objects it could not remove. Check that the disk that holds the warm tier is writable: disk full"
+        );
+        assert_eq!(
+            eviction_failed_message("s3://bucket/state/", &"disk full"),
+            "Failed to remove objects of namespace 's3://bucket/state/' from the warm tier's blocks, so the warm tier serves nothing for that namespace until it is opened again: disk full"
+        );
+    }
+
     fn meta(e_tag: &str) -> StoredMeta {
         StoredMeta {
             e_tag: Some(e_tag.to_string()),
             ..StoredMeta::NONE
         }
+    }
+
+    /// A slab size override, of either stream, is at most half the budget
+    /// with one stream or two: a reclaim frees a whole slab.
+    #[test]
+    fn slab_size_overrides_are_bounded_by_the_budget() {
+        let config = NodeCacheConfig::new("/nonexistent", 64 << 20);
+        let check = |streams: usize, slab: Option<u64>, fill: Option<u64>| {
+            validate(
+                &config,
+                &Tuning {
+                    streams,
+                    slab_bytes: slab,
+                    fill_slab_bytes: fill,
+                    ..Tuning::default()
+                },
+            )
+            .is_ok()
+        };
+        assert!(check(2, Some(32 << 20), Some(32 << 20)));
+        assert!(!check(2, Some((32 << 20) + 4096), None));
+        assert!(!check(2, None, Some((32 << 20) + 4096)));
+        assert!(check(1, Some(32 << 20), None));
+        assert!(!check(1, Some((32 << 20) + 4096), None));
+    }
+
+    /// Each stream's slab is 16 MiB at any budget that holds eight of them
+    /// (128 MiB), an eighth of a smaller budget, at least one entry, on
+    /// 4 KiB pages. Expected values are worked by hand.
+    #[test]
+    fn slab_size_is_fixed_unless_the_budget_is_small() {
+        let block = 1 << 20;
+        for budget in [128 << 20, 1 << 30, 6 << 30, 64 << 30, 1 << 40] {
+            assert_eq!(slab_bytes(budget, block), 16 << 20, "budget {budget}");
+        }
+        assert_eq!(slab_bytes((128 << 20) - 1, block), (16 << 20) - 4096);
+        assert_eq!(slab_bytes(64 << 20, block), 8 << 20);
+        assert_eq!(slab_bytes((64 << 20) + 4095, block), 8 << 20);
+        assert_eq!(slab_bytes(1 << 20, block), entry_len(block));
+        assert_eq!(aligned_slab_bytes((8 << 20) + 4095, block), 8 << 20);
+        assert_eq!(aligned_slab_bytes(4096, block), entry_len(block));
+    }
+
+    /// A late block of an upload, written after a read filled the block with
+    /// the store's e-tag, takes the upload's committed identity, proves the
+    /// same version and is skipped. With no committed identity it names no
+    /// version and replaces the copy.
+    #[tokio::test]
+    async fn late_upload_block_takes_the_committed_identity() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = NodeCache::open(NodeCacheConfig {
+            volume: Arc::new(crate::Space {
+                total: 1 << 40,
+                available: 1 << 40,
+            }),
+            ..NodeCacheConfig::new(tmp.path(), 1 << 30)
+        })
+        .await
+        .expect("open");
+        let core = &cache.core;
+        let ns = core.namespace("s3://bucket/");
+        let b = core.tuning.block_bytes;
+        let bytes = Bytes::from(vec![5u8; to_usize(b)]);
+        let mut outcomes = Vec::new();
+        for committed in [true, false] {
+            let path = Path::from(format!("t/late-{committed}.vortex"));
+            let object = object_key(&ns, &path, b);
+            // The read's fill of block 0, with the store's identity.
+            core.store
+                .put(&object.block(0), bytes.clone(), &meta("A"), Stream::Fill)
+                .await
+                .expect("read fill");
+            let ticket = core.enter(&ns, path.as_ref());
+            if committed {
+                ticket.committed.set(meta("A")).expect("commit");
+            }
+            outcomes.push(
+                core.put_entry(
+                    &ticket,
+                    &object.block(0),
+                    bytes.clone(),
+                    &StoredMeta::NONE,
+                    Stream::Upload,
+                )
+                .await
+                .expect("late block"),
+            );
+        }
+        assert_eq!(outcomes, [Put::Skipped, Put::Written]);
+    }
+
+    /// A write of a block already listed from a copy of the same version
+    /// reports `Skipped`, which `write` does not count as bytes added.
+    #[tokio::test]
+    async fn entry_write_of_a_listed_block_of_the_same_version_is_skipped() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = NodeCache::open(NodeCacheConfig {
+            volume: Arc::new(crate::Space {
+                total: 1 << 40,
+                available: 1 << 40,
+            }),
+            ..NodeCacheConfig::new(tmp.path(), 1 << 30)
+        })
+        .await
+        .expect("open");
+        let core = &cache.core;
+        let ns = core.namespace("s3://bucket/");
+        let b = core.tuning.block_bytes;
+        let path = Path::from("t/skipped.vortex");
+        let object = object_key(&ns, &path, b);
+        let ticket = core.enter(&ns, path.as_ref());
+        let bytes = Bytes::from(vec![4u8; to_usize(b)]);
+        let mut outcomes = Vec::new();
+        for m in [meta("A"), meta("A"), StoredMeta::NONE] {
+            outcomes.push(
+                core.put_entry(&ticket, &object.block(0), bytes.clone(), &m, Stream::Fill)
+                    .await
+                    .expect("entry write"),
+            );
+        }
+        assert_eq!(outcomes, [Put::Written, Put::Skipped, Put::Written]);
     }
 
     /// An entry write of another version than the object's resident blocks,
@@ -3500,14 +4098,22 @@ mod tests {
                 &object.block(0),
                 Bytes::from(vec![1u8; to_usize(b)]),
                 &meta("A"),
+                Stream::Fill,
             )
             .await
             .expect("put block 0");
         let ticket = core.enter(&ns, resident.as_ref());
         let put = |ticket: Arc<Ticket>, key: BlockKey, meta: StoredMeta| async move {
-            core.put_entry(&ticket, &key, Bytes::from(vec![2u8; to_usize(b)]), &meta)
-                .await
-                .expect("entry write")
+            core.put_entry(
+                &ticket,
+                &key,
+                Bytes::from(vec![2u8; to_usize(b)]),
+                &meta,
+                Stream::Fill,
+            )
+            .await
+            .expect("entry write")
+                != Put::Refused
         };
         assert!(
             !put(Arc::clone(&ticket), object.block(1), meta("B")).await,
@@ -3627,10 +4233,17 @@ mod tests {
                         let ticket = core.enter(&ns, path.as_ref());
                         for i in 0..n {
                             let bytes = Bytes::from(vec![3u8; to_usize(b)]);
-                            assert!(
-                                core.put_entry(&ticket, &object.block(i), bytes, &meta("R"))
-                                    .await
-                                    .expect("refill write")
+                            assert_ne!(
+                                core.put_entry(
+                                    &ticket,
+                                    &object.block(i),
+                                    bytes,
+                                    &meta("R"),
+                                    Stream::Fill
+                                )
+                                .await
+                                .expect("refill write"),
+                                Put::Refused
                             );
                         }
                     });
@@ -3643,6 +4256,7 @@ mod tests {
             budget_bytes: 64 * MIB,
             volume: Arc::clone(&volume) as Arc<dyn VolumeSpace>,
             in_container: false,
+            file_bytes: None,
         };
         let dir = config.dir.clone();
         let tuning = Tuning {
@@ -3668,10 +4282,11 @@ mod tests {
         let ticket = core.enter(&ns, path.as_ref());
         for i in 0..30 {
             let bytes = Bytes::from(vec![1u8; to_usize(b)]);
-            assert!(
-                core.put_entry(&ticket, &object.block(i), bytes, &meta("A"))
+            assert_ne!(
+                core.put_entry(&ticket, &object.block(i), bytes, &meta("A"), Stream::Fill)
                     .await
-                    .expect("entry write")
+                    .expect("entry write"),
+                Put::Refused
             );
         }
         drop(ticket);

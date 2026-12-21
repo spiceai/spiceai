@@ -40,6 +40,9 @@ pub enum Error {
     /// `reason` says what the probe found, or why it could not tell.
     #[snafu(display("{reason}"))]
     UnsuitableStore { reason: String },
+    /// A head on a replicated copy lists an object that has not arrived yet.
+    #[snafu(display("Head log object has not arrived: {source}"))]
+    NotArrived { source: object_store::Error },
     #[snafu(display("Head log storage error: {source}"))]
     Storage { source: object_store::Error },
     #[snafu(display("Head log conditional write error: {source}"))]
@@ -184,6 +187,10 @@ pub struct Writer {
 /// writer's resolution window; any value is safe, since evidence past it
 /// resolves as `Unresolved`.
 pub const DEFAULT_ATTEMPT_HORIZON: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// How many pages of a paged checkpoint upload at once on a store that takes
+/// writes in parallel, as an object store does.
+pub const DEFAULT_PAGE_UPLOADS: usize = 32;
 
 impl Writer {
     /// Acquire the head with a strictly larger generation.
@@ -769,7 +776,10 @@ impl Writer {
         root: Bytes,
     ) -> Result<impl std::future::Future<Output = Result<()>> + Send + 'static> {
         let landed = self.note_staged(at, false)?;
-        let staged = self.stage_checkpoint_body(at, landed, move || CheckpointBody::Root(root));
+        // A whole root has no pages to upload.
+        let staged = self.stage_checkpoint_body(at, landed, DEFAULT_PAGE_UPLOADS, move || {
+            CheckpointBody::Root(root)
+        });
         Ok(async move { staged.await.map(|_| ()) })
     }
 
@@ -788,15 +798,25 @@ impl Writer {
     /// attempt that landed, fails the upload rather than accept the object the
     /// store holds, whose pages that floor may not list and a collector may
     /// delete.
+    ///
+    /// At most `page_uploads` pages upload at once (at least one). The upload
+    /// runs beside the commits on the same store, so on a store that takes its
+    /// durable writes one at a time, many at once form a queue the next commit's
+    /// own writes wait behind.
     /// # Errors
     /// Returns an error for a non-boundary commit or a pending attempt.
     pub fn stage_paged_checkpoint(
         &mut self,
         at: u64,
+        page_uploads: usize,
         encode: impl FnOnce() -> Vec<PageOut> + Send + 'static,
     ) -> Result<impl std::future::Future<Output = Result<CheckpointUpload>> + Send + 'static> {
         let landed = self.note_staged(at, true)?;
-        Ok(self.stage_checkpoint_body(at, landed, move || CheckpointBody::Pages(encode())))
+        Ok(
+            self.stage_checkpoint_body(at, landed, page_uploads, move || {
+                CheckpointBody::Pages(encode())
+            }),
+        )
     }
 
     /// Check that a checkpoint at `at` may be staged now, and remember it as
@@ -826,6 +846,7 @@ impl Writer {
         &self,
         at: u64,
         landed: Arc<OnceLock<Vec<u8>>>,
+        page_uploads: usize,
         encode: impl FnOnce() -> CheckpointBody + Send + 'static,
     ) -> impl std::future::Future<Output = Result<CheckpointUpload>> + Send + 'static {
         let store = Arc::clone(&self.store);
@@ -953,7 +974,7 @@ impl Writer {
                         let path = page_path(&prefix, at, &digest);
                         async move { immutable(store.as_ref(), &path, page).await }
                     }))
-                    .buffer_unordered(reader::DEFAULT_READ_CONCURRENCY)
+                    .buffer_unordered(page_uploads.max(1))
                     .try_collect::<Vec<()>>()
                     .await?;
                     (Bytes::new(), refs)

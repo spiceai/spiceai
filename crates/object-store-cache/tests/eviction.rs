@@ -33,7 +33,8 @@ use bytes::Bytes;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use object_store_cache::testing::{
-    self, BlockKey, BlockStore, ObjectKey, Reserve, SlabStore, StoredMeta, Tuning, entry_len,
+    self, BlockKey, BlockStore, ObjectKey, Reserve, SlabStore, StoredMeta, Stream, Tuning,
+    entry_len,
 };
 use object_store_cache::{
     Error, NodeCache, NodeCacheConfig, NodeCacheStats, Space, Statvfs, VolumeSpace,
@@ -42,8 +43,9 @@ use object_store_cache::{
 use tokio::sync::Notify;
 
 use crate::support::{
-    FaultStore, MIB, TestStore, TestVolume, ThreadGate, all_paths, assert_same, dat_bytes, data,
-    find_in_slabs, names_in, open_retrying, poll_until, put, slab_names, slice,
+    FaultStore, MIB, TestStore, TestVolume, ThreadGate, all_paths, assert_same, blocks_dir,
+    dat_bytes, data, find_in_slabs, names_in, open_retrying, poll_until, put, slab_dir, slab_names,
+    slice,
 };
 
 // ---------------------------------------------------------------------------
@@ -110,6 +112,7 @@ fn roomy_config(dir: &std::path::Path, budget: u64) -> NodeCacheConfig {
         budget_bytes: budget,
         volume: Arc::new(TestVolume::roomy()),
         in_container: false,
+        file_bytes: None,
     }
 }
 
@@ -131,6 +134,7 @@ async fn open_on(
         budget_bytes: budget,
         volume,
         in_container: false,
+        file_bytes: None,
     };
     let tuning = Tuning {
         block_bytes: block,
@@ -246,13 +250,14 @@ async fn budget_is_respected() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let budget = 8 * MIB;
     let cache = open(tmp.path(), budget, MIB, roomy()).await;
+    let blocks = blocks_dir(tmp.path());
     let cached = wrap(&cache, "s3://bucket/", &store);
     let entry = entry_len(MIB);
     for (n, (p, b)) in objects.iter().enumerate() {
         read_check(&cached, p, 0..8 * MIB, b).await;
         cache.wait_idle().await;
         let stats = cache.stats();
-        let on_disk = dat_bytes(tmp.path());
+        let on_disk = dat_bytes(&blocks);
         assert!(stats.used_bytes <= budget, "object {n}: {stats:?}");
         assert!(stats.resident_bytes <= budget, "object {n}: {stats:?}");
         assert_eq!(on_disk, stats.used_bytes, "object {n}: files vs accounting");
@@ -264,15 +269,16 @@ async fn budget_is_respected() {
         assert_eq!(stats.dropped_bytes_total(), 0, "object {n}: {stats:?}");
         // One `.dat` per resident entry, an `.idx` for every slab but the
         // active one, and nothing else: no tombstones, no temporaries.
-        let names = slab_names(tmp.path());
-        let (dat, idx) = (count_ext(tmp.path(), "dat"), count_ext(tmp.path(), "idx"));
+        let names = slab_names(&blocks);
+        let (dat, idx) = (count_ext(&blocks, "dat"), count_ext(&blocks, "idx"));
         assert_eq!(dat, stats.entries, "object {n}: {names:?}");
         assert_eq!(idx, dat - 1, "object {n}: {names:?}");
         assert_eq!(names.len() as u64, dat + idx, "object {n}: {names:?}");
         assert_eq!(
             names_in(tmp.path()),
-            vec!["lock".to_string(), "slabs".to_string()]
+            vec!["blocks".to_string(), "lock".to_string()]
         );
+        assert_eq!(names_in(&blocks), vec!["slabs".to_string()]);
     }
     let stats = cache.stats();
     // 64 blocks were written; what is not resident was reclaimed, one entry
@@ -346,7 +352,7 @@ async fn restart_keeps_entries() {
         cache.wait_idle().await;
         assert_eq!(cache.stats().entries, 5);
     }
-    let idx = tmp.path().join("slabs").join("slab-00000000.idx");
+    let idx = slab_dir(&blocks_dir(tmp.path())).join("slab-00000000.idx");
     let idx_version = |p: &std::path::Path| {
         let b = std::fs::read(p).expect("read index");
         u16::from_le_bytes([b[4], b[5]])
@@ -422,7 +428,7 @@ async fn unwritable_index_at_open_keeps_the_cache_on() {
         cache.wait_idle().await;
         assert_eq!(cache.stats().entries, 5);
     }
-    let slabs = tmp.path().join("slabs");
+    let slabs = slab_dir(&blocks_dir(tmp.path()));
     let idx = slabs.join("slab-00000000.idx");
     assert!(!idx.exists(), "no index before the restart");
     // A directory where the index's temporary file goes fails its write.
@@ -508,6 +514,7 @@ async fn opened_cache_keeps_the_floor_free() {
                 budget_bytes: TIB,
                 volume: Arc::new(TestVolume::new(1 << 40, 200 * GIB)),
                 in_container,
+                file_bytes: None,
             },
             roomy(),
         )
@@ -623,6 +630,128 @@ async fn restart_keeps_the_cache_within_its_budget() {
     );
 }
 
+/// A reopen at another budget gets another slab size: slabs written under the
+/// old size stay readable and are reclaimed in time, in both directions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reopen_at_another_budget_keeps_old_slabs_readable_and_evictable() {
+    const SMALL: u64 = 64 * MIB; // 8 MiB slabs
+    const LARGE: u64 = 12 * 1024 * MIB; // 16 MiB slabs
+    let store = Arc::new(TestStore::default());
+    let objects = |generation: u64, count: u64| {
+        (0..count)
+            .map(|i| {
+                (
+                    Path::from(format!("t/{generation}-{i}.vortex")),
+                    data(generation * 1000 + i, MIB),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let (first, second, third) = (objects(1, 16), objects(2, 96), objects(3, 200));
+    for (p, bytes) in first.iter().chain(&second).chain(&third) {
+        put(&store, p.as_ref(), bytes).await;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slab_files = || -> std::collections::BTreeSet<String> {
+        std::fs::read_dir(slab_dir(&blocks_dir(tmp.path())))
+            .expect("slab dir")
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "dat"))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let fill = |cache: &Arc<NodeCache>, objects: &[(Path, Bytes)]| {
+        let cached = wrap(cache, "s3://bucket/", &store);
+        let objects = objects.to_vec();
+        let cache = Arc::clone(cache);
+        async move {
+            for (p, bytes) in &objects {
+                read_check(&cached, p, 0..MIB, bytes).await;
+            }
+            cache.wait_idle().await;
+        }
+    };
+
+    // Small budget: the first objects land in 8 MiB slabs.
+    let cache = open(tmp.path(), SMALL, MIB, roomy()).await;
+    fill(&cache, &first).await;
+    let old = slab_files();
+    assert!(old.len() >= 2, "{old:?}");
+    drop(cache);
+
+    // Larger budget: every old block is served from disk alone, and new
+    // slabs are written beside the old ones.
+    let cache = open(tmp.path(), LARGE, MIB, roomy()).await;
+    store.fail.store(true, Ordering::SeqCst);
+    let cached = wrap(&cache, "s3://bucket/", &store);
+    for (p, bytes) in &first {
+        read_check(&cached, p, 0..MIB, bytes).await;
+    }
+    store.fail.store(false, Ordering::SeqCst);
+    // More than the small budget is written, so the next open starts over it.
+    fill(&cache, &second).await;
+    let sizes: Vec<u64> = slab_files()
+        .difference(&old)
+        .map(|f| {
+            std::fs::metadata(slab_dir(&blocks_dir(tmp.path())).join(f))
+                .expect("stat slab")
+                .len()
+        })
+        .collect();
+    // 16 MiB slabs: longer than the small budget's 8 MiB, and none beyond 16.
+    assert!(
+        sizes.iter().any(|len| *len > 8 * MIB) && sizes.iter().all(|len| *len <= 16 * MIB),
+        "slab file lengths under the large budget: {sizes:?}"
+    );
+    assert!(cache.stats().used_bytes > SMALL, "{:?}", cache.stats());
+    drop(cached);
+    drop(cache);
+
+    // Smaller budget again: the cache starts over budget, the 16 MiB slabs
+    // are reclaimed, and what stays of both older generations is right.
+    let cache = open(tmp.path(), SMALL, MIB, roomy()).await;
+    assert!(cache.stats().used_bytes > SMALL, "{:?}", cache.stats());
+    poll_until(Duration::from_secs(10), "reclaim to the budget", || {
+        let stats = cache.stats();
+        stats.used_bytes <= stats.low_watermark_bytes
+    })
+    .await;
+    let stats = cache.stats();
+    let cached = wrap(&cache, "s3://bucket/", &store);
+    store.fail.store(true, Ordering::SeqCst);
+    let mut served = 0;
+    for (p, bytes) in first.iter().chain(&second) {
+        if let Ok(got) = cached.get_range(p, 0..MIB).await {
+            assert_same(&got, bytes, p.as_ref());
+            served += 1;
+        }
+    }
+    store.fail.store(false, Ordering::SeqCst);
+    assert!(served > 0 && served == stats.entries, "{served} {stats:?}");
+    drop(cached);
+    fill(&cache, &third).await;
+    let stats = cache.stats();
+    assert!(stats.used_bytes <= SMALL, "{stats:?}");
+    assert!(stats.entries > 0, "{stats:?}");
+    let left = slab_files();
+    assert!(
+        left.is_disjoint(&old),
+        "old slabs reclaimed: left {left:?}, old {old:?}"
+    );
+    // What stays resident is still the right bytes.
+    let cached = wrap(&cache, "s3://bucket/", &store);
+    store.fail.store(true, Ordering::SeqCst);
+    let mut served = 0;
+    for (p, bytes) in first.iter().chain(&second).chain(&third) {
+        if let Ok(got) = cached.get_range(p, 0..MIB).await {
+            assert_same(&got, bytes, p.as_ref());
+            served += 1;
+        }
+    }
+    store.fail.store(false, Ordering::SeqCst);
+    assert_eq!(served, stats.entries, "{stats:?}");
+}
+
 #[tokio::test]
 async fn tmp_files_removed_on_open() {
     let store = Arc::new(TestStore::default());
@@ -636,7 +765,7 @@ async fn tmp_files_removed_on_open() {
         read_check(&cached, &a, 0..2 * MIB, &a_bytes).await;
         cache.wait_idle().await;
     }
-    let slabs = tmp.path().join("slabs");
+    let slabs = slab_dir(&blocks_dir(tmp.path()));
     // An interrupted write's temporary, an interrupted index write, and an
     // index and tombstones whose slab is gone.
     let leftovers = [
@@ -662,9 +791,96 @@ async fn tmp_files_removed_on_open() {
     );
     assert_eq!(
         names_in(tmp.path()),
-        vec!["lock".to_string(), "slabs".to_string()]
+        vec!["blocks".to_string(), "lock".to_string()]
     );
+    assert_eq!(names_in(&blocks_dir(tmp.path())), vec!["slabs".to_string()]);
     assert_eq!(cache.stats().entries, 2);
+}
+
+/// The cache keeps its files in `blocks/` of the warm tier's root and
+/// touches nothing else there: across a fill, a discard at reopen, reclaims
+/// and evictions, other folders in the root (one with the name of an upload
+/// staging folder) keep their bytes, and the root gains only the lock and
+/// `blocks/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cache_touches_nothing_in_the_root_but_its_lock_and_blocks() {
+    let store = Arc::new(TestStore::default());
+    let objects: Vec<(Path, Bytes)> = (0..6u64)
+        .map(|i| {
+            (
+                Path::from(format!("t/root-{i}.vortex")),
+                data(300 + i, 2 * MIB),
+            )
+        })
+        .collect();
+    for (p, b) in &objects {
+        put(&store, p.as_ref(), b).await;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let siblings = [("files", data(400, 5000)), ("staging", data(401, 7000))];
+    for (name, bytes) in &siblings {
+        std::fs::create_dir(root.join(name)).expect("mkdir sibling");
+        std::fs::write(root.join(name).join("keep.bin"), bytes).expect("write sibling");
+    }
+    // 8 MiB budget, 1 MiB blocks: 2 MiB slabs of one entry each, so the six
+    // objects' twelve blocks do not fit and slabs are reclaimed.
+    let budget = 8 * MIB;
+    {
+        let cache = open(root, budget, MIB, roomy()).await;
+        let cached = wrap(&cache, "s3://bucket/", &store);
+        read_check(&cached, &objects[0].0, 0..2 * MIB, &objects[0].1).await;
+        cache.wait_idle().await;
+        assert_eq!(cache.stats().entries, 2, "{:?}", cache.stats());
+        drop(cached);
+        cache.close().await.expect("close");
+    }
+    let marker = blocks_dir(root).join("DISCARD");
+    std::fs::write(&marker, b"discard").expect("mark for discard");
+    let cache = open(root, budget, MIB, roomy()).await;
+    assert_eq!(cache.stats().entries, 0, "discarded at reopen");
+    assert!(!marker.exists(), "the marker is removed");
+    let cached = wrap(&cache, "s3://bucket/", &store);
+    for (p, b) in &objects {
+        read_check(&cached, p, 0..2 * MIB, b).await;
+        cache.wait_idle().await;
+    }
+    let stats = cache.stats();
+    assert!(
+        stats.evicted_bytes_size > 0,
+        "slabs were reclaimed: {stats:?}"
+    );
+    let evicted = cache
+        .evict_unreferenced("s3://bucket/", &Path::from(""), |_| false)
+        .await;
+    assert_eq!(evicted, stats.entries * MIB, "{stats:?}");
+    assert_eq!(cache.stats().entries, 0, "{:?}", cache.stats());
+    drop(cached);
+    cache.close().await.expect("close");
+
+    assert_eq!(
+        names_in(root),
+        ["blocks", "files", "lock", "staging"],
+        "the root gained only the lock and the blocks"
+    );
+    assert_eq!(names_in(&blocks_dir(root)), ["slabs"]);
+    for (name, bytes) in &siblings {
+        assert_eq!(names_in(&root.join(name)), ["keep.bin"], "{name}");
+        assert_eq!(
+            std::fs::read(root.join(name).join("keep.bin")).expect("read sibling"),
+            bytes.as_ref(),
+            "{name}/keep.bin"
+        );
+    }
+    let mode = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode(&blocks_dir(root)), 0o700, "blocks directory");
+    assert_eq!(mode(&root.join("lock")), 0o600, "lock file");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -681,7 +897,7 @@ async fn short_entry_is_refetched() {
     let cached = wrap(&cache, "s3://bucket/", &store);
     read_check(&cached, &a, 0..3 * MIB, &a_bytes).await;
     cache.wait_idle().await;
-    let (slab, at) = find_in_slabs(tmp.path(), &block2);
+    let (slab, at) = find_in_slabs(&blocks_dir(tmp.path()), &block2);
     std::fs::OpenOptions::new()
         .write(true)
         .open(&slab)
@@ -699,7 +915,7 @@ async fn short_entry_is_refetched() {
     assert_eq!(cache.stats().read_errors, 1, "{:?}", cache.stats());
     cache.wait_idle().await;
     // Rewritten at full length: exactly one complete copy, read without a GET.
-    find_in_slabs(tmp.path(), &block2);
+    find_in_slabs(&blocks_dir(tmp.path()), &block2);
     let gets = store.gets();
     read_check(&cached, &a, 0..3 * MIB, &a_bytes).await;
     assert_eq!(store.gets() - gets, 0);
@@ -716,7 +932,7 @@ async fn short_entry_is_refetched() {
         read_check(&cached, &a, 0..3 * MIB, &a_bytes).await;
         cache.wait_idle().await;
     }
-    let (slab, at) = find_in_slabs(tmp.path(), &block2);
+    let (slab, at) = find_in_slabs(&blocks_dir(tmp.path()), &block2);
     std::fs::OpenOptions::new()
         .write(true)
         .open(&slab)
@@ -731,7 +947,7 @@ async fn short_entry_is_refetched() {
     assert_eq!(store.gets() - gets, 1, "only the short block is fetched");
     assert_eq!(cache.stats().read_errors, 0);
     cache.wait_idle().await;
-    find_in_slabs(tmp.path(), &block2);
+    find_in_slabs(&blocks_dir(tmp.path()), &block2);
     let gets = store.gets();
     read_check(&cached, &a, 0..3 * MIB, &a_bytes).await;
     assert_eq!(store.gets() - gets, 0);
@@ -808,7 +1024,7 @@ async fn foreign_files_fill_volume() {
     // files both live. With `OSC_TEST_VOLUME` set to a directory on a small
     // real volume (a disk image), the cache reads that volume's space from the
     // operating system, and its writes can fail for lack of space. Budget half
-    // the volume, 1 MiB blocks, slabs of a quarter of the budget. The volume's
+    // the volume, 1 MiB blocks, slabs of the default size. The volume's
     // reserve is 4 MiB (the default floor of 4 GiB would leave a test volume
     // no room), refilled by 5 % of the volume.
     let real = std::env::var_os("OSC_TEST_VOLUME").map(PathBuf::from);
@@ -947,7 +1163,11 @@ async fn foreign_files_fill_volume() {
     assert!(settled(&end, 0), "{end:?}");
     assert!(end.evicted_bytes_size > 0, "{end:?}");
     assert!(end.used_bytes <= end.capacity_bytes, "{end:?}");
-    assert_eq!(dat_bytes(&cache_dir), end.used_bytes, "files vs accounting");
+    assert_eq!(
+        dat_bytes(&blocks_dir(&cache_dir)),
+        end.used_bytes,
+        "files vs accounting"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -967,6 +1187,7 @@ async fn hot_blocks_survive_slab_eviction() {
         BLOCK,
         Tuning {
             concurrent_writes: 1,
+            slab_bytes: Some(MIB),
             ..roomy()
         },
     )
@@ -1013,6 +1234,7 @@ async fn reclaim_weighs_value_per_byte_of_unequal_slabs() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let options = || Tuning {
         concurrent_writes: 1,
+        slab_bytes: Some(MIB),
         ..roomy()
     };
     let block = |i: u64| i * BLOCK..(i + 1) * BLOCK;
@@ -1148,7 +1370,7 @@ struct ReservedVolume {
 impl VolumeSpace for ReservedVolume {
     fn space(&self, _dir: &std::path::Path) -> std::io::Result<Space> {
         // A reclaim may remove a file between the listing and its stat.
-        let used: u64 = std::fs::read_dir(self.root.join(testing::SLAB_DIR))
+        let used: u64 = std::fs::read_dir(slab_dir(&blocks_dir(&self.root)))
             .into_iter()
             .flatten()
             .flatten()
@@ -1528,7 +1750,7 @@ async fn entry_embedded_in_a_payload_is_never_served() {
             0,
         );
         slabs
-            .put(&k, fake.clone(), &StoredMeta::NONE)
+            .put(&k, fake.clone(), &StoredMeta::NONE, Stream::Fill)
             .await
             .expect("put");
         let (file, data_at) = slabs.data_location(&k).expect("located");
@@ -1549,10 +1771,10 @@ async fn entry_embedded_in_a_payload_is_never_served() {
         read_check(&cached, &a, 0..MIB, &a_bytes).await;
         cache.wait_idle().await;
     }
-    let slabs = tmp.path().join("slabs");
+    let slabs = slab_dir(&blocks_dir(tmp.path()));
     assert!(!slabs.join("slab-00000000.idx").exists());
     // Damage a's header (its magic).
-    let (slab, at) = find_in_slabs(tmp.path(), &a_bytes);
+    let (slab, at) = find_in_slabs(&blocks_dir(tmp.path()), &a_bytes);
     {
         use std::os::unix::fs::FileExt as _;
         let f = std::fs::OpenOptions::new()
@@ -1575,7 +1797,7 @@ async fn entry_embedded_in_a_payload_is_never_served() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_active_slab_is_reclaimed_when_the_volume_fills() {
-    // 64 MiB budget, 1 MiB blocks: 16 MiB slabs, so four entries sit in the
+    // 64 MiB budget, 1 MiB blocks: 8 MiB slabs, so four entries sit in the
     // one active slab. Another writer then takes the whole volume and the
     // cache writes nothing more: the periodic check must still bring the
     // cache down to its low watermark.
@@ -1596,7 +1818,7 @@ async fn idle_active_slab_is_reclaimed_when_the_volume_fills() {
     cache.wait_idle().await;
     let entry = entry_len(MIB);
     assert_eq!(cache.stats().used_bytes, 4 * entry);
-    assert_eq!(count_ext(tmp.path(), "dat"), 1);
+    assert_eq!(count_ext(&blocks_dir(tmp.path()), "dat"), 1);
     volume.available.store(0, Ordering::SeqCst);
     let stats = wait_for(
         &cache,
@@ -1607,7 +1829,7 @@ async fn idle_active_slab_is_reclaimed_when_the_volume_fills() {
     .await;
     assert_eq!(stats.entries, 0, "{stats:?}");
     assert_eq!(stats.evicted_bytes_size, 4 * MIB, "{stats:?}");
-    assert_eq!(dat_bytes(tmp.path()), stats.used_bytes);
+    assert_eq!(dat_bytes(&blocks_dir(tmp.path())), stats.used_bytes);
     // The cache still works: the next read fetches and serves the bytes.
     read_check(&cached, &p, 0..MIB, &bytes).await;
 }
@@ -1707,6 +1929,14 @@ async fn eviction_waits_for_inflight_fill() {
     );
 }
 
+/// One writer, and slabs of three 100,000-byte entries.
+fn three_per_slab() -> Tuning {
+    Tuning {
+        slab_bytes: Some(3 * entry_len(100_000)),
+        ..one_writer()
+    }
+}
+
 async fn fill_separate_slabs(
     cache: &Arc<NodeCache>,
     store: &Arc<TestStore>,
@@ -1736,7 +1966,7 @@ async fn corrupt_tombstone_discards_only_its_slab() {
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     {
-        let cache = open(tmp.path(), budget, BLOCK, one_writer()).await;
+        let cache = open(tmp.path(), budget, BLOCK, three_per_slab()).await;
         fill_separate_slabs(&cache, &store, &paths, &values).await;
         let removed = cache
             .evict_unreferenced("s3://bucket/", &Path::from(""), |path| path != &paths[1])
@@ -1745,7 +1975,7 @@ async fn corrupt_tombstone_discards_only_its_slab() {
         cache.close().await.expect("close");
     }
 
-    let tombstones = tmp.path().join("slabs/slab-00000000.del");
+    let tombstones = slab_dir(&blocks_dir(tmp.path())).join("slab-00000000.del");
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1757,7 +1987,7 @@ async fn corrupt_tombstone_discards_only_its_slab() {
     file.write_all_at(&crc, 8).expect("corrupt tombstone CRC");
     drop(file);
 
-    let cache = open(tmp.path(), budget, BLOCK, one_writer()).await;
+    let cache = open(tmp.path(), budget, BLOCK, three_per_slab()).await;
     assert_eq!(
         cache.stats().entries,
         3,
@@ -1788,17 +2018,17 @@ async fn corrupt_index_quarantines_only_its_slab() {
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     {
-        let cache = open(tmp.path(), budget, BLOCK, one_writer()).await;
+        let cache = open(tmp.path(), budget, BLOCK, three_per_slab()).await;
         fill_separate_slabs(&cache, &store, &paths, &values).await;
         cache.close().await.expect("close");
     }
     std::fs::write(
-        tmp.path().join("slabs/slab-00000000.idx"),
+        slab_dir(&blocks_dir(tmp.path())).join("slab-00000000.idx"),
         b"not a slab index",
     )
     .expect("corrupt index");
 
-    let cache = open(tmp.path(), budget, BLOCK, one_writer()).await;
+    let cache = open(tmp.path(), budget, BLOCK, three_per_slab()).await;
     assert_eq!(
         cache.stats().entries,
         3,
@@ -1882,10 +2112,12 @@ async fn cache_directories_and_files_are_owner_only() {
             & 0o777
     };
     assert_eq!(mode(&dir), 0o700, "cache directory");
-    assert_eq!(mode(&dir.join("slabs")), 0o700, "slab directory");
+    let blocks = blocks_dir(&dir);
+    assert_eq!(mode(&blocks), 0o700, "blocks directory");
+    assert_eq!(mode(&slab_dir(&blocks)), 0o700, "slab directory");
     assert_eq!(mode(&dir.join("lock")), 0o600, "lock file");
     let mut kinds = Vec::new();
-    for entry in std::fs::read_dir(dir.join("slabs")).expect("list slabs") {
+    for entry in std::fs::read_dir(slab_dir(&blocks)).expect("list slabs") {
         let path = entry.expect("slab entry").path();
         kinds.extend(path.extension().map(|e| e.to_string_lossy().into_owned()));
         assert_eq!(mode(&path), 0o600, "{}", path.display());
@@ -1906,6 +2138,7 @@ async fn open_flaky(dir: &std::path::Path, volume: &Arc<TestVolume>) -> Arc<Node
             budget_bytes: 1 << 30,
             volume: Arc::clone(volume) as Arc<dyn VolumeSpace>,
             in_container: false,
+            file_bytes: None,
         },
         Tuning {
             budget_check_interval: Duration::from_millis(10),
@@ -1965,4 +2198,155 @@ async fn unreadable_volume_at_open_admits_nothing() {
     read_check(&cached, &p, 0..2 * MIB, &bytes).await;
     cache.wait_idle().await;
     assert_eq!(cache.stats().entries, 2, "{:?}", cache.stats());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn eviction_weighs_both_streams_by_value() {
+    // 1 MiB blocks under a 64 MiB budget: slabs of an eighth, 8 MiB, seven
+    // entries each, as a budget under 128 MiB gets. Two fill slabs of
+    // blocks read twice come first, then one uploaded block, never read,
+    // keeps a newer upload slab open while reads of blocks read once fill
+    // past the budget. The first reclaim takes the upload slab, the least
+    // worth per byte though not the oldest, and the slabs of blocks read once
+    // next, never the older slabs of blocks read twice. No fill is dropped
+    // for room and the cache stays within its budget.
+    const HOT: u64 = 14;
+    let store = Arc::new(TestStore::default());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let budget = 64 * MIB;
+    let cache = open(tmp.path(), budget, MIB, one_writer()).await;
+    let cached = wrap(&cache, "s3://bucket/", &store);
+    let p = Path::from("t/read.vortex");
+    let bytes = data(61, 96 * MIB);
+    put(&store, p.as_ref(), &bytes).await;
+    let block_range = |i: u64| i * MIB..(i + 1) * MIB;
+    for _ in 0..2 {
+        for i in 0..HOT {
+            read_check(&cached, &p, block_range(i), &bytes).await;
+            cache.wait_idle().await;
+        }
+    }
+    let uploaded = Path::from("t/uploaded.vortex");
+    let up_bytes = data(60, MIB);
+    cached
+        .put(
+            &uploaded,
+            object_store::PutPayload::from_bytes(up_bytes.clone()),
+        )
+        .await
+        .expect("upload");
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().written_through_bytes, MIB);
+    let mut checked = false;
+    for i in HOT..96 {
+        read_check(&cached, &p, block_range(i), &bytes).await;
+        cache.wait_idle().await;
+        if cache.stats().evicted_bytes_size > 0 && !checked {
+            checked = true;
+            let gets = store.gets();
+            for i in 0..HOT {
+                read_check(&cached, &p, block_range(i), &bytes).await;
+            }
+            assert_eq!(
+                store.gets() - gets,
+                0,
+                "the first reclaim kept every block read twice: {:?}",
+                cache.stats()
+            );
+            read_check(&cached, &uploaded, 0..MIB, &up_bytes).await;
+            cache.wait_idle().await;
+            assert_eq!(
+                store.gets() - gets,
+                1,
+                "the first reclaim took the cold uploaded block: {:?}",
+                cache.stats()
+            );
+        }
+    }
+    assert!(checked, "the reads never reclaimed: {:?}", cache.stats());
+    let stats = cache.stats();
+    assert!(stats.evicted_bytes_size >= 32 * MIB, "{stats:?}");
+    assert_eq!(stats.dropped_bytes_no_room, 0, "{stats:?}");
+    assert!(stats.used_bytes <= budget, "{stats:?}");
+    assert_eq!(dat_bytes(&blocks_dir(tmp.path())), stats.used_bytes);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fill_makes_room_beside_a_busy_upload_slab() {
+    // Both streams' slabs are active and none is sealed: the upload slab has
+    // a write pending, the fill slab is idle. A fill past the budget takes
+    // the idle fill slab and is written.
+    let store = Arc::new(TestStore::default());
+    let p = Path::from("t/read.vortex");
+    let bytes = data(70, 8 * MIB);
+    put(&store, p.as_ref(), &bytes).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slabs = SlabStore::open(tmp.path(), 8 * MIB).await.expect("slabs");
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let first = Arc::new(AtomicBool::new(true));
+    slabs.set_put_hook(testing::SlabPutHook(Some(Arc::new({
+        let (reached, release) = (Arc::clone(&reached), Arc::clone(&release));
+        move |event| {
+            let (reached, release) = (Arc::clone(&reached), Arc::clone(&release));
+            let hold = matches!(event, testing::SlabPutEvent::Written(_))
+                && first.swap(false, Ordering::SeqCst);
+            Box::pin(async move {
+                // The first entry written is the upload's, before any fill.
+                if hold {
+                    reached.notify_one();
+                    release.notified().await;
+                }
+            })
+        }
+    }))));
+    let budget = 6 * MIB;
+    let cache = testing::with_block_store(
+        roomy_config(tmp.path(), budget),
+        Tuning {
+            block_bytes: MIB,
+            ..roomy()
+        },
+        Arc::clone(&slabs) as Arc<dyn BlockStore>,
+    )
+    .expect("cache");
+    let cached = wrap(&cache, "s3://bucket/", &store);
+    let uploading = {
+        let cached = Arc::clone(&cached);
+        tokio::spawn(async move {
+            cached
+                .put(
+                    &Path::from("t/uploaded.vortex"),
+                    object_store::PutPayload::from_bytes(data(71, MIB)),
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .expect("the upload's entry is written and held");
+    // Four fills fit beside the held upload; the fifth needs a reclaim.
+    for i in 0..5u64 {
+        read_check(&cached, &p, i * MIB..(i + 1) * MIB, &bytes).await;
+        let want = (i + 1) * MIB;
+        wait_for(
+            &cache,
+            Duration::from_secs(10),
+            "fill written or dropped",
+            |s| s.read_fill_bytes == want || s.dropped_bytes_no_room > 0,
+        )
+        .await;
+    }
+    let stats = cache.stats();
+    assert_eq!(stats.dropped_bytes_no_room, 0, "{stats:?}");
+    assert_eq!(stats.read_fill_bytes, 5 * MIB, "{stats:?}");
+    assert_eq!(
+        stats.evicted_bytes_size,
+        4 * MIB,
+        "the idle fill slab: {stats:?}"
+    );
+    release.notify_one();
+    uploading.await.expect("join").expect("upload");
+    cache.wait_idle().await;
+    assert_eq!(cache.stats().written_through_bytes, MIB);
 }

@@ -43,7 +43,8 @@ pub(super) fn start_background(
     const ROUND: &str = "\u{0}round\u{0}";
     const NOW: &str = "\u{0}now_us\u{0}";
     ensure!(
-        !instance.background.contains_key(&spec.id),
+        !instance.background.contains_key(&spec.id)
+            && !instance.pending_http.contains_key(&spec.id),
         "background '{}' is already running",
         spec.id
     );
@@ -51,8 +52,31 @@ pub(super) fn start_background(
     let stats = Arc::new(parking_lot::Mutex::new(BackgroundStats::default()));
     let round = Arc::new(AtomicU64::new(0));
     let endpoint = format!("{}/v1/sql", instance.spiced.http_endpoint());
+    let mut otlp = None;
     let (sql, target, lag) = match &spec.work {
         BackgroundWork::Query(sql) => (sql.clone(), None, None),
+        BackgroundWork::OtlpLogs { exports, records } => {
+            otlp = Some(Arc::new(OtlpExports {
+                signal: OtlpSignal::Logs,
+                endpoint: format!("{}/v1/logs", instance.spiced.http_endpoint()),
+                tag: format!("{}/{}", instance.variant, spec.id),
+                exports: *exports,
+                each: *records,
+                acked: parking_lot::Mutex::new(Vec::new()),
+            }));
+            (String::new(), None, None)
+        }
+        BackgroundWork::OtlpMetrics { exports, points } => {
+            otlp = Some(Arc::new(OtlpExports {
+                signal: OtlpSignal::Metrics,
+                endpoint: format!("{}/v1/metrics", instance.spiced.http_endpoint()),
+                tag: format!("{}/{}", instance.variant, spec.id),
+                exports: *exports,
+                each: *points,
+                acked: parking_lot::Mutex::new(Vec::new()),
+            }));
+            (String::new(), None, None)
+        }
         BackgroundWork::SourceExec { source, sql } => (
             sql.clone(),
             Some((
@@ -79,6 +103,7 @@ pub(super) fn start_background(
     let mut tasks = Vec::new();
     for _ in 0..spec.concurrency {
         let client = background_client(instance.spiced.api_key())?;
+        let otlp = otlp.as_ref().map(Arc::clone);
         let (halt, stats, round, sql, target, endpoint, every, expect, measure, lag) = (
             Arc::clone(&halt),
             Arc::clone(&stats),
@@ -94,14 +119,18 @@ pub(super) fn start_background(
         tasks.push(tokio::spawn(async move {
             while !halt.load(Ordering::Relaxed) {
                 let n = round.fetch_add(1, Ordering::Relaxed) + 1;
+                if otlp.as_ref().is_some_and(|otlp| n > otlp.exports) {
+                    break;
+                }
                 let sql = sql
                     .replace(ROUND, &n.to_string())
                     .replace(NOW, &now_us().to_string());
                 let began = Instant::now();
-                let outcome: Result<()> = match (&target, &lag) {
-                    (_, Some(lag)) => lag.poll(&client).await,
-                    (Some((source, namespace)), None) => source.exec(namespace, &sql).await,
-                    (None, None) => {
+                let outcome: Result<()> = match (&target, &lag, &otlp) {
+                    (_, _, Some(otlp)) => otlp.export(&client, n).await,
+                    (_, Some(lag), None) => lag.poll(&client).await,
+                    (Some((source, namespace)), None, None) => source.exec(namespace, &sql).await,
+                    (None, None, None) => {
                         async {
                             let body = post_sql(&client, &endpoint, &sql).await?;
                             if let Some(expect) = &expect {
@@ -142,10 +171,140 @@ pub(super) fn start_background(
             lag,
             started: Instant::now(),
             every: spec.every,
+            otlp,
         },
     );
     Ok(())
 }
+
+/// What a background's OTLP exports carry.
+#[derive(Clone, Copy)]
+enum OtlpSignal {
+    Logs,
+    Metrics,
+}
+
+/// A background's OTLP exports ([`BackgroundWork::OtlpLogs`],
+/// [`BackgroundWork::OtlpMetrics`]).
+pub(super) struct OtlpExports {
+    signal: OtlpSignal,
+    endpoint: String,
+    /// `<variant>/<id>`, which starts the body of every log record and the
+    /// name of every metric.
+    tag: String,
+    exports: u64,
+    /// Log records or data points per export.
+    each: u64,
+    /// The numbers of the exports accepted so far.
+    acked: parking_lot::Mutex<Vec<u64>>,
+}
+
+impl OtlpExports {
+    /// Sends export `n` (from 1) and fails unless it is accepted.
+    async fn export(&self, client: &reqwest::Client, n: u64) -> Result<()> {
+        let time = now_us().saturating_mul(1000).to_string();
+        let body = match self.signal {
+            OtlpSignal::Logs => {
+                let records: Vec<Value> = (0..self.each)
+                    .map(|i| {
+                        serde_json::json!({
+                            "timeUnixNano": time,
+                            "body": { "stringValue": format!("{}/{n}/{i}", self.tag) },
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "resourceLogs": [{ "scopeLogs": [{ "logRecords": records }] }]
+                })
+            }
+            OtlpSignal::Metrics => {
+                let points: Vec<Value> = (0..self.each)
+                    .map(|i| {
+                        serde_json::json!({
+                            "timeUnixNano": time,
+                            "asInt": i.to_string(),
+                            "attributes": [{ "key": "point", "value": { "intValue": i.to_string() } }],
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "resourceMetrics": [{ "scopeMetrics": [{ "metrics": [{
+                        "name": format!("{}/{n}", self.tag),
+                        "gauge": { "dataPoints": points },
+                    }] }] }]
+                })
+            }
+        };
+        let response = client
+            .post(&self.endpoint)
+            .header("Content-Type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .with_context(|| format!("export {n} got no answer"))?;
+        let code = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| anyhow!("export {n}: connection lost while reading the answer: {e:#}"))?;
+        ensure!(
+            code.is_success(),
+            "export {n} refused: {code}: {}",
+            one_line(&text, 200)
+        );
+        self.acked.lock().push(n);
+        Ok(())
+    }
+
+    /// Once its loops are done: what it sent, and the placeholders later
+    /// steps check the stored records with, `${captured.<id>_acked_records}`
+    /// (how many log records were acknowledged; `_acked_points` for data
+    /// points) and `${captured.<id>_acked_exports}` (the acknowledged
+    /// exports' numbers, comma-separated, `-1` for none, for an SQL `IN`
+    /// list).
+    fn finish(&self, instance: &mut Instance, id: &str, stats: &BackgroundStats) -> Result<String> {
+        let unit = match self.signal {
+            OtlpSignal::Logs => "records",
+            OtlpSignal::Metrics => "points",
+        };
+        let mut acked = std::mem::take(&mut *self.acked.lock());
+        acked.sort_unstable();
+        let records = u64::try_from(acked.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(self.each);
+        let list = if acked.is_empty() {
+            "-1".to_string()
+        } else {
+            acked
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let Value::Object(context) = &mut instance.context else {
+            bail!("the instance's placeholders are not a mapping");
+        };
+        let Value::Object(captured) = context
+            .entry("captured")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()))
+        else {
+            bail!("`captured` is not a mapping");
+        };
+        captured.insert(format!("{id}_acked_{unit}"), Value::from(records));
+        captured.insert(format!("{id}_acked_exports"), Value::String(list));
+        Ok(format!(
+            "{} of {} exports acknowledged ({records} {unit}), {} failed with allowed errors; {}",
+            acked.len(),
+            self.exports,
+            stats.errors.len(),
+            super::timing::summary(&stats.latencies, "acknowledged exports")
+        ))
+    }
+}
+
+/// How long a `stop-background` waits for a bounded background's loops to
+/// finish their work.
+const BOUNDED_LIMIT: Duration = Duration::from_secs(600);
 
 /// Sends `sql` to `/v1/sql` and returns the JSON answer.
 /// A client for a background's `POST /v1/sql`, presenting `key`, the instance's default key, as
@@ -366,6 +525,7 @@ pub(super) async fn stop_background(
     instance: &mut Instance,
     id: &str,
     allow: &[regex::Regex],
+    known: &[regex::Regex],
     expect_samples: Option<&(String, String)>,
     writer: Option<&str>,
     sources: &Sources,
@@ -391,11 +551,22 @@ pub(super) async fn stop_background(
         .remove(id)
         .ok_or_else(|| anyhow!("no background '{id}' is running"))?;
     let measure = background.measure.clone();
-    background
-        .stop
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    // A bounded background's loops end once its work is done: wait for them.
+    if background.otlp.is_none() {
+        background
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     for task in background.tasks {
-        task.await.context("background task panicked")?;
+        tokio::time::timeout(BOUNDED_LIMIT, task)
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "background '{id}' did not finish within {}s",
+                    BOUNDED_LIMIT.as_secs()
+                )
+            })?
+            .context("background task panicked")?;
     }
     if let Some(lag) = &background.lag
         && let Err(e) = lag
@@ -410,11 +581,7 @@ pub(super) async fn stop_background(
     let ran = background.started.elapsed();
     // Taken out, so no guard is held across the awaits below.
     let stats = std::mem::take(&mut *background.stats.lock());
-    let unexpected: Vec<&(chrono::DateTime<chrono::Utc>, String)> = stats
-        .errors
-        .iter()
-        .filter(|(_, e)| !allow.iter().any(|a| a.is_match(e)))
-        .collect();
+    let (unexpected, known_failures) = classify(&stats.errors, allow, known);
     // When, in the clock `spiced.log` uses, so the failures can be lined up
     // with what the instance logged then. On a line of its own: a ledger
     // signature is the first line, and the times differ from run to run.
@@ -431,7 +598,38 @@ pub(super) async fn stop_background(
         unexpected.first().map_or(String::new(), |(t, _)| at(t)),
         unexpected.last().map_or(String::new(), |(t, _)| at(t)),
     );
-    let (shown, per_second) = report(id, &stats, ran, background.every, measure.as_ref())?;
+    // A known failure is set aside like an allowed one, but still fails the
+    // step, after every other check, so its ledger entry records it.
+    let known_failed = || -> Result<()> {
+        ensure!(
+            known_failures.is_empty(),
+            "{} of {} iterations failed with the known failure; first: {}\nfailed from {} to {}",
+            known_failures.len(),
+            stats.iterations,
+            known_failures
+                .first()
+                .map_or(String::new(), |(_, e)| one_line(e, 300)),
+            known_failures.first().map_or(String::new(), |(t, _)| at(t)),
+            known_failures.last().map_or(String::new(), |(t, _)| at(t)),
+        );
+        Ok(())
+    };
+    if let Some(otlp) = &background.otlp {
+        let line = otlp.finish(instance, id, &stats)?;
+        known_failed()?;
+        return Ok(line);
+    }
+    // The report's own checks (an iteration ran, one succeeded, a measured
+    // value stayed below its bound) are other failures, so they come first.
+    let (shown, per_second) = report(
+        id,
+        &stats,
+        known_failures.len(),
+        ran,
+        background.every,
+        measure.as_ref(),
+    )?;
+    known_failed()?;
     let Some(lag) = background.lag else {
         instance
             .stopped_background
@@ -487,11 +685,27 @@ pub(super) async fn stop_background(
     Ok(shown)
 }
 
+/// A background's errors that no `allow` pattern matches, split into those a
+/// `known` pattern matches and the rest (unexpected), each in the order they
+/// happened. An error both allow and known match is allowed.
+type TimedError = (chrono::DateTime<chrono::Utc>, String);
+fn classify<'a>(
+    errors: &'a [TimedError],
+    allow: &[regex::Regex],
+    known: &[regex::Regex],
+) -> (Vec<&'a TimedError>, Vec<&'a TimedError>) {
+    errors
+        .iter()
+        .filter(|(_, e)| !allow.iter().any(|a| a.is_match(e)))
+        .partition(|(_, e)| !known.iter().any(|k| k.is_match(e)))
+}
+
 /// A stopped background's line and its rate of successful iterations, or why
 /// it measured nothing.
 fn report(
     id: &str,
     stats: &BackgroundStats,
+    known: usize,
     ran: Duration,
     every: Option<Duration>,
     measure: Option<&crate::script::Measure>,
@@ -502,8 +716,13 @@ fn report(
     );
     ensure!(
         !stats.latencies.is_empty(),
-        "background '{id}' had no successful iteration: all {} failed with allowed errors, so it measured nothing",
-        stats.iterations
+        "background '{id}' had no successful iteration: all {} failed with allowed errors{}, so it measured nothing",
+        stats.iterations,
+        if known == 0 {
+            String::new()
+        } else {
+            format!(" or the known failure ({known} of them)")
+        }
     );
     // The commonest allowed errors, numbers aside, so that what was allowed
     // is seen rather than only counted.
@@ -619,10 +838,18 @@ mod tests {
         assert_eq!(
             format!(
                 "{:#}",
-                report("b", &failed, Duration::from_secs(1), None, None)
+                report("b", &failed, 0, Duration::from_secs(1), None, None)
                     .expect_err("nothing measured")
             ),
             "background 'b' had no successful iteration: all 3 failed with allowed errors, so it measured nothing"
+        );
+        assert_eq!(
+            format!(
+                "{:#}",
+                report("b", &failed, 2, Duration::from_secs(1), None, None)
+                    .expect_err("nothing measured")
+            ),
+            "background 'b' had no successful iteration: all 3 failed with allowed errors or the known failure (2 of them), so it measured nothing"
         );
         let paced = BackgroundStats {
             iterations: 2,
@@ -633,6 +860,7 @@ mod tests {
         let (shown, per_second) = report(
             "b",
             &paced,
+            0,
             Duration::from_secs(1),
             Some(Duration::from_millis(500)),
             None,
@@ -663,9 +891,16 @@ mod tests {
             measured: (1..=n).map(f64::from).collect(),
         };
         let shown = |n| {
-            report("b", &stats(n), Duration::from_secs(1), None, Some(&measure))
-                .expect("measured")
-                .0
+            report(
+                "b",
+                &stats(n),
+                0,
+                Duration::from_secs(1),
+                None,
+                Some(&measure),
+            )
+            .expect("measured")
+            .0
         };
         let few = shown(384);
         assert!(
@@ -754,5 +989,37 @@ mod tests {
             state.lags.is_empty() && state.windows.is_empty(),
             "nothing refused is sampled"
         );
+    }
+
+    /// Every error is classified: an unexpected one after known ones is still
+    /// found, and one both patterns match counts as allowed.
+    #[test]
+    fn errors_split_into_allowed_known_and_unexpected() {
+        let at = chrono::Utc::now();
+        let errors: Vec<TimedError> = [
+            "invariant broken: dups = Some(\"pair 1\")",
+            "503 not ready",
+            "invariant broken: dups = Some(\"pair 2\")",
+            "500 Internal Server Error",
+            "503 not ready: pair 3",
+        ]
+        .into_iter()
+        .map(|e| (at, e.to_string()))
+        .collect();
+        let allow = [regex::Regex::new("^503 ").expect("allow")];
+        let known = [regex::Regex::new("pair [0-9]+").expect("known")];
+        let (unexpected, known_failures) = classify(&errors, &allow, &known);
+        let text = |v: Vec<&TimedError>| v.into_iter().map(|(_, e)| e.clone()).collect::<Vec<_>>();
+        assert_eq!(text(unexpected), ["500 Internal Server Error"]);
+        assert_eq!(
+            text(known_failures),
+            [
+                "invariant broken: dups = Some(\"pair 1\")",
+                "invariant broken: dups = Some(\"pair 2\")"
+            ]
+        );
+        let (unexpected, known_failures) = classify(&errors, &allow, &[]);
+        assert_eq!(unexpected.len(), 3);
+        assert_eq!(text(known_failures), Vec::<String>::new());
     }
 }
