@@ -118,14 +118,6 @@ fn narrowing_schema_cast_changes(
     changes
 }
 
-/// Plan-level check (once per insert, not per batch) for silent narrowing through
-/// [`SchemaCastScanExec`]: warns unconditionally - for every `on_schema_change`
-/// policy - when the cast target drops columns present in the input plan schema or
-/// casts them to a type that is not a lossless widening.
-///
-/// A cast the engine's own rewrites account for is reported separately and only
-/// once per dataset and change, because it repeats on every refresh for the life of
-/// the table and no operator action will stop it.
 /// Why a write whose timestamps gained or lost a time zone against the stored ones writes
 /// nothing: a cast between the two keeps each stored number and changes what it means.
 pub(super) fn zone_change_refusal(dataset: &str, columns: &[String]) -> String {
@@ -144,6 +136,14 @@ pub(super) fn zone_change_refusal(dataset: &str, columns: &[String]) -> String {
     )
 }
 
+/// Plan-level check (once per insert, not per batch) for silent narrowing through
+/// [`SchemaCastScanExec`]: warns unconditionally - for every `on_schema_change`
+/// policy - when the cast target drops columns present in the input plan schema or
+/// casts them to a type that is not a lossless widening.
+///
+/// A cast the engine's own rewrites account for is reported separately and only
+/// once per dataset and change, because it repeats on every refresh for the life of
+/// the table and no operator action will stop it.
 fn warn_on_narrowing_schema_cast(
     dataset: &str,
     input_schema: &SchemaRef,
