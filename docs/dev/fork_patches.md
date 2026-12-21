@@ -119,7 +119,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [datafusion](#datafusion) | `e9e99497ebc9d371b3f8f352d643ac2f1c06f75e` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `fa493a6a3514d3c98fe1ee3eb6a9922104764ccf` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `26bd0f9588f8a08eb0a785ced9e909cea2cfe279` | `spiceai-55` (carries spiceai/datafusion-table-providers#139, #140, #144, #145, #146, #147 and #148) |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `79416d039d80e310b74c6cdccd9fc325a3bb328a` | `spiceai-55` (carries spiceai/datafusion-table-providers#139, #140, #144, #145, #146, #147, #148 and #149) |
 | [delta-kernel-rs](#delta-kernel-rs) | `16ac28606464d742b6837de4a51f41011c3f6dc0` | `spiceai-0.27` |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
@@ -675,12 +675,15 @@ row reader's error about a value on without the connection's bug-report wrapper
 rows below that name PR #147. Its test changes (`core/tests/postgres/`) include one fix with no code behind it: a
 `DELETE` without a filter is expected to remove every row, as the writer has done since before `d16a4c8`. Every other
 row below was re-confirmed present at `26bd0f9`: the diff touches no other file.
-Between `26bd0f9` and `<SHA7>` (the head of spiceai/datafusion-table-providers#148, on `spiceai-55`), it changes
-no manifest. It gives an ADBC pool whose driver is the `PostgreSQL` one the session and the zone rule the `PostgreSQL`
-pool has (`core/src/sql/db_connection_pool/adbcpool.rs`), and has the ADBC table take the pool's rule in its scans,
-its federated plan and its executed plan (`core/src/adbc.rs`, `core/src/adbc/sql_table.rs`,
-`core/src/adbc/federation.rs`, `core/src/sql/sql_provider_datafusion/mod.rs`): the ADBC zone row below. Every other
-row below was re-confirmed present at `<SHA7>`: the diff touches no other file.
+Between `26bd0f9` and `79416d0` (spiceai/datafusion-table-providers#149 and #148, squash-merged on `spiceai-55` in
+that order), it changes no manifest. #149 changes only the CI workflow (`.github/workflows/pr.yaml`, every action
+pinned to a full commit SHA), which no build of this workspace reads, so it needs no row. #148 gives an ADBC pool
+whose driver is the `PostgreSQL` one the session and the zone rule the `PostgreSQL` pool has
+(`core/src/sql/db_connection_pool/adbcpool.rs`), and has the ADBC table take the pool's rule in its scans, its
+federated plan and its executed plan (`core/src/adbc.rs`, `core/src/adbc/sql_table.rs`, `core/src/adbc/federation.rs`,
+`core/src/sql/sql_provider_datafusion/mod.rs`, and `ZonedTimestamps::is_postgres` in
+`core/src/util/zoned_timestamps.rs`): the ADBC zone row below. Every other row below was re-confirmed present at
+`79416d0`: the diff touches no other file.
 
 The federation pin adds [#95](https://github.com/spiceai/datafusion-federation/pull/95) on `109661c`: unnamed computed projection outputs retain their logical names when local table qualifiers are replaced with remote ones. Its test dependency pins match the DataFusion revision used here. It then adds [#96](https://github.com/spiceai/datafusion-federation/pull/96) on `300acfc`: a grouping-set aggregate federated beneath a node that stays local is not asked for its internal grouping id. It then adds [#97](https://github.com/spiceai/datafusion-federation/pull/97) on `c5f1094`: the two rows below for a sort pushed into the federated scan that the executor would not run, and a `DISTINCT ON ... ORDER BY` kept above a federated scan, with their tests (`sql/mod.rs`, `sql/executor.rs`, `analyzer/mod.rs`).
 
