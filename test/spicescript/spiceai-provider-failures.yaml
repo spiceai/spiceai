@@ -10,8 +10,8 @@ description: >
   and the next request, streamed or not, gets the provider's answer without a
   restart. A mock server stands in for the provider; each failure answers one
   request, then the healthy answer returns. The mock answers only requests
-  that carry the model's key. A 429 in a body Spice cannot classify is in
-  known-failing/api-and-errors/spiceai-model-rate-limit-status.yaml.
+  that carry the model's key. Refusals
+  in the other shapes an endpoint uses are in spiceai-model-refusal-status.yaml.
 sources:
   api: { kind: mock-http }
 

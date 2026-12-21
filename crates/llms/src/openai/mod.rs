@@ -467,13 +467,21 @@ pub fn new_openai_client_with_config<C: async_openai::config::Config + Clone>(
     model: String,
     cfg: C,
 ) -> Result<Openai<C>, OpenAIError> {
-    Ok(Openai {
-        client: crate::provider::client_without_retry(cfg)?,
+    Ok(openai_with_client(
+        model,
+        crate::provider::client_without_retry(cfg)?,
+    ))
+}
+
+/// An OpenAI-compatible model reached through `client`.
+pub(crate) fn openai_with_client<C: Config + Clone>(model: String, client: Client<C>) -> Openai<C> {
+    Openai {
+        client,
         model,
         rate_controller: default_rate_controller(),
         chat_backend: ChatBackend::ChatCompletions,
         endpoint: Endpoint::OpenAiCompatible,
-    })
+    }
 }
 
 impl<C: Config + Clone> Openai<C> {

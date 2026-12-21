@@ -184,23 +184,5 @@
       "signature": "status 500, expected 400",
       "group": "api-and-errors"
     }
-  ],
-  "spiceai-model-rate-limit-status": [
-    {
-      "run": "spiceai-model-rate-limit-status",
-      "who": "default",
-      "key": "http: {\"body\":\"{\\\"model\\\": \\\"m\\\", \\\"messages\\\": [{\\\"role\\\": \\\"user\\\", \\\"content\\\": \\\"limited by a Spice runtime\\\"}]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/chat/completions\"}",
-      "kind": "status",
-      "signature": "status 500, expected 429; body lacks 'marker-spice':",
-      "group": "api-and-errors"
-    },
-    {
-      "run": "spiceai-model-rate-limit-status",
-      "who": "default",
-      "key": "http: {\"body\":\"{\\\"model\\\": \\\"m\\\", \\\"messages\\\": [{\\\"role\\\": \\\"user\\\", \\\"content\\\": \\\"limited, status only\\\"}]}\",\"headers\":{\"content-type\":\"application/json\"},\"method\":\"POST\",\"path\":\"/v1/chat/completions\"}",
-      "kind": "status",
-      "signature": "status 500, expected 429",
-      "group": "api-and-errors"
-    }
   ]
 }

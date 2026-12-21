@@ -1,18 +1,15 @@
-# Known failing: a rate limit from a `spiceai:` model's endpoint reaches the client as HTTP 500.
-name: spiceai-model-rate-limit-status
+# A refusal from a `spiceai:` model's endpoint keeps its HTTP status and message.
+name: spiceai-model-refusal-status
 duration: 1s
 description: >
-  A `spiceai:` model whose endpoint answers HTTP 429. The client must get a
-  429 with the endpoint's message, so that it backs off and retries. It fails
-  today for two bodies. The first is the one a Spice runtime itself sends with
-  a 429: the error's fields at the top level, not under `error`. Spice cannot
-  read it, so the client gets a 500 with an empty body. The second has the
-  `error` object with no `code` and a `type` Spice does not know. The client
-  gets the message, but with a 500, because the status is chosen from `code`
-  and `type` alone and the endpoint's own status is dropped. The model still
-  answers the next request. A mock server stands in for the endpoint. A 429
-  whose `code` is `rate_limit_exceeded` under `error` is passed on correctly
-  and is covered by spiceai-provider-failures.yaml.
+  A `spiceai:` model whose endpoint refuses a request with HTTP 4xx. The client
+  must get the same status with the endpoint's message, so that it backs off
+  after a 429 and fixes its key after a 401, whatever shape the body has: the
+  error's fields at the top level, which is what a Spice runtime itself sends;
+  an `error` object that names no kind of error Spice knows; and plain text,
+  which is how a Spice runtime refuses a key. Streamed and not. The model still
+  answers the next request. A mock server stands in for the endpoint. Failures
+  in the `OpenAI` shape are in spiceai-provider-failures.yaml.
 
 sources:
   api: { kind: mock-http }
@@ -20,7 +17,7 @@ sources:
 spicepod:
   version: v1
   kind: Spicepod
-  name: spiceai-model-rate-limit-status
+  name: spiceai-model-refusal-status
   models:
     - from: spiceai:openai/gpt-4o-mini
       name: m
@@ -54,6 +51,24 @@ steps:
       status: 429
       body-contains: marker-spice
 
+  # The same refusal of a streamed request.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          status: 429
+          headers: { content-type: application/json }
+          body: '{"code":"rate_limit_exceeded","message":"marker-spice Rate limit reached.","param":null,"type":"requests"}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "streamed, limited by a Spice runtime"}]}'
+    expect:
+      status: 429
+      body-contains: marker-spice
+
   # An `error` object that names no kind of error; only the HTTP status says it is a rate limit.
   - source-exec:
       api:
@@ -72,12 +87,30 @@ steps:
       status: 429
       body-contains: marker-status
 
+  # Plain text, as a Spice runtime refuses a key.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          status: 401
+          headers: { content-type: text/plain }
+          body: 'marker-text Unauthorized'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "refused key"}]}'
+    expect:
+      status: 401
+      body-contains: marker-text
+
   # The model still answers.
   - http:
       method: POST
       path: /v1/chat/completions
       headers: { content-type: application/json }
-      body: '{"model": "m", "messages": [{"role": "user", "content": "after the rate limits"}]}'
+      body: '{"model": "m", "messages": [{"role": "user", "content": "after the refusals"}]}'
     expect:
       status: 200
       json:
