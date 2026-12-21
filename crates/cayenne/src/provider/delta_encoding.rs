@@ -76,6 +76,7 @@ use vortex::array::{ExecutionCtx, IntoArray};
 use vortex::dtype::{DType, FieldPath};
 use vortex::error::VortexResult;
 use vortex::file::WriteStrategyBuilder;
+use vortex::io::session::RuntimeSessionExt as _;
 use vortex::layout::LayoutStrategy;
 use vortex::layout::layouts::compressed::CompressorPlugin;
 use vortex::utils::aliases::hash_set::HashSet;
@@ -83,7 +84,6 @@ use vortex_btrblocks::schemes::{float, integer, string};
 use vortex_btrblocks::{
     BtrBlocksCompressor, BtrBlocksCompressorBuilder, CompressionSessionExt, SchemeExt, SchemeId,
 };
-use vortex_io::session::RuntimeSessionExt as _;
 use vortex_session::VortexSession;
 
 /// The session every Cayenne write uses, built once: the default encodings,
@@ -1294,20 +1294,25 @@ mod tests {
         let width = 200;
         let batch = keyed_strings(blocks * 8192, width);
 
-        let (searched, searched_every_block) = write_counting_string_searches(&batch, false).await;
+        let (file_without_reuse, searches_without_reuse) =
+            write_counting_string_searches(&batch, false).await;
         assert!(
-            searched_every_block >= blocks,
+            searches_without_reuse >= blocks,
             "without plan reuse {blocks} data blocks of one string column were searched only \
-             {searched_every_block} times, so the counter does not see each block's search"
+             {searches_without_reuse} times, so the counter does not see each block's search"
         );
-        let (reused, searches) = write_counting_string_searches(&batch, true).await;
+        let (file_with_reuse, searches_with_reuse) =
+            write_counting_string_searches(&batch, true).await;
         assert!(
-            searches <= blocks / 2,
-            "{blocks} data blocks of one string column searched {searches} times"
+            searches_with_reuse <= blocks / 2,
+            "{blocks} data blocks of one string column searched {searches_with_reuse} times"
         );
 
         let raw_string_bytes = blocks * 8192 * width;
-        for (name, file) in [("reusing", &reused), ("searching", &searched)] {
+        for (name, file) in [
+            ("reusing", &file_with_reuse),
+            ("searching", &file_without_reuse),
+        ] {
             assert!(
                 file.len() * 2 < raw_string_bytes,
                 "the {name} write is {} bytes for {raw_string_bytes} bytes of strings, so it did \
@@ -1316,13 +1321,13 @@ mod tests {
             );
         }
         assert!(
-            reused.len() * 100 <= searched.len() * 105,
+            file_with_reuse.len() * 100 <= file_without_reuse.len() * 105,
             "the reusing write is {} bytes against {} for searching every block",
-            reused.len(),
-            searched.len()
+            file_with_reuse.len(),
+            file_without_reuse.len()
         );
-        assert_eq!(read_file(reused, &batch).await, batch);
-        assert_eq!(read_file(searched, &batch).await, batch);
+        assert_eq!(read_file(file_with_reuse, &batch).await, batch);
+        assert_eq!(read_file(file_without_reuse, &batch).await, batch);
     }
 
     /// Reads a file written by [`write_file`] back as one batch with `like`'s schema.
