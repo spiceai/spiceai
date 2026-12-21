@@ -21,7 +21,7 @@ spicepod:
     - from: 'file://${sources.lake.path}/docs/'
       name: docs
       params: { file_format: csv }
-      acceleration: { enabled: true, engine: arrow, refresh_mode: full, primary_key: id }
+      acceleration: { enabled: true, refresh_mode: full, primary_key: id }
       columns:
         - name: body
           full_text_search: { enabled: true, row_id: [id] }
