@@ -1796,7 +1796,7 @@ the cascade is not required).
 - It deletes only the files that the retired set names, by name, never by a
   listing or a prefix.
 - **Deletes are batched.** They go through `delete_stream`, which an S3 store
-  sends as `DeleteObjects` requests of up to 1,000 keys (`delete_in_batches`,
+  sends as `DeleteObjects` requests of up to 250 keys (`DELETE_BATCH`,
   `dataset_storage.rs`). The sweep forgets each batch in one record.
 - **A restart finishes a sweep.** A crash between the deletes and the record
   leaves the files retired. The next pass deletes what is left, counts an

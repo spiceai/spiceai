@@ -1329,21 +1329,9 @@ async fn a_reader_that_opened_before_a_sweep_finishes_with_its_rows() {
         .await;
 }
 
-/// A timed-out request may still be running at the store. Neither the tail
-/// of this pass nor a new sweep should send another batch during the pause.
-#[tokio::test]
-async fn retired_delete_timeout_defers_the_rest_and_retries_on_an_idle_table() {
-    check_retired_delete_retry(false).await;
-}
-
-#[tokio::test]
-async fn retired_delete_timeout_respects_a_snapshot_hold_at_retry() {
-    check_retired_delete_retry(true).await;
-}
-
-async fn check_retired_delete_retry(take_snapshot: bool) {
+async fn thousand_retired_files() -> (Location, Process) {
     let (location, process) = Location::create("events", false, SessionConfig::new()).await;
-    let keys: Vec<_> = (0..1_001).map(|i| format!("dead_{i:04}.vortex")).collect();
+    let keys: Vec<_> = (0..1_000).map(|i| format!("dead_{i:04}.vortex")).collect();
     for key in &keys {
         let path = Path::from(format!(
             "{}/{}/{key}",
@@ -1369,66 +1357,62 @@ async fn check_retired_delete_retry(take_snapshot: bool) {
     let retired = catalog
         .retire_orphans(process.table.table_id(), &keys)
         .await
-        .expect("retire two batches");
+        .expect("retire the files");
     assert_eq!(retired.as_ref(), Some(&keys));
-    let before = location.data_files().await;
-    assert_eq!(before.len(), keys.len());
-
+    assert_eq!(location.data_files().await.len(), keys.len());
     process.instance.take_deletes();
-    tokio::time::pause();
+    (location, process)
+}
+
+fn data_deletes(process: &Process) -> Vec<Vec<String>> {
+    process
+        .instance
+        .take_deletes()
+        .into_iter()
+        .filter(|paths| paths.iter().any(|path| has_extension(path, "vortex")))
+        .collect()
+}
+
+#[tokio::test]
+async fn retired_delete_batches_finish_in_one_pass() {
+    let (location, process) = thousand_retired_files().await;
+    process.table.reclaim_retired_snapshots_now().await;
+
+    let batches = data_deletes(&process);
+    assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [250; 4]);
+    assert!(location.data_files().await.is_empty());
+    assert_eq!(process.retired().await, Some(vec![]));
+}
+
+#[tokio::test]
+async fn retired_delete_batches_retry_only_the_failed_batch_next_pass() {
+    let (location, process) = thousand_retired_files().await;
     process
         .instance
         .state
         .timeout_next_delete
         .store(true, Ordering::SeqCst);
     process.table.reclaim_retired_snapshots_now().await;
-    assert!(
-        !process
-            .instance
-            .state
-            .timeout_next_delete
-            .load(Ordering::SeqCst)
-    );
-    assert_eq!(
-        location.data_files().await.len(),
-        before.len(),
-        "the second batch must wait"
-    );
-    tokio::time::advance(Duration::from_secs(29)).await;
-    process.table.sweep_retired_files_now().await;
-    assert_eq!(location.data_files().await, before);
-    assert_eq!(process.retired().await, retired);
 
-    if take_snapshot {
-        // A snapshot holds the deletion claim when the retry comes due.
-        let hold = process.table.hold_file_deletions().await;
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(location.data_files().await, before);
-        drop(hold);
-    }
-    // No further commits or explicit sweeps wake the retry.
-    tokio::time::timeout(Duration::from_secs(65), async {
-        while process.retired().await != Some(vec![]) {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    })
-    .await
-    .expect("the scheduled retry forgets both batches");
-    let batches: Vec<_> = process
-        .instance
-        .take_deletes()
-        .iter()
-        .map(|paths| {
-            paths
-                .iter()
-                .filter(|path| before.contains_key(*path))
-                .count()
-        })
-        .filter(|&size| size > 0)
-        .collect();
-    assert_eq!(batches, [1_000, 250, 250, 250, 250, 1]);
+    let batches = data_deletes(&process);
+    assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [250; 4]);
+    let failed: BTreeSet<_> = batches[0].iter().cloned().collect();
+    assert_eq!(failed.len(), 250);
+    let remaining: BTreeSet<_> = location.data_files().await.into_keys().collect();
+    assert_eq!(remaining, failed);
+    let retired = process.retired().await.expect("read the retirement record");
+    assert_eq!(retired.len(), 250);
+    assert_eq!(
+        location.files_of(process.table.table_id(), &retired).await,
+        failed
+    );
+
+    process.table.sweep_retired_files_now().await;
+    let retry = data_deletes(&process);
+    assert_eq!(retry.iter().map(Vec::len).collect::<Vec<_>>(), [250]);
+    assert_eq!(retry.into_iter().flatten().collect::<BTreeSet<_>>(), failed);
     assert!(location.data_files().await.is_empty());
+    assert_eq!(process.retired().await, Some(vec![]));
 }
 
 /// A process stops in the middle of a sweep: some retired files are deleted,

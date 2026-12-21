@@ -7263,16 +7263,6 @@ struct RetiredDirReclaim {
     dir_removed: bool,
 }
 
-fn delete_timed_out(error: &Error) -> bool {
-    use object_store::client::{HttpError, HttpErrorKind};
-
-    snafu::ChainCompat::new(error).any(|cause| {
-        cause
-            .downcast_ref::<HttpError>()
-            .is_some_and(|http| http.kind() == HttpErrorKind::Timeout)
-    })
-}
-
 impl RetiredDirReclaim {
     /// A directory that was already gone: removed, with nothing for this pass to
     /// claim (whoever removed it reclaimed the space).
@@ -13297,11 +13287,6 @@ impl CayenneTableProvider {
         }
         if self.reclaims_retired_files() {
             let Some(deleting) = self.claim_file_deletions() else {
-                // Another maintenance pass may hold the claim when an idle
-                // table's only retry wakes.
-                if let Some(wait) = self.retired_snapshot_follow_up.delete_retry_in() {
-                    self.follow_up_retired_snapshot_dirs(wait);
-                }
                 return;
             };
             let table = self.clone_for_write();
@@ -15266,11 +15251,6 @@ impl CayenneTableProvider {
     /// [`Self::forget_replaced_snapshots`] does.
     async fn sweep_retired_files(&self) -> Option<Instant> {
         self.delete_retired_files().await;
-        // Keep an idle table's retry armed through an earlier sweep or a
-        // transient failure reading the retirement record.
-        if let Some(wait) = self.retired_snapshot_follow_up.delete_retry_in() {
-            self.follow_up_retired_snapshot_dirs(wait);
-        }
         // After the deletes: the sizes they report come from the entries
         // replaced snapshots keep for the files they retired.
         self.forget_replaced_snapshots().await
@@ -15278,7 +15258,6 @@ impl CayenneTableProvider {
 
     /// The deleting half of [`Self::sweep_retired_files`].
     async fn delete_retired_files(&self) {
-        let follow_up = &self.retired_snapshot_follow_up;
         let table_name = self.table_metadata.table_name.as_str();
         let table_id = self.table_metadata.table_id.as_str();
         let keys = match self.catalog.retired_files(table_id).await {
@@ -15311,20 +15290,10 @@ impl CayenneTableProvider {
         };
         self.observe_retired_files(&keys).await;
         if keys.is_empty() {
-            follow_up.clear_delete_retry();
             maintenance_metrics::track_maintenance(
                 table_name,
                 MaintenanceOp::RetiredDirSweep,
                 MaintenanceOutcome::NoOp,
-            );
-            return;
-        }
-        let retry = follow_up.delete_retry_in();
-        if retry.is_some_and(|wait| !wait.is_zero()) {
-            maintenance_metrics::track_maintenance(
-                table_name,
-                MaintenanceOp::RetiredDirSweep,
-                MaintenanceOutcome::DeclinedNotDue,
             );
             return;
         }
@@ -15374,7 +15343,6 @@ impl CayenneTableProvider {
             self.follow_up_retired_snapshot_dirs(wait);
         }
         if due.is_empty() {
-            follow_up.clear_delete_retry();
             maintenance_metrics::track_maintenance(
                 table_name,
                 MaintenanceOp::RetiredDirSweep,
@@ -15411,15 +15379,7 @@ impl CayenneTableProvider {
         // Objects the orphan sweep retired count under its own operation.
         let mut orphans_reclaimed = RetiredDirReclaim::default();
         let mut failed = 0_u64;
-        // Retry in smaller requests so a store whose delete time grows
-        // with the key count can make progress within the same deadline.
-        let batch_size = if retry.is_some() {
-            crate::dataset_storage::DELETE_BATCH / 4
-        } else {
-            crate::dataset_storage::DELETE_BATCH
-        };
-        let mut retry_needed = false;
-        for batch in due.chunks(batch_size) {
+        for batch in due.chunks(crate::dataset_storage::DELETE_BATCH) {
             let allowed;
             let batch = if self.table_writes.allows() {
                 batch
@@ -15450,22 +15410,20 @@ impl CayenneTableProvider {
                 }
             }
             let mut outcome = Ok(());
-            let mut timed_out = false;
-            for (objects, totals) in [(orphans, &mut orphans_reclaimed), (retired, &mut reclaimed)]
-            {
-                if objects.is_empty() {
-                    continue;
-                }
+            if !orphans.is_empty() {
                 let (deleted, result) = self
-                    .delete_sized_counted(&store, objects, "delete a retired file")
+                    .delete_sized_counted(&store, orphans, "delete a retired file")
                     .await;
-                totals.files = totals.files.saturating_add(deleted.files);
-                totals.bytes = totals.bytes.saturating_add(deleted.bytes);
-                timed_out = result.as_ref().is_err_and(delete_timed_out);
-                if timed_out {
-                    outcome = result;
-                    break;
-                }
+                orphans_reclaimed.files = orphans_reclaimed.files.saturating_add(deleted.files);
+                orphans_reclaimed.bytes = orphans_reclaimed.bytes.saturating_add(deleted.bytes);
+                outcome = result;
+            }
+            if !retired.is_empty() {
+                let (deleted, result) = self
+                    .delete_sized_counted(&store, retired, "delete a retired file")
+                    .await;
+                reclaimed.files = reclaimed.files.saturating_add(deleted.files);
+                reclaimed.bytes = reclaimed.bytes.saturating_add(deleted.bytes);
                 outcome = outcome.and(result);
             }
             if let Err(error) = outcome {
@@ -15476,12 +15434,6 @@ impl CayenneTableProvider {
                     "Failed to delete {} file(s) of table '{table_name}' that no query reads any more, so they keep using storage until a later sweep retries; no data is lost. Cause: {error}",
                     batch.len()
                 );
-                if timed_out {
-                    // The store may still be deleting these keys. Give it a
-                    // default request window without holding the deletion claim.
-                    retry_needed = true;
-                    break;
-                }
                 continue;
             }
             match self.catalog.forget_retired_files(table_id, batch).await {
@@ -15498,7 +15450,7 @@ impl CayenneTableProvider {
                 }
                 // A transaction reserves the table: the files are gone, and a
                 // later pass forgets them.
-                Ok(false) => retry_needed |= retry.is_some(),
+                Ok(false) => {}
                 Err(error) => {
                     failed = failed.saturating_add(1);
                     tracing::warn!(
@@ -15509,11 +15461,6 @@ impl CayenneTableProvider {
                     );
                 }
             }
-        }
-        if retry_needed || (retry.is_some() && failed > 0) {
-            follow_up.defer_deletes();
-        } else if retry.is_some() {
-            follow_up.clear_delete_retry();
         }
         maintenance_metrics::track_maintenance(
             table_name,

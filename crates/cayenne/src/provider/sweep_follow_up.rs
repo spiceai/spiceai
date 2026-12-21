@@ -45,9 +45,6 @@ struct State {
     /// When the follow-up sweeps next. `None` while it sweeps and no caller
     /// has asked for another sweep since.
     due: Option<Instant>,
-    /// A commit can bring the sweep forward to observe new retirements, but
-    /// must not bring forward the next delete after a transport timeout.
-    delete_retry_at: Option<Instant>,
 }
 
 /// The time `wait` from now. A wait too long for the clock is 30 years, as
@@ -59,21 +56,6 @@ pub(crate) fn after(wait: Duration) -> Instant {
 }
 
 impl SweepFollowUp {
-    pub(crate) fn defer_deletes(&self) {
-        self.state.lock().delete_retry_at = Some(after(Duration::from_secs(30)));
-    }
-
-    pub(crate) fn delete_retry_in(&self) -> Option<Duration> {
-        self.state
-            .lock()
-            .delete_retry_at
-            .map(|at| at.saturating_duration_since(Instant::now()))
-    }
-
-    pub(crate) fn clear_delete_retry(&self) {
-        self.state.lock().delete_retry_at = None;
-    }
-
     /// Asks for a sweep at `at`. Returns `true` when no follow-up runs, so the
     /// caller must start one, which sweeps at `at`. Otherwise the running
     /// follow-up sweeps at `at` when that is earlier than it would have.
