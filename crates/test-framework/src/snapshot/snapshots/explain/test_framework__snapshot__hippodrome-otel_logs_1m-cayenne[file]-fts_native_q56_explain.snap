@@ -1,0 +1,18 @@
+---
+source: crates/test-framework/src/snapshot/mod.rs
+description: "Query: q56"
+---
++---------------+------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                 |
++---------------+------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: otel_logs.SeverityText, count(Int64(1)) AS cnt                                           |
+|               |   Aggregate: groupBy=[[otel_logs.SeverityText]], aggr=[[count(Int64(1))]]                            |
+|               |     TableScan: otel_logs projection=[SeverityText]                                                   |
+| physical_plan | ProjectionExec: expr=[SeverityText@0 as SeverityText, count(Int64(1))@1 as cnt]                      |
+|               |   AggregateExec: mode=FinalPartitioned, gby=[SeverityText@0 as SeverityText], aggr=[count(Int64(1))] |
+|               |     RepartitionExec: partitioning=Hash([SeverityText@0], 32), input_partitions=32                    |
+|               |       AggregateExec: mode=Partial, gby=[SeverityText@0 as SeverityText], aggr=[count(Int64(1))]      |
+|               |         BytesProcessedExec                                                                           |
+|               |           DataSourceExec: partitions=32, partition_sizes=[<redacted>]                                |
+|               |                                                                                                      |
++---------------+------------------------------------------------------------------------------------------------------+
