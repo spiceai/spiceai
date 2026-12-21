@@ -780,7 +780,7 @@ mod allowed_tools_wire_tests {
         assert_eq!(sent["tool_choice"], tool_choice, "{sent}");
     }
 
-    /// OpenAI's API reference lists no `reasoning_content` on an assistant message, so the
+    /// The `OpenAI` API reference lists no `reasoning_content` on an assistant message, so the
     /// reasoning a client sends back on an earlier turn does not reach the provider. The
     /// message's text does.
     #[tokio::test]
