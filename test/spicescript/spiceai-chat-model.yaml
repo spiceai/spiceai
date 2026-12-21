@@ -1,0 +1,125 @@
+name: spiceai-chat-model
+duration: 1s
+description: >
+  Chat completions through a `spiceai:` model, streamed and not. The model
+  forwards each request to the `OpenAI`-compatible API under
+  `spiceai_endpoint`, with `spiceai_api_key` in its `X-API-Key` header, and returns
+  the endpoint's answer: the message and usage without streaming, and every
+  chunk of a stream. A model on a Spice runtime endpoint needs no key. A mock
+  server stands in for each endpoint and answers only a request that carries
+  the expected key, so a missing or wrong key fails the load.
+
+sources:
+  cloud: { kind: mock-http }
+  local: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: spiceai-chat-model
+  models:
+    - from: spiceai:openai/gpt-4o-mini
+      name: m
+      params: { spiceai_endpoint: '${sources.cloud.url}', spiceai_api_key: test-key }
+    - from: spiceai:local-llm
+      name: keyless
+      params: { spiceai_endpoint: '${sources.local.url}' }
+
+steps:
+  # The health check at load gets these answers too.
+  - source-exec:
+      cloud:
+        - |
+          path: /v1/chat/completions
+          headers-match: { x-api-key: test-key }
+          headers: { content-type: application/json }
+          body: '{"id":"c-sync","object":"chat.completion","created":1,"model":"openai/gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"sync answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}'
+  - source-exec:
+      local:
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c-local","object":"chat.completion","created":1,"model":"local-llm","choices":[{"index":0,"message":{"role":"assistant","content":"local answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}'
+  - start: {}
+
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "hello"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: sync answer }
+        - { pointer: /choices/0/finish_reason, equals: stop }
+        - { pointer: /usage/prompt_tokens, equals: 11 }
+        - { pointer: /usage/completion_tokens, equals: 7 }
+
+  # A streamed answer reaches the client chunk by chunk, usage last.
+  - source-exec:
+      cloud:
+        - |
+          path: /v1/chat/completions
+          headers-match: { x-api-key: test-key }
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c-stream\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"stream \"},\"finish_reason\":null}],\"usage\":null}\n\ndata: {\"id\":\"c-stream\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: {\"id\":\"c-stream\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/gpt-4o-mini\",\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":5,\"total_tokens\":18}}\n\ndata: [DONE]\n\n"
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "stream_options": {"include_usage": true}, "messages": [{"role": "user", "content": "hello"}]}'
+    expect:
+      status: 200
+      body-matches: '(?s)"content":"stream ".*"content":"answer".*"finish_reason":"stop".*"prompt_tokens":13.*data: \[DONE\]'
+
+  # A tool call the endpoint asks for reaches the client unchanged, and the
+  # follow-up request that carries the tool's result is answered.
+  - source-exec:
+      cloud:
+        - |
+          path: /v1/chat/completions
+          headers-match: { x-api-key: test-key }
+          times: 1
+          headers: { content-type: application/json }
+          body: '{"id":"c-tool","object":"chat.completion","created":1,"model":"openai/gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":17,"completion_tokens":9,"total_tokens":26}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "weather in Paris?"}], "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/finish_reason, equals: tool_calls }
+        - { pointer: /choices/0/message/tool_calls/0/id, equals: call_1 }
+        - { pointer: /choices/0/message/tool_calls/0/function/name, equals: get_weather }
+        - { pointer: /choices/0/message/tool_calls/0/function/arguments, equals: '{"city":"Paris"}' }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "weather in Paris?"}, {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}]}, {"role": "tool", "tool_call_id": "call_1", "content": "sunny-marker"}], "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: sync answer }
+
+  # Every request to the Cloud endpoint, the load-time health check included,
+  # carried the key.
+  - source-query: { cloud: header /v1/chat/completions x-api-key }
+    expect: { rows: [[test-key], [test-key], [test-key], [test-key], [test-key]] }
+
+  # A model on a Spice runtime endpoint loads and answers without a key.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "keyless", "messages": [{"role": "user", "content": "hello"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: local answer }
+        - { pointer: /usage/total_tokens, equals: 5 }
+  - source-query: { local: count /v1/chat/completions }
+    expect: { rows: [['2']] }
