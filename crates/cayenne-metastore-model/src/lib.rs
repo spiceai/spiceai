@@ -28,6 +28,7 @@ mod publisher_retirement;
 mod read_programs;
 mod reads;
 mod registry_create;
+mod replace_in_place;
 mod replicas;
 mod retention;
 mod schema;
@@ -98,7 +99,7 @@ impl Kind {
 }
 
 /// Runs that remove a safeguard or an assumption and still hold.
-const RULE_NOT_REQUIRED: [&str; 17] = [
+const RULE_NOT_REQUIRED: [&str; 19] = [
     // The sweep observes every replaced snapshot in one pass, and a snapshot
     // that resolves through S was replaced before S, so it is due no later
     // than S: the cascade never fires. The state keeps it so that a forget
@@ -122,6 +123,15 @@ const RULE_NOT_REQUIRED: [&str; 17] = [
     "data-files-retire-prepared-lean-3-retire-ignores-reservation",
     "standby-early-safety",
     "intent-roll-forward-partitioned-without-done-2-exhaust",
+    // An overwrite retires every live file, so a replace planned before it
+    // fails the input guard without the snapshot guard. The snapshot guard is
+    // required only after a switch that carries the inputs into the new
+    // snapshot (`replace-in-place-carry-switch-no-snapshot-guard`).
+    "replace-in-place-overwrite-no-snapshot-guard",
+    // A resent replace's inputs were retired by its first copy, so the input
+    // guard alone refuses it: the output-name guard is the generic `AddFiles`
+    // one, not a rule of the in-place commit.
+    "replace-in-place-no-output-name-guard",
 ];
 
 /// Runs that check a property stronger than the design guarantees, and fail it.
@@ -1094,6 +1104,22 @@ pub fn runs() -> Vec<Run> {
             bound: 2,
             seed: None,
             failure: "I11 compatible replay or refusal",
+        },
+        Run {
+            name: "unknown-action-upgrade",
+            family: "action-compatibility",
+            mode: "refuse-upgrade",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "unknown-action-upgrade-check-in-apply",
+            family: "action-compatibility",
+            mode: "refuse-upgrade-check-in-apply",
+            bound: 2,
+            seed: None,
+            failure: "a newer reader opens every committed log",
         },
         Run {
             name: "transactions-three-participants-1-simulation-7",
@@ -3032,6 +3058,59 @@ fn concurrent_maintenance_runs() -> Vec<Run> {
             1,
             "I9 position delete exact target",
         ),
+        ("replace-in-place", "replace-in-place", "base", 1, ""),
+        ("replace-in-place-overwrite", "replace-in-place", "overwrite", 1, ""),
+        ("replace-in-place-two-passes", "replace-in-place", "two-passes", 1, ""),
+        (
+            "replace-in-place-two-passes-no-input-guard",
+            "replace-in-place",
+            "two-passes-no-input-guard",
+            1,
+            "visible rows match the serial history",
+        ),
+        (
+            "replace-in-place-no-applied-deletes-guard",
+            "replace-in-place",
+            "no-applied-deletes-guard",
+            1,
+            "visible rows match the serial history",
+        ),
+        (
+            "replace-in-place-delete-no-source-live-guard",
+            "replace-in-place",
+            "delete-no-source-live-guard",
+            1,
+            "visible rows match the serial history",
+        ),
+        (
+            "replace-in-place-overwrite-no-snapshot-guard",
+            "replace-in-place",
+            "overwrite-no-snapshot-guard",
+            1,
+            "",
+        ),
+        (
+            "replace-in-place-no-output-name-guard",
+            "replace-in-place",
+            "no-output-name-guard",
+            1,
+            "",
+        ),
+        ("replace-in-place-carry-switch", "replace-in-place", "carry-switch", 1, ""),
+        (
+            "replace-in-place-carry-switch-no-snapshot-guard",
+            "replace-in-place",
+            "carry-switch-no-snapshot-guard",
+            1,
+            "an accepted replace's output is live or retired",
+        ),
+        (
+            "replace-in-place-readback-ignores-head",
+            "replace-in-place",
+            "readback-ignores-head",
+            1,
+            "no pass deletes a file the head names",
+        ),
         ("position-delete", "position-deletes", "positions", 1, ""),
         (
             "position-delete-no-position-remap-silent-drop",
@@ -4192,6 +4271,7 @@ where
         || run.family == "read-delivery"
         || run.family == "remote-maintenance"
         || run.family == "position-deletes"
+        || run.family == "replace-in-place"
         || run.family == "mem-tier"
         || run.family.ends_with("-progress")
         || run.mode.contains("symmetry")
@@ -4334,6 +4414,22 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 "writer retries original stamps then commits" | "maintenance retries guards",
             )
             | ("position-deletes", "compaction remaps winning position delete") => true,
+            (
+                "replace-in-place",
+                "replace lands over an append committed after its capture"
+                | "a refused delete plans again and lands"
+                | "replace refused by a delete on an input"
+                | "a resent replace is refused after its first copy landed",
+            ) => true,
+            ("replace-in-place", "replace refused after an overwrite") => {
+                run.mode.contains("overwrite") && !run.mode.contains("no-snapshot-guard")
+            }
+            ("replace-in-place", "replace refused after a carrying switch") => {
+                run.mode.contains("carry-switch") && !run.mode.contains("no-snapshot-guard")
+            }
+            ("replace-in-place", "an unknown outcome reads back as landed") => {
+                !run.mode.contains("readback-ignores-head")
+            }
             ("remote-maintenance", "covered clear retries and publishes") => {
                 run.mode.contains("clear-retry")
             }
@@ -4448,7 +4544,8 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 | "replicas-readers"
                 | "replicas-readers-source-404-only"
                 | "replicas-orphan-head-age"
-                | "unknown-action-refusal" => *expectation == Expectation::Sometimes,
+                | "unknown-action-refusal"
+                | "unknown-action-upgrade" => *expectation == Expectation::Sometimes,
                 "definitions-unrecorded" => {
                     name == "the other Spicepod's instance is refused the copy"
                 }
@@ -4567,6 +4664,7 @@ where
                 || run.family == "read-delivery"
                 || run.family == "remote-maintenance"
                 || run.family == "position-deletes"
+                || run.family == "replace-in-place"
                 || run.family == "cold-promotion"
                 || run.family == "seq-order"
                 || run.family == "mem-tier"
@@ -4669,6 +4767,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
             None,
         ),
         "position-deletes" => v.visit(position_deletes::Protocol::new(r.mode), r, None),
+        "replace-in-place" => v.visit(replace_in_place::Protocol::new(r.mode), r, None),
         "lifecycle-composed" => v.visit(
             dataset_lifecycle::composed::Protocol::new(r.mode, r.bound),
             r,
@@ -5062,7 +5161,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 15] = [
+    const TEXT_ONLY: [&str; 16] = [
         "action-compatibility",
         "checkpoint-pages",
         "group-commit",
@@ -5075,6 +5174,7 @@ mod explorer_tests {
         "position-deletes",
         "predicate-progress",
         "read-delivery",
+        "replace-in-place",
         "schema",
         "state-rules",
         "unknown-outcome",
@@ -5176,7 +5276,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 41, "{:?}", render.families);
+        assert_eq!(render.families.len(), 42, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",
