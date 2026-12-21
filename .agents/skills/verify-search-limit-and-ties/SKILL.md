@@ -28,7 +28,7 @@ For a before/after, build the base commit in a separate worktree and keep both b
 .agents/skills/verify-search-limit-and-ties/helpers/verify-search-limit-and-ties.sh /var/tmp/spiceai-target/debug/spiced 6
 ```
 
-The helper needs network access to the public `s3://spiceai-demo-datasets/tpch/supplier/` (10,000 TPC-H suppliers) and to Hugging Face for `model2vec:minishlab/potion-base-8M`. For each start it:
+The helper needs network access to the public `s3://spice-datasets-gjezag77s0hu/tpch/supplier/` (10,000 TPC-H suppliers, pinned in `.github/ci-cache/demo-datasets.json`) and to Hugging Face for `model2vec:minishlab/potion-base-8M`. For each start it:
 
 1. Writes a Spicepod in a fresh `mktemp -d`: Cayenne `mode: file`, full-text search (`index_store: file`) and embeddings on `s_comment`, primary key `s_suppkey`. Every start rebuilds the index from scratch.
 2. Refuses to run if something already answers on `HTTP_PORT` (default 18593), starts only this `spiced`, waits for `/v1/ready`, and stops the pid it started (never `pkill`). `KEEP=1` keeps the work directories.

@@ -6,7 +6,7 @@
 #
 # usage: verify-search-limit-and-ties.sh <path/to/spiced> [starts]   (default starts: 6)
 # env:   HTTP_PORT (default 18593; flight/metrics use +1/+2), KEEP=1 keeps the work directories,
-#        DATASET_FROM (default s3://spiceai-demo-datasets/tpch/supplier/, public, 10,000 rows).
+#        DATASET_FROM (default s3://spice-datasets-gjezag77s0hu/tpch/supplier/, public, 10,000 rows).
 set -euo pipefail
 
 SPICED=${1:?usage: $0 <path/to/spiced> [starts]}
@@ -15,7 +15,7 @@ HTTP_PORT=${HTTP_PORT:-18593}
 FLIGHT_PORT=$((HTTP_PORT + 1))
 METRICS_PORT=$((HTTP_PORT + 2))
 BASE="http://127.0.0.1:${HTTP_PORT}"
-DATASET_FROM=${DATASET_FROM:-s3://spiceai-demo-datasets/tpch/supplier/}
+DATASET_FROM=${DATASET_FROM:-s3://spice-datasets-gjezag77s0hu/tpch/supplier/}
 SPICED=$(readlink -f "$SPICED")
 
 if curl -s -o /dev/null -m 2 "$BASE/health"; then
