@@ -26,18 +26,20 @@ use std::sync::Arc;
 
 mod catalog;
 mod domain;
+pub(crate) use domain::ReplicaCatalogView;
 mod domain_catalog;
 mod group_commit;
+mod late_arrival;
 mod publish;
 mod registry;
 mod slot;
 mod transactions;
 mod unit;
-pub(crate) use registry::under_dataset_data;
 pub use registry::{
     CacheableFiles, CommittedFile, ObjectNativeCatalog, TableDeletionHolds, dataset_log_at,
     new_dataset_folder,
 };
+pub(crate) use registry::{dataset_data_key, under_dataset_data};
 pub use unit::WriteUnits;
 
 /// A lookup-index run file to retire once a data file it covers is gone
@@ -58,6 +60,7 @@ pub struct IndexRunFile<'a> {
 /// keeps one for its name registry and one per dataset. No database is used.
 struct Domain {
     inner: Arc<StateSlot>,
+    late_arrival_follower: Option<Box<late_arrival::LateArrivalFollower>>,
     opened: OpenSummary,
     /// The dataset folder this log is in; empty for the name registry.
     folder: String,
@@ -99,6 +102,10 @@ enum Head {
     Writer(Box<Writer>),
     /// It reads the head another instance writes, and follows its commits.
     Replica(Box<Reader>),
+    /// It reads a replicated copy of the head, in another location, and never
+    /// writes it. The late-arrival follower owns the reader and publishes its
+    /// completed versions.
+    ReplicatedCopy,
     /// It writes the log, and its head writer is lent to the commit in flight
     /// ([`group_commit`]): changes buffer meanwhile, and nothing else that
     /// needs the writer runs until the commit returns it.
@@ -112,13 +119,21 @@ pub enum Access {
     /// Take each log over, fencing any previous writer.
     #[default]
     Writer,
-    /// Read each log without taking it over: write nothing to the location,
-    /// and follow the commits of the instance that writes it.
+    /// Follow each log's committed state without taking it over.
     Replica,
     /// A writer lease on each log decides: the instance holding it writes, the
     /// others follow as replicas, and one of them takes over once the holder's
     /// lease lapses or it hands the lease back.
     Leased(LeaseSettings),
+}
+
+/// A read-only copy of a different state location.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicatedLocation {
+    /// The address recorded by the writer in the source location.
+    pub recorded_address: Arc<str>,
+    /// The configured address of this copy.
+    pub configured_address: Arc<str>,
 }
 
 /// The writer lease of [`Access::Leased`].
@@ -211,6 +226,7 @@ struct Inner {
     /// commit that revision added (Unix milliseconds on its clock). Bounded by
     /// [`FOLLOWED_REVISIONS_KEPT`].
     followed_revisions: std::collections::VecDeque<(u64, u64)>,
+    timed_followed_revision: Option<(u64, u64)>,
     /// A batch of followed records failed to apply, and the reader's cursor
     /// already covers it: the next follow reads the log again rather than
     /// resume from there.
@@ -565,6 +581,41 @@ pub(crate) fn handed_over_message(dataset: &str, holder: Option<&str>) -> String
     )
 }
 
+/// Logged once when a graceful shutdown hands back what this instance wrote.
+pub(crate) fn shutdown_release_message(datasets: &[String]) -> String {
+    format!(
+        "Released writing of {} for shutdown, so another instance sharing the state location can take over.",
+        describe_datasets(datasets)
+    )
+}
+
+/// Logged when a graceful shutdown could not hand back a writer lease.
+pub(crate) fn shutdown_release_failed_message(datasets: &[String], cause: &str) -> String {
+    format!(
+        "Failed to hand back writing of {} for shutdown, so another instance sharing the state location takes over only once this instance's lease expires. Cause: {cause}",
+        describe_datasets(datasets)
+    )
+}
+
+/// The refusal of a change to a dataset whose instance is shutting down.
+pub(crate) fn shutting_down_message(dataset: &str) -> String {
+    format!(
+        "{} accepts no change because this instance is shutting down.",
+        subject(dataset)
+    )
+}
+
+fn describe_datasets(datasets: &[String]) -> String {
+    let count = datasets.len();
+    let noun = if count == 1 { "dataset" } else { "datasets" };
+    let names = datasets
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{count} Cayenne {noun} ({names})")
+}
+
 /// *Took over writing* (#16245).
 pub(crate) fn took_over_message(dataset: &str, location: &str) -> String {
     format!(
@@ -682,6 +733,23 @@ mod commit_outcome_message_tests {
         assert_eq!(
             handed_over_message("orders", Some("pod-b")),
             "Dataset 'orders' (cayenne) is now written by instance 'pod-b'. This instance keeps serving queries, and takes over again if that instance stops."
+        );
+        let datasets = ["orders".to_owned(), "customers".to_owned()];
+        assert_eq!(
+            super::shutdown_release_message(&datasets[..1]),
+            "Released writing of 1 Cayenne dataset ('orders') for shutdown, so another instance sharing the state location can take over."
+        );
+        assert_eq!(
+            super::shutdown_release_message(&datasets),
+            "Released writing of 2 Cayenne datasets ('orders', 'customers') for shutdown, so another instance sharing the state location can take over."
+        );
+        assert_eq!(
+            super::shutdown_release_failed_message(&datasets, "timed out"),
+            "Failed to hand back writing of 2 Cayenne datasets ('orders', 'customers') for shutdown, so another instance sharing the state location takes over only once this instance's lease expires. Cause: timed out"
+        );
+        assert_eq!(
+            super::shutting_down_message("orders"),
+            "Dataset 'orders' (cayenne) accepts no change because this instance is shutting down."
         );
         assert_eq!(
             took_over_message("orders", "s3://bucket/state"),

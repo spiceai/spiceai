@@ -287,8 +287,7 @@ pub(crate) async fn serve_publisher(
 ) -> ClusterServerResult<()> {
     let address = listener
         .local_addr()
-        .map(|address| address.to_string())
-        .unwrap_or_default();
+        .map_or_default(|address| address.to_string());
     let server_config = df.cluster_config.cluster_server_config();
     let server = internal_cluster_server(
         server_config.is_some(),

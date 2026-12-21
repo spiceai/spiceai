@@ -1899,8 +1899,7 @@ impl PromptCache {
             checkpoints: self
                 .checkpoints
                 .as_mut()
-                .map(|checkpoints| std::mem::take(&mut checkpoints.0))
-                .unwrap_or_default(),
+                .map_or_default(|checkpoints| std::mem::take(&mut checkpoints.0)),
             head_stash: self.head_stash.take(),
         })
     }
@@ -1918,8 +1917,7 @@ impl PromptCache {
             checkpoints: self
                 .checkpoints
                 .as_ref()
-                .map(|checkpoints| checkpoints.0.clone())
-                .unwrap_or_default(),
+                .map_or_default(|checkpoints| checkpoints.0.clone()),
             head_stash: self.head_stash.clone(),
         })
     }

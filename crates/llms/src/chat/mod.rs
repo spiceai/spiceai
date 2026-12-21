@@ -111,16 +111,12 @@ pub fn try_map_boxed_error(e: &(dyn std::error::Error + Send + Sync)) -> Option<
             extensions: WEIGHTS_EXTENSIONS.join(", "),
         })
     } else if err_string.contains("hf api error") && err_string.contains("status: 404") {
-        let file_url = err_string
-            .split("url: ")
-            .last()
-            .map(|url| {
-                url.split(' ')
-                    .next()
-                    .unwrap_or_default()
-                    .replace([']', ')'], "")
-            })
-            .unwrap_or_default();
+        let file_url = err_string.split("url: ").last().map_or_default(|url| {
+            url.split(' ')
+                .next()
+                .unwrap_or_default()
+                .replace([']', ')'], "")
+        });
 
         if file_url.is_empty() {
             None

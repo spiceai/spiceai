@@ -487,14 +487,18 @@ impl<C: Config + Clone> Openai<C> {
     /// [`CreateChatCompletionRequest`] instead of the deprecated `max_tokens`.
     ///
     /// This is useful for limiting the number of tokens used in health checks.
+    ///
+    /// Reasoning models refuse `max_tokens` wherever they are served, so `max_completion_tokens`
+    /// is their only chance, even on an old Azure `api-version` and behind a gateway or proxy
+    /// with a custom `endpoint`.
     fn supports_max_completion_tokens(&self) -> bool {
         match self.endpoint {
-            // Reasoning models refuse `max_tokens` at every `api-version`, so
-            // `max_completion_tokens` is their only chance even on an old one.
             Endpoint::Azure(version) => {
                 version >= AzureApiVersion::MAX_COMPLETION_TOKENS || self.is_reasoning_model()
             }
-            Endpoint::OpenAiCompatible => self.client.config().api_base() == OPENAI_API_BASE,
+            Endpoint::OpenAiCompatible => {
+                self.client.config().api_base() == OPENAI_API_BASE || self.is_reasoning_model()
+            }
         }
     }
 
