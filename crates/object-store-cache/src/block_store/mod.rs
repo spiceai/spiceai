@@ -14,8 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Where cached blocks live on disk. The node cache uses append-only slab
-//! files ([`slab::SlabStore`]). The node cache above a store owns admission,
+//! Where the warm tier's blocks live on disk. [`crate::NodeCache`] uses
+//! append-only slab files ([`slab::SlabStore`]). The `NodeCache` above a store
+//! owns admission,
 //! the budget and the read-frequency estimate; a store keeps, returns and
 //! verifies bytes, makes removals durable, and picks what to reclaim in its
 //! own unit by that estimate.

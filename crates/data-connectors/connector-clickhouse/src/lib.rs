@@ -335,8 +335,7 @@ async fn get_config_from_params(params: Parameters) -> Result<ClickhouseConfig> 
                 .get("pass")
                 .expose()
                 .ok()
-                .map(ToString::to_string)
-                .unwrap_or_default();
+                .map_or_default(ToString::to_string);
             let host = params.get("host").expose().ok_or_else(|p| {
                 Error::MissingRequiredParameterForConnection {
                     parameter_name: p.0,

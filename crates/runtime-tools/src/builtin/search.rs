@@ -141,7 +141,7 @@ impl<E: TableProviderExplorer + Clone + 'static> SpiceModelTool for SearchTool<E
             let mut formatted = serde_json::Map::with_capacity(result.len());
             for (tbl, result) in result {
                 let displayed = to_pretty(result).await?;
-                formatted.insert(tbl.to_string(), Value::String(displayed.to_string()));
+                formatted.insert(tbl.to_string(), Value::String(displayed));
             }
             Ok(Value::Object(formatted))
         }

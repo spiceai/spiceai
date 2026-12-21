@@ -3504,8 +3504,7 @@ mod tests {
             let lent: BTreeSet<&str> = SPARK_SCALAR_NAMES_LENT_TO_BUILT_IN
                 .iter()
                 .find(|(name, _)| *name == udf.name())
-                .map(|(_, lent)| lent.iter().copied().collect())
-                .unwrap_or_default();
+                .map_or_default(|(_, lent)| lent.iter().copied().collect());
             assert_eq!(
                 spare,
                 lent,

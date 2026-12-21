@@ -1347,8 +1347,7 @@ async fn spicepod_secret_store_type(
     let mut user_params = store
         .params
         .as_ref()
-        .map(spicepod::param::Params::as_string_map)
-        .unwrap_or_default();
+        .map_or_default(spicepod::param::Params::as_string_map);
 
     // Resolve `${ env:KEY }` / `${ secrets:KEY }` references in the
     // user-supplied params using the bootstrap env store *before* validating

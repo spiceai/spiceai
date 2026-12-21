@@ -123,7 +123,7 @@ make test-integration   # needs credentials (.env or `spice login`)
 
 ## Rust standards
 
-Edition 2024, Rust 1.99.1: use stable features and modern std. `usize` is at least 64 bits; never assume exactly 64. New `.rs` files start with `Copyright 2024-2026 The Spice.ai OSS Authors` (`crates/vendor/` exempt).
+Edition 2024, Rust 1.100.1: use stable features and modern std. `usize` is at least 64 bits; never assume exactly 64. New `.rs` files start with `Copyright 2024-2026 The Spice.ai OSS Authors` (`crates/vendor/` exempt).
 
 ### Errors (critical)
 

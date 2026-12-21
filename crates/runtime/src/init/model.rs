@@ -170,7 +170,7 @@ impl Runtime {
     /// One attempt to load `m`, reported in its status, metrics and logs.
     async fn try_load_model(&self, m: &SpicepodModel) -> Result<(), Error> {
         let source = m.get_source();
-        let source_str = source.clone().map(|s| s.to_string()).unwrap_or_default();
+        let source_str = source.clone().map_or_default(|s| s.to_string());
         let model = m.clone();
         let _guard = TimeMeasurement::new(
             &metrics::models::LOAD_DURATION_MS,
@@ -400,7 +400,7 @@ impl Runtime {
         self.model_node_ranks().write().await.remove(&m.name);
 
         tracing::info!("Model [{}] has been unloaded", m.name);
-        let source_str = m.get_source().map(|s| s.to_string()).unwrap_or_default();
+        let source_str = m.get_source().map_or_default(|s| s.to_string());
         metrics::models::COUNT.add(
             -1,
             &[

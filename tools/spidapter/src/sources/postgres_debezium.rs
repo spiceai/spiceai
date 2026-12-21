@@ -246,13 +246,12 @@ async fn wait_for_connector_running(
                 let task_states: Vec<&str> = body
                     .get("tasks")
                     .and_then(|t| t.as_array())
-                    .map(|tasks| {
+                    .map_or_default(|tasks| {
                         tasks
                             .iter()
                             .filter_map(|t| t.get("state").and_then(|s| s.as_str()))
                             .collect()
-                    })
-                    .unwrap_or_default();
+                    });
 
                 eprintln!("[stdio] Debezium: connector={connector_state} tasks={task_states:?}");
 
@@ -346,8 +345,7 @@ pub(crate) fn generate_postgres_debezium_spicepod(
         let primary_key = composite_key_str(pk_cols);
         let on_conflict = primary_key
             .as_ref()
-            .map(|k| HashMap::from([(k.clone(), OnConflictBehavior::Upsert)]))
-            .unwrap_or_default();
+            .map_or_default(|k| HashMap::from([(k.clone(), OnConflictBehavior::Upsert)]));
 
         // dataset.metrics = Some(Metrics {
         //     metrics: vec![
