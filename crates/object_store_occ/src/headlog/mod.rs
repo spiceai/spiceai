@@ -1451,7 +1451,11 @@ async fn fetch_pages(
             .iter()
             .map(|&index| range(&pages[index]).map(|r| (r.start, r.end)))
             .collect::<Result<std::collections::BTreeSet<_>>>()?;
-        let listed: u64 = ranges.iter().map(|(start, end)| end - start).sum();
+        // Saturating: a malformed listing only costs reads, which every page's
+        // digest check still guards.
+        let listed = ranges
+            .iter()
+            .fold(0_u64, |sum, (start, end)| sum.saturating_add(end - start));
         let start = ranges.iter().map(|r| r.0).min().unwrap_or_default();
         let end = ranges.iter().map(|r| r.1).max().unwrap_or_default();
         if end - start <= listed.saturating_mul(2) {
