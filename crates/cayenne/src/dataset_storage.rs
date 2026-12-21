@@ -909,11 +909,24 @@ fn creatable_without_writing(location: &Path) -> bool {
     DataFileKind::of(location.as_ref()) == Some(DataFileKind::Data)
 }
 
+/// A write refused by the storage of a dataset in a replicated copy.
+#[derive(Debug, snafu::Snafu)]
+#[snafu(display("Dataset '{dataset}' cannot write files to this read replica."))]
+pub struct ReadReplicaWriteError {
+    dataset: Arc<str>,
+}
+
 /// The refusal of a data write on an instance that does not write `dataset`.
 fn replica_write(writes: &crate::catalog::DataWriteGate, dataset: &str) -> ObjectStoreError {
     ObjectStoreError::Generic {
         store: STORE_NAME,
-        source: writes.refusal_during_write(dataset).into(),
+        source: if writes.is_read_only() {
+            Box::new(ReadReplicaWriteError {
+                dataset: Arc::from(dataset),
+            })
+        } else {
+            writes.refusal_during_write(dataset).into()
+        },
     }
 }
 
@@ -1005,11 +1018,9 @@ struct DatasetScopedStore {
     /// committed file the store cannot serve.
     dataset: Arc<str>,
     table_path: Arc<str>,
-    /// Closed while another instance writes the dataset: then this store
-    /// replaces, copies, renames and deletes nothing, and creates only new
-    /// data files ([`creatable_without_writing`]), each with a PUT that fails
-    /// if the object exists, for the writer to commit. A request already sent
-    /// when it closes is not recalled.
+    /// A same-location standby can create new data files only, with PUTs
+    /// that fail if the object exists. A replicated copy refuses all writes.
+    /// A request already sent when a writer's gate closes is not recalled.
     writes: crate::catalog::DataWriteGate,
     /// The multipart uploads begun through this store and not finished.
     open_uploads: Arc<OpenUploads>,
@@ -1018,14 +1029,17 @@ struct DatasetScopedStore {
 }
 
 impl DatasetScopedStore {
-    /// The options a PUT of `location` goes with: `opts` while this instance
-    /// writes the dataset; otherwise `opts` made create-only, for a new data
-    /// file only ([`creatable_without_writing`]).
+    /// The writer uses `opts`. A same-location standby can use create-only
+    /// options for a new data file ([`creatable_without_writing`]). A copy
+    /// refuses every PUT.
     fn put_options(
         &self,
         location: &Path,
         opts: PutOptions,
     ) -> Result<PutOptions, ObjectStoreError> {
+        if self.writes.is_read_only() {
+            return Err(replica_write(&self.writes, &self.dataset));
+        }
         if self.writes.allows() {
             return Ok(opts);
         }
@@ -1158,7 +1172,7 @@ impl ObjectStore for DatasetScopedStore {
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>, ObjectStoreError> {
         self.check(location)?;
-        if !self.writes.allows() {
+        if self.writes.is_read_only() || !self.writes.allows() {
             let PutMultipartOptions {
                 tags,
                 attributes,
@@ -1491,6 +1505,61 @@ mod tests {
         assert!(
             !staged.to_string().contains("Failed to query dataset"),
             "a staging file keeps the store's own error: {staged}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::ordinary(false)]
+    #[case::read_replica(true)]
+    #[tokio::test]
+    async fn a_vortex_scan_reports_the_missing_file_message(#[case] read_replica: bool) {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_plan::collect;
+        use datafusion_datasource::file_groups::FileGroup;
+        use vortex::VortexSessionDefault;
+
+        let writes = if read_replica {
+            crate::catalog::DataWriteGate::closed().with_read_only(true)
+        } else {
+            crate::catalog::DataWriteGate::open()
+        };
+        let storage = DatasetStorage::new(
+            "append_rows",
+            "s3://shared/copy",
+            "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0000",
+            Arc::new(InMemory::new()),
+            writes,
+        )
+        .expect("dataset storage");
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.runtime_env()
+            .register_object_store(storage.url(), Arc::clone(storage.store()));
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("OrderId", arrow::datatypes::DataType::Int64, false),
+        ]));
+        let source = Arc::new(vortex_datafusion::VortexSource::new(
+            schema.into(),
+            vortex::session::VortexSession::default(),
+        ));
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse(storage.url().as_str()).expect("store URL"),
+            source,
+        )
+        .with_file_group(FileGroup::new(vec![PartitionedFile::new(
+            "copy/t/s/missing.vortex".to_string(),
+            100,
+        )]))
+        .build();
+        let error = collect(DataSourceExec::from_data_source(config), ctx.task_ctx())
+            .await
+            .expect_err("the file named by the scan is missing");
+
+        assert_eq!(
+            error.strip_backtrace(),
+            "Execution error: Failed to open Vortex file Object at location copy/t/s/missing.vortex not found: Failed to query dataset 'append_rows' (cayenne): data file 't/s/missing.vortex' is missing from 's3://shared/copy', so the query fails rather than return partial results. To reload the dataset from its source, start it once with `acceleration.mode: file_create`. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
         );
     }
 

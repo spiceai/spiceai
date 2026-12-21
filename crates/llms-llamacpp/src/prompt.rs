@@ -1539,7 +1539,7 @@ mod tests {
             let template = std::fs::read_to_string(&file).expect("the template reads");
             let tokens = tokens_of(&template);
             let markup = markup_of(&template, &tokens);
-            let mut spelled = tokens.clone();
+            let mut spelled = tokens;
             if file.ends_with("NVIDIA-Nemotron-Nano-v2.jinja") {
                 // It takes `/think` out of a user's message.
                 spelled.retain(|token| token != "</think>");

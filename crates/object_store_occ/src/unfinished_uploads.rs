@@ -341,8 +341,7 @@ impl S3UnfinishedUploads {
         let bucket_url = self.bucket_url().await?;
         let page_size = self
             .page_size
-            .map(|uploads| format!("&max-uploads={uploads}"))
-            .unwrap_or_default();
+            .map_or_default(|uploads| format!("&max-uploads={uploads}"));
         let (markers, last) = match listing {
             S3Listing::Start => (String::new(), None),
             // A directory bucket continues by key alone.

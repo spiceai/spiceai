@@ -602,10 +602,17 @@ impl MetadataCatalog for FencedCatalog {
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner
-            .set_current_snapshot(table_id, replaced_snapshot_id, new_snapshot_id, read_files)
+            .set_current_snapshot(
+                table_id,
+                replaced_snapshot_id,
+                new_snapshot_id,
+                read_files,
+                manifest,
+            )
             .await
     }
 
@@ -826,9 +833,10 @@ impl MetadataCatalog for FencedCatalog {
         table_id: &str,
         replaced_snapshot_id: &str,
         new_snapshot_id: &str,
-        cutoff: i64,
+        clear: crate::catalog::TombstoneClear<'_>,
         protected_snapshot_ids_to_clear: &[String],
         read_files: Option<&[String]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner
@@ -836,9 +844,10 @@ impl MetadataCatalog for FencedCatalog {
                 table_id,
                 replaced_snapshot_id,
                 new_snapshot_id,
-                cutoff,
+                clear,
                 protected_snapshot_ids_to_clear,
                 read_files,
+                manifest,
             )
             .await
     }
@@ -849,7 +858,7 @@ impl MetadataCatalog for FencedCatalog {
         old_snapshot_ids: &[String],
         new_snapshot_id: &str,
         new_sequence_number: i64,
-        files: Option<&[SnapshotFile]>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
     ) -> CatalogResult<bool> {
         let _change = self.admit_change()?;
         self.inner
@@ -858,7 +867,7 @@ impl MetadataCatalog for FencedCatalog {
                 old_snapshot_ids,
                 new_snapshot_id,
                 new_sequence_number,
-                files,
+                manifest,
             )
             .await
     }
@@ -869,7 +878,7 @@ impl MetadataCatalog for FencedCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        manifest: Option<crate::catalog::OverwriteManifest<'_>>,
+        manifest: Option<crate::catalog::SnapshotManifest<'_>>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
@@ -957,29 +966,29 @@ impl MetadataCatalog for FencedCatalog {
         self.inner.upsert_snapshot_files(files).await
     }
 
-    async fn append_with_full_text_run(
+    async fn append_with_index_runs(
         &self,
         snapshot_id: &str,
-        files: &[SnapshotFile],
-        run: &IndexRunRecord,
+        table_id: &str,
+        manifest: crate::catalog::SnapshotManifest<'_>,
         requires_current: bool,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner
-            .append_with_full_text_run(snapshot_id, files, run, requires_current)
+            .append_with_index_runs(snapshot_id, table_id, manifest, requires_current)
             .await
     }
 
-    async fn publish_protected_with_full_text_run(
+    async fn publish_protected_with_index_runs(
         &self,
         snapshot_id: &str,
         sequence: i64,
-        files: &[SnapshotFile],
-        run: &IndexRunRecord,
+        table_id: &str,
+        manifest: crate::catalog::SnapshotManifest<'_>,
     ) -> CatalogResult<()> {
         let _change = self.admit_change()?;
         self.inner
-            .publish_protected_with_full_text_run(snapshot_id, sequence, files, run)
+            .publish_protected_with_index_runs(snapshot_id, sequence, table_id, manifest)
             .await
     }
 

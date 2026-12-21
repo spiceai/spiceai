@@ -106,7 +106,7 @@ jobs:
     # One required reviewer, who cannot be the person who started this run.
     environment: github-publish
     permissions:
-      contents: read
+      contents: write
       actions: read
     outputs:
       make_latest: ${{ steps.publish.outputs.make_latest }}
@@ -128,21 +128,12 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ needs.resolve.outputs.build_run_id }}
 
-      # GitHub requires Workflows write when the release target has workflow
-      # changes relative to the default branch.
-      - name: Create GitHub release token
-        id: release-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          permission-contents: write
-          permission-workflows: write
-
+      # Publishing the draft creates the tag at the built commit, with the job
+      # token's `contents: write`.
       - name: Publish the release
         id: publish
         env:
-          GITHUB_TOKEN: ${{ steps.release-token.outputs.token }}
+          GITHUB_TOKEN: ${{ github.token }}
           COMMIT: ${{ needs.resolve.outputs.commit }}
         run: |
           python3 ./.github/scripts/publish_release.py --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" \

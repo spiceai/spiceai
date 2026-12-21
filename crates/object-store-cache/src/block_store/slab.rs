@@ -905,9 +905,7 @@ fn scan_slab(path: &Path, dead: &HashSet<u64>) -> std::io::Result<(Listed, u64)>
         }
         let entry_len = entry_len(h.data_len as u64);
         let object = key.object().clone();
-        let meta = StoredMeta::decode(codec::header_meta(&page, &h))
-            .map(|(m, _)| m)
-            .unwrap_or_default();
+        let meta = StoredMeta::decode(codec::header_meta(&page, &h)).map_or_default(|(m, _)| m);
         if !dead.contains(&offset) {
             let slot = objects
                 .entry(object.clone())
@@ -1323,10 +1321,7 @@ impl SlabStore {
                     .map(|(key, meta)| (&**key, meta))
                     .collect();
                 write_idx(&root, slab.id, &slab.entries, |object| {
-                    by_object
-                        .get(object)
-                        .map(|meta| (*meta).clone())
-                        .unwrap_or_default()
+                    by_object.get(object).map_or_default(|meta| (*meta).clone())
                 })
                 .context(IoSnafu {
                     action: "write",

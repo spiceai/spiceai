@@ -719,7 +719,7 @@ async fn commits_into_the_current_snapshot_conflict_once_it_is_replaced(
 
     let second = uuid::Uuid::now_v7().to_string();
     catalog
-        .set_current_snapshot(table_id, &first, &second, None)
+        .set_current_snapshot(table_id, &first, &second, None, None)
         .await
         .expect("another writer replaces the snapshot");
 

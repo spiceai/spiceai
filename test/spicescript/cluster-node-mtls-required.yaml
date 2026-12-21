@@ -1,5 +1,5 @@
 name: cluster-node-mtls-required
-duration: 27s
+duration: 5s
 description: >
   A scheduler started without the `--node-mtls-*` certificate files refuses
   to start, and its error names the three flags and `spice cluster tls init`.

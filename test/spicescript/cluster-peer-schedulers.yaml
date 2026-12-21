@@ -1,5 +1,5 @@
 name: cluster-peer-schedulers
-duration: 97s
+duration: 99s
 description: >
   Two schedulers share one state location in an object store, each with one
   executor of its own, so a partitioned Cayenne acceleration has partitions
