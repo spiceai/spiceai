@@ -19239,9 +19239,6 @@ impl CayenneTableProvider {
             observers.push(Arc::clone(index) as Arc<dyn VortexWriteObserver>);
         }
         observers.extend(write_observer);
-        // Conjuncts queries repeat are evaluated on the rows as they are
-        // written, so a new or compacted file is answered from the predicate
-        // cache on its first scan.
         observers.extend(self.context.predicate_cache().write_observer());
         // A local data file's digest is taken as it is written, so the commit
         // that records it reads nothing back. An object-store table that
@@ -34334,6 +34331,12 @@ impl CayenneTableProvider {
         min_files: usize,
         max_batch: usize,
     ) -> OrphanDvSweepPass {
+        // Only the instance that writes the table removes its deletion vectors; on any
+        // other the catalog refuses the removal.
+        if !self.table_writes.allows() {
+            return OrphanDvSweepPass::Complete;
+        }
+
         let Some((floor, orphaned)) = self.capture_orphan_dv_candidates(max_batch).await else {
             return OrphanDvSweepPass::Complete;
         };
@@ -61419,6 +61422,13 @@ impl CayenneTableProvider {
             });
     }
 
+    /// Exercise bounded whole-file and write fills on an integration-test
+    /// control table. Call before the table's first scan.
+    #[doc(hidden)]
+    pub fn use_eager_predicate_fills_for_test(&self) {
+        self.context.predicate_cache().use_eager_fills_for_test();
+    }
+
     /// Predicate cache accounting for this table: scans that used a cacheable
     /// conjunct, admissions, hits, fills, and file opens that left a conjunct
     /// out of the file's filter. Exposed so tests can require that a scan used
@@ -61429,10 +61439,8 @@ impl CayenneTableProvider {
         self.context.predicate_cache().counters()
     }
 
-    /// This table's predicate cache entries as `(file path, file size,
-    /// conjunct, positions)`, sorted; a conjunct admission forgot shows as its
-    /// id. Exposed so tests can compare positions a write recorded with those
-    /// a scan computes for the same files.
+    /// File name, size, conjunct (or forgotten id) and matching positions,
+    /// including partial answers. Used to check which rows a scan remembered.
     #[doc(hidden)]
     #[must_use]
     pub fn predicate_cache_entries(&self) -> Vec<(String, u64, String, Vec<u64>)> {
