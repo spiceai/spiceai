@@ -1222,8 +1222,20 @@ fn lines_need_truncation(lines: &[&str]) -> bool {
 }
 
 fn display_grpc_error(err: &Status) {
-    let (error_type, user_err_msg) = match err.code() {
-        Code::Ok => return,
+    let Some((error_type, user_err_msg)) = grpc_error_text(err) else {
+        return;
+    };
+    println!(
+        "{} {user_err_msg}",
+        Color::Red.paint(format!("{error_type}:"))
+    );
+    let _ = std::io::stdout().flush();
+}
+
+/// The heading and text the REPL shows for a failed request, or `None` for `Ok`.
+fn grpc_error_text(err: &Status) -> Option<(&'static str, String)> {
+    Some(match err.code() {
+        Code::Ok => return None,
         Code::Internal => (
             "Internal Error",
             "Unexpected internal error. Use '.error' for details.".to_string(),
@@ -1255,6 +1267,12 @@ fn display_grpc_error(err: &Status) {
             "Operation Cancelled",
             "Request cancelled. Retry if needed.".to_string(),
         ),
+        // The runtime aborts a request that a retry can complete, such as a query refused
+        // because a dataset it reads changed schema while it was planned, and says which
+        // dataset and what to do in one line.
+        Code::Aborted if !err.message().trim().is_empty() => {
+            ("Operation Aborted", err.message().trim().to_string())
+        }
         Code::Aborted => (
             "Operation Aborted",
             "Request aborted before completion. Check logs or retry.".to_string(),
@@ -1283,18 +1301,39 @@ fn display_grpc_error(err: &Status) {
             "Result Limit Exceeded",
             "Results too large. Consider adding a LIMIT clause to the query.".to_string(),
         ),
-    };
-
-    println!(
-        "{} {user_err_msg}",
-        Color::Red.paint(format!("{error_type}:"))
-    );
-    let _ = std::io::stdout().flush();
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request the runtime aborted shows the runtime's own message, which names the
+    /// dataset and says to retry, in full, however long its type names make it. One
+    /// with no message keeps the generic text.
+    #[test]
+    fn an_aborted_request_shows_the_runtimes_message() {
+        let refusal = "Failed to run the query on dataset 'ev', so it returned no rows. Cause: column 'ts' changed from `Timestamp(µs)` to `Timestamp(µs, \"UTC\")` while the query was planned. Retry the query: it is planned again with the dataset's current columns. See https://spiceai.org/docs/reference/spicepod/datasets#on_schema_change";
+        assert_eq!(
+            grpc_error_text(&Status::aborted(refusal)),
+            Some(("Operation Aborted", refusal.to_string()))
+        );
+        assert_eq!(
+            grpc_error_text(&Status::aborted("")),
+            Some((
+                "Operation Aborted",
+                "Request aborted before completion. Check logs or retry.".to_string()
+            ))
+        );
+        assert_eq!(
+            grpc_error_text(&Status::internal(refusal)),
+            Some((
+                "Internal Error",
+                "Unexpected internal error. Use '.error' for details.".to_string()
+            ))
+        );
+        assert_eq!(grpc_error_text(&Status::ok("")), None);
+    }
     use arrow::array::{Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
 
