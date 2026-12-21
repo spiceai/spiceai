@@ -98,7 +98,7 @@ use datafusion_physical_expr::expressions::{
     BinaryExpr, CaseExpr, CastExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNotNullExpr,
     IsNullExpr, LikeExpr, Literal, NegativeExpr, NotExpr, TryCastExpr,
 };
-use datafusion_physical_expr::utils::split_conjunction;
+use datafusion_physical_expr::utils::{split_conjunction, split_disjunction};
 use datafusion_physical_expr::{PhysicalExprRef, ScalarFunctionExpr};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
@@ -1411,7 +1411,12 @@ fn is_expensive(conjunct: &PhysicalExprRef) -> bool {
         ) {
             return binary.right().is::<Literal>();
         }
-        if matches!(binary.op(), Operator::And | Operator::Or) {
+        if binary.op() == &Operator::Or {
+            // Classify the branches, but cache only the whole disjunction.
+            let branches = split_disjunction(conjunct);
+            return branches.len() <= 8 && branches.into_iter().all(is_expensive);
+        }
+        if binary.op() == &Operator::And {
             return false;
         }
     }
@@ -1545,6 +1550,18 @@ pub(crate) mod tests {
         // from a file.
         let other = Schema::new(vec![Field::new("ts", DataType::Int64, true)]);
         assert!(cacheable_columns(&physical(&col("body").like(lit("%x%"))), &other).is_none());
+    }
+
+    #[test]
+    fn expensive_or_stops_at_eight_branches_and_never_splits_a_negation() {
+        let term = |i| col("body").like(lit(format!("%term{i}%")));
+        let eight = (1..8).fold(term(0), |expr, i| expr.or(term(i)));
+        assert!(is_expensive(&physical(&eight)));
+        assert!(!is_expensive(&physical(&term(8).or(eight.clone()))));
+        assert!(!is_expensive(&physical(&Expr::Not(Box::new(eight)))));
+        assert!(!is_expensive(&physical(
+            &term(1).or(term(2).or(col("body").like(lit("prefix%"))))
+        )));
     }
 
     #[test]

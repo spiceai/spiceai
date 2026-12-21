@@ -1086,6 +1086,39 @@ mod passive {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn count_or_2_reuses_the_whole_predicate_for_one_tenant() -> TestResult {
+        let batch = tenant_rows()?;
+        let mut fixture = Fixture::with_schema("pc_or", batch.schema(), vec![]).await?;
+        fixture.insert(batch).await?;
+        let filter = r#""ScopeName" = 'tenant-16'
+            AND "CreatedAt" >= TIMESTAMP '1970-01-01 00:02:11.072'
+            AND ("Body" LIKE '%retry\_1%' ESCAPE '\' OR "Body" LIKE '%retry-2%' ESCAPE '\')"#;
+        let count = format!("SELECT count(*) AS cnt FROM t WHERE {filter}");
+        let rows = format!(r#"SELECT "RowId" FROM t WHERE {filter} ORDER BY "RowId""#);
+        let cold = fixture.check(&rows).await?;
+        assert_eq!(fixture.counters().fills, 0);
+        fixture.check(&count).await?;
+        let filled = fixture.counters();
+        assert_eq!(filled.fills, 1, "one entry for the entire disjunction");
+        assert_eq!(filled.rows_evaluated, u64::try_from(TENANT_ROWS)?);
+        let entries = fixture.table.predicate_cache_entries();
+        assert_eq!(entries.len(), 1);
+        let n = u64::try_from(TENANT_ROWS)?;
+        let expected: Vec<u64> = (16 * n..17 * n)
+            .filter(|id| matches!(id % 64, 1 | 2))
+            .collect();
+        assert_eq!(entries[0].3, expected);
+
+        assert_eq!(fixture.check(&rows).await?, cold);
+        fixture.check(&count).await?;
+        let warm = fixture.counters();
+        assert_eq!(warm.rows_evaluated, filled.rows_evaluated);
+        assert_eq!(warm.rows_reused - filled.rows_reused, 2 * n);
+        assert_eq!(warm.files_decided, 0);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn selective_misses_read_only_the_queried_tenant() -> TestResult {
         let batch = tenant_rows()?;
         let mut fixture = Fixture::with_schema("pc_tenants", batch.schema(), vec![]).await?;
@@ -1313,6 +1346,9 @@ mod passive {
             "SELECT count(*) AS n FROM t WHERE body LIKE '%timeout%' AND ts > 10",
             "SELECT sev, count(*) AS n FROM t WHERE body LIKE '%timeout%' GROUP BY sev ORDER BY sev",
             "SELECT id FROM t WHERE body LIKE '%timeout%' AND body LIKE '%after 1%' ORDER BY id",
+            "SELECT id FROM t WHERE (body LIKE '%timeout%' OR body LIKE '%time_out%') AND ts < 4000 ORDER BY id",
+            "SELECT id FROM t WHERE body LIKE '%timeout%' OR attrs NOT LIKE '%v1%' ORDER BY id",
+            "SELECT id FROM t WHERE body NOT LIKE '%retry%' OR attrs LIKE '%v2%' ORDER BY id",
             // Row 1 matches the second term alone. A partial answer accumulated
             // behind the first term must not hide it on the following scan.
             "SELECT id FROM t WHERE body LIKE '%timeout%' AND body LIKE '%1%' ORDER BY id",
@@ -1332,12 +1368,10 @@ mod passive {
             assert_eq!(after.rows_evaluated, before.rows_evaluated, "{sql}");
         }
 
-        // Not cached: a LIKE inside an OR is not a conjunct of the scan's
-        // predicate, a prefix LIKE is cheap, and a regular expression or a
+        // A mixed OR and a prefix LIKE are cheap. A regular expression or a
         // `json_get_str` comparison is evaluated above the scan.
         let uncached = [
             "SELECT id FROM t WHERE (body LIKE '%timeout%' OR sev = 'ERROR') AND ts < 4000 ORDER BY id",
-            "SELECT id FROM t WHERE (body LIKE '%timeout%' OR body LIKE '%time_out%') AND ts < 4000 ORDER BY id",
             "SELECT id FROM t WHERE body LIKE 'request%' ORDER BY id",
             "SELECT id FROM t WHERE body ~ 'time.?out' ORDER BY id",
             "SELECT id FROM t WHERE json_get_str(attrs, 'k') = 'v1' AND body LIKE 'ok%' ORDER BY id",
