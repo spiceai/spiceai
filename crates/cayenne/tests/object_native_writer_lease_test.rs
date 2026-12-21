@@ -2745,6 +2745,7 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
     use crate::common::lookup_index::poll_until;
 
     const POOL_BYTES: usize = 64 * 1024 * 1024;
+    let started = Instant::now();
     let compact = matches!(check, ReplicaIndexCheck::Compaction);
     if let Some(directory) = std::env::var_os(INDEX_WRITER_DIRECTORY) {
         write_saved_indexes(&PathBuf::from(directory), check).await;
@@ -3212,14 +3213,14 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 ).await;
             }
             assert_replica_rows(&b, 200).await;
-            assert_eq!(replica.replica_lag(), Some(Duration::ZERO));
+            assert_replica_lag_settled(&replica, started).await;
             let coverage = replica
                 .verify_lookup_index_against_read_back()
                 .await
                 .expect("verify the successful run was kept");
             assert_eq!((coverage.files, coverage.uncovered_files), (2, 1));
             eprintln!(
-                "Replica adopted revision {expected_revision} with rows 1..=200, two indexed files, one uncovered file and zero lag"
+                "Replica adopted revision {expected_revision} with rows 1..=200, two indexed files, one uncovered file and no version waiting"
             );
             assert_replica_index_writes(&b, &replica).await;
         }
@@ -3309,7 +3310,7 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 .await
                 .expect("verify coverage after admission refusal");
             assert_eq!((coverage.files, coverage.uncovered_files), (0, 1));
-            assert_eq!(replica.replica_lag(), Some(Duration::ZERO));
+            assert_replica_lag_settled(&replica, started).await;
             eprintln!(
                 "Replica adopted rows 1..=100 with one uncovered file and {full_gets} full run GETs after memory refusal"
             );
@@ -3702,6 +3703,26 @@ async fn assert_replica_point_lookup(replica: &Instance, id: i64) {
     assert_eq!(
         replica_lookup_rows(replica, &sql).await,
         [(Some(id), Some(id * 10))]
+    );
+}
+
+/// A replica that serves every version it has read reports the commit-to-serve
+/// delay of the last one, which stays fixed. One with a version still waiting
+/// reports that version's age, which grows.
+///
+/// `before_commits` was read before the writer made any commit, so it bounds
+/// the delay from outside the code under test.
+async fn assert_replica_lag_settled(replica: &CayenneTableProvider, before_commits: Instant) {
+    let settled = replica.replica_lag().expect("replica lag");
+    assert!(
+        settled > Duration::ZERO && settled <= before_commits.elapsed(),
+        "commit-to-serve delay {settled:?} is not within the time since the test started"
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(
+        replica.replica_lag(),
+        Some(settled),
+        "the replica's lag still grows, so a version is still waiting"
     );
 }
 
@@ -4323,6 +4344,141 @@ async fn a_replica_serves_the_previous_version_while_a_saved_run_loads() {
         "object_native_writer_lease_test::a_replica_serves_the_previous_version_while_a_saved_run_loads",
         ReplicaIndexCheck::Loading,
     ).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_reports_lag_until_its_saved_index_loads() {
+    use crate::common::lookup_index::poll_until;
+    use crate::object_native_replica_test::{mirror_copy_test_objects, open_read_replica};
+
+    if let Some(directory) = std::env::var_os(INDEX_WRITER_DIRECTORY) {
+        write_saved_indexes(&PathBuf::from(directory), ReplicaIndexCheck::Loading).await;
+        return;
+    }
+    let directory = tempfile::tempdir().expect("temporary writer location");
+    let path = directory.path();
+    tokio::fs::create_dir(path.join("objects"))
+        .await
+        .expect("create the writer's store directory");
+    let mut writer = IndexTestWriter(
+        Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--nocapture",
+                "--exact",
+                "object_native_writer_lease_test::a_copy_reports_lag_until_its_saved_index_loads",
+            ])
+            .env(INDEX_WRITER_DIRECTORY, path)
+            .spawn()
+            .expect("start the writer process"),
+    );
+    wait_for_index_test_step(path, "table-created").await;
+    let writer_store = index_test_store(path);
+    let copy_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    mirror_copy_test_objects(&writer_store, &copy_store).await;
+    let requests = Arc::new(FaultStore::new(Arc::clone(&copy_store)));
+    let store = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+    let native = Arc::new(
+        open_read_replica(Arc::clone(&store))
+            .await
+            .expect("open the replicated catalog"),
+    );
+    let metadata = native.get_table(TABLE).await.expect("copy metadata");
+    let copy = Instance {
+        requests,
+        store,
+        catalog: Arc::clone(&native) as Arc<dyn MetadataCatalog>,
+        native,
+        ctx: SessionContext::new(),
+        data_url: metadata.path,
+    };
+    let replica = Arc::new(
+        index_test_builder(&copy, &copy.data_url)
+            .open(TABLE)
+            .await
+            .expect("open the indexed copy"),
+    );
+    copy.ctx
+        .register_table(TABLE, Arc::clone(&replica) as Arc<dyn TableProvider>)
+        .expect("register the copy's table");
+    assert_replica_rows(&copy, 100).await;
+    let first_revision = replica
+        .follow_committed_revision()
+        .await
+        .expect("select the initial copy revision");
+    let initial_runs = registered_runs(&copy, &metadata.table_id).await;
+    assert_eq!(initial_runs.len(), 1);
+    replica.set_replica_view_lag(Duration::from_millis(1));
+    copy.requests.gate_reads(is_lookup_run);
+    signal_index_test_step(path, "replica-open").await;
+    wait_for_index_test_step(path, "runs-registered").await;
+    mirror_copy_test_objects(&writer_store, &copy_store).await;
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        async || {
+            let runs = registered_runs(&copy, &metadata.table_id).await;
+            if runs.len() == 2 && runs.contains(&initial_runs[0]) {
+                Ok(())
+            } else {
+                Err(runs)
+            }
+        },
+        |runs| format!("the follower did not publish the new run: {runs:?}"),
+    )
+    .await;
+    assert_eq!(
+        replica
+            .follow_committed_revision()
+            .await
+            .expect("confirm the new version without waiting for the run"),
+        first_revision
+    );
+    tokio::time::timeout(Duration::from_secs(3), copy.requests.wait_gated(1))
+        .await
+        .expect("the copy started fetching the new run");
+    tokio::time::timeout(Duration::from_secs(2), assert_replica_rows(&copy, 100))
+        .await
+        .expect("the previous rows stay readable during the blocked load");
+
+    let first_start = Instant::now();
+    let first_lag = replica.replica_lag().expect("initial blocked lag");
+    let first_end = Instant::now();
+    // Measure the change in lag while the same GET is held at the gate.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let second_start = Instant::now();
+    let second_lag = replica.replica_lag().expect("later blocked lag");
+    let second_end = Instant::now();
+    copy.requests.open_reads();
+    replica.set_replica_view_lag(Duration::ZERO);
+    tokio::time::timeout(Duration::from_secs(10), assert_replica_rows(&copy, 200))
+        .await
+        .expect("the copy serves the new rows after loading the run");
+    let settled = replica.replica_lag().expect("settled lag");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled_later = replica.replica_lag().expect("later settled lag");
+    signal_index_test_step(path, "replica-checked").await;
+    assert!(writer.0.wait().expect("wait for writer").success());
+
+    let increment = second_lag.saturating_sub(first_lag);
+    let shortest = second_start.duration_since(first_end);
+    let longest = second_end.duration_since(first_start);
+    let resolution = Duration::from_millis(1);
+    assert!(
+        (shortest.saturating_sub(resolution)..=longest + resolution).contains(&increment),
+        "the lag should grow while the run is blocked: {first_lag:?} -> {second_lag:?} over {shortest:?}"
+    );
+    assert_eq!(
+        settled, settled_later,
+        "the lag stops growing after adoption"
+    );
+    assert!(
+        settled >= shortest,
+        "settled lag {settled:?} should include at least {shortest:?} of blocked loading"
+    );
+    assert!(
+        settled >= second_lag,
+        "settled lag {settled:?} should include the last waiting age {second_lag:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

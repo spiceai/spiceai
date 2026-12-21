@@ -241,7 +241,8 @@ impl VortexSource {
     ///
     /// The first such lookup on a file reads the column once to find those bounds,
     /// which later scans of the file reuse, so this suits a key that is looked up
-    /// repeatedly, such as a primary key. The bounds are cached by file path, size
+    /// repeatedly, such as a primary key. A file whose planned access plan already
+    /// names the rows to read skips that read. The bounds are cached by file path, size
     /// and modification time, so this is only sound for files that are never
     /// rewritten in place.
     #[must_use]

@@ -3310,3 +3310,146 @@ async fn headlog_two_takeovers_at_one_generation_overtaken_together_leave_one_wr
         );
     }
 }
+
+#[tokio::test]
+async fn headlog_copy_ignores_lower_head_in_same_incarnation() {
+    for backend in backends() {
+        let mut writer = writer(&backend).await;
+        let path = backend.prefix.clone().join("head");
+        let previous = backend
+            .store
+            .get(&path)
+            .await
+            .expect("old head")
+            .bytes()
+            .await
+            .expect("old head bytes");
+        append(&mut writer, Bytes::from_static(b"first")).await;
+        let (mut ordinary, _) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("ordinary reader");
+        let (mut copy, _) =
+            Reader::open_with_late_arrival(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect("copy reader");
+        backend
+            .store
+            .put(&path, previous.into())
+            .await
+            .expect("old head arrives");
+        assert!(matches!(
+            ordinary.poll().await,
+            Err(object_store_occ::headlog::Error::Invalid { reason })
+                if reason == "reader observed a replaced or regressing log"
+        ));
+        assert_eq!(copy.poll().await.expect("lower head"), Poll::Unchanged);
+        assert_eq!(copy.state().head.commit, 1);
+    }
+}
+
+#[tokio::test]
+async fn headlog_copy_retries_batch_without_advancing() {
+    for backend in backends() {
+        let mut writer = writer(&backend).await;
+        let (mut reader, _) =
+            Reader::open_with_late_arrival(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect("copy reader");
+        for row in 1..=10 {
+            append(&mut writer, Bytes::from(vec![row])).await;
+        }
+        let path = backend
+            .prefix
+            .clone()
+            .join("wal")
+            .join("00000000000000000001");
+        let bytes = backend
+            .store
+            .get(&path)
+            .await
+            .expect("batch")
+            .bytes()
+            .await
+            .expect("batch bytes");
+        backend
+            .store
+            .delete(&path)
+            .await
+            .expect("batch has not arrived");
+        assert_eq!(
+            reader.poll().await.expect("pending batch"),
+            Poll::NotArrived
+        );
+        assert_eq!(reader.state().head.commit, 0);
+        backend
+            .store
+            .put(&path, bytes.into())
+            .await
+            .expect("batch arrives");
+        let Poll::Records(records) = reader.poll().await.expect("arrived batch") else {
+            panic!("expected ten records");
+        };
+        assert_eq!(
+            records
+                .iter()
+                .map(|entry| (entry.commit, entry.record.payload[0]))
+                .collect::<Vec<_>>(),
+            (1..=10u8)
+                .map(|row| (u64::from(row), row))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test]
+async fn headlog_copy_open_reports_missing_checkpoint_page() {
+    for backend in backends() {
+        let mut writer = writer(&backend).await;
+        let floor = paged_floor(&mut writer, &[1]).await;
+        let pages = page_names(&backend).await;
+        assert_eq!(pages.len(), 1);
+        let path = backend.prefix.clone().join("pages").join(pages[0].as_str());
+        let bytes = backend
+            .store
+            .get(&path)
+            .await
+            .expect("page")
+            .bytes()
+            .await
+            .expect("page bytes");
+        backend
+            .store
+            .delete(&path)
+            .await
+            .expect("page has not arrived");
+        let requests = Arc::new(GatedStore::new(Arc::clone(&backend.store)));
+        let copy = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+        assert!(matches!(
+            Reader::open_with_late_arrival(copy, backend.prefix.clone()).await,
+            Err(object_store_occ::headlog::Error::NotArrived {
+                source: object_store::Error::NotFound { .. },
+            })
+        ));
+        let head = backend.prefix.clone().join("head");
+        assert_eq!(
+            requests
+                .log()
+                .iter()
+                .filter(|request| request.path == head)
+                .count(),
+            1,
+            "a copy open reads only its original head",
+        );
+        backend
+            .store
+            .put(&path, bytes.into())
+            .await
+            .expect("page arrives");
+        let (_, opened) =
+            Reader::open_with_late_arrival(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect("complete open");
+        assert_eq!(opened.floor, floor);
+        assert_eq!(opened.checkpoint_root, Some(Bytes::from(vec![1; 100])));
+    }
+}

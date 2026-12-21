@@ -38,18 +38,21 @@ pub struct Opened {
 #[derive(Debug, PartialEq)]
 pub enum Poll {
     Unchanged,
+    /// A referenced object on a copy has not arrived. The cursor did not move.
+    NotArrived,
     Records(Vec<RecordWithCommit>),
     /// The current floor passed this reader. Call open again; never skip replay.
     Reopen,
 }
 
 /// A conditional-polling reader. A failed poll never advances its cursor.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Reader {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
     state: HeadState,
     concurrency: usize,
+    allow_late_arrival: bool,
     /// When the head this reader is at was written, as Unix milliseconds on
     /// the store's clock (its `LastModified`).
     published_ms: u64,
@@ -73,6 +76,28 @@ impl Reader {
         prefix: Path,
         concurrency: usize,
     ) -> Result<(Self, Opened)> {
+        Self::open_with_mode(store, prefix, concurrency, false).await
+    }
+
+    /// Open a log whose objects can arrive after the head that lists them, as
+    /// in a replicated copy. Missing objects listed by this head return
+    /// [`Error::NotArrived`] without fetching a second head.
+    ///
+    /// # Errors
+    /// Returns an error if the head or its history cannot be read.
+    pub async fn open_with_late_arrival(
+        store: Arc<dyn ObjectStore>,
+        prefix: Path,
+    ) -> Result<(Self, Opened)> {
+        Self::open_with_mode(store, prefix, DEFAULT_READ_CONCURRENCY, true).await
+    }
+
+    async fn open_with_mode(
+        store: Arc<dyn ObjectStore>,
+        prefix: Path,
+        concurrency: usize,
+        allow_late_arrival: bool,
+    ) -> Result<(Self, Opened)> {
         if concurrency == 0 {
             return invalid("read concurrency must be at least 1");
         }
@@ -87,10 +112,16 @@ impl Reader {
                             prefix,
                             state,
                             concurrency,
+                            allow_late_arrival,
                             published_ms,
                         },
                         opened,
                     ));
+                }
+                Err(Error::Storage {
+                    source: source @ object_store::Error::NotFound { .. },
+                }) if allow_late_arrival => {
+                    return Err(Error::NotArrived { source });
                 }
                 // An object the head lists is gone. If the floor has moved
                 // since, a collector deleted it below the newer floor: open
@@ -181,6 +212,41 @@ impl Reader {
     /// # Errors
     /// Returns an error on missing objects, changed incarnation, or invalid history.
     pub async fn poll(&mut self) -> Result<Poll> {
+        self.poll_from(self.state.head.commit).await
+    }
+
+    /// Poll while the caller still serves `served`. A floor past that commit
+    /// requires a reopen even when this reader has already read further.
+    ///
+    /// # Errors
+    /// Returns an error if the head or its history cannot be read.
+    pub async fn poll_from(&mut self, served: u64) -> Result<Poll> {
+        let Some((state, published_ms)) = self.read_changed_head().await? else {
+            return Ok(Poll::Unchanged);
+        };
+        if state.head.commit < self.state.head.commit || state.head.floor < self.state.head.floor {
+            return if self.allow_late_arrival {
+                Ok(Poll::Unchanged)
+            } else {
+                invalid("reader observed a replaced or regressing log")
+            };
+        }
+        if state.head.floor > served.min(self.state.head.commit) {
+            return Ok(Poll::Reopen);
+        }
+        let result = self.load_records(&state.head).await;
+        let records = match result {
+            Err(error) if self.allow_late_arrival && is_not_found(&error) => {
+                return Ok(Poll::NotArrived);
+            }
+            result => result?,
+        };
+        self.state = state;
+        self.published_ms = published_ms;
+        Ok(Poll::Records(records))
+    }
+
+    async fn read_changed_head(&self) -> Result<Option<(HeadState, u64)>> {
         let options = GetOptions {
             if_none_match: self.state.version.e_tag.clone(),
             ..GetOptions::default()
@@ -193,40 +259,35 @@ impl Reader {
         .await
         {
             Ok(result) => result,
-            Err(object_store::Error::NotModified { .. }) => return Ok(Poll::Unchanged),
+            Err(object_store::Error::NotModified { .. }) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         let published_ms =
             u64::try_from(result.meta.last_modified.timestamp_millis()).unwrap_or_default();
         let state = decode_head(result).await?;
-        if state.head.incarnation != self.state.head.incarnation
-            || state.head.commit < self.state.head.commit
-            || state.head.floor < self.state.head.floor
-        {
+        if state.head.incarnation != self.state.head.incarnation {
             return invalid("reader observed a replaced or regressing log");
         }
-        if state.head.floor > self.state.head.commit {
-            return Ok(Poll::Reopen);
-        }
+        Ok(Some((state, published_ms)))
+    }
+
+    async fn load_records(&self, head: &Head) -> Result<Vec<RecordWithCommit>> {
         let records = records_since(
             self.store.as_ref(),
             &self.prefix,
-            &state.head,
+            head,
             self.state.head.commit,
             self.concurrency,
         )
         .await?;
-        let records = resolve_spilled(
+        resolve_spilled(
             self.store.as_ref(),
             &self.prefix,
-            &state.head,
+            head,
             records,
             self.concurrency,
         )
-        .await?;
-        self.state = state;
-        self.published_ms = published_ms;
-        Ok(Poll::Records(records))
+        .await
     }
 }
 
