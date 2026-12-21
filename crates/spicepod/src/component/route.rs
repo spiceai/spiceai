@@ -159,19 +159,25 @@ impl ModelRoute {
     }
 
     /// The `models` entry that defines the model `name` as this route, as Spicepod YAML.
-    #[must_use]
-    pub fn models_entry(&self, name: &str) -> String {
-        let route = yaml::to_string(self).unwrap_or_default();
-        let mut entry = format!("models:\n  - name: {name}\n    route:\n");
-        for line in route
-            .lines()
-            .filter(|line| !line.trim().is_empty() && line.trim() != "---")
-        {
-            entry.push_str("      ");
-            entry.push_str(line);
-            entry.push('\n');
+    ///
+    /// # Errors
+    ///
+    /// Returns the YAML error if the entry cannot be serialized.
+    pub fn models_entry(&self, name: &str) -> yaml::Result<String> {
+        #[derive(Serialize)]
+        struct Entry<'a> {
+            name: &'a str,
+            route: &'a ModelRoute,
         }
-        entry
+
+        #[derive(Serialize)]
+        struct Routes<'a> {
+            models: [Entry<'a>; 1],
+        }
+
+        yaml::to_string(&Routes {
+            models: [Entry { name, route: self }],
+        })
     }
 
     /// The route that a worker's `load_balance.routing` list describes: entries with `order` are
@@ -311,15 +317,28 @@ mod tests {
         let original = route(
             "strategy: weighted\ntimeout: 20s\ntargets:\n  - model: a\n    weight: 3\n  - model: b\n",
         );
-        let entry = original.models_entry("chat");
+        let entry = original.models_entry("chat").expect("valid entry");
         assert!(
             entry.starts_with("models:\n  - name: chat\n    route:\n"),
             "{entry}"
         );
-        let parsed: serde_json::Value = yaml::from_str(&entry).expect("valid YAML");
-        let reread: ModelRoute =
-            serde_json::from_value(parsed["models"][0]["route"].clone()).expect("a route");
-        assert_eq!(reread, original, "{entry}");
+        let mut parsed: serde_json::Value = yaml::from_str(&entry).expect("valid YAML");
+        parsed["models"][0]["description"] = serde_json::json!("A route");
+        let reread: crate::component::model::Model =
+            serde_json::from_value(parsed["models"][0].clone()).expect("a model");
+        assert_eq!(reread.description.as_deref(), Some("A route"));
+        assert_eq!(reread.route, Some(original), "{entry}");
+    }
+
+    #[test]
+    fn a_models_entry_preserves_names_that_yaml_would_parse_as_other_values() {
+        let original = route("targets: [{ model: hosted }]");
+        for name in ["true", "42", "west: chat", "chat #1", "a\nb"] {
+            let entry = original.models_entry(name).expect("valid entry");
+            let parsed: serde_json::Value = yaml::from_str(&entry).expect("valid YAML");
+            assert_eq!(parsed["models"][0]["name"], name, "{entry}");
+            assert_eq!(entry.lines().count(), 6, "{entry}");
+        }
     }
 
     #[test]

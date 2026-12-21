@@ -122,7 +122,7 @@ where
     // If there is at least one element, check they are all the same variant.
     let Some(first) = configs.first() else {
         return Err(de::Error::custom(
-            "Worker requires at least one model specified in `.models`",
+            "Add at least one target to `load_balance.routing`.",
         ));
     };
 
@@ -130,9 +130,29 @@ where
 
     if configs.iter().any(|c| RoutingStrategy::from(c) != strategy) {
         return Err(de::Error::custom(
-            "All `.models` must be the same format, but are not.",
+            "Use the same strategy for all targets in `load_balance.routing`. Set `order` on each target, set `weight` on each, or omit both.",
         ));
     }
 
     Ok(configs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Worker;
+
+    #[test]
+    fn invalid_load_balancers_name_the_routing_field() {
+        for (routing, problem) in [
+            ("[]", "Add at least one target to `load_balance.routing`"),
+            (
+                "[{from: local, order: 1}, {from: hosted, weight: 1}]",
+                "Use the same strategy for all targets in `load_balance.routing`",
+            ),
+        ] {
+            let config = format!("name: chat\nload_balance:\n  routing: {routing}");
+            let error = yaml::from_str::<Worker>(&config).expect_err("invalid routing");
+            assert!(error.to_string().contains(problem), "{error}");
+        }
+    }
 }

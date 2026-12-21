@@ -69,6 +69,42 @@ fn infer_worker_type(worker: &WorkerComponent) -> Result<WorkerType> {
     }
 }
 
+const WORKER_DOCS: &str = "https://spiceai.org/docs/reference/spicepod/workers";
+
+fn invalid_prompt_warning(name: &str) -> String {
+    let name = name.escape_debug();
+    format!(
+        "Worker '{name}' cannot run on schedule because `params.prompt` is not a string. Set `params.prompt` to a string. See {WORKER_DOCS}."
+    )
+}
+
+fn load_balance_warning(worker: &WorkerComponent, route: &ModelRoute) -> String {
+    let name = &worker.name;
+    let warning = format!(
+        "Worker '{}' sets load_balance, which is deprecated.",
+        name.escape_debug()
+    );
+    let entry = match route.models_entry(name) {
+        Ok(entry) => entry,
+        Err(err) => {
+            return format!(
+                "{warning} Failed to show the model entry. Keep this worker. See {WORKER_DOCS}. Cause: {err}"
+            );
+        }
+    };
+    if worker.cron.is_some() || !worker.params.is_empty() {
+        return format!(
+            "{warning} Keep this worker. The example omits `cron` and `params`. Do not add it alongside this worker. See {WORKER_DOCS}.\n{entry}"
+        );
+    }
+    if worker.description.is_some() {
+        return format!(
+            "{warning} Replace this worker with the following model and copy its `description`.\n{entry}"
+        );
+    }
+    format!("{warning} Define the route as a model instead, with the same name:\n{entry}")
+}
+
 pub fn try_construct_worker(worker: &WorkerComponent, rt: &Runtime) -> Result<Arc<dyn Worker>> {
     let worker_type = infer_worker_type(worker)?;
 
@@ -99,11 +135,8 @@ pub fn try_construct_worker(worker: &WorkerComponent, rt: &Runtime) -> Result<Ar
                     );
                     None
                 }
-                (_, Some(v)) => {
-                    tracing::warn!(
-                        "Worker '{}' has a 'prompt' but it is not a string: {v}.\nThe worker will not be scheduled to run.\nSpecify a valid 'prompt' parameter and try again.",
-                        worker.name,
-                    );
+                (_, Some(_)) => {
+                    tracing::warn!("{}", invalid_prompt_warning(&worker.name));
                     None
                 }
                 (None, None) => {
@@ -116,11 +149,7 @@ pub fn try_construct_worker(worker: &WorkerComponent, rt: &Runtime) -> Result<Ar
             };
 
             let route = ModelRoute::from_load_balance(load_balance.routing.as_slice());
-            tracing::warn!(
-                "Worker '{}' sets load_balance, which is deprecated. Define the route as a model instead, with the same name:\n{}",
-                worker.name,
-                route.models_entry(&worker.name),
-            );
+            tracing::warn!("{}", load_balance_warning(worker, &route));
             let model = RouterModel::new(
                 worker.name.clone(),
                 &route,
@@ -246,5 +275,61 @@ impl Worker for SQLWorker {
 
     fn schedule_parameters(&self) -> Option<WorkerScheduleParameters> {
         self.schedule_parameters.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_advice_preserves_worker_settings() {
+        let mut worker: WorkerComponent = serde_json::from_value(serde_json::json!({
+            "name": "chat", "load_balance": { "routing": [{ "from": "local" }] }
+        }))
+        .expect("worker");
+        let route = ModelRoute::from_load_balance(
+            &worker.load_balance.as_ref().expect("load balancer").routing,
+        );
+        let entry = "models:\n  - name: chat\n    route:\n      strategy: round_robin\n      targets:\n        - model: local\n";
+        assert_eq!(
+            load_balance_warning(&worker, &route),
+            format!(
+                "Worker 'chat' sets load_balance, which is deprecated. Define the route as a model instead, with the same name:\n{entry}"
+            )
+        );
+
+        worker.description = Some("internal description".to_string());
+        assert_eq!(
+            load_balance_warning(&worker, &route),
+            format!(
+                "Worker 'chat' sets load_balance, which is deprecated. Replace this worker with the following model and copy its `description`.\n{entry}"
+            )
+        );
+
+        let keep = format!(
+            "Worker 'chat' sets load_balance, which is deprecated. Keep this worker. The example omits `cron` and `params`. Do not add it alongside this worker. See {WORKER_DOCS}.\n{entry}"
+        );
+        worker.cron = Some("0 0 0 1 1 *".to_string());
+        assert_eq!(load_balance_warning(&worker, &route), keep);
+        worker.description = None;
+        assert_eq!(load_balance_warning(&worker, &route), keep);
+        worker
+            .params
+            .insert("prompt".to_string(), Value::from("private prompt"));
+        assert_eq!(load_balance_warning(&worker, &route), keep);
+        worker.cron = None;
+        assert_eq!(load_balance_warning(&worker, &route), keep);
+        worker.name = "two\nlines".to_string();
+        assert!(load_balance_warning(&worker, &route).starts_with("Worker 'two\\nlines'"));
+        assert!(invalid_prompt_warning(&worker.name).starts_with("Worker 'two\\nlines'"));
+    }
+
+    #[test]
+    fn an_invalid_prompt_warning_identifies_only_the_worker_and_the_field() {
+        assert_eq!(
+            invalid_prompt_warning("chat"),
+            "Worker 'chat' cannot run on schedule because `params.prompt` is not a string. Set `params.prompt` to a string. See https://spiceai.org/docs/reference/spicepod/workers."
+        );
     }
 }
