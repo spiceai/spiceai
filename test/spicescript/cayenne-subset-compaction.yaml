@@ -8,7 +8,9 @@ description: >
   the deleted rows from the files it writes and retires the deletes. With the
   data in an object-native S3 location, the small-file passes of a table with no
   primary key and no position deletes run while writes land, each carrying the
-  files appended meanwhile into its snapshot. Every query matches PostgreSQL
+  files appended meanwhile into its snapshot. A table with no primary key takes
+  writes, position deletes and an overwrite while two-file passes run, which in
+  the object-native location commit in place. Every query matches PostgreSQL
   holding the same rows, before and after a restart.
 
 sources:
@@ -90,6 +92,22 @@ spicepod:
           cayenne_compaction_trigger_files: '2'
           cayenne_compaction_max_files_per_pick: '2'
           cayenne_target_file_size_mb: '1'
+    # No primary key: writes, position deletes and an overwrite (a full
+    # refresh) while passes merging two files at a time run.
+    - from: postgres:public.churn_src
+      name: churn_ev
+      params: ${sources.src.params}
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        write_mode: acceleration
+        params:
+          cayenne_compaction_trigger_files: '2'
+          cayenne_compaction_max_files_per_pick: '2'
+          cayenne_target_file_size_mb: '1'
 
 defaults:
   expect: { oracle: src }
@@ -102,6 +120,7 @@ steps:
         CREATE TABLE unsorted_src (id bigint, v bigint);
         CREATE TABLE deleted_src (id bigint, v bigint);
         CREATE TABLE concurrent_src (id bigint, v bigint);
+        CREATE TABLE churn_src (id bigint, v bigint);
   - start: {}
   - mark-metrics: start
 
@@ -133,6 +152,51 @@ steps:
   # two files each and carry the files the later writes append.
   - spice-exec: "INSERT INTO concurrent_ev SELECT CAST((${i} - 1) * 2000 + value AS BIGINT) AS id, CAST(value AS BIGINT) AS v FROM generate_series(1, 2000)"
     times: 24
+
+  # Files of 2,000 rows each, with deletes landing while the passes they
+  # trigger merge two files each: each delete takes one row out of every file
+  # it saw, those a pass picked and those it left.
+  - spice-exec: "INSERT INTO churn_ev SELECT CAST((${i} - 1) * 2000 + value AS BIGINT) AS id, CAST(value AS BIGINT) AS v FROM generate_series(1, 2000)"
+    times: 8
+  - spice-exec: "DELETE FROM churn_ev WHERE id % 2000 = ${i} * 37"
+    times: 6
+  - spice-exec: "INSERT INTO churn_ev SELECT CAST((${i} + 7) * 2000 + value AS BIGINT) AS id, CAST(value AS BIGINT) AS v FROM generate_series(1, 2000)"
+    times: 4
+  - spice-exec: DELETE FROM churn_ev WHERE id % 11 = 0
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: churn_ev, kind: subset_current, outcome: committed }
+      above: 0
+      timeout: 60s
+  - source-exec:
+      src: |
+        INSERT INTO churn_src SELECT g, (g - 1) % 2000 + 1 FROM generate_series(1, 24000) g;
+        DELETE FROM churn_src
+          WHERE (id % 2000 IN (37, 74, 111, 148, 185, 222) AND id <= 16000) OR id % 11 = 0;
+  - query: SELECT id, v FROM churn_ev
+    oracle-sql: SELECT id, v FROM churn_src
+  # An overwrite: the full refresh replaces the table's rows with the source's,
+  # then writes, deletes and passes run on the new snapshot.
+  - source-exec:
+      src: |
+        DELETE FROM churn_src;
+        INSERT INTO churn_src SELECT g, (g - 1) % 2000 + 1 FROM generate_series(100001, 106000) g;
+  - refresh: churn_ev
+  - spice-exec: "INSERT INTO churn_ev SELECT CAST(106000 + (${i} - 1) * 2000 + value AS BIGINT) AS id, CAST(value AS BIGINT) AS v FROM generate_series(1, 2000)"
+    times: 6
+  - spice-exec: "DELETE FROM churn_ev WHERE id % 2000 = ${i} * 41"
+    times: 4
+  - spice-exec: "INSERT INTO churn_ev SELECT CAST(118000 + (${i} - 1) * 2000 + value AS BIGINT) AS id, CAST(value AS BIGINT) AS v FROM generate_series(1, 2000)"
+    times: 4
+  - source-exec:
+      src: |
+        INSERT INTO churn_src SELECT g, (g - 1) % 2000 + 1 FROM generate_series(106001, 126000) g;
+        DELETE FROM churn_src WHERE id % 2000 IN (41, 82, 123, 164) AND id <= 118000;
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: churn_ev, kind: subset_current, outcome: committed }
+      above: 3
+      timeout: 60s
 
   # The sorted table merges its small files with the subset pass, never the full rewrite.
   - wait-metric:
@@ -187,6 +251,10 @@ steps:
     oracle-sql: SELECT id, v FROM concurrent_src
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM concurrent_ev
     oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM concurrent_src
+  - query: SELECT id, v FROM churn_ev
+    oracle-sql: SELECT id, v FROM churn_src
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM churn_ev
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM churn_src
 
   # The same from the files alone after a restart; the start-up refresh is
   # skipped, since each acceleration exists.
@@ -208,6 +276,10 @@ steps:
     oracle-sql: SELECT id, v FROM concurrent_src
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM concurrent_ev
     oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM concurrent_src
+  - query: SELECT id, v FROM churn_ev
+    oracle-sql: SELECT id, v FROM churn_src
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM churn_ev
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM churn_src
   # The deletes were retired with the files they named, and their files removed.
   - assert-files: { lacks: '/deletions/[^/]+$' }
     only: local

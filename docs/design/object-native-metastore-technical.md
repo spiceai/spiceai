@@ -1442,17 +1442,28 @@ the next step ([Lost races](#lost-races)).
 
 **The commit.** The pass encodes its outputs at final keys with no table lock
 held, as before; the files stay in the writer's uncommitted set, so the orphan
-sweep keeps away from them. Then, holding the table's write lock for as long
-as it takes to check and buffer: the inputs are still in the listing, the
-picked files' delete vectors have the lengths it applied, no earlier commit's
-outcome is unknown, and it withdraws the sorted-run claim and the maintained
-aggregates of the current file set before buffering the record. It releases
-the lock and commits the buffered record by its own head CAS. Accepted, it
-publishes the change to the in-memory listing under the listing fence: the
-inputs out, the outputs in, a new listing generation. Refused as lost, it drops
-the outputs. An unknown outcome is read back from the head: the record landed
-if and only if the head names the outputs as live or retired. A pass that reads
-back "not landed" deletes only files the head does not name.
+sweep keeps away from them. Then it holds the table's writers (the write lock,
+then the visibility lock) and checks: the snapshot it read is still current,
+its inputs are still listed, the picked files' delete vectors have the lengths
+it applied, the catalog's delete rows for them are those vectors, and no
+earlier commit's outcome is unknown. It withdraws the sorted-run claim and the
+maintained aggregates of the current file set, buffers the record and commits
+it by its own head CAS. It holds the writers through the commit, as the
+snapshot commit did: a delete that planned against an input while the CAS was
+in flight would be refused as lost, and the delete path does not yet plan
+again on that error. Accepted, it publishes the change to the in-memory
+listing under the listing fence: the inputs out, the outputs in, a new listing
+generation, the applied vectors retired. Refused as lost, it drops the outputs:
+the guard ran on the writer's state before anything was sent, so no copy of
+the record can land. Any other failure is an unknown outcome, even a refusal
+that follows a lost answer.
+An unknown outcome is read back once the log has recovered: the recovery takes
+the log over at a new generation, so no copy of the record still in flight can
+land after the read. The record landed if the head names the outputs; it did
+not if the head still names every input, and the pass then deletes its
+outputs, which the head does not name. Anything else (outputs and inputs both
+gone, as when a later replace by another writer retired the outputs) leaves
+the table reloading from its catalog, with the outputs kept.
 
 Model: `replace-in-place`, `replace-in-place-overwrite`,
 `replace-in-place-two-passes`, `replace-in-place-carry-switch` hold;
@@ -1462,8 +1473,12 @@ the pass comes back), `replace-in-place-delete-no-source-live-guard` (a delete
 on a retired input leaves its row in the output),
 `replace-in-place-carry-switch-no-snapshot-guard` (after a switch that carries
 the inputs, the replace edits the replaced snapshot's manifest and its output
-is stranded) and `replace-in-place-readback-ignores-head` (a pass deletes a
-live output) each find a violation. `replace-in-place-overwrite-no-snapshot-guard`
+is stranded), `replace-in-place-readback-ignores-head` (a pass deletes a
+live output), `replace-in-place-readback-unfenced` (a read-back runs while
+a copy of the record is in flight, which then lands over the deleted output)
+and `replace-in-place-refused-resend-deletes` (after a lost answer, a refusal of
+a later copy is taken to mean the record did not land, though the first copy
+did) each find a violation. `replace-in-place-overwrite-no-snapshot-guard`
 holds: an overwrite retires every input, so the input guard alone refuses the
 replace; the snapshot guard is needed only once a snapshot switch carries files
 while a compaction runs, which no switch does today (cold promotion and full
