@@ -5643,13 +5643,13 @@ mod tests {
         assert_merge_test_rows(&state, &merge_test_tenants(), &[9, 77], "after the merge");
     }
 
-    /// A run that has lost at least half its files is rewritten without
-    /// their rows once a reconcile retires them, however few runs the key
-    /// holds, and the account then holds exactly what the rewritten run
-    /// takes: as much as a run built over the kept files alone. A lookup
+    /// A run that has lost at least a quarter of its rows is rewritten
+    /// without them once a reconcile retires their files, however few runs
+    /// the key holds, and the account then holds exactly what the rewritten
+    /// run takes: as much as a run built over the kept files alone. A lookup
     /// selects the rows of the kept files and none of a retired file.
     #[tokio::test]
-    async fn a_run_that_lost_half_its_files_is_rewritten_and_its_bytes_returned() {
+    async fn a_run_that_lost_a_quarter_of_its_rows_is_rewritten_and_its_bytes_returned() {
         let files = |files: &[usize]| -> Vec<(String, i64)> {
             files
                 .iter()
@@ -5678,34 +5678,41 @@ mod tests {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
         let kept_alone = {
             let state = keyed_state(&pool);
-            write_files(&state, &[2, 3]).await;
+            write_files(&state, &[2, 3, 4]).await;
             state.run_bytes()
         };
 
+        // Every file holds as many rows, so a file of five is a fifth of the
+        // run's rows.
         let state = keyed_state(&pool);
-        write_files(&state, &[0, 1, 2, 3]).await;
+        write_files(&state, &[0, 1, 2, 3, 4]).await;
         let written = state.run_bytes();
-        assert!(written > kept_alone, "{written} bytes over four files");
-        reconcile_files(&state, "s1", &names(&[0, 1, 2, 3]));
+        assert!(written > kept_alone, "{written} bytes over five files");
+        reconcile_files(&state, "s1", &names(&[0, 1, 2, 3, 4]));
         assert_eq!(settled_runs(&state).await, vec![1, 1]);
         assert_eq!(state.run_bytes(), written, "every file is live");
-        assert_merge_test_rows(&state, &files(&[0, 1, 2, 3]), &[], "with every file live");
+        assert_merge_test_rows(
+            &state,
+            &files(&[0, 1, 2, 3, 4]),
+            &[],
+            "with every file live",
+        );
 
-        reconcile_files(&state, "s2", &names(&[1, 2, 3]));
+        reconcile_files(&state, "s2", &names(&[1, 2, 3, 4]));
         assert_eq!(settled_runs(&state).await, vec![1, 1]);
         assert_eq!(
             state.run_bytes(),
             written,
-            "one file of four retired: the run stays as it is"
+            "a fifth of its rows retired: the run stays as it is"
         );
-        assert_merge_test_rows(&state, &files(&[1, 2, 3]), &[0], "with one file retired");
+        assert_merge_test_rows(&state, &files(&[1, 2, 3, 4]), &[0], "with one file retired");
 
-        reconcile_files(&state, "s3", &names(&[2, 3]));
+        reconcile_files(&state, "s3", &names(&[2, 3, 4]));
         assert_eq!(settled_runs(&state).await, vec![1, 1]);
         assert_eq!(
             state.run_bytes(),
             kept_alone,
-            "half its files retired: the run holds only the two it keeps"
+            "two fifths of its rows retired: the run holds only the three files it keeps"
         );
         assert_eq!(
             state.account.snapshot().lookup_index,
@@ -5713,9 +5720,9 @@ mod tests {
             "and nothing is left of the rewrite's reservation"
         );
         let view = state.published();
-        assert!(view.covers("f2.vortex") && view.covers("f3.vortex"));
+        assert!(view.covers("f2.vortex") && view.covers("f3.vortex") && view.covers("f4.vortex"));
         assert!(!view.covers("f0.vortex") && !view.covers("f1.vortex"));
-        assert_merge_test_rows(&state, &files(&[2, 3]), &[0, 1], "after the rewrite");
+        assert_merge_test_rows(&state, &files(&[2, 3, 4]), &[0, 1], "after the rewrite");
     }
 
     /// A merge takes exactly its run's bytes from the pool, or nothing: when
