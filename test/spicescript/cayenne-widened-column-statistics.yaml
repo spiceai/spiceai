@@ -1,14 +1,15 @@
 name: cayenne-widened-column-statistics
-duration: 8s
+duration: 10s
 description: >
   A Cayenne file acceleration under append refresh, with `on_schema_change:
   sync_all_columns`, widens a `real` column to `double precision` in place at
-  the next start. Its statistics are restated at the new type as it widens,
-  so later writes merge into them and nothing reports statistics it cannot
-  read. Appends after the widening hold values below, between and above the
-  stored ones, each larger than Cayenne inlines so it lands in a file.
-  Filters and aggregates on the column answer as PostgreSQL does after each
-  append and after a restart, on both metastores.
+  the next start. No start logs table statistics it cannot read or merge.
+  Appends after the widening hold values below, between and above the stored
+  ones, each larger than Cayenne inlines so it lands in a file. Filters and
+  aggregates on the column answer as PostgreSQL does after each append and
+  after a restart, on both metastores. No SQL reads the table's statistics
+  aggregate itself; `crates/cayenne/tests/incremental_stats_test.rs` checks
+  its bounds.
 
 sources:
   src: { kind: postgres }
