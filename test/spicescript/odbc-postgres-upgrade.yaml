@@ -155,7 +155,8 @@ steps:
   # Readers across the load see the four stored rows, 2026-01-01 00:15 UTC read as
   # 09:15 without a zone (1767258900 s), or the five loaded ones, the same row as the
   # instant 1767226500 s; never a mix, and never a value cast from one type to the
-  # other. A query planned before the load commits may be refused instead.
+  # other. A query planned before the load commits may be refused instead, as one
+  # whose table, or a column of it, changed schema while it was planned.
   - background:
       id: readers
       query: >-
@@ -174,7 +175,7 @@ steps:
     oracle-sql: SELECT id, 'Timestamp(µs, "UTC")' AS ty, ts AT TIME ZONE 'UTC' AS ts FROM ev
     eventually: 30s
     only: [full]
-  - stop-background: { id: readers, allow: ['changed schema while planning the query'] }
+  - stop-background: { id: readers, allow: ['changed schema while planning the query', 'changed from .* during query planning\. Plan the query again'] }
     only: [full]
   - query: SELECT id, arrow_typeof(x) AS ty, x FROM r
     oracle-sql: SELECT id, 'Float64' AS ty, x FROM r
