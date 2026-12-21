@@ -2177,7 +2177,7 @@ mod tests {
                     naive_merge(&mut model, *key, entry.delete_seq, entry.insert_seq);
                 }
             }
-            for (key, entry) in idx.active.iter() {
+            for (key, entry) in &idx.active {
                 naive_merge(&mut model, *key, entry.delete_seq, entry.insert_seq);
             }
 
