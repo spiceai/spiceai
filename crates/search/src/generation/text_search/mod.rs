@@ -1,5 +1,5 @@
 /*
-Copyright 2024-2025 The Spice.ai OSS Authors
+Copyright 2024-2026 The Spice.ai OSS Authors
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
@@ -20,7 +20,10 @@ use crate::{
     generation::text_search::query::FullTextSearchQuery,
 };
 use arrow::{
-    array::RecordBatch,
+    array::{
+        ArrayRef, BinaryArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+        UInt64Array,
+    },
     datatypes::{Field, FieldRef, Schema, SchemaRef},
     error::ArrowError,
 };
@@ -32,7 +35,10 @@ use datafusion::{
     error::DataFusionError,
     execution::SendableRecordBatchStream,
     logical_expr::{Expr, TableProviderFilterPushDown},
-    physical_plan::stream::RecordBatchStreamAdapter,
+    physical_plan::{
+        metrics::{Count, Time},
+        stream::RecordBatchStreamAdapter,
+    },
 };
 
 use ::util::format_datafusion_error;
@@ -40,8 +46,10 @@ use futures::Stream;
 use serde_json::{Number, Value};
 use snafu::{ResultExt, Snafu};
 use tantivy::{
-    DocAddress, IndexReader, Score, Searcher, TantivyError,
-    collector::TopDocs,
+    DocAddress, DocId, IndexReader, Score, Searcher, SegmentOrdinal, SegmentReader, TantivyError,
+    collector::{Collector, SegmentCollector, TopDocs},
+    columnar::Column,
+    fastfield::FastFieldReaders,
     query::{BooleanQuery, ConstScoreQuery, Occur, Query, QueryParser, QueryParserError},
     query_grammar::{Delimiter, UserInputAst, UserInputLeaf, UserInputLiteral},
     schema::{FieldType, OwnedValue},
@@ -57,9 +65,14 @@ pub static DEFAULT_BATCH_SIZE: usize = 100;
 /// Maximum number of results to return for a given full-text search.
 pub static DEFAULT_LIMIT_MAXIMUM: usize = 1000;
 
+/// Rows per batch of primary keys emitted by [`FullTextSearchFieldIndex::text_match`].
+pub static TEXT_MATCH_BATCH_SIZE: usize = 8192;
+
 pub mod exec;
 pub mod index;
+mod negative_query;
 pub mod query;
+pub mod text_match;
 mod util;
 
 #[derive(Debug, Snafu)]
@@ -133,6 +146,14 @@ pub enum Error {
     NoPrimaryKey,
 
     #[snafu(display(
+        "Full text search removes a deleted row's document by its `row_id` column(s) {}, which the change stream's keys do not include. \
+        Set `row_id` to the dataset's primary key. \
+        See: https://spiceai.org/docs/features/search/full-text",
+        columns.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ")
+    ))]
+    DeleteKeyMissing { columns: Vec<String> },
+
+    #[snafu(display(
         "Primary key column '{column}' used in search index has unsupported data type: '{data_type}'",
     ))]
     PrimaryKeyInvalidType {
@@ -175,6 +196,23 @@ pub enum Error {
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
+    /// Whether building an index failed for the dataset's configuration alone: its key, which
+    /// no retry or change on disk can make valid until the spicepod changes. A failure of the
+    /// index's storage, or of an index on disk that disagrees with the spicepod, is not: it
+    /// clears once the directory can be opened, or is deleted or repointed.
+    #[must_use]
+    pub fn is_configuration_error(&self) -> bool {
+        matches!(
+            self,
+            Error::NoPrimaryKey
+                | Error::PrimaryKeyInvalidType { .. }
+                | Error::PrimaryKeyInvalidName { .. }
+                | Error::PrimaryKeyNotFound { .. }
+                | Error::FailedToRetrievePrimaryKey { .. }
+                | Error::DeleteKeyMissing { .. }
+        )
+    }
+
     /// Whether the operator caused the failure and can fix it from their own configuration.
     ///
     /// The persisted-index mismatches qualify: the index on disk and the spicepod disagree,
@@ -344,8 +382,7 @@ impl FullTextSearchFieldIndex {
         let default_field = self
             .index_schema
             .find_field(self.field.as_str())
-            .map(|(f, _)| vec![f])
-            .unwrap_or_default();
+            .map_or_default(|(f, _)| vec![f]);
         QueryParser::new(
             self.index_schema.clone(),
             default_field,
@@ -502,14 +539,484 @@ fn top_docs_limit(requested: usize, num_docs: u64) -> usize {
 /// field-scoped queries (title:foo) and boosts (term^2) are honored. Fall back to a bag-of-words
 /// OR clause for inputs the parser rejects (e.g. unbalanced quotes, lone special characters in
 /// conversational queries).
+///
+/// The parsed query is rewritten so `AND NOT` and a leading `NOT` match documents; see
+/// [`negative_query`].
 fn parse_user_query(parser: &QueryParser, literal: &str) -> Result<Box<dyn Query>> {
     match parser.parse_query(literal) {
-        Ok(parsed) => Ok(parsed),
+        Ok(parsed) => Ok(negative_query::rewrite_negative_clauses(parsed)),
+        // Tantivy rejects a query of only excluding terms (`NOT x`, `-x`). Its
+        // lenient parser already inserts `AllQuery`; the rewrite below turns that
+        // into `Must(AllQuery)` plus the `MustNot` clauses (every document except
+        // `x`). Other parse failures still fall back to a bag-of-words OR.
+        Err(QueryParserError::AllButQueryForbidden) => {
+            let (parsed, _) = parser.parse_query_lenient(literal);
+            Ok(negative_query::rewrite_negative_clauses(parsed))
+        }
         Err(_) => parser
             .build_query_from_user_input_ast(parse_query_literal(literal))
+            .map(negative_query::rewrite_negative_clauses)
             .context(InvalidTextSearchQuerySnafu {
                 query: literal.to_string(),
             }),
+    }
+}
+
+/// Parse a `text_match` query.
+///
+/// Unlike [`parse_user_query`], a query the parser rejects is an error: `text_match` is a
+/// boolean predicate, and a bag-of-words fallback would silently match a different set of rows.
+/// A query of only excluding terms (`-x`, `NOT x`) and `AND NOT` are handled as in
+/// [`parse_user_query`].
+fn parse_match_query(parser: &QueryParser, literal: &str) -> Result<Box<dyn Query>> {
+    match parser.parse_query(literal) {
+        Ok(parsed) => Ok(negative_query::rewrite_negative_clauses(parsed)),
+        Err(QueryParserError::AllButQueryForbidden) => {
+            let (parsed, _) = parser.parse_query_lenient(literal);
+            Ok(negative_query::rewrite_negative_clauses(parsed))
+        }
+        Err(source) => Err(Error::InvalidTextSearchQueryError {
+            source,
+            query: literal.to_string(),
+        }),
+    }
+}
+
+/// Parse a `text_match` query against `schema`. The index path and the in-memory fallback
+/// ([`text_match::InMemoryTextMatcher`]) both call this, so they accept the same syntax.
+pub(crate) fn parse_text_match(
+    schema: &tantivy::schema::Schema,
+    default_field: Option<tantivy::schema::Field>,
+    tokenizers: &TokenizerManager,
+    literal: &str,
+) -> Result<Box<dyn Query>> {
+    let mut parser = QueryParser::new(
+        schema.clone(),
+        default_field.into_iter().collect(),
+        tokenizers.clone(),
+    );
+    parser.allow_regexes();
+    parse_match_query(&parser, literal)
+}
+
+/// Unscored, unlimited matching for the `text_match` SQL predicate.
+impl FullTextSearchFieldIndex {
+    /// Arrow schema of the primary-key columns, in primary-key order. Each column uses the
+    /// source table's type when a type hint is known.
+    #[must_use]
+    pub fn primary_key_schema(&self) -> SchemaRef {
+        let fields = self
+            .primary_key
+            .iter()
+            .filter_map(|pk| {
+                let (data_type, nullable) = if let Some(hint) = self.get_type_hint(pk) {
+                    (hint.data_type().clone(), hint.is_nullable())
+                } else {
+                    let field = self.index_schema.get_field(pk).ok()?;
+                    let field_type = self.index_schema.get_field_entry(field).field_type();
+                    (tantivy_to_arrow_type(field_type)?, false)
+                };
+                Some(Field::new(pk.as_str(), data_type, nullable))
+            })
+            .collect::<Vec<_>>();
+        Arc::new(Schema::new(fields))
+    }
+
+    /// Parse `literal` as a `text_match` query on this index. Regex queries
+    /// (`field:/pattern/`) are allowed. See [`parse_match_query`].
+    pub fn parse_text_match_query(&self, literal: &str) -> Result<Box<dyn Query>> {
+        let default_field = self
+            .index_schema
+            .find_field(self.field.as_str())
+            .map(|(f, _)| f);
+        parse_text_match(&self.index_schema, default_field, &self.tokenizers, literal)
+    }
+
+    /// Stream the primary key of every document that matches `query`, without scoring and
+    /// without a limit. Batches hold at most [`TEXT_MATCH_BATCH_SIZE`] rows.
+    #[must_use]
+    pub fn text_match(&self, query: String) -> SendableRecordBatchStream {
+        self.text_match_with_metrics(query, TextMatchMetrics::default())
+    }
+
+    /// [`Self::text_match`], recording its work in `metrics`.
+    #[must_use]
+    pub fn text_match_with_metrics(
+        &self,
+        query: String,
+        metrics: TextMatchMetrics,
+    ) -> SendableRecordBatchStream {
+        let schema = self.primary_key_schema();
+        let strm = make_match_stream(self.clone(), query, Arc::clone(&schema), metrics);
+        Box::pin(RecordBatchStreamAdapter::new(schema, strm))
+    }
+
+    /// The address of every live document that matches `literal`, in document order.
+    fn match_doc_addresses(&self, searcher: &Searcher, literal: &str) -> Result<Vec<DocAddress>> {
+        let query = self.parse_text_match_query(literal)?;
+        searcher
+            .search(&*query, &DocAddressCollector)
+            .context(TextSearchSnafu)
+    }
+
+    /// Read the stored primary-key values of `hits` into a batch with `schema`
+    /// (see [`Self::primary_key_schema`]). `searcher` must be the one that produced `hits`.
+    fn primary_key_batch(
+        &self,
+        searcher: &Searcher,
+        hits: &[DocAddress],
+        schema: &SchemaRef,
+    ) -> std::result::Result<RecordBatch, DataFusionError> {
+        if let Some(batch) = self.fast_primary_key_batch(searcher, hits, schema)? {
+            return Ok(batch);
+        }
+        self.stored_primary_key_batch(searcher, hits, schema)
+    }
+
+    /// [`Self::primary_key_batch`] from fast fields: a columnar read per segment, with no
+    /// stored document to decode. `None` when a primary-key field is not a numeric fast field,
+    /// for example in an index built before primary keys were fast fields.
+    fn fast_primary_key_batch(
+        &self,
+        searcher: &Searcher,
+        hits: &[DocAddress],
+        schema: &SchemaRef,
+    ) -> std::result::Result<Option<RecordBatch>, DataFusionError> {
+        let mut arrays = Vec::with_capacity(self.primary_key.len());
+        for (pk, target) in self.primary_key.iter().zip(schema.fields()) {
+            let Ok(field) = self.index_schema.get_field(pk) else {
+                return Ok(None);
+            };
+            let entry = self.index_schema.get_field_entry(field);
+            if !entry.is_fast() {
+                return Ok(None);
+            }
+            let array: ArrayRef = match entry.field_type() {
+                FieldType::I64(_) => Arc::new(Int64Array::from(read_fast_column(
+                    searcher,
+                    hits,
+                    pk,
+                    FastFieldReaders::i64,
+                )?)),
+                FieldType::U64(_) => Arc::new(UInt64Array::from(read_fast_column(
+                    searcher,
+                    hits,
+                    pk,
+                    FastFieldReaders::u64,
+                )?)),
+                FieldType::F64(_) => Arc::new(Float64Array::from(read_fast_column(
+                    searcher,
+                    hits,
+                    pk,
+                    FastFieldReaders::f64,
+                )?)),
+                FieldType::Bool(_) => Arc::new(BooleanArray::from(read_fast_column(
+                    searcher,
+                    hits,
+                    pk,
+                    FastFieldReaders::bool,
+                )?)),
+                // Text and bytes keys are not fast fields; use stored values.
+                _ => return Ok(None),
+            };
+            let array = if array.data_type() == target.data_type() {
+                array
+            } else {
+                arrow::compute::cast(&array, target.data_type())?
+            };
+            arrays.push(array);
+        }
+        RecordBatch::try_new(Arc::clone(schema), arrays)
+            .map(Some)
+            .map_err(DataFusionError::from)
+    }
+
+    /// [`Self::primary_key_batch`] from stored documents.
+    fn stored_primary_key_batch(
+        &self,
+        searcher: &Searcher,
+        hits: &[DocAddress],
+        schema: &SchemaRef,
+    ) -> std::result::Result<RecordBatch, DataFusionError> {
+        let pk_fields = self
+            .primary_key
+            .iter()
+            .map(|pk| {
+                self.index_schema
+                    .get_field(pk)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut columns: Vec<Vec<Option<OwnedValue>>> = (0..pk_fields.len())
+            .map(|_| Vec::with_capacity(hits.len()))
+            .collect();
+        for &addr in hits {
+            let mut doc: HashMap<tantivy::schema::Field, OwnedValue> = searcher
+                .doc(addr)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            for (column, field) in columns.iter_mut().zip(&pk_fields) {
+                column.push(doc.remove(field));
+            }
+        }
+
+        let arrays = columns
+            .into_iter()
+            .zip(&pk_fields)
+            .zip(schema.fields())
+            .map(|((values, field), target)| {
+                let field_type = self.index_schema.get_field_entry(*field).field_type();
+                let array = owned_values_to_array(values, field_type)?;
+                if array.data_type() == target.data_type() {
+                    Ok(array)
+                } else {
+                    arrow::compute::cast(&array, target.data_type()).map_err(DataFusionError::from)
+                }
+            })
+            .collect::<std::result::Result<Vec<_>, DataFusionError>>()?;
+
+        RecordBatch::try_new(Arc::clone(schema), arrays).map_err(DataFusionError::from)
+    }
+}
+
+/// The first value of fast field `name` for each of `hits`, in order. `hits` must be sorted, as
+/// [`DocAddressCollector`] returns them, so each segment's documents are one contiguous run.
+fn read_fast_column<T>(
+    searcher: &Searcher,
+    hits: &[DocAddress],
+    name: &str,
+    open: impl Fn(&FastFieldReaders, &str) -> tantivy::Result<Column<T>>,
+) -> std::result::Result<Vec<Option<T>>, DataFusionError>
+where
+    T: PartialOrd + Copy + std::fmt::Debug + Send + Sync + 'static,
+{
+    let mut values = vec![None; hits.len()];
+    let mut doc_ids = Vec::new();
+    let mut start = 0;
+    for run in hits.chunk_by(|a, b| a.segment_ord == b.segment_ord) {
+        let segment = searcher.segment_reader(run[0].segment_ord);
+        let column = open(segment.fast_fields(), name)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        doc_ids.clear();
+        doc_ids.extend(run.iter().map(|addr| addr.doc_id));
+        column.first_vals(&doc_ids, &mut values[start..start + run.len()]);
+        start += run.len();
+    }
+    Ok(values)
+}
+
+/// Convert stored values of one tantivy field into an Arrow array of that field's type.
+/// A missing value becomes null.
+fn owned_values_to_array(
+    values: Vec<Option<OwnedValue>>,
+    field_type: &FieldType,
+) -> std::result::Result<ArrayRef, DataFusionError> {
+    let array: ArrayRef = match field_type {
+        FieldType::I64(_) => Arc::new(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Some(OwnedValue::I64(x)) => Some(x),
+                    _ => None,
+                })
+                .collect::<Int64Array>(),
+        ),
+        FieldType::U64(_) => Arc::new(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Some(OwnedValue::U64(x)) => Some(x),
+                    _ => None,
+                })
+                .collect::<UInt64Array>(),
+        ),
+        FieldType::F64(_) => Arc::new(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Some(OwnedValue::F64(x)) => Some(x),
+                    _ => None,
+                })
+                .collect::<Float64Array>(),
+        ),
+        FieldType::Bool(_) => Arc::new(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Some(OwnedValue::Bool(x)) => Some(x),
+                    _ => None,
+                })
+                .collect::<BooleanArray>(),
+        ),
+        FieldType::Str(_) => Arc::new(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Some(OwnedValue::Str(x)) => Some(x),
+                    _ => None,
+                })
+                .collect::<StringArray>(),
+        ),
+        FieldType::Bytes(_) => Arc::new(
+            values
+                .into_iter()
+                .map(|v| match v {
+                    Some(OwnedValue::Bytes(x)) => Some(x),
+                    _ => None,
+                })
+                .collect::<BinaryArray>(),
+        ),
+        other => {
+            return Err(DataFusionError::NotImplemented(format!(
+                "text_match cannot read a primary key column of type {other:?}"
+            )));
+        }
+    };
+    Ok(array)
+}
+
+/// A tantivy [`Collector`] that keeps the address of every matching document and computes no
+/// scores, so tantivy can iterate the matching documents in blocks.
+pub(crate) struct DocAddressCollector;
+
+impl Collector for DocAddressCollector {
+    type Fruit = Vec<DocAddress>;
+    type Child = SegmentDocAddressCollector;
+
+    fn for_segment(
+        &self,
+        segment_ord: SegmentOrdinal,
+        _segment: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        Ok(SegmentDocAddressCollector {
+            segment_ord,
+            docs: Vec::new(),
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        false
+    }
+
+    fn merge_fruits(&self, segment_fruits: Vec<Vec<DocAddress>>) -> tantivy::Result<Self::Fruit> {
+        let mut docs: Vec<DocAddress> = segment_fruits.into_iter().flatten().collect();
+        // Document order keeps stored-field reads sequential within each segment's doc store.
+        docs.sort_unstable();
+        Ok(docs)
+    }
+}
+
+pub(crate) struct SegmentDocAddressCollector {
+    segment_ord: SegmentOrdinal,
+    docs: Vec<DocAddress>,
+}
+
+impl SegmentCollector for SegmentDocAddressCollector {
+    type Fruit = Vec<DocAddress>;
+
+    fn collect(&mut self, doc: DocId, _score: Score) {
+        self.docs.push(DocAddress::new(self.segment_ord, doc));
+    }
+
+    fn collect_block(&mut self, docs: &[DocId]) {
+        let segment_ord = self.segment_ord;
+        self.docs
+            .extend(docs.iter().map(|&doc| DocAddress::new(segment_ord, doc)));
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        self.docs
+    }
+}
+
+/// Work recorded by [`FullTextSearchFieldIndex::text_match_with_metrics`]. Times are measured
+/// inside the blocking tasks that do the work, so time spent on `spawn_blocking` threads counts.
+#[derive(Debug, Clone, Default)]
+pub struct TextMatchMetrics {
+    /// Running the query with the unscored collector, including sorting the hits.
+    pub match_time: Time,
+    /// Reading the hits' stored primary keys and building the Arrow arrays.
+    pub read_ids_time: Time,
+    /// Documents that matched.
+    pub matches: Count,
+    /// The sum of `match_time` and `read_ids_time`.
+    pub elapsed_compute: Time,
+}
+
+impl TextMatchMetrics {
+    fn record_match(&self, elapsed: std::time::Duration, matches: usize) {
+        self.match_time.add_duration(elapsed);
+        self.elapsed_compute.add_duration(elapsed);
+        self.matches.add(matches);
+    }
+
+    fn record_read_ids(&self, elapsed: std::time::Duration) {
+        self.read_ids_time.add_duration(elapsed);
+        self.elapsed_compute.add_duration(elapsed);
+    }
+}
+
+/// Stream for [`FullTextSearchFieldIndex::text_match`]. Matching collects only document
+/// addresses; stored primary keys are then read [`TEXT_MATCH_BATCH_SIZE`] documents at a time,
+/// so memory for stored values stays bounded by the batch size.
+fn make_match_stream(
+    fts: FullTextSearchFieldIndex,
+    query: String,
+    schema: SchemaRef,
+    metrics: TextMatchMetrics,
+) -> impl Stream<Item = std::result::Result<RecordBatch, DataFusionError>> {
+    stream! {
+        // Take the searcher when the query runs, so a cached plan sees the latest commit.
+        let searcher = fts.reader.searcher();
+        let fts = Arc::new(fts);
+
+        let blocking_fts = Arc::clone(&fts);
+        let blocking_searcher = searcher.clone();
+        let blocking_metrics = metrics.clone();
+        let hits = match tokio::task::spawn_blocking(move || {
+            let start = std::time::Instant::now();
+            let hits = blocking_fts.match_doc_addresses(&blocking_searcher, query.as_str());
+            blocking_metrics.record_match(start.elapsed(), hits.as_ref().map_or(0, Vec::len));
+            hits
+        }).await {
+            Ok(Ok(hits)) => hits,
+            Ok(Err(e)) => {
+                yield Err(DataFusionError::Execution(e.to_string()));
+                return;
+            }
+            Err(e) => {
+                yield Err(DataFusionError::Internal(format!(
+                    "text_match task failed: {e}"
+                )));
+                return;
+            }
+        };
+
+        for chunk in hits.chunks(TEXT_MATCH_BATCH_SIZE) {
+            let blocking_fts = Arc::clone(&fts);
+            let blocking_searcher = searcher.clone();
+            let batch_schema = Arc::clone(&schema);
+            let chunk = chunk.to_vec();
+            let blocking_metrics = metrics.clone();
+            match tokio::task::spawn_blocking(move || {
+                let start = std::time::Instant::now();
+                let batch = blocking_fts.primary_key_batch(&blocking_searcher, &chunk, &batch_schema);
+                blocking_metrics.record_read_ids(start.elapsed());
+                batch
+            }).await {
+                Ok(Ok(batch)) => yield Ok(batch),
+                Ok(Err(e)) => {
+                    yield Err(e);
+                    return;
+                }
+                Err(e) => {
+                    yield Err(DataFusionError::Internal(format!(
+                        "text_match task failed: {e}"
+                    )));
+                    return;
+                }
+            }
+        }
     }
 }
 

@@ -173,15 +173,964 @@ async fn pk_less_subset_rewrite_carries_an_append_that_raced_it() {
     );
 }
 
-/// A table with no primary key compacts by the subset rewrite while it holds no
-/// position deletes: the pass re-encodes only the picked small files, carries the rest
-/// as they are, and keeps every row. Once the table holds a position delete — file
-/// scoped, so a subset rewrite of the file it targets would lose it — its small files
-/// go back to the full rewrite, which keeps the deleted rows deleted. Regression guard for
-/// the PK-less small-file compaction that re-encoded every row of the table, under the
+/// Runs `change` during the next subset rewrite's encode, after it wrote its files
+/// and before it holds writers off.
+fn during_the_next_encode<F>(provider: &CayenneTableProvider, change: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || Box::pin(change)));
+}
+
+/// Runs a subset rewrite of `candidate` over `listed`, as a pass does.
+async fn rewrite_subset(
+    provider: &CayenneTableProvider,
+    candidate: &CompactionCandidate<&str>,
+    listed: &Listed,
+) -> bool {
+    provider
+        .rewrite_current_snapshot_small_file_subset(
+            candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        )
+        .await
+        .expect("the subset rewrite runs")
+}
+
+/// Sets `value` to `updated` on the rows whose id is in `first..end`: on a table
+/// with no primary key, a position delete of each row and an append of its update.
+async fn update_ids(provider: &CayenneTableProvider, ctx: &SessionContext, first: i64, end: i64) {
+    use datafusion_expr::{col, lit};
+    let plan = provider
+        .update(
+            &ctx.state(),
+            vec![("value".to_string(), lit("updated"))],
+            vec![col("id").gt_eq(lit(first)).and(col("id").lt(lit(end)))],
+        )
+        .await
+        .expect("update plan");
+    datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("update executed");
+}
+
+/// The ids of the rows whose value is `updated`.
+async fn updated_ids(provider: &CayenneTableProvider) -> Vec<i64> {
+    use arrow::array::AsArray;
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(provider.clone_for_write()))
+        .expect("register the table");
+    let batches = ctx
+        .sql("SELECT id FROM t WHERE value = 'updated' ORDER BY id")
+        .await
+        .expect("plan the query")
+        .collect()
+        .await
+        .expect("run the query");
+    batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
+async fn reopen(provider: &CayenneTableProvider, name: &str) -> CayenneTableProvider {
+    let ctx = SessionContext::new();
+    CayenneTableProviderBuilder::new(Arc::clone(provider.catalog()), ctx.runtime_env())
+        .open(name)
+        .await
+        .expect("reopen the table from its catalog")
+}
+
+/// `files` in the order they were written: each append's files are named from a
+/// `UUIDv7`, which sorts by time.
+fn oldest_first(files: &[(String, u64)]) -> Vec<(String, u64)> {
+    let mut sorted = files.to_vec();
+    sorted.sort_by(|(left, _), (right, _)| file_name_of(left).cmp(file_name_of(right)));
+    sorted
+}
+
+fn position_vectors(provider: &CayenneTableProvider) -> usize {
+    provider
+        .pk_deletion_strategy()
+        .position_cache()
+        .load()
+        .len()
+}
+
+/// A delete that lands during a PK-less table's subset rewrite on a file the pass
+/// does not merge stays with that file: the pass commits, carrying the file and its
+/// position delete into the new snapshot, linked into its folder here, and the
+/// deleted rows stay hidden, now and after a reopen.
+#[tokio::test]
+async fn pk_less_subset_rewrite_commits_past_a_delete_of_a_file_it_did_not_pick() {
+    const NAME: &str = "pk_less_subset_other_file_delete";
+    let (provider, _temp_dir, ctx) = four_files(NAME).await;
+    let listed = list_current(&provider).await;
+    let oldest = oldest_first(&listed.files);
+    // The two oldest files, ids 0 to 99.
+    let candidate = subset_candidate_of_first_two(&oldest);
+    let racer = provider.clone_for_write();
+    during_the_next_encode(&provider, async move {
+        delete_ids(&racer, &ctx, 160, 170).await;
+    });
+
+    assert!(
+        rewrite_subset(&provider, &candidate, &listed).await,
+        "the pass commits: the delete names a file it carries"
+    );
+    assert!(
+        provider.test_pre_rewrite_commit_hook.lock().is_none(),
+        "the delete ran inside the pass"
+    );
+    assert_ne!(provider.get_current_snapshot_id(), listed.snapshot_id);
+    let rows = live_ids(&[0..160, 170..200]);
+    assert_eq!(
+        (
+            scan_sorted_ids(&provider).await,
+            position_vectors(&provider)
+        ),
+        (rows.clone(), 1),
+        "the delete stays with the file it named"
+    );
+    let reopened = reopen(&provider, NAME).await;
+    assert_eq!(
+        (
+            scan_sorted_ids(&reopened).await,
+            position_vectors(&reopened)
+        ),
+        (rows, 1),
+        "and so does its catalog row, after a restart"
+    );
+}
+
+/// An update is a position delete and an append on a PK-less table. One that lands
+/// during the subset rewrite on a file the pass carries lets it commit; one on a file
+/// it merges aborts it, with nothing that closes the subset rewrite, and the next
+/// pass commits. Every update stays, now and after a reopen.
+#[tokio::test]
+async fn pk_less_subset_rewrite_commits_past_an_update_of_another_file_and_retries_one_of_its_own()
+{
+    const NAME: &str = "pk_less_subset_update";
+    let (provider, _temp_dir, ctx) = four_files(NAME).await;
+    let listed = list_current(&provider).await;
+    let oldest = oldest_first(&listed.files);
+    // The two oldest files, ids 0 to 99.
+    let candidate = subset_candidate_of_first_two(&oldest);
+    let (racer, racer_ctx) = (provider.clone_for_write(), ctx.clone());
+    during_the_next_encode(&provider, async move {
+        update_ids(&racer, &racer_ctx, 160, 165).await;
+    });
+    assert!(
+        rewrite_subset(&provider, &candidate, &listed).await,
+        "an update of a file the pass carries lets it commit"
+    );
+    assert_eq!(
+        updated_ids(&provider).await,
+        (160..165).collect::<Vec<i64>>()
+    );
+
+    // Every file, the one the first pass wrote with ids 0 to 99 among them.
+    let listed = list_current(&provider).await;
+    let candidate = whole_set(&listed.files);
+    assert!(provider.can_subset_rewrite_current_small_files(&candidate, &listed.files));
+    let (racer, racer_ctx) = (provider.clone_for_write(), ctx.clone());
+    during_the_next_encode(&provider, async move {
+        update_ids(&racer, &racer_ctx, 0, 5).await;
+    });
+    assert!(
+        !rewrite_subset(&provider, &candidate, &listed).await,
+        "an update of a file the pass merges aborts it"
+    );
+    let listed = list_current(&provider).await;
+    let candidate = whole_set(&listed.files);
+    assert!(
+        provider.can_subset_rewrite_current_small_files(&candidate, &listed.files),
+        "nothing closes the subset rewrite after a pass lost to a delete"
+    );
+    assert!(
+        rewrite_subset(&provider, &candidate, &listed).await,
+        "the next pass commits"
+    );
+
+    let updated = live_ids(&[0..5, 160..165]);
+    let ids: Vec<i64> = (0..200).collect();
+    assert_eq!(
+        (
+            scan_sorted_ids(&provider).await,
+            updated_ids(&provider).await
+        ),
+        (ids.clone(), updated.clone())
+    );
+    let reopened = reopen(&provider, NAME).await;
+    assert_eq!(
+        (
+            scan_sorted_ids(&reopened).await,
+            updated_ids(&reopened).await
+        ),
+        (ids, updated),
+        "a restart reads the same rows and updates"
+    );
+}
+
+/// A delete row of a file the snapshot does not hold, such as a cold-tier file, is
+/// neither merged nor carried: the subset commit leaves it as it is, and pass after
+/// pass commits.
+#[tokio::test]
+async fn pk_less_subset_rewrite_keeps_a_delete_of_a_file_the_snapshot_lacks() {
+    const NAME: &str = "pk_less_subset_foreign_delete";
+    let schema = id_value_schema();
+    let (provider, _temp_dir, _ctx) = four_files_and_a_delete(NAME).await;
+    let table_id = provider.table_metadata.table_id.clone();
+    let recorded = provider
+        .catalog
+        .get_table_delete_files(&table_id)
+        .await
+        .expect("delete files listed");
+    let [delete] = recorded.as_slice() else {
+        panic!("fixture: one delete recorded: {recorded:?}");
+    };
+    let deleted_file = file_name_of(
+        delete
+            .source_data_file_path
+            .as_deref()
+            .expect("fixture: a position delete names its file"),
+    )
+    .to_string();
+    assert!(
+        !delete.path_is_relative,
+        "fixture: the vector file's path is absolute: {delete:?}"
+    );
+    let copy = format!("{}.foreign.arrow", delete.path);
+    std::fs::copy(&delete.path, &copy).expect("copy the vector file");
+    provider
+        .catalog
+        .add_delete_file(crate::metadata::DeleteFile {
+            delete_file_id: uuid::Uuid::now_v7().to_string(),
+            source_data_file_path: Some("not-a-current-file.vortex".to_string()),
+            path: copy,
+            ..delete.clone()
+        })
+        .await
+        .expect("record a delete of a file the snapshot lacks");
+    let foreign_kept = || async {
+        provider
+            .catalog
+            .get_table_delete_files(&table_id)
+            .await
+            .expect("delete files listed")
+            .iter()
+            .any(|row| row.source_data_file_path.as_deref() == Some("not-a-current-file.vortex"))
+    };
+
+    let mut next_id = 200;
+    for pass in 0..2 {
+        if pass > 0 {
+            for _ in 0..2 {
+                insert_batch(&provider, id_value_rows(&schema, next_id, 50)).await;
+                next_id += 50;
+            }
+        }
+        let listed = list_current(&provider).await;
+        let others: Vec<(String, u64)> = listed
+            .files
+            .iter()
+            .filter(|(path, _)| file_name_of(path) != deleted_file)
+            .cloned()
+            .collect();
+        let candidate = whole_set(&others);
+        assert!(provider.can_subset_rewrite_current_small_files(&candidate, &listed.files));
+        assert!(
+            rewrite_subset(&provider, &candidate, &listed).await,
+            "pass {pass} commits, carrying the file its delete names"
+        );
+        assert!(foreign_kept().await, "pass {pass} keeps the other row");
+    }
+    let rows: Vec<i64> = (10..next_id).collect();
+    assert_eq!(scan_sorted_ids(&provider).await, rows);
+    assert_eq!(ids_after_reopen(&provider, NAME).await, rows);
+}
+
+/// Five files of 50 rows each, one per append, with no write starting a pass, and a
+/// delete of rows in each of the first two.
+async fn five_files_two_deleted_from(
+    name: &str,
+    config: VortexConfig,
+) -> (CayenneTableProvider, tempfile::TempDir) {
+    let schema = id_value_schema();
+    let ctx = SessionContext::new();
+    let (provider, temp_dir) = create_cayenne_table_with_config(
+        name,
+        Arc::clone(&schema),
+        config,
+        Vec::new(),
+        ctx.runtime_env(),
+    )
+    .await;
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+    for i in 0..5 {
+        insert_batch(&provider, id_value_rows(&schema, i * 50, 50)).await;
+    }
+    delete_ids(&provider, &ctx, 0, 5).await;
+    delete_ids(&provider, &ctx, 50, 55).await;
+    wait_out_maintenance(&provider).await;
+    (provider, temp_dir)
+}
+
+/// Waits out the writes' maintenance: it rebuilds manifests under the compaction lock,
+/// and a rebuild that found the lock held retries later. Either would turn away a pass
+/// the test runs.
+async fn wait_out_maintenance(provider: &CayenneTableProvider) {
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("the writes' maintenance runs");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while provider
+        .manifest_rebuild_retry_scheduled
+        .load(Ordering::Acquire)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the manifest rebuild retry ends"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn run_small_file_pass(provider: &CayenneTableProvider) -> bool {
+    provider
+        .compact_current_snapshot_small_files()
+        .await
+        .expect("the pass runs")
+}
+
+/// Retention changes the same file during two consecutive encodes. The second pass
+/// must still be able to merge the other four files and carry the new deletes.
+#[tokio::test]
+async fn repeated_deletes_on_one_file_leave_the_other_files_free_to_merge() {
+    const NAME: &str = "repeated_deletes_during_subset_encode";
+    let (provider, _temp_dir) = five_files_two_deleted_from(NAME, four_file_count_trigger()).await;
+    for first in [5, 10] {
+        let racer = provider.clone_for_write();
+        during_the_next_encode(&provider, async move {
+            delete_ids(&racer, &SessionContext::new(), first, first + 5).await;
+        });
+        let merged = run_small_file_pass(&provider).await;
+        assert!(provider.test_pre_rewrite_commit_hook.lock().is_none());
+        assert_eq!(merged, first == 10, "only the first pass loses to a delete");
+        wait_out_maintenance(&provider).await;
+    }
+    assert!(list_current(&provider).await.files.len() < 5);
+    assert_eq!(
+        position_vectors(&provider),
+        1,
+        "only the raced file remains"
+    );
+    let expected = live_ids(&[15..50, 55..250]);
+    assert_eq!(scan_sorted_ids(&provider).await, expected);
+    assert_eq!(ids_after_reopen(&provider, NAME).await, expected);
+}
+
+/// Three untouched files fall short of the four-file trigger. A collision must
+/// not defer the next pass on a table with no periodic compactor.
+#[tokio::test]
+async fn a_pick_that_needs_the_files_with_racing_deletes_still_merges_them() {
+    const NAME: &str = "retry_needs_deleted_files";
+    let (provider, _temp_dir) = five_files_two_deleted_from(NAME, four_file_count_trigger()).await;
+    let racer = provider.clone_for_write();
+    during_the_next_encode(&provider, async move {
+        let ctx = SessionContext::new();
+        delete_ids(&racer, &ctx, 5, 10).await;
+        delete_ids(&racer, &ctx, 55, 60).await;
+    });
+    assert!(!run_small_file_pass(&provider).await);
+    assert!(provider.test_pre_rewrite_commit_hook.lock().is_none());
+    wait_out_maintenance(&provider).await;
+    assert!(run_small_file_pass(&provider.clone_for_write()).await);
+    assert_eq!(position_vectors(&provider), 0);
+    let expected = live_ids(&[10..50, 60..250]);
+    assert_eq!(scan_sorted_ids(&provider).await, expected);
+    assert_eq!(ids_after_reopen(&provider, NAME).await, expected);
+}
+
+#[tokio::test]
+async fn a_table_without_a_periodic_compactor_retires_position_deletes_on_the_first_pass() {
+    const NAME: &str = "no_periodic_compactor_retires_deletes";
+    let (provider, _temp_dir) = five_files_two_deleted_from(NAME, four_file_count_trigger()).await;
+    assert!(!provider.has_background_compactor());
+    assert!(
+        run_small_file_pass(&provider).await,
+        "the first pass merges"
+    );
+    assert!(list_current(&provider).await.files.len() < 5);
+    assert_eq!(position_vectors(&provider), 0, "every delete retired");
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        live_ids(&[5..50, 55..250])
+    );
+}
+
+/// Four files of 50 rows each (ids 0 to 199, one file per append), and a delete of
+/// ids below 10, in the first file.
+async fn four_files_and_a_delete(
+    name: &str,
+) -> (CayenneTableProvider, tempfile::TempDir, SessionContext) {
+    let (provider, temp_dir, ctx) = four_files(name).await;
+    delete_ids(&provider, &ctx, 0, 10).await;
+    (provider, temp_dir, ctx)
+}
+
+/// Four files of 50 rows each: ids 0 to 199, one file per append.
+async fn four_files(name: &str) -> (CayenneTableProvider, tempfile::TempDir, SessionContext) {
+    let schema = id_value_schema();
+    let ctx = SessionContext::new();
+    let (provider, temp_dir) = create_cayenne_table_with_config(
+        name,
+        Arc::clone(&schema),
+        one_file_per_append(),
+        Vec::new(),
+        ctx.runtime_env(),
+    )
+    .await;
+    for i in 0..4 {
+        insert_batch(&provider, id_value_rows(&schema, i * 50, 50)).await;
+    }
+    (provider, temp_dir, ctx)
+}
+
+/// Delete the rows whose id is in `first..end`.
+async fn delete_ids(provider: &CayenneTableProvider, ctx: &SessionContext, first: i64, end: i64) {
+    use datafusion_expr::{col, lit};
+    let plan = provider
+        .delete_from(
+            &ctx.state(),
+            vec![col("id").gt_eq(lit(first)).and(col("id").lt(lit(end)))],
+        )
+        .await
+        .expect("filtered delete plan");
+    datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("filtered delete executed");
+}
+
+fn live_ids(ranges: &[std::ops::Range<i64>]) -> Vec<i64> {
+    ranges.iter().cloned().flatten().collect()
+}
+
+/// A PK-less table's subset rewrite keeps the delete-file rows of the files it
+/// carries, which the vectors in memory must hold: a row they lack is a delete scans
+/// miss. Here a delete committed but its vector never reached memory, so the pick
+/// leaves out the file it names.
+/// The pass aborts, reloads the table's deletes, which hides the deleted rows, and
+/// fails with the divergence, so the post-write warning reports it; the next pick
+/// takes in the file and retires the delete.
+#[tokio::test]
+async fn pk_less_subset_rewrite_reloads_a_delete_of_a_file_it_did_not_pick() {
+    const NAME: &str = "pk_less_subset_unread_delete";
+    let (provider, _temp_dir, ctx) = four_files_and_a_delete(NAME).await;
+    let cache = provider.pk_deletion_strategy().position_cache();
+    let before = cache.load_full();
+    delete_ids(&provider, &ctx, 150, 155).await;
+    let unseen = cache
+        .load()
+        .keys()
+        .find(|location| !before.contains_key(*location))
+        .cloned()
+        .expect("fixture: the delete names a file no earlier delete did");
+    cache.store(before);
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (10..200).collect::<Vec<i64>>(),
+        "fixture: the delete's vector is not in memory"
+    );
+
+    let listed = list_current(&provider).await;
+    let others: Vec<(String, u64)> = listed
+        .files
+        .iter()
+        .filter(|(path, _)| file_name_of(path) != file_name_of(&unseen))
+        .cloned()
+        .collect();
+    let candidate = provider.with_position_deleted_files(whole_set(&others), &listed.files);
+    assert!(
+        !candidate
+            .paths
+            .iter()
+            .any(|path| file_name_of(path) == file_name_of(&unseen)),
+        "fixture: the pick leaves out the file the unseen delete names"
+    );
+    let error = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        )
+        .await
+        .expect_err("the pass fails: the catalog holds a delete memory lacks");
+    assert!(
+        error.to_string().contains("differed from its catalog"),
+        "the pass reports the divergence it healed: {error}"
+    );
+    assert_eq!(provider.get_current_snapshot_id(), listed.snapshot_id);
+    let rows = live_ids(&[10..150, 155..200]);
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        rows,
+        "the reload hides the deleted rows"
+    );
+
+    let candidate = provider.with_position_deleted_files(whole_set(&others), &listed.files);
+    assert!(
+        candidate
+            .paths
+            .iter()
+            .any(|path| file_name_of(path) == file_name_of(&unseen)),
+        "the next pick takes in the file the delete names"
+    );
+    assert!(
+        provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("the subset rewrite runs"),
+        "the next pass commits"
+    );
+    assert!(
+        provider
+            .pk_deletion_strategy()
+            .position_cache()
+            .load()
+            .is_empty(),
+        "it retires both deletes"
+    );
+    assert_eq!(scan_sorted_ids(&provider).await, rows);
+    assert_eq!(ids_after_reopen(&provider, NAME).await, rows);
+}
+
+/// As in [`pk_less_subset_rewrite_reloads_a_delete_of_a_file_it_did_not_pick`], a
+/// delete committed but its vector never reached memory, and a pass finds the
+/// divergence; here the reload of the table's deletes fails. Memory still lacks the
+/// delete, and a later delete of the same file would write that file's vector from
+/// memory, replacing the committed one, so the deleted rows would return. The table
+/// refuses work until it is reloaded instead, and its catalog keeps every delete.
+#[tokio::test]
+async fn a_divergence_whose_reload_fails_leaves_the_table_refusing_work() {
+    const NAME: &str = "pk_less_subset_divergence_reload_fails";
+    let (provider, _temp_dir, ctx) = four_files_and_a_delete(NAME).await;
+    let cache = provider.pk_deletion_strategy().position_cache();
+    let before = cache.load_full();
+    delete_ids(&provider, &ctx, 150, 155).await;
+    let unseen = cache
+        .load()
+        .keys()
+        .find(|location| !before.contains_key(*location))
+        .cloned()
+        .expect("fixture: the delete names a file no earlier delete did");
+    cache.store(before);
+    let listed = list_current(&provider).await;
+    let others: Vec<(String, u64)> = listed
+        .files
+        .iter()
+        .filter(|(path, _)| file_name_of(path) != file_name_of(&unseen))
+        .cloned()
+        .collect();
+    let candidate = provider.with_position_deleted_files(whole_set(&others), &listed.files);
+    provider
+        .test_fail_deletion_cache_refresh
+        .store(true, Ordering::Release);
+    let error = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        )
+        .await
+        .expect_err("the pass fails: the reload fails");
+    provider
+        .test_fail_deletion_cache_refresh
+        .store(false, Ordering::Release);
+    assert_eq!(provider.get_current_snapshot_id(), listed.snapshot_id);
+
+    // A later delete of the same file is refused, or keeps the committed delete.
+    let later = match provider
+        .delete_from(
+            &ctx.state(),
+            vec![
+                datafusion_expr::col("id")
+                    .gt_eq(datafusion_expr::lit(155_i64))
+                    .and(datafusion_expr::col("id").lt(datafusion_expr::lit(160_i64))),
+            ],
+        )
+        .await
+    {
+        Ok(plan) => datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .map(|_| ()),
+        Err(error) => Err(error),
+    };
+    let reopened = ids_after_reopen(&provider, NAME).await;
+    assert!(
+        !reopened.iter().any(|id| (150..155).contains(id)),
+        "the catalog keeps the delete of ids 150 to 154 (the later delete: {later:?}): {reopened:?}"
+    );
+    assert!(
+        provider.refuses_work_until_reload(),
+        "the table refuses work until it is reloaded: {error}"
+    );
+}
+
+/// A table's first delete committed, but its vector never reached memory, which
+/// holds no delete. A subset rewrite of the file it names would replace that file
+/// with the deleted rows live and leave the row naming a file the snapshot lacks, so
+/// the pass aborts, reloads the table's deletes and fails with the divergence, and
+/// the next pass retires it.
+#[tokio::test]
+async fn pk_less_subset_rewrite_reloads_an_unseen_first_delete() {
+    const NAME: &str = "pk_less_subset_unseen_first_delete";
+    let (provider, _temp_dir, ctx) = four_files(NAME).await;
+    let cache = provider.pk_deletion_strategy().position_cache();
+    let before = cache.load_full();
+    assert!(before.is_empty(), "fixture: the table holds no delete");
+    delete_ids(&provider, &ctx, 150, 155).await;
+    cache.store(before);
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (0..200).collect::<Vec<i64>>(),
+        "fixture: the delete's vector is not in memory"
+    );
+
+    let listed = list_current(&provider).await;
+    let candidate = whole_set(&listed.files);
+    let error = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        )
+        .await
+        .expect_err("the pass fails: the catalog holds a delete memory lacks");
+    assert!(
+        error.to_string().contains("differed from its catalog"),
+        "the pass reports the divergence it healed: {error}"
+    );
+    assert_eq!(provider.get_current_snapshot_id(), listed.snapshot_id);
+    let rows = live_ids(&[0..150, 155..200]);
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        rows,
+        "the reload hides the deleted rows"
+    );
+
+    let candidate = whole_set(&listed.files);
+    assert!(
+        provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("the subset rewrite runs"),
+        "the next pass commits"
+    );
+    assert_eq!(scan_sorted_ids(&provider).await, rows);
+    assert_eq!(ids_after_reopen(&provider, NAME).await, rows);
+}
+
+/// Installs a hook that holds `write_lock` while the pass drains the writes in flight
+/// and queues on the lock, then registers another scope's change with its publish
+/// held (sealed when `sealed`) and releases the lock: the change is buffered after the
+/// pass's drain and before it takes the lock. The held publish lands in the returned
+/// slot, to release once the pass ends.
+fn buffer_a_change_while_the_pass_queues(
+    provider: &CayenneTableProvider,
+    sealed: bool,
+) -> Arc<ParkingMutex<Option<super::super::HeldPublish>>> {
+    const OTHER_SCOPE: u64 = u64::MAX - 1;
+    let slot: Arc<ParkingMutex<Option<super::super::HeldPublish>>> = Arc::default();
+    let out = Arc::clone(&slot);
+    let table = provider.clone_for_write();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let (locked, is_locked) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let write = table.write_lock_arc().lock_owned().await;
+                let _ = locked.send(());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let held =
+                    table.hold_unpublished(OTHER_SCOPE, super::super::UnpublishedKind::Publish);
+                if sealed {
+                    table.seal_unpublished(OTHER_SCOPE);
+                }
+                *out.lock() = Some(held);
+                drop(write);
+            });
+            is_locked.await.expect("the hook's task takes the lock");
+        })
+    }));
+    slot
+}
+
+/// A change another write buffers with its publish held, while the pass waits for
+/// `write_lock`, does not stop the pass: under steady grouped ingest such a change is
+/// nearly always pending, and it adds no delete row for the pass to retire.
+#[tokio::test]
+async fn pk_less_subset_rewrite_commits_past_a_change_buffered_while_it_queued() {
+    const NAME: &str = "pk_less_subset_buffered_change";
+    let (provider, _temp_dir, _ctx) = four_files_and_a_delete(NAME).await;
+    let held = buffer_a_change_while_the_pass_queues(&provider, true);
+    let listed = list_current(&provider).await;
+    let candidate = whole_set(&listed.files);
+    let committed = tokio::time::timeout(
+        Duration::from_secs(20),
+        provider.rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        ),
+    )
+    .await
+    .expect("the pass does not wait out the buffered change")
+    .expect("the subset rewrite runs");
+    assert!(held.lock().is_some(), "fixture: the change was buffered");
+    assert!(committed, "the pass commits while the change is held");
+    drop(held.lock().take());
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (10..200).collect::<Vec<i64>>()
+    );
+}
+
+/// A pass that meets a delete the in-memory vectors lack, while another write's
+/// change waits for its record to commit, does not reload the table's deletes: the
+/// catalog serves that change before it is durable.
+#[tokio::test]
+async fn pk_less_subset_rewrite_reloads_nothing_while_a_change_awaits_its_commit() {
+    const NAME: &str = "pk_less_subset_change_awaits_commit";
+    let (provider, _temp_dir, ctx) = four_files_and_a_delete(NAME).await;
+    let cache = provider.pk_deletion_strategy().position_cache();
+    let before = cache.load_full();
+    delete_ids(&provider, &ctx, 150, 155).await;
+    cache.store(Arc::clone(&before));
+    let held = buffer_a_change_while_the_pass_queues(&provider, false);
+
+    let listed = list_current(&provider).await;
+    let candidate = whole_set(&listed.files);
+    assert!(
+        !provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("the subset rewrite runs"),
+        "the pass aborts"
+    );
+    assert!(held.lock().is_some(), "fixture: the change was buffered");
+    assert!(
+        Arc::ptr_eq(&cache.load_full(), &before),
+        "the deletes in memory are unchanged"
+    );
+    drop(held.lock().take());
+}
+
+/// A pass that meets a delete the in-memory vectors lack, while another write's
+/// sealed change waits for its publish, which takes `visibility_lock` as a grouped
+/// write's does: the pass releases that lock while it waits, so the change publishes,
+/// and the pass reloads the table's deletes, well before the drain timeout, and fails
+/// with the divergence, which the sealed change did not account for.
+#[tokio::test]
+async fn pk_less_subset_rewrite_reloads_once_a_sealed_change_publishes() {
+    const NAME: &str = "pk_less_subset_sealed_change";
+    const OTHER_SCOPE: u64 = u64::MAX - 1;
+    let (provider, _temp_dir, ctx) = four_files_and_a_delete(NAME).await;
+    let cache = provider.pk_deletion_strategy().position_cache();
+    let before = cache.load_full();
+    delete_ids(&provider, &ctx, 150, 155).await;
+    cache.store(Arc::clone(&before));
+
+    let table = provider.clone_for_write();
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let (locked, is_locked) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let write = table.write_lock_arc().lock_owned().await;
+                let _ = locked.send(());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let held =
+                    table.hold_unpublished(OTHER_SCOPE, super::super::UnpublishedKind::Publish);
+                table.seal_unpublished(OTHER_SCOPE);
+                let visibility = table.visibility_lock_arc();
+                drop(write);
+                // The change publishes under `visibility_lock`, once the pass that
+                // took it lets it go.
+                while visibility.try_lock().is_ok() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let _publishing = visibility.lock().await;
+                held.release();
+            });
+            is_locked.await.expect("the hook's task takes the lock");
+        })
+    }));
+
+    let listed = list_current(&provider).await;
+    let candidate = whole_set(&listed.files);
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        provider.rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        ),
+    )
+    .await
+    .expect("the pass does not hold the lock the change publishes under")
+    .expect_err("the pass fails with the divergence it healed");
+    assert!(
+        error.to_string().contains("differed from its catalog"),
+        "the pass reports the divergence it healed: {error}"
+    );
+    assert!(
+        !Arc::ptr_eq(&cache.load_full(), &before),
+        "the pass reloads the table's deletes"
+    );
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        live_ids(&[10..150, 155..200]),
+        "the reload hides the deleted rows"
+    );
+}
+
+/// A pass that meets a delete the in-memory vectors lack, while an earlier write's
+/// outcome is unknown, neither commits nor reloads the table's deletes: until the
+/// table reloads, the catalog may hold a change no reader should see yet.
+#[tokio::test]
+async fn pk_less_subset_rewrite_reloads_nothing_while_an_outcome_is_unknown() {
+    const NAME: &str = "pk_less_subset_outcome_unknown";
+    let (provider, _temp_dir, ctx) = four_files_and_a_delete(NAME).await;
+    let cache = provider.pk_deletion_strategy().position_cache();
+    let before = cache.load_full();
+    delete_ids(&provider, &ctx, 150, 155).await;
+    cache.store(Arc::clone(&before));
+    provider.mark_publication_outcome_unknown();
+
+    let listed = list_current(&provider).await;
+    let candidate = whole_set(&listed.files);
+    assert!(
+        !provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("the subset rewrite runs"),
+        "the pass aborts"
+    );
+    assert_eq!(provider.get_current_snapshot_id(), listed.snapshot_id);
+    assert!(
+        Arc::ptr_eq(&cache.load_full(), &before),
+        "the deletes in memory are unchanged"
+    );
+}
+
+/// A picked file whose vector in memory holds fewer positions than its recorded
+/// delete: a later delete of the same file committed, but memory kept the earlier
+/// vector. The subset rewrite would clear the newer delete without applying it, so
+/// it aborts, reloads the table's deletes and fails with the divergence, and the next
+/// pass retires it.
+#[tokio::test]
+async fn pk_less_subset_rewrite_reloads_a_vector_memory_holds_short() {
+    const NAME: &str = "pk_less_subset_short_vector";
+    let (provider, _temp_dir, ctx) = four_files_and_a_delete(NAME).await;
+    let cache = provider.pk_deletion_strategy().position_cache();
+    let before = cache.load_full();
+    delete_ids(&provider, &ctx, 20, 25).await;
+    assert_eq!(
+        cache.load().len(),
+        before.len(),
+        "fixture: the second delete names the same file as the first"
+    );
+    cache.store(before);
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        (10..200).collect::<Vec<i64>>(),
+        "fixture: memory holds the first delete's vector"
+    );
+
+    let listed = list_current(&provider).await;
+    let candidate = whole_set(&listed.files);
+    let error = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        )
+        .await
+        .expect_err("the pass fails: the scan held a shorter vector than the catalog records");
+    assert!(
+        error.to_string().contains("differed from its catalog"),
+        "the pass reports the divergence it healed: {error}"
+    );
+    assert_eq!(provider.get_current_snapshot_id(), listed.snapshot_id);
+    let rows = live_ids(&[10..20, 25..200]);
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        rows,
+        "the reload hides the deleted rows"
+    );
+
+    assert!(
+        provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("the subset rewrite runs"),
+        "the next pass commits"
+    );
+    assert_eq!(scan_sorted_ids(&provider).await, rows);
+    assert_eq!(ids_after_reopen(&provider, NAME).await, rows);
+}
+
+/// A table with no primary key compacts by the subset rewrite: the pass re-encodes only
+/// the picked small files, carries the rest as they are, and keeps every row. Once the
+/// table holds a position delete, a pick that leaves out the file it names still takes
+/// the subset rewrite and carries the file with its delete; a pick that takes the file
+/// in drops the deleted rows from the file it writes and retires the delete. The
+/// deleted rows stay deleted throughout, also after a reopen. Regression guard for the
+/// PK-less small-file compaction that re-encoded every row of the table, under the
 /// write lock, on every pass.
 #[tokio::test]
-async fn pk_less_table_compacts_by_subset_until_it_holds_a_position_delete() {
+async fn pk_less_table_subset_rewrite_takes_in_the_files_its_position_deletes_name() {
     const NAME: &str = "pk_less_subset";
     let schema = id_value_schema();
     let ctx = SessionContext::new();
@@ -242,24 +1191,105 @@ async fn pk_less_table_compacts_by_subset_until_it_holds_a_position_delete() {
     datafusion::physical_plan::collect(delete_plan, ctx.task_ctx())
         .await
         .expect("filtered delete executed");
-    let files = list_current(&provider).await.files;
-    assert!(files.len() >= 3, "listed {} file(s)", files.len());
-    let candidate = subset_candidate_of_first_two(&files);
+    let listed = list_current(&provider).await;
+    assert_eq!(listed.files.len(), 3, "the delete adds no data file");
+    let named: Vec<String> = provider
+        .pk_deletion_strategy()
+        .position_cache()
+        .load()
+        .keys()
+        .cloned()
+        .collect();
+    let deleted_from: Vec<&(String, u64)> = listed
+        .files
+        .iter()
+        .filter(|(path, _)| {
+            named
+                .iter()
+                .any(|location| location.ends_with(path.as_str()))
+        })
+        .collect();
+    assert_eq!(
+        deleted_from.len(),
+        1,
+        "fixture: the delete of ids below 10 names one file: {named:?}"
+    );
+    let others: Vec<&str> = listed
+        .files
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .filter(|path| *path != deleted_from[0].0)
+        .collect();
+    let without = CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: others.clone(),
+        total_bytes: 0,
+    };
     assert!(
-        !provider.can_subset_rewrite_current_small_files(&candidate, &files),
-        "a PK-less table holding a position delete must not take the subset rewrite"
+        provider.can_subset_rewrite_current_small_files(&without, &listed.files),
+        "a pick that leaves out the file a position delete names takes the subset rewrite"
+    );
+    assert!(
+        rewrite_subset(&provider, &without, &listed).await,
+        "it commits, carrying the file the delete names"
+    );
+    assert_eq!(
+        (
+            scan_sorted_ids(&provider).await,
+            position_vectors(&provider)
+        ),
+        ((10..200).collect::<Vec<i64>>(), 1),
+        "the carried file keeps its delete"
+    );
+
+    let listed = list_current(&provider).await;
+    let deleted_name = file_name_of(&deleted_from[0].0).to_string();
+    let others: Vec<(String, u64)> = listed
+        .files
+        .iter()
+        .filter(|(path, _)| file_name_of(path) != deleted_name)
+        .cloned()
+        .collect();
+    let with = provider.with_position_deleted_files(whole_set(&others), &listed.files);
+    assert_eq!(
+        with.paths.len(),
+        2,
+        "the next pick takes in the file the delete names: {:?}",
+        with.paths
+    );
+    assert!(
+        provider.can_subset_rewrite_current_small_files(&with, &listed.files),
+        "a pick that holds every file a position delete names takes the subset rewrite"
     );
     assert!(
         provider
-            .rewrite_current_snapshot_for_compaction()
+            .rewrite_current_snapshot_small_file_subset(
+                &with,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
             .await
-            .expect("the full rewrite runs"),
-        "the full rewrite commits"
+            .expect("the subset rewrite runs"),
+        "the subset rewrite commits"
+    );
+    assert!(
+        provider
+            .pk_deletion_strategy()
+            .position_cache()
+            .load()
+            .is_empty(),
+        "the commit retires the position deletes"
     );
     assert_eq!(
         scan_sorted_ids(&provider).await,
         (10..200).collect::<Vec<i64>>(),
-        "the deleted rows stay deleted through the full rewrite"
+        "the deleted rows stay deleted through the subset rewrite"
+    );
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        (10..200).collect::<Vec<i64>>(),
+        "and after a reopen"
     );
 }
 
@@ -320,12 +1350,11 @@ async fn pk_less_table_compacts_its_whole_file_set_by_subset() {
     );
 }
 
-/// An inline flush writes the inlined rows to a file in the current snapshot without
+/// An inline flush publishes its file into the current snapshot as an append does,
 /// moving `current_dir_generation`. One that lands while the pass encodes is carried
 /// into the pass's snapshot like an append: its rows stay visible, now and after a
-/// reopen. A commit that looked for appends only when the generation moved published a
-/// snapshot without the file, and the rows the flush had already removed from the
-/// inline corpus were gone.
+/// reopen. A snapshot published without the file would lose the rows, because the
+/// flush has already removed them from the inline corpus.
 #[tokio::test]
 async fn pk_less_subset_rewrite_carries_an_inline_flush_that_raced_it() {
     const NAME: &str = "pk_less_subset_inline_flush";
@@ -367,10 +1396,10 @@ async fn pk_less_subset_rewrite_carries_an_inline_flush_that_raced_it() {
                 .checkpoint_inlined_data()
                 .await
                 .expect("flush the inline rows to a file");
-            assert_eq!(
+            assert_ne!(
                 racer.current_dir_generation.load(Ordering::Relaxed),
                 listed_generation,
-                "precondition: the flush published a file without moving the generation"
+                "precondition: the flush published its file as an append does"
             );
         })
     }));
@@ -411,7 +1440,328 @@ async fn pk_less_subset_rewrite_carries_an_inline_flush_that_raced_it() {
 /// the delete was undone.
 #[tokio::test]
 async fn pk_less_subset_rewrite_aborts_when_retention_unlinks_a_file_it_read() {
-    const NAME: &str = "pk_less_subset_retention_unlink";
+    subset_rewrite_aborts_when_retention_unlinks_a_picked_file(
+        "pk_less_subset_retention_unlink",
+        UnlinkWindow::AfterEncode,
+    )
+    .await;
+}
+
+/// A file-unlinking retention delete removes a file the pass picked after the pass
+/// captured it and before its scan opens it. The scan reads the pass's own links to
+/// the picked files, so the encode still succeeds; the commit then sees the file gone
+/// and aborts, and the expired rows stay deleted. A scan of the source snapshot's
+/// files would fail on the missing file instead.
+#[tokio::test]
+async fn pk_less_subset_rewrite_aborts_when_retention_unlinks_a_file_before_its_scan() {
+    subset_rewrite_aborts_when_retention_unlinks_a_picked_file(
+        "pk_less_subset_retention_unlink_pre_scan",
+        UnlinkWindow::BeforeScan,
+    )
+    .await;
+}
+
+/// When, in a subset rewrite, the retention delete in
+/// [`subset_rewrite_aborts_when_retention_unlinks_a_picked_file`] runs.
+#[derive(Clone, Copy)]
+enum UnlinkWindow {
+    /// After the picked files are captured, before the scan opens them.
+    BeforeScan,
+    /// After the encode, before the commit.
+    AfterEncode,
+}
+
+/// A table with no primary key whose retention reads `event_time`, with a period no
+/// row reaches, so only an explicit retention-pattern delete expires rows, and four
+/// files of 50 rows each, ids 0 to 199: every row of the first at time 1, the others
+/// at 10, 20 and 30. Returns the table, its temp dir and its data dir.
+async fn four_timed_files(
+    name: &str,
+    ctx: &SessionContext,
+) -> (CayenneTableProvider, tempfile::TempDir, std::path::PathBuf) {
+    let temp_dir = tempfile::tempdir().expect("temp dir created");
+    let metadata_dir = temp_dir.path().join("metadata");
+    let data_dir = temp_dir.path().join("data");
+    std::fs::create_dir_all(&metadata_dir).expect("metadata dir created");
+    let catalog = Arc::new(
+        CayenneCatalog::new(format!(
+            "sqlite://{}/cayenne.db",
+            metadata_dir
+                .to_str()
+                .expect("metadata path should be UTF-8")
+        ))
+        .expect("catalog created"),
+    ) as Arc<dyn MetadataCatalog>;
+    catalog.init().await.expect("catalog initialized");
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "event_time",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            false,
+        ),
+    ]));
+    // A period no row reaches, so only the explicit delete below expires rows.
+    let retention = crate::TimeRetentionFilterBuilder::try_new("event_time", u64::MAX, &schema)
+        .expect("retention builder");
+    let provider = CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+        .with_time_retention_filter_builder(retention)
+        .create(CreateTableOptions {
+            table_name: name.to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: vec![],
+            on_conflict: None,
+            base_path: data_dir.to_string_lossy().into_owned(),
+            partition_column: None,
+            vortex_config: one_file_per_append(),
+        })
+        .await
+        .expect("retention table created");
+    // Four files; every row of the first is at time 1, the others at 10 and later.
+    for (i, time) in [1_i64, 10, 20, 30].into_iter().enumerate() {
+        let start = i64::try_from(i).expect("fits") * 50;
+        insert_batch(
+            &provider,
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from((start..start + 50).collect::<Vec<_>>())),
+                    Arc::new(TimestampNanosecondArray::from(vec![time; 50])),
+                ],
+            )
+            .expect("batch"),
+        )
+        .await;
+    }
+    (provider, temp_dir, data_dir)
+}
+
+/// The retention-pattern delete of the rows before time 2, which unlinks the first
+/// file of [`four_timed_files`]. Returns the count it reports.
+async fn expire_the_first_timed_file(provider: &CayenneTableProvider, ctx: &SessionContext) -> u64 {
+    let plan = provider
+        .delete_from(
+            &ctx.state(),
+            vec![datafusion_expr::col("event_time").lt(datafusion_expr::lit(
+                ScalarValue::TimestampNanosecond(Some(2), None),
+            ))],
+        )
+        .await
+        .expect("retention delete plan");
+    let output = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("retention delete executed");
+    output[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::UInt64Array>()
+        .expect("delete count is UInt64")
+        .value(0)
+}
+
+async fn subset_rewrite_aborts_when_retention_unlinks_a_picked_file(
+    name: &str,
+    window: UnlinkWindow,
+) {
+    let ctx = SessionContext::new();
+    let (provider, _temp_dir, data_dir) = four_timed_files(name, &ctx).await;
+    let listed = list_current(&provider).await;
+    assert_eq!(listed.files.len(), 4, "fixture: one file per append");
+    let candidate = whole_set(&listed.files);
+    assert!(provider.can_subset_rewrite_current_small_files(&candidate, &listed.files));
+
+    // Inside the pass: the retention-pattern delete unlinks the expired file.
+    let racer = provider.clone_for_write();
+    let racer_ctx = ctx.clone();
+    let hook = match window {
+        UnlinkWindow::BeforeScan => Arc::clone(&provider.test_subset_rewrite_pre_scan_hook),
+        UnlinkWindow::AfterEncode => Arc::clone(&provider.test_pre_rewrite_commit_hook),
+    };
+    *hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let deleted = expire_the_first_timed_file(&racer, &racer_ctx).await;
+            assert_eq!(deleted, 50, "precondition: the expired file is deleted");
+            assert!(
+                !racer.has_rows_hidden_from_file_statistics(),
+                "precondition: the delete unlinked the file rather than hiding its rows"
+            );
+        })
+    }));
+
+    assert!(
+        !provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("the subset rewrite runs"),
+        "the pass aborts: a file it read is gone"
+    );
+    assert!(hook.lock().is_none(), "the race ran inside the pass");
+    assert_eq!(
+        provider.get_current_snapshot_id(),
+        listed.snapshot_id,
+        "the pass published nothing"
+    );
+    let table_dir = data_dir.join(&provider.table_metadata.table_id);
+    let leftover: Vec<String> = std::fs::read_dir(&table_dir)
+        .expect("table dir listed")
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("subset-src-"))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "the pass removes its staging links: {leftover:?}"
+    );
+    let expected: Vec<i64> = (50..200).collect();
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        expected,
+        "the expired rows stay deleted"
+    );
+    assert_eq!(
+        ids_after_reopen(&provider, name).await,
+        expected,
+        "after a restart the expired rows are still deleted"
+    );
+}
+
+/// A file-unlinking retention delete removes a file a position delete had hit. The
+/// file's deletes go with it, from the catalog and from memory, and no later pass
+/// keeps them.
+#[tokio::test]
+async fn retention_that_unlinks_a_file_retires_its_position_deletes() {
+    const NAME: &str = "pk_less_retention_unlink_retires_deletes";
+    let ctx = SessionContext::new();
+    let (provider, _temp_dir, _data_dir) = four_timed_files(NAME, &ctx).await;
+    delete_ids(&provider, &ctx, 10, 20).await;
+    let table_id = provider.table_metadata.table_id.clone();
+    let recorded = provider
+        .catalog
+        .get_table_delete_files(&table_id)
+        .await
+        .expect("delete files listed");
+    let [delete] = recorded.as_slice() else {
+        panic!("fixture: one delete recorded: {recorded:?}");
+    };
+    let first = file_name_of(
+        delete
+            .source_data_file_path
+            .as_deref()
+            .expect("fixture: a position delete names its file"),
+    )
+    .to_string();
+    expire_the_first_timed_file(&provider, &ctx).await;
+    assert!(
+        provider
+            .pk_deletion_strategy()
+            .position_cache()
+            .load()
+            .keys()
+            .all(|location| file_name_of(location) == first),
+        "precondition: the retention delete unlinked the file rather than writing a vector"
+    );
+    assert!(
+        !list_current(&provider)
+            .await
+            .files
+            .iter()
+            .any(|(path, _)| file_name_of(path) == first),
+        "precondition: the first file is out of the snapshot"
+    );
+
+    let cfg = provider.context.compaction_picker_config();
+    provider
+        .new_files_since_last_compaction
+        .store(cfg.trigger_files, Ordering::Release);
+    provider
+        .compact_current_snapshot_small_files()
+        .await
+        .expect("the pass runs");
+    let kept: Vec<crate::metadata::DeleteFile> = provider
+        .catalog
+        .get_table_delete_files(&table_id)
+        .await
+        .expect("delete files listed")
+        .into_iter()
+        .filter(|row| {
+            row.source_data_file_path.as_deref().map(file_name_of) == Some(first.as_str())
+        })
+        .collect();
+    assert_eq!(
+        (kept.len(), position_vectors(&provider)),
+        (0, 0),
+        "the unlinked file's deletes are gone from the catalog and from memory: {kept:?}"
+    );
+    let expected: Vec<i64> = (50..200).collect();
+    assert_eq!(scan_sorted_ids(&provider).await, expected);
+    assert_eq!(ids_after_reopen(&provider, NAME).await, expected);
+}
+
+/// A file-unlinking retention delete retires every delete row of the files it removes,
+/// more than one SQLite statement can bind (32,766 parameters).
+#[tokio::test]
+async fn retention_retires_more_delete_rows_than_one_statement_binds() {
+    const NAME: &str = "pk_less_retention_retires_many_rows";
+    const ROWS: usize = 32_766;
+    let ctx = SessionContext::new();
+    let (provider, _temp_dir, _data_dir) = four_timed_files(NAME, &ctx).await;
+    delete_ids(&provider, &ctx, 10, 20).await;
+    let table_id = provider.table_metadata.table_id.clone();
+    let recorded = provider
+        .catalog
+        .get_table_delete_files(&table_id)
+        .await
+        .expect("delete files listed");
+    let [delete] = recorded.as_slice() else {
+        panic!("fixture: one delete recorded: {recorded:?}");
+    };
+    provider
+        .catalog
+        .add_delete_files(
+            (1..ROWS)
+                .map(|copy| crate::metadata::DeleteFile {
+                    delete_file_id: uuid::Uuid::now_v7().to_string(),
+                    path: format!("{}.{copy}", delete.path),
+                    ..delete.clone()
+                })
+                .collect(),
+        )
+        .await
+        .expect("record more rows of the first file's delete");
+    assert_eq!(
+        provider
+            .catalog
+            .get_table_delete_files(&table_id)
+            .await
+            .expect("delete files listed")
+            .len(),
+        ROWS,
+        "fixture: the first file's delete rows"
+    );
+
+    expire_the_first_timed_file(&provider, &ctx).await;
+    let left = provider
+        .catalog
+        .get_table_delete_files(&table_id)
+        .await
+        .expect("delete files listed")
+        .len();
+    assert_eq!(
+        left, 0,
+        "the retention delete retired every delete row of the file it unlinked"
+    );
+}
+
+/// A file-based retention delete that unlinks a file after a small-file pass listed
+/// it and before the pass captures it makes the pass abort, not fail: no error, and no
+/// fall back to rewriting the whole table. The next pass merges what is left.
+#[tokio::test]
+async fn a_small_file_pass_aborts_when_retention_unlinks_a_file_it_listed() {
+    const NAME: &str = "retention_unlinks_listed_file";
     let ctx = SessionContext::new();
     let temp_dir = tempfile::tempdir().expect("temp dir created");
     let metadata_dir = temp_dir.path().join("metadata");
@@ -447,10 +1797,13 @@ async fn pk_less_subset_rewrite_aborts_when_retention_unlinks_a_file_it_read() {
             on_conflict: None,
             base_path: data_dir.to_string_lossy().into_owned(),
             partition_column: None,
-            vortex_config: one_file_per_append(),
+            vortex_config: four_file_count_trigger(),
         })
         .await
         .expect("retention table created");
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
     // Four files; every row of the first is at time 1, the others at 10 and later.
     for (i, time) in [1_i64, 10, 20, 30].into_iter().enumerate() {
         let start = i64::try_from(i).expect("fits") * 50;
@@ -467,15 +1820,23 @@ async fn pk_less_subset_rewrite_aborts_when_retention_unlinks_a_file_it_read() {
         )
         .await;
     }
-    let listed = list_current(&provider).await;
-    assert_eq!(listed.files.len(), 4, "fixture: one file per append");
-    let candidate = whole_set(&listed.files);
-    assert!(provider.can_subset_rewrite_current_small_files(&candidate, &listed.files));
+    // The writes' post-write maintenance rebuilds the snapshot manifests under
+    // `compaction_lock`, and a pass that reaches the lock inside that window
+    // declines as `DeclinedLockBusy` before it lists (as in #16128): wait it out.
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("the writes' post-write maintenance");
+    let snapshot_before = provider.get_current_snapshot_id();
+    let cfg = provider.context.compaction_picker_config();
+    provider
+        .new_files_since_last_compaction
+        .store(cfg.trigger_files, Ordering::Release);
 
-    // During the encode: the retention-pattern delete unlinks the expired file.
+    // After the pass lists the four files: the retention-pattern delete unlinks the first.
     let racer = provider.clone_for_write();
     let racer_ctx = ctx.clone();
-    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+    *provider.test_after_small_file_list_hook.lock() = Some(Box::new(move || {
         Box::pin(async move {
             let plan = racer
                 .delete_from(
@@ -486,55 +1847,44 @@ async fn pk_less_subset_rewrite_aborts_when_retention_unlinks_a_file_it_read() {
                 )
                 .await
                 .expect("retention delete plan");
-            let output = datafusion::physical_plan::collect(plan, racer_ctx.task_ctx())
+            datafusion::physical_plan::collect(plan, racer_ctx.task_ctx())
                 .await
                 .expect("retention delete executed");
-            let deleted = output[0]
-                .column(0)
-                .as_any()
-                .downcast_ref::<arrow::array::UInt64Array>()
-                .expect("delete count is UInt64")
-                .value(0);
-            assert_eq!(deleted, 50, "precondition: the expired file is deleted");
             assert!(
                 !racer.has_rows_hidden_from_file_statistics(),
                 "precondition: the delete unlinked the file rather than hiding its rows"
             );
         })
     }));
-
     assert!(
         !provider
-            .rewrite_current_snapshot_small_file_subset(
-                &candidate,
-                &listed.files,
-                &listed.snapshot_id,
-                listed.generation,
-            )
+            .compact_current_snapshot_small_files()
             .await
-            .expect("the subset rewrite runs"),
-        "the pass aborts: a file it read is gone"
+            .expect("the pass aborts without an error"),
+        "the pass that listed the unlinked file aborts"
     );
     assert!(
-        provider.test_pre_rewrite_commit_hook.lock().is_none(),
+        provider.test_after_small_file_list_hook.lock().is_none(),
         "the race ran inside the pass"
     );
     assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::None,
+        "the pass neither merged nor fell back to rewriting the table"
+    );
+    assert_eq!(
         provider.get_current_snapshot_id(),
-        listed.snapshot_id,
+        snapshot_before,
         "the pass published nothing"
     );
+    assert_eq!(
+        list_current(&provider).await.files.len(),
+        3,
+        "the retention delete unlinked the expired file in place"
+    );
     let expected: Vec<i64> = (50..200).collect();
-    assert_eq!(
-        scan_sorted_ids(&provider).await,
-        expected,
-        "the expired rows stay deleted"
-    );
-    assert_eq!(
-        ids_after_reopen(&provider, NAME).await,
-        expected,
-        "after a restart the expired rows are still deleted"
-    );
+    assert_eq!(scan_sorted_ids(&provider).await, expected);
+    assert_eq!(ids_after_reopen(&provider, NAME).await, expected);
 }
 
 /// A pipelined append reserves its write (stage A) and publishes it later (stage B), both
@@ -1082,5 +2432,547 @@ async fn a_late_append_during_compaction_is_carried_without_a_copy() {
             expected,
         ),
         "committed, the append raced the pass, copies, the late file named in the new snapshot {named:?}, the unpicked files named, rows now and after a reopen"
+    );
+}
+
+/// A table with no primary key in the object-native location, four files of 100
+/// rows each (ids 0..400), its post-write compaction held off.
+struct PlacedFourFiles {
+    bucket: Arc<dyn ObjectStore>,
+    name: &'static str,
+    data_url: String,
+    provider: CayenneTableProvider,
+    ctx: SessionContext,
+}
+
+impl PlacedFourFiles {
+    async fn new(name: &'static str) -> Self {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let catalog = Self::open_catalog(&bucket).await;
+        let data_url = format!(
+            "s3://bucket/{}/{}/data",
+            catalog.datasets_prefix(),
+            crate::metastore::object_native::new_dataset_folder(name)
+        );
+        let schema = id_value_schema();
+        let ctx = SessionContext::new();
+        let provider = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
+            .with_object_store(Self::store_config(&bucket, &data_url))
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config: four_file_count_trigger(),
+            })
+            .await
+            .expect("create the placed table");
+        provider
+            .post_write_compaction_state
+            .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+        for i in 0..4 {
+            insert_batch(&provider, id_value_rows(&schema, i * 100, 100)).await;
+        }
+        provider
+            .flush_pending_maintenance()
+            .await
+            .expect("the writes' post-write maintenance");
+        Self {
+            bucket,
+            name,
+            data_url,
+            provider,
+            ctx,
+        }
+    }
+
+    async fn open_catalog(
+        bucket: &Arc<dyn ObjectStore>,
+    ) -> crate::metastore::object_native::ObjectNativeCatalog {
+        let catalog = crate::metastore::object_native::ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(bucket),
+            ObjectStorePath::from("state/cayenne/v1/catalog"),
+            "s3://bucket/state/cayenne/v1",
+        )
+        .await
+        .expect("open the object-native catalog");
+        catalog.init().await.expect("init the catalog");
+        catalog
+    }
+
+    fn store_config(
+        bucket: &Arc<dyn ObjectStore>,
+        data_url: &str,
+    ) -> crate::metadata::ObjectStoreConfig {
+        crate::metadata::ObjectStoreConfig {
+            url: url::Url::parse(data_url).expect("data url"),
+            store: Arc::clone(bucket),
+        }
+    }
+
+    /// Hand the post-write task back and quiesce the table, then open it again
+    /// from its catalog, as a restart does.
+    async fn reopen(&self) -> CayenneTableProvider {
+        self.provider
+            .post_write_compaction_state
+            .store(super::super::COALESCED_TASK_IDLE, Ordering::Release);
+        self.provider.quiesce().await;
+        let ctx = SessionContext::new();
+        CayenneTableProviderBuilder::new(
+            Arc::new(Self::open_catalog(&self.bucket).await),
+            ctx.runtime_env(),
+        )
+        .with_object_store(Self::store_config(&self.bucket, &self.data_url))
+        .open(self.name)
+        .await
+        .expect("reopen the placed table")
+    }
+}
+
+/// On a table in the object-native location, a delete that takes a file out of
+/// the current snapshot after a small-file pass listed it, and before the pass
+/// reads it, makes the pass abort, not fail: no error, and no fall back to
+/// rewriting the whole table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_file_pass_aborts_when_a_delete_removes_a_placed_file_it_listed() {
+    let placed = PlacedFourFiles::new("flat_delete_removes_listed_file").await;
+    let (provider, ctx) = (&placed.provider, &placed.ctx);
+    let snapshot_before = provider.get_current_snapshot_id();
+    let cfg = provider.context.compaction_picker_config();
+    provider
+        .new_files_since_last_compaction
+        .store(cfg.trigger_files, Ordering::Release);
+
+    // After the pass lists the four files: a delete of every row of the first.
+    let racer = provider.clone_for_write();
+    let racer_ctx = ctx.clone();
+    *provider.test_after_small_file_list_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let plan = racer
+                .delete_from(
+                    &racer_ctx.state(),
+                    vec![datafusion_expr::col("id").lt(datafusion_expr::lit(100_i64))],
+                )
+                .await
+                .expect("delete plan");
+            datafusion::physical_plan::collect(plan, racer_ctx.task_ctx())
+                .await
+                .expect("delete executed");
+            assert!(
+                !racer.has_rows_hidden_from_file_statistics(),
+                "precondition: the delete removed the file rather than hiding its rows"
+            );
+        })
+    }));
+    assert!(
+        !provider
+            .compact_current_snapshot_small_files()
+            .await
+            .expect("the pass aborts without an error"),
+        "the pass that listed the removed file aborts"
+    );
+    assert!(
+        provider.test_after_small_file_list_hook.lock().is_none(),
+        "the race ran inside the pass"
+    );
+    assert_eq!(
+        provider.last_small_file_compact_path(),
+        LastSmallFileCompactPath::None,
+        "the pass neither merged nor fell back to rewriting the table"
+    );
+    assert_eq!(
+        provider.get_current_snapshot_id(),
+        snapshot_before,
+        "the pass published nothing"
+    );
+    assert_eq!(
+        list_current(provider).await.files.len(),
+        3,
+        "the delete took the emptied file out of the snapshot"
+    );
+    let expected: Vec<i64> = (100..400).collect();
+    assert_eq!(scan_sorted_ids(provider).await, expected);
+    assert_eq!(scan_sorted_ids(&placed.reopen().await).await, expected);
+}
+
+/// A retention pass that lands while a small-file pass encodes, on a table in
+/// the object-native location, and expires every id below `below`: it takes
+/// each file whose rows have all expired out of the snapshot, and writes a
+/// vector for a file it expires in part. Neither that pass nor the next one
+/// fails, and the table serves every live row once and no expired row, also
+/// after a restart.
+async fn retention_during_a_small_file_pass(name: &'static str, below: i64) {
+    let placed = PlacedFourFiles::new(name).await;
+    let provider = &placed.provider;
+    let cfg = provider.context.compaction_picker_config();
+    provider
+        .new_files_since_last_compaction
+        .store(cfg.trigger_files, Ordering::Release);
+
+    let mut retention = provider.clone_for_write();
+    retention.retention_filters = vec![datafusion_expr::col("id").lt(datafusion_expr::lit(below))];
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            assert_eq!(
+                retention
+                    .apply_retention_filters()
+                    .await
+                    .expect("the retention pass"),
+                RetentionPass::Deleted(u64::try_from(below).expect("a count"))
+            );
+        })
+    }));
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        provider.compact_current_snapshot_small_files(),
+    )
+    .await
+    .expect("the small-file pass ends")
+    .expect("the small-file pass runs without an error");
+    assert!(
+        provider.test_pre_rewrite_commit_hook.lock().is_none(),
+        "retention ran inside the small-file pass"
+    );
+    let expected: Vec<i64> = (below..400).collect();
+    assert_eq!(scan_sorted_ids(provider).await, expected);
+    let listed = list_current(provider).await;
+    assert!(
+        listed.files.len() < 4,
+        "the file whose rows all expired is out of the snapshot: {:?}",
+        listed.files
+    );
+
+    provider
+        .new_files_since_last_compaction
+        .store(cfg.trigger_files, Ordering::Release);
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        provider.compact_current_snapshot_small_files(),
+    )
+    .await
+    .expect("the next small-file pass ends")
+    .expect("the next small-file pass runs without an error");
+    assert_eq!(scan_sorted_ids(provider).await, expected);
+    assert_eq!(scan_sorted_ids(&placed.reopen().await).await, expected);
+}
+
+/// Every expired row is in the first file, so retention writes no vector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retention_pass_that_only_removes_a_file_during_a_small_file_pass_serves_every_live_row_once()
+ {
+    retention_during_a_small_file_pass("flat_retention_removes_during_small_file_pass", 100).await;
+}
+
+/// Retention also expires half of the second file, which gets a vector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retention_pass_during_a_small_file_pass_serves_every_live_row_once() {
+    retention_during_a_small_file_pass("flat_retention_during_small_file_pass", 150).await;
+}
+
+/// A flush writes the inline rows of the generation it read, never an older
+/// generation another reader stored into the shared inline cache meanwhile. Readers
+/// populate that cache concurrently and the last store wins, so a scan that began
+/// before an append can store its view after the flush populated the cache for the
+/// append. The flush then clears every inline row; had it flushed the older view,
+/// the append's rows would be in no file and no longer inline: acknowledged and
+/// gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_writes_the_inline_rows_it_read_not_an_older_view_another_reader_stored() {
+    const NAME: &str = "inline_flush_stale_view";
+    let schema = id_value_schema();
+    let ctx = SessionContext::new();
+    let (provider, _temp_dir) = create_cayenne_table_with_config(
+        NAME,
+        Arc::clone(&schema),
+        // Inlining on (an append below the row cap lands inline), no background pass.
+        VortexConfig {
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        },
+        Vec::new(),
+        ctx.runtime_env(),
+    )
+    .await;
+
+    // A: inline, then read, so the shared cache holds A's generation.
+    insert_batch(&provider, id_value_rows(&schema, 0, 100)).await;
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        100,
+        "precondition: A is inlined"
+    );
+    let read_a = provider.read_inlined_batches().await.expect("read A");
+    assert_eq!(read_a.iter().map(RecordBatch::num_rows).sum::<usize>(), 100);
+    let view_of_a = provider.inlined_cache.load_full();
+
+    // B: inline, acknowledged, a newer generation.
+    insert_batch(&provider, id_value_rows(&schema, 100, 100)).await;
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        200,
+        "precondition: B is inlined"
+    );
+
+    // A reader that built its view before B stores it after the flush populated the
+    // cache for B, before the flush takes the rows to write.
+    let cache = Arc::clone(&provider.inlined_cache);
+    *provider.test_after_inline_populate_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            cache.store(view_of_a);
+        })
+    }));
+    provider
+        .checkpoint_inlined_data()
+        .await
+        .expect("flush the inline rows to a file");
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        0,
+        "the flush emptied the inline tier"
+    );
+
+    let expected: Vec<i64> = (0..200).collect();
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        expected,
+        "every acknowledged row, scanned"
+    );
+    assert_eq!(
+        ids_after_reopen(&provider, NAME).await,
+        expected,
+        "every acknowledged row, after a restart"
+    );
+}
+
+/// Build a batch with pseudo-random high-entropy strings sized to survive Zstd
+/// compression at roughly `rows * bytes_per_row * 0.75` bytes on disk.
+fn high_entropy_rows(
+    schema: &SchemaRef,
+    start: i64,
+    rows: i64,
+    bytes_per_row: usize,
+) -> RecordBatch {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let ids: Vec<i64> = (start..start + rows).collect();
+    let values: Vec<String> = ids
+        .iter()
+        .map(|&id| {
+            let mut state = u64::from_ne_bytes(id.to_ne_bytes())
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ 0xA076_1D64_78BD_642F;
+            let mut out = String::with_capacity(bytes_per_row);
+            while out.len() < bytes_per_row {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let mut v = state;
+                for _ in 0..10 {
+                    if out.len() == bytes_per_row {
+                        break;
+                    }
+                    let idx = usize::try_from(v & 63).unwrap_or(0);
+                    out.push(char::from(ALPHABET[idx]));
+                    v >>= 6;
+                }
+            }
+            out
+        })
+        .collect();
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(values)),
+        ],
+    )
+    .expect("high-entropy batch")
+}
+
+/// Settled files (`size >= mid_max_bytes`) left unpicked by a subset compaction
+/// and newly written compaction outputs do not credit `new_files_since_last_compaction`.
+#[tokio::test]
+async fn subset_compaction_excludes_settled_unpicked_files_from_trigger_credit() {
+    const NAME: &str = "subset_excludes_settled_credit";
+    let schema = id_value_schema();
+    let ctx = SessionContext::new();
+    let config = VortexConfig {
+        target_vortex_file_size_mb: 1,
+        ..four_file_count_trigger()
+    };
+    let (provider, _temp_dir) = create_cayenne_table_with_config(
+        NAME,
+        Arc::clone(&schema),
+        config,
+        Vec::new(),
+        ctx.runtime_env(),
+    )
+    .await;
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+
+    // Two small files plus five settled files (`>= 1 MiB` each even under Zstd).
+    insert_batch(&provider, id_value_rows(&schema, 0, 50)).await;
+    insert_batch(&provider, id_value_rows(&schema, 50, 50)).await;
+    for i in 0_i64..5 {
+        insert_batch(
+            &provider,
+            high_entropy_rows(&schema, 10_000 + i * 6_000, 6_000, 320),
+        )
+        .await;
+    }
+
+    let listed = list_current(&provider).await;
+    assert_eq!(
+        listed.files.len(),
+        7,
+        "fixture: two small + five settled files"
+    );
+    let target_bytes =
+        u64::try_from(provider.context.target_file_size_bytes()).expect("target bytes fit in u64");
+    let tiers =
+        crate::provider::compaction::CompactionTiers::from_target_file_size_bytes(target_bytes);
+    let mut small_files: Vec<(String, u64)> = listed
+        .files
+        .iter()
+        .filter(|(_, size)| crate::provider::compaction::Tier::classify(*size, &tiers).is_some())
+        .cloned()
+        .collect();
+    let settled_count = listed.files.len() - small_files.len();
+    assert_eq!(
+        settled_count, 5,
+        "fixture: five files must exceed mid_max_bytes"
+    );
+    assert_eq!(small_files.len(), 2, "fixture: two files must be small");
+    small_files.sort_by_key(|(_, size)| *size);
+
+    let candidate = CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: small_files.iter().map(|(path, _)| path.as_str()).collect(),
+        total_bytes: small_files.iter().map(|(_, size)| *size).sum(),
+    };
+    assert!(
+        provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("subset rewrite runs"),
+        "subset rewrite commits"
+    );
+    assert_eq!(
+        provider
+            .new_files_since_last_compaction
+            .load(Ordering::Relaxed),
+        0,
+        "neither settled unpicked files nor the newly written merged output are credited"
+    );
+}
+
+/// Unpicked compaction-eligible (`Small` or `Mid`) files stay credited on
+/// `new_files_since_last_compaction`, while settled unpicked files and newly
+/// written compaction outputs are excluded.
+#[tokio::test]
+async fn subset_compaction_retains_unpicked_compaction_eligible_files() {
+    const NAME: &str = "subset_retains_unpicked_mid";
+    let schema = id_value_schema();
+    let ctx = SessionContext::new();
+    let config = VortexConfig {
+        target_vortex_file_size_mb: 1,
+        ..four_file_count_trigger()
+    };
+    let (provider, _temp_dir) = create_cayenne_table_with_config(
+        NAME,
+        Arc::clone(&schema),
+        config,
+        Vec::new(),
+        ctx.runtime_env(),
+    )
+    .await;
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
+
+    // 3 Mid files (~400-600 KiB each), 4 Small files (~100 KiB each -> merge into 1 Mid),
+    // plus 2 settled files (`>= 1 MiB` each).
+    for i in 0_i64..3 {
+        insert_batch(&provider, high_entropy_rows(&schema, i * 2_000, 2_000, 320)).await;
+    }
+    for i in 0_i64..4 {
+        insert_batch(
+            &provider,
+            high_entropy_rows(&schema, 20_000 + i * 500, 500, 320),
+        )
+        .await;
+    }
+    for i in 0_i64..2 {
+        insert_batch(
+            &provider,
+            high_entropy_rows(&schema, 40_000 + i * 6_000, 6_000, 320),
+        )
+        .await;
+    }
+
+    let listed = list_current(&provider).await;
+    assert_eq!(
+        listed.files.len(),
+        9,
+        "fixture: 3 Mid + 4 Small + 2 settled"
+    );
+    let target_bytes =
+        u64::try_from(provider.context.target_file_size_bytes()).expect("target bytes fit in u64");
+    let tiers =
+        crate::provider::compaction::CompactionTiers::from_target_file_size_bytes(target_bytes);
+    let mut small_files: Vec<(String, u64)> = listed
+        .files
+        .iter()
+        .filter(|(_, size)| {
+            crate::provider::compaction::Tier::classify(*size, &tiers)
+                == Some(crate::provider::compaction::Tier::Small)
+        })
+        .cloned()
+        .collect();
+    let mid_count = listed
+        .files
+        .iter()
+        .filter(|(_, size)| {
+            crate::provider::compaction::Tier::classify(*size, &tiers)
+                == Some(crate::provider::compaction::Tier::Mid)
+        })
+        .count();
+    let settled_count = listed.files.len() - small_files.len() - mid_count;
+    assert_eq!(mid_count, 3, "fixture: 3 Mid files");
+    assert_eq!(small_files.len(), 4, "fixture: 4 Small files");
+    assert_eq!(settled_count, 2, "fixture: 2 settled files");
+    small_files.sort_by_key(|(_, size)| *size);
+
+    let candidate = CompactionCandidate {
+        tier: crate::provider::compaction::Tier::Small,
+        paths: small_files.iter().map(|(path, _)| path.as_str()).collect(),
+        total_bytes: small_files.iter().map(|(_, size)| *size).sum(),
+    };
+    assert!(
+        provider
+            .rewrite_current_snapshot_small_file_subset(
+                &candidate,
+                &listed.files,
+                &listed.snapshot_id,
+                listed.generation,
+            )
+            .await
+            .expect("subset rewrite runs"),
+        "subset rewrite commits"
+    );
+    assert_eq!(
+        provider
+            .new_files_since_last_compaction
+            .load(Ordering::Relaxed),
+        3,
+        "only the 3 unpicked Mid files stay credited (excluding the 2 settled files and the newly written output)"
     );
 }

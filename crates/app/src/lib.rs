@@ -16,7 +16,11 @@ limitations under the License.
 
 #![allow(clippy::missing_errors_doc)]
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 use snafu::prelude::*;
@@ -25,6 +29,7 @@ use spicepod::{
     Spicepod,
     acceleration::{Acceleration, Mode as AccelerationMode, RefreshMode, SnapshotBehavior},
     component::{
+        Nameable,
         caching::{CacheConfig, SQLResultsCacheConfig},
         catalog::Catalog,
         dataset::Dataset,
@@ -83,6 +88,70 @@ pub struct App {
     /// The deprecated top-level `snapshots` section as written. Use
     /// [`App::dataset_snapshots`], which resolves a dataset's snapshot configuration.
     pub snapshots: Option<Arc<Snapshots>>,
+
+    /// Components a Spicepod dependency declared but may not load, because
+    /// they run a program on the host and `spicepod.yaml` does not trust that
+    /// dependency. They are left out of the lists above; the runtime logs each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_components: Vec<RefusedComponent>,
+}
+
+/// A component a Spicepod dependency declared but may not load, because it
+/// runs a program on the host and the dependency is not trusted to do that.
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
+pub struct RefusedComponent {
+    /// The dependency's reference, as written under `dependencies:`.
+    pub dependency: String,
+    /// The component's kind: `tool`, `dataset`, `catalog`.
+    pub kind: String,
+    pub name: String,
+    /// What the component runs: "the tool starts the program 'docker' on this
+    /// host".
+    pub reason: String,
+}
+
+impl RefusedComponent {
+    /// The error a user reads for this component, naming the fix.
+    #[must_use]
+    pub fn message(&self) -> String {
+        let RefusedComponent {
+            dependency,
+            kind,
+            name,
+            reason,
+        } = self;
+        format!(
+            "Failed to load {kind} '{name}' from Spicepod dependency '{dependency}': {reason}, and a dependency may do that only when spicepod.yaml trusts it. To trust it, replace `- {dependency}` under `dependencies:` with `- {{ from: {dependency}, trust: full }}`. See: https://spiceai.org/docs/reference/spicepod#dependencies"
+        )
+    }
+
+    /// Why `component`, declared by `dependency`, may not load, or `None` when
+    /// it may: the dependency is trusted, or the component runs nothing on the
+    /// host. A function's `build:` command never makes the runtime refuse the
+    /// function: the runtime never runs it, and the `spice` CLI applies trust
+    /// to the build.
+    #[must_use]
+    pub fn of(
+        dependency: &spicepod::dependency::Dependency,
+        component: spicepod::host_program::ComponentRef<'_>,
+    ) -> Option<Self> {
+        if dependency.trust() == spicepod::dependency::DependencyTrust::Full {
+            return None;
+        }
+        let program = spicepod::host_program::host_program(component)?;
+        if matches!(
+            program,
+            spicepod::host_program::HostProgram::BuildCommand(_)
+        ) {
+            return None;
+        }
+        Some(Self {
+            dependency: dependency.from().to_string(),
+            kind: component.kind().to_string(),
+            name: component.name().to_string(),
+            reason: program.reason(component.kind()),
+        })
+    }
 }
 
 /// The setting whose params a dataset's snapshots use.
@@ -269,6 +338,7 @@ impl Default for App {
             runtime: Runtime::default(),
             management: None,
             snapshots: None,
+            refused_components: vec![],
         }
     }
 }
@@ -286,6 +356,16 @@ pub enum Error {
         "Invalid Cayenne configuration: datasets resolve to different Cayenne metastore directories, but one `spiced` process keeps a single Cayenne catalog: {datasets}. Set the same `cayenne_metadata_dir` on every Cayenne dataset. See: https://spiceai.org/docs/components/data-accelerators/cayenne#metastore-location"
     ))]
     InvalidCayenneConfiguration { datasets: String },
+
+    #[snafu(display(
+        "{owner} declares {component}, but {first_owner} already declares {first_component}, and the runtime keeps one component per name: rename one of them."
+    ))]
+    ComponentNameTaken {
+        owner: String,
+        component: String,
+        first_owner: String,
+        first_component: String,
+    },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -297,9 +377,137 @@ impl Error {
     pub fn is_spicepod_missing(&self) -> bool {
         match self {
             Self::UnableToLoadSpicepod { source, .. } => source.is_spicepod_missing(),
-            Self::InvalidCayenneConfiguration { .. } => false,
+            Self::InvalidCayenneConfiguration { .. } | Self::ComponentNameTaken { .. } => false,
         }
     }
+}
+
+/// The Spicepod that declared each component name in an app. Two Spicepods may
+/// not declare components under one name: the runtime keeps one component per
+/// name, and which one it keeps depends on load order.
+#[derive(Default)]
+struct ComponentOwners(HashMap<(&'static str, String), (String, String)>);
+
+impl ComponentOwners {
+    /// Record `components`, the `(kind, name)` of each component `owner`
+    /// declares. Fails on a name another Spicepod declared; a name repeated
+    /// within one Spicepod is left to that Spicepod's own checks.
+    fn claim<'a>(
+        &mut self,
+        owner: &str,
+        components: impl IntoIterator<Item = (&'static str, &'a str)>,
+    ) -> Result<()> {
+        for (kind, name) in components {
+            let namespace = namespace(kind);
+            let component = format!("{kind} '{name}'");
+            match self.0.entry((namespace, resolved_name(namespace, name))) {
+                Entry::Vacant(entry) => {
+                    entry.insert((component, owner.to_string()));
+                }
+                Entry::Occupied(entry) => {
+                    let (first_component, first_owner) = entry.get();
+                    ensure!(
+                        first_owner == owner,
+                        ComponentNameTakenSnafu {
+                            owner,
+                            component,
+                            first_owner: first_owner.clone(),
+                            first_component: first_component.clone(),
+                        }
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The namespace the runtime keeps a component of `kind` in: datasets and views
+/// are tables; workers and rerankers share model names (a worker can be served
+/// as a model, and `rerank()` looks a name up among rerankers and models);
+/// scalar functions are also tools.
+fn namespace(kind: &'static str) -> &'static str {
+    match kind {
+        "view" => "dataset",
+        "worker" | "reranker" => "model",
+        "function" => "tool",
+        kind => kind,
+    }
+}
+
+/// `name` as the runtime resolves it in `namespace`, so that two spellings of
+/// one name compare equal. A dataset or view name is a SQL table reference:
+/// unquoted parts are lowercased, and a table with no schema is in `public`.
+/// Other names compare without regard to case.
+fn resolved_name(namespace: &str, name: &str) -> String {
+    if namespace != "dataset" {
+        return name.to_ascii_lowercase();
+    }
+    let mut parts = vec![];
+    let mut part = String::new();
+    let mut quote = None;
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q && chars.peek() == Some(&q) => {
+                chars.next();
+                part.push(c);
+            }
+            Some(q) if c == q => quote = None,
+            Some(_) => part.push(c),
+            None if c == '"' || c == '`' => quote = Some(c),
+            None if c == '.' => parts.push(std::mem::take(&mut part)),
+            None => part.push(c.to_ascii_lowercase()),
+        }
+    }
+    parts.push(part);
+    if parts.len() == 1 {
+        parts.insert(0, "public".to_string());
+    }
+    parts.join(".")
+}
+
+/// The `(kind, name)` of each component `spicepod` declares.
+fn component_names(spicepod: &Spicepod) -> impl Iterator<Item = (&'static str, &str)> {
+    fn of_kind<'a>(
+        kind: &'static str,
+        components: &'a [impl Nameable],
+    ) -> impl Iterator<Item = (&'static str, &'a str)> {
+        components
+            .iter()
+            .map(move |component| (kind, component.name()))
+    }
+    // Every field is named, so that a new kind of component cannot be missed.
+    let Spicepod {
+        version: _,
+        name: _,
+        extensions: _,
+        secrets: _,
+        catalogs,
+        datasets,
+        views,
+        models,
+        dependencies: _,
+        embeddings,
+        rerankers,
+        tools,
+        workers,
+        functions,
+        runtime: _,
+        management: _,
+        snapshots: _,
+    } = spicepod;
+    catalogs
+        .iter()
+        .map(|catalog| ("catalog", catalog.name.as_str()))
+        .chain(of_kind("dataset", datasets))
+        .chain(of_kind("view", views))
+        .chain(of_kind("model", models))
+        .chain(of_kind("embedding", embeddings))
+        .chain(of_kind("reranker", rerankers))
+        .chain(of_kind("tool", tools))
+        .chain(of_kind("worker", workers))
+        .chain(of_kind("function", functions))
 }
 
 /// Whether `dataset` reads published snapshots (`file_format: snapshot`).
@@ -309,6 +517,63 @@ fn reads_snapshots(dataset: &Dataset) -> bool {
         .as_ref()
         .and_then(|params| params.data.get("file_format"))
         .is_some_and(|format| format.as_string().trim().eq_ignore_ascii_case("snapshot"))
+}
+
+/// The names the app registers as SQL functions: its enabled `functions` and its
+/// `as_sql` tools, which the runtime registers only with `runtime.functions.enabled`.
+fn sql_function_names<'a>(
+    runtime: &Runtime,
+    functions: &'a [Function],
+    tools: &'a [Tool],
+) -> Vec<&'a str> {
+    if !runtime.functions.enabled {
+        return Vec::new();
+    }
+    functions
+        .iter()
+        .filter(|function| function.enabled)
+        .map(|function| function.name.as_str())
+        .chain(
+            tools
+                .iter()
+                .filter(|tool| tool.as_sql)
+                .map(|tool| tool.name.as_str()),
+        )
+        .collect()
+}
+
+/// Expands the calendar-field shorthands (`YEAR(x)`, `MONTH(x)`, `DAY(x)`) in each
+/// dataset's and view's acceleration `partition_by` to the `date_part` calls they
+/// stand for (see [`spicepod::partitioning::expand_date_part_shorthands`]), except
+/// a shorthand named in `sql_functions`, the app's own SQL functions. Each reader
+/// of an app's partition expressions (the accelerator, the partitioning Cayenne
+/// records, cluster partition assignment) then reads the one expression the
+/// engine plans.
+fn expand_partition_by_shorthands(
+    datasets: &mut [Dataset],
+    views: &mut [View],
+    sql_functions: &[&str],
+) {
+    let accelerations = datasets
+        .iter_mut()
+        .filter_map(|dataset| dataset.acceleration.as_mut())
+        .chain(
+            views
+                .iter_mut()
+                .filter_map(|view| view.acceleration.as_mut()),
+        );
+    for acceleration in accelerations {
+        for partition in &mut acceleration.partition_by {
+            if let std::borrow::Cow::Owned(expanded) =
+                spicepod::partitioning::expand_date_part_shorthands(
+                    &partition.expression,
+                    sql_functions,
+                )
+            {
+                partition.expression = expanded;
+            }
+        }
+    }
 }
 
 /// The file-mode Cayenne datasets of a Spicepod with the metastore directory each
@@ -693,7 +958,12 @@ impl AppBuilder {
     }
 
     #[must_use]
-    pub fn build(self) -> App {
+    pub fn build(mut self) -> App {
+        expand_partition_by_shorthands(
+            &mut self.datasets,
+            &mut self.views,
+            &sql_function_names(&self.runtime, &self.functions, &self.tools),
+        );
         App {
             name: self.name,
             secrets: self.secrets,
@@ -711,6 +981,7 @@ impl AppBuilder {
             runtime: self.runtime,
             management: self.management,
             snapshots: self.snapshots.map(Arc::new),
+            refused_components: vec![],
         }
     }
 
@@ -720,6 +991,29 @@ impl AppBuilder {
             .await
             .context(UnableToLoadSpicepodSnafu { path: path.clone() })?;
         Self::build_from_spicepod(spicepod_root, Spicepod::base_path(&path)).await
+    }
+
+    /// Build an app from a manifest file's contents, already read into memory.
+    ///
+    /// `manifest_path` is the file the bytes came from: errors name it, and
+    /// component references and dependencies resolve relative to its directory,
+    /// exactly as [`Self::build_from_path`] resolves them for that file. The
+    /// file itself is not reopened, so the app is built from the bytes the
+    /// caller read and checked.
+    pub async fn build_from_manifest_bytes(
+        bytes: Vec<u8>,
+        manifest_path: impl Into<PathBuf>,
+    ) -> Result<App> {
+        let path = manifest_path.into();
+        let base_path = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let spicepod_root = Spicepod::load_from_bytes(bytes, base_path.clone())
+            .await
+            .context(UnableToLoadSpicepodSnafu { path: path.clone() })?;
+        Self::build_from_spicepod(spicepod_root, base_path).await
     }
 
     pub async fn build_from_spicepod(spicepod: Spicepod, path: impl Into<PathBuf>) -> Result<App> {
@@ -777,20 +1071,45 @@ impl AppBuilder {
 
         let root_spicepod_name = spicepod.name.clone();
         let mut spicepods: Vec<Spicepod> = vec![];
+        let mut refused_components: Vec<RefusedComponent> = vec![];
+        let mut owners = ComponentOwners::default();
+        owners.claim("spicepod.yaml", component_names(&spicepod))?;
 
-        for dependency in &spicepod.dependencies {
+        for dependency_entry in &spicepod.dependencies {
+            let dependency = dependency_entry.from();
             let dependency_path = path.join("spicepods").join(dependency);
+            // A component that runs a program on the host is loaded from a
+            // dependency only when `spicepod.yaml` trusts it.
+            let mut admitted =
+                |component: spicepod::host_program::ComponentRef<'_>| match RefusedComponent::of(
+                    dependency_entry,
+                    component,
+                ) {
+                    Some(refused) => {
+                        refused_components.push(refused);
+                        false
+                    }
+                    None => true,
+                };
             let dependent_spicepod =
                 Spicepod::load(&dependency_path)
                     .await
                     .context(UnableToLoadSpicepodSnafu {
                         path: &dependency_path,
                     })?;
+            owners.claim(
+                &format!("Spicepod dependency '{dependency}'"),
+                component_names(&dependent_spicepod),
+            )?;
             for catalog in &dependent_spicepod.catalogs {
-                catalogs.push(catalog.clone());
+                if admitted(spicepod::host_program::ComponentRef::Catalog(catalog)) {
+                    catalogs.push(catalog.clone());
+                }
             }
             for dataset in &dependent_spicepod.datasets {
-                datasets.push(dataset.clone());
+                if admitted(spicepod::host_program::ComponentRef::Dataset(dataset)) {
+                    datasets.push(dataset.clone());
+                }
             }
             for view in &dependent_spicepod.views {
                 views.push(view.clone());
@@ -807,7 +1126,9 @@ impl AppBuilder {
             }
 
             for tool in &dependent_spicepod.tools {
-                tools.push(tool.clone());
+                if admitted(spicepod::host_program::ComponentRef::Tool(tool)) {
+                    tools.push(tool.clone());
+                }
             }
 
             for worker in &dependent_spicepod.workers {
@@ -849,6 +1170,11 @@ impl AppBuilder {
         if let Some(datasets) = cayenne_metastore_dir_conflict(&datasets) {
             return InvalidCayenneConfigurationSnafu { datasets }.fail();
         }
+        expand_partition_by_shorthands(
+            &mut datasets,
+            &mut views,
+            &sql_function_names(&runtime, &functions, &tools),
+        );
 
         Ok(App {
             name: root_spicepod_name,
@@ -867,13 +1193,14 @@ impl AppBuilder {
             runtime,
             management,
             snapshots: snapshots.map(Arc::new),
+            refused_components,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AccelerationMode, Error, cayenne_metastore_dir_conflict};
+    use super::{AccelerationMode, ComponentOwners, Error, cayenne_metastore_dir_conflict};
     use spicepod::{acceleration::Acceleration, component::dataset::Dataset, param::Params};
     use std::collections::HashMap;
     use util::spice_paths::spice_data_base_path;
@@ -1663,5 +1990,59 @@ mod tests {
             );
             assert_eq!(disabled.unread_snapshot_queues(), Vec::<String>::new());
         }
+    }
+
+    /// A dependency's component name is checked against the root's and earlier
+    /// dependencies' names, as the runtime resolves them.
+    #[test]
+    fn a_component_name_belongs_to_one_spicepod() {
+        let mut owners = ComponentOwners::default();
+        owners
+            .claim(
+                "spicepod.yaml",
+                [
+                    ("dataset", "orders"),
+                    ("model", "assistant"),
+                    ("tool", "lookup"),
+                ],
+            )
+            .expect("the root's names are free");
+        owners
+            .claim(
+                "Spicepod dependency 'a'",
+                [("embedding", "assistant"), ("tool", "fetch")],
+            )
+            .expect("a free name, or a name only an embedding uses, is free");
+
+        for (kind, name, first_kind, first_name) in [
+            ("view", "public.orders", "dataset", "orders"),
+            ("dataset", "ORDERS", "dataset", "orders"),
+            ("view", "\"orders\"", "dataset", "orders"),
+            ("worker", "assistant", "model", "assistant"),
+            ("reranker", "Assistant", "model", "assistant"),
+            ("function", "LOOKUP", "tool", "lookup"),
+        ] {
+            let error = owners
+                .claim("Spicepod dependency 'b'", [(kind, name)])
+                .expect_err("the name is taken");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Spicepod dependency 'b' declares {kind} '{name}', but spicepod.yaml already declares {first_kind} '{first_name}', and the runtime keeps one component per name: rename one of them."
+                )
+            );
+        }
+        let error = owners
+            .claim("Spicepod dependency 'b'", [("tool", "fetch")])
+            .expect_err("a dependency cannot take an earlier dependency's name");
+        assert!(
+            error
+                .to_string()
+                .contains("but Spicepod dependency 'a' already declares tool 'fetch'"),
+            "{error}"
+        );
+        owners
+            .claim("Spicepod dependency 'b'", [("view", "\"Orders\"")])
+            .expect("a quoted name keeps its case");
     }
 }

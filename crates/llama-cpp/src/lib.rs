@@ -24,6 +24,13 @@ limitations under the License.
     reason = "every fallible call returns this crate's `Error`, whose variants say what failed"
 )]
 
+// No Rust code reads `llama-cpp-src`: build.rs builds llama.cpp from the source
+// directory that package reports through its `links` metadata
+// (`DEP_LLAMA_CPP_SRC_ROOT`), which cargo passes only to a direct dependent's
+// build script. Naming it here keeps `cargo::unused_dependencies` from
+// reporting a dependency the build cannot do without.
+use llama_cpp_src as _;
+
 mod context;
 mod devices;
 mod log;
@@ -31,19 +38,25 @@ mod model;
 mod mtp;
 pub mod rpc;
 mod sampler;
+mod special;
 
 use std::sync::OnceLock;
 
-use snafu::Snafu;
+use snafu::{ResultExt, Snafu};
 
 pub use context::{Batch, Context, ContextParams, Truncation};
 pub use devices::gpu_free_memory;
 pub use model::{Model, ModelParams, Vocab};
 pub use mtp::{DraftKind, DraftRequest, Mtp, MtpParams};
 pub use sampler::Sampler;
+pub use special::{Markup, SpecialToken, words};
 
 /// The llama.cpp release this crate is built from, such as `v1.0.0`.
 pub const RELEASE: &str = env!("LLAMA_CPP_RELEASE");
+
+/// Where the build found the vocabularies llama.cpp tests its tokenizers with. For tests.
+#[doc(hidden)]
+pub const VOCABULARIES: &str = env!("LLAMA_CPP_VOCABULARIES");
 
 mod sys {
     //! The raw bindings bindgen generates from `llama.h` and the MTP shim.
@@ -84,6 +97,14 @@ pub enum Error {
     #[snafu(display("The text is too long for llama.cpp to tokenize: {bytes} bytes"))]
     TextTooLong { bytes: usize },
 
+    #[snafu(display("The special tokens of the model's vocabulary could not be read: {source}"))]
+    SpecialTokens { source: aho_corasick::BuildError },
+
+    #[snafu(display(
+        "The model's tokenizer could not read a special token that a message spells as text"
+    ))]
+    BrokenSpelling,
+
     #[snafu(display(
         "llama.cpp could not start MTP drafting with this model and its draft head: {reason}"
     ))]
@@ -109,6 +130,11 @@ pub enum Error {
 
     #[snafu(display("The grammar cannot be passed to llama.cpp: {source}"))]
     GrammarNul { source: std::ffi::NulError },
+
+    #[snafu(display(
+        "llama.cpp has no next token to pick: the grammar the reply is held to allows none of the model's tokens here"
+    ))]
+    NothingToPick,
 
     #[snafu(display("llama.cpp could not turn the JSON schema into a grammar: {reason}"))]
     JsonSchema { reason: String },
@@ -138,6 +164,32 @@ pub fn json_schema_to_grammar(schema: &str) -> Result<String> {
     };
     let reason = take(error);
     take(grammar).ok_or_else(|| Error::JsonSchema {
+        reason: reason.unwrap_or_else(|| "llama.cpp gave no reason".to_string()),
+    })
+}
+
+/// Checks that llama.cpp parses the GBNF `grammar` without a vocabulary, so a grammar that
+/// names a token by its text (`<think>`) fails; one by its id (`<[42]>`) parses. A repetition whose maximum is below its
+/// minimum (`"x"{3,1}`) fails rather than parsing without end.
+pub fn check_grammar(grammar: &str) -> Result<()> {
+    let c_grammar = std::ffi::CString::new(grammar).context(GrammarNulSnafu)?;
+    let mut error: *mut std::ffi::c_char = std::ptr::null_mut();
+    // SAFETY: `c_grammar` is NUL-terminated for the call, and `error` takes an owned string.
+    let parsed = unsafe { sys::spice_grammar_check(c_grammar.as_ptr(), &raw mut error) };
+    let reason = if error.is_null() {
+        None
+    } else {
+        // SAFETY: a non-null `error` is a string the shim allocated, read once, then freed.
+        let owned = unsafe { std::ffi::CStr::from_ptr(error) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { sys::spice_string_free(error) };
+        Some(owned)
+    };
+    if parsed == 1 {
+        return Ok(());
+    }
+    Err(Error::Grammar {
         reason: reason.unwrap_or_else(|| "llama.cpp gave no reason".to_string()),
     })
 }

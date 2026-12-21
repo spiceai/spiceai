@@ -39,9 +39,9 @@ limitations under the License.
 
 mod create_table;
 mod delete;
+mod dml_filters;
 mod insert;
 mod merge;
-pub mod physical_execs;
 mod update;
 
 use std::sync::Arc;
@@ -85,6 +85,7 @@ pub enum CatalogMode {
 
 /// Context for the statement planner, carrying catalog and cluster information.
 pub struct PlannerContext {
+    pub accelerator_engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
     /// The catalog mode determines whether statement-level interception is active.
     pub catalog_mode: CatalogMode,
 
@@ -113,6 +114,9 @@ pub struct PlannerContext {
 
 impl PlannerContext {
     fn cayenne_dml_handler(&self) -> DFResult<Arc<dyn CatalogDmlHandler>> {
+        self.accelerator_engine.as_ref().ok_or_else(|| {
+            data_accelerator_api::planning::engine_unavailable("plan a write to a Cayenne table")
+        })?;
         match self.cluster_role {
             Some(ClusterRole::Scheduler) => {
                 let Some(executor_registry) = &self.executor_registry else {
@@ -122,17 +126,28 @@ impl PlannerContext {
                     ));
                 };
 
-                Ok(Arc::new(
-                    crate::datafusion::cayenne_ddl::DistributedCayenneDmlHandler::new(
-                        Arc::clone(executor_registry),
-                        Some(self.io_runtime.clone()),
-                    ),
-                ) as Arc<dyn CatalogDmlHandler>)
+                let engine = self.accelerator_engine.as_ref().ok_or_else(|| {
+                    data_accelerator_api::planning::engine_unavailable(
+                        "plan a write to a Cayenne table",
+                    )
+                })?;
+                Ok(engine.distributed_dml_handler(
+                    Arc::clone(executor_registry),
+                    Some(self.io_runtime.clone()),
+                    Arc::new(crate::datafusion::RuntimePartitionExprResolver::new(Some(
+                        Arc::clone(engine),
+                    ))),
+                ))
             }
-            _ => Ok(Arc::new(cayenne::ddl::CayenneDmlHandler::new(
-                SPICE_DEFAULT_CATALOG,
-                SPICE_DEFAULT_SCHEMA,
-            )) as Arc<dyn CatalogDmlHandler>),
+            _ => Ok(self
+                .accelerator_engine
+                .as_ref()
+                .ok_or_else(|| {
+                    data_accelerator_api::planning::engine_unavailable(
+                        "plan a write to a Cayenne table",
+                    )
+                })?
+                .dml_handler(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA)),
         }
     }
 }
@@ -340,6 +355,14 @@ async fn plan_distributed_dml(
 ) -> DFResult<LogicalPlan> {
     let df_plan = plan_retaining_float_spellings(statement, session).await?;
 
+    if ctx.accelerator_engine.is_none()
+        && let LogicalPlan::Dml(dml) = &df_plan
+        && is_cayenne_table(session, &dml.table_name)
+    {
+        return Err(data_accelerator_api::planning::engine_unavailable(
+            "plan a write to a Cayenne table",
+        ));
+    }
     if !matches!(ctx.cluster_role, Some(ClusterRole::Scheduler)) {
         return Ok(df_plan);
     }

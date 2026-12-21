@@ -42,7 +42,7 @@ use datafusion::functions::core::union_extract::UnionExtractFun;
 use datafusion::physical_expr::create_physical_expr;
 use datafusion::prelude::arrow_cast;
 use datafusion_expr::execution_props::ExecutionProps;
-use datafusion_expr::{LogicalPlanBuilder, ScalarUDF, binary_expr, cast, col};
+use datafusion_expr::{LogicalPlanBuilder, ScalarUDF, binary_expr, cast, ident};
 use datafusion_functions_json::udfs::json_get_udf;
 use futures::future::join_all;
 use futures::{StreamExt, TryStreamExt};
@@ -208,7 +208,7 @@ impl SearchIndex for S3Vector {
                                 partition_record.num_rows(),
                             );
                             S3VectorIdentifier::Index {
-                                bucket_name: bucket_name.clone(),
+                                bucket_name,
                                 index_name,
                             }
                         }
@@ -282,9 +282,9 @@ impl SearchIndex for S3Vector {
                         s3_vectors_primary_key_cast(&self.primary_fields()),
                         metadata_columns_to_exprs(&self.metadata_columns),
                         vec![
-                            col(S3_VECTOR_EMBEDDING_NAME)
+                            ident(S3_VECTOR_EMBEDDING_NAME)
                                 .alias(embedding_col(&self.search_column())),
-                            binary_expr(lit(1.0), Operator::Minus, col(S3_VECTOR_DISTANCE_NAME))
+                            binary_expr(lit(1.0), Operator::Minus, ident(S3_VECTOR_DISTANCE_NAME))
                                 .alias(SEARCH_SCORE_COLUMN_NAME),
                         ],
                     ]
@@ -301,13 +301,12 @@ impl VectorIndex for S3Vector {
         self.table
             .schema
             .column_with_name(S3_VECTOR_EMBEDDING_NAME)
-            .map(|(_, f)| {
+            .map_or_default(|(_, f)| {
                 match f.data_type() {
                     DataType::FixedSizeList(_, dim) => *dim,
                     _ => unreachable!("S3 vector index schema is missing a 'FixedSizeList' field named '{S3_VECTOR_EMBEDDING_NAME}'")
                 }
             })
-            .unwrap_or_default()
     }
 
     /// Use a [`S3VectorsListTable`] and then:
@@ -332,7 +331,9 @@ impl VectorIndex for S3Vector {
                 [
                     s3_vectors_primary_key_cast(&self.primary_fields()),
                     metadata_columns_to_exprs(&self.metadata_columns),
-                    vec![col(S3_VECTOR_EMBEDDING_NAME).alias(embedding_col(&self.search_column()))],
+                    vec![
+                        ident(S3_VECTOR_EMBEDDING_NAME).alias(embedding_col(&self.search_column())),
+                    ],
                 ]
                 .concat(),
             )?
@@ -560,7 +561,7 @@ fn data_type_to_union_variant(dt: &DataType) -> &str {
 #[must_use]
 pub fn s3_vectors_primary_key_cast(primary_key: &[Field]) -> Vec<Expr> {
     match primary_key {
-        [f] => vec![cast(col(S3_VECTOR_PRIMARY_KEY_NAME), f.data_type().clone()).alias(f.name())],
+        [f] => vec![cast(ident(S3_VECTOR_PRIMARY_KEY_NAME), f.data_type().clone()).alias(f.name())],
         [] => vec![],
         cols => cols
             .iter()
@@ -575,7 +576,7 @@ pub fn s3_vectors_primary_key_cast(primary_key: &[Field]) -> Vec<Expr> {
                                 Expr::ScalarFunction(ScalarFunction {
                                     func: json_get_udf(),
                                     args: vec![
-                                        col(S3_VECTOR_PRIMARY_KEY_NAME),
+                                        ident(S3_VECTOR_PRIMARY_KEY_NAME),
                                         lit(col_name.clone()),
                                     ],
                                 }),
@@ -598,6 +599,7 @@ mod tests {
     use arrow::array::StringArray;
     use arrow_schema::Schema;
     use datafusion::scalar::ScalarValue;
+    use datafusion_expr::col;
     use llms::embeddings::EmbeddingInput;
     use s3_vectors::{
         CreateIndexInput, CreateVectorBucketInput, DataType as S3DataType, DistanceMetric,

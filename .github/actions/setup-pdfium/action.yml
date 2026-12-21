@@ -1,0 +1,104 @@
+name: Set up PDFium
+description: >-
+  Puts the PDFium archive pinned in .github/ci-cache/pins.json where the build script of
+  liteparse-pdfium-sys looks for it, so the build does not download it. The archive comes
+  through .github/scripts/cached_fetch.sh, from the CI cache when the job has one and from
+  the GitHub release otherwise, and is checked against its pinned SHA-256 either way. Linux
+  only. When the archive cannot be fetched, the build script downloads it itself, as it
+  does without this action.
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch PDFium
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        github_dir="$ACTION_PATH/../.."
+
+        # liteparse-pdfium-sys's build script downloads one archive per target from
+        # run-llama/pdfium-binaries, without a retry, and fails the build when the download
+        # does. It skips the download when the archive is already unpacked in its cache
+        # directory, which is what this step arranges. On macOS the build script also
+        # rewrites the dylib's install name after unpacking, so it is left to download there.
+        case "$(uname -s)-$(uname -m)" in
+          Linux-x86_64) asset=pdfium-linux-x64 ;;
+          Linux-aarch64) asset=pdfium-linux-arm64 ;;
+          *)
+            echo "No PDFium prefetch on $(uname -s) $(uname -m); liteparse-pdfium-sys's build script downloads it."
+            exit 0
+            ;;
+        esac
+
+        read -r crate crate_version tag sha256 url < <(python3 - "$github_dir/ci-cache/pins.json" "$asset" <<'PY'
+        import json, sys
+        from urllib.parse import quote
+        pin = json.load(open(sys.argv[1]))["pdfium"]
+        asset = sys.argv[2]
+        if asset not in pin["sha256"]:
+            sys.exit(f"pins.json pins no PDFium {pin['tag']} archive {asset}")
+        url = pin["url"].format(tag=quote(pin["tag"], safe=""), asset=asset)
+        print(pin["crate"], pin["crate_version"], pin["tag"], pin["sha256"][asset], url)
+        PY
+        )
+        if [ -z "${url:-}" ]; then
+          echo "::error::Could not read the PDFium pin for $asset from .github/ci-cache/pins.json."
+          exit 1
+        fi
+
+        # The build script names the release it downloads in its source, so the pin is
+        # good only for the crate version it was taken from. After a bump, leave the
+        # download to the build script rather than unpack a release it does not use.
+        locked="$(python3 - "${GITHUB_WORKSPACE:-.}/Cargo.lock" "$crate" <<'PY'
+        import re, sys
+        lock = open(sys.argv[1]).read()
+        name = re.escape(sys.argv[2])
+        print(" ".join(sorted(set(re.findall(r'name = "' + name + r'"\nversion = "([^"]+)"', lock)))))
+        PY
+        )"
+        if [ -z "$locked" ]; then
+          echo "Cargo.lock has no $crate, so nothing in this build downloads PDFium."
+          exit 0
+        fi
+        if [[ " $locked " != *" $crate_version "* ]]; then
+          echo "::warning::.github/ci-cache/pins.json pins PDFium $tag for $crate $crate_version, but Cargo.lock has $crate $locked, so its build script downloads PDFium itself. Update the pdfium entry in pins.json to the release that version names (PDFIUM_RELEASE_TAG in its build.rs)."
+          exit 0
+        fi
+
+        # The build script's cache directory: ${XDG_CACHE_HOME:-$HOME/.cache}/pdfium-rs/<tag
+        # with / as _>/<asset>, holding the archive's lib/ and include/.
+        dest="${XDG_CACHE_HOME:-$HOME/.cache}/pdfium-rs/${tag//\//_}/$asset"
+        if [ -d "$dest/lib" ] && [ -d "$dest/include" ]; then
+          echo "PDFium $tag ($asset) is already in $dest."
+          exit 0
+        fi
+
+        work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pdfium.XXXXXX")"
+        trap 'rm -rf "$work"' EXIT
+        if ! bash "$github_dir/scripts/cached_fetch.sh" "$sha256" "$work/$asset.tgz" "$url"; then
+          echo "::warning::Could not fetch PDFium $tag ($asset); liteparse-pdfium-sys's build script will try to download it itself."
+          exit 0
+        fi
+        mkdir "$work/unpacked"
+        tar -xzf "$work/$asset.tgz" -C "$work/unpacked"
+        if [ ! -d "$work/unpacked/lib" ] || [ ! -d "$work/unpacked/include" ]; then
+          echo "::error::The PDFium $tag archive $asset.tgz matches its pinned SHA-256 but has no lib/ and include/ at its root, which liteparse-pdfium-sys's build script needs. Check the pdfium entry in .github/ci-cache/pins.json."
+          exit 1
+        fi
+
+        # Move it in under a temporary name beside the destination and rename it, so a
+        # build that starts meanwhile sees the whole directory or none of it.
+        mkdir -p "$(dirname "$dest")"
+        staging="$dest.setup-pdfium-$$"
+        rm -rf "$staging"
+        mv "$work/unpacked" "$staging"
+        if ! mv -T "$staging" "$dest" 2>/dev/null; then
+          rm -rf "$staging"
+          [ -d "$dest/lib" ] && [ -d "$dest/include" ] || {
+            echo "::error::Could not move PDFium $tag into $dest."
+            exit 1
+          }
+        fi
+        echo "PDFium $tag ($asset) is in $dest for liteparse-pdfium-sys's build script."

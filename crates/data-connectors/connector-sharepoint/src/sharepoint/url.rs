@@ -115,8 +115,7 @@ impl SharepointUrl {
         // which handles decoding correctly without double-encoding.
         let path_segments: Vec<&str> = url
             .path_segments()
-            .map(|s| s.filter(|seg| !seg.is_empty()).collect())
-            .unwrap_or_default();
+            .map_or_default(|s| s.filter(|seg| !seg.is_empty()).collect());
 
         let (drive, remaining_encoded) = match kind {
             "me" => (DriveRef::Me, path_segments.as_slice()),

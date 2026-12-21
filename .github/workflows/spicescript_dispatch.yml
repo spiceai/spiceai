@@ -56,13 +56,27 @@ jobs:
           RUN_ID: ${{ inputs.run_id }}
         run: |
           set -euo pipefail
-          names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+          names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" --paginate \
             -q '.artifacts[] | select(.expired | not) | .name')
           has() { grep -qx "$1" <<<"$names"; }
-          # An E2E Test CI run holds spice and spiced in one artifact; a release
-          # or nightly build holds each in its own tarball.
+          # An E2E Test CI run holds spiced in build_linux_x86_64 and the spice CLI
+          # in build_linux_x86_64_cli, which its `Build Linux x64 CLI binaries` job
+          # uploads; a run of a workflow file without that job holds both in
+          # build_linux_x86_64. A release or nightly build holds each in its own
+          # tarball.
           if has build_linux_x86_64; then
-            spiced=build_linux_x86_64; spice=build_linux_x86_64
+            spiced=build_linux_x86_64
+            if has build_linux_x86_64_cli; then
+              spice=build_linux_x86_64_cli
+            else
+              jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100&filter=latest" --paginate \
+                -q '.jobs[].name')
+              if grep -qx 'Build Linux x64 CLI binaries' <<<"$jobs"; then
+                echo "::error::Run $RUN_ID built the spice CLI in its own job but holds no unexpired build_linux_x86_64_cli artifact, so its spiced cannot be tested with its own CLI. Rerun that job, or pick a run that holds both."
+                exit 1
+              fi
+              spice=build_linux_x86_64
+            fi
           elif has spiced_linux_x86_64; then
             spiced=spiced_linux_x86_64
             spice=$(has spice_linux_x86_64 && echo spice_linux_x86_64 || true)
@@ -110,10 +124,10 @@ jobs:
           minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
           minio_session_token: ${{ steps.rustfs.outputs.session-token }}
 
-      - name: Build spicescript
+      - name: Build testoperator
         uses: $/.github/actions/build-tool
         with:
-          package: spicescript
+          package: testoperator
 
   test:
     name: 'spicescript (${{ matrix.partition }})'
@@ -183,11 +197,11 @@ jobs:
           minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
           minio_session_token: ${{ steps.rustfs.outputs.session-token }}
 
-      - name: Download spicescript
+      - name: Download testoperator
         id: spicescript
         uses: $/.github/actions/build-tool
         with:
-          package: spicescript
+          package: testoperator
 
       # Scripts pull images as they start, so the login has to last the whole job.
       - name: Login to DockerHub
@@ -199,9 +213,15 @@ jobs:
         with:
           username: ${{ vars.DOCKERHUB_ORGANIZATION }}
 
+      - name: Configure apt mirrors
+        uses: $/.github/actions/configure-apt
+
       - name: Install the AWS CLI
         run: |
-          command -v unzip >/dev/null || { sudo apt-get update && sudo apt-get install -y unzip; }
+          if ! command -v unzip >/dev/null; then
+            bash .github/scripts/apt_get_update.sh
+            sudo apt-get install -y unzip
+          fi
           if ! command -v aws >/dev/null; then
             curl -fsSL -o "$RUNNER_TEMP/awscliv2.zip" https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
             unzip -q "$RUNNER_TEMP/awscliv2.zip" -d "$RUNNER_TEMP"
@@ -214,6 +234,9 @@ jobs:
             https://github.com/duckdb/duckdb/releases/download/v1.5.5/duckdb_cli-linux-amd64.zip
           unzip -o "$RUNNER_TEMP/duckdb.zip" -d "$RUNNER_TEMP/duckdb"
           echo "$RUNNER_TEMP/duckdb" >> "$GITHUB_PATH"
+
+      - name: Install SQLite CLI and ADBC driver
+        uses: $/.github/actions/setup-sqlite-adbc
 
       - name: Authenticate the Hugging Face cache
         uses: $/.github/actions/hf-cache-auth
@@ -233,7 +256,7 @@ jobs:
           for entry in "${script_paths[@]}"; do
             [[ "$entry" != -* ]] || { echo "::error::scripts entry '$entry' starts with '-'; give script paths only"; exit 1; }
           done
-          "${{ steps.spicescript.outputs.path }}" --jobs 4 \
+          "${{ steps.spicescript.outputs.path }}" script --jobs 4 \
             --partition ${{ matrix.partition }} \
             --spiced "$SPICED" \
             --spice-cli "$SPICE_CLI" \

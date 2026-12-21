@@ -472,6 +472,54 @@ async fn delete_faults_match_each_path() {
     }
 }
 
+/// A held delete stays in flight: the object is kept, and the paths after it
+/// in the stream wait, until `deliver` applies it; the caller hears only on
+/// `respond`.
+#[tokio::test]
+async fn held_delete_lands_only_on_delivery() {
+    let directory = tempfile::tempdir().expect("directory");
+    for inner in backends(directory.path()) {
+        let store = Arc::new(FaultStore::new(Arc::clone(&inner)));
+        for name in ["h/a", "h/b"] {
+            inner
+                .put(&Path::from(name), Bytes::from(name).into())
+                .await
+                .expect("seed");
+        }
+        store.arm(Op::Delete, |p| p.as_ref() == "h/a", Fault::Hold);
+        let caller = Arc::clone(&store);
+        let task = tokio::spawn(async move {
+            caller
+                .delete_stream(
+                    futures::stream::iter(["h/a", "h/b"].map(|p| Ok(Path::from(p)))).boxed(),
+                )
+                .map(|r| r.map(|p| p.to_string()).map_err(|e| e.to_string()))
+                .collect::<Vec<_>>()
+                .await
+        });
+        let id = store.wait_held(None).await;
+        assert!(!task.is_finished());
+        assert_eq!(stored(&inner, "h/a").await.as_deref(), Some(&b"h/a"[..]));
+        assert_eq!(stored(&inner, "h/b").await.as_deref(), Some(&b"h/b"[..]));
+        assert_eq!(ops(&store), vec![], "nothing applied while held");
+        store.deliver(id).await.expect("deliver");
+        assert_eq!(stored(&inner, "h/a").await, None);
+        assert!(!task.is_finished(), "the caller waits for the response");
+        store.respond(id).expect("respond");
+        let answers = task.await.expect("join");
+        assert_eq!(answers, vec![Ok("h/a".into()), Ok("h/b".into())]);
+        assert_eq!(stored(&inner, "h/b").await, None);
+        assert_eq!(
+            ops(&store),
+            vec![
+                (Op::Delete, "h/a".into(), true),
+                (Op::Delete, "h/b".into(), true)
+            ]
+        );
+        println!("{inner}: a held delete lands on delivery, answers on respond");
+    }
+}
+
 #[tokio::test]
 async fn copy_and_rename_faults_refuse_or_apply() {
     let directory = tempfile::tempdir().expect("directory");
@@ -584,5 +632,97 @@ async fn listing_faults_refuse_every_listing_call() {
             "an unfaulted offset listing is logged once"
         );
         println!("{inner}: list, list_with_offset and list_with_delimiter faults");
+    }
+}
+
+/// Concurrent increments land exactly once when writes are applied but their
+/// response is lost, refused before they apply, or applied and then reported as
+/// the conflict a client's retry of a 5xx sees. Removing the counter's record
+/// of each writer's applied increments makes those writes apply twice.
+///
+/// One writer meets every fault on its own write, so the exact outcomes are
+/// known; eight writers add contention, where a fault can also meet a write
+/// that was going to lose its race anyway.
+#[tokio::test]
+async fn concurrent_increments_resolve_lost_and_retried_writes() {
+    let dir = tempfile::tempdir().expect("directory");
+    for writers in [1, 8] {
+        let local_root = dir.path().join(format!("w{writers}"));
+        std::fs::create_dir(&local_root).expect("local root");
+        let backends: Vec<(&str, Arc<dyn ObjectStore>)> = vec![
+            ("memory", Arc::new(object_store::memory::InMemory::new())),
+            (
+                "local",
+                Arc::new(LocalConditionalPut::new_durable(&local_root).expect("local")),
+            ),
+        ];
+        for (backend, inner) in backends {
+            let case = format!("{backend} with {writers} writers");
+            let store = Arc::new(FaultStore::new(inner));
+            // Three writes with an unknown outcome stay within the budget one
+            // increment allows, whichever writers they fall on.
+            store.arm(Op::Create, |_| true, Fault::DropResponse);
+            store.arm(Op::Cas, |_| true, Fault::DropResponse);
+            store.arm(Op::Cas, |_| true, Fault::Fail);
+            for _ in 0..3 {
+                store.arm(Op::Cas, |_| true, Fault::RetriedConflict);
+            }
+            let path = Path::from("counter/doc.json");
+            let outcomes = crate::s3_integration::concurrent_increments(
+                Arc::clone(&store) as Arc<dyn ObjectStore>,
+                &path,
+                writers,
+            )
+            .await;
+
+            assert_eq!(
+                outcomes.uncertain, 3,
+                "{case}: the three injected unknown outcomes"
+            );
+            if writers == 1 {
+                // The two lost responses and the three retried conflicts all
+                // carried this writer's applied increment.
+                assert_eq!(
+                    (outcomes.own_after_unknown, outcomes.own_after_conflict),
+                    (2, 3),
+                    "{case}: every applied write that looked lost was recognized"
+                );
+            }
+            let landed = store
+                .log()
+                .into_iter()
+                .filter(|applied| {
+                    matches!(applied.op, Op::Create | Op::Cas) && applied.result.is_ok()
+                })
+                .count();
+            let expected = writers
+                * usize::try_from(crate::s3_integration::INCREMENTS_PER_WRITER).expect("fits");
+            assert_eq!(
+                landed, expected,
+                "{case}: every increment is written exactly once"
+            );
+            // Every armed fault fired: a later create or update would otherwise
+            // still meet one.
+            let probe = Path::from("probe");
+            let created = store
+                .put_opts(
+                    &probe,
+                    Bytes::from_static(b"probe").into(),
+                    PutOptions::from(PutMode::Create),
+                )
+                .await
+                .expect("no fault left armed for a create");
+            store
+                .put_opts(
+                    &probe,
+                    Bytes::from_static(b"probe again").into(),
+                    PutOptions::from(PutMode::Update(UpdateVersion {
+                        e_tag: created.e_tag,
+                        version: created.version,
+                    })),
+                )
+                .await
+                .expect("no fault left armed for an update");
+        }
     }
 }

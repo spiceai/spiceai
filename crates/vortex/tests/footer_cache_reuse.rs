@@ -52,9 +52,26 @@ const INITIAL_READ_SIZE: u64 = MAX_POSTSCRIPT_SIZE as u64 + EOF_SIZE as u64;
 /// Records the byte range of every `GET`, as `(start, end)` with `None` for an
 /// open end.
 #[derive(Debug)]
-struct RecordingStore {
+pub(super) struct RecordingStore {
     inner: InMemory,
     gets: Mutex<Vec<(String, GetRange)>>,
+}
+
+impl RecordingStore {
+    pub(super) fn new() -> Self {
+        Self {
+            inner: InMemory::new(),
+            gets: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn clear_gets(&self) {
+        self.gets.lock().clear();
+    }
+
+    pub(super) fn gets(&self) -> Vec<(String, GetRange)> {
+        self.gets.lock().clone()
+    }
 }
 
 impl fmt::Display for RecordingStore {
@@ -118,7 +135,12 @@ impl ObjectStore for RecordingStore {
     }
 }
 
-async fn write_file(store: &Arc<dyn ObjectStore>, name: &str, ids: &[i64], values: &[i64]) -> u64 {
+pub(super) async fn write_file(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+    ids: &[i64],
+    values: &[i64],
+) -> u64 {
     let session = VortexSession::default();
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -151,9 +173,13 @@ async fn write_file(store: &Arc<dyn ObjectStore>, name: &str, ids: &[i64], value
     store.head(&path).await.expect("head written file").size
 }
 
-async fn aggregate(ctx: &SessionContext) -> (i64, i64) {
+/// The row count, `sum(v)` and `max(id)` of the table. The filter keeps the
+/// answer from being read off the file's statistics, and `max(id)` makes the
+/// scan read `id` as well as `v`: the filter alone would not, since the file's
+/// statistics prove `id >= 0` for every row and the scan leaves it out.
+async fn aggregate(ctx: &SessionContext) -> (i64, i64, i64) {
     let batches = ctx
-        .sql("SELECT count(*) AS n, sum(v) AS s FROM t WHERE id >= 0")
+        .sql("SELECT count(*) AS n, sum(v) AS s, max(id) AS m FROM t WHERE id >= 0")
         .await
         .expect("plan aggregate")
         .collect()
@@ -169,7 +195,7 @@ async fn aggregate(ctx: &SessionContext) -> (i64, i64) {
             .expect("aggregate is i64")
             .value(0)
     };
-    (value(0), value(1))
+    (value(0), value(1), value(2))
 }
 
 async fn assert_exact_rows(ctx: &SessionContext, ids: &[i64], values: &[i64]) {
@@ -206,10 +232,7 @@ async fn assert_exact_rows(ctx: &SessionContext, ids: &[i64], values: &[i64]) {
 }
 
 async fn setup(ids: &[i64], values: &[i64]) -> (Arc<RecordingStore>, SessionContext, u64) {
-    let recording = Arc::new(RecordingStore {
-        inner: InMemory::new(),
-        gets: Mutex::new(Vec::new()),
-    });
+    let recording = Arc::new(RecordingStore::new());
     let store = Arc::clone(&recording) as Arc<dyn ObjectStore>;
     let size = write_file(&store, "data/part-000.vortex", ids, values).await;
 
@@ -252,6 +275,7 @@ async fn small_file_scans_keep_one_full_file_read() {
     let expected = (
         i64::try_from(values.len()).expect("row count fits i64"),
         values.iter().sum::<i64>(),
+        *ids.iter().max().expect("ids are not empty"),
     );
 
     for scan in 1..=2 {
@@ -283,6 +307,7 @@ async fn large_file_second_scan_reuses_the_footer() {
     let expected = (
         i64::try_from(values.len()).expect("row count fits i64"),
         values.iter().sum::<i64>(),
+        *ids.iter().max().expect("ids are not empty"),
     );
 
     // A footer request reaches EOF; data segment requests stop before it.
@@ -341,6 +366,7 @@ async fn initial_tail_read_keeps_prefetched_column_data() {
     let expected = (
         i64::try_from(values.len()).expect("row count fits i64"),
         values.iter().sum::<i64>(),
+        *ids.iter().max().expect("ids are not empty"),
     );
 
     for scan in 1..=2 {

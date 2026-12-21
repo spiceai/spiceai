@@ -122,13 +122,13 @@ jobs:
       # so we don't need to specify it separately
       - name: Check all feature combinations
         run: |
-          cargo hack check --each-feature --profile lint \
+          cargo hack check --locked --each-feature --profile lint \
             --exclude-features default,extended_tests,models,cuda,metal,mcp,odbc,release,kafka,iceberg-write,snapshots,tpc-extension,spark,s3_vectors,bedrock,nfs
         env:
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
 
       - name: Check runtime/openapi feature
-        run: cargo check --no-default-features --features runtime/openapi --profile lint
+        run: cargo check --locked --no-default-features --features runtime/openapi --profile lint
         env:
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
 
@@ -142,12 +142,12 @@ jobs:
       # graph, which both costs far more and re-admits the feature unification the check
       # exists to escape.
       - name: Check runtime-tools/mcp feature
-        run: cargo check -p runtime-tools --features mcp --profile lint
+        run: cargo check --locked -p runtime-tools --features mcp --profile lint
         env:
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
 
       - name: Check snapshots feature
-        run: cargo check --no-default-features --features snapshots --profile lint
+        run: cargo check --locked --no-default-features --features snapshots --profile lint
         env:
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
 

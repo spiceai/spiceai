@@ -44,7 +44,68 @@ pub trait AuthPrincipal {
     fn stable_id(&self) -> Option<Cow<'_, str>> {
         None
     }
+
+    /// Whether query results computed for this principal may be cached in, and served from, the
+    /// results cache that callers without credentials share. Only a principal that reads exactly
+    /// what those callers read may say so: the local operator does, as every caller of a runtime
+    /// without `runtime.auth` reads every dataset, and the results cache never stores what
+    /// differs between callers (`runtime` tables, and functions that are not immutable, such as
+    /// `current_user()`). What it owns keeps its `stable_id` scope.
+    ///
+    /// The default, `false`, keeps the principal's results to itself, which is always safe.
+    fn results_cache_is_shared(&self) -> bool {
+        false
+    }
 }
+/// The [`AuthPrincipal::username`] of every [`ApiKey`] principal.
+pub const API_KEY_USERNAME: &str = "api_key_auth";
+
+/// Whether `principal` is an API key from `runtime.auth.api-key.keys`.
+#[must_use]
+pub fn is_api_key(principal: &dyn AuthPrincipal) -> bool {
+    principal.username() == API_KEY_USERNAME
+}
+
+/// How a caller whose credentials do not allow writes gets write access: the end of every
+/// refusal it gets.
+pub const HOW_TO_WRITE_WITH_A_KEY: &str = "Retry with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`). See https://spiceai.org/docs/api/auth";
+
+/// Whether `principal` may write: it is in the `write` or `read_write` group, as a read-write
+/// API key and a verified mTLS client are. The one definition of write access a tool call is
+/// authorized against.
+#[must_use]
+pub fn principal_has_write_access(principal: &AuthPrincipalRef) -> bool {
+    principal
+        .groups()
+        .iter()
+        .any(|group| *group == "write" || *group == "read_write")
+}
+
+/// The runtime itself, running work the Spicepod configured rather than serving a caller: a
+/// worker's scheduled prompt. It has write access, as the operator who configured the work
+/// does, so the work may call the read-write tools its model has.
+///
+/// Work the runtime does with no principal at all may only read through tools, so running as
+/// this principal is how such work states that it acts for the operator.
+pub struct SystemPrincipal;
+
+impl AuthPrincipal for SystemPrincipal {
+    fn username(&self) -> &'static str {
+        "spice_system"
+    }
+
+    fn groups(&self) -> &[&str] {
+        &["read_write"]
+    }
+
+    /// Its own identity, never the anonymous one: what the runtime's own work leaves behind for
+    /// its caller (the tool steps a model took, kept so a conversation can continue) must not
+    /// be restored for an anonymous request.
+    fn stable_id(&self) -> Option<Cow<'_, str>> {
+        Some(Cow::Borrowed("system:spice"))
+    }
+}
+
 pub trait AuthRequestContext {
     /// Sets the current authentication principal for the request context.
     ///
@@ -69,7 +130,7 @@ pub enum AuthVerdict {
 
 impl AuthPrincipal for ApiKey {
     fn username(&self) -> &'static str {
-        "api_key_auth"
+        API_KEY_USERNAME
     }
 
     fn groups(&self) -> &[&str] {

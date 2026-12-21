@@ -536,8 +536,7 @@ pub(crate) fn is_llm_file(p: &Path) -> bool {
     };
     let extension = p
         .extension()
-        .map(|e| e.to_string_lossy().to_string())
-        .unwrap_or_default();
+        .map_or_default(|e| e.to_string_lossy().to_string());
 
     // `extension == "safetensors" || filename == "pytorch_model.bin"` also true for embeddings.
     extension == "gguf"
