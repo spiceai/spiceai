@@ -241,15 +241,18 @@ pub(crate) fn collect_indexes_from_provider(
 /// inside them are not silently missed. These indexes receive write lifecycle hooks alongside
 /// accelerator refreshes.
 ///
-/// Uses `try_table_provider_sync` to avoid blocking when the federated provider is deferred
-/// (e.g. during schema evolution). If the provider is not yet available, returns an empty list.
+/// Does not wait for a deferred federated provider (e.g. during schema evolution): until it
+/// resolves, the list is empty, unless the dataset serves its acceleration with refreshes
+/// paused, whose indexes are kept on the source's provider
+/// ([`FederatedTable::index_provider_sync_ref`]) and are rebuilt from the acceleration and
+/// kept in step with it like any other.
 pub(crate) fn indexes_from_federated(
     federated: &FederatedTable,
 ) -> Vec<Arc<dyn spice_table::Index + Send + Sync>> {
-    let Some(root) = federated.try_table_provider_sync() else {
+    let Some(root) = federated.index_provider_sync_ref() else {
         return Vec::new();
     };
-    collect_indexes_from_provider(&root)
+    collect_indexes_from_provider(root)
 }
 
 /// Collects every index attached to this dataset, from both sides of the accelerated table.

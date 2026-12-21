@@ -176,11 +176,11 @@ pub struct DeferredTableProvider {
     failed_attempts: watch::Receiver<FailedAttempts>,
     /// Wakes the background task from its backoff to try the source again now.
     retry_now: Arc<Notify>,
-    /// The source's provider, for a dataset that keeps serving the rows its acceleration
-    /// holds with refreshes paused because this Spice version reads a column as another
-    /// type. Search finds the indexes over those rows on it (they are kept with the
-    /// connector's provider); nothing scans or refreshes from it. See
-    /// [`FederatedTable::index_provider_sync_ref`].
+    /// The source's provider, for a dataset registered to keep serving the rows its
+    /// acceleration holds with refreshes paused because this Spice version reads a column
+    /// as another type. Its search indexes are kept with the connector's provider: they
+    /// are filled from the acceleration as it starts, and searches find them here.
+    /// Nothing scans or refreshes from it. See [`FederatedTable::index_provider_sync_ref`].
     index_side: Arc<OnceLock<Arc<dyn TableProvider>>>,
 }
 
@@ -931,8 +931,6 @@ impl FederatedTable {
         let (failed_attempts_tx, failed_attempts) = watch::channel(FailedAttempts::default());
         let retry_now = Arc::new(Notify::new());
         let task_retry_now = Arc::clone(&retry_now);
-        let index_side = Arc::new(OnceLock::new());
-        let task_index_side = Arc::clone(&index_side);
         tokio::spawn(async move {
             let mut backoff = FibonacciBackoffBuilder::new().max_retries(None).build();
             let tracer = OnceTracer::new();
@@ -977,9 +975,11 @@ impl FederatedTable {
                                     retyping::decide(retypes.clone(), &constraint_columns, stored)
                                 });
                                 if let Some(OwnRetyping::Pause { retypes, refused }) = decision {
-                                    // Paused, it serves what it held, search indexes
-                                    // included.
-                                    let _ = task_index_side.set(Arc::clone(&table_provider));
+                                    // Its search indexes stay unattached: they were not
+                                    // filled from the acceleration when it started, so a
+                                    // search would answer from an empty index. A search
+                                    // reports the dataset has none until a restart, which
+                                    // fills them as it registers the dataset paused.
                                     warn_once!(
                                         tracer,
                                         "{}",
@@ -1061,7 +1061,7 @@ impl FederatedTable {
             source_reached,
             failed_attempts,
             retry_now,
-            index_side,
+            index_side: Arc::new(OnceLock::new()),
         }
     }
 }

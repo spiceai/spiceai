@@ -1409,9 +1409,10 @@ impl Refresher {
     }
 
     /// Whether the source provider is still deferred, so indexes layered over it
-    /// have not attached yet.
+    /// have not attached yet. A dataset that serves its acceleration with refreshes
+    /// paused has its indexes attached, though its source never resolves.
     pub(crate) fn source_pending(&self) -> bool {
-        self.federated.try_table_provider_sync().is_none()
+        self.federated.index_provider_sync_ref().is_none()
     }
 
     /// Waits for a source provider that was deferred at the replica's first look
