@@ -219,7 +219,9 @@ steps:
     only: [localpod]
   # Paused: asked to refresh, it serves the stored rows, without the new one, and
   # says why, once. The refresh waits on the source the pause never resolves, so
-  # none runs, where the refreshes of r are recorded.
+  # none runs, where a refresh of r asked for at the same time is recorded.
+  - refresh: { dataset: r, wait: false }
+    only: [full, append, object-native]
   - refresh: { dataset: kd, wait: false }
     except: [localpod]
   - query: SELECT id, arrow_typeof(id) AS ty, note FROM kd
@@ -229,7 +231,7 @@ steps:
   - query: SELECT count(*) > 0 AS ran FROM runtime.task_history WHERE task = 'acceleration_refresh' AND input = 'r'
     expect: { rows: [['true']] }
     eventually: 30s
-    only: [full, append]
+    only: [full, append, object-native]
   - query: SELECT count(*) AS n FROM runtime.task_history WHERE task = 'acceleration_refresh' AND input = 'kd'
     expect: { rows: [['0']] }
     consistently: 5s
