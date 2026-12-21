@@ -3104,6 +3104,22 @@ impl PlacedTable {
         }
     }
 
+    /// Every object under the table's data folder in its store.
+    async fn data_objects(&self) -> std::collections::BTreeSet<String> {
+        use futures::TryStreamExt;
+        let prefix = ObjectStorePath::from(
+            self.data_url
+                .strip_prefix("s3://bucket/")
+                .expect("the data url is in the bucket"),
+        );
+        self.bucket
+            .list(Some(&prefix))
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await
+            .expect("list the data folder")
+    }
+
     /// The ids the table holds once reopened from a fresh catalog on its store, as
     /// after a restart.
     async fn ids_after_reopen(&self, name: &str) -> Vec<i64> {
@@ -3213,6 +3229,7 @@ async fn a_grouped_pass_missing_a_group_is_not_committed() {
     provider
         .test_drop_last_merge_group
         .store(true, Ordering::Release);
+    let objects_before = placed.data_objects().await;
     let refused = provider
         .rewrite_current_snapshot_small_file_subset(
             &whole_set(&listed.files),
@@ -3226,6 +3243,12 @@ async fn a_grouped_pass_missing_a_group_is_not_committed() {
         other => panic!("the pass must refuse with the row check's error, got {other:?}"),
     };
     assert_eq!(message, subset_rewrite_row_count_mismatch(280, 400, 20, 0));
+    // The groups that ran wrote their files before the check; the refusal deletes them.
+    assert_eq!(
+        placed.data_objects().await,
+        objects_before,
+        "the refused pass leaves no file of its own and removes none of the table's"
+    );
 
     let after = list_current(provider).await;
     assert_eq!(
