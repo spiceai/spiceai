@@ -15,6 +15,8 @@ limitations under the License.
 */
 
 use super::composite_flight_service::CompositeFlightService;
+use super::peer::ClusterPeerLayer;
+use super::scheduler_grpc::ClusterSchedulerGrpc;
 use crate::Runtime;
 use crate::auth::EndpointAuth;
 use crate::cluster::ExecutorRegistry;
@@ -28,6 +30,7 @@ use ballista_core::serde::protobuf::scheduler_grpc_server::SchedulerGrpcServer;
 use governor::RateLimiter;
 use runtime_auth::layer::flight::BasicAuthLayer;
 use runtime_proto::cluster_service_server::ClusterServiceServer;
+use runtime_proto::publisher_service_server::PublisherServiceServer;
 use runtime_tls::flight_incoming::tls_incoming;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -141,9 +144,15 @@ pub async fn start_internal_cluster_server(
         });
     }
 
-    let scheduler_grpc_server = SchedulerGrpcServer::from_arc(scheduler)
-        .max_decoding_message_size(usize::MAX)
-        .max_encoding_message_size(usize::MAX);
+    // Requests on this port are executors' reports — task statuses, shuffle output
+    // locations — never plans: the scheduler's own query path calls the job
+    // methods in process. Responses carry the tasks' plans, so they stay unbounded.
+    let scheduler_grpc_server = SchedulerGrpcServer::new(ClusterSchedulerGrpc::new(
+        scheduler,
+        Arc::clone(&executor_registry),
+    ))
+    .max_decoding_message_size(SCHEDULER_MAX_DECODING_MESSAGE_SIZE)
+    .max_encoding_message_size(usize::MAX);
 
     let advertise_address = rt
         .df
@@ -224,6 +233,106 @@ pub async fn start_internal_cluster_server(
     Ok(())
 }
 
+/// Serves `PublisherService` on the internal port (`--node-bind-address`): the
+/// staged batches other instances send the datasets this instance publishes.
+/// A server with `runtime.params.cayenne_vnext: enabled` that shares
+/// `runtime.state.location` serves it over cluster mTLS, or in plaintext
+/// under `--allow-insecure-connections` without it
+/// ([`crate::staged_ingest::serves_publisher`]); it refuses to start
+/// otherwise. Never served on a public port.
+pub async fn start_internal_publisher_server(
+    rt: Arc<Runtime>,
+    shutdown_signal: CancellationToken,
+) -> ClusterServerResult<()> {
+    let cluster = &rt.df.cluster_config;
+    if !rt.serves_publisher() {
+        return Err(Error::InsecureConfiguration {
+            message: "the internal publisher port is served only by a server with `runtime.params.cayenne_vnext: enabled` that shares `runtime.state.location`, run with cluster mTLS or --allow-insecure-connections".to_string(),
+        });
+    }
+    let bind_address = cluster.node_bind_address();
+    let listener = bind_cluster_listener(bind_address).await?;
+    if cluster.tls_enabled() {
+        tracing::info!(
+            "Serving staged batches from other instances over cluster mTLS on internal port {bind_address}"
+        );
+        if rt.publisher_endpoint().is_none() {
+            tracing::warn!(
+                "{}",
+                crate::staged_ingest::unnamed_publisher_message(
+                    bind_address,
+                    cluster.node_advertise_address()
+                )
+            );
+        }
+    } else {
+        tracing::warn!(
+            "Serving staged batches from other instances in plaintext on internal port {bind_address}, because `--allow-insecure-connections` is set. Use it only on a trusted network, and do not expose this port publicly."
+        );
+    }
+    serve_publisher(Arc::clone(&rt.df), listener, shutdown_signal).await?;
+    tracing::debug!("Spice Runtime internal publisher server stopped");
+    Ok(())
+}
+
+/// Serves `PublisherService` on `listener` until `shutdown_signal`: over
+/// cluster mTLS when `df`'s cluster configuration has it (a client must
+/// present a certificate the cluster CA signed), else in plaintext, behind
+/// [`ClusterConnectionGate`], which admits a request only under
+/// `--allow-insecure-connections`.
+pub(crate) async fn serve_publisher(
+    df: Arc<crate::datafusion::DataFusion>,
+    listener: TcpListener,
+    shutdown_signal: CancellationToken,
+) -> ClusterServerResult<()> {
+    let address = listener
+        .local_addr()
+        .map_or_default(|address| address.to_string());
+    let server_config = df.cluster_config.cluster_server_config();
+    let server = internal_cluster_server(
+        server_config.is_some(),
+        df.cluster_config.allow_insecure_connections(),
+    )
+    .add_service(
+        PublisherServiceServer::new(crate::staged_ingest::Publisher::new(Arc::clone(&df)))
+            .max_decoding_message_size(crate::staged_ingest::PUBLISHER_MAX_DECODING_MESSAGE_SIZE),
+    );
+    let result = match server_config {
+        Some(server_config) => {
+            server
+                .serve_with_incoming_shutdown(
+                    tls_incoming(listener, server_config),
+                    shutdown_signal.cancelled(),
+                )
+                .await
+        }
+        None => {
+            server
+                .serve_with_incoming_shutdown(
+                    tokio_stream::wrappers::TcpListenerStream::new(listener),
+                    shutdown_signal.cancelled(),
+                )
+                .await
+        }
+    };
+    result.map_err(|e| {
+        if is_address_in_use_error(&e) {
+            return Error::AddressAlreadyInUse { addr: address };
+        }
+        Error::UnableToStartClusterServer { source: e }
+    })
+}
+
+/// The largest message the scheduler's cluster port accepts. Executors send the
+/// scheduler reports, not plans: a poll for work carries the statuses of the
+/// tasks that finished since the last one, each with one entry (about 150 bytes)
+/// per output partition, and a control-stream message carries metrics,
+/// statistics or partition acknowledgements. A poll reporting a thousand tasks
+/// that each wrote a thousand partitions is under 150 MiB, so this bound leaves
+/// headroom over any report while keeping a peer from making the scheduler
+/// buffer and decode an arbitrarily large message.
+pub(crate) const SCHEDULER_MAX_DECODING_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
+
 /// Upper bound on h2 pending-accept resets the executor Flight server tolerates
 /// before tripping Rapid-Reset flood protection. Set well above any realistic
 /// shuffle cancellation burst; see `start_executor_flight_server` for rationale.
@@ -279,7 +388,15 @@ pub async fn start_executor_flight_server(
         rt.datafusion().data_update_broadcaster(),
     );
     let session_store = spice_service.session_store();
-    let composite_service = CompositeFlightService::new(spice_service);
+    // The executor's shuffle work directory, so the composite service can confine
+    // peer shuffle fetches to it (a peer fetches output by file path).
+    let shuffle_work_dir = rt
+        .df
+        .executor
+        .read()
+        .ok()
+        .and_then(|executor| executor.as_ref().map(|e| e.work_dir().to_string()));
+    let composite_service = CompositeFlightService::new(spice_service, shuffle_work_dir);
 
     // Wrap the auth in session-awareness to accept session IDs as bearer tokens
     let session_aware_auth = session_auth::with_session_awareness(
@@ -290,17 +407,24 @@ pub async fn start_executor_flight_server(
         .layer(BasicAuthLayer::new(session_aware_auth))
         .into_inner();
 
-    // Get job executor if available (cluster mode)
-    let job_executor = rt.job_executor();
+    // Shared job executor slot (cluster scheduler only), resolved per request.
+    let job_executor = rt.job_executor_handle();
     let flight_write_rate_limit_enabled = rt.flight_write_rate_limit_enabled();
 
-    // Add middleware layers for request context, auth, and rate limiting
+    // Add middleware layers for request context, the sending cluster node, auth,
+    // and rate limiting
     let rate_limits = &rt.rate_limits;
     let mut server = server
         .layer(
             RequestContextLayer::new(rt.app(), rt.datafusion(), rt.secrets())
                 .with_job_executor(job_executor),
         )
+        .layer(ClusterPeerLayer::new(
+            rt.df
+                .cluster_config
+                .tls_config()
+                .map(|tls| Arc::clone(tls.scheduler_identities())),
+        ))
         .layer(auth_layer)
         .layer(FlightSessionLayer::new(
             rt.datafusion(),
@@ -313,8 +437,12 @@ pub async fn start_executor_flight_server(
         ));
 
     let server = server.add_service(
+        // Every cluster client — the scheduler's forwarded writes and scans, peer
+        // executors' shuffle fetches and broadcast-join scans — sends messages no
+        // larger than `flight_client::MAX_ENCODING_MESSAGE_SIZE`, so no larger
+        // message is accepted. Responses carry shuffle data and stay unbounded.
         arrow_flight::flight_service_server::FlightServiceServer::new(composite_service)
-            .max_decoding_message_size(usize::MAX)
+            .max_decoding_message_size(flight_client::MAX_ENCODING_MESSAGE_SIZE)
             .max_encoding_message_size(usize::MAX),
     );
 

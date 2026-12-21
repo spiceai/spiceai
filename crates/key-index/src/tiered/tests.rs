@@ -209,6 +209,145 @@ fn the_filter_is_rebuilt_for_new_or_retired_keys_not_repeated_ones() {
     assert_eq!(found, 1);
 }
 
+/// How many candidate rows the index returns for each of `keys`.
+fn candidate_counts(index: &TieredIndex, keys: &[i64]) -> Vec<usize> {
+    let view = index.view();
+    keys.iter()
+        .map(|&key| {
+            let mut found = 0;
+            view.candidates(&encoded(key), |_| found += 1);
+            found
+        })
+        .collect()
+}
+
+/// The loaded runs' keys are hashed during preparation. Adoption only
+/// publishes the runs and their coverage, even when there is no live filter.
+#[test]
+fn followed_adoption_does_not_process_loaded_keys() {
+    let index = TieredIndex::new(encoder());
+    let keys: Vec<i64> = (0..1_000).collect();
+    let runs = vec![run_of("loaded", &keys)];
+    let live = HashSet::from(["loaded"]);
+
+    TABLE_FILTER_KEYS_PROCESSED.set(0);
+    let prepared = index.prepare_followed(runs, &live);
+    assert_eq!(TABLE_FILTER_KEYS_PROCESSED.get(), keys.len());
+    assert_eq!(index.view().runs(), 0);
+
+    TABLE_FILTER_KEYS_PROCESSED.set(0);
+    index.reconcile_followed(&live);
+    index.publish_prepared_followed(prepared, &live);
+    assert_eq!(
+        TABLE_FILTER_KEYS_PROCESSED.get(),
+        0,
+        "adoption must not hash loaded keys"
+    );
+    assert_eq!(candidate_counts(&index, &keys), vec![1; keys.len()]);
+}
+
+/// Runtime builds that win publication during the load still own their files,
+/// and a fresh prepared filter must accept their keys as well.
+#[test]
+fn followed_adoption_keeps_concurrent_coverage() {
+    let index = TieredIndex::new(encoder());
+    index.publish_visible(vec![run_of("retired", &[1])], &HashSet::from(["retired"]));
+
+    let live = HashSet::from(["local", "local_only", "loaded", "next"]);
+    let mut builder = RunBuilder::new(encoder());
+    builder.add_batch("local", 0, &column(&[2])).expect("local");
+    builder
+        .add_batch("loaded", 0, &column(&[3]))
+        .expect("loaded");
+    let prepared = index.prepare_followed(vec![builder.finish().expect("run")], &live);
+
+    let mut local = RunBuilder::new(encoder());
+    local.add_batch("local", 0, &column(&[2])).expect("local");
+    local
+        .add_batch("local_only", 0, &column(&[4]))
+        .expect("local only");
+    index.publish_visible(vec![local.finish().expect("run")], &live);
+    TABLE_FILTER_KEYS_PROCESSED.set(0);
+    index.reconcile_followed(&live);
+    index.publish_prepared_followed(prepared, &live);
+    assert_eq!(candidate_counts(&index, &[1, 2, 3, 4]), [0, 1, 1, 1]);
+    assert_eq!(TABLE_FILTER_KEYS_PROCESSED.get(), 2, "only the local run");
+    assert_eq!(index.view().runs(), 2);
+
+    let next: Vec<i64> = (5..1_005).collect();
+    TABLE_FILTER_KEYS_PROCESSED.set(0);
+    let prepared = index.prepare_followed(vec![run_of("next", &next)], &live);
+    assert_eq!(TABLE_FILTER_KEYS_PROCESSED.get(), next.len());
+    assert!(index.filter_overfull());
+    TABLE_FILTER_KEYS_PROCESSED.set(0);
+    index.reconcile_followed(&live);
+    index.publish_prepared_followed(prepared, &live);
+    assert_eq!(TABLE_FILTER_KEYS_PROCESSED.get(), 0);
+    assert_eq!(candidate_counts(&index, &next), vec![1; next.len()]);
+    assert_eq!(candidate_counts(&index, &[1, 2, 3, 4]), [0, 1, 1, 1]);
+}
+
+/// A run whose keys `prefill` put into the filter before its publication is
+/// found key by key once published, and the publication leaves that filter in
+/// place rather than inserting the keys again.
+#[test]
+fn a_prefilled_publication_finds_every_key() {
+    let index = TieredIndex::new(encoder());
+    let first: Vec<i64> = (0..1_000).collect();
+    index.publish(vec![run_of("a", &first)], &[]);
+    let next: Vec<i64> = (5_000..5_400).collect();
+    let run = run_of("b", &next);
+    let prefilled = index.prefill(std::slice::from_ref(&run));
+    let filter = Arc::as_ptr(&index.layers.load().filter);
+    index.publish_prefilled(vec![run], &[], &prefilled);
+    assert_eq!(
+        Arc::as_ptr(&index.layers.load().filter),
+        filter,
+        "the publication keeps the filter the keys were prefilled into"
+    );
+    assert_eq!(candidate_counts(&index, &next), vec![1; next.len()]);
+    assert_eq!(candidate_counts(&index, &first), vec![1; first.len()]);
+    let live: HashSet<&str> = ["a", "b", "c"].into_iter().collect();
+    let visible: Vec<i64> = (9_000..9_100).collect();
+    let run = run_of("c", &visible);
+    let prefilled = index.prefill(std::slice::from_ref(&run));
+    index.publish_visible_prefilled(vec![run], &live, &prefilled);
+    assert_eq!(candidate_counts(&index, &visible), vec![1; visible.len()]);
+}
+
+/// A filter replaced between `prefill` and the publication (an overfull one
+/// rebuilt over the published runs, which do not hold the new run yet) does not
+/// hold the prefilled keys, so the publication inserts them into the new one:
+/// no key of a published run is ever rejected by the filter.
+#[test]
+fn a_filter_replaced_after_prefill_still_holds_the_published_keys() {
+    let index = TieredIndex::new(encoder());
+    index.publish(vec![run_of("a", &(0..1_000).collect::<Vec<i64>>())], &[]);
+    index.publish(
+        vec![run_of("b", &(1_000..3_500).collect::<Vec<i64>>())],
+        &[],
+    );
+    assert!(
+        index.filter_overfull(),
+        "fixture: 3.5x the keys it was sized for"
+    );
+    let next: Vec<i64> = (20_000..20_300).collect();
+    let run = run_of("c", &next);
+    let prefilled = index.prefill(std::slice::from_ref(&run));
+    let prefilled_into = Arc::as_ptr(&index.layers.load().filter);
+    assert!(
+        index.rebuild_overfull_filter(),
+        "fixture: the filter is rebuilt"
+    );
+    assert_ne!(
+        Arc::as_ptr(&index.layers.load().filter),
+        prefilled_into,
+        "fixture: the rebuild replaced the prefilled filter"
+    );
+    index.publish_prefilled(vec![run], &[], &prefilled);
+    assert_eq!(candidate_counts(&index, &next), vec![1; next.len()]);
+}
+
 /// Merging runs of hashed (string) keys, some keys in several runs, from
 /// single- and multi-file runs with retired files, keeps exactly the live
 /// rows, under each row's word.
@@ -483,6 +622,33 @@ fn a_run_is_retired_only_when_all_its_files_are() {
     assert_eq!(index.view().runs(), 1, "b is still live");
     index.publish(Vec::new(), &["b"]);
     assert_eq!(index.view().runs(), 0);
+}
+
+#[test]
+fn a_followed_run_covers_a_file_that_becomes_live_later() {
+    let index = TieredIndex::new(encoder());
+    let mut builder = RunBuilder::new(encoder());
+    for file in ["a", "b"] {
+        builder.add_batch(file, 0, &column(&[37])).expect("batch");
+    }
+    let merged = builder.finish().expect("run");
+    index.publish_followed(vec![merged], &HashSet::from(["a"]));
+    let previous = index.view();
+    let candidates = |view: &IndexView| {
+        let mut candidates = Vec::new();
+        view.candidates(&encoded(37), |row| {
+            candidates.push((row.file.to_string(), row.position));
+        });
+        candidates.sort_unstable();
+        candidates
+    };
+    assert_eq!(candidates(&previous), [("a".to_string(), 0)]);
+    assert!(index.reconcile_followed(&HashSet::from(["a", "b"])));
+    assert_eq!(
+        candidates(&index.view()),
+        [("a".to_string(), 0), ("b".to_string(), 0)]
+    );
+    assert_eq!(candidates(&previous), [("a".to_string(), 0)]);
 }
 
 #[test]
@@ -1174,4 +1340,92 @@ mod persist {
             Some(Error::Corrupt)
         );
     }
+}
+
+/// A run file's first bytes give the files and row count its name is derived
+/// from: read from the whole file, and from every prefix long enough to hold
+/// them, they name the file, for this format version or an earlier one. A shorter
+/// prefix asks for more, and bytes that are not a run file are refused.
+#[test]
+fn a_run_files_first_bytes_name_its_files_and_rows() {
+    let mut builder = RunBuilder::new(encoder());
+    builder
+        .add_batch("0193aaaa_00000.vortex", 0, &column(&[1, 2, 3]))
+        .expect("add");
+    builder
+        .add_batch("0193bbbb_00001.vortex", 0, &column(&[4, 5]))
+        .expect("add");
+    let run = builder.finish().expect("finish");
+    let bytes = run.to_bytes();
+    let expected = RunDescriptor {
+        files: vec![
+            "0193aaaa_00000.vortex".to_string(),
+            "0193bbbb_00001.vortex".to_string(),
+        ],
+        rows: 5,
+    };
+    // header 12 | encoding 8 | count 4 | (4 + 21) * 2 | rows 8
+    let needed = 12 + 8 + 4 + (4 + 21) * 2 + 8;
+    for len in [needed, needed + 1, bytes.len()] {
+        let described = IndexRun::describe(&bytes[..len]).expect("a run file");
+        assert_eq!(described.as_ref(), Some(&expected), "prefix of {len} bytes");
+        assert_eq!(expected.file_name(), run.file_name());
+    }
+    for len in [0, 12, needed - 1] {
+        assert_eq!(
+            IndexRun::describe(&bytes[..len]).expect("a run file's start"),
+            None,
+            "prefix of {len} bytes"
+        );
+    }
+    // A run file of an earlier format version, as an earlier release writes,
+    // is described the same way: its start keeps one layout across versions.
+    let mut earlier = bytes.clone();
+    earlier[4..8].copy_from_slice(&(crate::persist::VERSION - 1).to_le_bytes());
+    assert_eq!(
+        IndexRun::describe(&earlier).expect("a run file of an earlier version"),
+        Some(expected.clone()),
+    );
+    assert!(
+        IndexRun::from_bytes(&earlier).is_err(),
+        "but only this version is loaded"
+    );
+    // One of a later version is refused: what its names mean is that release's.
+    let mut later = bytes.clone();
+    later[4..8].copy_from_slice(&(crate::persist::VERSION + 1).to_le_bytes());
+    assert!(IndexRun::describe(&later).is_err(), "a later version");
+    let mut other = bytes.clone();
+    other[0] ^= 1;
+    assert!(IndexRun::describe(&other).is_err(), "not a run file");
+    let mut other_kind = bytes;
+    other_kind[8] ^= 1;
+    assert!(
+        IndexRun::describe(&other_kind).is_err(),
+        "not a run: another kind of index file"
+    );
+    // The name changes with the files and with the row count.
+    let renamed = RunDescriptor {
+        rows: 6,
+        ..expected
+    };
+    assert_ne!(renamed.file_name(), run.file_name());
+}
+
+/// A run file whose file list claims a name longer than any object key is
+/// refused from its first bytes, rather than asking for more of the file: a
+/// corrupt length could otherwise have a reader fetch the whole object.
+#[test]
+fn a_run_files_start_with_an_impossible_name_length_is_refused() {
+    let mut builder = RunBuilder::new(encoder());
+    builder
+        .add_batch("0193aaaa_00000.vortex", 0, &column(&[1]))
+        .expect("add");
+    let mut bytes = builder.finish().expect("finish").to_bytes();
+    // header 12 | encoding 8 | count 4 | then the first name's length.
+    bytes[24..28].copy_from_slice(&(1_u32 << 30).to_le_bytes());
+    assert_eq!(
+        IndexRun::describe(&bytes[..64]),
+        Err(crate::persist::Error::Corrupt),
+        "a name longer than any object key is corrupt"
+    );
 }

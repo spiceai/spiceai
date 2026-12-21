@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! OTLP logs stored in a Cayenne `otlp_logs: all` dataset, read back with SQL.
+//! OTLP logs stored in a Cayenne `from: otlp:logs` dataset, read back with SQL.
 //!
 //! The oracle is the export itself: every row the table returns is compared, column by
 //! column, with the log record it came from, rendered here independently of the receiver's
@@ -24,8 +24,8 @@ limitations under the License.
 //! enough to span several write batches. A restart must keep every acknowledged record and
 //! serve it before the next export arrives.
 //!
-//! The dataset names only its param and where Cayenne keeps its files: `access`, the time
-//! column and the rest of the acceleration come from the logs dataset defaults.
+//! The dataset sets what a logs dataset needs today: `access: read_write`, the `timestamp`
+//! time column, and Cayenne in file mode appending, with where Cayenne keeps its files.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -50,20 +50,21 @@ use spicepod::param::Params;
 
 use crate::{
     RecordBatch, configure_test_datafusion, init_tracing,
-    utils::{register_test_connectors, run_query, runtime_ready_check},
+    utils::{local_operator_context, register_test_connectors, run_query, runtime_ready_check},
 };
 
 const TABLE: &str = "otel_logs";
 
-/// `otlp_logs: all` and Cayenne's file locations; everything else is the logs defaults.
+/// `from: otlp:logs` with the settings a logs dataset sets, and Cayenne's file locations.
 fn logs_dataset(data_dir: &str, metadata_dir: &str) -> Dataset {
-    let mut ds = Dataset::new(format!("sink:{TABLE}"), TABLE.to_string());
-    ds.params = Some(Params::from_string_map(HashMap::from([(
-        "otlp_logs".to_string(),
-        "all".to_string(),
-    )])));
+    let mut ds = Dataset::new("otlp:logs", TABLE.to_string());
+    ds.access = spicepod::component::access::AccessMode::ReadWrite;
+    ds.time_column = Some("timestamp".to_string());
+    ds.time_format = Some(spicepod::component::dataset::TimeFormat::Timestamptz);
     ds.acceleration = Some(Acceleration {
+        engine: Some("cayenne".to_string()),
         mode: spicepod::acceleration::Mode::File,
+        refresh_mode: Some(spicepod::acceleration::RefreshMode::Append),
         params: Some(Params::from_string_map(HashMap::from([
             ("cayenne_file_path".to_string(), data_dir.to_string()),
             ("cayenne_metadata_dir".to_string(), metadata_dir.to_string()),
@@ -94,8 +95,8 @@ async fn start_runtime(ds: &Dataset) -> Arc<Runtime> {
 async fn export(rt: &Arc<Runtime>, request: ExportLogsServiceRequest) -> Result<(), anyhow::Error> {
     let service =
         runtime::opentelemetry_logs::build_logs_service(rt.datafusion(), Some(Arc::downgrade(rt)));
-    let response = service
-        .export(tonic::Request::new(request))
+    let response = local_operator_context()
+        .scope(service.export(tonic::Request::new(request)))
         .await
         .map_err(|status| anyhow::anyhow!("OTLP logs export failed: {status}"))?
         .into_inner();
@@ -599,68 +600,99 @@ async fn otlp_logs_round_trip_through_cayenne_and_survive_a_restart() -> Result<
     Ok(())
 }
 
-/// A logs dataset needs Cayenne: with another engine it fails to load with the fix, and the
-/// receiver refuses exports as retryable while it is not loaded.
+/// The logs queries read the JSON key columns of the logs dataset, and answer exactly
+/// what the same functions answer over the stored JSON text.
+///
+/// The dataset's table is the accelerated table over the Cayenne accelerator's read/write
+/// split, so the rewrite reaches the Cayenne table only when every layer in between lets
+/// it through. Each query's plan must read a key column (`__cayenne_json_key`), and its
+/// rows must equal the answer of `datafusion-functions-json` itself, run in a separate
+/// session over the raw `attributes` and `resource_attributes` text read back from the
+/// table.
 #[tokio::test]
-async fn otlp_logs_dataset_without_cayenne_fails_to_load() -> Result<(), anyhow::Error> {
+async fn json_key_rewrite_reaches_the_logs_dataset() -> Result<(), anyhow::Error> {
     let _tracing = init_tracing(Some("integration=debug,info"));
+    let mut rng = StdRng::seed_from_u64(0x5eed_1095);
     let temp_dir = tempfile::tempdir()?;
-    let mut ds = logs_dataset(
-        &temp_dir.path().join("data").to_string_lossy(),
-        &temp_dir.path().join("metadata").to_string_lossy(),
-    );
-    if let Some(acceleration) = ds.acceleration.as_mut() {
-        acceleration.engine = Some("arrow".to_string());
-        acceleration.mode = spicepod::acceleration::Mode::Memory;
-        acceleration.params = None;
+    let data_dir = temp_dir.path().join("data").to_string_lossy().to_string();
+    let metadata_dir = temp_dir
+        .path()
+        .join("metadata")
+        .to_string_lossy()
+        .to_string();
+    let rt = start_runtime(&logs_dataset(&data_dir, &metadata_dir)).await;
+    export(
+        &rt,
+        seeded_export(&mut rng, 1_700_000_000_000_000_000, 2_000),
+    )
+    .await?;
+
+    // The oracle: the raw columns in a plain session with the JSON functions registered.
+    let raw = run_query(
+        &rt,
+        "SELECT attributes, resource_attributes, severity_text FROM otel_logs",
+    )
+    .await?;
+    let schema = raw
+        .first()
+        .map(RecordBatch::schema)
+        .ok_or_else(|| anyhow::anyhow!("the raw columns came back empty"))?;
+    let mut oracle = datafusion::prelude::SessionContext::new();
+    datafusion_functions_json::register_all(&mut oracle)?;
+    oracle.register_table(
+        TABLE,
+        Arc::new(datafusion::datasource::MemTable::try_new(
+            schema,
+            vec![raw],
+        )?),
+    )?;
+
+    let queries = [
+        // Row by row: two keys of one JSON column, beside a plain column.
+        "SELECT json_get_str(attributes, 'attr.0') AS a0, json_get_str(attributes, 'attr.2') AS a2, \
+         severity_text FROM otel_logs ORDER BY a0 NULLS FIRST, a2 NULLS FIRST, severity_text NULLS FIRST",
+        // Grouped, filtered, over the other JSON column, a string and an integer key.
+        "SELECT json_get_str(resource_attributes, 'host.name') AS host, \
+         json_get_int(resource_attributes, 'process.pid') AS pid, count(*) AS n FROM otel_logs \
+         WHERE severity_text = 'ERROR' GROUP BY 1, 2 ORDER BY 1 NULLS FIRST, 2 NULLS FIRST",
+        // A key in the filter and the JSON column itself in the output.
+        "SELECT json_get_str(attributes, 'attr.1') AS a1, attributes FROM otel_logs \
+         WHERE json_get_str(attributes, 'attr.0') IS NOT NULL ORDER BY a1 NULLS FIRST, attributes",
+    ];
+    for sql in queries {
+        let plan = arrow::util::pretty::pretty_format_batches(
+            &run_query(&rt, &format!("EXPLAIN {sql}")).await?,
+        )?
+        .to_string();
+        assert!(
+            plan.contains("__cayenne_json_key"),
+            "the query does not read a JSON key column: {sql}\n{plan}"
+        );
+        let got = run_query(&rt, sql).await?;
+        let want = oracle.sql(sql).await?.collect().await?;
+        let render = |batches: &[RecordBatch]| -> Result<String, anyhow::Error> {
+            let types = batches.first().map_or_default(|b| {
+                format!(
+                    "{:?}",
+                    b.schema()
+                        .fields()
+                        .iter()
+                        .map(|f| f.data_type().clone())
+                        .collect::<Vec<_>>()
+                )
+            });
+            Ok(format!(
+                "{types}\n{}",
+                arrow::util::pretty::pretty_format_batches(batches)?
+            ))
+        };
+        let (got, want) = (render(&got)?, render(&want)?);
+        assert!(
+            want.lines().count() > 6,
+            "the oracle's answer is too small to compare: {sql}\n{want}"
+        );
+        assert_eq!(got, want, "{sql}");
     }
-
-    register_test_connectors().await;
-    let app = AppBuilder::new("otel_logs_no_cayenne")
-        .with_dataset(ds)
-        .build();
-    configure_test_datafusion();
-    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
-    let load = tokio::spawn(Arc::clone(&rt).load_components());
-    let name = datafusion::common::TableReference::from(TABLE);
-    let refused = crate::utils::wait_until_true(Duration::from_secs(30), || async {
-        matches!(
-            rt.status().get_dataset_statuses().get(&name),
-            Some(runtime::status::ComponentStatus::Error(_))
-        )
-    })
-    .await;
-    let status = rt.status().get_dataset_statuses().get(&name).cloned();
-    assert!(refused, "the dataset should fail to load, got {status:?}");
-    let Some(runtime::status::ComponentStatus::Error(Some(message))) = status else {
-        panic!("expected an error message, got {status:?}");
-    };
-    assert!(
-        message.contains(
-            "An OpenTelemetry logs dataset (`otlp_logs: all`) is stored by Cayenne. Set `acceleration.enabled: true` and `acceleration.engine: cayenne`."
-        ),
-        "{message}"
-    );
-
-    // The dataset is configured but not loaded, so an export is refused as retryable: the
-    // exporter keeps it while the configuration is fixed, instead of dropping it.
-    let service =
-        runtime::opentelemetry_logs::build_logs_service(rt.datafusion(), Some(Arc::downgrade(&rt)));
-    let status = service
-        .export(tonic::Request::new(seeded_export(
-            &mut StdRng::seed_from_u64(1),
-            1,
-            3,
-        )))
-        .await
-        .expect_err("the logs dataset is not loaded");
-    assert_eq!(status.code(), tonic::Code::Unavailable);
-    assert_eq!(
-        status.message(),
-        "The OpenTelemetry logs dataset 'otel_logs' is not loaded yet, so this export was not stored; retry the export"
-    );
-
-    load.abort();
     rt.shutdown().await;
     Ok(())
 }

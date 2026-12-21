@@ -18,7 +18,7 @@
 
 set -uo pipefail
 
-URL="${SPICE_READY_URL:-http://localhost:8090/v1/ready}"
+URL="${SPICE_READY_URL:-${SPICE_HTTP_ENDPOINT:-http://localhost:8090}/v1/ready}"
 TIMEOUT="${SPICE_READY_TIMEOUT:-300}"
 INTERVAL="${SPICE_READY_INTERVAL:-2}"
 # How often to say something while waiting. A silent 5-minute step is
@@ -179,7 +179,7 @@ next_progress=$PROGRESS_EVERY
 
 while :; do
   # No `-f`. A runtime that is up but not ready answers 503 with a body saying
-  # so (crates/runtime/src/http/v1/ready.rs), and `-f` suppresses the body on an
+  # so (crates/runtime-http/src/v1/ready.rs), and `-f` suppresses the body on an
   # error status — which would leave every progress line and the timeout
   # diagnosis reporting an empty response, the exact blindness being fixed here.
   # The exact `= "ready"` comparison below is what guards against a false pass.

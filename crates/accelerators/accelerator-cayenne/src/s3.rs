@@ -1430,10 +1430,7 @@ async fn resolve_s3_params_with_prefix(
     source: &dyn AccelerationSource,
     prefix: &str,
 ) -> ResolvedS3Params {
-    let raw_params = source
-        .acceleration()
-        .map(|a| a.params.clone())
-        .unwrap_or_default();
+    let raw_params = source.acceleration().map_or_default(|a| a.params.clone());
     let secrets = source.secrets();
     let params = get_params_with_secrets(secrets, &raw_params).await;
 
@@ -1616,13 +1613,14 @@ pub async fn validate_datalake_store_access(
     config: &cayenne::metadata::ObjectStoreConfig,
     dataset_name: &str,
 ) -> Result<()> {
-    let prefix = config.url.path().trim_matches('/');
-    let probe_name = format!(".spice-datalake-probe-{}", uuid::Uuid::now_v7());
-    let probe = if prefix.is_empty() {
-        Path::from(probe_name)
-    } else {
-        Path::from(format!("{prefix}/{probe_name}"))
-    };
+    let probe = cayenne::dataset_storage::object_key_of_url(&config.url)
+        .boxed()
+        .map_err(|source| Error::DatalakeAccessDenied {
+            dataset: dataset_name.to_string(),
+            location: config.url.to_string(),
+            source,
+        })?
+        .join(format!(".spice-datalake-probe-{}", uuid::Uuid::now_v7()));
 
     config
         .store
@@ -1826,7 +1824,7 @@ pub async fn build_s3_object_store(
                 build_single_s3_store_for_path(&zone_data_path, &resolved).await?;
 
             if primary_url.is_none() {
-                primary_url = Some(url.clone());
+                primary_url = Some(url);
             }
 
             zone_stores.push(ZoneStore {

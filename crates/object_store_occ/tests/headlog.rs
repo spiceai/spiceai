@@ -13,15 +13,18 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
 };
 use object_store_occ::headlog::{
-    HeadLog, HeadLogConfig, Outcome, Poll, PreparedAttempt, Reader, Record, Writer,
+    Collected, Collector, DEFAULT_PAGE_UPLOADS, DEFAULT_RETENTION, HeadLog, HeadLogConfig, Outcome,
+    PAGED_CHECKPOINTS, PageOut, Poll, PreparedAttempt, Reader, Record, Writer,
 };
 use object_store_occ::{Expected, LocalConditionalPut, conditional_put};
+use object_store_sim::fault::FaultStore as GatedStore;
 use prost::Message;
 
 fn config() -> HeadLogConfig {
@@ -735,6 +738,143 @@ async fn headlog_resolution_rejected_and_below_floor_without_evidence_unresolved
     }
 }
 
+/// `Reader::attempt_landed_in` reads an attempt's outcome from the history a
+/// reader fetched when it opened, without reading the store again: landed
+/// once its record holds the commit it targeted, and still once a checkpoint
+/// past that commit lists it; not landed once another record holds that
+/// commit or a takeover moved the head off the version it replaces; unknown
+/// while the head is still at that version, and past the attempt horizon
+/// without evidence.
+#[tokio::test]
+async fn headlog_attempt_landed_in_reads_the_outcome_from_the_history_opened() {
+    for backend in backends() {
+        let store = &backend.store;
+        let prefix = &backend.prefix;
+        let open = || async move {
+            Reader::open(Arc::clone(store), prefix.clone())
+                .await
+                .expect("open the log")
+        };
+        let landed_of = |attempt: PreparedAttempt| async move {
+            let (reader, opened) = open().await;
+            reader
+                .attempt_landed_in(&opened, &attempt)
+                .expect("the history answers")
+        };
+        let mut first = writer(&backend).await;
+        let landed = append(&mut first, Bytes::from_static(b"landed")).await;
+        assert_eq!(landed_of(landed.clone()).await, Some(true));
+
+        let undecided = first
+            .prepare(Bytes::from_static(b"undecided"))
+            .await
+            .expect("prepare undecided");
+        let (mut before, opened_before) = open().await;
+        assert_eq!(
+            before
+                .attempt_landed_in(&opened_before, &undecided)
+                .expect("the history answers"),
+            None,
+            "the head is still at the version the attempt replaces"
+        );
+        // Reading moved nothing: the attempt still lands at its commit.
+        assert_eq!(
+            first.commit(&undecided).await.expect("commit undecided"),
+            Outcome::Accepted { commit: 2 }
+        );
+        assert_eq!(
+            before
+                .attempt_landed_in(&opened_before, &undecided)
+                .expect("the history answers"),
+            None,
+            "a reader answers from the history it opened, not the store"
+        );
+        assert!(
+            matches!(before.poll().await.expect("poll"), Poll::Records(_)),
+            "premise: the poll reads the commit"
+        );
+        assert_eq!(
+            before
+                .attempt_landed_in(&opened_before, &undecided)
+                .expect("the history answers"),
+            None,
+            "a reader polled past the attempt still answers from the history it opened"
+        );
+        assert_eq!(landed_of(undecided).await, Some(true));
+
+        // Two handles in one generation race the same version.
+        let loser = first
+            .prepare(Bytes::from_static(b"loser"))
+            .await
+            .expect("prepare loser");
+        let mut winner = Writer::resume(Arc::clone(&backend.store), prefix.clone(), config(), 1)
+            .await
+            .expect("same owner handle");
+        append(&mut winner, Bytes::from_static(b"winner")).await;
+        assert_eq!(
+            landed_of(loser.clone()).await,
+            Some(false),
+            "another record holds the commit the loser targeted"
+        );
+
+        let stale = winner
+            .prepare(Bytes::from_static(b"stale"))
+            .await
+            .expect("prepare stale");
+        assert_eq!(landed_of(stale.clone()).await, None);
+        let mut second = Writer::take_over(Arc::clone(&backend.store), prefix.clone(), config(), 2)
+            .await
+            .expect("new owner");
+        assert_eq!(
+            landed_of(stale.clone()).await,
+            Some(false),
+            "the takeover moved the head off the version the stale attempt replaces"
+        );
+        assert_eq!(
+            winner.commit(&stale).await.expect("send stale"),
+            Outcome::Fenced { head_lease: 2 },
+            "premise: the stale attempt can no longer land"
+        );
+        assert_eq!(landed_of(landed.clone()).await, Some(true));
+
+        for _ in 0..11 {
+            append(&mut second, Bytes::from_static(b"tail")).await;
+        }
+        let floor = second.state().head.batches[0];
+        assert!(floor >= 3, "premise: the floor passes the loser's commit");
+        second
+            .publish_checkpoint(floor, Bytes::from_static(b"snapshot"))
+            .await
+            .expect("checkpoint");
+        append(&mut second, Bytes::from_static(b"publish floor")).await;
+        assert_eq!(
+            second.state().head.floor,
+            floor,
+            "premise: the floor is published"
+        );
+        assert_eq!(
+            landed_of(landed.clone()).await,
+            Some(true),
+            "the checkpoint lists the landed attempt"
+        );
+        assert_eq!(
+            landed_of(loser).await,
+            None,
+            "below the floor, the checkpoint holds no evidence of the loser"
+        );
+        let elsewhere = Path::from(format!("{prefix}-elsewhere"));
+        HeadLog::create(Arc::clone(&backend.store), elsewhere.clone(), config())
+            .await
+            .expect("create another log");
+        let (other, opened_other) = Reader::open(Arc::clone(&backend.store), elsewhere)
+            .await
+            .expect("open the other log");
+        other
+            .attempt_landed_in(&opened_other, &landed)
+            .expect_err("an attempt of another log");
+    }
+}
+
 #[derive(Clone, PartialEq, Message)]
 struct TestGroup {
     #[prost(bytes = "bytes", repeated, tag = "1")]
@@ -954,8 +1094,9 @@ async fn headlog_spills_large_records_and_verifies_them_on_read() {
         .expect("owner");
         // Inline below the threshold, spilled above it, and spilled far above R.
         let payloads = [vec![1_u8; 10], vec![2; 78], vec![3; 10_000]];
+        let mut receipts = vec![];
         for payload in &payloads {
-            append(&mut writer, Bytes::from(payload.clone())).await;
+            receipts.push(append(&mut writer, Bytes::from(payload.clone())).await);
         }
         let spilled = writer
             .state()
@@ -977,14 +1118,11 @@ async fn headlog_spills_large_records_and_verifies_them_on_read() {
             vec![(false, 10, 32), (true, 0, 58), (true, 0, 59)],
             "window keeps references, not payloads"
         );
-        let digest = blake3::hash(&payloads[2]);
-        let path = backend
-            .prefix
-            .clone()
-            .join("objects")
-            .join("00000000000000000001")
-            .join("records")
-            .join(digest.to_hex().as_str());
+        // Named by the commit its record proposed and the attempt that proposed it.
+        let path = backend.prefix.clone().join("records").join(format!(
+            "00000000000000000003-{}",
+            hex(receipts[2].attempt_id())
+        ));
         assert_eq!(
             backend
                 .store
@@ -1106,5 +1244,1376 @@ async fn headlog_attempt_evidence_expires_after_the_horizon() {
                 );
             }
         }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut hex, b| {
+        use std::fmt::Write;
+        let _ = write!(hex, "{b:02x}");
+        hex
+    })
+}
+
+/// The numbers that name the objects in one of a log's directories: a batch's
+/// first commit, a spilled payload's commit, a checkpoint's commit.
+async fn numbered(backend: &Backend, directory: &str) -> Vec<u64> {
+    let listed: Vec<_> = backend
+        .store
+        .list(Some(&backend.prefix.clone().join(directory)))
+        .try_collect()
+        .await
+        .expect("list");
+    let mut numbers: Vec<u64> = listed
+        .iter()
+        .map(|meta| {
+            let name = meta.location.filename().expect("object name");
+            name.split('-')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .expect("numbered object")
+        })
+        .collect();
+    numbers.sort_unstable();
+    numbers
+}
+
+/// Records 1..=12, every even one spilled. Batches of four; returns the
+/// writer with the second batch end staged as a checkpoint and published by a
+/// thirteenth record, with that floor.
+async fn spilling_log(backend: &Backend) -> (Writer, Vec<Bytes>, Vec<PreparedAttempt>, u64) {
+    let spilling = HeadLogConfig {
+        spill_above_bytes: 70,
+        ..config()
+    };
+    HeadLog::create(Arc::clone(&backend.store), backend.prefix.clone(), spilling)
+        .await
+        .expect("create");
+    let mut writer = Writer::take_over(
+        Arc::clone(&backend.store),
+        backend.prefix.clone(),
+        spilling,
+        1,
+    )
+    .await
+    .expect("owner");
+    let mut payloads = vec![];
+    let mut receipts = vec![];
+    for commit in 1..=12_u8 {
+        let payload = Bytes::from(vec![commit; if commit % 2 == 0 { 80 } else { 10 }]);
+        receipts.push(append(&mut writer, payload.clone()).await);
+        payloads.push(payload);
+    }
+    writer.wait_for_sealing().await;
+    let floor = writer.state().head.batches[1];
+    writer
+        .publish_checkpoint(floor, Bytes::from_static(b"root"))
+        .await
+        .expect("stage checkpoint");
+    let payload = Bytes::from_static(b"publishes the floor");
+    receipts.push(append(&mut writer, payload.clone()).await);
+    payloads.push(payload);
+    assert_eq!(writer.state().head.floor, floor);
+    (writer, payloads, receipts, floor)
+}
+
+/// Batches, spilled payloads and checkpoints below the floor are deleted once
+/// the floor is a retention old, and not before; what is above the floor, the
+/// current checkpoint and the evidence that resolves an older commit stay.
+#[tokio::test]
+async fn headlog_collects_objects_below_the_floor_after_the_retention() {
+    for backend in backends() {
+        let (mut writer, payloads, receipts, floor) = spilling_log(&backend).await;
+        assert_eq!(floor, 8, "batches of four end at 4 and 8");
+        // A second checkpoint, so one checkpoint is below the floor.
+        for commit in 14..=16_u8 {
+            let payload = Bytes::from(vec![commit; 10]);
+            append(&mut writer, payload).await;
+        }
+        writer.wait_for_sealing().await;
+        let ends = writer.state().head.batches.clone();
+        let floor = *ends.last().expect("batch above the floor");
+        writer
+            .publish_checkpoint(floor, Bytes::from_static(b"second root"))
+            .await
+            .expect("stage second checkpoint");
+        append(
+            &mut writer,
+            Bytes::from_static(b"publishes the second floor"),
+        )
+        .await;
+        assert_eq!(floor, 12);
+        let batches = numbered(&backend, "wal").await;
+        let spilled = numbered(&backend, "records").await;
+        assert_eq!(batches, vec![1, 5, 9, 13]);
+        assert_eq!(spilled, vec![2, 4, 6, 8, 10, 12]);
+        assert_eq!(numbered(&backend, "checkpoints").await, vec![8, 12]);
+
+        // Within the retention nothing goes, even from a collector that has
+        // seen the floor before.
+        let mut patient = Collector::new(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            DEFAULT_RETENTION,
+        );
+        assert_eq!(patient.collect().await.expect("collect"), None);
+        assert_eq!(patient.collect().await.expect("collect"), None);
+        assert_eq!(numbered(&backend, "wal").await, batches);
+
+        // Past it, everything below the floor goes, but only once a head
+        // written after the floor's publication gives it a stamp: the head
+        // that first shows a floor may carry a store time from before it was
+        // published.
+        let mut collector = Collector::new(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(collector.collect().await.expect("collect"), None);
+        append(&mut writer, Bytes::from_static(b"stamps the floor")).await;
+        assert_eq!(
+            collector.collect().await.expect("collect"),
+            Some(Collected {
+                floor: 12,
+                deleted: 3 + 6 + 1
+            })
+        );
+        assert_eq!(numbered(&backend, "wal").await, vec![13]);
+        assert_eq!(numbered(&backend, "records").await, Vec::<u64>::new());
+        assert_eq!(numbered(&backend, "checkpoints").await, vec![12]);
+        // Nothing new is due until a newer floor is published.
+        assert_eq!(collector.collect().await.expect("collect"), None);
+
+        let (_, opened) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("cold open after collection");
+        assert_eq!(
+            opened.checkpoint_root,
+            Some(Bytes::from_static(b"second root"))
+        );
+        assert_eq!(
+            opened.records.iter().map(|r| r.commit).collect::<Vec<_>>(),
+            vec![13, 14, 15, 16, 17, 18]
+        );
+        assert_eq!(opened.records[0].record.payload, payloads[12]);
+        // The first commit's batch is gone; the checkpoint still resolves it.
+        assert_eq!(
+            writer.resolve(&receipts[0]).await.expect("resolve"),
+            Outcome::Accepted { commit: 1 }
+        );
+    }
+}
+
+/// A reader that read the head before a collection and fetches what it lists
+/// only after the collection, past the retention, opens again from the newer
+/// head: it returns that head's state, never a mix of the two.
+#[tokio::test]
+async fn headlog_open_overtaken_by_collection_reopens_from_the_newer_head() {
+    for backend in backends() {
+        let (mut writer, payloads, _, floor) = spilling_log(&backend).await;
+        let gated = Arc::new(GatedStore::new(Arc::clone(&backend.store)));
+        let head = backend.prefix.clone().join("head");
+        gated.gate_reads(move |path| path != &head);
+        let reader_store: Arc<dyn ObjectStore> = Arc::clone(&gated) as Arc<dyn ObjectStore>;
+        let prefix = backend.prefix.clone();
+        let open = tokio::spawn(async move { Reader::open(reader_store, prefix).await });
+        gated.wait_gated(1).await;
+
+        // The reader holds the head with floor 8. A newer floor is published
+        // and everything below it collected, including that head's checkpoint.
+        writer.wait_for_sealing().await;
+        let newer = *writer.state().head.batches.last().expect("sealed batch");
+        writer
+            .publish_checkpoint(newer, Bytes::from_static(b"newer root"))
+            .await
+            .expect("stage newer checkpoint");
+        append(
+            &mut writer,
+            Bytes::from_static(b"publishes the newer floor"),
+        )
+        .await;
+        let mut collector = Collector::new(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(collector.collect().await.expect("collect"), None);
+        append(&mut writer, Bytes::from_static(b"stamps the newer floor")).await;
+        let collected = collector.collect().await.expect("collect");
+        assert_eq!(collected.map(|c| c.floor), Some(newer));
+        assert!(newer > floor);
+        assert_eq!(numbered(&backend, "checkpoints").await, vec![newer]);
+
+        gated.open_reads();
+        let (reader, opened) = open.await.expect("join").expect("open retries");
+        assert_eq!(reader.state().head.floor, newer);
+        assert_eq!(opened.floor, newer);
+        assert_eq!(
+            opened.checkpoint_root,
+            Some(Bytes::from_static(b"newer root"))
+        );
+        let expected: Vec<u64> = (newer + 1..=15).collect();
+        assert_eq!(
+            opened.records.iter().map(|r| r.commit).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            opened.records[0].record.payload,
+            payloads[usize::try_from(newer).expect("small")]
+        );
+    }
+}
+
+/// `backend` behind a store whose clock a test can move, with a new log at its
+/// prefix: a later write then carries a later `LastModified`, as it would after
+/// real time passed.
+async fn log_with_clock(backend: &Backend) -> Arc<GatedStore> {
+    let gated = Arc::new(GatedStore::new(Arc::clone(&backend.store)));
+    HeadLog::create(
+        Arc::clone(&gated) as Arc<dyn ObjectStore>,
+        backend.prefix.clone(),
+        config(),
+    )
+    .await
+    .expect("create");
+    gated
+}
+
+/// Writer 1 stages a checkpoint and stops before the commit that publishes it,
+/// as a writer killed after the checkpoint's `PUT` does. Later, writer 2 takes
+/// over and stages the checkpoint at the same commit with `root`. Returns the
+/// successor, the commit, and what its checkpoint returned.
+async fn checkpoint_after_a_stopped_writer(
+    backend: &Backend,
+    root: &'static [u8],
+) -> (Writer, u64, object_store_occ::headlog::Result<()>) {
+    let gated = log_with_clock(backend).await;
+    let store: Arc<dyn ObjectStore> = Arc::clone(&gated) as Arc<dyn ObjectStore>;
+    let mut first = Writer::take_over(Arc::clone(&store), backend.prefix.clone(), config(), 1)
+        .await
+        .expect("first writer");
+    for _ in 0..8 {
+        append(&mut first, Bytes::from_static(b"before the checkpoint")).await;
+    }
+    let at = *first.state().head.batches.last().expect("sealed batch");
+    first
+        .publish_checkpoint(at, Bytes::from_static(b"root"))
+        .await
+        .expect("first writer stages the checkpoint");
+    drop(first);
+    gated.advance_clock(std::time::Duration::from_secs(5));
+    let mut second = Writer::take_over(store, backend.prefix.clone(), config(), 2)
+        .await
+        .expect("successor");
+    let staged = second
+        .publish_checkpoint(at, Bytes::from_static(root))
+        .await;
+    (second, at, staged)
+}
+
+/// Regression test for #16711: a checkpoint that landed but was never published
+/// does not block the next writer's checkpoint at the same commit, which then
+/// publishes its floor on the next commit.
+#[tokio::test]
+async fn headlog_checkpoint_staged_by_a_stopped_writer_does_not_block_its_successor() {
+    for backend in backends() {
+        let (mut second, at, staged) = checkpoint_after_a_stopped_writer(&backend, b"root").await;
+        staged.expect("the successor's checkpoint has the same bytes");
+        append(&mut second, Bytes::from_static(b"publishes the floor")).await;
+        assert_eq!(second.state().head.floor, at);
+    }
+}
+
+/// The checkpoint at a commit is a function of the log: a different root there
+/// is still refused, so an equal object is never confused with a real conflict.
+#[tokio::test]
+async fn headlog_checkpoint_with_a_different_root_is_still_refused() {
+    for backend in backends() {
+        let (_, _, staged) = checkpoint_after_a_stopped_writer(&backend, b"other root").await;
+        let error = staged.expect_err("a different root at the same commit");
+        assert!(
+            error
+                .to_string()
+                .contains("immutable object already exists with different bytes"),
+            "{error}"
+        );
+    }
+}
+
+/// Regression test for #16711: the checkpoint's `PUT` lands but its response is
+/// lost, and the read that would confirm it fails too. The same writer's next
+/// attempt, after the head's store time has moved, succeeds.
+#[tokio::test]
+async fn headlog_checkpoint_retried_after_a_lost_response_succeeds() {
+    use object_store_sim::{Op, fault::Fault};
+    for backend in backends() {
+        let gated = log_with_clock(&backend).await;
+        let store: Arc<dyn ObjectStore> = Arc::clone(&gated) as Arc<dyn ObjectStore>;
+        let mut writer = Writer::take_over(store, backend.prefix.clone(), config(), 1)
+            .await
+            .expect("writer");
+        for _ in 0..8 {
+            append(&mut writer, Bytes::from_static(b"before the checkpoint")).await;
+        }
+        let at = *writer.state().head.batches.last().expect("sealed batch");
+        let checkpoint = backend
+            .prefix
+            .clone()
+            .join("checkpoints")
+            .join(format!("{at:020}"));
+        let path = checkpoint.clone();
+        gated.arm(Op::Create, move |p| p == &path, Fault::DropResponse);
+        let path = checkpoint.clone();
+        gated.arm(Op::Get, move |p| p == &path, Fault::Fail);
+        writer
+            .publish_checkpoint(at, Bytes::from_static(b"root"))
+            .await
+            .expect_err("the response was lost and the store could not be read");
+        backend
+            .store
+            .head(&checkpoint)
+            .await
+            .expect("the checkpoint landed");
+        gated.advance_clock(std::time::Duration::from_secs(5));
+        append(&mut writer, Bytes::from_static(b"moves the head's time")).await;
+        writer
+            .publish_checkpoint(at, Bytes::from_static(b"root"))
+            .await
+            .expect("the retry has the same bytes");
+        append(&mut writer, Bytes::from_static(b"publishes the floor")).await;
+        assert_eq!(writer.state().head.floor, at);
+    }
+}
+
+/// A checkpoint staged at one batch end uploads while commits continue past
+/// another sealed batch. Uploaded but not recorded, it leaves the floor where it
+/// was; recorded, it publishes with the next commit, and a reader opens from it
+/// with exactly the records above it, while the writer still resolves an
+/// attempt below it. A pending attempt refuses both staging and recording.
+#[tokio::test]
+async fn headlog_checkpoint_staged_beside_commits_publishes_once_recorded() {
+    for backend in backends() {
+        // The upload reads the sealed batches; holding those reads keeps it in
+        // flight while the next commits run.
+        let gated = Arc::new(GatedStore::new(Arc::clone(&backend.store)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&gated) as Arc<dyn ObjectStore>;
+        HeadLog::create(Arc::clone(&store), backend.prefix.clone(), config())
+            .await
+            .expect("create");
+        let mut writer = Writer::take_over(Arc::clone(&store), backend.prefix.clone(), config(), 1)
+            .await
+            .expect("take over");
+        let mut payloads = vec![];
+        let mut receipts = vec![];
+        for commit in 1..=8_u8 {
+            let payload = Bytes::from(vec![commit; 10]);
+            receipts.push(append(&mut writer, payload.clone()).await);
+            payloads.push(payload);
+        }
+        writer.wait_for_sealing().await;
+        let at = writer.state().head.batches[0];
+        assert_eq!(at, 4, "batches of four end at 4 and 8");
+        let wal = backend.prefix.clone().join("wal");
+        gated.gate_reads(move |path| path.prefix_matches(&wal));
+        let upload = tokio::spawn(
+            writer
+                .stage_checkpoint(at, Bytes::from_static(b"root at the first batch"))
+                .expect("stage"),
+        );
+        gated.wait_gated(1).await;
+        // Commits continue while the upload is held mid-flight, sealing another
+        // batch.
+        for commit in 9..=12_u8 {
+            let payload = Bytes::from(vec![commit; 10]);
+            receipts.push(append(&mut writer, payload.clone()).await);
+            payloads.push(payload);
+        }
+        assert!(!upload.is_finished(), "the upload is still held");
+        gated.open_reads();
+        upload.await.expect("upload task").expect("upload");
+        writer.wait_for_sealing().await;
+        // Another batch sealed above the staged checkpoint (a batch is cut once
+        // the window holds more than four records).
+        assert_eq!(writer.state().head.batches, vec![4, 8]);
+
+        // Uploaded but not recorded: the next commit keeps the floor.
+        let payload = Bytes::from_static(b"commit 13");
+        append(&mut writer, payload.clone()).await;
+        payloads.push(payload);
+        assert_eq!(writer.state().head.floor, 0);
+
+        writer.record_checkpoint(at).expect("record");
+        let payload = Bytes::from_static(b"publishes the floor");
+        append(&mut writer, payload.clone()).await;
+        payloads.push(payload);
+        assert_eq!(writer.state().head.floor, at);
+
+        let (_, opened) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("open from the recorded floor");
+        assert_eq!(
+            opened.checkpoint_root,
+            Some(Bytes::from_static(b"root at the first batch"))
+        );
+        assert_eq!(
+            opened.records.iter().map(|r| r.commit).collect::<Vec<_>>(),
+            (5..=14).collect::<Vec<u64>>()
+        );
+        assert_eq!(
+            opened
+                .records
+                .iter()
+                .map(|r| r.record.payload.clone())
+                .collect::<Vec<_>>(),
+            payloads[4..].to_vec()
+        );
+        assert_eq!(
+            writer.resolve(&receipts[0]).await.expect("resolve"),
+            Outcome::Accepted { commit: 1 }
+        );
+
+        // A pending attempt refuses staging and recording.
+        let pending = writer
+            .prepare(Bytes::from_static(b"pending"))
+            .await
+            .expect("prepare");
+        let next = *writer.state().head.batches.last().expect("sealed batch");
+        let Err(staging) = writer.stage_checkpoint(next, Bytes::from_static(b"root")) else {
+            panic!("staging must be refused while an attempt is pending");
+        };
+        assert!(staging.to_string().contains("pending attempt"), "{staging}");
+        let recording = writer
+            .record_checkpoint(next)
+            .expect_err("recording must be refused while an attempt is pending");
+        assert!(
+            recording.to_string().contains("pending attempt"),
+            "{recording}"
+        );
+        assert_eq!(
+            writer.commit(&pending).await.expect("commit"),
+            Outcome::Accepted { commit: 15 }
+        );
+    }
+}
+
+/// A demoted writer's checkpoint upload can outlive its demotion. Held until
+/// the next writer has checkpointed at the same batch end and published its
+/// floor, the old upload lands as an equal copy rather than a refusal or an
+/// overwrite. The old writer is fenced, a reader replays exactly the records
+/// above the floor, attempts on both sides of it resolve, and a later writer
+/// takes over from that floor and commits.
+#[tokio::test]
+async fn headlog_demoted_writers_checkpoint_upload_lands_after_the_successors() {
+    for backend in backends() {
+        let gated = Arc::new(GatedStore::new(Arc::clone(&backend.store)));
+        let gated_store: Arc<dyn ObjectStore> = Arc::clone(&gated) as Arc<dyn ObjectStore>;
+        HeadLog::create(Arc::clone(&gated_store), backend.prefix.clone(), config())
+            .await
+            .expect("create");
+        let mut old = Writer::take_over(
+            Arc::clone(&gated_store),
+            backend.prefix.clone(),
+            config(),
+            1,
+        )
+        .await
+        .expect("take over");
+        let mut payloads = vec![];
+        let mut receipts = vec![];
+        for commit in 1..=8_u8 {
+            let payload = Bytes::from(vec![commit; 10]);
+            receipts.push(append(&mut old, payload.clone()).await);
+            payloads.push(payload);
+        }
+        old.wait_for_sealing().await;
+        let at = old.state().head.batches[0];
+        assert_eq!(at, 4, "batches of four end at 4 and 8");
+        // Every writer derives a batch end's root from the same committed
+        // records, so both stage the same bytes.
+        let root = Bytes::from_static(b"root at the first batch");
+        let wal = backend.prefix.clone().join("wal");
+        gated.gate_reads(move |path| path.prefix_matches(&wal));
+        let late_upload = tokio::spawn(old.stage_checkpoint(at, root.clone()).expect("stage"));
+        gated.wait_gated(1).await;
+        let stale = old
+            .prepare(Bytes::from_static(b"stale"))
+            .await
+            .expect("prepare");
+
+        // The next writer reaches the store without the gate.
+        let mut next = Writer::take_over(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            config(),
+            2,
+        )
+        .await
+        .expect("successor takes over");
+        for commit in 9..=12_u8 {
+            let payload = Bytes::from(vec![commit; 10]);
+            receipts.push(append(&mut next, payload.clone()).await);
+            payloads.push(payload);
+        }
+        next.stage_checkpoint(at, root.clone())
+            .expect("successor stages")
+            .await
+            .expect("successor uploads");
+        next.record_checkpoint(at).expect("successor records");
+        let payload = Bytes::from_static(b"publishes the floor");
+        receipts.push(append(&mut next, payload.clone()).await);
+        payloads.push(payload);
+        assert_eq!(next.state().head.floor, at);
+
+        assert!(!late_upload.is_finished(), "the old upload is still held");
+        gated.open_reads();
+        late_upload
+            .await
+            .expect("upload task")
+            .expect("the old upload lands as an equal copy");
+        assert_eq!(
+            old.commit(&stale).await.expect("fenced"),
+            Outcome::Fenced { head_lease: 2 }
+        );
+
+        let (_, opened) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("open from the successor's floor");
+        assert_eq!(opened.checkpoint_root, Some(root.clone()));
+        assert_eq!(
+            opened.records.iter().map(|r| r.commit).collect::<Vec<_>>(),
+            (5..=13).collect::<Vec<u64>>()
+        );
+        assert_eq!(
+            opened
+                .records
+                .iter()
+                .map(|r| r.record.payload.clone())
+                .collect::<Vec<_>>(),
+            payloads[4..].to_vec()
+        );
+        // Each writer resolves its own attempts: the old writer's first, now
+        // below the successor's floor, and the successor's first above it.
+        assert_eq!(
+            old.resolve(&receipts[0])
+                .await
+                .expect("resolve below the floor"),
+            Outcome::Accepted { commit: 1 }
+        );
+        assert_eq!(
+            next.resolve(&receipts[8])
+                .await
+                .expect("resolve above the floor"),
+            Outcome::Accepted { commit: 9 }
+        );
+
+        let mut later = Writer::take_over(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            config(),
+            3,
+        )
+        .await
+        .expect("later writer takes over");
+        assert_eq!(later.state().head.floor, at);
+        append(&mut later, Bytes::from_static(b"after the race")).await;
+        let (_, reopened) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("reopen");
+        assert_eq!(
+            reopened.records.last().map(|r| r.record.payload.clone()),
+            Some(Bytes::from_static(b"after the race"))
+        );
+        assert_eq!(reopened.checkpoint_root, Some(root));
+    }
+}
+
+/// A paged checkpoint reopens to the concatenation of its pages, a
+/// later checkpoint uploads only the pages the floor's checkpoint does not
+/// list, and a page whose bytes no longer match its digest is refused.
+#[tokio::test]
+async fn headlog_paged_checkpoint_reopens_and_reuses_pages() {
+    for backend in backends() {
+        HeadLog::create(Arc::clone(&backend.store), backend.prefix.clone(), config())
+            .await
+            .expect("create");
+        let mut writer = Writer::take_over(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            config(),
+            1,
+        )
+        .await
+        .expect("owner");
+        let page = |byte: u8| Bytes::from(vec![byte; 100]);
+        let out = move |bytes: &[u8]| -> Vec<PageOut> {
+            bytes.iter().map(|b| PageOut::new(page(*b))).collect()
+        };
+        for commit in 1..=8_u8 {
+            append(&mut writer, Bytes::from(vec![commit; 10])).await;
+        }
+        writer.wait_for_sealing().await;
+        let first = writer.state().head.batches[0];
+        let upload = writer
+            .stage_paged_checkpoint(first, DEFAULT_PAGE_UPLOADS, move || out(&[1, 2, 3]))
+            .expect("stage")
+            .await
+            .expect("upload");
+        assert_eq!((upload.pages, upload.uploaded_pages), (3, 3));
+        writer.record_checkpoint(first).expect("record");
+        append(&mut writer, Bytes::from_static(b"publishes the floor")).await;
+        assert_eq!(writer.state().head.floor, first);
+
+        let (_, opened) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("open");
+        assert_eq!(
+            opened.checkpoint_root,
+            Some([page(1), page(2), page(3)].concat().into())
+        );
+
+        // The next checkpoint keeps pages 1 and 3 and changes page 2.
+        for commit in 10..=16_u8 {
+            append(&mut writer, Bytes::from(vec![commit; 10])).await;
+        }
+        writer.wait_for_sealing().await;
+        let second = *writer.state().head.batches.last().expect("batch");
+        let upload = writer
+            .stage_paged_checkpoint(second, DEFAULT_PAGE_UPLOADS, move || out(&[1, 9, 3]))
+            .expect("stage")
+            .await
+            .expect("upload");
+        assert_eq!(
+            (upload.pages, upload.uploaded_pages, upload.uploaded_bytes),
+            (3, 1, 100)
+        );
+        writer.record_checkpoint(second).expect("record");
+        append(
+            &mut writer,
+            Bytes::from_static(b"publishes the second floor"),
+        )
+        .await;
+        let (_, opened) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("open");
+        assert_eq!(
+            opened.checkpoint_root,
+            Some([page(1), page(9), page(3)].concat().into())
+        );
+
+        // Pages 1 and 3 keep the names the first checkpoint wrote them under.
+        let mut names: Vec<String> = backend
+            .store
+            .list(Some(&backend.prefix.clone().join("pages")))
+            .map_ok(|meta| meta.location.filename().expect("name").to_string())
+            .try_collect()
+            .await
+            .expect("list pages");
+        names.sort();
+        let written: Vec<u64> = names
+            .iter()
+            .map(|name| name.split('-').next().expect("at").parse().expect("number"))
+            .collect();
+        assert_eq!(written, vec![first, first, first, second]);
+
+        // Page 2 is still stored, but the floor no longer lists it: a
+        // checkpoint that names it without writing it is refused.
+        for commit in 20..=26_u8 {
+            append(&mut writer, Bytes::from(vec![commit; 10])).await;
+        }
+        writer.wait_for_sealing().await;
+        let third = *writer.state().head.batches.last().expect("batch");
+        let stale = vec![
+            PageOut::new(page(1)),
+            PageOut::listed(
+                blake3::hash(&page(2)).as_bytes().to_vec(),
+                page(2).len() as u64,
+            ),
+        ];
+        let refused = writer
+            .stage_paged_checkpoint(third, DEFAULT_PAGE_UPLOADS, move || stale)
+            .expect("stage")
+            .await;
+        assert!(
+            refused
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.to_string().contains("not listed by the floor")),
+            "a page found present but not listed by the floor must not be reused: {refused:?}"
+        );
+
+        // A page whose bytes changed under its name is refused, not read.
+        let pages: Vec<_> = backend
+            .store
+            .list(Some(&backend.prefix.clone().join("pages")))
+            .try_collect()
+            .await
+            .expect("list pages");
+        assert_eq!(pages.len(), 4, "pages 1, 2, 3 and 9");
+        for meta in &pages {
+            backend
+                .store
+                .put(&meta.location, Bytes::from(vec![0_u8; 100]).into())
+                .await
+                .expect("overwrite page");
+        }
+        let refused = Reader::open(Arc::clone(&backend.store), backend.prefix.clone()).await;
+        assert!(
+            refused
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.to_string().contains("does not match its digest")),
+            "a corrupt page must be refused: {:?}",
+            refused.map(|_| ())
+        );
+    }
+}
+
+/// A store that holds every page upload open until the test releases it, and
+/// records the most it held at once.
+#[derive(Debug)]
+struct PageGate {
+    inner: Arc<dyn ObjectStore>,
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+    release: tokio::sync::Semaphore,
+}
+impl fmt::Display for PageGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "headlog page gate")
+    }
+}
+#[async_trait]
+impl ObjectStore for PageGate {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        if !location.as_ref().contains("/pages/") {
+            return self.inner.put_opts(location, payload, options).await;
+        }
+        let held = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(held, Ordering::SeqCst);
+        self.release
+            .acquire()
+            .await
+            .expect("the gate stays open")
+            .forget();
+        let result = self.inner.put_opts(location, payload, options).await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        options: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, options).await
+    }
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(paths)
+    }
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// A checkpoint's pages upload beside the commits, so how many go at once is
+/// the caller's to bound: a store that takes one durable write at a time would
+/// otherwise queue them all ahead of the next commit.
+#[tokio::test]
+async fn headlog_paged_checkpoint_uploads_at_most_the_stated_pages_at_once() {
+    const PAGES: u8 = 6;
+    // (the bound stated, the most pages the store may hold at once)
+    for (page_uploads, expected_peak) in [(2, 2), (0, 1), (usize::from(PAGES) + 3, 6)] {
+        let gate = Arc::new(PageGate {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
+        let prefix = Path::from("gated");
+        HeadLog::create(Arc::clone(&store), prefix.clone(), config())
+            .await
+            .expect("create");
+        let mut writer = Writer::take_over(Arc::clone(&store), prefix.clone(), config(), 1)
+            .await
+            .expect("owner");
+        for commit in 1..=8_u8 {
+            append(&mut writer, Bytes::from(vec![commit; 10])).await;
+        }
+        writer.wait_for_sealing().await;
+        let at = writer.state().head.batches[0];
+        let upload = tokio::spawn(
+            writer
+                .stage_paged_checkpoint(at, page_uploads, || {
+                    (1..=PAGES)
+                        .map(|byte| PageOut::new(Bytes::from(vec![byte; 100])))
+                        .collect()
+                })
+                .expect("stage"),
+        );
+        // The upload starts every page its bound admits in one poll and then
+        // waits on the gate, so once that many are held no other can start
+        // until one is released.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while gate.in_flight.load(Ordering::SeqCst) < expected_peak {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the upload reaches its bound");
+        for _ in 0..PAGES {
+            // One page through at a time, so a page past the bound would be
+            // held together with the ones still waiting.
+            gate.release.add_permits(1);
+            tokio::task::yield_now().await;
+        }
+        let uploaded = upload.await.expect("join").expect("upload");
+        assert_eq!(
+            (uploaded.pages, uploaded.uploaded_pages),
+            (usize::from(PAGES), usize::from(PAGES)),
+            "bound {page_uploads}"
+        );
+        assert_eq!(
+            gate.peak.load(Ordering::SeqCst),
+            expected_peak,
+            "bound {page_uploads}"
+        );
+        assert_eq!(
+            gate.in_flight.load(Ordering::SeqCst),
+            0,
+            "bound {page_uploads}"
+        );
+    }
+}
+
+/// The names of a log's checkpoint pages, sorted: each `<at>-<digest hex>`.
+async fn page_names(backend: &Backend) -> Vec<String> {
+    let mut names: Vec<String> = backend
+        .store
+        .list(Some(&backend.prefix.clone().join("pages")))
+        .map_ok(|meta| meta.location.filename().expect("name").to_string())
+        .try_collect()
+        .await
+        .expect("list pages");
+    names.sort();
+    names
+}
+
+/// Stage the pages `contents` as a checkpoint at the newest batch end after
+/// seven more commits, record it, and publish its floor. Returns the floor.
+async fn paged_floor(writer: &mut Writer, contents: &'static [u8]) -> u64 {
+    for _ in 0..7 {
+        append(writer, Bytes::from_static(b"between checkpoints")).await;
+    }
+    writer.wait_for_sealing().await;
+    let at = *writer.state().head.batches.last().expect("batch");
+    writer
+        .stage_paged_checkpoint(at, DEFAULT_PAGE_UPLOADS, move || {
+            contents
+                .iter()
+                .map(|b| PageOut::new(Bytes::from(vec![*b; 100])))
+                .collect()
+        })
+        .expect("stage")
+        .await
+        .expect("upload");
+    writer.record_checkpoint(at).expect("record");
+    append(writer, Bytes::from_static(b"publishes the floor")).await;
+    assert_eq!(writer.state().head.floor, at);
+    at
+}
+
+/// A paged floor publishes the `paged-checkpoints` head feature, which a
+/// reader that cannot assemble pages refuses; a log whose floors are whole
+/// roots lists no feature. The collector deletes a page written at or below
+/// the floor once the floor's checkpoint no longer lists it, including one an
+/// abandoned attempt left, and keeps the pages the floor lists, however old,
+/// and any page written above the floor, which an upload may still need.
+#[tokio::test]
+async fn headlog_collects_pages_the_floor_no_longer_lists() {
+    for backend in backends() {
+        let (mut writer, ..) = spilling_log(&backend).await;
+        assert!(
+            writer.state().head.features.is_empty(),
+            "a whole-root floor needs no feature"
+        );
+        let first = paged_floor(&mut writer, &[1, 2, 3]).await;
+        assert_eq!(
+            writer.state().head.features,
+            vec![PAGED_CHECKPOINTS.to_string()]
+        );
+        let second = paged_floor(&mut writer, &[1, 9, 3]).await;
+        assert_eq!(
+            writer.state().head.features,
+            vec![PAGED_CHECKPOINTS.to_string()],
+            "the feature is listed once"
+        );
+        let at = |name: &str| -> u64 { name.split('-').next().expect("at").parse().expect("at") };
+        let digest = |b: u8| hex(blake3::hash(&[b; 100]).as_bytes());
+        let name = |at: u64, b: u8| format!("{at:020}-{}", digest(b));
+        // What an attempt that never recorded leaves: one page at or below
+        // the floor, and one above it, as an upload still running does.
+        for (written, b) in [(second, 7_u8), (second + 1, 8_u8)] {
+            backend
+                .store
+                .put(
+                    &backend.prefix.clone().join("pages").join(name(written, b)),
+                    Bytes::from(vec![b; 100]).into(),
+                )
+                .await
+                .expect("orphan page");
+        }
+        let names = page_names(&backend).await;
+        assert_eq!(
+            names.iter().map(|n| at(n)).collect::<Vec<_>>(),
+            vec![first, first, first, second, second, second + 1]
+        );
+
+        let mut collector = Collector::new(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(collector.collect().await.expect("collect"), None);
+        append(&mut writer, Bytes::from_static(b"stamps the floor")).await;
+        let collected = collector.collect().await.expect("collect").expect("due");
+        assert_eq!(collected.floor, second);
+        let mut kept = vec![
+            name(first, 1),
+            name(first, 3),
+            name(second, 9),
+            name(second + 1, 8),
+        ];
+        kept.sort();
+        assert_eq!(page_names(&backend).await, kept, "pages 2 and 7 go");
+
+        // A third floor keeps page 1, written by the first checkpoint, from
+        // the second's listing; collecting at it deletes page 9 and the
+        // abandoned page 8, now below the floor, and keeps page 1.
+        let third = paged_floor(&mut writer, &[1, 4]).await;
+        append(&mut writer, Bytes::from_static(b"stamps the third floor")).await;
+        assert_eq!(
+            collector.collect().await.expect("collect"),
+            None,
+            "stamps it"
+        );
+        append(&mut writer, Bytes::from_static(b"a later head")).await;
+        let collected = collector.collect().await.expect("collect").expect("due");
+        assert_eq!(collected.floor, third);
+        let mut kept = vec![name(first, 1), name(third, 4)];
+        kept.sort();
+        assert_eq!(page_names(&backend).await, kept);
+        let (_, opened) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("open after collection");
+        assert_eq!(
+            opened.checkpoint_root,
+            Some([vec![1_u8; 100], vec![4_u8; 100]].concat().into())
+        );
+    }
+}
+
+/// The fields of a checkpoint object a collector reads, as stored.
+#[derive(Clone, PartialEq, Message)]
+struct StoredCheckpoint {
+    #[prost(bytes = "bytes", tag = "1")]
+    root: Bytes,
+    #[prost(bytes = "vec", tag = "3")]
+    incarnation: Vec<u8>,
+    #[prost(uint64, tag = "4")]
+    commit: u64,
+}
+
+/// A collector whose due floor another collector has already collected above
+/// can read, at that floor, a checkpoint a fenced writer created again after
+/// the other collection deleted it: create-if-absent holds only while the
+/// object exists. Its listing is not the one the later floors were staged on,
+/// and its digest is not the one the head published with the floor, so the
+/// collector deletes no page against it, and the current floor still opens.
+#[tokio::test]
+async fn headlog_keeps_the_current_floors_pages_past_a_recreated_checkpoint() {
+    for backend in backends() {
+        let (mut writer, ..) = spilling_log(&backend).await;
+        let first = paged_floor(&mut writer, &[1, 2, 3]).await;
+        // This collector sees the first floor and, once a later head shows,
+        // finds it due.
+        let mut stale = Collector::new(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(stale.collect().await.expect("collect"), None);
+        // The second floor lists page 1 again, from the first's listing.
+        let second = paged_floor(&mut writer, &[1, 9]).await;
+        let checkpoint = |at: u64| {
+            backend
+                .prefix
+                .clone()
+                .join("checkpoints")
+                .join(format!("{at:020}"))
+        };
+        let genuine = StoredCheckpoint::decode(
+            backend
+                .store
+                .get(&checkpoint(first))
+                .await
+                .expect("first checkpoint")
+                .bytes()
+                .await
+                .expect("bytes"),
+        )
+        .expect("decode");
+        // Another collector collects at the second floor: the first checkpoint
+        // goes, with pages 2 and 3.
+        let mut other = Collector::new(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(other.collect().await.expect("collect"), None);
+        append(&mut writer, Bytes::from_static(b"stamps the second floor")).await;
+        let collected = other.collect().await.expect("collect").expect("due");
+        assert_eq!(collected.floor, second);
+        let digest = |b: u8| hex(blake3::hash(&[b; 100]).as_bytes());
+        let name = |at: u64, b: u8| format!("{at:020}-{}", digest(b));
+        let mut kept = vec![name(first, 1), name(second, 9)];
+        kept.sort();
+        assert_eq!(page_names(&backend).await, kept);
+        // A fenced writer's delayed create lands: a whole-root checkpoint at
+        // the first floor, which lists no page.
+        let recreated = StoredCheckpoint {
+            root: Bytes::from_static(b"a fenced writer's whole root"),
+            ..genuine
+        };
+        backend
+            .store
+            .put_opts(
+                &checkpoint(first),
+                recreated.encode_to_vec().into(),
+                PutMode::Create.into(),
+            )
+            .await
+            .expect("the deleted checkpoint is created again");
+        let collected = stale.collect().await.expect("collect").expect("due");
+        assert_eq!(collected.floor, first, "the stale collector's due floor");
+        assert_eq!(
+            page_names(&backend).await,
+            kept,
+            "page 1, which the second floor and the current one list, stays"
+        );
+        let (_, opened) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("the current floor opens");
+        assert_eq!(
+            opened.checkpoint_root,
+            Some([vec![1_u8; 100], vec![9_u8; 100]].concat().into())
+        );
+        // A reader refuses a floor checkpoint whose bytes are not the ones the
+        // head published with the floor.
+        let current = StoredCheckpoint::decode(
+            backend
+                .store
+                .get(&checkpoint(second))
+                .await
+                .expect("second checkpoint")
+                .bytes()
+                .await
+                .expect("bytes"),
+        )
+        .expect("decode");
+        backend
+            .store
+            .delete(&checkpoint(second))
+            .await
+            .expect("delete the second checkpoint");
+        backend
+            .store
+            .put(
+                &checkpoint(second),
+                StoredCheckpoint {
+                    root: Bytes::from_static(b"other bytes"),
+                    ..current
+                }
+                .encode_to_vec()
+                .into(),
+            )
+            .await
+            .expect("other bytes at the floor");
+        let refused = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect_err("a checkpoint that is not the head's is refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("checkpoint does not match head"),
+            "{refused}"
+        );
+    }
+}
+
+/// Only the checkpoint a writer last staged can be recorded: an earlier one
+/// may reuse pages that the later one, published first, does not list, and
+/// those the collector deletes. A writer that staged nothing records nothing.
+#[tokio::test]
+async fn headlog_records_only_the_checkpoint_it_last_staged() {
+    for backend in backends() {
+        HeadLog::create(Arc::clone(&backend.store), backend.prefix.clone(), config())
+            .await
+            .expect("create");
+        let mut writer = Writer::take_over(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            config(),
+            1,
+        )
+        .await
+        .expect("owner");
+        for commit in 1..=12_u8 {
+            append(&mut writer, Bytes::from(vec![commit; 10])).await;
+        }
+        writer.wait_for_sealing().await;
+        let refused = writer
+            .record_checkpoint(writer.state().head.batches[0])
+            .expect_err("nothing was staged");
+        assert!(
+            refused.to_string().contains("this writer staged"),
+            "{refused}"
+        );
+        let (first, second) = (
+            writer.state().head.batches[0],
+            writer.state().head.batches[1],
+        );
+        let page = |b: u8| PageOut::new(Bytes::from(vec![b; 100]));
+        writer
+            .stage_paged_checkpoint(first, DEFAULT_PAGE_UPLOADS, move || vec![page(1)])
+            .expect("stage first")
+            .await
+            .expect("upload first");
+        writer
+            .stage_paged_checkpoint(second, DEFAULT_PAGE_UPLOADS, move || vec![page(2)])
+            .expect("stage second")
+            .await
+            .expect("upload second");
+        let refused = writer
+            .record_checkpoint(first)
+            .expect_err("the first is no longer the last staged");
+        assert!(refused.to_string().contains("last staged"), "{refused}");
+        writer
+            .record_checkpoint(second)
+            .expect("record the last staged");
+        append(&mut writer, Bytes::from_static(b"publishes the floor")).await;
+        assert_eq!(writer.state().head.floor, second);
+        assert_eq!(
+            writer.state().head.features,
+            vec![PAGED_CHECKPOINTS.to_string()]
+        );
+    }
+}
+
+/// A commit staged as pages cannot be staged again as a single root before it
+/// is recorded, which would publish its floor without `paged-checkpoints`.
+#[tokio::test]
+async fn headlog_refuses_restaging_a_commit_in_the_other_form() {
+    for backend in backends() {
+        HeadLog::create(Arc::clone(&backend.store), backend.prefix.clone(), config())
+            .await
+            .expect("create");
+        let mut writer = Writer::take_over(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            config(),
+            1,
+        )
+        .await
+        .expect("owner");
+        for commit in 1..=8_u8 {
+            append(&mut writer, Bytes::from(vec![commit; 10])).await;
+        }
+        writer.wait_for_sealing().await;
+        let at = writer.state().head.batches[0];
+        let paged = writer
+            .stage_paged_checkpoint(at, DEFAULT_PAGE_UPLOADS, || {
+                vec![PageOut::new(Bytes::from(vec![1_u8; 100]))]
+            })
+            .expect("stage paged");
+        let Err(refused) = writer.stage_checkpoint(at, Bytes::from_static(b"root")) else {
+            panic!("restaging the commit as a single root must be refused");
+        };
+        assert!(refused.to_string().contains("other form"), "{refused}");
+        paged.await.expect("upload");
+        writer.record_checkpoint(at).expect("record");
+        append(&mut writer, Bytes::from_static(b"publishes the floor")).await;
+        assert_eq!(
+            writer.state().head.features,
+            vec![PAGED_CHECKPOINTS.to_string()]
+        );
+    }
+}
+
+#[tokio::test]
+async fn headlog_copy_ignores_lower_head_in_same_incarnation() {
+    for backend in backends() {
+        let mut writer = writer(&backend).await;
+        let path = backend.prefix.clone().join("head");
+        let previous = backend
+            .store
+            .get(&path)
+            .await
+            .expect("old head")
+            .bytes()
+            .await
+            .expect("old head bytes");
+        append(&mut writer, Bytes::from_static(b"first")).await;
+        let (mut ordinary, _) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("ordinary reader");
+        let (mut copy, _) =
+            Reader::open_with_late_arrival(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect("copy reader");
+        backend
+            .store
+            .put(&path, previous.into())
+            .await
+            .expect("old head arrives");
+        assert!(matches!(
+            ordinary.poll().await,
+            Err(object_store_occ::headlog::Error::Invalid { reason })
+                if reason == "reader observed a replaced or regressing log"
+        ));
+        assert_eq!(copy.poll().await.expect("lower head"), Poll::Unchanged);
+        assert_eq!(copy.state().head.commit, 1);
+    }
+}
+
+#[tokio::test]
+async fn headlog_copy_retries_batch_without_advancing() {
+    for backend in backends() {
+        let mut writer = writer(&backend).await;
+        let (mut reader, _) =
+            Reader::open_with_late_arrival(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect("copy reader");
+        for row in 1..=10 {
+            append(&mut writer, Bytes::from(vec![row])).await;
+        }
+        let path = backend
+            .prefix
+            .clone()
+            .join("wal")
+            .join("00000000000000000001");
+        let bytes = backend
+            .store
+            .get(&path)
+            .await
+            .expect("batch")
+            .bytes()
+            .await
+            .expect("batch bytes");
+        backend
+            .store
+            .delete(&path)
+            .await
+            .expect("batch has not arrived");
+        assert_eq!(
+            reader.poll().await.expect("pending batch"),
+            Poll::NotArrived
+        );
+        assert_eq!(reader.state().head.commit, 0);
+        backend
+            .store
+            .put(&path, bytes.into())
+            .await
+            .expect("batch arrives");
+        let Poll::Records(records) = reader.poll().await.expect("arrived batch") else {
+            panic!("expected ten records");
+        };
+        assert_eq!(
+            records
+                .iter()
+                .map(|entry| (entry.commit, entry.record.payload[0]))
+                .collect::<Vec<_>>(),
+            (1..=10u8)
+                .map(|row| (u64::from(row), row))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test]
+async fn headlog_copy_open_reports_missing_checkpoint_page() {
+    for backend in backends() {
+        let mut writer = writer(&backend).await;
+        let floor = paged_floor(&mut writer, &[1]).await;
+        let pages = page_names(&backend).await;
+        assert_eq!(pages.len(), 1);
+        let path = backend.prefix.clone().join("pages").join(pages[0].as_str());
+        let bytes = backend
+            .store
+            .get(&path)
+            .await
+            .expect("page")
+            .bytes()
+            .await
+            .expect("page bytes");
+        backend
+            .store
+            .delete(&path)
+            .await
+            .expect("page has not arrived");
+        let requests = Arc::new(GatedStore::new(Arc::clone(&backend.store)));
+        let copy = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+        assert!(matches!(
+            Reader::open_with_late_arrival(copy, backend.prefix.clone()).await,
+            Err(object_store_occ::headlog::Error::NotArrived {
+                source: object_store::Error::NotFound { .. },
+            })
+        ));
+        let head = backend.prefix.clone().join("head");
+        assert_eq!(
+            requests
+                .log()
+                .iter()
+                .filter(|request| request.path == head)
+                .count(),
+            1,
+            "a copy open reads only its original head",
+        );
+        backend
+            .store
+            .put(&path, bytes.into())
+            .await
+            .expect("page arrives");
+        let (_, opened) =
+            Reader::open_with_late_arrival(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect("complete open");
+        assert_eq!(opened.floor, floor);
+        assert_eq!(opened.checkpoint_root, Some(Bytes::from(vec![1; 100])));
     }
 }

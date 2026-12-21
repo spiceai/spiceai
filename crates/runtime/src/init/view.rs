@@ -14,7 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::{collections::HashMap, collections::HashSet, collections::VecDeque, sync::Arc};
+use std::{
+    collections::HashMap, collections::HashSet, collections::VecDeque, sync::Arc, time::Duration,
+};
 
 use tokio_util::sync::CancellationToken;
 
@@ -22,8 +24,10 @@ use crate::{
     AcceleratorEngineNotAvailableSnafu, AcceleratorInitializationFailedSnafu, LogErrors, Result,
     Runtime, UnableToAttachViewSnafu,
     component::view::{View, ViewBuilder},
-    dataaccelerator::AccelerationSource,
-    datafusion::{DeferredRefreshOutcome, TableInstance, resolve_table_reference},
+    dataaccelerator::{AccelerationSource, DataAccelerator},
+    datafusion::{
+        DeferredRefreshOutcome, TableInstance, ViewRefreshSchedule, resolve_table_reference,
+    },
     secrets::Secrets,
     status,
     view::{self, ViewStart},
@@ -34,13 +38,14 @@ use datafusion::{
     sql::{parser::DFParser, sqlparser::dialect::PostgreSqlDialect},
 };
 use itertools::Itertools;
+use runtime_acceleration::change_sink::Publication;
 use runtime_metrics as metrics;
 use snafu::prelude::*;
 use tokio::sync::RwLock;
 use util::topological_ordering::{
     construct_effected_in_topological_order, construct_topological_ordering,
 };
-use util::warn_spaced;
+use util::{fibonacci_backoff::FibonacciBackoffBuilder, warn_spaced};
 
 /// Represents a validated view with its parsed dependencies
 pub(crate) struct ValidatedView {
@@ -164,7 +169,8 @@ fn order_views_by_dependencies(validated_views: &[ValidatedView]) -> Option<Vec<
 type TablesRead = HashMap<ResolvedTableReference, TableReference>;
 
 /// The tables a view's SQL reads: every table the planner looks up to plan it,
-/// including tables only a subquery reads, and no CTEs. `None` when the SQL
+/// including tables only a subquery reads, and the tables its table functions
+/// search, and no CTEs. `None` when the SQL
 /// does not resolve, in which case registering the view reports the error.
 fn view_reads(state: &datafusion::execution::SessionState, sql: &str) -> Option<TablesRead> {
     let mut statements = DFParser::parse_sql_with_dialect(sql, &PostgreSqlDialect {}).ok()?;
@@ -172,13 +178,104 @@ fn view_reads(state: &datafusion::execution::SessionState, sql: &str) -> Option<
         return None;
     }
     let statement = statements.pop_front()?;
-    let tables = state.resolve_table_references(&statement).ok()?;
+    let mut tables = state.resolve_table_references(&statement).ok()?;
+    // The planner does not look up a table function's table arguments, e.g. the
+    // `docs` of `text_search(docs, 'fox')`, as tables. A column argument only
+    // matches a table of the same name.
+    tables.extend(view::table_function_arguments(&statement));
     Some(
         tables
             .into_iter()
             .map(|table| (resolve_table_reference(table.clone()), table))
             .collect(),
     )
+}
+
+/// The functions a view's SQL calls. Empty when the SQL does not parse, in which
+/// case registering the view reports the error.
+fn view_function_calls(sql: &str) -> Vec<view::FunctionCall> {
+    match DFParser::parse_sql_with_dialect(sql, &PostgreSqlDialect {}) {
+        Ok(statements) if statements.len() == 1 => view::function_calls(&statements[0]),
+        _ => Vec::new(),
+    }
+}
+
+/// The model parameter name and optional positional index for a model function.
+fn model_parameter(name: &str) -> Option<(&'static str, Option<usize>)> {
+    #[cfg(feature = "models")]
+    if name == runtime_datafusion_udfs::ai::AI_UDF_NAME {
+        return Some(("model_name", Some(1)));
+    }
+    if name == runtime_search::rerank::RERANK_UDTF_NAME {
+        return Some(("model", None));
+    }
+    runtime_decide::model_parameter_position(name).map(|position| ("model", Some(position)))
+}
+
+/// The names of the components that `new` adds, removes or changes.
+fn changed_by_name<T: PartialEq>(
+    current: &[T],
+    new: &[T],
+    name: impl Fn(&T) -> &str,
+) -> HashSet<String> {
+    current
+        .iter()
+        .chain(new)
+        .filter(|c| {
+            current.iter().find(|o| name(o) == name(c)) != new.iter().find(|n| name(n) == name(c))
+        })
+        .map(|c| name(c).to_string())
+        .collect()
+}
+
+/// The user functions and the chat, decision and rerank models that a reload from
+/// `current_app` to `new_app` adds, removes or changes. A view that calls one of them
+/// registers again: its plan holds the user functions it called when it registered,
+/// and an accelerated view stores what the old model answered.
+struct ChangedCalls {
+    functions: HashSet<String>,
+    models: HashSet<String>,
+}
+
+impl ChangedCalls {
+    fn new(current_app: &App, new_app: &App) -> Self {
+        let functions =
+            if current_app.runtime.functions.enabled == new_app.runtime.functions.enabled {
+                changed_by_name(&current_app.functions, &new_app.functions, |f| &f.name)
+            } else {
+                current_app
+                    .functions
+                    .iter()
+                    .chain(&new_app.functions)
+                    .map(|f| f.name.clone())
+                    .collect()
+            };
+        let mut models = changed_by_name(&current_app.models, &new_app.models, |m| &m.name);
+        models.extend(changed_by_name(
+            &current_app.rerankers,
+            &new_app.rerankers,
+            |r| &r.name,
+        ));
+        Self { functions, models }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.functions.is_empty() && self.models.is_empty()
+    }
+
+    /// Whether `calls` call a changed user function, or a model function that names a
+    /// changed model or names no model. A call that names no model uses the one model
+    /// that can answer it, which any change to the models can replace.
+    fn affect(&self, calls: &[view::FunctionCall]) -> bool {
+        calls.iter().any(|call| {
+            self.functions.contains(&call.name)
+                || (!self.models.is_empty()
+                    && model_parameter(&call.name).is_some_and(|(name, position)| {
+                        call.string_argument(name, position)
+                            .is_none_or(|model| self.models.contains(model))
+                    }))
+        })
+    }
 }
 
 /// Whether `view` embeds a column with one of `models`.
@@ -504,7 +601,9 @@ impl Runtime {
 
                     // Validate SQL and extract dependencies in a single parse
                     let sql = view.sql.as_ref();
-                    let statements = match DFParser::parse_sql_with_dialect(sql, &PostgreSqlDialect {}) {
+                    let statements = match crate::datafusion::sql_depth_guard::ensure_data_types_within_depth_limit(sql, &PostgreSqlDialect {})
+                        .and_then(|()| DFParser::parse_sql_with_dialect(sql, &PostgreSqlDialect {}))
+                    {
                         Ok(stmts) => stmts,
                         Err(e) => {
                             if log_errors.0 {
@@ -560,8 +659,10 @@ impl Runtime {
                         return None;
                     }
 
-                    // Extract dependencies from the validated statement
-                    let dependencies = view::get_dependent_table_names(&statement);
+                    // Extract dependencies from the validated statement. Ordering keeps
+                    // only the views, so a table function's column arguments drop out.
+                    let mut dependencies = view::get_dependent_table_names(&statement);
+                    dependencies.extend(view::table_function_arguments(&statement));
 
                     // What the acceleration block asks for and the runtime will not do as
                     // written — settings `enabled: false` discards (#13514), the deprecated
@@ -722,6 +823,162 @@ impl Runtime {
         }
     }
 
+    pub(crate) async fn reload_view_on_writer_change(
+        self: Arc<Self>,
+        name: &TableReference,
+        instance: &TableInstance,
+    ) {
+        let serialize = self.apply_app_lock.lock().await;
+        if self.view_loads.is_pending(name) {
+            tracing::debug!(
+                "Skipping writer-change reload for accelerated view '{name}' because a load is already pending."
+            );
+            return;
+        }
+        if self.status.is_shutdown() || !self.df.table_instance_is_current(instance).await {
+            return;
+        }
+        let Some(app) = self.read_app().await else {
+            return;
+        };
+        let Some(current) = Arc::clone(&self)
+            .get_valid_views(&app, LogErrors(false))
+            .into_iter()
+            .find(|vv| vv.view.name == *name && vv.view.acceleration().is_some())
+        else {
+            return;
+        };
+
+        // A Spicepod change can supersede this load while it retries or waits for dependencies.
+        let load = self.view_loads.begin_replacement(name).await;
+        let start = if let Some(engine) = self
+            .recreate_awaits_writer_and_writes(current.view.as_ref())
+            .await
+        {
+            let provider = self
+                .df
+                .get_accelerated_table_provider(&name.to_string())
+                .await;
+            let table = provider.as_deref().ok().and_then(|provider| {
+                spice_table::find_layer::<crate::accelerated::AcceleratedTable>(
+                    provider,
+                    spice_table::LayerWalk::Read,
+                )
+            });
+            let Some(table) = table else {
+                self.report_view_reopen_failure(
+                    name,
+                    "the current acceleration could not be opened for draining",
+                );
+                return;
+            };
+            if !Arc::clone(&self).remove_view(name).await {
+                self.report_view_reopen_failure(name, "the current view could not be removed");
+                return;
+            }
+            self.status
+                .update_view(name, status::ComponentStatus::Refreshing);
+            drop(serialize);
+            // The recreate deletes the acceleration's data, so this instance
+            // holds no handle to the old table while it runs.
+            let drain = table.begin_changes_drain();
+            drop(provider);
+            if !self
+                .initialize_recreated_view(&current.view, engine.as_ref(), drain, &load)
+                .await
+            {
+                return;
+            }
+            ViewStart::WriterRecreate
+        } else {
+            ViewStart::WriterChanged
+        };
+
+        if let Err(e) = Arc::clone(&self).load_view_signalling(
+            &current.view,
+            self.secrets(),
+            None,
+            Some(load),
+            start,
+        ) {
+            if start == ViewStart::WriterChanged {
+                self.report_view_reopen_failure(name, e);
+            } else {
+                tracing::error!(
+                    "Failed to load accelerated view '{name}' after recreating it, so it is unavailable until Spice restarts or the Spicepod changes. Cause: {e}. See https://spiceai.org/docs/components/data-accelerators/cayenne"
+                );
+            }
+        }
+    }
+
+    fn report_view_reopen_failure(&self, name: &TableReference, cause: impl std::fmt::Display) {
+        let message = view::view_reopen_warning(name, cause);
+        tracing::warn!("{message}");
+        self.status
+            .update_view(name, status::ComponentStatus::error_with_message(message));
+    }
+
+    async fn initialize_recreated_view(
+        &self,
+        view: &View,
+        engine: &dyn DataAccelerator,
+        drain: Publication,
+        load: &crate::init::view_loads::ViewLoad,
+    ) -> bool {
+        let name = &view.name;
+        let unavailable = |cause: &dyn std::fmt::Display, retry: &str| {
+            let message = format!(
+                "Failed to recreate accelerated view '{name}' after its writer changed, so the view is unavailable.{retry} Cause: {cause}. See https://spiceai.org/docs/components/data-accelerators/cayenne"
+            );
+            tracing::warn!("{message}");
+            self.status
+                .update_view(name, status::ComponentStatus::error_with_message(message));
+        };
+        if let Err(error) = drain.wait().await {
+            unavailable(&error, "");
+            return false;
+        }
+
+        let superseded = load.token();
+        let shutdown = self.status.shutdown_token();
+        let mut backoff = FibonacciBackoffBuilder::new()
+            .max_duration(Some(Duration::from_mins(5)))
+            .build();
+        while !superseded.is_cancelled() && !shutdown.is_cancelled() {
+            // Let an in-flight initialization finish before a new definition can
+            // touch the same storage. Only the delay between attempts is cancelled.
+            let Err(error) =
+                engine
+                    .init(view)
+                    .await
+                    .context(AcceleratorInitializationFailedSnafu {
+                        name: engine.name().to_string(),
+                    })
+            else {
+                if superseded.is_cancelled() || shutdown.is_cancelled() {
+                    return false;
+                }
+                self.status
+                    .update_view(name, status::ComponentStatus::Refreshing);
+                return true;
+            };
+            let Some(delay) = backoff
+                .next_duration()
+                .filter(|_| super::dataset::retries_initialization(&error))
+            else {
+                unavailable(&error, "");
+                return false;
+            };
+            unavailable(&error, " Spice will retry opening it.");
+            tokio::select! {
+                () = superseded.cancelled() => return false,
+                () = shutdown.cancelled() => return false,
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+        false
+    }
+
     /// Registers `reader` again, unless a Spicepod change since removed or redefined it
     /// (and registered what it changed itself) or its registration is still pending.
     async fn replace_reader(self: Arc<Self>, reader: &Arc<View>) -> Option<CancellationToken> {
@@ -753,8 +1010,8 @@ impl Runtime {
         self.status
             .update_view(&view.name, status::ComponentStatus::Refreshing);
         Arc::clone(&self).remove_view(&view.name).await;
-        let secrets = self.secrets();
         let ended = CancellationToken::new();
+        let secrets = self.secrets();
         if let Err(e) = self.load_view_signalling(
             view,
             secrets,
@@ -783,10 +1040,12 @@ impl Runtime {
             .register_view(Arc::clone(view), secrets, start)
             .context(UnableToAttachViewSnafu)
             .inspect_err(|e| {
-                self.status.update_view(
-                    &view.name,
-                    status::ComponentStatus::error_with_message(e.to_string()),
-                );
+                if start != ViewStart::WriterChanged {
+                    self.status.update_view(
+                        &view.name,
+                        status::ComponentStatus::error_with_message(e.to_string()),
+                    );
+                }
             })?;
 
         let runtime = Arc::clone(&self);
@@ -807,53 +1066,81 @@ impl Runtime {
                     () = superseded.cancelled() => {
                         register_task.abort();
                         let _ = register_task.await;
-                        tracing::debug!("Startup registration of view '{view_name}' superseded by a Spicepod change.");
+                        tracing::debug!("Registration of view '{view_name}' superseded by a Spicepod change.");
                         return;
                     }
                 },
                 None => register_task.await,
             };
+            if let Err(e) = &notifier
+                && start == ViewStart::WriterChanged
+            {
+                runtime.report_view_reopen_failure(&view_name, e);
+                return;
+            }
             drop(startup_load);
             drop(registered);
             match notifier {
-                Ok(Some((instance, completion))) => {
-                    // `instance` was captured where the view was registered, so
-                    // the schedule below is checked against the view this task
-                    // actually registered rather than against whatever the name
-                    // resolves to once the refresh lands.
-                    match df
-                        .await_refresh_completion(instance, Some(completion))
-                        .await
-                    {
-                        DeferredRefreshOutcome::Apply => {}
-                        DeferredRefreshOutcome::Abandoned => {
-                            // The accelerated table was dropped before its initial
-                            // refresh landed. Creating the schedule now would
-                            // resurrect one for a view that is no longer there.
-                            tracing::debug!(
-                                "Accelerated view '{view_name}' was removed before its initial refresh completed; not creating a refresh schedule."
-                            );
+                Ok(Some(registration)) => {
+                    let instance = registration.instance;
+                    if start == ViewStart::WriterChanged {
+                        let _serialize = runtime.apply_app_lock.lock().await;
+                        if !df.table_instance_is_current(&instance).await {
                             return;
                         }
-                        DeferredRefreshOutcome::Failed => {
-                            tracing::debug!(
-                                "Accelerated view '{view_name}' initial refresh failed terminally; not creating a refresh schedule."
+                        // Cached plans may still hold the provider or inline a
+                        // view that reads it. Clear them once the swap is visible.
+                        df.clear_cached_plans_and_results().await;
+                        if let Err(e) = Arc::clone(&runtime)
+                            .remove_dataset_or_view_schedule(&view_name)
+                            .await
+                        {
+                            tracing::error!(
+                                "Failed to remove the old refresh schedule for accelerated view '{view_name}', so it may still trigger refresh requests on this instance. Cause: {e}"
                             );
-                            return;
-                        }
-                        DeferredRefreshOutcome::TableChanged => {
-                            // A `remove_view` landed after the completion was
-                            // recorded, so this would give a removed view a live
-                            // refresh schedule, or a replaced one a schedule built
-                            // from its predecessor's settings.
-                            tracing::debug!(
-                                "Accelerated view '{view_name}' was removed or replaced after its initial refresh completed; not creating a refresh schedule."
-                            );
-                            return;
                         }
                     }
 
-                    if let Err(e) = runtime.create_dataset_or_view_schedule(view).await {
+                    match registration.schedule {
+                        ViewRefreshSchedule::None => return,
+                        ViewRefreshSchedule::Ready => {}
+                        ViewRefreshSchedule::AfterRefresh(completion) => {
+                            match df
+                                .await_refresh_completion(instance.clone(), Some(completion))
+                                .await
+                            {
+                                DeferredRefreshOutcome::Apply => {}
+                                DeferredRefreshOutcome::Abandoned => {
+                                    tracing::debug!(
+                                        "Accelerated view '{view_name}' was removed before its initial refresh completed; not creating a refresh schedule."
+                                    );
+                                    return;
+                                }
+                                DeferredRefreshOutcome::Failed => {
+                                    tracing::debug!(
+                                        "Accelerated view '{view_name}' initial refresh failed terminally; not creating a refresh schedule."
+                                    );
+                                    return;
+                                }
+                                DeferredRefreshOutcome::TableChanged => {
+                                    tracing::debug!(
+                                        "Accelerated view '{view_name}' was removed or replaced after its initial refresh completed; not creating a refresh schedule."
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    }
+
+                    // A startup refresh can finish as a writer change swaps
+                    // the table. Once the swap removes the old schedule, the
+                    // startup task must not install it again.
+                    let _serialize = runtime.apply_app_lock.lock().await;
+                    if df.table_instance_is_current(&instance).await
+                        && let Err(e) = Arc::clone(&runtime)
+                            .create_dataset_or_view_schedule(view)
+                            .await
+                    {
                         tracing::error!(
                             "Failed to create refresh schedule for accelerated view '{view_name}': {e}."
                         );
@@ -871,7 +1158,7 @@ impl Runtime {
         Ok(())
     }
 
-    async fn remove_view(self: Arc<Self>, name: &TableReference) {
+    async fn remove_view(self: Arc<Self>, name: &TableReference) -> bool {
         if self.df.table_exists(name) {
             if self.df.is_accelerated(name).await
                 && let Err(e) = Arc::clone(&self)
@@ -886,7 +1173,7 @@ impl Runtime {
 
             if let Err(e) = self.df.remove_view(name).await {
                 tracing::warn!("Unable to unload view {}: {}", name, e);
-                return;
+                return false;
             }
         }
 
@@ -895,6 +1182,7 @@ impl Runtime {
         self.df.clear_cached_plans_and_results().await;
 
         tracing::info!("Unloaded view {}", name);
+        true
     }
 
     async fn update_view(self: Arc<Self>, view: &Arc<View>) {
@@ -933,16 +1221,18 @@ impl Runtime {
             if self.df.table_exists(&vv.view.name) {
                 self.status
                     .update_view(&vv.view.name, status::ComponentStatus::Refreshing);
-                Arc::clone(self).remove_view(&vv.view.name).await;
+                let _ = Arc::clone(self).remove_view(&vv.view.name).await;
             }
         }
     }
 
     /// Update views based on changed between the current and new app.
     /// This function will update views that have changed, and remove views that are no longer in the app.
-    /// It will also update views that have dependencies that have changed, and views
+    /// It will also update views that have dependencies that have changed, views
     /// that read `reloaded_datasets`, the datasets the same change loaded, reloaded or
-    /// removed.
+    /// removed, and views that call a user function, chat, decision or rerank model that
+    /// the change added, removed or changed. Call it after the functions and models are
+    /// applied, so those views register with the new ones.
     pub(crate) async fn apply_view_diff(
         self: Arc<Self>,
         current_app: &Arc<App>,
@@ -975,9 +1265,11 @@ impl Runtime {
         // A view's plan holds the tables it read when it registered, so a view that
         // reads a dataset this change loads, reloads or removes registers again to read
         // the dataset the Spicepod now declares, or to fail when it is gone. A view that
-        // embeds with a changed embedding model registers again with the new model. The
-        // views that read it follow through the dependency order below.
+        // embeds with a changed embedding model registers again with the new model, and a
+        // view that calls a changed user function or model registers again with the new
+        // one. The views that read it follow through the dependency order below.
         let changed_embeddings = crate::init::embedding::changed_embeddings(current_app, new_app);
+        let changed_calls = ChangedCalls::new(current_app, new_app);
         let reads: HashMap<ResolvedTableReference, TablesRead> = {
             let state = self.df.ctx.state();
             validated_views
@@ -997,7 +1289,9 @@ impl Runtime {
                     .is_some_and(|tables| {
                         tables.keys().any(|table| reloaded_datasets.contains(table))
                     })
-                    || view_uses_embedding_model(&vv.view, &changed_embeddings))
+                    || view_uses_embedding_model(&vv.view, &changed_embeddings)
+                    || (!changed_calls.is_empty()
+                        && changed_calls.affect(&view_function_calls(&vv.view.sql))))
             {
                 views_that_changed.push(vv.view.name.clone());
             }
@@ -1221,5 +1515,105 @@ mod startup_view_wait_tests {
             view_waiting_message(&view, &["bad".to_string()], ViewWait::EveryDataset(None)),
             "View 'v_bad' is still waiting for every dataset to load before it registers. Still loading: 'bad'."
         );
+    }
+}
+
+#[cfg(test)]
+mod changed_calls_tests {
+    use super::*;
+    use spicepod::component::model::Model;
+
+    fn names(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|&n| n.to_string()).collect()
+    }
+
+    fn changed(functions: &[&str], models: &[&str]) -> ChangedCalls {
+        ChangedCalls {
+            functions: names(functions),
+            models: names(models),
+        }
+    }
+
+    fn affects(changed: &ChangedCalls, sql: &str) -> bool {
+        changed.affect(&view_function_calls(sql))
+    }
+
+    #[test]
+    fn user_function_change_affects_views_that_call_it() {
+        let changed = changed(&["search_pipeline"], &[]);
+        assert!(affects(&changed, "SELECT search_pipeline(q) FROM t"));
+        assert!(affects(
+            &changed,
+            "SELECT * FROM t WHERE id IN (SELECT search_pipeline(q) FROM u)"
+        ));
+        assert!(!affects(&changed, "SELECT upper(q) FROM t"));
+    }
+
+    // `ai` is registered only with the `models` feature.
+    #[cfg(feature = "models")]
+    #[test]
+    fn model_change_affects_views_that_name_it() {
+        let changed = changed(&[], &["luna"]);
+        assert!(affects(&changed, "SELECT ai('ranker')"));
+        assert!(!affects(&changed, "SELECT ai('luna', 'jev')"));
+        assert!(affects(&changed, "SELECT ai_if(body, 'ranker') FROM t"));
+        assert!(!affects(
+            &changed,
+            "SELECT ai_if(body, 'luna', 'jev') FROM t"
+        ));
+        assert!(affects(
+            &changed,
+            "SELECT * FROM rerank(t, document => 'ranker')"
+        ));
+        assert!(affects(&changed, "SELECT ai(q, 'luna') FROM t"));
+        assert!(!affects(&changed, "SELECT ai(q, 'jev') FROM t"));
+        assert!(affects(
+            &changed,
+            "SELECT * FROM t WHERE ai_if(body, 'is spam', model => 'luna')"
+        ));
+        assert!(!affects(
+            &changed,
+            "SELECT * FROM t WHERE ai_if(body, 'is spam', model => 'jev')"
+        ));
+        assert!(!affects(
+            &changed,
+            "SELECT * FROM rerank(text_search(docs, 'fox'), model => 'ranker')"
+        ));
+        // A string that names a model outside a model function is not a model call.
+        assert!(!affects(&changed, "SELECT upper('luna') FROM t"));
+    }
+
+    // `ai` is registered only with the `models` feature.
+    #[cfg(feature = "models")]
+    #[test]
+    fn model_change_affects_views_that_let_the_runtime_choose() {
+        let changed = changed(&[], &["ranker"]);
+        assert!(affects(&changed, "SELECT ai(q) FROM t"));
+        assert!(affects(
+            &changed,
+            "SELECT * FROM t WHERE ai_if(body, 'is spam')"
+        ));
+        assert!(affects(
+            &changed,
+            "SELECT * FROM rerank(text_search(docs, 'fox'), document => 'body')"
+        ));
+        assert!(!affects(&changed, "SELECT ai(q, 'luna') FROM t"));
+    }
+
+    #[test]
+    fn changed_models_are_added_removed_or_changed() {
+        let current = app::AppBuilder::new("current")
+            .with_model(Model::new("openai:gpt-4o", "kept"))
+            .with_model(Model::new("openai:gpt-4o", "changed"))
+            .with_model(Model::new("openai:gpt-4o", "removed"))
+            .build();
+        let new = app::AppBuilder::new("new")
+            .with_model(Model::new("openai:gpt-4o", "kept"))
+            .with_model(Model::new("openai:gpt-4o-mini", "changed"))
+            .with_model(Model::new("openai:gpt-4o", "added"))
+            .build();
+        let changed = ChangedCalls::new(&current, &new);
+        assert_eq!(changed.models, names(&["changed", "removed", "added"]));
+        assert!(changed.functions.is_empty());
     }
 }

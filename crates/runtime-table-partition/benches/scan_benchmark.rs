@@ -46,6 +46,14 @@ struct MockCreator {
 
 #[async_trait]
 impl PartitionCreator for MockCreator {
+    fn dataset_name(&self) -> &'static str {
+        "test"
+    }
+
+    fn primary_key(&self) -> &[String] {
+        &[]
+    }
+
     async fn create_partition(
         &self,
         _partition_values: Vec<ScalarValue>,

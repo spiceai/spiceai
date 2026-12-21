@@ -4,7 +4,7 @@ This note documents how prompt-cache intent flows through Spice's LLM runtime an
 
 ## Core Model
 
-`prompt_cache_key` and `prompt_cache_retention` describe cache intent. They do not describe a portable serialized KV-cache format, and Spice should not attempt to store live LLM KV tensors in the Arrow accelerator or hash indexes. KV cache state is model-engine, provider, device, and scheduler specific, so it belongs in the provider or local model engine.
+`prompt_cache_key` and `prompt_cache_retention` describe cache intent. They do not describe a portable serialized KV-cache format, and Spice should not attempt to store live LLM KV tensors in Cayenne or hash indexes. KV cache state is model-engine, provider, device, and scheduler specific, so it belongs in the provider or local model engine.
 
 Provider adapters should map cache intent to the provider-native mechanism when one exists. If a provider does not support explicit prompt caching, preserve provider correctness and request semantics rather than fabricating cache behavior.
 
@@ -13,7 +13,7 @@ Provider adapters should map cache intent to the provider-native mechanism when 
 - Chat model defaults are collected in `crates/runtime/src/model/chat.rs` and applied by `crates/runtime/src/model/wrapper/mod.rs`.
 - Responses model defaults are collected in `crates/runtime/src/model/responses.rs` and applied by `crates/runtime/src/model/wrapper/responses.rs`.
 - Model parameter specs live in `crates/runtime/src/model/params/mod.rs`; update the parameter counts when adding entries.
-- `/v1/nsql` accepts `prompt_cache_key` and forwards it to the configured NSQL chat model in `crates/runtime/src/http/v1/nsql.rs`.
+- `/v1/nsql` accepts `prompt_cache_key` and forwards it to the configured NSQL chat model in `crates/runtime-http/src/v1/nsql.rs`.
 
 Defaults must not override request-provided values. Keep default parsing on the request path where warnings can identify the model and field that failed to parse.
 

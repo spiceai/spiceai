@@ -54,7 +54,5 @@ regenerated `waterfall.svg`.
 
 ## Keeping the doc current
 
-Cayenne moves quickly. PRs that change `crates/cayenne` behavior, config
-parameters, the metastore schema, or the CDC/compaction flows should update
-`cayenne.md` in the same PR where practical. See the note in the repository's
-agent instructions (`AGENTS.md`).
+Update `cayenne.md` in separate documentation-only PRs, batching changes as
+needed to avoid merge conflicts with functionality PRs.

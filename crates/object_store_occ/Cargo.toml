@@ -11,10 +11,14 @@ autotests = false
 async-trait.workspace = true
 bytes = { workspace = true, features = ["serde"] }
 blake3.workspace = true
+chrono.workspace = true
 futures.workspace = true
+http.workspace = true
 object_store.workspace = true
 parking_lot.workspace = true
+percent-encoding.workspace = true
 prost = { workspace = true, features = ["derive"] }
+quick-xml.workspace = true
 rand.workspace = true
 rayon.workspace = true
 serde.workspace = true
@@ -28,7 +32,7 @@ uuid = { workspace = true, features = ["v4", "v7"] }
 cayenne-metastore-model = { path = "../cayenne-metastore-model" }
 object_store_sim = { path = "../object_store_sim" }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "fs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "fs", "test-util"] }
 
 [[test]]
 name = "integration"

@@ -17,6 +17,9 @@
 //! replicated records show it removed, and a copy no replicated record
 //! mentions only once the source no longer has it. Every object has a fresh
 //! name and is never referenced again after its removal.
+//! The replicated-copy mode shares the source and delivery machinery. It
+//! follows the copy's log and checks one target at a time without a source GET
+//! or a replica collector.
 use stateright::{Model, Property};
 
 const N: usize = 2;
@@ -29,6 +32,15 @@ const S: u8 = 1;
 /// Age at which an unreferenced upload may be collected.
 const T_O: u8 = 4;
 const HORIZON: u8 = 8;
+const COPY_LAST: u8 = 3;
+const COPY_ALL_VERSIONS: u8 = (1 << (COPY_LAST + 1)) - 1;
+pub(crate) const COPY_ADOPTION: &str = "an adopted state has all newly referenced objects";
+pub(crate) const COPY_COLD: &str = "an open state has all referenced objects";
+pub(crate) const COPY_MONOTONE: &str = "the served position never decreases";
+pub(crate) const COPY_ROWS: &str = "a copy query returns all its rows or an error";
+pub(crate) const COPY_FULL_STATE: &str = "an adopted state has all referenced objects";
+pub(crate) const COPY_CATCH_UP: &str =
+    "the reader eventually serves the last source commit unless its target can no longer arrive";
 
 #[derive(Clone, Debug)]
 pub(crate) struct Protocol {
@@ -96,6 +108,34 @@ pub(crate) struct State {
     orphan_collected: bool,
     deleted_collected: bool,
     committed_deleted: bool,
+    copy_reader: CopyReader,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent protocol witnesses"
+)]
+struct CopyReader {
+    /// One immutable metadata dependency per version: a batch or spill for
+    /// a tail commit, a root or page for a checkpoint.
+    metadata: u8,
+    deletes: u8,
+    read: Option<u8>,
+    served: Option<u8>,
+    target: Option<u8>,
+    checkpoint_missing: bool,
+    frontier_missing: bool,
+    rejected_lower: bool,
+    waiting_head: Option<u8>,
+    retried_log: bool,
+    timely_catch_up: bool,
+    pinned_error: bool,
+    rebased: bool,
+    opened_after_retirement: bool,
+    query_after_missing_adoption: bool,
+    // Observe reader actions' effects on both stores and their publication keys.
+    wrote: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Action {
@@ -118,6 +158,54 @@ pub(crate) enum Action {
     ReplicaRead,
     ReplicaExpire(usize),
     ReplicaSweep(usize),
+    CopyMetadata(u8),
+    CopyDelete(usize),
+    PollCopy,
+    AdoptCopy,
+    StartCopy,
+}
+/// The replica reader's box: its held and confirmed heads and its query, red
+/// when the query broke a property (named by `query_outcome`) or the reader
+/// adopted a head it must not.
+fn reader_box(last: &State, n: usize) -> (String, Vec<String>, crate::explorer::Tone) {
+    use crate::explorer::Tone;
+    let mut lines = vec![format!("holds v{}", last.held)];
+    if let Some((at, v)) = last.confirmed {
+        lines.push(format!("confirmed v{v} at {at}"));
+    }
+    // A query keeps its start tick and the live set of the head it
+    // confirmed, not that head's version.
+    let (outcome, tone) =
+        crate::explorer::query_outcome(last.result, last.bad_availability, last.bad_rows);
+    if let Some((start, set)) = last.query {
+        lines.push(format!(
+            "query started {start} reads objects {}: {outcome}",
+            set_label(set, n),
+        ));
+    }
+    let tone = if tone == Tone::Bad || last.bad_adopt || last.lower_adopt {
+        Tone::Bad
+    } else {
+        Tone::Actor
+    };
+    ("REPLICA READER".into(), lines, tone)
+}
+/// The replica head's references, and the ones whose objects have not reached
+/// the replica yet.
+fn replica_head_lines(refs: u8, replica: u8, n: usize) -> Vec<String> {
+    let mut lines = vec![format!("references {}", set_label(refs, n))];
+    if refs & !replica != 0 {
+        lines.push(format!("not yet copied {}", set_label(refs & !replica, n)));
+    }
+    lines
+}
+/// The members of a bit set of objects or versions.
+fn set_label(set: u8, n: usize) -> String {
+    let members: Vec<String> = (0..n)
+        .filter(|i| set & bit(*i) != 0)
+        .map(|i| i.to_string())
+        .collect();
+    format!("{{{}}}", members.join(", "))
 }
 const fn bit(o: usize) -> u8 {
     1 << o
@@ -126,6 +214,10 @@ impl Protocol {
     pub(crate) fn new(mode: &str) -> Self {
         Self { mode: mode.into() }
     }
+    fn replicated_copy(&self) -> bool {
+        self.mode.starts_with("replicated-copy")
+    }
+
     fn has(&self, flag: &str) -> bool {
         self.mode.contains(flag)
     }
@@ -184,16 +276,238 @@ impl Protocol {
         s.source & bit(o) == 0
     }
 }
+impl Protocol {
+    fn copy_actions(s: &State, a: &mut Vec<Action>) {
+        // A bounded stream: checkpoint with A, empty commit, add B, remove A
+        // and checkpoint. The clock models retention. Target expiry is abstract.
+        match s.version {
+            0 => a.push(Action::Bump),
+            1 => a.push(Action::Publish(1)),
+            2 => a.push(Action::Remove(0)),
+            _ if s.now <= T => a.push(Action::Tick),
+            _ => {}
+        }
+        a.push(Action::SourceExpire(0));
+        for o in 0..N {
+            a.push(Action::CopyObject(o));
+            a.push(Action::CopyDelete(o));
+            if s.result.is_none() {
+                a.push(Action::Get(o));
+            }
+        }
+        for v in 0..=s.version {
+            a.push(Action::CopyHead(v));
+            a.push(Action::CopyMetadata(v));
+        }
+        a.extend([Action::PollCopy, Action::AdoptCopy, Action::StartCopy]);
+    }
+
+    fn poll_copy(&self, s: &State, n: &mut State) -> Option<()> {
+        let head = s.replica_head;
+        let floor = self.copy_floor(head);
+        if s.arrived == 0 || s.copy_reader.read == Some(head) {
+            return None;
+        }
+        if s.copy_reader.read.is_some_and(|read| head < read) {
+            n.copy_reader.rejected_lower = true;
+            return Some(());
+        }
+        let first = s
+            .copy_reader
+            .read
+            .map_or(floor, |read| (read + 1).max(floor));
+        let missing = (first..=head).find(|&v| s.copy_reader.metadata & bit(usize::from(v)) == 0);
+        if missing.is_some() {
+            // An open or a poll reads the listed log objects all or none.
+            n.copy_reader.waiting_head = Some(head);
+        } else {
+            n.copy_reader.retried_log |= s.copy_reader.waiting_head == Some(head);
+            n.copy_reader.read = Some(head);
+        }
+        if let Some(read) = n.copy_reader.read
+            && read >= floor
+            && Some(read) > s.copy_reader.served
+            && n.copy_reader.target.is_none()
+        {
+            n.copy_reader.target = Some(read);
+        }
+        Some(())
+    }
+
+    fn copy_opening(&self, s: &State, candidate: u8) -> bool {
+        s.copy_reader
+            .served
+            .is_none_or(|served| served < self.copy_floor(candidate))
+    }
+
+    fn copy_missing(&self, s: &State, candidate: u8) -> u8 {
+        let missing = s.live[usize::from(candidate)] & !s.replica;
+        if self.copy_opening(s, candidate) {
+            return missing;
+        }
+        // Following may carry forward a confirmed file hidden by a replicated delete.
+        let carried = s.copy_reader.served.map_or(0, |v| s.live[usize::from(v)]);
+        missing & !(carried & s.copy_reader.deletes)
+    }
+
+    /// The target is never given up, so one that waits for an object hidden by a
+    /// replicated delete stays the target.
+    fn copy_target_hidden(&self, s: &State) -> bool {
+        s.copy_reader
+            .target
+            .is_some_and(|target| self.copy_missing(s, target) & s.copy_reader.deletes != 0)
+    }
+
+    fn adopt_copy(&self, s: &State, n: &mut State) -> Option<()> {
+        let read = s.copy_reader.read?;
+        let served = s.copy_reader.served;
+        let lower = self.has("adopt-lower")
+            && served.is_some_and(|v| s.replica_head < v)
+            && (0..=s.replica_head).all(|v| s.copy_reader.metadata & bit(usize::from(v)) != 0);
+        let candidate = if lower {
+            s.replica_head
+        } else {
+            s.copy_reader.target?
+        };
+        let floor = self.copy_floor(candidate);
+        let opening = self.copy_opening(s, candidate);
+        let missing = self.copy_missing(s, candidate) != 0;
+        let skip_check = if opening {
+            self.has("unchecked-checkpoint")
+        } else {
+            self.has("no-frontier")
+        };
+        if missing && !skip_check {
+            return None;
+        }
+        n.copy_reader.checkpoint_missing |= opening && missing;
+        n.copy_reader.frontier_missing |= !opening && missing;
+        n.copy_reader.rebased |= opening && served.is_some();
+        n.copy_reader.opened_after_retirement |= served.is_none()
+            && candidate > floor
+            && s.live[usize::from(floor)] & s.copy_reader.deletes != 0;
+        n.bad_adopt |= s.live[usize::from(candidate)] & !s.replica != 0;
+        n.lower_adopt |= served.is_some_and(|v| candidate < v);
+        n.copy_reader.served = Some(candidate);
+        n.copy_reader.target = (read > candidate).then_some(read);
+        n.copy_reader.timely_catch_up |= candidate == COPY_LAST && s.now < T;
+        Some(())
+    }
+
+    fn copy_properties(&self) -> Vec<Property<Self>> {
+        let mut properties = vec![
+            Property::always(COPY_ADOPTION, |_, s: &State| {
+                !s.copy_reader.frontier_missing
+            }),
+            Property::always(COPY_COLD, |_, s: &State| !s.copy_reader.checkpoint_missing),
+            Property::always(COPY_MONOTONE, |_, s: &State| !s.lower_adopt),
+            Property::always("served does not exceed read", |_, s: &State| {
+                s.copy_reader.served <= s.copy_reader.read
+            }),
+            Property::always(COPY_ROWS, |_, s: &State| {
+                s.result != Some(true) || !s.bad_rows
+            }),
+            Property::always("the copy reader never writes or deletes", |_, s: &State| {
+                !s.copy_reader.wrote
+            }),
+            Property::sometimes(
+                "head arrives before a listed object and read waits",
+                |_, s: &State| s.copy_reader.retried_log,
+            ),
+            Property::sometimes("a lower replicated head is ignored", |_, s: &State| {
+                s.copy_reader.rejected_lower
+            }),
+            Property::sometimes(
+                "a query returns rows while the copy trails the source",
+                |_, s: &State| s.lagging && s.result == Some(true),
+            ),
+            Property::sometimes(
+                "a lagging query errors after a replicated delete beyond retention",
+                |_, s: &State| s.late_error,
+            ),
+            Property::sometimes(
+                "a query on a state adopted with a missing carried object errors",
+                |_, s: &State| {
+                    s.copy_reader.query_after_missing_adoption && s.result == Some(false)
+                },
+            ),
+            Property::sometimes(
+                "a pinned query can error after the replica catches up within retention",
+                |_, s: &State| s.copy_reader.pinned_error,
+            ),
+        ];
+        if self.has("retired-tail") {
+            properties.push(Property::sometimes(
+                "cold open serves a tail commit after a checkpoint file is deleted",
+                |_, s: &State| s.copy_reader.opened_after_retirement,
+            ));
+        } else {
+            properties.push(Property::sometimes(
+                "a warm reader adopts a newer checkpoint",
+                |_, s: &State| s.copy_reader.rebased,
+            ));
+        }
+        if self.has("adoption-all-present") {
+            properties.push(Property::always(COPY_FULL_STATE, |_, s: &State| {
+                !s.bad_adopt
+            }));
+        } else {
+            // Stateright checks this on terminal paths of the bounded stream.
+            // With all delivery steps drained there is still only one visible head.
+            properties.push(Property::eventually(
+                COPY_CATCH_UP,
+                |m: &Self, s: &State| {
+                    s.copy_reader.served == Some(COPY_LAST)
+                        || m.copy_target_hidden(s)
+                        || (!m.has("every-final-head")
+                            && s.arrived == COPY_ALL_VERSIONS
+                            && s.replica_head < COPY_LAST
+                            && s.copy_reader.read != Some(COPY_LAST))
+                },
+            ));
+            properties.push(Property::sometimes(
+                "the reader waits for a target whose object a replicated delete has hidden",
+                |m: &Self, s: &State| m.copy_target_hidden(s),
+            ));
+            properties.push(Property::sometimes(
+                "the reader serves the last source commit",
+                |_, s: &State| s.copy_reader.served == Some(COPY_LAST),
+            ));
+        }
+        properties
+    }
+    fn copy_floor(&self, head: u8) -> u8 {
+        if head == COPY_LAST && !self.has("retired-tail") {
+            COPY_LAST
+        } else {
+            0
+        }
+    }
+}
+
 impl Model for Protocol {
     type State = State;
     type Action = Action;
     fn init_states(&self) -> Vec<State> {
+        if self.replicated_copy() {
+            return vec![State {
+                live: [bit(0), 0, 0, 0, 0],
+                used: bit(0) | bit(1),
+                published: bit(0),
+                source: bit(0) | bit(1),
+                ..State::default()
+            }];
+        }
         vec![State {
             arrived: 1,
             ..State::default()
         }]
     }
     fn actions(&self, s: &State, a: &mut Vec<Action>) {
+        if self.replicated_copy() {
+            Self::copy_actions(s, a);
+            return;
+        }
         if s.result.is_some() {
             return;
         }
@@ -288,12 +602,14 @@ impl Model for Protocol {
                 n.source &= !bit(o);
             }
             Action::CopyObject(o) => {
-                // Replication reads the source copy, so a deleted object never arrives.
-                if s.source & bit(o) == 0 || s.copied & bit(o) != 0 {
+                // The copy mode delivers an already queued version even if
+                // the source has since deleted it.
+                if (!self.replicated_copy() && s.source & bit(o) == 0) || s.copied & bit(o) != 0 {
                     return None;
                 }
                 n.copied |= bit(o);
-                n.replica |= bit(o);
+                // A delivered delete marker hides an older queued version.
+                n.replica |= bit(o) & !s.copy_reader.deletes;
             }
             Action::CopyHead(v) => {
                 if s.arrived & bit(usize::from(v)) != 0 {
@@ -306,6 +622,29 @@ impl Model for Protocol {
                 }
                 if s.live[usize::from(v)] & !s.copied != 0 {
                     n.early |= bit(usize::from(v));
+                }
+            }
+            Action::CopyMetadata(v) => n.copy_reader.metadata |= bit(usize::from(v)),
+            Action::CopyDelete(o) => {
+                if s.used & !s.source & !s.copy_reader.deletes & bit(o) == 0 {
+                    return None;
+                }
+                n.copy_reader.deletes |= bit(o);
+                n.replica &= !bit(o);
+            }
+            Action::PollCopy => self.poll_copy(s, &mut n)?,
+            Action::AdoptCopy => self.adopt_copy(s, &mut n)?,
+            Action::StartCopy => {
+                let served = s.copy_reader.served?;
+                if s.query.is_some() {
+                    return None;
+                }
+                let refs = s.live[usize::from(served)];
+                n.query = Some((s.now, refs));
+                n.copy_reader.query_after_missing_adoption = s.bad_adopt && refs & !s.replica != 0;
+                n.lagging = served < s.version;
+                if refs == 0 {
+                    n.result = Some(true);
                 }
             }
             Action::Adopt => {
@@ -371,16 +710,20 @@ impl Model for Protocol {
                 }
                 n.read |= bit(o);
                 if s.replica & bit(o) == 0 {
-                    n.bad_availability |= s.now - start < T - S;
+                    n.bad_availability |= !self.replicated_copy() && s.now - start < T - S;
                     if self.has("missing-as-empty") {
                         n.bad_rows = true;
                     } else {
                         n.result = Some(false);
-                        n.late_error = true;
-                        return Some(n);
+                        n.late_error |= !self.replicated_copy()
+                            || (s.copy_reader.deletes & bit(o) != 0
+                                && s.now - s.head_time > T
+                                && s.copy_reader.served < Some(COPY_LAST));
+                        n.copy_reader.pinned_error |= s.copy_reader.timely_catch_up
+                            && s.copy_reader.served == Some(COPY_LAST);
                     }
                 }
-                if set & !n.read == 0 {
+                if n.result.is_none() && set & !n.read == 0 {
                     n.result = Some(true);
                 }
             }
@@ -425,9 +768,202 @@ impl Model for Protocol {
                 }
             }
         }
+        if self.replicated_copy()
+            && matches!(
+                a,
+                Action::PollCopy | Action::AdoptCopy | Action::StartCopy | Action::Get(_)
+            )
+        {
+            n.copy_reader.wrote |= (n.source, n.replica, n.version, n.replica_head)
+                != (s.source, s.replica, s.version, s.replica_head);
+        }
         if n == *s { None } else { Some(n) }
     }
+    fn format_action(&self, action: &Action) -> String {
+        match action {
+            Action::Tick => "the clock ticks".into(),
+            Action::Upload(o) => format!("the writer uploads object {o} at the source"),
+            Action::Publish(o) => format!("the writer commits a reference to object {o}"),
+            Action::Remove(o) => format!("the writer removes object {o} from the head"),
+            Action::Bump => "the source GC's empty commit moves the head".into(),
+            Action::SourceExpire(o) => {
+                format!("source GC deletes removed object {o} after retention")
+            }
+            Action::SourceSweep(o) => format!("source GC deletes orphan upload {o}"),
+            Action::CopyObject(o) => format!("replication copies object {o} to the replica"),
+            Action::CopyHead(v) => format!("replication copies head version {v} to the replica"),
+            Action::CopyMetadata(v) => format!("replication copies log object for version {v}"),
+            Action::CopyDelete(o) => {
+                format!("replication delivers the source delete of object {o}")
+            }
+            Action::PollCopy => {
+                "the replica reader polls the copy head and listed log objects".into()
+            }
+            Action::AdoptCopy => "the replica reader adopts its target from the copy log".into(),
+            Action::StartCopy => "a query pins the served state on the copy".into(),
+            Action::Adopt => "the replica reader adopts the replicated head".into(),
+            Action::Confirm => {
+                "the replica reader sends a conditional GET on the source head".into()
+            }
+            Action::Respond => "the source head GET responds".into(),
+            Action::Start => "a query starts from the confirmed head".into(),
+            Action::Get(o) => format!("the query reads object {o} from the replica"),
+            Action::ReplicaRead => "replica GC reads the replicated removals".into(),
+            Action::ReplicaExpire(o) => {
+                format!("replica GC deletes its copy of removed object {o}")
+            }
+            Action::ReplicaSweep(o) => {
+                format!("replica GC deletes its copy of object {o} the source no longer has")
+            }
+        }
+    }
+    fn format_step(&self, last_state: &State, action: Action) -> Option<String> {
+        let s = self.next_state(last_state, action)?;
+        if self.replicated_copy() {
+            return Some(crate::explorer::summary(&[
+                format!(
+                    "clock {}, source head v{}, copy head v{}",
+                    s.now, s.version, s.replica_head
+                ),
+                format!(
+                    "read {:?}, target {:?}, served {:?}",
+                    s.copy_reader.read, s.copy_reader.target, s.copy_reader.served
+                ),
+                format!(
+                    "copy objects {}, log objects {}",
+                    set_label(s.replica, N),
+                    set_label(s.copy_reader.metadata, V)
+                ),
+            ]));
+        }
+        Some(crate::explorer::summary(&[
+            format!(
+                "retention T = {T}, staleness S = {S}, upload age T_O = {T_O}; clock {}",
+                s.now
+            ),
+            format!("head versions at the replica: {}", set_label(s.arrived, V)),
+            crate::explorer::flags(&[
+                ("reader waited", s.waited),
+                ("reader lagging", s.lagging),
+                ("query error after retention", s.late_error),
+                ("removed object collected", s.removed_collected),
+                ("orphan collected", s.orphan_collected),
+                ("BAD adopt", s.bad_adopt),
+                ("BAD lower-version adopt", s.lower_adopt),
+                ("BAD confirm", s.bad_confirm),
+                ("BAD availability", s.bad_availability),
+                ("BAD rows", s.bad_rows),
+                ("BAD committed object deleted", s.committed_deleted),
+            ]),
+        ]))
+    }
+    fn as_svg(&self, path: stateright::Path<State, Action>) -> Option<String> {
+        use crate::explorer::{Event, Timeline, Tone, state_and_trace, steps};
+        let last = path.last_state().clone();
+        let n = self.objects();
+        let refs = |v: u8| last.live[usize::from(v)];
+        let replica_refs = refs(last.replica_head);
+        let mut boxes = vec![
+            (
+                format!("SOURCE HEAD v{} (at {})", last.version, last.head_time),
+                vec![format!("references {}", set_label(refs(last.version), n))],
+                Tone::Live,
+            ),
+            (
+                "SOURCE STORE".into(),
+                vec![format!("objects {}", set_label(last.source, n))],
+                Tone::Live,
+            ),
+            (
+                format!("REPLICA HEAD v{}", last.replica_head),
+                replica_head_lines(replica_refs, last.replica, n),
+                // Replication copies objects and heads in any order, so a
+                // replicated head may name objects not yet copied; the property
+                // concerns a reader adopting it, which the reader box shows.
+                if replica_refs & !last.replica == 0 {
+                    Tone::Live
+                } else {
+                    Tone::Staged
+                },
+            ),
+            (
+                "REPLICA STORE".into(),
+                vec![format!("objects {}", set_label(last.replica, n))],
+                Tone::Live,
+            ),
+        ];
+        if self.replicated_copy() {
+            let mut reader = reader_box(&last, n);
+            reader.1[0] = format!(
+                "read {:?}, target {:?}, served {:?}",
+                last.copy_reader.read, last.copy_reader.target, last.copy_reader.served
+            );
+            boxes.push(reader);
+        } else if self.readers() {
+            boxes.push(reader_box(&last, n));
+        }
+        let (writer, source, replication, replica, reader, gc) = (0, 1, 2, 3, 4, 5);
+        let lanes = ["writer", "source", "replication", "replica", "reader", "GC"]
+            .map(String::from)
+            .to_vec();
+        let mut events = vec![];
+        for (before, action, after) in steps(path) {
+            let label = self.format_action(&action);
+            let event = match action {
+                Action::Tick => {
+                    Event::on(source, format!("clock -> {}", after.now)).tone(Tone::Gone)
+                }
+                Action::Upload(_) | Action::Publish(_) | Action::Remove(_) => {
+                    Event::on(writer, label).to(source)
+                }
+                Action::Bump | Action::SourceExpire(_) | Action::SourceSweep(_) => {
+                    Event::on(gc, label).to(source)
+                }
+                Action::CopyObject(_)
+                | Action::CopyHead(_)
+                | Action::CopyMetadata(_)
+                | Action::CopyDelete(_) => Event::on(replication, label).to(replica),
+                Action::Adopt => {
+                    let ok = after.held != before.held;
+                    Event::on(
+                        reader,
+                        if ok {
+                            format!("adopt v{}", after.held)
+                        } else {
+                            "adopt: nothing newer".into()
+                        },
+                    )
+                    .to(replica)
+                    .tone(if ok { Tone::Actor } else { Tone::Gone })
+                }
+                Action::Confirm => Event::on(reader, label).to(source).tone(Tone::Staged),
+                Action::Respond => Event::on(source, label).to(reader),
+                Action::PollCopy | Action::AdoptCopy | Action::StartCopy => {
+                    Event::on(reader, label).to(replica).tone(Tone::Actor)
+                }
+                Action::Start => Event::on(reader, label).tone(Tone::Actor),
+                Action::Get(o) => {
+                    let (text, tone) = crate::explorer::fetch_event(
+                        o,
+                        before.replica & bit(o) != 0,
+                        after.bad_availability && !before.bad_availability,
+                        after.bad_rows && !before.bad_rows,
+                        label,
+                    );
+                    Event::on(reader, text).to(replica).tone(tone)
+                }
+                Action::ReplicaRead | Action::ReplicaExpire(_) | Action::ReplicaSweep(_) => {
+                    Event::on(gc, label).to(replica)
+                }
+            };
+            events.push(event.breaking(&crate::explorer::broken(self, &before, &after)));
+        }
+        Some(state_and_trace(&boxes, &Timeline { lanes, events }))
+    }
     fn properties(&self) -> Vec<Property<Self>> {
+        if self.replicated_copy() {
+            return self.copy_properties();
+        }
         let mut properties = vec![Property::always(
             "replica GC never deletes an object the source head references",
             |_, s: &State| s.live[usize::from(s.version)] & s.copied & !s.replica == 0,
@@ -500,5 +1036,60 @@ impl Model for Protocol {
             }),
         ]);
         properties
+    }
+}
+
+#[cfg(test)]
+mod explorer_tests {
+    use super::{Protocol, replica_head_lines, set_label};
+    use stateright::Model;
+
+    /// A query holds its start tick and the set of objects it reads, not a
+    /// head version; the reader box names the set.
+    #[test]
+    fn query_names_its_object_set() {
+        let model = Protocol::new("replicas-readers");
+        let path =
+            crate::explorer::path_to(&model, |s| s.query.is_some()).expect("a started query");
+        let (start, set) = path.last_state().query.expect("query");
+        let svg = model.as_svg(path).expect("replicas draws");
+        let line = format!("query started {start} reads objects {}", set_label(set, 1));
+        assert!(svg.contains(&line), "{line} missing");
+        assert!(!svg.contains("query on v"), "{svg}");
+    }
+
+    /// Wrong rows from a missing object read as empty turn the reader box red
+    /// and say so, like the query outcome elsewhere.
+    #[test]
+    fn wrong_rows_turn_the_reader_red() {
+        let state = super::State {
+            query: Some((0, 1)),
+            result: Some(true),
+            bad_rows: true,
+            ..super::State::default()
+        };
+        let (_, lines, tone) = super::reader_box(&state, 1);
+        assert_eq!(tone, crate::explorer::Tone::Bad);
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("query started 0 reads objects {0}: WRONG ROWS (a missing object read as empty)")
+        );
+    }
+
+    /// A replicated head naming objects not yet copied is normal; the box says
+    /// which ones rather than flagging a violation.
+    #[test]
+    fn uncopied_objects_are_listed() {
+        assert_eq!(
+            replica_head_lines(0b11, 0b01, 2),
+            vec![
+                "references {0, 1}".to_string(),
+                "not yet copied {1}".to_string()
+            ]
+        );
+        assert_eq!(
+            replica_head_lines(0b01, 0b01, 2),
+            vec!["references {0}".to_string()]
+        );
     }
 }

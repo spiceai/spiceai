@@ -95,10 +95,14 @@ jobs:
 """
             ),
             [
-                "job 'a' selects its environment with an expression ('${{ inputs.environment }}'), which this check "
-                "cannot verify; name the environment literally (see docs/dev/github_actions_environments.md)",
-                "job 'b' selects its environment with an expression ('${{ 'secret-free' }}'), which this check "
-                "cannot verify; name the environment literally (see docs/dev/github_actions_environments.md)",
+                (
+                    "job 'a' selects its environment with an expression ('${{ inputs.environment }}'), which this check "
+                    "cannot verify; name the environment literally (see docs/dev/github_actions_environments.md)"
+                ),
+                (
+                    "job 'b' selects its environment with an expression ('${{ 'secret-free' }}'), which this check "
+                    "cannot verify; name the environment literally (see docs/dev/github_actions_environments.md)"
+                ),
             ],
         )
 
@@ -122,7 +126,7 @@ jobs:
             ),
             [
                 f"job '{job}' selects environment '{env}', which is not one of "
-                "`ci`, `github-publish`, `github-publish-autoapprove`, `secret-free`; "
+                "`bench-snapshots`, `ci`, `github-publish`, `github-publish-autoapprove`, `secret-free`; "
                 "GitHub would create it with no protection rules (see docs/dev/github_actions_environments.md)"
                 for job, env in (("a", "ci-staging"), ("b", "publsh"))
             ],

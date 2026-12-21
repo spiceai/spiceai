@@ -32,10 +32,10 @@ use crate::make_spice_data_sub_directory;
 use search::generation::text_search::index::FullTextDatabaseIndex;
 
 /// Whether registering `dataset` on `connector` will attach a CDC change stream or an append
-/// stream to a full-text index built for it — i.e. whether that index must be constructed with
-/// its deferred-commit window permanently disabled (see `FullTextDatabaseIndex::try_new`'s
-/// `stream_attached` parameter), because it will share a single tantivy writer with a change stream
-/// running outside the sink write lifecycle.
+/// stream to a full-text index built for it — i.e. whether that index must be constructed so that
+/// it does not defer `Append` windows (see `FullTextDatabaseIndex::try_new`'s `stream_attached`
+/// parameter), because it will share a single tantivy writer with a change stream running outside
+/// the sink write lifecycle.
 ///
 /// Mirrors the refresh-mode resolution `DataFusion::create_accelerated_table` performs before
 /// wiring `changes_stream`/`append_stream`, computed here ahead of index construction instead of
@@ -259,9 +259,8 @@ pub(crate) async fn add_compound_fts_to_table(
     // Multi-column full-text search through the compound is out of scope (#11963): a single
     // compound keys on one search column, and one compound per field would multiply the
     // write-through work. Keep the Elasticsearch-only behavior for these datasets.
-    let search_field_count = full_text_search_config(columns, tbl)
-        .map(|config| config.search_fields.len())
-        .unwrap_or_default();
+    let search_field_count =
+        full_text_search_config(columns, tbl).map_or_default(|config| config.search_fields.len());
     if search_field_count > 1 {
         tracing::info!(
             "Dataset {tbl} is configured with {search_field_count} full-text search columns; the write-through warm index is single-column only, so full-text searches are served by Elasticsearch directly. Multi-column warm indexing is tracked in https://github.com/spiceai/spiceai/issues/11963."

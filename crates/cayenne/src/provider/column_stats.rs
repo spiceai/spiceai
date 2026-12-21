@@ -86,6 +86,11 @@ pub(crate) enum RowCountUpdate {
     /// checkpoint flush, whose rows were already counted on insert). Preserves the
     /// existing `num_rows_exact`.
     Unchanged,
+    /// Leave the count and the column counts unchanged, for rows the record
+    /// already counts in both but whose sketches it lacks (a re-sketch of
+    /// unsketched files): only the bounds widen and the sketches merge.
+    /// Preserves the existing `num_rows_exact`.
+    AlreadyCounted,
 }
 
 /// Accumulates per-column statistics across multiple `RecordBatch`es during a write.
@@ -107,9 +112,39 @@ pub(crate) struct ColumnStatsAccumulator {
     row_count: std::sync::atomic::AtomicI64,
     /// Arrow schema for serialization
     schema: arrow_schema::Schema,
+    /// Keys of the data files whose rows the NDV sketches hold, which the
+    /// statistics record that publishes them names
+    /// ([`crate::metadata::TableStatistics::sketched_files`]).
+    sketched_files: parking_lot::Mutex<Vec<String>>,
+    /// Keys of the data files whose rows this accumulator counts but whose
+    /// sketches it does not hold, which stay unsketched after the record that
+    /// counts them.
+    counted_unsketched_files: parking_lot::Mutex<Vec<String>>,
 }
 
 impl ColumnStatsAccumulator {
+    /// Record that the NDV sketches hold the rows of the data files `keys`.
+    pub(crate) fn record_sketched_files(&self, keys: impl IntoIterator<Item = String>) {
+        self.sketched_files.lock().extend(keys);
+    }
+
+    /// Keys of the data files whose rows the NDV sketches hold.
+    pub(crate) fn sketched_files(&self) -> Vec<String> {
+        self.sketched_files.lock().clone()
+    }
+
+    /// Record that this accumulator counts the rows of the data files `keys`
+    /// without holding their sketches.
+    pub(crate) fn record_counted_unsketched_files(&self, keys: impl IntoIterator<Item = String>) {
+        self.counted_unsketched_files.lock().extend(keys);
+    }
+
+    /// Keys of the data files whose rows this accumulator counts without
+    /// holding their sketches.
+    pub(crate) fn counted_unsketched_files(&self) -> Vec<String> {
+        self.counted_unsketched_files.lock().clone()
+    }
+
     /// Logical schema used to accumulate and serialize these bounds.
     pub(crate) fn schema(&self) -> &arrow_schema::Schema {
         &self.schema
@@ -174,6 +209,8 @@ impl ColumnStatsAccumulator {
             dtypes,
             row_count: std::sync::atomic::AtomicI64::new(0),
             schema: schema.clone(),
+            sketched_files: parking_lot::Mutex::default(),
+            counted_unsketched_files: parking_lot::Mutex::default(),
         })
     }
 
@@ -198,6 +235,8 @@ impl ColumnStatsAccumulator {
             dtypes: self.dtypes.clone(),
             row_count: std::sync::atomic::AtomicI64::new(0),
             schema: self.schema.clone(),
+            sketched_files: parking_lot::Mutex::default(),
+            counted_unsketched_files: parking_lot::Mutex::default(),
         }
     }
 
@@ -647,12 +686,87 @@ impl ColumnStatsAccumulator {
         (min_value, max_value)
     }
 
+    /// The statistics of the rows of data files written for `schema`, rebuilt
+    /// from each file's recorded footer statistics and the rows' serialized
+    /// NDV sketches (`ndv_sketches`, as [`crate::hll::NdvSketches::serialize`]
+    /// writes them; `None` when no column has one): what an accumulator that
+    /// saw the rows written would hold. Only the statistics an accumulator
+    /// keeps are taken from the footers (min, max, null and NaN counts); a
+    /// footer's sums and sizes are left out.
+    ///
+    /// `None` when a file's statistics were recorded for another schema, or
+    /// do not decode against `schema`, or the sketches do not decode.
+    pub(crate) fn from_recorded_files<'a>(
+        schema: &arrow_schema::Schema,
+        files: impl IntoIterator<Item = &'a crate::metadata::RecordedFileStatistics>,
+        ndv_sketches: Option<&[u8]>,
+    ) -> Option<Self> {
+        use vortex::array::stats::StatsSet;
+        use vortex::expr::stats::Stat;
+
+        let identity = crate::stats::schema_identity(schema)?;
+        let mut accumulator = Self::new(schema).ok()?;
+        let mut rows = 0_i64;
+        {
+            let state = accumulator.state.get_mut().ok()?;
+            for file in files {
+                if file.schema != identity {
+                    return None;
+                }
+                let footer = crate::stats::deserialize_file_statistics(&file.blob, schema).ok()?;
+                let columns = crate::stats::column_stats_sets(&footer, schema);
+                for (idx, (footer_stats, _)) in columns.into_iter().enumerate() {
+                    let (Some(column), Some(seeded), Some(dtype)) = (
+                        state.columns.get_mut(idx),
+                        state.seeded.get_mut(idx),
+                        accumulator.dtypes.get(idx),
+                    ) else {
+                        return None;
+                    };
+                    let mut kept = StatsSet::default();
+                    for (stat, value) in footer_stats.iter() {
+                        if matches!(
+                            stat,
+                            Stat::Min | Stat::Max | Stat::NullCount | Stat::NaNCount
+                        ) {
+                            kept.set(*stat, value.clone());
+                        }
+                    }
+                    if *seeded {
+                        let existing = std::mem::take(column);
+                        *column = existing.merge_unordered(&kept, dtype);
+                    } else {
+                        *column = kept;
+                        *seeded = true;
+                    }
+                }
+                rows = rows.saturating_add(file.rows);
+            }
+            if let Some(bytes) = ndv_sketches {
+                let sketches = crate::hll::NdvSketches::deserialize(bytes).ok()?;
+                for (idx, slot) in state.ndv.iter_mut().enumerate() {
+                    if let (Some(hll), Some(sketch)) = (
+                        slot.as_mut(),
+                        u32::try_from(idx).ok().and_then(|idx| sketches.get(idx)),
+                    ) {
+                        hll.merge(sketch);
+                    }
+                }
+            }
+        }
+        *accumulator.row_count.get_mut() = rows;
+        Some(accumulator)
+    }
+
     /// Get the total accumulated row count.
     pub(crate) fn row_count(&self) -> i64 {
         self.row_count.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn merge_from(&self, other: &Self) {
+        let other_files = other.sketched_files();
+        self.record_sketched_files(other_files);
+        self.record_counted_unsketched_files(other.counted_unsketched_files());
         let other_row_count = other.row_count();
         if other_row_count == 0 {
             return;
@@ -734,6 +848,15 @@ impl ColumnStatsAccumulator {
         }
     }
 
+    /// Whether the schema has a column whose distinct values are sketched.
+    /// A poisoned lock answers `true`, the answer that claims no coverage.
+    pub(crate) fn tracks_ndv(&self) -> bool {
+        match self.state.lock() {
+            Ok(state) => state.ndv.iter().any(Option::is_some),
+            Err(_) => true,
+        }
+    }
+
     /// Snapshot the accumulated per-column NDV sketches as an [`NdvSketches`]
     /// container (column index -> sketch), for serialization/merge on persist.
     pub(crate) fn to_ndv_sketches(&self) -> crate::hll::NdvSketches {
@@ -766,7 +889,7 @@ impl ColumnStatsAccumulator {
             return None;
         };
 
-        match crate::stats::build_file_statistics(state.columns.clone(), &self.schema)
+        match crate::stats::build_file_statistics(&state.columns, &self.schema)
             .and_then(|file_stats| crate::stats::serialize_file_statistics(&file_stats))
         {
             Ok(bytes) => Some((bytes, row_count)),
@@ -786,6 +909,26 @@ impl ColumnStatsAccumulator {
         };
 
         crate::stats::merge_serialized_stats(
+            existing_blob,
+            &state.columns,
+            &self.dtypes,
+            &self.schema,
+        )
+    }
+
+    /// `existing_blob` with each column's minimum and maximum widened to take
+    /// in this accumulator's rows, for rows the existing aggregate already
+    /// counts: [`Self::merged_file_statistics_blob`] would add their nulls to
+    /// counts that already hold them. See
+    /// [`crate::stats::widen_serialized_bounds`].
+    pub(crate) fn widened_bounds_blob(&self, existing_blob: &[u8]) -> Option<Vec<u8>> {
+        let Ok(state) = self.state.lock() else {
+            tracing::debug!(
+                "ColumnStatsAccumulator: mutex poisoned in widened_bounds_blob(), returning None"
+            );
+            return None;
+        };
+        crate::stats::widen_serialized_bounds(
             existing_blob,
             &state.columns,
             &self.dtypes,

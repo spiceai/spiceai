@@ -1,10 +1,17 @@
 name: results-cache-swr
+duration: 14s
+tags: [long, macos-smoke]
 description: >
   Past item_ttl and inside stale_while_revalidate_ttl, the SQL results cache
   serves a parameterized query's entry STALE at once and revalidates it in
   the background with the request's own bound values, so it is then a HIT
   holding the row that value selects: keyed by the SQL, and by a client key,
-  over HTTP and through a Flight SQL prepared statement.
+  over HTTP and through a Flight SQL prepared statement. A result served from
+  the cache says how old it is with `Age` (whole seconds since its query
+  started: 1 for a STALE entry 1.5s old), and every response, an error
+  included, names the instance that served it. `Cache-Control` keeps
+  `max-age` at item_ttl on a STALE response, so `Age` minus `max-age` is how
+  far into the stale-while-revalidate window it was served.
 
 variants:
   sql-key: { spicepod: { runtime: { caching: { sql_results: { cache_key_type: sql } } } } }
@@ -28,25 +35,29 @@ steps:
   - start: {}
   - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql": "SELECT val FROM swr_values WHERE id = $1", "parameters": [3]}' }
     only: sql-key
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"val":155' }
+    expect: { status: 200, headers: { results-cache-status: MISS, spice-instance-id: '${instance.id}' }, headers-match: { cache-control: '^max-age=1, stale-while-revalidate=300$' }, lacks-headers: [age], body-contains: '"val":155' }
   - http: { method: POST, path: /v1/sql, headers: { content-type: application/json, spice-cache-key: swr-client-key }, body: '{"sql": "SELECT val FROM swr_values WHERE id = $1", "parameters": [3]}' }
     only: client-key
-    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"val":155' }
+    expect: { status: 200, headers: { results-cache-status: MISS, spice-instance-id: '${instance.id}' }, headers-match: { cache-control: '^max-age=1, stale-while-revalidate=300$' }, lacks-headers: [age], body-contains: '"val":155' }
   - sleep: 1500ms
   - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql": "SELECT val FROM swr_values WHERE id = $1", "parameters": [3]}' }
     only: sql-key
-    expect: { status: 200, headers: { results-cache-status: STALE }, body-contains: '"val":155' }
+    expect: { status: 200, headers: { results-cache-status: STALE }, headers-match: { age: '^1$', cache-control: '^max-age=1, stale-while-revalidate=300$' }, body-contains: '"val":155' }
   - http: { method: POST, path: /v1/sql, headers: { content-type: application/json, spice-cache-key: swr-client-key }, body: '{"sql": "SELECT val FROM swr_values WHERE id = $1", "parameters": [3]}' }
     only: client-key
-    expect: { status: 200, headers: { results-cache-status: STALE }, body-contains: '"val":155' }
+    expect: { status: 200, headers: { results-cache-status: STALE }, headers-match: { age: '^1$', cache-control: '^max-age=1, stale-while-revalidate=300$' }, body-contains: '"val":155' }
   - http: { method: POST, path: /v1/sql, headers: { content-type: application/json }, body: '{"sql": "SELECT val FROM swr_values WHERE id = $1", "parameters": [3]}' }
     only: sql-key
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"val":155' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, headers-match: { age: '^[01]$', cache-control: '^max-age=1, stale-while-revalidate=300$' }, body-contains: '"val":155' }
     eventually: 20s
   - http: { method: POST, path: /v1/sql, headers: { content-type: application/json, spice-cache-key: swr-client-key }, body: '{"sql": "SELECT val FROM swr_values WHERE id = $1", "parameters": [3]}' }
     only: client-key
-    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"val":155' }
+    expect: { status: 200, headers: { results-cache-status: HIT }, headers-match: { age: '^[01]$', cache-control: '^max-age=1, stale-while-revalidate=300$' }, body-contains: '"val":155' }
     eventually: 20s
+  - http: { method: POST, path: /v1/sql, body: SELECT val FROM no_such_table }
+    expect: { status: 400, headers: { spice-instance-id: '${instance.id}' }, lacks-headers: [age] }
+  - http: { path: /v1/no_such_path }
+    expect: { status: 404, lacks-headers: [spice-instance-id] }
 
   # The same through a Flight SQL prepared statement: served stale past
   # item_ttl and revalidated with its own bound value, it always holds the row

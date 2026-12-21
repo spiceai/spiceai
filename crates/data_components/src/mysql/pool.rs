@@ -334,8 +334,7 @@ fn new_connection_message(component: &str, identity: &MySQLServerIdentity) -> St
     let aurora = identity
         .aurora_server_id
         .as_deref()
-        .map(|instance| format!(" (Aurora instance '{}')", instance.escape_debug()))
-        .unwrap_or_default();
+        .map_or_default(|instance| format!(" (Aurora instance '{}')", instance.escape_debug()));
     format!(
         "MySQL {component} opened connection {id} to '{host}:{port}', which reached server '{server}:{server_port}'{aurora}.",
         id = identity.connection_id,

@@ -17,7 +17,7 @@ Cayenne provides a lakehouse format that enables efficient CRUD operations on co
 - **Sequence-based ordering** (Iceberg-style) for correct delete/insert visibility across snapshots.
 - **Partitioning** via composite partition keys (with cross-partition atomic-commit coordination in the runtime).
 - **PK conflict detection opt-out** (`cayenne_pk_conflict_detection: none`) for sources that enforce PK uniqueness when no row reaches the table twice. A full or append refresh does not guarantee that: an append without a `time_column` re-appends stored rows, and #14883 covers both with a `time_column`. The runtime refuses it on datasets that rewrite stored keys: `refresh_mode: changes`, and writable datasets whose writes go to Cayenne (`write_mode: write_back`, `write_mode: acceleration`, or a `sink` source). A table created with `none` keeps it; reopening it with `auto` is refused until the acceleration is rebuilt (one restart with `mode: file_create`, plus `write_mode: write_through` for a write-back dataset).
-- **MERGE DML** and **DDL** (`CREATE TABLE`, `DROP TABLE`, `CREATE SCHEMA`) handlers behind the `partition-table-provider` feature, for direct SQL DDL/DML against a Cayenne catalog.
+- **MERGE DML** and **DDL** (`CREATE TABLE`, `DROP TABLE`, `CREATE SCHEMA`) handlers, for direct SQL DDL/DML against a Cayenne catalog.
 - **Snapshot engine** (`CayenneSnapshotEngine` in the runtime) that exports a per-dataset metastore "slice" (versioned JSON) so snapshots are portable across nodes with different data directories and never archive raw `cayenne.db*` files.
 - **Logical and physical optimizer rules** that surface Cayenne-friendly join shapes for HTAP workloads (predicate transitive closure for non-key dim filters, dynamic-filter sharing across same-source scans, anti/semi-join sort-merge rewrite above a 10M-row build side, in-list-to-range rewrite).
 
@@ -126,7 +126,7 @@ Cayenne's optimizer rules then reshape multi-way HTAP joins — propagating sele
 
 Two background processes keep read performance bounded without blocking writers:
 
-- **Tiered compaction** merges the smallest tier of small Vortex files into target-sized files, rewriting only that incremental subset of the snapshot (not the whole snapshot) and committing via the same atomic snapshot flip. It is triggered best-effort after writes and periodically by a per-table compactor, gated by a shared per-accelerator semaphore so a fleet of tables can't oversubscribe the writer pool. Key-delete tables compact *concurrently* with their writers.
+- **Tiered compaction** merges one tier of small Vortex files per pass (Small first, unless Mid holds more files) into larger files that stop compacting at half the target size, rewriting only that incremental subset of the snapshot (not the whole snapshot) and committing via the same atomic snapshot flip. It is triggered best-effort after writes and periodically by a per-table compactor, gated by a shared per-accelerator semaphore so a fleet of tables can't oversubscribe the writer pool. Key-delete tables compact *concurrently* with their writers.
 - **Inline/mem-tier flush** checkpoints the level-0 tier to a Vortex file once accumulated rows/segments/bytes cross the flush thresholds, and the **seq-prefix bake** prunes deletion-index runs whose sequences are fully subsumed, shrinking the per-row probe cost over time.
 
 ### Why this is HTAP-friendly
@@ -213,7 +213,7 @@ pub trait MetadataCatalog: Send + Sync {
     async fn clear_insert_records(&self, table_id: &str) -> CatalogResult<()>;
 
     // Snapshot sequences (drives protected-snapshot filtering)
-    async fn set_snapshot_sequence(&self, table_id: &str, snapshot_id: &str, seq: i64) -> CatalogResult<()>;
+    async fn set_snapshot_sequence(&self, table_id: &str, snapshot_id: &str, seq: i64, files: Option<&[SnapshotFile]>) -> CatalogResult<()>;
     async fn get_all_snapshot_sequences(&self, table_id: &str) -> CatalogResult<HashMap<String, i64>>;
     async fn clear_snapshot_sequence(&self, table_id: &str, snapshot_id: &str) -> CatalogResult<()>;
 
@@ -452,7 +452,7 @@ CDC apply observability surfaces these OpenTelemetry instruments (`crates/runtim
 
 ### 7. Compaction (`provider/compaction.rs`)
 
-Tiered small-files compaction picks the smallest eligible file tier whose total size and file count exceed thresholds, and rewrites just that picked file subset into a new snapshot through the same `write_to_snapshot` + `commit_compaction` path as writes (an incremental size-tiered pass — `compact_protected_snapshots_subset` — not a whole-snapshot rewrite). The picker is a pure function: it buckets files into `Small` (size `< target_file_size_bytes / 4`), `Mid` (below target), and "settled" (at or above target), and emits a `CompactionCandidate` whenever the smallest non-empty tier has at least `trigger_files` files whose combined size reaches that tier's byte threshold.
+Tiered small-files compaction picks an eligible file tier whose total size and file count exceed thresholds, and rewrites just that picked file subset into a new snapshot through the same `write_to_snapshot` + `commit_compaction` path as writes (an incremental size-tiered pass — `compact_protected_snapshots_subset` — not a whole-snapshot rewrite). The picker is a pure function: it buckets files into `Small` (size `< target_file_size_bytes / 4`), `Mid` (`< target_file_size_bytes / 2`), and "settled" (at or above half the target), and emits a `CompactionCandidate` when a tier has at least `trigger_files` files whose combined size reaches that tier's byte threshold: Small first, unless Mid holds more files. A Small merge leaves out a file of at least 1/64 of the target that holds more than twice the bytes of the smaller files it would merge with, unless the merge leaves the tier, so a merge output is not rewritten with every few new files. If a pick is limited to four files or fewer and no window satisfies the size rule, Cayenne merges the smallest files that fit. On a partitioned table it checks all eligible keys first, then falls back to the smallest files of the first eligible key. A table with no primary key also qualifies its Small tier by file count alone once it meets both the trigger and the effective pick size.
 
 Triggered by:
 
@@ -474,9 +474,7 @@ The runtime engine (`CayenneSnapshotEngine`) excludes `cayenne.db`, `cayenne.db-
 
 `CayenneCatalogProvider` implements DataFusion's `CatalogProvider` directly, surfacing a Cayenne metadata catalog as a SQL catalog (`from: cayenne` in a spicepod). Schemas (namespaces) are created dynamically through DDL; there are no default `public` schemas. Tables are addressed as `<catalog>.<namespace>.<table>` and the namespace is stored as a prefix on the metadata table name so it survives restarts. `data_dir` and `metadata_dir` default to `{spice_data_base_path}/cayenne_{catalog_name}/data` and `.../metadata` respectively.
 
-### 10. DDL and MERGE (`ddl/`, feature-gated)
-
-Behind the `partition-table-provider` feature flag:
+### 10. DDL and MERGE (`ddl/`)
 
 - `CayenneDdlHandler` implements `CatalogDdlHandler` and produces physical plans (`CayenneCreateTableExec`, `CayenneDropTableExec`, `CayenneCreateSchemaExec`) so `CREATE TABLE`, `DROP TABLE`, and `CREATE SCHEMA` work directly against a Cayenne catalog.
 - `CayenneDmlHandler` implements `CatalogDmlHandler` and overlays `MERGE INTO` (other DML operations use DataFusion's defaults). MERGE compiles into `CayenneMergeExec` which performs the join, then drives the standard delete + insert paths on the Cayenne table.
@@ -688,7 +686,7 @@ Cayenne shares some shape with the [DuckLake v1.0 specification](https://ducklak
 - CDC apply pipelining with debounced post-write maintenance
 - Protected-snapshot scan routing for upsert correctness
 - Portable per-dataset metastore-slice snapshots
-- DDL + MERGE handlers (behind the `partition-table-provider` feature)
+- DDL + MERGE handlers
 - Cayenne-aware optimizer rules for HTAP / chbench workloads
 
 ### Not implemented (and not currently planned)
@@ -982,7 +980,7 @@ Cayenne synthesizes several established database/storage techniques. The list be
 - **Log-Structured Merge-Tree (LSM-Tree) with an in-DB level-0 memtable.** Small writes land as Arrow IPC blobs in `cayenne_inlined_data` (the memtable). When cumulative pressure exceeds `inline_flush_max_*`, the memtable is checkpointed into a Vortex file at the on-disk tier, mirroring the L0 → on-disk-tier flush pattern. The same pattern is applied to deletes via `cayenne_inlined_delete`. The novelty here is that L0 lives inside a *transactional metastore* rather than an in-memory `SkipList`, which makes its commit semantics piggyback on the catalog's BEGIN/COMMIT.
   - O'Neil, Cheng, Gawlick, O'Neil, *"The Log-Structured Merge-Tree (LSM-Tree)"*, *Acta Informatica* 33(4), 1996. Author-hosted PDF: <https://www.cs.umb.edu/~poneil/lsmtree.pdf>
 
-- **Tiered LSM compaction.** Cayenne's small-files compactor (`provider/compaction.rs`) is a tiered picker (Small → Mid → Settled) inspired by classic LSM compaction policy, but adapted to the lakehouse setting: the runner rewrites the picked file subset (the smallest eligible tier) through `write_to_snapshot` into a new snapshot rather than producing strictly one output per pass, with bounds (`compaction_max_levels`, `compaction_max_files_per_pick`) protecting against unbounded write amplification.
+- **Tiered LSM compaction.** Cayenne's small-files compactor (`provider/compaction.rs`) is a tiered picker (Small → Mid → Settled) inspired by classic LSM compaction policy, but adapted to the lakehouse setting: the runner rewrites the picked file subset (one eligible tier: Small first, unless Mid holds more files) through `write_to_snapshot` into a new snapshot rather than producing strictly one output per pass, with bounds (`compaction_max_levels`, `compaction_max_files_per_pick`) protecting against unbounded write amplification.
   - Luo and Carey, *"LSM-based Storage Techniques: A Survey"*, *VLDB Journal* 29(1), 2020. <https://arxiv.org/abs/1812.07527>
   - RocksDB tiered compaction docs: <https://github.com/facebook/rocksdb/wiki/Universal-Compaction>
 

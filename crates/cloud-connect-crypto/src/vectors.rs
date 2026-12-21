@@ -24,8 +24,9 @@ limitations under the License.
 //!
 //! This module closes that gap by making this crate the *normative reference*
 //! and emitting what it does as data. [`conformance_suite_json`] renders the
-//! whole thing — suite parameters, the canonicalisation rule, `key_id`
-//! derivations, both AAD forms over inputs chosen to break a naive
+//! whole thing — both suites' parameters, the key encodings, the
+//! canonicalisation rule, `key_id` derivations, both AAD forms over inputs
+//! chosen to break a naive
 //! implementation, and the inputs that must be **rejected** — as language-
 //! neutral JSON with hex-encoded bytes. It is committed at
 //! `testdata/conformance_vectors.json`; an implementation in any language reads
@@ -49,13 +50,30 @@ use serde::{Deserialize, Serialize};
 use snafu::{IntoError as _, OptionExt as _, ResultExt as _, Snafu};
 
 use crate::aad::{AAD_SEPARATOR, SecretAddress};
+use crate::encoding::{pkcs8_prefix, spki_prefix};
 use crate::error::Error;
 use crate::key_id::derive_key_id;
 use crate::keypair::EncryptionKeypair;
-use crate::suite::{
-    AEAD_ID, HPKE_INFO, HPKE_INFO_LABEL, KDF_ID, KEM_ID, MAX_SEALED_SECRETS_SIZE,
-    MAX_SECRET_PLAINTEXT_SIZE,
-};
+use crate::suite::{MAX_SEALED_SECRETS_SIZE, MAX_SECRET_PLAINTEXT_SIZE, Suite};
+
+/// The X25519 private key of RFC 7748 section 6.1 ("Alice"), used for the
+/// X25519 key encoding vector so its public key can be checked against the
+/// RFC.
+const X25519_ENCODING_PRIVATE_KEY_HEX: &str =
+    "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
+
+/// The X-Wing private key (seed) of draft-connolly-cfrg-xwing-kem Appendix D,
+/// bytes 0x00 to 0x1f, used for the X-Wing key encoding vector so its PEM
+/// documents can be checked against the draft's.
+const XWING_ENCODING_PRIVATE_KEY: [u8; 32] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+];
+
+/// The seed of the first test vector in draft-connolly-cfrg-xwing-kem
+/// Appendix C, whose 1216-byte public key the X-Wing `key_id` vector hashes.
+const XWING_DRAFT_VECTOR_SEED_HEX: &str =
+    "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26";
 
 /// A vector that does not do what the suite says it does.
 ///
@@ -86,6 +104,18 @@ pub enum VectorError {
 
     #[snafu(display("Failed to render the Cloud Connect conformance suite as JSON: {source}"))]
     Render { source: serde_json::Error },
+
+    #[snafu(display(
+        "Failed to build the Cloud Connect conformance suite: a fixture key is not valid hex: \
+         {source}"
+    ))]
+    FixtureHex { source: hex::FromHexError },
+
+    #[snafu(display(
+        "Failed to build the Cloud Connect conformance suite: fixture key {name} is not a valid \
+         key of its suite: {source}"
+    ))]
+    FixtureKey { name: String, source: Error },
 }
 
 type Result<T, E = VectorError> = std::result::Result<T, E>;
@@ -93,7 +123,10 @@ type Result<T, E = VectorError> = std::result::Result<T, E>;
 /// Bumped when the shape of the artifact changes, so a consumer pinned to an
 /// older reader fails loudly instead of silently skipping fields it does not
 /// know about. It is *not* a version of the wire contract.
-pub const CONFORMANCE_VERSION: u32 = 1;
+///
+/// Version 2 replaced the single `suite` with `suites` (X25519 and X-Wing) and
+/// added `key_encodings`.
+pub const CONFORMANCE_VERSION: u32 = 2;
 
 /// The whole artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,8 +135,10 @@ pub struct ConformanceSuite {
     pub version: u32,
     /// What produced this, and how to reproduce it.
     pub generated_by: String,
-    /// The fixed HPKE parameters every implementation announces and uses.
-    pub suite: SuiteParameters,
+    /// The HPKE suites: what a recipient announces and a sealer uses.
+    pub suites: Vec<SuiteParameters>,
+    /// Each suite's public and private key encodings, for one fixed key.
+    pub key_encodings: Vec<KeyEncodingVector>,
     /// The canonicalisation rule the AAD vectors below demonstrate.
     pub canonicalization: CanonicalizationRule,
     /// `key_id` derivations.
@@ -114,9 +149,11 @@ pub struct ConformanceSuite {
     pub rejected: Vec<RejectionVector>,
 }
 
-/// The fixed suite, as constants a consumer can assert against.
+/// One suite, as constants a consumer can assert against.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuiteParameters {
+    /// The suite's short name: `x25519` or `xwing`.
+    pub name: String,
     /// The HPKE `info` label as text.
     pub hpke_info: String,
     /// The same bytes in hex, for a consumer that would rather not depend on
@@ -128,10 +165,42 @@ pub struct SuiteParameters {
     pub kdf_id: u32,
     /// RFC 9180 AEAD id.
     pub aead_id: u32,
-    /// Cap on the plaintext handed to a seal.
+    /// Length of a raw public key, as announced and as `key_id` hashes it.
+    pub public_key_len: usize,
+    /// Length of a raw private key.
+    pub private_key_len: usize,
+    /// Length of the encapsulated key (`enc`) a seal produces.
+    pub enc_len: usize,
+    /// The fixed DER a `SubjectPublicKeyInfo` starts with; the raw public key
+    /// follows it.
+    pub spki_der_prefix_hex: String,
+    /// The fixed DER a PKCS#8 `PrivateKeyInfo` starts with; the raw private key
+    /// follows it.
+    pub pkcs8_der_prefix_hex: String,
+    /// Cap on the plaintext handed to a seal. The same for both suites.
     pub max_secret_plaintext_size: usize,
-    /// Cap a recipient applies to a sealed blob as it arrives.
+    /// Cap a recipient applies to a sealed blob as it arrives. The same for
+    /// both suites.
     pub max_sealed_secrets_size: usize,
+}
+
+/// One fixed key in its suite's encodings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyEncodingVector {
+    /// A stable name, so a failing assertion says which case broke.
+    pub name: String,
+    /// The suite's short name.
+    pub suite: String,
+    /// The raw private key. A published test key; never use it for anything.
+    pub private_key_hex: String,
+    /// The raw public key it yields.
+    pub public_key_hex: String,
+    /// The `key_id` of that public key.
+    pub key_id: String,
+    /// The public key as a `SubjectPublicKeyInfo` PEM document.
+    pub public_key_spki_pem: String,
+    /// The private key as a PKCS#8 PEM document.
+    pub private_key_pkcs8_pem: String,
 }
 
 /// The canonicalisation rule, stated as data so a consumer cannot read past it.
@@ -219,9 +288,10 @@ pub fn conformance_suite() -> Result<ConformanceSuite> {
             "do not hand-edit."
         )
         .to_owned(),
-        suite: suite_parameters(),
+        suites: suite_parameters(),
+        key_encodings: key_encoding_vectors()?,
         canonicalization: canonicalization_rule(),
-        key_id: key_id_vectors(),
+        key_id: key_id_vectors()?,
         aad: aad_vectors()?,
         rejected: rejection_vectors()?,
     })
@@ -237,16 +307,55 @@ pub fn conformance_suite_json() -> Result<String> {
     Ok(json)
 }
 
-fn suite_parameters() -> SuiteParameters {
-    SuiteParameters {
-        hpke_info: HPKE_INFO_LABEL.to_owned(),
-        hpke_info_hex: hex::encode(HPKE_INFO),
-        kem_id: KEM_ID,
-        kdf_id: KDF_ID,
-        aead_id: AEAD_ID,
-        max_secret_plaintext_size: MAX_SECRET_PLAINTEXT_SIZE,
-        max_sealed_secrets_size: MAX_SEALED_SECRETS_SIZE,
-    }
+fn suite_parameters() -> Vec<SuiteParameters> {
+    Suite::ALL
+        .into_iter()
+        .map(|suite| SuiteParameters {
+            name: suite.name().to_owned(),
+            hpke_info: suite.info_label().to_owned(),
+            hpke_info_hex: hex::encode(suite.info()),
+            kem_id: suite.kem_id(),
+            kdf_id: suite.kdf_id(),
+            aead_id: suite.aead_id(),
+            public_key_len: suite.public_key_len(),
+            private_key_len: suite.private_key_len(),
+            enc_len: suite.enc_len(),
+            spki_der_prefix_hex: hex::encode(spki_prefix(suite)),
+            pkcs8_der_prefix_hex: hex::encode(pkcs8_prefix(suite)),
+            max_secret_plaintext_size: MAX_SECRET_PLAINTEXT_SIZE,
+            max_sealed_secrets_size: MAX_SEALED_SECRETS_SIZE,
+        })
+        .collect()
+}
+
+/// One fixed key per suite, from a published source so an implementation can
+/// check it independently: RFC 7748's for X25519, the X-Wing draft's Appendix D
+/// key for X-Wing.
+fn key_encoding_vectors() -> Result<Vec<KeyEncodingVector>> {
+    let x25519 = hex::decode(X25519_ENCODING_PRIVATE_KEY_HEX).context(FixtureHexSnafu)?;
+    [
+        ("rfc7748_alice", Suite::X25519, x25519),
+        (
+            "xwing_draft_appendix_d",
+            Suite::XWing,
+            XWING_ENCODING_PRIVATE_KEY.to_vec(),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, suite, private_key)| {
+        let keypair = EncryptionKeypair::from_private_key_bytes_for(suite, &private_key)
+            .map_err(|source| FixtureKeySnafu { name }.into_error(source))?;
+        Ok(KeyEncodingVector {
+            name: name.to_owned(),
+            suite: suite.name().to_owned(),
+            private_key_hex: hex::encode(&private_key),
+            public_key_hex: hex::encode(keypair.public_key()),
+            key_id: keypair.key_id().to_owned(),
+            public_key_spki_pem: keypair.public_key_spki_pem(),
+            private_key_pkcs8_pem: keypair.to_pkcs8_pem().as_str().to_owned(),
+        })
+    })
+    .collect()
 }
 
 fn canonicalization_rule() -> CanonicalizationRule {
@@ -279,9 +388,18 @@ fn canonicalization_rule() -> CanonicalizationRule {
     }
 }
 
-fn key_id_vectors() -> Vec<KeyIdVector> {
+fn key_id_vectors() -> Result<Vec<KeyIdVector>> {
     let derived = EncryptionKeypair::derive(b"cloud-connect-crypto/conformance/enrolled-key");
-    [
+    let xwing_seed = hex::decode(XWING_DRAFT_VECTOR_SEED_HEX).context(FixtureHexSnafu)?;
+    let xwing = EncryptionKeypair::from_private_key_bytes_for(Suite::XWing, &xwing_seed).map_err(
+        |source| {
+            FixtureKeySnafu {
+                name: "xwing_draft_vector_1",
+            }
+            .into_error(source)
+        },
+    )?;
+    Ok([
         (
             "all_zero_key",
             "The all-zero point. Not a key anyone should use, but its id must \
@@ -300,6 +418,13 @@ fn key_id_vectors() -> Vec<KeyIdVector> {
              rather than any particular key.",
             Vec::new(),
         ),
+        (
+            "xwing_draft_vector_1",
+            "The 1216-byte X-Wing public key of the first test vector in \
+             draft-connolly-cfrg-xwing-kem Appendix C. The id hashes the whole \
+             raw key, as it does an X25519 one.",
+            xwing.public_key().to_vec(),
+        ),
     ]
     .into_iter()
     .map(|(name, _note, public_key)| KeyIdVector {
@@ -307,7 +432,7 @@ fn key_id_vectors() -> Vec<KeyIdVector> {
         key_id: derive_key_id(&public_key),
         public_key_hex: hex::encode(&public_key),
     })
-    .collect()
+    .collect())
 }
 
 /// The AAD cases. Each one exists because an implementation could plausibly get

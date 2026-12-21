@@ -1,0 +1,240 @@
+name: object-native-disk-cache
+duration: 25s
+description: >
+  spiced keeps a Cayenne warm tier for data in an S3 state location with no
+  setting, and its shutdown closes the warm tier: after a clean restart it
+  opens from its slab indexes alone, while after a kill it rescans the slab
+  that was being written. A start serves the data files in the location
+  rather than loading the source again, so on a new disk its first query
+  reads them through the warm tier. `cayenne_read_bytes` says which tier
+  served each read: the local disk for the first read after the load and
+  for the same read after a clean restart, memory for a repeat in the same
+  process, and the store on a new disk; never the store after the restart.
+  With `cayenne_warm_tier_mb` set to 0 it
+  is disabled: spiced says so once per start at INFO, publishes its
+  capacity and resident bytes at 0 and no other warm tier series, and
+  creates no warm directory. With data in a local location the warm tier does
+  not apply: spiced creates no warm directory, publishes no warm tier metric
+  and logs nothing about it, at any start or shutdown. With
+  `cayenne_warm_tier_mb` set but `cayenne_vnext` off, spiced warns at startup
+  that the warm tier is disabled and why. Every answer is checked against
+  the rows written.
+
+sources:
+  duck: { kind: duckdb }
+  # The state location of the S3 variants.
+  lake: { kind: rustfs }
+
+variants:
+  disk-cache:
+    spicepod:
+      runtime:
+        # A set size, so the warm tier holds data whatever volume the work
+        # directory is on (an emptyDir on CI runners, with no storage limit
+        # declared, makes the automatic size hold nothing).
+        params: { cayenne_vnext: enabled, cayenne_warm_tier_mb: '1024' }
+        state: &lake
+          location: s3://${sources.lake.bucket}/state/
+          params:
+            s3_endpoint: ${sources.lake.endpoint}
+            s3_region: us-east-1
+            s3_auth: key
+            s3_key: ${sources.lake.key}
+            s3_secret: ${sources.lake.secret}
+            allow_http: 'true'
+    # The line saying how the warm tier opened is at DEBUG.
+    env: { SPICED_LOG: 'info,runtime::builder=debug' }
+  vnext-off:
+    spicepod: { runtime: { params: { cayenne_warm_tier_mb: '512' } } }
+  # Data in the S3 location, as in `disk-cache`, with no warm tier setting.
+  default-on:
+    spicepod: { runtime: { params: { cayenne_vnext: enabled }, state: *lake } }
+  zero-size:
+    spicepod: { runtime: { params: { cayenne_vnext: enabled, cayenne_warm_tier_mb: '0' }, state: *lake } }
+  # Data in a local location, where the warm tier does not apply.
+  local-location:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+    env: { SPICED_LOG: 'debug' }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-disk-cache
+  datasets:
+    - from: duckdb:items
+      name: items
+      params: ${sources.duck.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_on_startup: auto }
+
+defaults:
+  compare-variants: false
+
+steps:
+  - source-exec:
+      duck: |
+        CREATE TABLE items (id INTEGER PRIMARY KEY, v VARCHAR);
+        INSERT INTO items SELECT i, 'v' || i FROM range(1, 200001) t(i);
+  - start: {}
+  - mark-metrics: loaded
+  # The warm tier keeps 15 % of its volume free (at most 64 GiB unless a
+  # container runtime or a memory limit on an image root is found), at least
+  # 4 GiB, and is disabled on a volume that has less free: the work
+  # directory's volume needs more than that free for this script. The line
+  # names the directory, its free space and the space the warm tier keeps
+  # free.
+  - assert-log:
+      lacks: ["The Cayenne warm tier is disabled"]
+    only: disk-cache
+  - &query
+    query: SELECT count(*) AS n, sum(id) AS s, count(DISTINCT v) AS d FROM items
+    expect: { rows: [['200000', '20000100000', '200000']] }
+  - assert-log:
+      contains: ["The Cayenne warm tier uses up to [0-9.]+ [MGT]iB at '[^']+'"]
+    only: disk-cache
+  # The load wrote its data files through the warm tier, so the first read
+  # after it is served from the local disk. A block the load has not written
+  # yet is fetched from the store instead, so the store's share is checked
+  # after the restart below, where nothing is still being written.
+  - wait-metric: { name: cayenne_read_bytes, labels: { tier: warm }, increases: true, since: loaded, timeout: 10s }
+    only: disk-cache
+  - wait-metric: { name: cayenne_read_bytes, labels: { tier: cold }, above: -1, timeout: 5s }
+    only: disk-cache
+  # Holding data, the warm tier's directory and series are there.
+  - wait-metric: { name: cayenne_resident_bytes, labels: { tier: warm }, above: -1, timeout: 5s }
+    only: disk-cache
+  - wait-metric: { name: cayenne_capacity_bytes, labels: { tier: warm }, above: 0, timeout: 5s }
+    only: disk-cache
+  - assert-files:
+      contains: ['.spice/data/warm/lock', '^\.spice/data/warm/blocks/slabs/slab-[0-9]+\.dat$']
+      lacks: ['^\.spice/data/warm/slabs/', '^\.spice/data/warm/DISCARD$']
+    only: disk-cache
+  # With no setting there is a warm tier: it holds data, or, where the
+  # automatic size finds no room it may use, nothing; either way it says so
+  # and publishes its capacity.
+  - assert-log:
+      contains: ["INFO .*The Cayenne warm tier (uses up to|is disabled)"]
+      lacks: ['WARN .*The Cayenne warm tier']
+    only: default-on
+  - wait-metric: { name: cayenne_capacity_bytes, labels: { tier: warm }, above: -1, timeout: 5s }
+    only: default-on
+  # A size of 0: one INFO line, capacity and resident bytes at 0, no other
+  # series, no directory.
+  - &zero-log
+    assert-log:
+      contains:
+        - "INFO .*The Cayenne warm tier is disabled: `runtime\\.params\\.cayenne_warm_tier_mb` is 0\\. See: https://spiceai\\.org/docs/components/data-accelerators/cayenne"
+      lacks: ['The Cayenne warm tier uses up to', 'WARN .*The Cayenne warm tier']
+    only: zero-size
+  - &zero-capacity
+    wait-metric: { name: cayenne_capacity_bytes, labels: { tier: warm }, below: 1, timeout: 5s }
+    only: zero-size
+  - &zero-resident
+    wait-metric: { name: cayenne_resident_bytes, labels: { tier: warm }, below: 1, timeout: 5s }
+    only: zero-size
+  - &zero-errors
+    wait-metric: { name: cayenne_tier_errors, absent: true, timeout: 5s }
+    only: zero-size
+  - &zero-read-bytes
+    wait-metric: { name: cayenne_read_bytes, absent: true, timeout: 5s }
+    only: zero-size
+  - &zero-dirs
+    assert-files:
+      lacks-dirs: ['.spice/data/warm/']
+    only: zero-size
+  # Not applicable: the object-native catalog is in the local location, and
+  # there is no line at any level (nor one naming a warm tier setting, metric
+  # or module; the work directory is named for the script), no series, no
+  # directory.
+  - &off-catalog
+    assert-files: { contains: ['^state/cayenne/v1/datasets/items-[^/]+/head$'] }
+    only: &off [local-location]
+  - &off-log
+    assert-log:
+      # The check runs with debug logging on.
+      contains: ['DEBUG ']
+      lacks: ['(?i)cayenne warm tier|disk cache|cayenne_warm_tier|cayenne_(vnext_)?disk_cache|::disk_cache']
+    only: *off
+  - &off-metric
+    wait-metric: { name: cayenne_capacity_bytes, absent: true, timeout: 5s }
+    only: *off
+  - &off-resident
+    wait-metric: { name: cayenne_resident_bytes, absent: true, timeout: 5s }
+    only: *off
+  - &off-read-bytes
+    wait-metric: { name: cayenne_read_bytes, absent: true, timeout: 5s }
+    only: *off
+  - &off-dirs
+    assert-files:
+      lacks-dirs: ['.spice/data/warm/']
+    only: *off
+  - assert-log:
+      contains:
+        - 'WARN .*The Cayenne warm tier is disabled: `runtime\.params\.cayenne_warm_tier_mb` is set, but the warm tier needs `runtime\.params\.cayenne_vnext: enabled`\. See: https://spiceai\.org/docs/components/data-accelerators/cayenne'
+      # The WARN above is the only line about the warm tier's state.
+      count: { 'The Cayenne warm tier (uses up to|ignores|is disabled)': 1 }
+    only: vnext-off
+
+  # The load wrote its data files through the warm tier. A clean restart
+  # closes it, which indexes the slab they went to, so the next open reads
+  # indexes only, and the same read is served from the local disk: memory
+  # starts empty, and no data-file byte comes from the store. (Read bytes
+  # count from 0 in each process.)
+  - restart: {}
+  - *query
+  - wait-metric: { name: cayenne_read_bytes, labels: { tier: warm }, above: 0, timeout: 5s }
+    only: disk-cache
+  - &no-cold
+    wait-metric: { name: cayenne_read_bytes, labels: { tier: cold }, below: 1, timeout: 5s }
+    only: disk-cache
+  # The same read again in this process is served from memory, and still
+  # nothing from the store.
+  - mark-metrics: read-once
+  - *query
+  - wait-metric: { name: cayenne_read_bytes, labels: { tier: hot }, increases: true, since: read-once, timeout: 5s }
+    only: disk-cache
+  - *no-cold
+  - assert-log:
+      count:
+        "The Cayenne warm tier at '[^']+' opened from its slab indexes alone, with [1-9][0-9]* blocks?": 1
+        'The Cayenne warm tier at .* rescanned': 0
+    only: disk-cache
+
+  # On a new disk the warm tier fills again from the location; a kill leaves
+  # the slab being written without an index, so the next open rescans it.
+  - stop: {}
+  - wipe-instance-dir: {}
+  - start: {}
+  - *query
+  # Nothing was on this disk and nothing was read yet, so the read came from
+  # the store.
+  - wait-metric: { name: cayenne_read_bytes, labels: { tier: cold }, above: 0, timeout: 5s }
+    only: disk-cache
+  # The warm tier writes what a read fetched after the read returns.
+  - wait-metric: { name: cayenne_resident_bytes, labels: { tier: warm }, above: 0, timeout: 30s }
+    only: disk-cache
+  - kill-spiced: {}
+  - start: {}
+  - *query
+  - assert-log:
+      count:
+        "The Cayenne warm tier at '[^']+' opened from its slab indexes alone, with [1-9][0-9]* blocks?": 1
+        "The Cayenne warm tier at '[^']+' rescanned [1-9][0-9]* slabs? that had no index": 1
+    only: disk-cache
+
+  # Still the same after the restart, the new disk and the kill: the log
+  # holds every start and shutdown.
+  - *zero-log
+  - *zero-capacity
+  - *zero-resident
+  - *zero-errors
+  - *zero-read-bytes
+  - *zero-dirs
+  - *off-catalog
+  - *off-log
+  - *off-metric
+  - *off-resident
+  - *off-read-bytes
+  - *off-dirs

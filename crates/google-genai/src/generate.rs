@@ -633,7 +633,7 @@ mod tests {
             .iter()
             .flat_map(|candidate| &candidate.content.parts)
             .map(|part| match part {
-                crate::types::Part::Text { text } => text.clone(),
+                crate::types::Part::Text { text, .. } => text.clone(),
                 other => panic!("expected a text part, got {other:?}"),
             })
             .collect()

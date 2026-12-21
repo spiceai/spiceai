@@ -427,6 +427,14 @@ fn streamed_content(chunks: &[CreateChatCompletionStreamResponse]) -> String {
         .collect()
 }
 
+fn streamed_reasoning(chunks: &[CreateChatCompletionStreamResponse]) -> String {
+    chunks
+        .iter()
+        .flat_map(|chunk| &chunk.choices)
+        .filter_map(|choice| choice.delta.reasoning_content.as_deref())
+        .collect()
+}
+
 fn finish_reasons(chunks: &[CreateChatCompletionStreamResponse]) -> Vec<FinishReason> {
     chunks
         .iter()
@@ -449,7 +457,8 @@ const THINKING_BLOCK: [&str; 5] = [
 ];
 
 /// Regression test for #14909. The thinking block opens the message, so a stream that cannot get
-/// past it delivers no answer; the answer must arrive whole, without the thinking text in it.
+/// past it delivers no answer; the answer must arrive whole, without the thinking text in it. The
+/// thinking text arrives apart from it, as `reasoning_content`.
 #[tokio::test]
 async fn an_answer_after_a_thinking_block_streams_whole() {
     let mut packets = vec![MESSAGE_START];
@@ -466,6 +475,7 @@ async fn an_answer_after_a_thinking_block_streams_whole() {
     let chunks = completed_stream(&packets).await;
 
     assert_eq!(streamed_content(&chunks), "Hello, world");
+    assert_eq!(streamed_reasoning(&chunks), "The user wants a greeting.");
     assert_eq!(finish_reasons(&chunks), vec![FinishReason::Stop]);
 }
 

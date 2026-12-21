@@ -28,13 +28,16 @@ use async_openai::types::chat::{
     ChatCompletionRequestUserMessageContentPart, ChatCompletionResponseMessage,
     ChatCompletionResponseStream, ChatCompletionStreamResponseDelta, CompletionUsage,
     CreateChatCompletionRequest, CreateChatCompletionResponse, CreateChatCompletionStreamResponse,
-    FinishReason, FunctionCall, FunctionCallStream, FunctionType, Role,
+    FinishReason, FunctionCall, FunctionCallStream, FunctionType, ReasoningEffort, Role,
 };
 use async_trait::async_trait;
 use futures::Stream;
 use futures::StreamExt;
 use google_genai::generate::{GenerateContentRequest, GenerateContentResponse};
-use google_genai::types::{CachedContent, Content, FunctionDeclaration, FunctionResponse, Part};
+use google_genai::types::{
+    CachedContent, Content, FunctionDeclaration, FunctionResponse, GenerationConfig, Part,
+    ThinkingConfig,
+};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::time::SystemTime;
@@ -86,6 +89,7 @@ fn convert_to_google_request(req: CreateChatCompletionRequest) -> GenerateConten
     let CreateChatCompletionRequest {
         messages,
         prompt_cache_key,
+        reasoning_effort,
         tools,
         ..
     } = req;
@@ -209,6 +213,19 @@ fn convert_to_google_request(req: CreateChatCompletionRequest) -> GenerateConten
 
     let mut google_req = GenerateContentRequest::new(contents);
 
+    // Gemini returns its thinking, as thought parts, only when the request includes thoughts. A
+    // request that asks for reasoning through `reasoning_effort` includes them; an unset effort
+    // and `none` do not, so models without thinking get the request they got before.
+    if reasoning_effort.is_some_and(|effort| !matches!(effort, ReasoningEffort::None)) {
+        google_req = google_req.with_generation_config(GenerationConfig {
+            thinking_config: Some(ThinkingConfig {
+                include_thoughts: Some(true),
+                thinking_budget: None,
+            }),
+            ..GenerationConfig::default()
+        });
+    }
+
     // Convert tools if present
     if let Some(prompt_cache_key) = prompt_cache_key {
         google_req = google_req.with_cached_content(CachedContent {
@@ -258,11 +275,20 @@ fn convert_google_response_to_openai(
         .enumerate()
         .map(|(idx, candidate)| {
             let mut text_parts = Vec::new();
+            let mut reasoning = String::new();
             let mut tool_calls = Vec::new();
 
             for part in candidate.content.parts {
                 match part {
-                    Part::Text { text } => {
+                    // Joined without a separator, as a client joins the streamed fragments.
+                    Part::Text {
+                        text,
+                        thought: true,
+                    } => reasoning.push_str(&text),
+                    Part::Text {
+                        text,
+                        thought: false,
+                    } => {
                         text_parts.push(text);
                     }
                     Part::FunctionCall { function_call, .. } => {
@@ -316,7 +342,7 @@ fn convert_google_response_to_openai(
             ChatChoice {
                 index: idx as u32,
                 message: ChatCompletionResponseMessage {
-                    reasoning_content: None,
+                    reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
                     role: Role::Assistant,
                     content,
                     tool_calls: tool_calls_opt,
@@ -360,11 +386,19 @@ fn convert_google_stream_response_to_openai(
             use async_openai::types::chat::ChatCompletionMessageToolCallChunk;
 
             let mut text_parts = Vec::new();
+            let mut reasoning = String::new();
             let mut tool_calls = Vec::new();
 
             for part in candidate.content.parts {
                 match part {
-                    Part::Text { text } => {
+                    Part::Text {
+                        text,
+                        thought: true,
+                    } => reasoning.push_str(&text),
+                    Part::Text {
+                        text,
+                        thought: false,
+                    } => {
                         text_parts.push(text);
                     }
                     Part::FunctionCall { function_call, .. } => {
@@ -415,7 +449,7 @@ fn convert_google_stream_response_to_openai(
             ChatChoiceStream {
                 index: idx as u32,
                 delta: ChatCompletionStreamResponseDelta {
-                    reasoning_content: None,
+                    reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
                     role: Some(Role::Assistant),
                     content,
                     tool_calls: tool_calls_opt,
@@ -456,10 +490,67 @@ fn convert_google_stream_response_to_openai(
 fn convert_google_stream_to_openai(
     stream: Pin<Box<dyn Stream<Item = google_genai::Result<GenerateContentResponse>> + Send>>,
 ) -> impl Stream<Item = Result<CreateChatCompletionStreamResponse, OpenAIError>> {
-    stream.map(|pkt| {
-        convert_google_stream_response_to_openai(pkt.map_err(|e| openai_api_error(e.to_string()))?)
+    stream.flat_map(|pkt| {
+        let chunk = pkt
             .map_err(|e| openai_api_error(e.to_string()))
+            .and_then(|pkt| {
+                convert_google_stream_response_to_openai(pkt)
+                    .map_err(|e| openai_api_error(e.to_string()))
+            });
+        let (first, second) = match chunk {
+            Ok(chunk) => {
+                let (first, second) = split_reasoning(chunk);
+                (Ok(first), second.map(Ok))
+            }
+            Err(e) => (Err(e), None),
+        };
+        futures::stream::iter(std::iter::once(first).chain(second))
     })
+}
+
+fn carries_both(choice: &ChatChoiceStream) -> bool {
+    choice.delta.reasoning_content.is_some()
+        && choice.delta.content.as_ref().is_some_and(|c| !c.is_empty())
+}
+
+/// Splits a chunk in which a choice carries thought and answer text together (the one in which
+/// Gemini stops thinking can) into two chunks: that reasoning first, then the rest of the chunk.
+/// A streamed chunk then carries reasoning or answer text, never both.
+fn split_reasoning(
+    mut chunk: CreateChatCompletionStreamResponse,
+) -> (
+    CreateChatCompletionStreamResponse,
+    Option<CreateChatCompletionStreamResponse>,
+) {
+    if !chunk.choices.iter().any(carries_both) {
+        return (chunk, None);
+    }
+
+    // Copy the chunk's other fields without its choices, which differ between the two parts.
+    let choices = std::mem::take(&mut chunk.choices);
+    let mut reasoning = chunk.clone();
+    reasoning.usage = None;
+    chunk.choices = choices;
+
+    reasoning.choices = chunk
+        .choices
+        .iter_mut()
+        .filter(|choice| carries_both(choice))
+        .map(|choice| ChatChoiceStream {
+            index: choice.index,
+            delta: ChatCompletionStreamResponseDelta {
+                reasoning_content: choice.delta.reasoning_content.take(),
+                role: choice.delta.role,
+                content: None,
+                tool_calls: None,
+                function_call: None,
+                refusal: None,
+            },
+            finish_reason: None,
+            logprobs: None,
+        })
+        .collect();
+    (reasoning, Some(chunk))
 }
 
 #[cfg(test)]
@@ -493,5 +584,146 @@ mod tests {
                 .as_deref(),
             Some("cachedContents/schema-cache")
         );
+    }
+
+    fn request_with_effort(reasoning_effort: Option<ReasoningEffort>) -> GenerateContentRequest {
+        convert_to_google_request(CreateChatCompletionRequest {
+            messages: vec![
+                ChatCompletionRequestUserMessageArgs::default()
+                    .content("What is 17 + 25?")
+                    .build()
+                    .expect("user message should build")
+                    .into(),
+            ],
+            reasoning_effort,
+            ..CreateChatCompletionRequest::default()
+        })
+    }
+
+    #[test]
+    fn a_request_for_reasoning_includes_thoughts() {
+        for effort in [
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Xhigh,
+        ] {
+            let include_thoughts = request_with_effort(Some(effort.clone()))
+                .generation_config
+                .and_then(|config| config.thinking_config)
+                .and_then(|thinking| thinking.include_thoughts);
+            assert_eq!(include_thoughts, Some(true), "{effort:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_without_reasoning_sends_no_thinking_config() {
+        for effort in [None, Some(ReasoningEffort::None)] {
+            assert!(
+                request_with_effort(effort.clone())
+                    .generation_config
+                    .is_none(),
+                "{effort:?}"
+            );
+        }
+    }
+
+    fn stream_chunk(parts: &serde_json::Value) -> GenerateContentResponse {
+        serde_json::from_value(serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": parts}}],
+            "modelVersion": "gemini-2.5-flash",
+            "responseId": "resp-1"
+        }))
+        .expect("a stream chunk")
+    }
+
+    /// The streamed and non-streamed forms of one synthetic reply carry the same reasoning and
+    /// answer. One streamed chunk carries a thought and answer text together.
+    #[tokio::test]
+    async fn streamed_and_non_streamed_replies_carry_the_same_reasoning() {
+        use serde_json::json;
+
+        let chunks: Vec<google_genai::Result<GenerateContentResponse>> = vec![
+            Ok(stream_chunk(
+                &json!([{"text": "The user asks", "thought": true}]),
+            )),
+            Ok(stream_chunk(&json!([
+                {"text": " for 17 + 25. That is 42.", "thought": true},
+                {"text": "17 + 25"}
+            ]))),
+            Ok(stream_chunk(&json!([{"text": " = 42"}]))),
+        ];
+        let response: GenerateContentResponse = serde_json::from_value(json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [
+                    {"text": "The user asks for 17 + 25. That is 42.", "thought": true},
+                    {"text": "17 + 25 = 42"}
+                ]},
+                "finishReason": "STOP"
+            }],
+            "responseId": "resp-1"
+        }))
+        .expect("a response");
+
+        let streamed: Vec<CreateChatCompletionStreamResponse> =
+            convert_google_stream_to_openai(Box::pin(futures::stream::iter(chunks)))
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .expect("the stream converts");
+        let deltas: Vec<_> = streamed
+            .iter()
+            .flat_map(|chunk| &chunk.choices)
+            .map(|choice| &choice.delta)
+            .collect();
+        assert_eq!(deltas.len(), 4, "the combined chunk is split in two");
+        for delta in &deltas {
+            assert!(
+                delta.reasoning_content.is_none() || delta.content.is_none(),
+                "a chunk carries both: {delta:?}"
+            );
+        }
+        let last_reasoning = deltas
+            .iter()
+            .rposition(|d| d.reasoning_content.is_some())
+            .expect("a reasoning chunk");
+        let first_answer = deltas
+            .iter()
+            .position(|d| d.content.is_some())
+            .expect("an answer chunk");
+        assert!(
+            last_reasoning < first_answer,
+            "reasoning follows the answer"
+        );
+        let streamed_reasoning: String = deltas
+            .iter()
+            .filter_map(|d| d.reasoning_content.as_deref())
+            .collect();
+        let streamed_content: String = deltas.iter().filter_map(|d| d.content.as_deref()).collect();
+
+        let response = convert_google_response_to_openai(response, "gemini-2.5-flash")
+            .expect("the response converts");
+        let message = &response.choices[0].message;
+        let reasoning = message
+            .reasoning_content
+            .as_deref()
+            .expect("the non-streamed reply carries reasoning");
+        assert_ne!(reasoning, "");
+        assert_eq!(streamed_reasoning, reasoning);
+        assert_eq!(Some(streamed_content.as_str()), message.content.as_deref());
+    }
+
+    #[test]
+    fn a_reply_without_thoughts_has_no_reasoning_content() {
+        let response: GenerateContentResponse = serde_json::from_value(serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "42"}]}}]
+        }))
+        .expect("a response");
+        let response = convert_google_response_to_openai(response, "gemini-2.5-flash")
+            .expect("the response converts");
+        assert_eq!(response.choices[0].message.reasoning_content, None);
+        assert_eq!(response.choices[0].message.content.as_deref(), Some("42"));
     }
 }

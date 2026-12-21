@@ -41,7 +41,7 @@ use datafusion_table_providers::util::{
     column_reference::ColumnReference, on_conflict::OnConflict,
 };
 
-test_with_backends!(test_live_num_rows_and_ndv_under_upsert);
+test_on_data_store!(test_live_num_rows_and_ndv_under_upsert);
 
 fn schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
@@ -107,22 +107,24 @@ async fn test_live_num_rows_and_ndv_under_upsert(
     let ctx = SessionContext::new();
     let catalog: Arc<dyn MetadataCatalog> =
         Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
-    let table = CayenneTableProvider::create_table(
-        catalog,
-        CreateTableOptions {
-            table_name: "inc_stats".to_string(),
-            schema: schema(),
-            primary_key: vec!["id".to_string()],
-            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
-                "id".to_string(),
-            ]))),
-            base_path: fixture.data_path.to_string_lossy().to_string(),
-            partition_column: None,
-            vortex_config: VortexConfig::default(),
-        },
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(
+            catalog,
+            ctx.runtime_env(),
+            CreateTableOptions {
+                table_name: "inc_stats".to_string(),
+                schema: schema(),
+                primary_key: vec!["id".to_string()],
+                on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                    "id".to_string(),
+                ]))),
+                base_path: fixture.data_store.base_path("inc_stats"),
+                partition_column: None,
+                vortex_config: VortexConfig::default(),
+            },
+        )
+        .await?;
     let table = Arc::new(table);
     ctx.register_table(
         "inc_stats",
@@ -139,6 +141,8 @@ async fn test_live_num_rows_and_ndv_under_upsert(
     // the inline cap and take the staged file path, which already folds NDV, so
     // this is a no-op here.) `num_rows` is unaffected by the fold timing.
     table.checkpoint_inlined_data().await?;
+    // The flush leaves its rows' sketches to the maintenance pass.
+    table.flush_pending_maintenance().await?;
 
     let stats = table
         .optimizer_table_statistics()
@@ -179,6 +183,8 @@ async fn test_live_num_rows_and_ndv_under_upsert(
     table.flush_pending_maintenance().await?;
     // Spill the inline upsert so its (unchanged id set, new vals) reaches NDV.
     table.checkpoint_inlined_data().await?;
+    // The flush leaves its rows' sketches to the maintenance pass.
+    table.flush_pending_maintenance().await?;
 
     assert_eq!(
         count_star(&ctx, "inc_stats").await,
@@ -212,6 +218,8 @@ async fn test_live_num_rows_and_ndv_under_upsert(
     table.flush_pending_maintenance().await?;
     // Spill the 1000 brand-new inline ids so they are sketched into NDV.
     table.checkpoint_inlined_data().await?;
+    // The flush leaves its rows' sketches to the maintenance pass.
+    table.flush_pending_maintenance().await?;
 
     assert_eq!(
         count_star(&ctx, "inc_stats").await,
@@ -262,8 +270,8 @@ async fn test_live_num_rows_and_ndv_under_upsert(
 // Test B: fresh inline insert (no supersedes) — `live_rows_delta` is N and
 //         `inlined_row_count` also grew by N, so `num_rows` overcounted by N.
 
-test_with_backends!(test_inline_upsert_superseding_file_rows);
-test_with_backends!(test_fresh_inline_after_staged_no_double_count);
+test_on_data_store!(test_inline_upsert_superseding_file_rows);
+test_on_data_store!(test_fresh_inline_after_staged_no_double_count);
 
 /// Regression test A: an inline upsert that supersedes file-backed rows
 /// must not inflate `num_rows` — `live_rows_delta` nets the supersedes.
@@ -273,22 +281,24 @@ async fn test_inline_upsert_superseding_file_rows(
     let ctx = SessionContext::new();
     let catalog: Arc<dyn MetadataCatalog> =
         Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
-    let table = CayenneTableProvider::create_table(
-        catalog,
-        CreateTableOptions {
-            table_name: "upsert_file_supersede".to_string(),
-            schema: schema(),
-            primary_key: vec!["id".to_string()],
-            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
-                "id".to_string(),
-            ]))),
-            base_path: fixture.data_path.to_string_lossy().to_string(),
-            partition_column: None,
-            vortex_config: VortexConfig::default(),
-        },
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(
+            catalog,
+            ctx.runtime_env(),
+            CreateTableOptions {
+                table_name: "upsert_file_supersede".to_string(),
+                schema: schema(),
+                primary_key: vec!["id".to_string()],
+                on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                    "id".to_string(),
+                ]))),
+                base_path: fixture.data_store.base_path("upsert_file_supersede"),
+                partition_column: None,
+                vortex_config: VortexConfig::default(),
+            },
+        )
+        .await?;
     let table = Arc::new(table);
     ctx.register_table(
         "upsert_file_supersede",
@@ -334,22 +344,24 @@ async fn test_fresh_inline_after_staged_no_double_count(
     let ctx = SessionContext::new();
     let catalog: Arc<dyn MetadataCatalog> =
         Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
-    let table = CayenneTableProvider::create_table(
-        catalog,
-        CreateTableOptions {
-            table_name: "fresh_inline_no_dbl".to_string(),
-            schema: schema(),
-            primary_key: vec!["id".to_string()],
-            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
-                "id".to_string(),
-            ]))),
-            base_path: fixture.data_path.to_string_lossy().to_string(),
-            partition_column: None,
-            vortex_config: VortexConfig::default(),
-        },
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(
+            catalog,
+            ctx.runtime_env(),
+            CreateTableOptions {
+                table_name: "fresh_inline_no_dbl".to_string(),
+                schema: schema(),
+                primary_key: vec!["id".to_string()],
+                on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                    "id".to_string(),
+                ]))),
+                base_path: fixture.data_store.base_path("fresh_inline_no_dbl"),
+                partition_column: None,
+                vortex_config: VortexConfig::default(),
+            },
+        )
+        .await?;
     let table = Arc::new(table);
     ctx.register_table(
         "fresh_inline_no_dbl",

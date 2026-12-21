@@ -50,8 +50,8 @@ pub struct DatasetInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ComponentError>,
 
-    /// An optional error message describing why the dataset entered an error state.
-    /// Only populated when `status=true`, the dataset status is `Error`, and an error message was recorded.
+    /// An optional message explaining a dataset error or why a replicated dataset is still loading.
+    /// Only populated when `status=true` and a message was recorded.
     /// This value is intended for user-visible display.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
@@ -72,6 +72,15 @@ pub struct DatasetInfo {
     /// schedule.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub next_refresh: Option<String>,
+
+    /// The instance that writes the dataset's acceleration, by its instance ID
+    /// (`SPICE_INSTANCE_ID`, which defaults to the host name). With several
+    /// instances on one state location this is the one instance writing the
+    /// dataset; otherwise it is this instance. Only included when
+    /// `status=true`, for an accelerated dataset whose writer is known.
+    /// Omitted on a read replica.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub writer: Option<String>,
 
     /// Custom properties for the dataset
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]

@@ -1,4 +1,6 @@
 name: settings-evolution
+duration: 66s
+tags: [long]
 description: >
   Changing a Cayenne acceleration's settings between restarts never changes
   its answers: after each change (sort order, clustering, compression, delta
@@ -78,8 +80,19 @@ steps:
   - query: SELECT city, count(*), sum(fare) FROM trips WHERE city IN ('city 2', 'city 9') GROUP BY city
     eventually: 30s
 
+  # zstd for maintenance writes and delta level 5 for change writes: neither
+  # may write an encoding the file format does not permit. A full refresh right
+  # after the restart takes the overwrite path under zstd.
   - restart:
-      patch: { datasets: { trips: { acceleration: { params: { cayenne_compression_strategy: zstd, cayenne_delta_encoding: auto } } } } }
+      patch: { datasets: { trips: { acceleration: { params: { cayenne_compression_strategy: zstd, cayenne_delta_encoding: '5' } } } } }
+  # The SQLite metastore names the settings it applied in place.
+  - assert-log: { contains: ["`cayenne_delta_encoding`: 'auto' -> '5'"] }
+    except: object-native
+  - query: SELECT * FROM trips
+    eventually: 60s
+  - source-exec: { src: "UPDATE trips SET fare = fare + 3 WHERE id % 89 = 3" }
+  - refresh: trips
+    when: { refresh_mode: full }
   - query: SELECT * FROM trips
     eventually: 60s
   - source-exec: { src: "UPDATE trips SET city = 'renamed' WHERE id % 97 = 3; INSERT INTO trips VALUES (10003, 'city 3', 29.99, 'zstd'); DELETE FROM trips WHERE id = 30" }
@@ -91,9 +104,7 @@ steps:
   # Settings that define the stored rows: rebuilt from the source under full
   # refresh. Under change capture a rebuild would lose the changes recorded
   # outside the table, so a new partitioning is refused with a message naming
-  # the fix, and reverting it serves the existing rows again. The prototype
-  # object-native metastore does not take `partition_by` yet, so it skips the
-  # partitioning steps.
+  # the fix, and reverting it serves the existing rows again.
   - restart:
       ready: false
       patch: { datasets: { trips: { acceleration: { partition_by: ['bucket(4, id)'] } } } }
@@ -106,17 +117,22 @@ steps:
       patch: { datasets: { trips: { acceleration: { partition_by: null } } } }
     when: { refresh_mode: changes }
     except: object-native
-  # A dataset in the object-native metastore cannot take `partition_by` yet: it
-  # is refused with a message naming the fix, never moved to a new, empty table.
+  # In the object-native metastore a copy records its definition, and a new
+  # partitioning is another one: the dataset fails, naming the setting, until
+  # `mode: file_create` rebuilds the copy, partitioned, from the source. The
+  # steps after this run on the partitioned copy.
   - restart:
       ready: false
       patch: { datasets: { trips: { acceleration: { partition_by: ['bucket(4, id)'] } } } }
     only: object-native
-  - assert-status: { dataset: trips, status: Error, message-contains: "Remove `partition_by`" }
+  - assert-status: { dataset: trips, status: Error, message-contains: "(`partition_by` changed)" }
     eventually: 60s
     only: object-native
   - restart:
-      patch: { datasets: { trips: { acceleration: { partition_by: null } } } }
+      patch: { datasets: { trips: { acceleration: { mode: file_create } } } }
+    only: object-native
+  - restart:
+      patch: { datasets: { trips: { acceleration: { mode: file } } } }
     only: object-native
   - query: SELECT * FROM trips
     eventually: 60s
@@ -130,6 +146,23 @@ steps:
 
   - restart:
       patch: { datasets: { trips: { acceleration: { primary_key: '(id, city)' } } } }
+    except: object-native
+  # In the object-native metastore a copy records its definition, and a new
+  # primary key is another one (#16246): the dataset fails, naming the setting,
+  # until `mode: file_create` rebuilds the copy from the source.
+  - restart:
+      ready: false
+      patch: { datasets: { trips: { acceleration: { primary_key: '(id, city)' } } } }
+    only: object-native
+  - assert-status: { dataset: trips, status: Error, message-contains: "(`primary_key` changed)" }
+    eventually: 60s
+    only: object-native
+  - restart:
+      patch: { datasets: { trips: { acceleration: { mode: file_create } } } }
+    only: object-native
+  - restart:
+      patch: { datasets: { trips: { acceleration: { mode: file } } } }
+    only: object-native
   - query: SELECT * FROM trips
     eventually: 60s
   - source-exec: { src: "UPDATE trips SET note = 'rekeyed' WHERE id % 97 = 5; INSERT INTO trips VALUES (10005, 'city 5', 49.99, NULL); DELETE FROM trips WHERE id = 50" }

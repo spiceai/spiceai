@@ -40,7 +40,6 @@ use datafusion::common::TableReference;
 use runtime_secrets::Secrets;
 use tokio::sync::RwLock;
 
-use crate::Engine;
 use crate::acceleration::{Acceleration, Mode};
 use crate::acceleration_source::AccelerationSource;
 use crate::schema_change::OnSchemaChange;
@@ -52,6 +51,7 @@ pub struct TestAccelerationSource {
     acceleration: Option<Acceleration>,
     app: Arc<app::App>,
     secrets: Arc<RwLock<Secrets>>,
+    state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
     connector_name: Option<String>,
     time_column: Option<String>,
     on_schema_change: Option<OnSchemaChange>,
@@ -67,6 +67,7 @@ impl TestAccelerationSource {
             acceleration: None,
             app: Arc::new(app::AppBuilder::new("test").build()),
             secrets: Arc::new(RwLock::new(Secrets::new())),
+            state_location_check: None,
             connector_name: None,
             time_column: None,
             on_schema_change: None,
@@ -80,6 +81,16 @@ impl TestAccelerationSource {
     #[must_use]
     pub fn with_app(mut self, app: impl Into<Arc<app::App>>) -> Self {
         self.app = app.into();
+        self
+    }
+
+    /// Supply the shared state check used by this source.
+    #[must_use]
+    pub fn with_state_location_check(
+        mut self,
+        check: Arc<runtime_state_location::StateLocationCheck>,
+    ) -> Self {
+        self.state_location_check = Some(check);
         self
     }
 
@@ -142,20 +153,13 @@ impl AccelerationSource for TestAccelerationSource {
         Arc::new(self.clone())
     }
 
-    /// Mirrors `DatasetSpec::is_file_accelerated`, including its two quirks and the
-    /// order they apply in: a `PostgreSQL` acceleration counts as file-backed whatever its
-    /// mode *and even when disabled*, because that check short-circuits first; for every
-    /// other engine, a disabled acceleration counts as nothing. A double that answered
-    /// otherwise would send a test down an initialization path the runtime skips.
-    /// (`View`'s implementation deliberately differs on `PostgreSQL`; this stands in for a
-    /// dataset.)
+    /// Mirrors `DatasetSpec::is_file_accelerated`: a disabled acceleration counts as
+    /// nothing. A double that answered otherwise would send a test down an
+    /// initialization path the runtime skips.
     fn is_file_accelerated(&self) -> bool {
         let Some(acceleration) = self.acceleration.as_ref() else {
             return false;
         };
-        if acceleration.engine == Engine::PostgreSQL {
-            return true;
-        }
         acceleration.enabled
             && matches!(
                 acceleration.mode,
@@ -165,6 +169,10 @@ impl AccelerationSource for TestAccelerationSource {
 
     fn app(&self) -> Arc<app::App> {
         Arc::clone(&self.app)
+    }
+
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>> {
+        self.state_location_check.as_ref()
     }
 
     fn secrets(&self) -> Arc<RwLock<Secrets>> {
@@ -199,6 +207,10 @@ impl AccelerationSource for TestAccelerationSource {
 
     fn on_schema_change(&self) -> Option<OnSchemaChange> {
         self.on_schema_change
+    }
+
+    fn definition(&self) -> crate::DefinitionFuture<'_> {
+        Box::pin(std::future::ready(Ok(None)))
     }
 
     fn allows_write(&self) -> bool {

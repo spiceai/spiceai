@@ -25,7 +25,7 @@ use crate::{
         DatasetMetrics, MetricCollector, NoExtendedMetrics, QueryMetric, QueryStatus,
         ThroughputMetrics, system_time_to_unix_epoch_ms,
     },
-    queries::{Query, QueryOverrides, QuerySet},
+    queries::{ParameterRows, Query, QueryOverrides, QuerySet},
     telemetry::streaming::QueryMetricEvent,
 };
 use anyhow::Result;
@@ -276,6 +276,19 @@ impl SpiceTest<NotStarted> {
             return Err(anyhow::anyhow!("Query set is empty"));
         }
 
+        if let Some(template) = self
+            .state
+            .query_set
+            .iter()
+            .find(|query| matches!(query.parameter_rows, ParameterRows::Unexpanded(_)))
+        {
+            return Err(anyhow::anyhow!(
+                "Scenario query '{}' uses `parameters_from`, which this test does not support. \
+                `testoperator run bench` supports it.",
+                template.name
+            ));
+        }
+
         if self.state.parallel_count == 0 {
             return Err(anyhow::anyhow!("Parallel count must be greater than 0"));
         }
@@ -297,11 +310,8 @@ impl SpiceTest<NotStarted> {
 
         let shutdown_token = tokio_util::sync::CancellationToken::new();
 
-        let row_count_validation_skip_queries: Vec<String> = self
-            .state
-            .query_set_type
-            .as_ref()
-            .map(|qs| {
+        let row_count_validation_skip_queries: Vec<String> =
+            self.state.query_set_type.as_ref().map_or_default(|qs| {
                 qs.get_row_count_validation_skip_queries(
                     self.state.query_overrides,
                     self.state.scale_factor,
@@ -309,8 +319,7 @@ impl SpiceTest<NotStarted> {
                 .into_iter()
                 .map(String::from)
                 .collect()
-            })
-            .unwrap_or_default();
+            });
 
         // ONE pacer shared by every worker: the target is a fleet-wide issue
         // rate, not a per-worker one.

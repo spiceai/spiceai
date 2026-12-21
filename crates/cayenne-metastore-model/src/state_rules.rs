@@ -50,6 +50,10 @@ pub(crate) struct State {
     refused: Option<Vec<(usize, usize, bool, usize)>>,
     ranges: Vec<[Option<(usize, usize)>; 2]>,
     files: Vec<File>,
+    /// Inline rows `(key, seq)`: rows a small write keeps in the metastore
+    /// record. A key delete hides them through its tombstone and leaves them in
+    /// place; a flush writes the visible ones into a new file.
+    inline: Vec<(usize, usize)>,
     tombstones: Vec<(usize, usize)>,
     expected: [bool; 2],
     floor: usize,
@@ -72,7 +76,9 @@ pub(crate) enum Action {
     Both,
     RetryRefused,
     UpsertKey(usize),
+    UpsertInline(usize),
     DeleteKey(usize),
+    Flush,
     Compact(usize),
     Promote,
     Clear,
@@ -91,6 +97,7 @@ impl Protocol {
     }
     fn clear_covered(&self, n: &mut State, cutoff: usize) {
         let files = &n.files;
+        let inline = &n.inline;
         n.tombstones.retain(|&(_, d)| {
             d > cutoff
                 || files.iter().any(|f| {
@@ -99,6 +106,9 @@ impl Protocol {
                     }
                     f.min_seq <= d && f.applied.is_none_or(|c| c < d)
                 })
+                // table.rs::inline_rows_floor: a tombstone may hide an inline
+                // row at or below its sequence.
+                || (!self.has("no-inline-floor") && inline.iter().any(|&(_, e)| e <= d))
         });
     }
     fn identity_actions(&self, s: &State, a: &mut Vec<Action>) {
@@ -156,7 +166,14 @@ impl Protocol {
             s.files
                 .iter()
                 .any(|f| f.key == key && !s.tombstones.iter().any(|&(k, d)| k == key && d >= f.seq))
+                || s.inline
+                    .iter()
+                    .any(|&(k, e)| k == key && !Self::hidden(s, k, e))
         })
+    }
+    /// Whether a tombstone hides the row of `key` at `seq`.
+    fn hidden(s: &State, key: usize, seq: usize) -> bool {
+        s.tombstones.iter().any(|&(k, d)| k == key && d >= seq)
     }
     fn rewrite(s: &State, n: &mut State, mask: usize, cold: bool) {
         for (i, file) in s.files.iter().enumerate() {
@@ -250,20 +267,28 @@ impl Model for Protocol {
             }
         } else if self.has("coverage") {
             if s.step < self.bound {
-                for k in 0..2 {
-                    if s.expected[k] {
+                for (k, expected) in s.expected.iter().enumerate() {
+                    if *expected {
                         a.push(Action::DeleteKey(k));
                     }
                     a.push(Action::UpsertKey(k));
-                }
-                for mask in 1..1 << s.files.len() {
-                    if s.files
-                        .iter()
-                        .enumerate()
-                        .any(|(i, f)| !f.cold && mask & (1 << i) != 0)
-                    {
-                        a.push(Action::Compact(mask));
+                    if self.has("inline") {
+                        a.push(Action::UpsertInline(k));
                     }
+                }
+                if !s.inline.is_empty() {
+                    a.push(Action::Flush);
+                }
+                // `rewrite` compacts warm files only, so a mask with a cold bit
+                // repeats the successor of the same mask without it.
+                let cold = s
+                    .files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.cold)
+                    .fold(0, |m, (i, _)| m | 1 << i);
+                for mask in (1..1 << s.files.len()).filter(|mask| mask & cold == 0) {
+                    a.push(Action::Compact(mask));
                 }
                 if s.files.iter().any(|f| f.cold) {
                     a.push(Action::Promote);
@@ -274,8 +299,8 @@ impl Model for Protocol {
             }
         } else if self.has("index") {
             if s.step < self.bound {
-                for k in 0..2 {
-                    a.push(Action::SetKey(k, !s.keys[k]));
+                for (k, key) in s.keys.iter().enumerate() {
+                    a.push(Action::SetKey(k, !key));
                 }
             }
             if s.index.is_none() {
@@ -344,10 +369,39 @@ impl Model for Protocol {
                 next.expected[k] = true;
                 next.step += 1;
             }
+            Action::UpsertInline(k) => {
+                next.high += 1;
+                next.tombstones.push((k, next.high));
+                next.high += 1;
+                next.inline.push((k, next.high));
+                next.expected[k] = true;
+                next.step += 1;
+            }
+            // A key delete only adds the tombstone: it leaves the inline rows it
+            // hides in place (on_conflict.rs, `key_vectors_hide_inline_rows`).
             Action::DeleteKey(k) => {
                 next.high += 1;
                 next.tombstones.push((k, next.high));
                 next.expected[k] = false;
+                next.step += 1;
+            }
+            // table.rs::capture_inline_flush: the visible inline rows become a
+            // file at a new sequence, and the inline rows are cleared.
+            Action::Flush => {
+                next.high += 1;
+                for (i, &(k, e)) in state.inline.iter().enumerate() {
+                    if !Self::hidden(state, k, e) {
+                        next.files.push(File {
+                            id: 2000 + state.step * 32 + i,
+                            key: k,
+                            seq: next.high,
+                            min_seq: next.high,
+                            applied: None,
+                            cold: false,
+                        });
+                    }
+                }
+                next.inline.clear();
                 next.step += 1;
             }
             Action::Compact(mask) => {
@@ -394,6 +448,100 @@ impl Model for Protocol {
             next.recovered = None;
         }
         (next != *state).then_some(next)
+    }
+    fn format_action(&self, action: &Action) -> String {
+        match action {
+            Action::Mutation => "a mutation adds a file and a tombstone".into(),
+            Action::Maintenance => "maintenance rewrites the files into one".into(),
+            Action::Metadata => "a metadata change bumps the schema".into(),
+            Action::Checkpoint => "write a checkpoint".into(),
+            Action::TableRecord(t, k, true) => format!("commit an upsert of t{t}.k{k}"),
+            Action::TableRecord(t, k, false) => format!("commit a delete of t{t}.k{k}"),
+            Action::Move => "move a key from table 0 to table 1 in one record".into(),
+            Action::Both => "write key 1 in both tables in one record".into(),
+            Action::RetryRefused => "retry the refused record".into(),
+            Action::UpsertKey(k) => format!("upsert key {k} (tombstone, then a new file)"),
+            Action::UpsertInline(k) => {
+                format!("upsert key {k} inline (tombstone, then an inline row)")
+            }
+            Action::DeleteKey(k) => format!("delete key {k} (tombstone)"),
+            Action::Flush => "flush the visible inline rows into a new file".into(),
+            Action::Compact(mask) => format!("compact warm files (selection {mask:b})"),
+            Action::Promote => "rewrite every cold file in the cold tier".into(),
+            Action::Clear => "clear tombstones every file has applied".into(),
+            Action::Collect => "collect key records below the floor".into(),
+            Action::SetKey(k, true) => format!("record key {k} present"),
+            Action::SetKey(k, false) => format!("record key {k} absent"),
+            Action::Index => "refresh the key index from the checkpoint".into(),
+            Action::Recover => "recover the key set from index plus records".into(),
+        }
+    }
+    fn format_step(&self, last_state: &State, action: Action) -> Option<String> {
+        let s = self.next_state(last_state, action)?;
+        let mut lines = vec![format!("step {}, high seq {}", s.step, s.high)];
+        if self.has("identity") {
+            lines.push(format!(
+                "physical state: files {:?}, tombstones {:?}, schema {}",
+                s.physical.files, s.physical.tombstones, s.physical.schema
+            ));
+            lines.push(format!(
+                "named states: {}",
+                s.named
+                    .iter()
+                    .map(|(n, _)| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+            lines.push(format!(
+                "checkpoints: {}",
+                s.checkpoints
+                    .iter()
+                    .map(|(n, _)| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        }
+        if !s.rows.is_empty() || s.table_high != [0, 0] {
+            lines.push(format!(
+                "table high seq: t0 {}, t1 {}",
+                s.table_high[0], s.table_high[1]
+            ));
+            for (t, k, seq, v) in &s.rows {
+                lines.push(format!("  row t{t}.k{k} = v{v} seq {seq}"));
+            }
+            for (t, k, d) in &s.deletes {
+                lines.push(format!("  delete t{t}.k{k} at or below seq {d}"));
+            }
+            lines.push(format!("source says: {:?}", s.oracle));
+        }
+        if !s.files.is_empty() || !s.tombstones.is_empty() {
+            for f in &s.files {
+                lines.push(format!(
+                    "  file #{} k{} seq {} min {} applied {:?}{}",
+                    f.id,
+                    f.key,
+                    f.seq,
+                    f.min_seq,
+                    f.applied,
+                    if f.cold { " cold" } else { " warm" }
+                ));
+            }
+            for (k, d) in &s.tombstones {
+                lines.push(format!("  tombstone k{k} at or below seq {d}"));
+            }
+            lines.push(format!("expected keys present: {:?}", s.expected));
+        }
+        if s.checkpoint.is_some() || !s.records.is_empty() {
+            lines.push(format!(
+                "keys {:?}; floor {}; key records {:?} (collected through {})",
+                s.keys, s.floor, s.records, s.collected
+            ));
+            lines.push(format!(
+                "checkpoint {:?}; index {:?}; recovered {:?}",
+                s.checkpoint, s.index, s.recovered
+            ));
+        }
+        Some(crate::explorer::summary(&lines))
     }
     fn properties(&self) -> Vec<Property<Self>> {
         if self.has("identity") {
@@ -495,6 +643,10 @@ impl Model for Protocol {
                                     && !s.tombstones.iter().any(|&(k, d)| k == key && d >= f.seq)
                             })
                             .count()
+                            + s.inline
+                                .iter()
+                                .filter(|&&(k, e)| k == key && !Self::hidden(s, k, e))
+                                .count()
                             <= 1
                     })
                 }),
@@ -530,5 +682,23 @@ impl Model for Protocol {
                 }),
             ]
         }
+    }
+}
+
+#[cfg(test)]
+mod explorer_tests {
+    use super::{Action, Protocol};
+    use stateright::Model;
+
+    /// Rows are `(table, key, sequence, value)`; the step text names each
+    /// field as the oracle does.
+    #[test]
+    fn table_row_shows_its_value_and_sequence() {
+        let model = Protocol::new("tables-design", 3);
+        let init = model.init_states().remove(0);
+        let text = model
+            .format_step(&init, Action::TableRecord(1, 0, true))
+            .expect("enabled step");
+        assert!(text.contains("  row t1.k0 = v1 seq 2\n"), "{text}");
     }
 }
