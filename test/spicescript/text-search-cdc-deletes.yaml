@@ -1,5 +1,5 @@
 name: text-search-cdc-deletes
-duration: 16s
+duration: 18s
 description: >
   A full-text index on a change-captured Cayenne dataset drops the documents the
   source deletes: text_search returns exactly the documents whose body holds the

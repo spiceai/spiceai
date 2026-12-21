@@ -45,8 +45,7 @@ pub fn get_primary_keys(tbl: &Arc<dyn TableProvider>) -> Result<Vec<String>, Arr
     tracing::trace!("Table constraints: {constraints:?}");
 
     let constraint_idx = constraints
-        .map(|c| c.iter())
-        .unwrap_or_default()
+        .map_or_default(|c| c.iter())
         .find_map(|c| match c {
             Constraint::PrimaryKey(columns) => Some(columns),
             Constraint::Unique(_) => None,
