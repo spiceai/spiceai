@@ -27,10 +27,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use runtime_cluster::placement::{ExecutorHost, Instruction, NoFit, Placed, adopt, replan};
+use runtime_cluster::placement::{
+    ExecutorHost, Instruction, NoFit, Placed, adopt, loaded_unlisted, replan,
+};
 use runtime_cluster::{ExecutorRegistry, ModelGroup, RankState, metrics};
 use runtime_proto::scheduler_control_message::Message;
-use runtime_proto::{GpuInventory, PlaceModel, SchedulerControlMessage};
+use runtime_proto::{GpuInventory, ListGpus, PlaceModel, SchedulerControlMessage};
 use spicepod::component::model::{Model, ModelSource};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -224,7 +226,7 @@ impl ModelPlacer {
         if needs.is_empty() && self.placed.is_empty() && self.unsent_take_offs.is_empty() {
             return;
         }
-        self.last_sequence = next_sequence(self.last_sequence, unix_millis());
+        self.last_sequence = next_sequence(self.last_sequence, &reported, unix_millis());
         let lost_links = lost_links(&self.placed, |model| self.registry.model_group(model));
         let plan = replan(
             &needs,
@@ -293,8 +295,48 @@ impl ModelPlacer {
                 );
             }
         }
+        self.ask_loaded_to_list_gpus(&mut placed).await;
         self.placed = placed;
         self.no_fit = plan.no_fit;
+    }
+
+    /// Asks the executors of each placement in `placed` that every rank loaded to list their
+    /// GPUs again, once each, and records the request: the free memory an executor reports
+    /// holds its share only once it lists its GPUs after the load, as a rank other than 0 of a
+    /// split gets its share from rank 0 after its own load ends. A placement with an executor
+    /// that could not be asked is asked again at the next change.
+    async fn ask_loaded_to_list_gpus(&self, placed: &mut BTreeMap<String, Placed>) {
+        let request = self.last_sequence;
+        let loaded = loaded_unlisted(placed, |model| self.registry.model_group(model));
+        let executors: BTreeSet<&String> =
+            loaded.iter().flat_map(|(_, executors)| executors).collect();
+        let mut not_asked = BTreeSet::new();
+        for executor in executors {
+            if let Err(e) = self
+                .registry
+                .send_command(executor, list_gpus_message(request))
+                .await
+            {
+                tracing::warn!(
+                    "Could not ask executor '{executor}' to list its GPUs after a model loaded on it: {e}"
+                );
+                not_asked.insert(executor.clone());
+            }
+        }
+        for (model, executors) in loaded {
+            if executors
+                .iter()
+                .any(|executor| not_asked.contains(executor))
+            {
+                continue;
+            }
+            if let Some(placement) = placed.get_mut(&model) {
+                tracing::debug!(
+                    "Asked the executors of model '{model}' to list their GPUs now that it loaded (request {request})."
+                );
+                placement.listed_after = request;
+            }
+        }
     }
 
     /// Each of `models` that loads GGUF weights on the executors, with the bytes its weights and
@@ -404,8 +446,17 @@ fn places(local: &str, peers: &[String]) -> bool {
 
 /// The sequence of the next placement: after the `last`, and at least the time, so a scheduler
 /// that starts again sends placements newer than those it sent before.
-fn next_sequence(last: u64, now_millis: u64) -> u64 {
-    last.saturating_add(1).max(now_millis)
+/// The sequence of a round of placements, which is also the request of each `ListGpus` sent in
+/// it: above the last one, above every request an executor listed its GPUs for, so a listing
+/// for it comes after the executor got it, though another scheduler placed the models before,
+/// and at least the time.
+fn next_sequence(last: u64, reported: &HashMap<String, GpuInventory>, now_millis: u64) -> u64 {
+    let listed_for = reported
+        .values()
+        .map(|inventory| inventory.listed_for)
+        .max()
+        .unwrap_or(0);
+    last.max(listed_for).saturating_add(1).max(now_millis)
 }
 
 fn unix_millis() -> u64 {
@@ -424,6 +475,12 @@ fn place_model_message(instruction: &Instruction, sequence: u64) -> SchedulerCon
             ranks: instruction.ranks.clone(),
             sequence,
         })),
+    }
+}
+
+fn list_gpus_message(request: u64) -> SchedulerControlMessage {
+    SchedulerControlMessage {
+        message: Some(Message::ListGpus(ListGpus { request })),
     }
 }
 
@@ -508,11 +565,13 @@ mod tests {
     use tokio::sync::RwLock;
 
     use runtime_cluster::{GroupRank, ModelGroup};
-    use runtime_proto::HeldModel;
+    use runtime_proto::{
+        GpuInventory, HeldModel, HeldModelState, HeldModels, SchedulerControlMessage,
+    };
 
     use super::{
-        ModelPlacer, describe_placement, lost_links, next_sequence, no_fit_message,
-        place_model_message, places, with_unsent_take_offs,
+        ModelPlacer, describe_placement, list_gpus_message, lost_links, next_sequence,
+        no_fit_message, place_model_message, places, with_unsent_take_offs,
     };
 
     const GIB: u64 = 1 << 30;
@@ -534,6 +593,7 @@ mod tests {
             bytes: shares.iter().map(|(_, gib)| gib * GIB).sum(),
             sequence: 1,
             on_cpu: false,
+            listed_after: 0,
         }
     }
 
@@ -648,6 +708,78 @@ mod tests {
         );
     }
 
+    fn registry() -> Arc<runtime_cluster::ExecutorRegistry> {
+        let state = Arc::new(runtime_cluster::ClusterStateStore::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "",
+        ));
+        Arc::new(runtime_cluster::ExecutorRegistry::new(
+            Arc::new(runtime_cluster::PartitionStore::accelerations(Arc::clone(
+                &state,
+            ))),
+            Arc::new(runtime_cluster::PartitionStore::catalog(state)),
+        ))
+    }
+
+    fn loaded(model: &str, rank: u32, ranks: &[&str]) -> HeldModel {
+        let mut held = HeldModel {
+            model: model.to_string(),
+            sequence: 1,
+            rank,
+            ranks: ranks.iter().map(ToString::to_string).collect(),
+            ..HeldModel::default()
+        };
+        held.set_state(HeldModelState::Ready);
+        held
+    }
+
+    #[tokio::test]
+    async fn each_executor_of_a_loaded_placement_is_asked_once_and_a_failed_ask_is_retried() {
+        let registry = registry();
+        let (to_a, mut at_a) = tokio::sync::mpsc::channel(8);
+        registry.register("a".to_string(), "", None, to_a).await;
+        let (to_b, at_b) = tokio::sync::mpsc::channel(8);
+        registry.register("b".to_string(), "", None, to_b).await;
+        // b's control stream closed
+        drop(at_b);
+        for (executor, models) in [
+            (
+                "a",
+                vec![loaded("glm", 0, &["a", "b"]), loaded("qwen", 0, &["a"])],
+            ),
+            ("b", vec![loaded("glm", 1, &["a", "b"])]),
+        ] {
+            assert!(registry.record_held_models(executor, "", HeldModels { version: 1, models },));
+        }
+        let rt = Arc::new(crate::Runtime::builder().build().await);
+        let mut placer = ModelPlacer::new(
+            rt,
+            Arc::clone(&registry),
+            Arc::new(RwLock::new(HashMap::new())),
+        );
+        placer.last_sequence = 9;
+        let mut placements = BTreeMap::from([
+            ("glm".to_string(), placed(&[("a", 50), ("b", 50)])),
+            ("qwen".to_string(), placed(&[("a", 4)])),
+        ]);
+
+        placer.ask_loaded_to_list_gpus(&mut placements).await;
+
+        let Ok(SchedulerControlMessage {
+            message: Some(Message::ListGpus(list)),
+        }) = at_a.try_recv()
+        else {
+            panic!("a ListGpus to a");
+        };
+        assert_eq!(list.request, 9);
+        assert!(at_a.try_recv().is_err(), "a is asked once for both models");
+        assert_eq!(placements["qwen"].listed_after, 9);
+        assert_eq!(
+            placements["glm"].listed_after, 0,
+            "b was not asked, so glm's share on b still counts as taken"
+        );
+    }
+
     #[tokio::test]
     async fn a_model_needs_its_weights_and_the_kv_cache_of_its_context() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -743,12 +875,28 @@ mod tests {
 
     #[test]
     fn a_sequence_grows_and_starts_from_the_time() {
-        assert_eq!(next_sequence(0, 1_000), 1_000);
-        assert_eq!(next_sequence(1_000, 1_000), 1_001);
+        let none = HashMap::new();
+        assert_eq!(next_sequence(0, &none, 1_000), 1_000);
+        assert_eq!(next_sequence(1_000, &none, 1_000), 1_001);
         assert_eq!(
-            next_sequence(5_000, 1_000),
+            next_sequence(5_000, &none, 1_000),
             5_001,
             "a clock that steps back does not reuse a sequence"
+        );
+        let listed = HashMap::from([
+            (
+                "a".to_string(),
+                GpuInventory {
+                    listed_for: 7_000,
+                    ..GpuInventory::default()
+                },
+            ),
+            ("b".to_string(), GpuInventory::default()),
+        ]);
+        assert_eq!(
+            next_sequence(5_000, &listed, 1_000),
+            7_001,
+            "a request another scheduler sent, with a clock ahead, is not reused"
         );
     }
 
@@ -770,5 +918,13 @@ mod tests {
         assert_eq!(place.rank, 1);
         assert_eq!(place.ranks, ["10.0.0.1", "10.0.0.2"]);
         assert_eq!(place.sequence, 42);
+    }
+
+    #[test]
+    fn a_list_request_goes_out_with_its_number() {
+        let Some(Message::ListGpus(list)) = list_gpus_message(42).message else {
+            panic!("a ListGpus message");
+        };
+        assert_eq!(list.request, 42);
     }
 }

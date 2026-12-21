@@ -22,6 +22,8 @@ use std::hash::BuildHasher;
 
 use runtime_proto::{Gpu, GpuInventory, HeldModel};
 
+use crate::executor_registry::ModelGroup;
+
 /// The memory, in bytes, an executor's GPUs offer a model's weights.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
@@ -127,6 +129,20 @@ pub struct Placed {
     pub bytes: u64,
     pub sequence: u64,
     pub on_cpu: bool,
+    /// The `ListGpus` request sent to the placement's executors once every rank loaded it, after
+    /// which the free memory each reports holds its share; 0 before it is sent.
+    pub listed_after: u64,
+}
+
+impl Placed {
+    /// Whether the GPUs an executor listed for `listed_for` (its `GpuInventory.listed_for`) hold
+    /// this placement's share on it: only a listing after every rank loaded the placement does.
+    /// A rank other than 0 of a split gets its share from rank 0 after its own load ends, and a
+    /// load that failed may load on a retry.
+    #[must_use]
+    pub fn held_in(&self, listed_for: u64) -> bool {
+        self.listed_after > 0 && listed_for >= self.listed_after
+    }
 }
 
 /// What one executor is told about one model: to hold it as `rank` of `ranks`, or, with no
@@ -218,9 +234,9 @@ pub struct Plan {
 /// model in `lost_links`, whose rank 0 lost the connection to another rank, is placed again.
 ///
 /// When any executor reports a GPU, models run on GPUs only. The rest are placed by [`place`]
-/// on what the executors offer: `budget` of each GPU's reported free memory, less the shares of
-/// placements sent to the executor that it has not applied yet. A model that fits nowhere is
-/// not placed, and is in [`Plan::no_fit`].
+/// on what the executors offer: `budget` of each GPU's reported free memory, less each share
+/// placed on the executor that its report does not hold yet ([`Placed::held_in`]). A model that
+/// fits nowhere is not placed, and is in [`Plan::no_fit`].
 ///
 /// When no executor reports a GPU, each model runs on the CPU of one executor: the one that
 /// holds the fewest models, ties going to the lowest executor id. Nothing is split, and no
@@ -298,10 +314,10 @@ pub fn replan<S: BuildHasher, T: BuildHasher>(
         let holds = serves && !restarted && !lost_link;
         if holds && before.on_cpu == on_cpu && need_of.get(model.as_str()) == Some(&before.bytes) {
             for share in &before.shares {
-                let applied = eligible
+                let listed_for = eligible
                     .get(share.executor.as_str())
-                    .map_or(0, |(inventory, _)| inventory.applied_sequence);
-                if before.sequence > applied
+                    .map_or(0, |(inventory, _)| inventory.listed_for);
+                if !before.held_in(listed_for)
                     && let Some(offer) = offered.get_mut(&share.executor)
                 {
                     *offer = offer.saturating_sub(share.bytes);
@@ -329,16 +345,14 @@ pub fn replan<S: BuildHasher, T: BuildHasher>(
                     Regroup::ModelChanged
                 };
                 plan.regrouped.insert(model.clone(), reason);
-                // A share applied shows in its executor's reported free memory as taken.
+                // A share that the executor's report holds shows in its free memory as taken.
                 let credit: BTreeMap<String, u64> = before
                     .shares
                     .iter()
                     .filter(|share| {
                         eligible
                             .get(share.executor.as_str())
-                            .is_some_and(|(inventory, _)| {
-                                inventory.applied_sequence >= before.sequence
-                            })
+                            .is_some_and(|(inventory, _)| before.held_in(inventory.listed_for))
                     })
                     .map(|share| (share.executor.clone(), share.bytes))
                     .collect();
@@ -396,6 +410,7 @@ pub fn replan<S: BuildHasher, T: BuildHasher>(
                         bytes,
                         sequence,
                         on_cpu,
+                        listed_after: 0,
                     },
                 );
             }
@@ -597,10 +612,39 @@ pub fn adopt<S: BuildHasher, T: BuildHasher, U: BuildHasher>(
                 bytes,
                 sequence,
                 on_cpu,
+                listed_after: 0,
             },
         );
     }
     adopted
+}
+
+/// The placements on GPUs whose executors to ask to list their GPUs again (`ListGpus`), each
+/// with those executors once each: every placement that each rank reports loaded at its sequence,
+/// by `group` (a model's ranks as the executors report them), and that no request was sent for
+/// yet. Until an executor answers, [`replan`] counts its share as taken.
+#[must_use]
+pub fn loaded_unlisted(
+    placed: &BTreeMap<String, Placed>,
+    group: impl Fn(&str) -> Option<ModelGroup>,
+) -> Vec<(String, Vec<String>)> {
+    placed
+        .iter()
+        .filter(|(_, placement)| !placement.on_cpu && placement.listed_after == 0)
+        .filter(|(model, placement)| {
+            group(model).is_some_and(|group| {
+                group.sequence == placement.sequence && group.not_ready().is_none()
+            })
+        })
+        .map(|(model, placement)| {
+            let executors: BTreeSet<String> = placement
+                .shares
+                .iter()
+                .map(|share| share.executor.clone())
+                .collect();
+            (model.clone(), executors.into_iter().collect())
+        })
+        .collect()
 }
 
 fn place_one(need: u64, left: &mut BTreeMap<String, u64>) -> Placement {
@@ -681,12 +725,13 @@ mod tests {
 
     use runtime_proto::GpuInventory;
 
-    use runtime_proto::HeldModel;
+    use runtime_proto::{HeldModel, HeldModelState};
 
     use super::{
-        ExecutorHost, Instruction, NoFit, Offer, Placed, Placement, Regroup, Share, adopt, offers,
-        place, replan,
+        ExecutorHost, Instruction, NoFit, Offer, Placed, Placement, Regroup, Share, adopt,
+        loaded_unlisted, offers, place, replan,
     };
+    use crate::executor_registry::group_of;
 
     const GIB: u64 = 1 << 30;
 
@@ -848,7 +893,7 @@ mod tests {
         );
     }
 
-    fn inventory(free_gib: &[u64], applied_sequence: u64) -> GpuInventory {
+    fn inventory(free_gib: &[u64], listed_for: u64) -> GpuInventory {
         GpuInventory {
             gpus: free_gib
                 .iter()
@@ -858,7 +903,7 @@ mod tests {
                     free_bytes: free * GIB,
                 })
                 .collect(),
-            applied_sequence,
+            listed_for,
         }
     }
 
@@ -871,14 +916,16 @@ mod tests {
         format!("{executor}-1")
     }
 
-    /// Executors that each report GPUs with `free_gib` and applied `applied`, and serve Flight
-    /// from their host as their first process.
+    /// Executors that each report GPUs with `free_gib`, listed for the `ListGpus` request given,
+    /// and serve Flight from their host as their first process.
     fn cluster(
         executors: &[(&str, &[u64], u64)],
     ) -> (HashMap<String, GpuInventory>, HashMap<String, ExecutorHost>) {
         let reported = executors
             .iter()
-            .map(|&(executor, free, applied)| (executor.to_string(), inventory(free, applied)))
+            .map(|&(executor, free, listed_for)| {
+                (executor.to_string(), inventory(free, listed_for))
+            })
             .collect();
         let hosts = executors
             .iter()
@@ -895,6 +942,8 @@ mod tests {
         (reported, hosts)
     }
 
+    /// A placement sent with `sequence` that every rank loaded, after which the scheduler asked
+    /// its executors to list their GPUs with the request `sequence`.
     fn held(shares: &[(&str, u64)], gib: u64, sequence: u64) -> Placed {
         let Placement::Placed(shares) = placed(shares) else {
             unreachable!("placed gives a placement");
@@ -911,6 +960,15 @@ mod tests {
             bytes: gib * GIB,
             sequence,
             on_cpu: false,
+            listed_after: sequence,
+        }
+    }
+
+    /// `placed` as just sent: no rank reported it loaded, so the scheduler has asked nothing.
+    fn sent(placed: Placed) -> Placed {
+        Placed {
+            listed_after: 0,
+            ..placed
         }
     }
 
@@ -989,7 +1047,10 @@ mod tests {
         );
         assert_eq!(
             plan.placed,
-            BTreeMap::from([("glm".to_string(), held(&[("a", 60), ("c", 60)], 120, 6))])
+            BTreeMap::from([(
+                "glm".to_string(),
+                sent(held(&[("a", 60), ("c", 60)], 120, 6))
+            )])
         );
         assert!(plan.no_fit.is_empty());
     }
@@ -1004,7 +1065,7 @@ mod tests {
 
     #[test]
     fn a_model_whose_rank_zero_lost_a_link_is_placed_again_on_the_executors_it_held() {
-        // a and b stay, and each holds its 60 of the placement it applied
+        // a and b stay, and each one's listing holds its 60 of the placement
         let (reported, hosts) = cluster(&[("a", &[10], 5), ("b", &[10], 5)]);
         let before = BTreeMap::from([("glm".to_string(), held(&[("a", 60), ("b", 60)], 120, 5))]);
         let lost = BTreeSet::from(["glm".to_string()]);
@@ -1031,7 +1092,10 @@ mod tests {
         );
         assert_eq!(
             plan.placed,
-            BTreeMap::from([("glm".to_string(), held(&[("a", 60), ("b", 60)], 120, 6))])
+            BTreeMap::from([(
+                "glm".to_string(),
+                sent(held(&[("a", 60), ("b", 60)], 120, 6))
+            )])
         );
         assert!(plan.no_fit.is_empty());
 
@@ -1051,7 +1115,7 @@ mod tests {
 
     #[test]
     fn a_model_whose_executor_restarts_is_placed_again_with_the_new_process() {
-        // b restarted: its new process holds nothing, offers its 70, and has applied nothing
+        // b restarted: its new process holds nothing, offers its 70, and has listed for nothing
         let (reported, mut hosts) = cluster(&[("a", &[10], 5), ("b", &[70], 0)]);
         restarted(&mut hosts, "b");
         let before = BTreeMap::from([("glm".to_string(), held(&[("a", 60), ("b", 60)], 120, 5))]);
@@ -1079,7 +1143,7 @@ mod tests {
             plan.placed["glm"],
             Placed {
                 processes: vec![process("a"), "b-2".to_string()],
-                ..held(&[("a", 60), ("b", 60)], 120, 6)
+                ..sent(held(&[("a", 60), ("b", 60)], 120, 6))
             }
         );
         assert!(plan.no_fit.is_empty());
@@ -1232,7 +1296,7 @@ mod tests {
         assert_eq!(plan.instructions, [told("a", "qwen", 0, &["a"])]);
         assert_eq!(
             plan.placed,
-            BTreeMap::from([("qwen".to_string(), held(&[("a", 60)], 60, 8))])
+            BTreeMap::from([("qwen".to_string(), sent(held(&[("a", 60)], 60, 8)))])
         );
     }
 
@@ -1258,46 +1322,207 @@ mod tests {
     }
 
     #[test]
-    fn a_share_sent_but_not_applied_yet_is_not_offered_again() {
-        // `glm` went to a with sequence 5; a still reports its memory from before it loaded
-        let before = BTreeMap::from([("glm".to_string(), held(&[("a", 40)], 40, 5))]);
-        let needs = [model("glm", 40), model("qwen", 35)];
-        let (pending, hosts) = cluster(&[("a", &[70], 4), ("b", &[20], 0)]);
+    fn a_model_placed_again_gets_back_only_the_shares_that_a_listing_holds() {
+        let needs = [model("glm", 120)];
+        let before = |listed_after| {
+            BTreeMap::from([(
+                "glm".to_string(),
+                Placed {
+                    listed_after,
+                    ..held(&[("a", 60), ("b", 60)], 120, 5)
+                },
+            )])
+        };
+        // b restarted before the scheduler asked a to list its GPUs after glm loaded, so a's 50
+        // free may not hold a's share
+        let (reported, mut hosts) = cluster(&[("a", &[50], 5), ("b", &[50], 0)]);
+        restarted(&mut hosts, "b");
         let plan = replan(
             &needs,
-            &before,
-            &pending,
+            &before(0),
+            &reported,
             &hosts,
             &BTreeSet::new(),
             NO_BUDGET,
             6,
         );
         assert_eq!(
-            plan.instructions,
-            [
-                told("a", "qwen", 0, &["a", "b"]),
-                told("b", "qwen", 1, &["a", "b"])
-            ],
+            plan.regrouped,
+            BTreeMap::from([("glm".to_string(), Regroup::ExecutorRestarted)])
+        );
+        assert_eq!(
+            plan.no_fit,
+            BTreeMap::from([(
+                "glm".to_string(),
+                NoFit {
+                    need: 120 * GIB,
+                    available: 100 * GIB,
+                },
+            )]),
+            "a's 60 is not added to the 50 it lists"
+        );
+
+        // a's answer to request 5 holds its 60, which glm gets back
+        let plan = replan(
+            &needs,
+            &before(5),
+            &reported,
+            &hosts,
+            &BTreeSet::new(),
+            NO_BUDGET,
+            6,
+        );
+        assert!(plan.no_fit.is_empty());
+        assert!(plan.placed.contains_key("glm"));
+    }
+
+    #[test]
+    fn a_share_is_offered_again_only_once_its_executor_lists_its_gpus_after_the_load() {
+        let needs = [model("glm", 40), model("qwen", 35)];
+        let split = [
+            told("a", "qwen", 0, &["a", "b"]),
+            told("b", "qwen", 1, &["a", "b"]),
+        ];
+        // `glm` went to a with sequence 5 and is not loaded yet, so the scheduler has asked
+        // nothing about it. a still reports its memory from before, though it listed its GPUs
+        // for a later request about another model.
+        let loading = BTreeMap::from([(
+            "glm".to_string(),
+            Placed {
+                listed_after: 0,
+                ..held(&[("a", 40)], 40, 5)
+            },
+        )]);
+        let (before_load, hosts) = cluster(&[("a", &[70], 9), ("b", &[20], 0)]);
+        let plan = replan(
+            &needs,
+            &loading,
+            &before_load,
+            &hosts,
+            &BTreeSet::new(),
+            NO_BUDGET,
+            10,
+        );
+        assert_eq!(
+            plan.instructions, split,
             "a offers 30, not 70, so qwen is split"
         );
 
-        // once a applied it, its free memory holds glm already
-        let (applied, hosts) = cluster(&[("a", &[30], 5), ("b", &[20], 0)]);
+        // glm loaded, and the scheduler asked with request 5; a's last listing came before it
+        let loaded = BTreeMap::from([("glm".to_string(), held(&[("a", 40)], 40, 5))]);
+        let (stale, hosts) = cluster(&[("a", &[70], 4), ("b", &[20], 0)]);
         let plan = replan(
             &needs,
-            &before,
-            &applied,
+            &loaded,
+            &stale,
+            &hosts,
+            &BTreeSet::new(),
+            NO_BUDGET,
+            10,
+        );
+        assert_eq!(
+            plan.instructions, split,
+            "a listing from before the request does not hold glm"
+        );
+
+        // a's answer to request 5 holds glm already
+        let (listed, hosts) = cluster(&[("a", &[30], 5), ("b", &[20], 0)]);
+        let plan = replan(
+            &needs,
+            &loaded,
+            &listed,
+            &hosts,
+            &BTreeSet::new(),
+            NO_BUDGET,
+            10,
+        );
+        assert_eq!(plan.instructions, split, "a offers 30, not 30 less 40");
+    }
+
+    #[test]
+    fn a_later_ranks_share_is_taken_until_its_executor_lists_its_gpus_after_the_load() {
+        // glm is split across a and b, and every rank loaded it. b ended its own load, and
+        // listed its GPUs, before rank 0 sent it its 50, so that listing shows 70 free.
+        let placed = BTreeMap::from([("glm".to_string(), held(&[("a", 50), ("b", 50)], 100, 5))]);
+        let needs = [model("glm", 100), model("qwen", 60)];
+        let short = BTreeMap::from([(
+            "qwen".to_string(),
+            NoFit {
+                need: 60 * GIB,
+                available: 40 * GIB,
+            },
+        )]);
+        let (reported, hosts) = cluster(&[("a", &[20], 5), ("b", &[70], 4)]);
+        let plan = replan(
+            &needs,
+            &placed,
+            &reported,
             &hosts,
             &BTreeSet::new(),
             NO_BUDGET,
             6,
         );
+        assert_eq!(plan.no_fit, short, "b offers 20, not the 70 it listed");
+        assert_eq!(plan.instructions, []);
+
+        // b's answer to request 5 holds its share
+        let (reported, hosts) = cluster(&[("a", &[20], 5), ("b", &[20], 5)]);
+        let plan = replan(
+            &needs,
+            &placed,
+            &reported,
+            &hosts,
+            &BTreeSet::new(),
+            NO_BUDGET,
+            6,
+        );
+        assert_eq!(plan.no_fit, short);
+    }
+
+    #[test]
+    fn the_executors_of_a_placement_each_rank_loaded_are_asked_once_to_list_their_gpus() {
+        let ready = |model: &str, rank: u32, ranks: &[&str], sequence: u64| {
+            let mut report = holding(model, rank, ranks, sequence);
+            report.set_state(HeldModelState::Ready);
+            report
+        };
+        let placed = BTreeMap::from([
+            // each rank loaded it
+            (
+                "glm".to_string(),
+                sent(held(&[("a", 50), ("b", 50)], 100, 5)),
+            ),
+            // rank 0 loaded it, and rank 1 still loads
+            ("half".to_string(), sent(held(&[("a", 5), ("c", 5)], 10, 5))),
+            // loaded, and the executors were asked already
+            ("asked".to_string(), held(&[("a", 4)], 4, 3)),
+            // on a CPU, where no memory is counted
+            ("cpu".to_string(), sent(on_cpu("d", 1, 5))),
+            // loaded at the placement before this one
+            ("moved".to_string(), sent(held(&[("b", 4)], 4, 6))),
+        ]);
+        let reports = HashMap::from([
+            (
+                "a".to_string(),
+                vec![
+                    ready("glm", 0, &["a", "b"], 5),
+                    ready("half", 0, &["a", "c"], 5),
+                    ready("asked", 0, &["a"], 3),
+                ],
+            ),
+            (
+                "b".to_string(),
+                vec![
+                    ready("glm", 1, &["a", "b"], 5),
+                    ready("moved", 0, &["b"], 4),
+                ],
+            ),
+            ("c".to_string(), vec![holding("half", 1, &["a", "c"], 5)]),
+            ("d".to_string(), vec![ready("cpu", 0, &["d"], 5)]),
+        ]);
         assert_eq!(
-            plan.instructions,
-            [
-                told("a", "qwen", 0, &["a", "b"]),
-                told("b", "qwen", 1, &["a", "b"])
-            ]
+            loaded_unlisted(&placed, |model| group_of(model, &reports)),
+            vec![("glm".to_string(), vec!["a".to_string(), "b".to_string()])]
         );
     }
 
@@ -1355,7 +1580,7 @@ mod tests {
             "never split, and no memory is checked"
         );
         assert!(plan.no_fit.is_empty());
-        assert_eq!(plan.placed["qwen"], on_cpu("a", 900, 2));
+        assert_eq!(plan.placed["qwen"], sent(on_cpu("a", 900, 2)));
         assert_eq!(plan.placed["kept"], on_cpu("c", 4, 1));
     }
 
@@ -1376,7 +1601,7 @@ mod tests {
             plan.instructions,
             [told("a", "qwen", 0, &[]), told("g", "qwen", 0, &["g"])]
         );
-        assert_eq!(plan.placed["qwen"], held(&[("g", 4)], 4, 2));
+        assert_eq!(plan.placed["qwen"], sent(held(&[("g", 4)], 4, 2)));
         assert_eq!(
             plan.regrouped,
             BTreeMap::from([("qwen".to_string(), Regroup::DevicesChanged)])
@@ -1453,6 +1678,7 @@ mod tests {
             bytes: 121 * GIB,
             sequence: 5,
             on_cpu: false,
+            listed_after: 0,
         };
         assert_eq!(adopted["glm"], glm);
         assert_eq!(adopted["old"].bytes, 0, "no longer in the app");

@@ -1898,6 +1898,12 @@ pub async fn initialize_cluster_executor(
             let rt = Arc::clone(&place_model_rt);
             Box::pin(async move { rt.place_model(placement).await })
         });
+    let list_gpus_rt = Arc::clone(&rt);
+    let list_gpus_handler: runtime_cluster::control_stream_client::ListGpusHandler =
+        Arc::new(move |request| {
+            list_gpus_rt.list_gpus(request);
+            Box::pin(std::future::ready(()))
+        });
 
     // Thread to handle:
     //  - periodic refresh of scheduler membership
@@ -1920,6 +1926,7 @@ pub async fn initialize_cluster_executor(
                 partition_update: partition_update_handler,
                 refresh_dataset: refresh_dataset_handler,
                 place_model: Some(place_model_handler),
+                list_gpus: Some(list_gpus_handler),
             },
             outbound_broadcaster,
         );
@@ -2106,12 +2113,7 @@ pub async fn initialize_cluster_executor(
             broadcaster
                 .announce_flight_endpoint(flight_url.clone())
                 .await;
-            let applied = rt
-                .model_placements()
-                .map_or(0, model_placement::ModelPlacements::applied_sequence);
-            broadcaster
-                .announce_gpu_inventory(local_gpu_inventory(applied).await)
-                .await;
+            rt.report_gpus().await;
         }
         rt.set_partition_assignments(initial_partitions).await;
 
@@ -2783,14 +2785,14 @@ async fn executor_bind_app(
     Ok(())
 }
 
-/// This executor's GPUs, for the schedulers to place models on, with `applied_sequence`: the
-/// sequence up to which it has applied every placement. No GPUs in a build without local
+/// This executor's GPUs, for the schedulers to place models on, with `listed_for`: the highest
+/// `ListGpus` request it got before this listing. No GPUs in a build without local
 /// models. Listing them starts the inference engine's backend, which can block.
 #[cfg_attr(
     not(feature = "models"),
     expect(clippy::unused_async, reason = "the same signature as with models")
 )]
-pub(crate) async fn local_gpu_inventory(applied_sequence: u64) -> runtime_proto::GpuInventory {
+pub(crate) async fn local_gpu_inventory(listed_for: u64) -> runtime_proto::GpuInventory {
     #[cfg(feature = "models")]
     let gpus = tokio::task::spawn_blocking(llms::chat::engine::gpus)
         .await
@@ -2809,10 +2811,7 @@ pub(crate) async fn local_gpu_inventory(applied_sequence: u64) -> runtime_proto:
         .collect();
     #[cfg(not(feature = "models"))]
     let gpus = Vec::new();
-    runtime_proto::GpuInventory {
-        gpus,
-        applied_sequence,
-    }
+    runtime_proto::GpuInventory { gpus, listed_for }
 }
 
 /// Replays DDL SQL statements on the executor's local `DataFusion` context.

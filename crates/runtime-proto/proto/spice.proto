@@ -226,7 +226,17 @@ message SchedulerControlMessage {
         CancelTasksCommand cancel_tasks = 4;
         RefreshDatasetCommand refresh_dataset = 5;
         PlaceModel place_model = 6;
+        ListGpus list_gpus = 7;
     }
+}
+
+// The scheduler asks this executor to list its GPUs again, once every rank of a placement on it
+// loaded: only then does the free memory it reports hold the placement's share. A rank other
+// than 0 of a split gets its share from rank 0 after its own load ends.
+message ListGpus {
+    // Grows with each request. The `GpuInventory` listed after this executor got it carries it
+    // in `listed_for`.
+    uint64 request = 1;
 }
 
 // The scheduler places a model that runs on GPUs on this executor: alone, as rank 0 of 1, or as
@@ -322,13 +332,13 @@ message FlightEndpoint {
 }
 
 // The executor's GPUs, sent on every control stream once the executor has listed them, and again
-// after it applies a placement. The scheduler places models that run on GPUs by them. An executor
-// without a GPU sends none.
+// after it loads or unloads a placement, and when a scheduler asks (`ListGpus`). The scheduler
+// places models that run on GPUs by them. An executor without a GPU sends none.
 message GpuInventory {
     repeated Gpu gpus = 1;
-    // The highest `PlaceModel.sequence` up to which this executor has applied every placement it
-    // received, so the free memory of `gpus` already holds their models. 0 before the first.
-    uint64 applied_sequence = 2;
+    // The highest `ListGpus.request` this executor got before it listed `gpus`, so their free
+    // memory holds the placements that request was sent for. 0 before the first.
+    uint64 listed_for = 2;
 }
 
 // One GPU of an executor, as the inference engine reports it.

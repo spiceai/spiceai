@@ -469,8 +469,8 @@ impl ExecutorTableStatistics {
 /// What [`ExecutorRegistry::record_gpus`] did with an executor's report of its GPUs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuReport {
-    /// The first report since the executor registered, or GPUs or an applied placement other
-    /// than those reported last.
+    /// The first report since the executor registered, or GPUs or a `ListGpus` request answered
+    /// other than those reported last.
     Changed,
     /// The report sent last, sent again on a new control stream.
     Unchanged,
@@ -554,8 +554,8 @@ pub struct ExecutorRegistry {
     coverage: Arc<parking_lot::RwLock<HashMap<String, TableCoverage>>>,
 
     /// Map of `executor_id` -> the GPUs its current process reported, with the
-    /// sequence up to which it applied every placement. Models that run on GPUs
-    /// are placed by them.
+    /// last `ListGpus` request it listed them for. Models that run on GPUs are
+    /// placed by them.
     gpus: Arc<parking_lot::RwLock<HashMap<String, GpuInventory>>>,
 
     /// Map of `executor_id` -> the models the scheduler placed on its current
@@ -709,8 +709,8 @@ impl ExecutorRegistry {
         GpuReport::Changed
     }
 
-    /// The GPUs of each executor that reported them, with the sequence up to
-    /// which it applied every placement, by executor id.
+    /// The GPUs of each executor that reported them, with the last `ListGpus`
+    /// request it listed them for, by executor id.
     #[must_use]
     pub fn gpus_snapshot(&self) -> HashMap<String, GpuInventory> {
         self.gpus.read().clone()
@@ -2390,7 +2390,7 @@ mod tests {
                 total_bytes: 80 << 30,
                 free_bytes: 79 << 30,
             }],
-            applied_sequence: 0,
+            listed_for: 0,
         };
         let registry = make_registry().await;
         let (tx1, _rx1) = mpsc::channel(1);
@@ -2424,16 +2424,16 @@ mod tests {
             registry.gpus_snapshot(),
             HashMap::from([("exec-a".to_string(), gpu("H100 1"))])
         );
-        let applied = GpuInventory {
-            applied_sequence: 7,
+        let listed = GpuInventory {
+            listed_for: 7,
             ..gpu("H100 1")
         };
         assert_eq!(
-            registry.record_gpus("exec-a", "run-2", applied.clone()),
+            registry.record_gpus("exec-a", "run-2", listed.clone()),
             GpuReport::Changed,
-            "a newer applied placement is news, though the GPUs are the same"
+            "an answer to a newer request is news, though the GPUs are the same"
         );
-        assert_eq!(registry.gpus_snapshot()["exec-a"], applied);
+        assert_eq!(registry.gpus_snapshot()["exec-a"], listed);
 
         assert!(registry.unregister("exec-a", restart.connection).await);
         assert!(registry.gpus_snapshot().is_empty());
@@ -2661,7 +2661,7 @@ mod tests {
             "exec-a",
             "run-1",
             GpuInventory {
-                applied_sequence: 5,
+                listed_for: 5,
                 ..GpuInventory::default()
             },
         );

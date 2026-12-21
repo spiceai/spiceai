@@ -78,6 +78,11 @@ pub type RefreshDatasetHandler =
 pub type PlaceModelHandler =
     Arc<dyn Fn(PlaceModel) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+/// Callback type for when the scheduler asks this executor to list its GPUs again, with the
+/// request's number.
+pub type ListGpusHandler =
+    Arc<dyn Fn(u64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 /// What an executor does with the scheduler's commands. A process without one of them (a
 /// scheduler, or a test) ignores that command.
 #[derive(Clone, Default)]
@@ -85,6 +90,7 @@ pub struct SchedulerCommandHandlers {
     pub partition_update: Option<PartitionUpdateHandler>,
     pub refresh_dataset: Option<RefreshDatasetHandler>,
     pub place_model: Option<PlaceModelHandler>,
+    pub list_gpus: Option<ListGpusHandler>,
 }
 
 /// Handle for a single control stream connection to a scheduler.
@@ -577,6 +583,15 @@ async fn handle_scheduler_message(
                     "Scheduler {scheduler_address} placed model '{}' on this process, which loads no model for a scheduler",
                     placement.model
                 );
+            }
+        }
+        SchedulerMessage::ListGpus(list) => {
+            tracing::debug!(
+                request = list.request,
+                "Received ListGpus from scheduler {scheduler_address}"
+            );
+            if let Some(handler) = handlers.list_gpus.as_ref() {
+                handler(list.request).await;
             }
         }
     }

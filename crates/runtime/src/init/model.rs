@@ -620,7 +620,6 @@ impl Runtime {
                 return;
             }
         };
-        let sequence = placement.sequence;
         let (rank, world) = (placement.rank, placement.world_size());
         let was_alone = placements
             .get(&name)
@@ -629,20 +628,14 @@ impl Runtime {
             Taken::Stale => return,
             // A split that lost a rank loads again, on the same executors too.
             Taken::Unchanged if !placements.is_lost(&name) => {
-                placements.applying(sequence);
                 self.report_held_models().await;
-                self.applied_after_load(name, sequence);
                 return;
             }
-            Taken::Unchanged | Taken::Changed => {
-                placements.reload(&name);
-                placements.applying(sequence);
-            }
+            Taken::Unchanged | Taken::Changed => placements.reload(&name),
         }
         self.report_held_models().await;
         // A model alone on this executor, before and now, loads the same way: nothing to reload.
         if was_alone && world == 1 {
-            self.applied_after_load(name, sequence);
             return;
         }
         let model = self
@@ -653,7 +646,6 @@ impl Runtime {
             .and_then(|app| app.models.iter().find(|m| m.name == name).cloned());
         let Some(model) = model else {
             tracing::debug!("Placed model '{name}' before the app that names it loaded.");
-            self.applied_placement(sequence).await;
             return;
         };
         if world == 0 {
@@ -669,36 +661,42 @@ impl Runtime {
         let rt = Arc::clone(self);
         tokio::spawn(async move {
             rt.update_model(&model).await;
-            rt.applied_placement(sequence).await;
+            rt.report_gpus().await;
         });
     }
 
-    /// Records the placement sent with `sequence` as applied once the load of `name` in
-    /// progress, if any, ends: until then its GPUs do not show the memory the model takes.
-    fn applied_after_load(self: &Arc<Self>, name: String, sequence: u64) {
-        let rt = Arc::clone(self);
-        tokio::spawn(async move {
-            while rt.model_loads.is_running(&name) {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            rt.applied_placement(sequence).await;
-        });
-    }
-
-    /// Records that this executor applied a placement sent with `sequence`, and reports its GPUs
-    /// again, so the schedulers place by the memory its models now take.
-    async fn applied_placement(&self, sequence: u64) {
+    /// Lists this executor's GPUs again for a scheduler's `ListGpus` `request`, which it sends
+    /// once every rank of a placement here loaded, and reports them to every scheduler.
+    pub(crate) fn list_gpus(self: &Arc<Self>, request: u64) {
         let Some(placements) = self.model_placements() else {
             return;
         };
-        placements.applied(sequence);
-        if let Some(broadcaster) = self.executor_outbound_broadcaster() {
-            broadcaster
-                .announce_gpu_inventory(
-                    crate::cluster::local_gpu_inventory(placements.applied_sequence()).await,
-                )
-                .await;
-        }
+        placements.list_requested(request);
+        // Listing the GPUs starts the inference engine's backend, which can block: the control
+        // stream that brought the request keeps serving.
+        let rt = Arc::clone(self);
+        tokio::spawn(async move { rt.report_gpus().await });
+    }
+
+    /// Reports this executor's GPUs to every scheduler, listed now, so the schedulers place by
+    /// the memory its models take: once it starts, after a placement loads or unloads, and for a
+    /// `ListGpus`.
+    pub(crate) async fn report_gpus(&self) {
+        let Some(broadcaster) = self.executor_outbound_broadcaster() else {
+            return;
+        };
+        let placements = self.model_placements();
+        let _listing = match placements.as_ref() {
+            Some(placements) => Some(placements.listing().await),
+            None => None,
+        };
+        // Read first: the GPUs listed after it hold what each request up to it was sent for.
+        let listed_for = placements
+            .as_ref()
+            .map_or(0, |placements| placements.listed_for());
+        broadcaster
+            .announce_gpu_inventory(crate::cluster::local_gpu_inventory(listed_for).await)
+            .await;
     }
 
     async fn update_model(self: &Arc<Self>, m: &SpicepodModel) {
@@ -884,6 +882,7 @@ impl LoadTasks {
     }
 
     /// Whether a load of `name` is running.
+    #[cfg(test)]
     pub(crate) fn is_running(&self, name: &str) -> bool {
         self.tasks
             .lock()

@@ -121,13 +121,17 @@ pub struct SchedulerLink {
     pub client: ClusterServiceClient<Channel>,
 }
 
-/// The placements this executor took, by model name, those it has yet to apply, the models it
-/// serves as rank 0 to the schedulers that forward their requests, and the link to the scheduler
-/// it sends the requests for the other models through.
+/// The placements this executor took, by model name, the models it serves as rank 0 to the
+/// schedulers that forward their requests, the link to the scheduler it sends the requests for
+/// the other models through, and the last request to list its GPUs.
 #[derive(Debug, Default)]
 pub struct ModelPlacements {
     taken: parking_lot::RwLock<HashMap<String, ModelPlacement>>,
-    applying: parking_lot::Mutex<Applying>,
+    /// The highest `ListGpus` request a scheduler sent.
+    list_request: AtomicU64,
+    /// Held while this executor lists its GPUs and reports them, so the reports go out, and the
+    /// last one stays cached for a new control stream, in the order of the requests they hold.
+    listing: tokio::sync::Mutex<()>,
     served: ServedModels,
     scheduler: parking_lot::RwLock<Option<SchedulerLink>>,
     /// By model: the load of it as rank 0 of a split in force, and whether that load lost a rank.
@@ -156,14 +160,6 @@ impl std::fmt::Debug for ServedModels {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_set().entries(self.0.read().keys()).finish()
     }
-}
-
-/// The sequences of the placements in progress, each with how many there are (one round sends
-/// all its placements with one sequence), and the highest sequence received.
-#[derive(Debug, Default)]
-struct Applying {
-    in_progress: BTreeMap<u64, usize>,
-    received: u64,
 }
 
 impl ModelPlacements {
@@ -364,36 +360,22 @@ impl ModelPlacements {
         Some(chat.token_limits().await)
     }
 
-    /// Records that a placement sent with `sequence` is being applied. Each call is ended by
-    /// one call to [`Self::applied`].
-    pub fn applying(&self, sequence: u64) {
-        let mut applying = self.applying.lock();
-        *applying.in_progress.entry(sequence).or_default() += 1;
-        applying.received = applying.received.max(sequence);
+    /// Records a scheduler's request to list this executor's GPUs again (`ListGpus`).
+    pub fn list_requested(&self, request: u64) {
+        self.list_request.fetch_max(request, Ordering::AcqRel);
     }
 
-    /// Records that a placement sent with `sequence` is applied: its model loaded, or was taken
-    /// off, or needed neither.
-    pub fn applied(&self, sequence: u64) {
-        let mut applying = self.applying.lock();
-        if let Some(count) = applying.in_progress.get_mut(&sequence) {
-            *count -= 1;
-            if *count == 0 {
-                applying.in_progress.remove(&sequence);
-            }
-        }
-    }
-
-    /// The highest sequence up to which every placement this executor received is applied: 0
-    /// before the first. The schedulers count the memory of a placement sent with a higher
-    /// sequence as taken, though this executor's GPUs may not show it yet.
+    /// The highest `ListGpus` request received: GPUs listed after this call hold what each
+    /// request up to it was sent for. Read before the GPUs are listed. 0 before the first.
     #[must_use]
-    pub fn applied_sequence(&self) -> u64 {
-        let applying = self.applying.lock();
-        applying
-            .in_progress
-            .first_key_value()
-            .map_or(applying.received, |(oldest, _)| oldest.saturating_sub(1))
+    pub fn listed_for(&self) -> u64 {
+        self.list_request.load(Ordering::Acquire)
+    }
+
+    /// Waits for a listing of this executor's GPUs in progress to be reported, and holds the
+    /// next one until the guard drops.
+    pub async fn listing(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.listing.lock().await
     }
 }
 
@@ -662,23 +644,18 @@ mod tests {
     }
 
     #[test]
-    fn a_sequence_is_applied_once_every_placement_up_to_it_is() {
+    fn gpus_are_listed_for_the_highest_request_received() {
         let placements = ModelPlacements::default();
-        assert_eq!(placements.applied_sequence(), 0);
-        // Two models placed in one round, and a third in the next.
-        placements.applying(5);
-        placements.applying(5);
-        placements.applying(9);
-        placements.applied(9);
+        assert_eq!(placements.listed_for(), 0);
+        placements.list_requested(9);
+        placements.list_requested(5);
         assert_eq!(
-            placements.applied_sequence(),
-            4,
-            "a load that ends first does not count one still in progress as applied"
+            placements.listed_for(),
+            9,
+            "an older request that arrives late, on another scheduler's stream, lowers nothing"
         );
-        placements.applied(5);
-        assert_eq!(placements.applied_sequence(), 4);
-        placements.applied(5);
-        assert_eq!(placements.applied_sequence(), 9);
+        placements.list_requested(12);
+        assert_eq!(placements.listed_for(), 12);
     }
 
     #[test]
