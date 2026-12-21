@@ -388,6 +388,16 @@ async fn merges_only_the_keys_that_hold_two_files_in_order(
         ),
         "the pass merged the gaining keys' files and left the other keys' files where they were: before {before:?}, after {after:?}"
     );
+    if merge_groups > 0 {
+        assert_eq!(
+            table
+                .provider
+                .test_last_merge_group_count
+                .load(Ordering::Acquire),
+            1,
+            "asked for {merge_groups} merge groups, the pass merged as one group, so no key's files were split between groups"
+        );
+    }
     for name in merged {
         let values = table.values_in_file_order(name).await;
         assert!(
@@ -466,11 +476,11 @@ async fn a_clustered_keyed_table_merges_only_the_keys_that_hold_two_files_and_ke
     .await;
 }
 
-/// A sorted keyed table's merge needs no sort, so it may split its pass into
-/// merge groups; each key's files still merge into one file in order, never one
-/// file per group.
+/// A partitioned table's pass is not split into merge groups, even where its
+/// merge needs no sort: groups cut in pick order could split a key's files, and
+/// the key would keep a file from each group.
 #[tokio::test]
-async fn a_sorted_keyed_table_asked_for_merge_groups_still_merges_each_key_into_one_file() {
+async fn a_sorted_keyed_table_asked_for_merge_groups_merges_as_one_group() {
     merges_only_the_keys_that_hold_two_files_in_order(
         "sorted_keyed_subset_grouped",
         Layout::SortedByV,

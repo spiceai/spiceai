@@ -3934,6 +3934,10 @@ pub struct CayenneTableProvider {
     /// as one group instead of failing.
     #[cfg(test)]
     test_fail_merge_group_planning: Arc<AtomicBool>,
+    /// Test-only: how many merge groups the last subset rewrite that reached its
+    /// encode wrote.
+    #[cfg(test)]
+    test_last_merge_group_count: Arc<AtomicUsize>,
     /// Test-only: while set, a write records no statistics for its files, as when
     /// their footer statistics cannot be computed, so the catalog records 0 rows
     /// for them.
@@ -17830,6 +17834,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_fail_merge_group_planning: Arc::default(),
             #[cfg(test)]
+            test_last_merge_group_count: Arc::default(),
+            #[cfg(test)]
             test_skip_file_statistics: Arc::default(),
             #[cfg(test)]
             test_subset_rewrite_closed: Arc::default(),
@@ -21002,6 +21008,8 @@ impl CayenneTableProvider {
             test_drop_last_merge_group: Arc::clone(&self.test_drop_last_merge_group),
             #[cfg(test)]
             test_fail_merge_group_planning: Arc::clone(&self.test_fail_merge_group_planning),
+            #[cfg(test)]
+            test_last_merge_group_count: Arc::clone(&self.test_last_merge_group_count),
             #[cfg(test)]
             test_skip_file_statistics: Arc::clone(&self.test_skip_file_statistics),
             #[cfg(test)]
@@ -31771,7 +31779,11 @@ impl CayenneTableProvider {
         // Only a pass whose catalog records its picked files' rows is split: the row
         // check below then shows the groups' merges together passed each of their
         // rows to a writer once, so no group was dropped or read a file twice.
-        let ranges = if one_writer && picked_row_count.is_some() {
+        // A partitioned table's pass is never split: groups cut in pick order would
+        // give a key whose files fall in two groups a file from each, so the key
+        // would keep as many files as it had, and its write already encodes keys
+        // side by side.
+        let ranges = if one_writer && picked_row_count.is_some() && self.partition_key.is_none() {
             let sizes: Vec<u64> = picked_files
                 .files
                 .iter()
@@ -31887,6 +31899,9 @@ impl CayenneTableProvider {
                 return Err(e);
             }
         };
+        #[cfg(test)]
+        self.test_last_merge_group_count
+            .store(to_write.len(), Ordering::Release);
         #[cfg(test)]
         if to_write.len() > 1 && self.test_drop_last_merge_group.load(Ordering::Acquire) {
             to_write.pop();
