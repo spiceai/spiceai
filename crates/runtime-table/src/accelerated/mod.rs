@@ -265,6 +265,12 @@ pub enum Error {
     ))]
     FailedToWriteData { source: DataFusionError },
 
+    #[snafu(display("{}", status::read_replica_refresh_message(dataset, recorded_address)))]
+    RefreshOnReadReplica {
+        dataset: String,
+        recorded_address: Arc<str>,
+    },
+
     #[snafu(display(
         "The accelerated table does not support delete operations. Use a different acceleration engine which supports delete operations. For details, visit: https://spiceai.org/docs/components/data-accelerators"
     ))]
@@ -443,6 +449,7 @@ pub struct AcceleratedTable {
     /// For a table built as a replica of a dataset its writer refreshes on
     /// request: the instance that writes the acceleration, by instance ID.
     replica_writer: Option<tokio::sync::watch::Receiver<Option<Arc<str>>>>,
+    read_replica_of: Option<Arc<str>>,
     initial_snapshot: parking_lot::Mutex<Option<refresh::InitialSnapshot>>,
     changes_drain: std::sync::OnceLock<runtime_acceleration::change_sink::Publication>,
     zero_results_action: ZeroResultsAction,
@@ -580,6 +587,8 @@ pub enum SharedAcceleration {
         /// back to this instance before the change of role is seen.
         reload: Arc<dyn Fn() + Send + Sync>,
     },
+    /// Serve a replicated location without a source or writer on this location.
+    ReadReplica { recorded_address: Arc<str> },
     /// Another instance writes it: this one serves what that instance
     /// committed, starts no refresh, and is ready once `initial_load` holds the
     /// writer's record.
@@ -1061,7 +1070,10 @@ impl Builder {
     }
 
     fn is_replica(&self) -> bool {
-        matches!(self.shared, Some(SharedAcceleration::Replica { .. }))
+        matches!(
+            self.shared,
+            Some(SharedAcceleration::Replica { .. } | SharedAcceleration::ReadReplica { .. })
+        )
     }
 
     pub fn acceleration_layout(
@@ -1870,7 +1882,7 @@ impl Builder {
                     self.dataset_name.clone(),
                 )));
             }
-            None => {}
+            Some(SharedAcceleration::ReadReplica { .. }) | None => {}
         }
 
         // In caching mode, `on_zero_results` is effectively a no-op: the
@@ -2047,17 +2059,27 @@ impl Builder {
             shared_writes: match &self.shared {
                 Some(SharedAcceleration::Writer { writes, .. }) => Some(writes.clone()),
                 // A replica never writes the acceleration.
-                Some(SharedAcceleration::Replica { .. }) => {
-                    Some(tokio::sync::watch::channel(false).1)
-                }
+                Some(
+                    SharedAcceleration::Replica { .. } | SharedAcceleration::ReadReplica { .. },
+                ) => Some(tokio::sync::watch::channel(false).1),
                 None => None,
             },
             replica_writer: match &self.shared {
                 Some(SharedAcceleration::Replica { writer, .. }) if manually_refreshed => {
                     Some(writer.clone())
                 }
-                Some(SharedAcceleration::Replica { .. } | SharedAcceleration::Writer { .. })
+                Some(
+                    SharedAcceleration::Replica { .. }
+                    | SharedAcceleration::Writer { .. }
+                    | SharedAcceleration::ReadReplica { .. },
+                )
                 | None => None,
+            },
+            read_replica_of: match &self.shared {
+                Some(SharedAcceleration::ReadReplica { recorded_address }) => {
+                    Some(Arc::clone(recorded_address))
+                }
+                _ => None,
             },
             initial_snapshot: parking_lot::Mutex::new(initial_snapshot),
             changes_drain: std::sync::OnceLock::new(),
@@ -2360,6 +2382,7 @@ impl AcceleratedTable {
     ///
     /// Returns [`Error::InvalidRefreshOverrides`] describing the first problem found.
     pub async fn validate_refresh_overrides(&self, overrides: &RefreshOverrides) -> Result<()> {
+        self.refuse_read_replica_refresh()?;
         let refresh = self.refresh_params.read().await.clone();
         if self.source_rows == SourceRows::None {
             overrides
@@ -2382,6 +2405,7 @@ impl AcceleratedTable {
     /// Returns an error if the table has no refresh trigger (it is not configured
     /// for refreshes) or the refresh task has already stopped.
     pub async fn trigger_refresh(&self, overrides: Option<RefreshOverrides>) -> Result<()> {
+        self.refuse_read_replica_refresh()?;
         if let Some(refresh_trigger) = self.refresh_trigger() {
             // Rejected here, before anything is queued, so the caller learns of it: the
             // worker would otherwise fail the refresh after the request was accepted.
@@ -2412,6 +2436,34 @@ impl AcceleratedTable {
         Ok(())
     }
 
+    /// Address of the original state location when this table serves a copy.
+    #[must_use]
+    pub fn read_replica_of(&self) -> Option<&Arc<str>> {
+        self.read_replica_of.as_ref()
+    }
+
+    fn refuse_read_replica_refresh(&self) -> Result<()> {
+        if let Some(recorded_address) = &self.read_replica_of {
+            return Err(Error::RefreshOnReadReplica {
+                dataset: self.dataset_name.to_string(),
+                recorded_address: Arc::clone(recorded_address),
+            });
+        }
+        Ok(())
+    }
+
+    fn refuse_read_replica_write(&self) -> DataFusionResult<()> {
+        if let Some(recorded_address) = &self.read_replica_of {
+            return Err(DataFusionError::Execution(
+                status::read_replica_write_message(
+                    &self.dataset_name.to_string(),
+                    recorded_address,
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Reloads the partitions a cluster executor serves for a change-stream
     /// acceleration after they changed. The waiter it returns is answered by that
     /// reload, not by changes the stream applies meanwhile.
@@ -2423,6 +2475,7 @@ impl AcceleratedTable {
     ///
     /// Returns an error if the change stream has stopped.
     pub async fn trigger_reload(&self) -> Result<Option<RefreshCompletionWaiter>> {
+        self.refuse_read_replica_refresh()?;
         let (Some(trigger), Some(completion)) =
             (&self.reload_trigger, self.refresher.refresh_completion())
         else {
@@ -2635,6 +2688,7 @@ impl AcceleratedTable {
     /// Returns an error if `refresh_sql` does not plan against the dataset's schema,
     /// or the refresh task cannot be notified of the change.
     pub async fn update_refresh_sql(&self, mut refresh_sql: refresh::RefreshSQL) -> Result<()> {
+        self.refuse_read_replica_refresh()?;
         let dataset_name = &self.dataset_name;
 
         let mut refresh = self.refresh_params.write().await;
@@ -2673,6 +2727,7 @@ impl AcceleratedTable {
         &self,
         filters: Option<Vec<datafusion_expr::Expr>>,
     ) -> Result<()> {
+        self.refuse_read_replica_refresh()?;
         if let Some(scope) = &self.partition_scope {
             scope.set(
                 filters
@@ -3384,6 +3439,7 @@ impl TableLayer for AcceleratedTable {
         input: Arc<dyn ExecutionPlan>,
         overwrite: InsertOp,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        self.refuse_read_replica_write()?;
         // In `refresh_mode: snapshot`, the accelerator is a read-only mirror
         // of the snapshot store. Accepting writes here would either be
         // silently overwritten by the next snapshot reload (data loss) or
@@ -3494,6 +3550,7 @@ impl TableLayer for AcceleratedTable {
         state: &dyn Session,
         filters: Vec<Expr>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        self.refuse_read_replica_write()?;
         if self.refresh_mode == RefreshMode::Snapshot {
             return Err(datafusion::error::DataFusionError::Execution(format!(
                 "deletes on accelerated table {} are not permitted when refresh_mode is 'snapshot'; the accelerator is driven exclusively from the snapshot store",
@@ -3558,6 +3615,7 @@ impl TableLayer for AcceleratedTable {
         assignments: Vec<(String, Expr)>,
         filters: Vec<Expr>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        self.refuse_read_replica_write()?;
         if self.refresh_mode == RefreshMode::Snapshot {
             return Err(datafusion::error::DataFusionError::Execution(format!(
                 "updates on accelerated table {} are not permitted when refresh_mode is 'snapshot'; the accelerator is driven exclusively from the snapshot store",
@@ -3626,6 +3684,7 @@ impl TableLayer for AcceleratedTable {
         _below: &Arc<dyn TableProvider>,
         state: &dyn Session,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        self.refuse_read_replica_write()?;
         if self.refresh_mode == RefreshMode::Snapshot {
             return Err(datafusion::error::DataFusionError::Execution(format!(
                 "truncate on accelerated table {} is not permitted when refresh_mode is 'snapshot'; the accelerator is driven exclusively from the snapshot store",

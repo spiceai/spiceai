@@ -3737,6 +3737,8 @@ pub struct CayenneTableProvider {
     /// ([`Self::confirm_head`]); `u64::MAX` until it has. Shared across all
     /// clones for the same table.
     loaded_revision: Arc<AtomicU64>,
+    /// Lag baseline for a replica opened without a pinned catalog view.
+    initial_catalog_revision: u64,
     replica_catalog_view: Arc<ArcSwapOption<ReplicaCatalogView>>,
     replica_index_load: Arc<ParkingMutex<Option<ReplicaIndexLoad>>>,
     replica_served_read: Arc<ParkingMutex<Option<ReplicaHeadRead>>>,
@@ -3759,6 +3761,8 @@ pub struct CayenneTableProvider {
     /// while it serves every commit it has read (see [`Self::replica_lag`]).
     /// Shared across all clones for the same table.
     oldest_unserved_commit_ms: Arc<AtomicU64>,
+    /// Commit-to-serve delay of the last timed revision this table adopted.
+    settled_replica_lag_ms: Arc<AtomicU64>,
     /// The dataset's store, for a table whose data path is an object-store URL:
     /// `url` is `cayenne://<table id>/` and `store` is [`Self::dataset_storage`]'s
     /// store, registered under that URL in each `RuntimeEnv` the table uses.
@@ -17480,6 +17484,19 @@ impl CayenneTableProvider {
         // its own store, under a URL of its own (see `crate::dataset_storage`).
         // A `file://` table given no store (the `cayenne_vnext` flag off) keeps the
         // local data path, as it always has.
+        let initial_catalog_revision = match catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>(
+        ) {
+            Some(native)
+                if replica_view.is_none()
+                    && !table_writes.allows()
+                    && !table_writes.is_read_only() =>
+            {
+                native.dataset_revision(&table_metadata.table_id).await
+            }
+            _ => u64::MAX,
+        };
         let (object_store_config, dataset_storage) =
             if crate::is_object_store_path(&table_metadata.path)
                 && (object_store_config.is_some() || !table_metadata.path.starts_with("file://"))
@@ -17959,6 +17976,7 @@ impl CayenneTableProvider {
                     .as_ref()
                     .map_or(u64::MAX, |(view, _)| view.followed.revision),
             )),
+            initial_catalog_revision,
             replica_served_read: Arc::new(ParkingMutex::new(
                 replica_view.as_ref().map(|(_, read)| *read),
             )),
@@ -17972,6 +17990,7 @@ impl CayenneTableProvider {
                 u64::try_from(replica_view_lag.as_nanos()).unwrap_or(u64::MAX),
             )),
             oldest_unserved_commit_ms: Arc::new(AtomicU64::new(u64::MAX)),
+            settled_replica_lag_ms: Arc::new(AtomicU64::new(0)),
             object_store_config,
             dataset_storage,
             data_root,
@@ -19352,9 +19371,6 @@ impl CayenneTableProvider {
             observers.push(Arc::clone(index) as Arc<dyn VortexWriteObserver>);
         }
         observers.extend(write_observer);
-        // Conjuncts queries repeat are evaluated on the rows as they are
-        // written, so a new or compacted file is answered from the predicate
-        // cache on its first scan.
         observers.extend(self.context.predicate_cache().write_observer());
         // A local data file's digest is taken as it is written, so the commit
         // that records it reads nothing back. An object-store table that
@@ -20925,6 +20941,7 @@ impl CayenneTableProvider {
             table_writes: self.table_writes.clone(),
             last_query_ns: Arc::clone(&self.last_query_ns),
             loaded_revision: Arc::clone(&self.loaded_revision),
+            initial_catalog_revision: self.initial_catalog_revision,
             replica_catalog_view: Arc::clone(&self.replica_catalog_view),
             replica_index_load: Arc::clone(&self.replica_index_load),
             replica_served_read: Arc::clone(&self.replica_served_read),
@@ -20932,6 +20949,7 @@ impl CayenneTableProvider {
             failed_head_confirmation: Arc::clone(&self.failed_head_confirmation),
             replica_view_lag_ns: Arc::clone(&self.replica_view_lag_ns),
             oldest_unserved_commit_ms: Arc::clone(&self.oldest_unserved_commit_ms),
+            settled_replica_lag_ms: Arc::clone(&self.settled_replica_lag_ms),
             object_store_config: self.object_store_config.clone(),
             dataset_storage: self.dataset_storage.clone(),
             data_root: Arc::clone(&self.data_root),
@@ -41884,9 +41902,13 @@ impl CayenneTableProvider {
             .await?;
         // Read once the stream is drained: what the deletion filters removed.
         let merged_plans = read.plans().to_vec();
+        let order = self.protected_rewrite_order();
         let (stream, range_bounds) = match read {
             // A partitioned write cuts no range bounds for its encoders.
-            RewriteRead::KeyGroups(plans) => (sequential_stream(plans, state.task_ctx()), None),
+            RewriteRead::KeyGroups(plans) => (
+                self.ordered_key_groups_stream(plans, &order, &state.task_ctx())?,
+                None,
+            ),
             RewriteRead::Union(plans) => {
                 // Captured before `UnionExec` consumes `plans`: the inputs' own
                 // statistics are a histogram of the key, where the union's merged
@@ -41903,8 +41925,9 @@ impl CayenneTableProvider {
                 // output file and leave a predicate on the key nothing to prune.
                 let range_bounds =
                     self.merge_range_bounds(&input_statistics, &merged_plan, write_shards);
+                let ordered = self.order_rewrite_plan(merged_plan, &order, &state.task_ctx())?;
                 (
-                    datafusion_physical_plan::execute_stream(merged_plan, state.task_ctx())?,
+                    datafusion_physical_plan::execute_stream(ordered, state.task_ctx())?,
                     range_bounds,
                 )
             }
@@ -42956,8 +42979,11 @@ impl CayenneTableProvider {
         let bake_plans = read.plans().to_vec();
         let key_groups = matches!(read, RewriteRead::KeyGroups(_));
         let bake_position_deletes = self.holds_position_deletes();
+        let order = self.protected_rewrite_order();
         let stream = match read {
-            RewriteRead::KeyGroups(plans) => sequential_stream(plans, state.task_ctx()),
+            RewriteRead::KeyGroups(plans) => {
+                self.ordered_key_groups_stream(plans, &order, &state.task_ctx())?
+            }
             // Every file is kept: the bake writes nothing and links them all.
             RewriteRead::Union(plans) if plans.is_empty() => {
                 datafusion_physical_plan::execute_stream(
@@ -42966,7 +42992,9 @@ impl CayenneTableProvider {
                 )?
             }
             RewriteRead::Union(plans) => {
-                datafusion_physical_plan::execute_stream(union_of(plans)?, state.task_ctx())?
+                let ordered =
+                    self.order_rewrite_plan(union_of(plans)?, &order, &state.task_ctx())?;
+                datafusion_physical_plan::execute_stream(ordered, state.task_ctx())?
             }
         };
         #[cfg(test)]
@@ -46814,10 +46842,17 @@ impl CayenneTableProvider {
         );
     }
 
+    /// Whether this table's versions are published by the late-arrival follower
+    /// of a replicated copy. Every read-only table is on such a copy.
+    fn follows_late_arrival(&self) -> bool {
+        self.table_writes.is_read_only()
+    }
+
     /// Bring this table up to the commits the instance that writes it has
-    /// made: one conditional read of the dataset head, and a reload of what
-    /// the table caches from the catalog whenever the catalog's revision
-    /// differs from the one the table last loaded at: after the head moved,
+    /// made. A same-location replica reads the dataset head. A copy uses the
+    /// revision its follower published. In both cases, reload the table's
+    /// caches when the catalog's revision differs from the one it last loaded:
+    /// after the head moved,
     /// after a reload of its own that failed, and after another table on the
     /// same log followed the writer or the log was handed over. Called while
     /// building a scan view, under its build admission, so concurrent queries
@@ -46829,7 +46864,8 @@ impl CayenneTableProvider {
     /// query then fails rather than answer from a state it could not confirm.
     ///
     /// The caller holds `write_lock`, taken before the scan view's build
-    /// admission: a rewrite takes them in that order too.
+    /// admission: a rewrite takes them in that order too. On a copy the
+    /// caller also holds the publication read lock.
     async fn confirm_head(&self, strict_requested_at: Option<Instant>) -> Result<HeadConfirmation> {
         let reload_incomplete = self
             .replica_catalog_reload_incomplete
@@ -46837,7 +46873,11 @@ impl CayenneTableProvider {
         let fresh_for_caller = |read: ReplicaHeadRead| {
             strict_requested_at.is_some_and(|requested_at| read.sent_at >= requested_at)
         };
+        // On a copy the follower switches versions, not this table's read, so an
+        // earlier confirmation does not cover the version published since. The
+        // comparison below sends no request there.
         if !reload_incomplete
+            && !self.follows_late_arrival()
             && self
                 .replica_served_read
                 .lock()
@@ -46865,42 +46905,77 @@ impl CayenneTableProvider {
             .filter(|&(_, read, completed)| completed && fresh_for_caller(read))
             .and_then(|_| self.replica_index_load.lock().take());
         if let Some(load) = ready_for_caller {
-            let revision = load.target.followed.revision;
             let runs = load.runs.lock().take();
-            self.adopt_followed(Some(&load.target), revision, runs)
+            self.adopt_followed(Some(&load.target), load.target.followed, runs)
                 .await?;
             self.note_replica_current(load.read);
             return Ok(HeadConfirmation::Current);
         }
 
         let loaded = self.loaded_revision.load(Ordering::Acquire);
+        let previous = loading.map_or(self.replica_lag_baseline(loaded), |(revision, _, _)| {
+            revision
+        });
         let read = ReplicaHeadRead::now();
-        let (followed, view) = self
-            .follow_head_within_deadline(loading.map_or(loaded, |(revision, _, _)| revision))
-            .await?;
+        let (followed, view) = if self.follows_late_arrival() {
+            let native = self
+                .catalog
+                .as_any()
+                .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+                .ok_or_else(|| Error::Internal {
+                    table: self.table_metadata.table_name.clone(),
+                    message: "A table on a replicated copy requires an object-native catalog"
+                        .to_string(),
+                })?;
+            let table_id = &self.table_metadata.table_id;
+            if self.replica_catalog_view.load().is_some()
+                || self
+                    .lookup_index
+                    .as_ref()
+                    .is_some_and(|index| index.follows_persisted_runs())
+            {
+                // On a copy this pins the version the follower already published.
+                let view = native.follow_replica_view(table_id, previous).await?;
+                (view.followed, Some(view))
+            } else {
+                (
+                    native
+                        .published_late_arrival_commits(table_id, previous)
+                        .await,
+                    None,
+                )
+            }
+        } else {
+            self.follow_head_within_deadline(previous).await?
+        };
         let revision = followed.revision;
         if loaded == revision && !reload_incomplete {
             self.note_replica_current(read);
             return Ok(HeadConfirmation::Current);
         }
-        let prepared_ms = followed
-            .oldest_unserved_ms
-            .unwrap_or_else(unix_time_ms_now)
-            .min(u64::MAX - 1);
-        self.oldest_unserved_commit_ms
-            .fetch_min(prepared_ms, Ordering::AcqRel);
+        let prepared_ms = (previous != revision).then(|| {
+            let prepared_ms = followed
+                .oldest_unserved_ms
+                .unwrap_or_else(unix_time_ms_now)
+                .min(u64::MAX - 1);
+            self.oldest_unserved_commit_ms
+                .fetch_min(prepared_ms, Ordering::AcqRel);
+            prepared_ms
+        });
 
         let pending = self.replica_index_load.lock().take();
         if let Some(load) = pending {
             let runs = load.runs.lock().take();
-            self.adopt_followed(Some(&load.target), load.target.followed.revision, runs)
+            self.adopt_followed(Some(&load.target), load.target.followed, runs)
                 .await?;
             if load.target.followed.revision == revision {
                 self.note_replica_current(read);
                 return Ok(HeadConfirmation::Current);
             }
-            self.oldest_unserved_commit_ms
-                .store(prepared_ms, Ordering::Release);
+            if let Some(prepared_ms) = prepared_ms {
+                self.oldest_unserved_commit_ms
+                    .store(prepared_ms, Ordering::Release);
+            }
             *self.replica_served_read.lock() = Some(load.read);
         }
 
@@ -46929,9 +47004,17 @@ impl CayenneTableProvider {
                 return Ok(HeadConfirmation::Loading(completion));
             }
         }
-        self.adopt_followed(view.as_ref(), revision, None).await?;
+        self.adopt_followed(view.as_ref(), followed, None).await?;
         self.note_replica_current(read);
         Ok(HeadConfirmation::Current)
+    }
+
+    fn replica_lag_baseline(&self, loaded: u64) -> u64 {
+        if loaded == u64::MAX {
+            self.initial_catalog_revision
+        } else {
+            loaded
+        }
     }
 
     fn note_replica_current(&self, read: ReplicaHeadRead) {
@@ -46992,7 +47075,7 @@ impl CayenneTableProvider {
     async fn adopt_followed(
         &self,
         view: Option<&ReplicaCatalogView>,
-        revision: u64,
+        followed: crate::catalog::FollowedCommits,
         runs: Option<super::lookup_index::PreparedFollowedRuns>,
     ) -> Result<()> {
         let _structural_guard = self.structural_version.begin_mutation();
@@ -47028,10 +47111,33 @@ impl CayenneTableProvider {
             self.replica_catalog_view
                 .store(Some(Arc::new(view.clone())));
         }
+        let revision = followed.revision;
+        let previous = self.replica_lag_baseline(self.loaded_revision.load(Ordering::Acquire));
+        if let Some((timed_revision, committed_ms)) = followed.timed_revision
+            && timed_revision == revision
+            && timed_revision > previous
+        {
+            self.settled_replica_lag_ms.store(
+                unix_time_ms_now().saturating_sub(committed_ms),
+                Ordering::Release,
+            );
+        }
         self.loaded_revision.store(revision, Ordering::Release);
         self.replica_catalog_reload_incomplete
             .store(false, Ordering::Release);
         Ok(())
+    }
+
+    async fn read_late_arrival_publication(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        if !self.follows_late_arrival() {
+            return None;
+        }
+        let publication = self
+            .catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()?
+            .late_arrival_publication(&self.table_metadata.table_id)?;
+        Some(publication.read_owned().await)
     }
 
     /// Confirm the head and return the catalog revision this table serves.
@@ -47048,6 +47154,7 @@ impl CayenneTableProvider {
             let confirmed = {
                 let _guard = self.write_lock.lock().await;
                 let _build_permit = self.scan_view_cache.build_lock.lock().await;
+                let _late_arrival_view = self.read_late_arrival_publication().await;
                 self.confirm_head(requested_at).await?
             };
             if strict && let HeadConfirmation::Loading(completion) = confirmed {
@@ -47126,18 +47233,38 @@ impl CayenneTableProvider {
         }
     }
 
-    /// How long ago the writer published the oldest commit this table does
-    /// not serve yet, or zero when it serves every commit it has read; `None`
-    /// for a table that writes its dataset, or whose data is not in the
-    /// object-native location. Reported as `dataset_acceleration_replica_lag_ms`.
+    /// Age of the oldest waiting commit, or the last commit-to-serve delay
+    /// while caught up. On a copy a commit waits until its files have arrived
+    /// and this table has adopted it. Reported as
+    /// `dataset_acceleration_replica_lag_ms`.
     #[must_use]
     pub fn replica_lag(&self) -> Option<Duration> {
         if !self.serves_from_writer() {
             return None;
         }
+        if self.follows_late_arrival() {
+            let lag = self
+                .catalog
+                .as_any()
+                .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()?
+                .late_arrival_lag(&self.table_metadata.table_id)?;
+            let table_waiting = self.oldest_unserved_commit_ms.load(Ordering::Acquire);
+            let oldest = lag
+                .waiting_ms
+                .map_or(table_waiting, |waiting| waiting.min(table_waiting));
+            let lag_ms = if oldest == u64::MAX {
+                lag.settled_ms
+                    .max(self.settled_replica_lag_ms.load(Ordering::Acquire))
+            } else {
+                unix_time_ms_now().saturating_sub(oldest)
+            };
+            return Some(Duration::from_millis(lag_ms));
+        }
         let prepared_ms = self.oldest_unserved_commit_ms.load(Ordering::Acquire);
         if prepared_ms == u64::MAX {
-            return Some(Duration::ZERO);
+            return Some(Duration::from_millis(
+                self.settled_replica_lag_ms.load(Ordering::Acquire),
+            ));
         }
         Some(Duration::from_millis(
             unix_time_ms_now().saturating_sub(prepared_ms),
@@ -51721,6 +51848,7 @@ impl CayenneTableProvider {
                 last_idle_confirm = Some(now);
                 let _reload_guard = provider.write_lock.lock().await;
                 let _build_permit = provider.scan_view_cache.build_lock.lock().await;
+                let _late_arrival_view = provider.read_late_arrival_publication().await;
                 if let Err(error) = provider.confirm_head(None).await {
                     tracing::debug!(
                         table = %provider.table_metadata.table_name,
@@ -51737,6 +51865,7 @@ impl CayenneTableProvider {
                 // Match the query/rewrite lock order and keep captures out while
                 // the reload awaits I/O under the structural mutation guard.
                 let _build_permit = provider.scan_view_cache.build_lock.lock().await;
+                let _late_arrival_view = provider.read_late_arrival_publication().await;
                 provider
                     .confirm_head(None)
                     .await
@@ -52075,11 +52204,14 @@ impl CayenneTableProvider {
         if let Some(view) = self.try_reuse_scan_view(reuse, confirm_head, requested_at) {
             return Ok(Some(view));
         }
-        // Stamped before the read is sent: the view holds at least every
-        // commit the head named by then. The suspend-counting reading taken
-        // with it bounds how long the view's files are kept (see
-        // `ReadDeadline`); taken here, not converted from `sent_at` later,
-        // so a suspend during the read itself counts.
+        // Keep the copy's catalog state stable across the reload and the raw
+        // scan capture. The follower does its object reads before publication.
+        let mut late_arrival_view = self.read_late_arrival_publication().await;
+        // Stamp the view before confirming the head or adopting the copy's
+        // published revision. For a head read, the view holds at least every
+        // commit the head named when the read was sent. Take the
+        // suspend-counting reading now as well, so a suspend during the read
+        // counts toward the deadline for using the view's files.
         let confirmed_at = if let Some(reload_guard) = reload_guard {
             // A former writer's caches can contain buffered writes. It can
             // fall back only after adopting its first committed replica view.
@@ -52097,6 +52229,7 @@ impl CayenneTableProvider {
                 confirmed.map_err(|error| DataFusionError::External(Box::new(error)))?;
             drop(reload_guard);
             if strict && let HeadConfirmation::Loading(completion) = confirmed {
+                drop(late_arrival_view.take());
                 drop(build_permit);
                 Self::wait_replica_index(completion).await;
                 return Ok(None);
@@ -52187,6 +52320,7 @@ impl CayenneTableProvider {
                 }
             }
 
+            drop(late_arrival_view.take());
             let key = raw.key(structural_version);
             let order = order_after;
 
@@ -59413,6 +59547,45 @@ impl CayenneTableProvider {
         self.apply_partial_deletion_filter(plan, pk_indices, input.threshold, deletion_snapshot)
     }
 
+    /// The order a protected run's rewrite (the subset merge and the seq-prefix
+    /// bake) writes its rows in: the spicepod's clustering on a partitioned
+    /// table, as the current snapshot's subset rewrite writes in
+    /// ([`Self::subset_rewrite_order`]), and no order otherwise.
+    ///
+    /// A partitioned table that keeps its rows in protected runs gets no other
+    /// rewrite: its writes land there, and these two passes are the only ones
+    /// that re-encode them. Written in arrival order, each key's file would hold
+    /// every clustering value in every zone, so a filter on the clustering
+    /// columns would decode most of each file it opens.
+    ///
+    /// Only the operator's `cayenne_cluster_by` is honoured, as for a
+    /// whole-table replace ([`Self::sort_overwrite_input`]). Each key's rows reach
+    /// one file in the order of the plan [`Self::order_rewrite_plan`] builds;
+    /// the file records no sorted order, so the order never changes a result.
+    fn protected_rewrite_order(&self) -> RewriteOrder {
+        if self.partition_key.is_none() {
+            return RewriteOrder::Unordered;
+        }
+        RewriteOrder::new(self.configured_clustering_indices(), Vec::new())
+    }
+
+    /// The rows of `plans`, one group of partition keys each, read one after
+    /// another (see [`Self::plan_rewrite_read`]), each group in `order`. Each
+    /// group is ordered on its own, so a spilling sort holds at most one
+    /// group's rows.
+    fn ordered_key_groups_stream(
+        &self,
+        plans: Vec<Arc<dyn ExecutionPlan>>,
+        order: &RewriteOrder,
+        task_ctx: &Arc<datafusion_execution::TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let ordered = plans
+            .into_iter()
+            .map(|plan| self.order_rewrite_plan(plan, order, task_ctx))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(sequential_stream(ordered, Arc::clone(task_ctx)))
+    }
+
     /// The files a maintenance write under `policy`, sized at `shards`, keeps
     /// open from its start: one per encode permit it is granted, and a
     /// maintenance write is granted no more than the class's slice of the
@@ -61376,6 +61549,13 @@ impl CayenneTableProvider {
             });
     }
 
+    /// Exercise bounded whole-file and write fills on an integration-test
+    /// control table. Call before the table's first scan.
+    #[doc(hidden)]
+    pub fn use_eager_predicate_fills_for_test(&self) {
+        self.context.predicate_cache().use_eager_fills_for_test();
+    }
+
     /// Predicate cache accounting for this table: scans that used a cacheable
     /// conjunct, admissions, hits, fills, and file opens that left a conjunct
     /// out of the file's filter. Exposed so tests can require that a scan used
@@ -61386,10 +61566,8 @@ impl CayenneTableProvider {
         self.context.predicate_cache().counters()
     }
 
-    /// This table's predicate cache entries as `(file path, file size,
-    /// conjunct, positions)`, sorted; a conjunct admission forgot shows as its
-    /// id. Exposed so tests can compare positions a write recorded with those
-    /// a scan computes for the same files.
+    /// File name, size, conjunct (or forgotten id) and matching positions,
+    /// including partial answers. Used to check which rows a scan remembered.
     #[doc(hidden)]
     #[must_use]
     pub fn predicate_cache_entries(&self) -> Vec<(String, u64, String, Vec<u64>)> {

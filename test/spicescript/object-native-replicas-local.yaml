@@ -121,15 +121,16 @@ steps:
   - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
     expect: { rows: [['1']] }
     only: a
-  # Both instances name A as the writer. B reports its lag behind A, zero once
-  # it serves every commit it has read; A, the writer, reports none.
+  # Both instances name A as the writer. B holds the commit-to-serve delay
+  # once it catches up. A, the writer, reports no replica lag.
   - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
     eventually: 30s
     only: a
   - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
     eventually: 30s
     only: b
-  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, below: 1, timeout: 30s }
+  # Allow 10 s idle polling plus 2 s for reload while the script checks writer status.
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, below: 12000, timeout: 30s }
     only: b
   - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, absent: true, timeout: 30s }
     only: a
@@ -241,6 +242,10 @@ steps:
     only: a
   - start: {}
     only: a
+  # Start serving the baseline before the writer commits the next change.
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: a
   - source-exec:
       src: "UPDATE orders SET o_status = 'X' WHERE o_id % 17 = 0"
     only: b
@@ -256,7 +261,11 @@ steps:
   - assert-status: { dataset: orders, fields: { writer: '${instances.b.id}' } }
     eventually: 30s
     only: a
-  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, below: 1, timeout: 30s }
+  # A queries around the update: allow 1 s to follow and 3 s to reload under CI load.
+  # wait-metric takes one comparison per step.
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, above: 0, timeout: 30s }
+    only: a
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, below: 4000, timeout: 30s }
     only: a
 
   # B dies while the source is down. A takes the dataset over but cannot reach

@@ -93,7 +93,7 @@ limitations under the License.
 //! A table remembers at most [`MAX_UNPROVABLE_FILES`] unprovable files over all
 //! its shapes, forgetting those of the least recently run shapes first.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -136,8 +136,10 @@ const COLUMN_OVERHEAD_BYTES: usize = 136;
 
 /// Distinct plan shapes a table remembers having run, for admission. A shape
 /// keeps its plan's expressions and schemas alive: about 7 KB of heap each,
-/// measured over the logs dashboard's aggregates.
-const MAX_TRACKED_SHAPES: usize = 256;
+/// measured over the logs dashboard's aggregates. At that size a full
+/// history costs about 28 MiB per table outside the state store. The cap
+/// lets repeated dashboard queries survive a cycle of literal variations.
+const MAX_TRACKED_SHAPES: usize = 4_096;
 
 /// Runs of a plan shape before its files are cached.
 const ADMIT_AFTER_RUNS: u32 = 2;
@@ -368,6 +370,10 @@ struct SeenShapes {
     /// The last [`Tracked::id`] given.
     last_id: u64,
     seen: HashMap<Arc<ShapeKey>, Seen>,
+    /// Index by last run so eviction never scans the whole history. The
+    /// second index contains only ticks with an unprovable file set.
+    recency: BTreeMap<u64, Arc<ShapeKey>>,
+    unprovable_ticks: BTreeSet<u64>,
     /// Files in every shape's `unprovable`, at most [`MAX_UNPROVABLE_FILES`].
     unprovable_files: usize,
 }
@@ -394,18 +400,14 @@ impl SeenShapes {
     fn record(&mut self, key: &Arc<ShapeKey>, schema: &SchemaRef) -> Option<Tracked> {
         self.clock += 1;
         let clock = self.clock;
-        if !self.seen.contains_key(key) && self.seen.len() >= MAX_TRACKED_SHAPES {
-            let oldest = self
-                .seen
-                .iter()
-                .min_by_key(|(_, seen)| seen.last)
-                .map(|(key, _)| Arc::clone(key));
-            if let Some(oldest) = oldest
-                && let Some(removed) = self.seen.remove(&oldest)
-                && let Some(unprovable) = removed.unprovable
-            {
-                self.unprovable_files -= unprovable.len();
-            }
+        if self.seen.len() >= MAX_TRACKED_SHAPES
+            && !self.seen.contains_key(key)
+            && let Some((tick, oldest)) = self.recency.pop_first()
+            && let Some(removed) = self.seen.remove(&oldest)
+            && let Some(unprovable) = removed.unprovable
+        {
+            self.unprovable_ticks.remove(&tick);
+            self.unprovable_files -= unprovable.len();
         }
         let entry = self.seen.entry(Arc::clone(key));
         let shape = Arc::clone(entry.key());
@@ -422,6 +424,12 @@ impl SeenShapes {
             }
         });
         seen.runs = seen.runs.saturating_add(1);
+        self.recency.remove(&seen.last);
+        self.recency.insert(clock, Arc::clone(&shape));
+        if seen.unprovable.is_some() {
+            self.unprovable_ticks.remove(&seen.last);
+            self.unprovable_ticks.insert(clock);
+        }
         seen.last = clock;
         (!seen.oversized && seen.runs >= ADMIT_AFTER_RUNS).then(|| Tracked {
             shape,
@@ -459,6 +467,7 @@ impl SeenShapes {
             return;
         };
         if let Some(old) = seen.unprovable.take() {
+            self.unprovable_ticks.remove(&seen.last);
             self.unprovable_files -= old.len();
         }
         let len = unprovable.len();
@@ -467,10 +476,10 @@ impl SeenShapes {
         }
         while self.unprovable_files + len > MAX_UNPROVABLE_FILES {
             let Some(oldest) = self
-                .seen
-                .values_mut()
-                .filter(|seen| seen.unprovable.is_some())
-                .min_by_key(|seen| seen.last)
+                .unprovable_ticks
+                .pop_first()
+                .and_then(|tick| self.recency.get(&tick))
+                .and_then(|oldest| self.seen.get_mut(oldest))
                 .and_then(|seen| seen.unprovable.take())
             else {
                 break;
@@ -478,6 +487,7 @@ impl SeenShapes {
             self.unprovable_files -= oldest.len();
         }
         if let Some(seen) = self.seen.get_mut(key) {
+            self.unprovable_ticks.insert(seen.last);
             self.unprovable_files += len;
             seen.unprovable = Some(Arc::new(unprovable));
         }
@@ -945,6 +955,27 @@ mod tests {
         assert!(seen.record(&shape, &schema).is_some());
         seen.mark_oversized(&shape);
         assert!(seen.record(&shape, &schema).is_none());
+    }
+
+    /// A plan revisited after 4,095 other shapes still earns admission. Inserting
+    /// one more shape then forgets the oldest untouched one, not the reused plan.
+    #[test]
+    fn admission_remembers_4096_shapes_and_evicts_the_least_recent() {
+        let mut seen = SeenShapes::default();
+        let schema = schema();
+        let plan = |id| Arc::new(ShapeKey::new(Arc::from(vec![Part::Number(id)]), Vec::new()));
+        for id in 0..4096 {
+            assert!(seen.record(&plan(id), &schema).is_none());
+        }
+        let first = seen
+            .record(&plan(0), &schema)
+            .expect("the first plan survives a cycle of 4,096 shapes");
+        assert!(seen.record(&plan(4096), &schema).is_none());
+        assert_eq!(seen.seen.len(), 4096);
+        assert_eq!(seen.recency.len(), 4096);
+        assert!(seen.record(&plan(1), &schema).is_none());
+        let reused = seen.record(&plan(0), &schema).expect("recently reused");
+        assert_eq!(reused.id, first.id);
     }
 
     /// Entries name their shape by the id the table tracks it under and share
