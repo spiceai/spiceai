@@ -29,6 +29,7 @@ mod domain;
 pub(crate) use domain::ReplicaCatalogView;
 mod domain_catalog;
 mod group_commit;
+mod late_arrival;
 mod publish;
 mod registry;
 mod slot;
@@ -59,6 +60,7 @@ pub struct IndexRunFile<'a> {
 /// keeps one for its name registry and one per dataset. No database is used.
 struct Domain {
     inner: Arc<StateSlot>,
+    late_arrival_follower: Option<Box<late_arrival::LateArrivalFollower>>,
     opened: OpenSummary,
     /// The dataset folder this log is in; empty for the name registry.
     folder: String,
@@ -105,6 +107,10 @@ enum Head {
     Writer(Box<Writer>),
     /// It reads the head another instance writes, and follows its commits.
     Replica(Box<Reader>),
+    /// It reads a replicated copy of the head, in another location, and never
+    /// writes it. The late-arrival follower owns the reader and publishes its
+    /// completed versions.
+    ReplicatedCopy,
     /// It writes the log, and its head writer is lent to the commit in flight
     /// ([`group_commit`]): changes buffer meanwhile, and nothing else that
     /// needs the writer runs until the commit returns it.
@@ -118,13 +124,21 @@ pub enum Access {
     /// Take each log over, fencing any previous writer.
     #[default]
     Writer,
-    /// Read each log without taking it over: write nothing to the location,
-    /// and follow the commits of the instance that writes it.
+    /// Follow each log's committed state without taking it over.
     Replica,
     /// A writer lease on each log decides: the instance holding it writes, the
     /// others follow as replicas, and one of them takes over once the holder's
     /// lease lapses or it hands the lease back.
     Leased(LeaseSettings),
+}
+
+/// A read-only copy of a different state location.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicatedLocation {
+    /// The address recorded by the writer in the source location.
+    pub recorded_address: Arc<str>,
+    /// The configured address of this copy.
+    pub configured_address: Arc<str>,
 }
 
 /// The writer lease of [`Access::Leased`].
@@ -217,6 +231,7 @@ struct Inner {
     /// commit that revision added (Unix milliseconds on its clock). Bounded by
     /// [`FOLLOWED_REVISIONS_KEPT`].
     followed_revisions: std::collections::VecDeque<(u64, u64)>,
+    timed_followed_revision: Option<(u64, u64)>,
     /// A batch of followed records failed to apply, and the reader's cursor
     /// already covers it: the next follow reads the log again rather than
     /// resume from there.
