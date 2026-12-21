@@ -30,9 +30,9 @@ use telemetry::DURATION_MS_HISTOGRAM_BUCKETS;
 pub(crate) enum Outcome {
     /// The target answered.
     Ok,
-    /// The target failed before its first token.
+    /// The target failed before its first output.
     Error,
-    /// The target sent no first token within the route's timeout.
+    /// The target sent no first output within the route's timeout.
     Timeout,
     /// The target's provider refused the request with a rate limit.
     RateLimited,
@@ -68,7 +68,7 @@ static FIRST_TOKEN_DURATION_MS: LazyLock<Histogram<f64>> = LazyLock::new(|| {
     global::meter("model_route")
         .f64_histogram("model_route_first_token_duration_ms")
         .with_description(
-            "Time from a route sending a request to a target until the target's first token, for the requests the target answered.",
+            "Time from a route sending a request to a target until the target's first output, for the requests the target answered.",
         )
         .with_unit("ms")
         .with_boundaries(DURATION_MS_HISTOGRAM_BUCKETS.to_vec())

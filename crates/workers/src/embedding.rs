@@ -26,13 +26,14 @@ use std::{
     fmt,
     future::Future,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    time::Duration,
 };
 
 use async_openai::types::embeddings::{CreateEmbeddingRequest, CreateEmbeddingResponse};
 use chunking::{Chunker, ChunkingConfig, RecursiveSplittingChunker};
 use llms::embeddings::{Embed, EmbeddingInput, Error as EmbedError, Result as EmbedResult};
 use spicepod::component::route::ModelRoute;
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 
 use crate::route::{Failure, Route, RouteError};
 
@@ -50,6 +51,10 @@ pub const PROBE_TEXTS: [&str; 3] = [
 /// precision are well above it. Unrelated models are well below it.
 pub const SAME_MODEL_SIMILARITY: f32 = 0.9;
 
+/// The longest a request waits for the check of a target that loaded since the last request.
+/// A target whose check takes longer gets no request until the check passes.
+pub const CHECK_WAIT: Duration = Duration::from_secs(10);
+
 type EmbeddingStore = Arc<RwLock<HashMap<String, Arc<dyn Embed>>>>;
 
 /// An embedding model that sends each request to one of its targets, other embedding models of
@@ -66,6 +71,8 @@ pub struct EmbeddingRouter {
     /// Each target's check, by name, for the model instance it checked: a target that reloads
     /// is checked again.
     checks: Arc<Mutex<HashMap<String, Check>>>,
+    /// Notified each time a check ends.
+    checked: Arc<Notify>,
 }
 
 struct Check {
@@ -94,25 +101,30 @@ impl fmt::Debug for EmbeddingRouter {
 }
 
 impl EmbeddingRouter {
-    /// The route `route` of the embedding model `name`. It fails while no target is loaded: the
-    /// route takes the size of its vectors, and the vectors every target must agree with, from
-    /// its first loaded target.
+    /// The route `route` of the embedding model `name`. It fails while its first target is not
+    /// loaded: the first target sets the size of the route's vectors, and the vectors each other
+    /// target must match, so they stay the same after a restart. It waits for the checks of the
+    /// other loaded targets, so they serve from the first request.
     pub async fn new(
         name: String,
         route: &ModelRoute,
         embeddings: EmbeddingStore,
     ) -> EmbedResult<Self> {
         let route = Route::new(name, route);
-        let first = {
-            let store = embeddings.read().await;
-            route
-                .target_names()
-                .find_map(|target| Some((target.to_string(), Arc::clone(store.get(target)?))))
-        };
-        let Some((first_name, first)) = first else {
+        let Some(first_name) = route.target_names().next().map(str::to_string) else {
             return Err(EmbedError::FailedToInstantiateEmbeddingModel {
                 source: format!(
-                    "No model in embeddings route '{}' is loaded yet. The route loads once one of its targets loads",
+                    "Route '{}' has no targets. Add a target to the route",
+                    route.name
+                )
+                .into(),
+            });
+        };
+        let first = embeddings.read().await.get(&first_name).cloned();
+        let Some(first) = first else {
+            return Err(EmbedError::FailedToInstantiateEmbeddingModel {
+                source: format!(
+                    "Route '{}' loads once its first target, '{first_name}', loads. The first target sets the vectors that each other target must match",
                     route.name
                 )
                 .into(),
@@ -148,8 +160,8 @@ impl EmbeddingRouter {
             reference: Arc::new(reference),
             reference_model: Arc::downgrade(&first),
             checks: Arc::new(Mutex::new(checks)),
+            checked: Arc::new(Notify::new()),
         };
-        // Check the other loaded targets now, so they serve from the first requests.
         router.targets().await;
         Ok(router)
     }
@@ -159,8 +171,8 @@ impl EmbeddingRouter {
     }
 
     /// Each target's model, in list order, when it is loaded and makes vectors in the route's
-    /// space. A target loaded since its last check gets a check in the background, and serves
-    /// once it passes.
+    /// space. A target loaded since its last check gets a check, and the request waits up to
+    /// [`CHECK_WAIT`] for it.
     async fn targets(&self) -> Vec<Option<Arc<dyn Embed>>> {
         let loaded: Vec<(String, Option<Arc<dyn Embed>>)> = {
             let store = self.embeddings.read().await;
@@ -169,24 +181,51 @@ impl EmbeddingRouter {
                 .map(|name| (name.to_string(), store.get(name).cloned()))
                 .collect()
         };
-        loaded
-            .into_iter()
-            .map(|(name, model)| {
-                let model = model?;
-                (self.state_of(&name, &model) == CheckState::Passed).then_some(model)
-            })
-            .collect()
+        for (name, model) in &loaded {
+            if let Some(model) = model {
+                self.start_check(name, model);
+            }
+        }
+        let deadline = tokio::time::Instant::now() + CHECK_WAIT;
+        loop {
+            // Enabled before the states are read, so a check that ends after the read wakes it.
+            let checked = self.checked.notified();
+            tokio::pin!(checked);
+            checked.as_mut().enable();
+            let states: Vec<Option<CheckState>> = loaded
+                .iter()
+                .map(|(name, model)| model.as_ref().and_then(|model| self.state_of(name, model)))
+                .collect();
+            let running = states.contains(&Some(CheckState::Running));
+            if !running || tokio::time::timeout_at(deadline, checked).await.is_err() {
+                return loaded
+                    .into_iter()
+                    .zip(states)
+                    .map(|((_, model), state)| model.filter(|_| state == Some(CheckState::Passed)))
+                    .collect();
+            }
+        }
     }
 
-    /// The check of `model`, the instance of the target `name` loaded now. Starts one when the
-    /// target has none for this instance.
-    fn state_of(&self, name: &str, model: &Arc<dyn Embed>) -> CheckState {
+    /// The check of `model`, the instance of the target `name` loaded now, if it has one.
+    fn state_of(&self, name: &str, model: &Arc<dyn Embed>) -> Option<CheckState> {
+        let instance = Arc::downgrade(model);
+        self.checks()
+            .get(name)
+            .filter(|check| Weak::ptr_eq(&check.instance, &instance))
+            .map(|check| check.state.clone())
+    }
+
+    /// Starts a check of `model`, the instance of the target `name` loaded now, when the target
+    /// has none for this instance.
+    fn start_check(&self, name: &str, model: &Arc<dyn Embed>) {
         let instance = Arc::downgrade(model);
         let mut checks = self.checks();
-        if let Some(check) = checks.get(name)
-            && Weak::ptr_eq(&check.instance, &instance)
+        if checks
+            .get(name)
+            .is_some_and(|check| Weak::ptr_eq(&check.instance, &instance))
         {
-            return check.state.clone();
+            return;
         }
         checks.insert(
             name.to_string(),
@@ -202,8 +241,8 @@ impl EmbeddingRouter {
             Arc::clone(model),
             Arc::clone(&self.reference),
             Arc::clone(&self.checks),
+            Arc::clone(&self.checked),
         ));
-        CheckState::Running
     }
 
     /// The model the route took its vectors from, while it is still loaded.
@@ -272,15 +311,16 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if norms > 0.0 { dot / norms } else { 0.0 }
 }
 
-/// Checks that `model`, the target `name`, makes vectors in the same space as `reference`, and
-/// records the result in `checks`. A target that fails to embed is checked again on the next
-/// request.
+/// Checks that `model`, the target `name`, makes vectors in the same space as `reference`,
+/// records the result in `checks`, and notifies `checked`. A target that fails to embed is
+/// checked again on the next request.
 async fn check_target(
     route: String,
     name: String,
     model: Arc<dyn Embed>,
     reference: Arc<Vec<Vec<f32>>>,
     checks: Arc<Mutex<HashMap<String, Check>>>,
+    checked: Arc<Notify>,
 ) {
     let state = match probe(model.as_ref()).await {
         Ok(vectors) => match space_mismatch(&reference, &vectors) {
@@ -318,6 +358,8 @@ async fn check_target(
             }
         }
     }
+    drop(checks);
+    checked.notify_waiters();
 }
 
 /// Why an embedding target did not answer: a rate limit, input it could not take, or another
@@ -331,11 +373,14 @@ fn failure_of(error: &EmbedError) -> Failure {
 }
 
 /// The error a client gets when no target answered. When every target the route tried was
-/// rate limited, the error is a rate limit too.
+/// rate limited, the error is a rate limit too. When every one refused the input, the error is
+/// an input error.
 fn route_error(router_name: &str, error: &RouteError) -> EmbedError {
     let source = error.message(router_name).into();
     if error.rate_limited() {
         EmbedError::RateLimited { source }
+    } else if error.refused() {
+        EmbedError::FailedToPrepareInput { source }
     } else {
         EmbedError::FailedToCreateEmbedding { source }
     }
@@ -402,6 +447,8 @@ mod tests {
         size: usize,
         fails: Option<fn() -> EmbedError>,
         check_fails: bool,
+        /// How long the route's check takes.
+        check_delay: Option<Duration>,
         requests: Arc<AtomicU32>,
     }
 
@@ -412,6 +459,7 @@ mod tests {
                 size: 4,
                 fails: None,
                 check_fails: false,
+                check_delay: None,
                 requests: Arc::new(AtomicU32::new(0)),
             }
         }
@@ -436,6 +484,9 @@ mod tests {
                 _ => Vec::new(),
             };
             let is_check = texts.iter().map(String::as_str).eq(PROBE_TEXTS);
+            if is_check && let Some(delay) = self.check_delay {
+                tokio::time::sleep(delay).await;
+            }
             if is_check && self.check_fails {
                 return Err(down());
             }
@@ -456,6 +507,27 @@ mod tests {
     fn rate_limited() -> EmbedError {
         EmbedError::RateLimited {
             source: "Rate limit reached".into(),
+        }
+    }
+
+    fn invalid_input() -> EmbedError {
+        EmbedError::FailedToPrepareInput {
+            source: "integer arrays are not supported".into(),
+        }
+    }
+
+    /// A fallback route over `targets`.
+    fn fallback_over(targets: &[&str]) -> ModelRoute {
+        ModelRoute {
+            strategy: spicepod::component::route::RouteStrategy::Fallback,
+            timeout: None,
+            targets: targets
+                .iter()
+                .map(|name| spicepod::component::route::RouteTarget {
+                    model: (*name).to_string(),
+                    weight: None,
+                })
+                .collect(),
         }
     }
 
@@ -543,17 +615,91 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("No model in embeddings route 'embed' is loaded yet"),
+                .contains("Route 'embed' loads once its first target, 'local', loads"),
             "{error}"
         );
     }
 
+    /// The route's vectors come from its first target, whichever target loads first, so a
+    /// dataset that the route embedded is in the same space after a restart.
     #[tokio::test]
-    async fn the_route_takes_its_size_from_its_first_loaded_target() {
-        let fixture = Fixture::new(vec![("local", None), ("hosted", Some(TestModel::new(0.0)))])
+    async fn the_route_waits_for_its_first_target_and_takes_its_vectors_from_it() {
+        let wider = || {
+            let mut model = TestModel::new(0.0);
+            model.size = 8;
+            model
+        };
+        let error = Fixture::new(vec![("local", None), ("hosted", Some(wider()))])
             .await
-            .expect("hosted is loaded");
-        assert_eq!(fixture.router.size(), 4);
+            .expect_err("the first target is not loaded");
+        assert!(
+            error
+                .to_string()
+                .contains("Route 'embed' loads once its first target, 'local', loads"),
+            "{error}"
+        );
+
+        let fixture = Fixture::new(vec![
+            ("local", Some(TestModel::new(0.0))),
+            ("hosted", Some(wider())),
+        ])
+        .await
+        .expect("both are loaded");
+        assert_eq!(
+            fixture.router.size(),
+            4,
+            "the size of the first target's vectors"
+        );
+        assert!(
+            matches!(
+                fixture.router.checks()["hosted"].state,
+                CheckState::Failed(_)
+            ),
+            "hosted's vectors have another size"
+        );
+    }
+
+    /// A target that is loaded serves once its check passes: a request waits for the check
+    /// rather than passing over the target.
+    #[tokio::test]
+    async fn a_request_waits_for_the_check_of_a_loaded_target() {
+        let mut local = TestModel::new(0.0);
+        local.fails = Some(down);
+        let mut hosted = TestModel::new(0.01);
+        hosted.check_delay = Some(Duration::from_millis(200));
+        let hosted_requests = Arc::clone(&hosted.requests);
+        let store: EmbeddingStore = Arc::new(RwLock::new(HashMap::from([
+            ("local".to_string(), Arc::new(local) as Arc<dyn Embed>),
+            ("hosted".to_string(), Arc::new(hosted) as Arc<dyn Embed>),
+        ])));
+        let router = EmbeddingRouter::new(
+            "embed".to_string(),
+            &fallback_over(&["local", "hosted"]),
+            store,
+        )
+        .await
+        .expect("the route loads");
+        router
+            .embed(EmbeddingInput::String("hello".to_string()))
+            .await
+            .expect("hosted answers once its check passes");
+        assert_eq!(hosted_requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_every_target_refuses_is_an_input_error() {
+        let mut local = TestModel::new(0.0);
+        local.fails = Some(invalid_input);
+        let mut hosted = TestModel::new(0.0);
+        hosted.fails = Some(invalid_input);
+        let fixture = Fixture::new(vec![("local", Some(local)), ("hosted", Some(hosted))])
+            .await
+            .expect("both are loaded");
+        let error = fixture.embed().await.expect_err("every target refuses");
+        assert!(
+            matches!(error, EmbedError::FailedToPrepareInput { .. }),
+            "{error}"
+        );
     }
 
     #[tokio::test]

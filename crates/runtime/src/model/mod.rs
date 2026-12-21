@@ -39,6 +39,7 @@ mod tool_use_responses;
 mod util;
 mod wrapper;
 
+pub(crate) use chat::try_to_route_chat_model;
 pub use chat::{LLMChatCompletionsModelStore, LoadedChatModel, try_to_chat_model};
 pub use embed::{EmbeddingModelStore, try_to_embedding};
 pub use evaluate::{EvaluateModelStore, try_to_evaluate_model};
@@ -55,6 +56,8 @@ pub use tool_use_responses::ToolUsingResponses;
 #[derive(Clone)]
 pub struct LlmRuntimeStores {
     completion_llms: Arc<RwLock<LLMChatCompletionsModelStore>>,
+    /// Each chat model without its runtime tools, by name: what a route sends requests to.
+    chat_models_without_tools: Arc<RwLock<LLMChatCompletionsModelStore>>,
     responses_llms: Arc<RwLock<LLMResponsesModelStore>>,
     messages_llms: Arc<RwLock<LLMMessagesModelStore>>,
     evaluate_models: Arc<RwLock<EvaluateModelStore>>,
@@ -67,6 +70,7 @@ impl Default for LlmRuntimeStores {
     fn default() -> Self {
         Self {
             completion_llms: Arc::new(RwLock::new(HashMap::new())),
+            chat_models_without_tools: Arc::new(RwLock::new(HashMap::new())),
             responses_llms: Arc::new(RwLock::new(HashMap::new())),
             messages_llms: Arc::new(RwLock::new(HashMap::new())),
             evaluate_models: Arc::new(RwLock::new(HashMap::new())),
@@ -81,6 +85,13 @@ impl LlmRuntimeStores {
     #[must_use]
     pub fn completion_llms(&self) -> Arc<RwLock<LLMChatCompletionsModelStore>> {
         Arc::clone(&self.completion_llms)
+    }
+
+    /// Each chat model without its runtime tools, by name. A route sends its requests to these,
+    /// and runs its own tools above them.
+    #[must_use]
+    pub fn chat_models_without_tools(&self) -> Arc<RwLock<LLMChatCompletionsModelStore>> {
+        Arc::clone(&self.chat_models_without_tools)
     }
 
     #[must_use]

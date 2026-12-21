@@ -17,7 +17,8 @@ limitations under the License.
 use async_openai::{
     error::{ApiError, OpenAIError},
     types::chat::{
-        ChatCompletionResponseStream, CreateChatCompletionRequest, CreateChatCompletionResponse,
+        ChatCompletionResponseStream, ChatCompletionStreamOptions, CreateChatCompletionRequest,
+        CreateChatCompletionResponse, CreateChatCompletionStreamResponse,
     },
 };
 use chat_api::ApiErrorKind;
@@ -35,8 +36,8 @@ use crate::route::{Failure, Route, RouteError};
 /// Spicepod.
 ///
 /// The strategy picks the order in which the targets get the request. A target that fails
-/// before its first token, or sends none within the route's timeout, hands the request to the
-/// next target in that order. After the first token, the route stays with that target.
+/// before its first output, or sends none within the route's timeout, hands the request to the
+/// next target in that order. After the first output, the route stays with that target.
 pub struct RouterModel {
     route: Route,
     models: Arc<RwLock<HashMap<String, Arc<dyn Chat>>>>,
@@ -93,7 +94,7 @@ impl RouterModel {
             models.push(self.chat_model(name).await);
         }
         self.route
-            .serve(models, "sent no first token", attempt)
+            .serve(models, "sent no first output", attempt)
             .await
             .map_err(|e| route_error(&self.route.name, &e))
     }
@@ -114,35 +115,67 @@ fn failure_of(error: &OpenAIError) -> Failure {
 }
 
 /// The error a client gets when no target answered. When every target the route tried was
-/// rate limited, the error is a rate limit too.
+/// rate limited, the error is a rate limit too. When every one refused the request as invalid,
+/// the error is an invalid request.
 fn route_error(router_name: &str, error: &RouteError) -> OpenAIError {
+    let kind = if error.rate_limited() {
+        Some(ApiErrorKind::RateLimited)
+    } else if error.refused() {
+        Some(ApiErrorKind::InvalidRequest)
+    } else {
+        None
+    };
     OpenAIError::ApiError(ApiError {
         message: error.message(router_name),
-        r#type: error
-            .rate_limited()
-            .then(|| ApiErrorKind::RateLimited.error_type().to_string()),
+        r#type: kind.map(|kind| kind.error_type().to_string()),
         param: None,
         code: None,
     })
 }
 
-/// Opens `model`'s stream and waits for its first item, so a target that fails at once fails
-/// before the client sees anything and the next target gets the request.
-async fn first_chunk(
+/// Opens `model`'s stream and waits for its first output, so a target that fails before it
+/// sends any fails before the client sees anything, and the next target gets the request. The
+/// chunks before the first output, such as one that names only the role, go to the client with
+/// it.
+async fn first_output(
     model: Arc<dyn Chat>,
     req: CreateChatCompletionRequest,
     span: Span,
 ) -> Result<ChatCompletionResponseStream, Failure> {
-    let stream = model
+    let mut stream = model
         .chat_stream(req)
         .instrument(span)
         .await
         .map_err(|e| failure_of(&e))?;
-    let mut peekable = Box::pin(stream.peekable());
-    if let Some(Err(e)) = peekable.as_mut().peek().await {
-        return Err(failure_of(e));
+    let mut head = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| failure_of(&e))?;
+        let output = has_output(&chunk);
+        head.push(Ok(chunk));
+        if output {
+            return Ok(Box::pin(futures::stream::iter(head).chain(stream)));
+        }
     }
-    Ok(peekable)
+    Err(Failure::error(
+        "closed its stream before any output".to_string(),
+    ))
+}
+
+/// Whether `chunk` carries output: text, reasoning, a refusal, a tool call, or the end of an
+/// answer.
+fn has_output(chunk: &CreateChatCompletionStreamResponse) -> bool {
+    let text = |text: Option<&String>| text.is_some_and(|text| !text.is_empty());
+    chunk.choices.iter().any(|choice| {
+        choice.finish_reason.is_some()
+            || text(choice.delta.content.as_ref())
+            || text(choice.delta.reasoning_content.as_ref())
+            || text(choice.delta.refusal.as_ref())
+            || choice
+                .delta
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty())
+    })
 }
 
 #[async_trait::async_trait]
@@ -179,7 +212,7 @@ impl Chat for RouterModel {
         let span = Span::current();
         let public_name = self.route.name.clone();
         let stream = self
-            .serve(|model| first_chunk(model, req.clone(), span.clone()))
+            .serve(|model| first_output(model, req.clone(), span.clone()))
             .await?;
         Ok(Box::pin(stream.map_ok(move |mut chunk| {
             chunk.model.clone_from(&public_name);
@@ -187,24 +220,29 @@ impl Chat for RouterModel {
         })))
     }
 
+    /// Streams the request to its target, so the route's timeout limits the wait for the first
+    /// output as it does for a client that streams, and folds the stream into one response.
     async fn chat_request(
         &self,
-        req: CreateChatCompletionRequest,
+        mut req: CreateChatCompletionRequest,
     ) -> Result<CreateChatCompletionResponse, OpenAIError> {
         let span = Span::current();
-        let mut response = self
-            .serve(|model| {
-                let req = req.clone();
-                let span = span.clone();
-                async move {
-                    model
-                        .chat_request(req)
-                        .instrument(span)
-                        .await
-                        .map_err(|e| failure_of(&e))
-                }
-            })
+        req.stream = Some(true);
+        req.stream_options = Some(match req.stream_options.take() {
+            Some(mut options) => {
+                options.include_usage = Some(true);
+                options
+            }
+            None => ChatCompletionStreamOptions {
+                include_obfuscation: None,
+                include_usage: Some(true),
+            },
+        });
+        let stream = self
+            .serve(|model| first_output(model, req.clone(), span.clone()))
             .await?;
+        let mut response = llms::accumulate::accumulate(stream).await?;
+        response.object = "chat.completion".to_string();
         response.model.clone_from(&self.route.name);
         Ok(response)
     }
@@ -218,7 +256,6 @@ impl Chat for RouterModel {
 mod tests {
     use super::*;
     use crate::route::FAILURES_BEFORE_PASSED_OVER;
-    use async_openai::types::chat::CreateChatCompletionStreamResponse;
     use spicepod::component::route::RouteStrategy;
     use spicepod::component::route::RouteTarget;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -237,6 +274,12 @@ mod tests {
         RefusesTheRequest,
         /// With its own name, after this long.
         Slow(Duration),
+        /// A stream that opens with a chunk that carries no output, then fails.
+        FailsAfterAnEmptyChunk,
+        /// A stream with one chunk that carries no output, then its end.
+        ClosesBeforeAnyOutput,
+        /// Its own name at once, then the end of the answer after this long.
+        SlowToFinish(Duration),
     }
 
     /// A chat model that answers every request as `behavior` says, and counts them.
@@ -250,8 +293,10 @@ mod tests {
         async fn answer(&self) -> Result<(), OpenAIError> {
             self.requests.fetch_add(1, Ordering::Relaxed);
             match self.behavior {
-                Behavior::Answers => Ok(()),
-                Behavior::Slow(delay) => {
+                Behavior::Answers
+                | Behavior::FailsAfterAnEmptyChunk
+                | Behavior::ClosesBeforeAnyOutput => Ok(()),
+                Behavior::Slow(delay) | Behavior::SlowToFinish(delay) => {
                     tokio::time::sleep(delay).await;
                     Ok(())
                 }
@@ -288,6 +333,9 @@ mod tests {
             _req: CreateChatCompletionRequest,
         ) -> Result<CreateChatCompletionResponse, OpenAIError> {
             self.answer().await?;
+            if matches!(self.behavior, Behavior::FailsAfterAnEmptyChunk) {
+                return Err(server_error(self.name));
+            }
             Ok(serde_json::from_value(serde_json::json!({
                 "id": "1", "object": "chat.completion", "created": 0, "model": self.name,
                 "choices": [{"index": 0, "finish_reason": "stop",
@@ -300,20 +348,64 @@ mod tests {
             &self,
             _req: CreateChatCompletionRequest,
         ) -> Result<ChatCompletionResponseStream, OpenAIError> {
-            let failure = self.answer().await.err();
-            let chunk: CreateChatCompletionStreamResponse =
-                serde_json::from_value(serde_json::json!({
+            let chunk = |delta: serde_json::Value, finish_reason: Option<&str>| {
+                serde_json::from_value::<CreateChatCompletionStreamResponse>(serde_json::json!({
                     "id": "1", "object": "chat.completion.chunk", "created": 0, "model": self.name,
-                    "choices": [{"index": 0, "finish_reason": null,
-                        "delta": {"role": "assistant", "content": self.name}}]
+                    "choices": [{"index": 0, "finish_reason": finish_reason, "delta": delta}]
                 }))
-                .expect("chunk");
+                .expect("chunk")
+            };
+            match self.behavior {
+                Behavior::FailsAfterAnEmptyChunk => {
+                    self.requests.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Box::pin(futures::stream::iter([
+                        Ok(chunk(serde_json::json!({"role": "assistant"}), None)),
+                        Err(server_error(self.name)),
+                    ])));
+                }
+                Behavior::ClosesBeforeAnyOutput => {
+                    self.requests.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Box::pin(futures::stream::iter([Ok(chunk(
+                        serde_json::json!({"role": "assistant", "content": ""}),
+                        None,
+                    ))])));
+                }
+                Behavior::SlowToFinish(delay) => {
+                    self.requests.fetch_add(1, Ordering::Relaxed);
+                    let first = chunk(
+                        serde_json::json!({"role": "assistant", "content": self.name}),
+                        None,
+                    );
+                    let last = chunk(serde_json::json!({}), Some("stop"));
+                    return Ok(Box::pin(futures::stream::iter([Ok(first)]).chain(
+                        futures::stream::once(async move {
+                            tokio::time::sleep(delay).await;
+                            Ok(last)
+                        }),
+                    )));
+                }
+                _ => {}
+            }
+            let failure = self.answer().await.err();
+            let chunk = chunk(
+                serde_json::json!({"role": "assistant", "content": self.name}),
+                None,
+            );
             // A provider that fails mid-request often does so as the stream's first item.
             Ok(Box::pin(futures::stream::iter([match failure {
                 Some(e) => Err(e),
                 None => Ok(chunk),
             }])))
         }
+    }
+
+    fn server_error(name: &str) -> OpenAIError {
+        OpenAIError::ApiError(ApiError {
+            message: format!("{name} is down"),
+            r#type: Some("server_error".to_string()),
+            param: None,
+            code: None,
+        })
     }
 
     /// A route and the number of requests each of its loaded targets has had.
@@ -380,6 +472,20 @@ mod tests {
                 .content
                 .clone()
                 .unwrap_or_default())
+        }
+
+        /// The whole streamed answer.
+        async fn stream_all(&self) -> Result<String, OpenAIError> {
+            let mut stream = self.router.chat_stream(request()).await?;
+            let mut text = String::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                assert_eq!(chunk.model, "chat", "the route streams in its own name");
+                for choice in chunk.choices {
+                    text.push_str(choice.delta.content.as_deref().unwrap_or_default());
+                }
+            }
+            Ok(text)
         }
 
         async fn stream(&self) -> Result<String, OpenAIError> {
@@ -509,7 +615,7 @@ mod tests {
                 "{message}"
             );
             assert!(
-                message.contains("'slow' sent no first token within 50ms"),
+                message.contains("'slow' sent no first output within 50ms"),
                 "{message}"
             );
             let OpenAIError::ApiError(api_error) = error else {
@@ -541,6 +647,94 @@ mod tests {
                 ApiErrorKind::of(&api_error),
                 Some(ApiErrorKind::RateLimited)
             );
+        }
+
+        #[tokio::test]
+        async fn a_request_every_target_refuses_is_refused() {
+            let fixture = Fixture::new(
+                RouteStrategy::Fallback,
+                None,
+                &[
+                    ("a", None, Some(Behavior::RefusesTheRequest)),
+                    ("b", None, Some(Behavior::RefusesTheRequest)),
+                ],
+            );
+            let OpenAIError::ApiError(api_error) =
+                fixture.answer().await.expect_err("every target refuses")
+            else {
+                panic!("an API error");
+            };
+            assert_eq!(
+                ApiErrorKind::of(&api_error),
+                Some(ApiErrorKind::InvalidRequest),
+                "{api_error:?}"
+            );
+            assert!(
+                api_error.message.contains("'a'") && api_error.message.contains("'b'"),
+                "{}",
+                api_error.message
+            );
+        }
+
+        /// A provider often opens a stream with a chunk that names the role and carries no
+        /// output. Until the first output, the next target can still serve the request.
+        #[tokio::test]
+        async fn a_stream_that_fails_before_its_first_output_goes_to_the_next_target() {
+            let fixture = Fixture::new(
+                RouteStrategy::Fallback,
+                None,
+                &[
+                    ("local", None, Some(Behavior::FailsAfterAnEmptyChunk)),
+                    ("hosted", None, ANSWERS),
+                ],
+            );
+            assert_eq!(
+                fixture.stream_all().await.expect("hosted streams"),
+                "hosted"
+            );
+            assert_eq!(fixture.requests("local"), 1);
+        }
+
+        /// A stream that closes before any output, as from a server that answers a streamed
+        /// request with a body that is not a stream, is a failure: the next target gets the
+        /// request.
+        #[tokio::test]
+        async fn a_stream_that_closes_before_any_output_goes_to_the_next_target() {
+            let fixture = Fixture::new(
+                RouteStrategy::Fallback,
+                None,
+                &[
+                    ("local", None, Some(Behavior::ClosesBeforeAnyOutput)),
+                    ("hosted", None, ANSWERS),
+                ],
+            );
+            assert_eq!(fixture.answer().await.expect("hosted answers"), "hosted");
+            assert_eq!(
+                fixture.stream_all().await.expect("hosted streams"),
+                "hosted"
+            );
+            assert_eq!(fixture.requests("local"), 2);
+        }
+
+        /// The timeout limits the wait for the first output, whether or not the client streams:
+        /// a target that starts in time keeps the request however long its answer takes.
+        #[tokio::test]
+        async fn the_timeout_limits_the_first_token_and_not_the_whole_answer() {
+            let fixture = Fixture::new(
+                RouteStrategy::Fallback,
+                Some("50ms"),
+                &[
+                    (
+                        "local",
+                        None,
+                        Some(Behavior::SlowToFinish(Duration::from_millis(150))),
+                    ),
+                    ("hosted", None, ANSWERS),
+                ],
+            );
+            assert_eq!(fixture.answer().await.expect("local answers"), "local");
+            assert_eq!(fixture.stream_all().await.expect("local streams"), "local");
+            assert_eq!(fixture.requests("hosted"), 0);
         }
 
         #[tokio::test]

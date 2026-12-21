@@ -987,6 +987,12 @@ impl Runtime {
         self.llm_runtime_stores.completion_llms()
     }
 
+    /// Each chat model without its runtime tools, by name: what a route sends requests to.
+    #[must_use]
+    pub fn chat_models_without_tools(&self) -> Arc<RwLock<LLMChatCompletionsModelStore>> {
+        self.llm_runtime_stores.chat_models_without_tools()
+    }
+
     #[must_use]
     pub fn evaluate_models(&self) -> Arc<RwLock<crate::model::EvaluateModelStore>> {
         self.llm_runtime_stores.evaluate_models()

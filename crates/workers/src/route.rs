@@ -47,7 +47,7 @@ pub const PASSED_OVER_FOR: Duration = Duration::from_secs(30);
 /// the next one, so the route sees a target that got faster.
 pub const LATENCY_PROBE_EVERY: Duration = Duration::from_secs(10);
 
-/// How far one answer moves a target's average time to first token.
+/// How far one answer moves a target's average time to first output.
 const LATENCY_SMOOTHING: f64 = 0.3;
 
 /// A route over the models `targets` names, in the order the Spicepod lists them.
@@ -106,13 +106,13 @@ impl Health {
     }
 }
 
-/// A target's recent time to first token, for a `lowest_latency` route.
+/// A target's recent time to first output, for a `lowest_latency` route.
 #[derive(Default)]
 struct Latency(Mutex<LatencyState>);
 
 #[derive(Default)]
 struct LatencyState {
-    /// The moving average of the target's time to first token, once it has answered.
+    /// The moving average of the target's time to first output, once it has answered.
     average: Option<Duration>,
     /// When the target last got a request.
     last_request: Option<Instant>,
@@ -208,7 +208,7 @@ impl Failure {
     }
 
     /// The target did not answer within `limit`: it `failed_to` do something in time, such as
-    /// send its first token.
+    /// send its first output.
     fn timed_out(limit: Duration, failed_to: &str) -> Self {
         Self {
             outcome: Outcome::Timeout,
@@ -249,6 +249,14 @@ impl RouteError {
         matches!(self, Self::AllFailed(failures)
             if !failures.is_empty()
                 && failures.iter().all(|(_, failure)| failure.outcome == Outcome::RateLimited))
+    }
+
+    /// Whether every target the route tried refused the request as invalid, so the request is
+    /// at fault and not the targets.
+    pub(crate) fn refused(&self) -> bool {
+        matches!(self, Self::AllFailed(failures)
+            if !failures.is_empty()
+                && failures.iter().all(|(_, failure)| !failure.counts_against_target))
     }
 }
 
@@ -308,7 +316,7 @@ impl Route {
         }
     }
 
-    /// `pool` from the fastest target to the slowest, by average time to first token, with the
+    /// `pool` from the fastest target to the slowest, by average time to first output, with the
     /// targets that have not answered yet last. The target that went longest without a request
     /// comes first instead, when that is [`LATENCY_PROBE_EVERY`] or longer.
     fn latency_order(&self, mut pool: Vec<usize>, now: Instant) -> Vec<usize> {
@@ -334,7 +342,7 @@ impl Route {
     /// Sends a request to the targets in turn, with `attempt`, until one answers. `models` holds
     /// each target's model, in list order, or `None` for a target that is not loaded. A target
     /// that does not answer within the route's timeout `failed_to` do something in time, such as
-    /// send its first token.
+    /// send its first output.
     pub(crate) async fn serve<M, T, F, Fut>(
         &self,
         mut models: Vec<Option<M>>,
@@ -640,12 +648,12 @@ mod tests {
             ("local".to_string(), Failure::error("is down".to_string())),
             (
                 "hosted".to_string(),
-                Failure::timed_out(Duration::from_millis(1500), "sent no first token"),
+                Failure::timed_out(Duration::from_millis(1500), "sent no first output"),
             ),
         ]);
         assert_eq!(
             failures.message("chat"),
-            "All models in model router 'chat' failed: 'local' is down; 'hosted' sent no first token within 1500ms"
+            "All models in model router 'chat' failed: 'local' is down; 'hosted' sent no first output within 1500ms"
         );
         assert!(!failures.rate_limited());
         assert!(

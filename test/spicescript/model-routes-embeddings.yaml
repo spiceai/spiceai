@@ -2,8 +2,8 @@ name: model-routes-embeddings
 duration: 30s
 description: >
   An embeddings route: an `embeddings` entry with `route` in place of `from`.
-  The route loads once a target loads, even when the Spicepod lists it first,
-  and answers `/v1/embeddings` in its own name from its first target. When
+  The route loads once its first target loads, even when the Spicepod lists the
+  route first, and answers `/v1/embeddings` in its own name from that target. When
   that target fails, the next target that makes vectors in the route's space
   answers. A target that makes vectors in another space (another model) never
   gets a request, and the log says why. When every target it tries is rate

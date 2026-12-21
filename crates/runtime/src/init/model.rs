@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-use crate::model::try_to_evaluate_model;
+use crate::model::{try_to_evaluate_model, try_to_route_chat_model};
 use crate::{
     Runtime, model::ENABLE_MODEL_SUPPORT_MESSAGE,
     model::provider_models::get_available_models_hint, status,
@@ -193,21 +193,7 @@ impl Runtime {
             redact::redact_source_credentials(&m.from)
         );
 
-        // TODO: Have downstream code using model parameters to accept `Hashmap<String, Value>`.
-        // This will require handling secrets with `Value` type.
-        let p = m
-            .params
-            .clone()
-            .iter()
-            .map(|(k, v)| {
-                let k = k.clone();
-                match v.as_str() {
-                    Some(s) => (k, s.to_string()),
-                    None => (k, v.to_string()),
-                }
-            })
-            .collect::<HashMap<_, _>>();
-        let params = get_params_with_secrets(self.secrets(), &p).await;
+        let params = self.model_params(m).await;
 
         // A node other than the first of a distributed model never reads the weights: the first
         // reads them and sends each node its share, so the files need exist only there.
@@ -279,9 +265,31 @@ impl Runtime {
         }
     }
 
+    /// `m`'s params, with their secrets.
+    async fn model_params(&self, m: &SpicepodModel) -> HashMap<String, SecretString> {
+        // TODO: Have downstream code using model parameters to accept `Hashmap<String, Value>`.
+        // This will require handling secrets with `Value` type.
+        let p = m
+            .params
+            .iter()
+            .map(|(k, v)| {
+                let k = k.clone();
+                match v.as_str() {
+                    Some(s) => (k, s.to_string()),
+                    None => (k, v.to_string()),
+                }
+            })
+            .collect::<HashMap<_, _>>();
+        get_params_with_secrets(self.secrets(), &p).await
+    }
+
     /// Loads `m`, whose `route` is `route`: a model that sends each request to one of the
     /// Spicepod's other models. The route checks which of its targets are loaded on each
     /// request, so it loads at once, before or after its targets.
+    ///
+    /// The route's params, such as its system prompt and tools, apply to each request it
+    /// serves. Its targets serve without their own tools: a target's tool loop would run inside
+    /// an attempt that the route can abandon for the next target.
     async fn try_load_route(&self, m: &SpicepodModel, route: &ModelRoute) -> Result<(), Error> {
         let _guard = TimeMeasurement::new(
             &metrics::models::LOAD_DURATION_MS,
@@ -325,13 +333,37 @@ impl Runtime {
         let router = workers::RouterModel::new(
             m.name.clone(),
             route,
-            self.completion_llms(),
+            self.chat_models_without_tools(),
             self.model_capabilities(),
         );
+        let params = self.model_params(m).await;
+        let chat =
+            match try_to_route_chat_model(m, &params, Arc::new(self.clone()), Arc::new(router))
+                .await
+            {
+                Ok(chat) => chat,
+                Err(e) => {
+                    let err = Error::FailedToLoadLLM {
+                        name: m.name.clone(),
+                        source: Box::new(e),
+                    };
+                    metrics::models::LOAD_ERROR.add(1, &[]);
+                    self.status.update_model(
+                        &m.name,
+                        status::ComponentStatus::error_with_message(err.to_string()),
+                    );
+                    tracing::warn!("{err}");
+                    return Err(err);
+                }
+            };
+        self.chat_models_without_tools()
+            .write()
+            .await
+            .insert(m.name.clone(), chat.without_tools());
         self.completion_llms()
             .write()
             .await
-            .insert(m.name.clone(), Arc::new(router));
+            .insert(m.name.clone(), chat.chat);
         tracing::info!("Model [{}] deployed, ready for inferencing", m.name);
         metrics::models::COUNT.add(
             1,
@@ -395,6 +427,10 @@ impl Runtime {
             // ready reports its limits too. A hosted model's come from its provider's model
             // API, read once per endpoint and kept, so `/v1/models` reads the kept copy.
             let _ = chat.chat.token_limits().await;
+            self.chat_models_without_tools()
+                .write()
+                .await
+                .insert(m.name.clone(), chat.without_tools());
             let completion_llms = self.completion_llms();
             completion_llms
                 .write()
@@ -449,6 +485,10 @@ impl Runtime {
         let mut llm_map = completion_llms.write().await;
         llm_map.remove(&m.name);
         drop(llm_map);
+        self.chat_models_without_tools()
+            .write()
+            .await
+            .remove(&m.name);
 
         let responses_llms = self.responses_llms();
         let mut responses_map = responses_llms.write().await;
@@ -1370,6 +1410,171 @@ mod tests {
             !rt.completion_llms().read().await.contains_key("local"),
             "the route loaded before its target"
         );
+    }
+
+    /// An `OpenAI` provider that answers every chat request and keeps each request's body. It
+    /// answers a streamed request as a stream.
+    #[derive(Default)]
+    struct Recorder {
+        bodies: parking_lot::Mutex<Vec<Value>>,
+    }
+
+    async fn recorded_chat(
+        State(recorder): State<Arc<Recorder>>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let stream = body["stream"].as_bool() == Some(true);
+        recorder.bodies.lock().push(body);
+        if !stream {
+            return Json(json!({
+                "id": "chatcmpl-1", "object": "chat.completion", "created": 0, "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            }))
+            .into_response();
+        }
+        let chunk = |delta: Value, finish_reason: Value, usage: Value| {
+            let chunk = json!({
+                "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 0, "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+                "usage": usage
+            });
+            format!("data: {chunk}\n\n")
+        };
+        let events = [
+            chunk(
+                json!({"role": "assistant", "content": ""}),
+                Value::Null,
+                Value::Null,
+            ),
+            chunk(json!({"content": "ok"}), Value::Null, Value::Null),
+            chunk(
+                json!({}),
+                json!("stop"),
+                json!({"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}),
+            ),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            events,
+        )
+            .into_response()
+    }
+
+    /// A model named `name` served by a new [`Recorder`].
+    async fn model_recorded_by(recorder: &Arc<Recorder>, name: &str) -> SpicepodModel {
+        let routes = Router::new()
+            .route("/v1/chat/completions", post(recorded_chat))
+            .with_state(Arc::clone(recorder));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the mock provider");
+        let address = listener.local_addr().expect("mock provider address");
+        tokio::spawn(async move { axum::serve(listener, routes).await });
+        let mut model = SpicepodModel::new("openai:gpt-4o-mini", name);
+        for (key, value) in [
+            ("endpoint", format!("http://{address}/v1")),
+            ("openai_api_key", "test-key".to_string()),
+        ] {
+            model.params.insert(key.to_string(), Value::String(value));
+        }
+        model
+    }
+
+    /// The client calls the route, so the route's params decide the system prompt and the tools
+    /// the client gets, whichever target serves. A target serves without its own tools: its
+    /// tool loop would run inside an attempt that the route can abandon for the next target.
+    #[tokio::test]
+    async fn a_route_serves_its_targets_without_their_tools_and_with_its_own_params() {
+        let recorder = Arc::new(Recorder::default());
+        let mut local = model_recorded_by(&recorder, "local").await;
+        for (key, value) in [
+            ("tools", json!("list_datasets")),
+            ("system_prompt", json!("Be brief.")),
+            ("temperature", json!(0.1)),
+            ("top_p", json!(0.5)),
+        ] {
+            local.params.insert(key.to_string(), value);
+        }
+        let mut plain = route_model("plain", &["local"]);
+        for (key, value) in [
+            ("system_prompt", json!("Answer in French.")),
+            ("temperature", json!(0.7)),
+        ] {
+            plain.params.insert(key.to_string(), value);
+        }
+        let mut with_tools = route_model("with_tools", &["local"]);
+        with_tools.params.insert(
+            "tools".to_string(),
+            Value::String("list_datasets".to_string()),
+        );
+        let app = AppBuilder::new("routes")
+            .with_model(local.clone())
+            .with_model(plain.clone())
+            .with_model(with_tools.clone())
+            .build();
+        let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+        Arc::clone(&rt).load_tools().await;
+        for model in [&local, &plain, &with_tools] {
+            rt.try_load_model(model).await.expect("the model loads");
+        }
+        let request: async_openai::types::chat::CreateChatCompletionRequest =
+            serde_json::from_value(json!({
+                "model": "route",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .expect("a request");
+        let tools_offered = |body: &Value| -> Vec<String> {
+            body["tools"].as_array().map_or_default(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
+                    .collect()
+            })
+        };
+
+        for (route, route_prompt, temperature, tools) in [
+            (
+                "plain",
+                Some("Answer in French."),
+                0.7,
+                Vec::<String>::new(),
+            ),
+            ("with_tools", None, 0.1, vec!["list_datasets".to_string()]),
+        ] {
+            let model = rt
+                .completion_llms()
+                .read()
+                .await
+                .get(route)
+                .cloned()
+                .expect("the route serves");
+            let response = model
+                .chat_request(request.clone())
+                .await
+                .expect("local answers");
+            assert_eq!(response.model, route);
+            let body = recorder.bodies.lock().last().cloned().expect("a request");
+            assert_eq!(tools_offered(&body), tools, "{route}: {body}");
+            assert_eq!(
+                (body["temperature"].as_f64(), body["top_p"].as_f64()),
+                (Some(temperature), Some(0.5)),
+                "{route}: {body}"
+            );
+            let system: Vec<&str> = body["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .filter(|message| message["role"] == "system")
+                .filter_map(|message| message["content"].as_str())
+                .collect();
+            assert_eq!(system.first(), Some(&"Be brief."), "{route}: {body}");
+            if let Some(prompt) = route_prompt {
+                assert_eq!(system.get(1), Some(&prompt), "{route}: {body}");
+            }
+        }
     }
 
     #[tokio::test]
