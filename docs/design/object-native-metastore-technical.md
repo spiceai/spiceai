@@ -799,8 +799,9 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   `AdvanceSeq` moves the high-water mark forward only.
 - **Live files,** keyed by (snapshot, path): path, rows, bytes, min/max `seq`,
   digest, and the footer statistics its writer recorded (`FileEntry`).
-  `AddFiles` adds them under a snapshot, and `RemoveFiles` removes a snapshot's
-  files. A file's statistics live only in its entry: no scan saves any apart
+  `AddFiles` adds them under a snapshot, `RemoveFiles` removes a snapshot's
+  files, and `ReplaceFiles` swaps a compaction's inputs for its outputs in the
+  current snapshot ([Compaction in place](#compaction-in-place)). A file's statistics live only in its entry: no scan saves any apart
   from it, so they leave with the entry. A file recorded without them (its
   statistics failed to serialize, or a rebuild listed a file this process did
   not write) reads its footer.
@@ -909,17 +910,16 @@ acknowledgement point. Per dataset, the state holds its tables, unresolved
   API does not change.
 
 Every guarded operation is actions plus guards in one record: a compaction
-removes its inputs' snapshots and adds its outputs; an overwrite removes every
+replaces its inputs with its outputs in the current snapshot; an overwrite removes every
 live file and adds the new ones; on-conflict deletions add deletion vectors and
 files together; a schema change that invalidates statistics sets the schema and
 clears them together.
 
-**Where it is going: file-level actions** (decision S3). Today's actions are
-scoped by snapshot, as the SQLite catalog is. Running maintenance beside the
-writer needs actions that name files, such as replacing a
-compaction's input files with its outputs guarded by the inputs being live, and
-per-file group membership and applied cutoffs, so that a compaction conflicts
-only with commits that touch its inputs.
+**Where it is going: file-level actions** (decision S3). Most actions are
+scoped by snapshot, as the SQLite catalog is. A compaction's commit names files
+(`ReplaceFiles`, guarded by its inputs being live); running maintenance beside
+the writer also needs per-file group membership and applied cutoffs, so that a
+compaction conflicts only with commits that touch its inputs.
 
 Model: `delete-coverage`, `delete-coverage-no-cold`, `dataset-prepare-cutoff-cap`, `dataset-prepare-no-cutoff-cap`, `pk-index*`, `pk-index-checkpoint-no-refresh`, `cold-promotion`, `cold-promotion-no-input-removal`.
 
@@ -1281,8 +1281,9 @@ write, the object-native placement did not show the file. The same test counted
   same snapshot (an inline flush, a mem-tier checkpoint) never commits them. A
   retry after an unknown outcome writes new keys.
 - **Other writes write once too.** Overwrites, compaction outputs and
-  deletion vectors write under new names. A compaction names the files it
-  carries unchanged in place, so nothing is copied.
+  deletion vectors write under new names. A compaction names only the files it
+  read and wrote ([Compaction in place](#compaction-in-place)), so nothing is
+  copied.
 - **A keyed write into a new protected snapshot commits once.** A write that
   may replace rows (an upsert-mode write, a CDC burst into a keyed table, or
   any write into a table that holds tombstones) goes into a new protected
@@ -1379,6 +1380,95 @@ write, the object-native placement did not show the file. The same test counted
   uploads that never complete.
 
 The model's `data-files*` runs check the rules ([Data-files model](#data-files-model)).
+
+### Compaction in place
+
+A small-file compaction of a table in the object-native location commits one
+`ReplaceFiles` action on the table's current snapshot: its inputs leave the
+snapshot's manifest, its outputs join it, and the position deletes the outputs
+already apply retire with the inputs. The snapshot id does not change, and no
+other file's entry does. A full rewrite, an overwrite, a reload and cold
+promotion still commit a new snapshot.
+
+**Why.** A compaction that committed a new snapshot restated every live file in
+it, carried the files appended during its encode into it, and held writers from
+that carry until its head CAS. Its manifest also gave every file a new
+`(snapshot, path)` key and one merged `seq` range, so most checkpoint pages
+changed at each compaction and uploaded again, and the replaced snapshot's delta
+repeated most live files (#17333). In place, the record names only the files
+the compaction read and wrote, appends commute with it, and the checkpoint
+pages of files it did not touch keep their bytes.
+
+**The action and its guards.** `ReplaceFiles { table_id, snapshot_id, inputs,
+outputs, applied_deletes }` applies only when:
+
+- `snapshot_id` is the table's current snapshot;
+- every input is a file of that snapshot's manifest;
+- the position deletes whose target file is an input, matched by file name, are
+  exactly `applied_deletes`: a delete that landed on an input after the
+  compaction read it names rows the outputs still hold, and a vector the
+  compaction applied that was replaced since names other rows;
+- each output is a new file, as for `AddFiles`, and is not an input, and no
+  retired file becomes live again (the guards every record keeps).
+
+Every output keeps the `seq` range its writer recorded, which covers the rows of
+its inputs only. `apply` retires the inputs and the applied vectors because
+they leave the live set, as for every record, and rebases the kept deltas of
+replaced snapshots that resolve through the current one, as any change in place
+does ([Replaced snapshots](#data-files-retirement-and-orphans)). A build that
+does not know the action refuses the record.
+
+**A race is not a corruption.** A guard that fails while a writer applies a
+record it built is otherwise a defect of the writer's own checks, and stops the
+log until the process restarts. The guards above meet ordinary races instead:
+a delete or an overwrite applied since the compaction read the table. `apply`
+reports them as lost (`ApplyError::Lost`); the writer then changes nothing,
+answers `ChangeOvertaken`, and keeps the log running. The compaction drops its
+outputs, which no record names, and a later pass picks again.
+
+**A position delete names a live file.** A delete is planned against the files
+a scan listed. If a compaction retired its target file since, the rows are in
+the compaction's outputs, and a vector on the retired file would leave them
+visible. So the writer refuses a record whose new deletion vector, in an object
+or inline, targets a file that no live snapshot names, as lost, and the delete
+is planned again against the outputs. A `Prepare`'s deletes are checked at the
+`Prepare`: its tables stay reserved until the `Resolve`, which must then
+commit. The check is the writer's, not `apply`'s. `apply` also replays the log
+and loads checkpoints, where a refusal fails the dataset's open: a record an
+older build committed, or a checkpoint that keeps a vector whose file has gone,
+must still load. A committed record passed the check when its writer applied
+it. Remapping a lost delete onto the outputs instead of planning it again is
+the next step ([Lost races](#lost-races)).
+
+**The commit.** The pass encodes its outputs at final keys with no table lock
+held, as before; the files stay in the writer's uncommitted set, so the orphan
+sweep keeps away from them. Then, holding the table's write lock for as long
+as it takes to check and buffer: the inputs are still in the listing, the
+picked files' delete vectors have the lengths it applied, no earlier commit's
+outcome is unknown, and it withdraws the sorted-run claim and the maintained
+aggregates of the current file set before buffering the record. It releases
+the lock and commits the buffered record by its own head CAS. Accepted, it
+publishes the change to the in-memory listing under the listing fence: the
+inputs out, the outputs in, a new listing generation. Refused as lost, it drops
+the outputs. An unknown outcome is read back from the head: the record landed
+if and only if the head names the outputs as live or retired. A pass that reads
+back "not landed" deletes only files the head does not name.
+
+Model: `replace-in-place`, `replace-in-place-overwrite`,
+`replace-in-place-two-passes`, `replace-in-place-carry-switch` hold;
+`replace-in-place-two-passes-no-input-guard` (two passes over one file both
+land), `replace-in-place-no-applied-deletes-guard` (a delete that landed during
+the pass comes back), `replace-in-place-delete-no-source-live-guard` (a delete
+on a retired input leaves its row in the output),
+`replace-in-place-carry-switch-no-snapshot-guard` (after a switch that carries
+the inputs, the replace edits the replaced snapshot's manifest and its output
+is stranded) and `replace-in-place-readback-ignores-head` (a pass deletes a
+live output) each find a violation. `replace-in-place-overwrite-no-snapshot-guard`
+holds: an overwrite retires every input, so the input guard alone refuses the
+replace; the snapshot guard is needed only once a snapshot switch carries files
+while a compaction runs, which no switch does today (cold promotion and full
+rewrites hold the compaction lock). `replace-in-place-no-output-name-guard`
+holds: a resent record's inputs were retired by its first copy.
 
 ### Deletion vectors under CDC
 
@@ -1721,8 +1811,10 @@ their own (decision D2). The sweeps run in the writer's process.
   T; a durable removal time is deferred.
 - Scans hold nothing back: T alone protects a query, on the sweeping instance as
   on any other. A restore point holds the table's file deletions.
-- **Snapshots share files.** A compaction keeps a file it carries in place, so
-  several snapshots can name one file. Per-file retirement needs nothing more:
+- **Snapshots share files.** A record that makes a new snapshot keeps the files
+  it carries in place, so several snapshots can name one file. A compaction
+  committed in place makes no snapshot ([Compaction in place](#compaction-in-place)).
+  Per-file retirement needs nothing more:
   a carried file is never removed, so it is never retired. A snapshot-level rule
   that keeps only the files live snapshots reference is not enough once files
   are shared ([Data-files model](#data-files-model)).
@@ -1733,9 +1825,11 @@ A query captures a snapshot and resolves its manifest (each file's entry and the
 commit-sequence range the snapshot tags it with) for up to T. So the state keeps
 a snapshot a record replaces until T has passed. Keeping it as a full manifest
 grows the state, and every checkpoint, with replaced snapshots times live files
-(#17333): a compaction carries most files into its new snapshot and stamps one
-merged range on all of them, so each replaced snapshot repeats nearly every
-live file's entry with an older range. And since only files are retired,
+(#17333): a compaction that made a new snapshot carried most files into it and
+stamped one merged range on all of them, so each replaced snapshot repeated
+nearly every live file's entry with an older range. A compaction committed in
+place replaces no snapshot ([Compaction in place](#compaction-in-place)), but
+overwrites, full rewrites and cold promotion still do. And since only files are retired,
 nothing ever forgot a replaced snapshot's entries for files still live.
 
 - **Live snapshots keep full manifests.** A record that replaces snapshot S
@@ -2174,9 +2268,18 @@ H.
   `SetFileStats` (9) and `RemoveFileStats` (10) as no-ops because per-file
   statistics come from the file entry or its [footer](#statistics).
 - **Upgrade compatibility:** a feature is read by release N and
-  written from N+1.
+  written from N+1. Before the format freezes at 2.5.0, a new action may be
+  read and written from the same release: `ReplaceFiles` (49) is, so a build
+  without it refuses a dataset a newer build compacted, with the message above.
+- **A new check on an existing action runs where a writer builds records, not
+  in `apply`.** `apply` replays logs older builds wrote and loads checkpoints,
+  and must accept every record they committed; a record that fails the newer
+  check there would make the dataset fail to open. The writer checks each
+  record it builds, so no record it commits fails the check
+  ([Compaction in place](#compaction-in-place)).
 
-Model: `unknown-action-refusal`, `unknown-action-skip`.
+Model: `unknown-action-refusal`, `unknown-action-skip`, `unknown-action-upgrade`,
+`unknown-action-upgrade-check-in-apply`.
 
 ## Concurrent writers
 
@@ -2240,8 +2343,8 @@ target committed earlier:
 |---|---|---|---|---|
 | append | commute | commute | commute | commute |
 | keyed write | commute | blind upserts: commute (the later commit's `seq`s win); a write whose form depended on a read: retryable | commute (outputs inherit input sequences) | commute |
-| maintenance | commute | commute | conflict iff inputs intersect | rebasable: remap its positions onto my outputs |
-| position delete | commute | commute | rebasable: remap onto its outputs | commute |
+| maintenance | commute | commute | conflict iff inputs intersect | retryable: the applied-deletes guard refuses me and I re-plan; later rebasable (remap its positions onto my outputs) |
+| position delete | commute | commute | retryable: the live-target check refuses me and I am planned again; later rebasable (remap onto its outputs) | commute |
 
 A position delete that leaves no row in a file takes the file out of the
 snapshot in the same record instead of writing a vector for it. Against
@@ -2259,7 +2362,10 @@ is a conflict, never a silent success. If the delete commits first, the
 compaction applies it or re-plans. Compactions keep mappings while any position
 delete planned before them can still retry.
 
-Model: `position-delete*`.
+A compaction committed in place takes the retryable class today, both ways
+([Compaction in place](#compaction-in-place)).
+
+Model: `position-delete*`, `replace-in-place*`.
 
 ### Concurrent ingest writers
 

@@ -541,7 +541,11 @@ scoped by snapshot (`AddFiles`, `RemoveFiles`, `AddDeleteFiles`,
 `SetCurrentSnapshot`), which is enough for one writer. Maintenance beside the writer
 needs file-level actions, such as replacing a compaction's input files with its
 outputs, guarded by the inputs being live, so that compaction can run beside
-other writers and conflict only with commits that touch its inputs.
+other writers and conflict only with commits that touch its inputs. A
+compaction commits this way: `ReplaceFiles` swaps its inputs for its outputs in
+the current snapshot, appends commute with it, and it neither restates the
+table's other files nor holds writers while it commits.
+*Details:* [Compaction in place](object-native-metastore-technical.md#compaction-in-place).
 
 ## Data files
 
@@ -556,7 +560,8 @@ the file is its commit, and a keyed write, such as an upsert or a CDC burst,
 commits its files, the deletes that hide the rows it replaces, and its source
 position in that one record. A crash leaves the whole write or none of it, so
 recovery has nothing to finish. A retry after an unknown outcome writes new
-keys, so no key is written twice. A compaction names the files it carries
+keys, so no key is written twice. A compaction names only its inputs and
+outputs, and a record that makes a new snapshot names the files it carries
 unchanged, so snapshots share files. Delta Lake, Iceberg, Hudi, Lance, DuckLake
 and SlateDB all write data files this way.
 *Details:* [Writing at final keys](object-native-metastore-technical.md#writing-at-final-keys).
