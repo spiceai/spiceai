@@ -10338,8 +10338,9 @@ impl CayenneTableProvider {
                 // Cached optimizer statistics are column-indexed against the
                 // old schema width (DataFusion expects column_statistics.len()
                 // == schema width); re-derive from the raw blob at the evolved
-                // width. A blob that no longer deserializes (widened column
-                // stat dtypes) degrades to None — unknown stats, never wrong.
+                // width, once it is restated there as the commit restated the
+                // persisted one. A blob that cannot be restated leaves them
+                // None, unknown stats, never wrong.
                 // An outstanding row delta cannot retain its exact baseline.
                 // A decimal *scale* change cannot re-derive: the blob's
                 // unscaled integers would decode at the new scale (123.45 at
@@ -10355,6 +10356,20 @@ impl CayenneTableProvider {
                     stats_cache.optimizer_inexact = None;
                     stats_cache.count_exact = false;
                 } else {
+                    stats_cache.raw = stats_cache.raw.take().and_then(|raw| {
+                        if current.fields() == plan.evolved_schema.fields() {
+                            return Some(raw);
+                        }
+                        let statistics_blob = crate::stats::restate_serialized_stats(
+                            &raw.statistics_blob,
+                            &current,
+                            &plan.evolved_schema,
+                        )?;
+                        Some(TableStatistics {
+                            statistics_blob,
+                            ..raw
+                        })
+                    });
                     let df_stats = stats_cache
                         .raw
                         .as_ref()
@@ -49081,15 +49096,31 @@ impl CayenneTableProvider {
                     .widened_bounds_blob(&existing.statistics_blob)
                     .unwrap_or_else(|| existing.statistics_blob.clone())
             }
-            Some(existing) => accumulator
-                .merged_file_statistics_blob(&existing.statistics_blob)
-                .unwrap_or_else(|| {
+            Some(existing) => {
+                if let Some(merged) =
+                    accumulator.merged_file_statistics_blob(&existing.statistics_blob)
+                {
+                    merged
+                } else {
+                    // The aggregate bounds rows this write's statistics do not, so it
+                    // is not replaced by them: the record keeps no column bounds, and
+                    // the next write merges into that.
+                    let Some(unbounded) =
+                        crate::stats::serialized_stats_without_bounds(&self.table_schema())
+                    else {
+                        return abandon(
+                            "the table's statistics could not be merged with this write's",
+                        );
+                    };
                     tracing::warn!(
-                        "Failed to merge table stats for {}; replacing with current write",
-                        self.table_metadata.table_name
+                        "{}",
+                        crate::stats::unmergeable_statistics_warning(
+                            &self.table_metadata.table_name
+                        )
                     );
-                    new_blob.clone()
-                }),
+                    unbounded
+                }
+            }
             None => new_blob,
         };
         let published_ndv = existing_stats

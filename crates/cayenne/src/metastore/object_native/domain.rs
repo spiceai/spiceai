@@ -1323,6 +1323,47 @@ impl Inner {
         Ok(table_stats_action(stats, blob, ndv))
     }
 
+    /// The actions that keep table `table_id`'s statistics in step with the
+    /// record that changes its schema from `from` to `to`. A change that
+    /// reinterprets the stored bounds (`drop_statistics`, a decimal scale or
+    /// time unit) clears them. Any other restates the aggregate at `to`
+    /// ([`crate::stats::restate_serialized_stats`]), since it decodes only at
+    /// the types it was recorded at; one that cannot be restated is cleared.
+    /// Unchanged fields leave the statistics as they are.
+    pub(super) async fn schema_change_statistics(
+        &self,
+        table_id: &str,
+        from: &arrow_schema::Schema,
+        to: &arrow_schema::Schema,
+        drop_statistics: bool,
+    ) -> CatalogResult<Vec<Action>> {
+        let cleared = || {
+            vec![
+                actions::clear_table_stats(table_id),
+                Action::new(Kind::ClearColdStats(actions::table(table_id))),
+            ]
+        };
+        if drop_statistics {
+            return Ok(cleared());
+        }
+        if from.fields() == to.fields() {
+            return Ok(Vec::new());
+        }
+        let Some(stats) = self.reader.get_table_statistics(table_id).await? else {
+            return Ok(Vec::new());
+        };
+        let Some(statistics_blob) =
+            crate::stats::restate_serialized_stats(&stats.statistics_blob, from, to)
+        else {
+            return Ok(cleared());
+        };
+        let restated = TableStatistics {
+            statistics_blob,
+            ..stats
+        };
+        Ok(vec![self.table_stats_action(&restated).await?])
+    }
+
     /// The reference to `bytes` for table `table_id`'s statistics: the stored
     /// one when it holds them, else a new upload.
     pub(super) async fn stats_blob(&self, table_id: &str, bytes: &[u8]) -> CatalogResult<ObjRef> {
@@ -1948,19 +1989,19 @@ impl Domain {
         else {
             return Ok(());
         };
-        refuse_stored_column_name(&inner.reader.get_table(&name).await?, schema)?;
-        let schema = crate::cayenne_catalog::serialize_schema_ipc_base64(schema.as_ref())?;
-        let reference = inner.blob(table_id, schema.as_bytes()).await?;
+        let stored = inner.reader.get_table(&name).await?;
+        refuse_stored_column_name(&stored, schema)?;
+        let serialized = crate::cayenne_catalog::serialize_schema_ipc_base64(schema.as_ref())?;
+        let reference = inner.blob(table_id, serialized.as_bytes()).await?;
         let mut batch = vec![Action::new(Kind::SetSchema(proto::SetSchema {
             table_id: table_id.to_string(),
             schema: Some(reference),
         }))];
-        if drop_statistics {
-            batch.extend([
-                actions::clear_table_stats(table_id),
-                Action::new(Kind::ClearColdStats(actions::table(table_id))),
-            ]);
-        }
+        batch.extend(
+            inner
+                .schema_change_statistics(table_id, &stored.schema, schema, drop_statistics)
+                .await?,
+        );
         inner.commit(batch).await
     }
 }
@@ -2149,12 +2190,15 @@ impl Inner {
                     table_id: stored.table_id.clone(),
                     schema: Some(schema),
                 })));
-                if plan.reinterprets_stored_bounds() {
-                    batch.extend([
-                        actions::clear_table_stats(&stored.table_id),
-                        Action::new(Kind::ClearColdStats(actions::table(&stored.table_id))),
-                    ]);
-                }
+                batch.extend(
+                    self.schema_change_statistics(
+                        &stored.table_id,
+                        &stored.schema,
+                        &plan.evolved_schema,
+                        plan.reinterprets_stored_bounds(),
+                    )
+                    .await?,
+                );
             }
         }
         if !batch.is_empty() {

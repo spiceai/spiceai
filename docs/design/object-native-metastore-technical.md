@@ -1567,7 +1567,16 @@ hint (`statistics_to_inexact`).
   too wide for that
   stores them as a blob. They describe the latest state
   only, as DuckLake's do; a scan of an older snapshot uses per-file statistics.
-  A schema change that invalidates them clears them in the same record.
+  A schema change that invalidates them clears them in the same record. Any
+  other restates them at the new types in the record that sets the schema
+  (`SetTableStats` beside `SetSchema`), since the column statistics decode only
+  at the types they were recorded at. A value is kept only when it converts to
+  the new type and back unchanged, so a widening keeps every bound. A column
+  the change adds, a retyped column's byte size, and an aggregate that does not
+  decode at the old types are left unknown. A write whose statistics do not
+  merge into the stored aggregate (one an earlier build left at a column's old
+  types) publishes one with no column bounds, never its own alone, since its
+  own bound only its rows.
 - **Publishing NDV sketches.** A record republishes the published sketches
   until some column's estimate moves by 10%, or the oldest unpublished write is
   ten minutes old; the writer carries the merged sketches in memory meanwhile,
