@@ -429,8 +429,7 @@ impl MCPConfig {
                 let args = shell_words::split(
                     params
                         .get("mcp_args")
-                        .map(ExposeSecret::expose_secret)
-                        .unwrap_or_default(),
+                        .map_or_default(ExposeSecret::expose_secret),
                 )
                 .context(InvalidMcpArgsSnafu)?;
 

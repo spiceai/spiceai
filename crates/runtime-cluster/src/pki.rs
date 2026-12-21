@@ -288,8 +288,7 @@ impl ClusterPkiBundle {
     #[must_use]
     pub fn self_subject(&self) -> String {
         self.self_identity()
-            .map(|identity| identity.subject().to_string())
-            .unwrap_or_default()
+            .map_or_default(|identity| identity.subject().to_string())
     }
 
     /// Whether this node's own certificate is valid for `host` — the check a TLS
@@ -338,8 +337,7 @@ impl ClusterPkiBundle {
                             .end_entity_cert()
                             .ok()
                             .and_then(PeerIdentity::from_certificate)
-                            .map(|identity| identity.subject().to_string())
-                            .unwrap_or_default();
+                            .map_or_default(|identity| identity.subject().to_string());
                         tracing::error!(
                             "{}",
                             crate::peer::advertise_address_mismatch_message(

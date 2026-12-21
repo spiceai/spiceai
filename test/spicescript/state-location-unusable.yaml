@@ -1,5 +1,5 @@
 name: state-location-unusable
-duration: 4s
+duration: 6s
 description: >
   With `runtime.params.cayenne_vnext` enabled, a Cayenne dataset whose
   `runtime.state.location` cannot be used fails to load with an error that

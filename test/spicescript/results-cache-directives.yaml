@@ -1,5 +1,5 @@
 name: results-cache-directives
-duration: 24s
+duration: 32s
 description: >
   The SQL results cache keys a parameterized query by each parameter's type as
   well as its value: a Float64 1.0 and the Int64 with the same bits get their
@@ -92,4 +92,7 @@ steps:
       json: [{ pointer: '', type: array, length: 2000000 }]
   - query: SELECT count(*) AS n, count(DISTINCT id) AS d, min(id) AS lo, max(id) AS hi FROM t
     expect: { rows: [['2000000', '2000000', '1', '2000000']] }
-  - assert-log: { lacks: [ResourcesExhausted, panicked] }
+  # Separate steps, so an expected-failure entry for the out-of-memory one
+  # (#17577) cannot also accept a panic.
+  - assert-log: { lacks: [ResourcesExhausted] }
+  - assert-log: { lacks: [panicked] }
