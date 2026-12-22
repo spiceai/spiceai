@@ -195,8 +195,9 @@ async fn a_listing_rebuilt_after_an_append_or_a_compaction_collects_only_new_fil
         "after an append, only the appended file's statistics are collected"
     );
 
-    // A subset pass merges the first two files and carries the other three
-    // into its new snapshot under their keys.
+    // A subset pass merges the first two files. The table is in the
+    // object-native location with no primary key, so the pass commits in place:
+    // the snapshot keeps its id and the other three files.
     let snapshot_id = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Relaxed);
     let credits = provider
@@ -226,7 +227,25 @@ async fn a_listing_rebuilt_after_an_append_or_a_compaction_collects_only_new_fil
             .expect("the subset rewrite runs"),
         "the subset rewrite commits"
     );
-    assert_ne!(provider.get_current_snapshot_id(), snapshot_id);
+    let listed_after: Vec<String> = provider
+        .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
+        .await
+        .expect("list the current snapshot")
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(
+        (
+            provider.get_current_snapshot_id() == snapshot_id,
+            listed_after.len(),
+            listed_after
+                .iter()
+                .any(|path| candidate.paths.contains(&path.as_str())),
+        ),
+        (true, 4, false),
+        "the pass committed in place: the snapshot kept, three files left and one output, \
+         no merged file: {listed_after:?}"
+    );
 
     provider.scan_file_statistics.clear();
     let before = collected(&provider);

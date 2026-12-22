@@ -1052,10 +1052,21 @@ async fn object_native_datalake_move_holds_an_inline_entry_off_until_it_lands() 
     );
 }
 
-/// Adds a position delete of two rows of each of `merged.vortex` and
-/// `carried.vortex`, and returns the delete files' ids, in that order.
+/// Records `merged.vortex` and `carried.vortex` in the current snapshot, adds
+/// a position delete of two rows of each, and returns the delete files' ids,
+/// in that order. A delete names a live file, as a delete the engine plans
+/// does.
 async fn add_position_deletes(catalog: &Arc<dyn MetadataCatalog>, table_id: &str) -> [String; 2] {
     let names = ["merged.vortex", "carried.vortex"];
+    let snapshot = current_snapshot(catalog).await;
+    let rows: Vec<SnapshotFile> = names
+        .iter()
+        .map(|name| file_row(table_id, &snapshot, name, 10))
+        .collect();
+    catalog
+        .upsert_current_snapshot_files(table_id, &snapshot, &rows)
+        .await
+        .expect("record the files the deletes name");
     for name in names {
         catalog
             .add_delete_file(crate::metadata::DeleteFile {

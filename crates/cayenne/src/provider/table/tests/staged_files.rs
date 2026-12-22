@@ -734,9 +734,13 @@ async fn a_batch_commits_into_the_snapshot_current_at_commit(
         }
     };
     let replaced_by = provider.get_current_snapshot_id();
-    assert_ne!(
-        replaced_by, staged_in,
-        "precondition: {replacement:?} replaced the snapshot the batches were staged in"
+    // A small-file pass on this table (object-native location, no primary key)
+    // commits in place, keeping the snapshot; the others replace it.
+    assert_eq!(
+        replaced_by == staged_in,
+        matches!(replacement, Replacement::SmallFileCompaction),
+        "precondition: {replacement:?} replaced the snapshot the batches were staged in, or, \
+         for a small-file pass, committed in place"
     );
     assert_eq!(
         collect_id_value_pairs(&ctx, provider, name).await,
@@ -1081,10 +1085,13 @@ async fn compaction_and_bake_keep_committed_batches() {
         .compact_current_snapshot_small_files()
         .await
         .expect("compact the small files");
-    assert_ne!(
+    // The table is in the object-native location with no primary key, so the
+    // pass commits in place: the snapshot keeps its id, and the one file below
+    // shows the pass committed.
+    assert_eq!(
         provider.get_current_snapshot_id(),
         before_small,
-        "precondition: a small-file compaction committed"
+        "precondition: the small-file compaction committed in place"
     );
     assert_eq!(
         current_ranges(provider).await,

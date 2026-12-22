@@ -1195,19 +1195,35 @@ async fn ids_after_reopen(provider: &CayenneTableProvider, name: &str) -> Vec<i6
     scan_sorted_ids(&reopened).await
 }
 
-/// Requires `compacted` (a pass run while `staged` was open) to have replaced
-/// `snapshot`, then publishes `staged` and requires every row once, now and
-/// after a reopen.
+/// The files the table's current snapshot names, by path.
+async fn current_files(provider: &CayenneTableProvider) -> std::collections::BTreeSet<String> {
+    provider
+        .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
+        .await
+        .expect("list the current snapshot")
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// Requires `compacted` (a pass run while `staged` was open) to have committed:
+/// it replaced `snapshot`, or, committed in place, kept it and changed its
+/// files from `files_before`. Then publishes `staged` and requires every row
+/// once, now and after a reopen.
 async fn assert_the_streamed_append_joins_the_compaction(
     provider: &CayenneTableProvider,
     name: &str,
     snapshot: &str,
+    files_before: &std::collections::BTreeSet<String>,
     compacted: bool,
     staged: CayenneCdcWrite,
 ) {
+    let replaced = provider.get_current_snapshot_id() != snapshot;
+    let changed_in_place = !replaced && current_files(provider).await != *files_before;
     assert!(
-        compacted && provider.get_current_snapshot_id() != snapshot,
-        "the compaction commits while the streamed append is open (committed: {compacted})"
+        compacted && (replaced || changed_in_place),
+        "the compaction commits while the streamed append is open (committed: {compacted}, \
+         snapshot replaced: {replaced}, its files changed in place: {changed_in_place})"
     );
     staged
         .finish()
@@ -1245,6 +1261,7 @@ async fn a_subset_rewrite_of_a_keyless_table_commits_while_a_streamed_append_is_
         paths: files[..2].iter().map(|(path, _)| path.as_str()).collect(),
         total_bytes: files[..2].iter().map(|(_, size)| *size).sum(),
     };
+    let files_before = current_files(&provider).await;
     let staged = stage_streamed_append(&provider, 1_000..1_050).await;
     let compacted = provider
         .rewrite_current_snapshot_small_file_subset(
@@ -1260,6 +1277,7 @@ async fn a_subset_rewrite_of_a_keyless_table_commits_while_a_streamed_append_is_
         &provider,
         NAME,
         &snapshot_id,
+        &files_before,
         compacted,
         staged,
     )
@@ -1274,6 +1292,7 @@ async fn a_full_rewrite_of_a_keyless_table_commits_while_a_streamed_append_is_op
         insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
     }
     let snapshot_id = provider.get_current_snapshot_id();
+    let files_before = current_files(&provider).await;
     let staged = stage_streamed_append(&provider, 1_000..1_050).await;
     let compacted = provider
         .rewrite_current_snapshot_for_compaction_tracked(None)
@@ -1283,6 +1302,7 @@ async fn a_full_rewrite_of_a_keyless_table_commits_while_a_streamed_append_is_op
         &provider,
         NAME,
         &snapshot_id,
+        &files_before,
         compacted,
         staged,
     )
@@ -1300,6 +1320,7 @@ async fn a_small_file_pass_on_a_keyless_table_runs_while_a_streamed_append_is_op
         insert_batch(&provider, rows(i * 50..(i + 1) * 50)).await;
     }
     let snapshot_id = provider.get_current_snapshot_id();
+    let files_before = current_files(&provider).await;
     let staged = stage_streamed_append(&provider, 1_000..1_050).await;
     let trigger = provider.context.compaction_picker_config().trigger_files;
     provider
@@ -1313,6 +1334,7 @@ async fn a_small_file_pass_on_a_keyless_table_runs_while_a_streamed_append_is_op
         &provider,
         NAME,
         &snapshot_id,
+        &files_before,
         compacted,
         staged,
     )
@@ -1605,6 +1627,17 @@ async fn cancel_a_compaction_after_its_commit_is_accepted(
     rewrite: Rewrite,
 ) {
     let snapshot = provider.get_current_snapshot_id();
+    let catalog_files = async |snapshot: &str| -> std::collections::BTreeSet<String> {
+        provider
+            .catalog()
+            .get_snapshot_files(provider.table_id(), snapshot)
+            .await
+            .expect("read the snapshot's files from the catalog")
+            .into_iter()
+            .map(|file| file.file_path)
+            .collect()
+    };
+    let files_before = catalog_files(&snapshot).await;
     let held_before = *checkpoints.held.borrow();
     let mut held = checkpoints.held.subscribe();
     // Armed once the rewrite is about to commit, so the upload it holds is the
@@ -1654,9 +1687,14 @@ async fn cancel_a_compaction_after_its_commit_is_accepted(
         .await
         .expect("read the table from its catalog")
         .current_snapshot_id;
-    assert_ne!(
-        in_catalog, snapshot,
-        "premise: the catalog's current snapshot is the {rewrite:?} compaction's"
+    // Accepted: the catalog's current snapshot is the compaction's, or, for one
+    // committed in place, the same snapshot with the compaction's files.
+    let replaced = in_catalog != snapshot;
+    let changed_in_place = !replaced && catalog_files(&snapshot).await != files_before;
+    assert!(
+        replaced || changed_in_place,
+        "premise: the catalog holds the {rewrite:?} compaction's commit (snapshot replaced: \
+         {replaced}, its files changed in place: {changed_in_place})"
     );
 }
 
