@@ -2273,6 +2273,128 @@ async fn a_pass_declined_on_a_held_lock_runs_after_the_manifest_rebuild_retry() 
     );
 }
 
+/// A compaction committed in place keeps the snapshot id, so it retires its
+/// inputs' secondary index runs itself, as a change of snapshot does: a table
+/// nobody scans after the pass still returns their memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_in_place_retires_its_inputs_index_runs_without_a_scan() {
+    use crate::metadata::ObjectStoreConfig;
+    use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+    use object_store::memory::InMemory;
+
+    const NAME: &str = "flat_index_runs";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog = ObjectNativeCatalog::open_or_create_at(
+        Arc::clone(&bucket),
+        ObjectStorePath::from("state/cayenne/v1/catalog"),
+        "s3://bucket/state/cayenne/v1",
+    )
+    .await
+    .expect("open the object-native catalog");
+    catalog.init().await.expect("init the catalog");
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder(NAME)
+    );
+    let schema = id_value_schema();
+    let ctx = SessionContext::new();
+    let provider = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
+        .with_object_store(ObjectStoreConfig {
+            url: url::Url::parse(&data_url).expect("data url"),
+            store: Arc::clone(&bucket),
+        })
+        .with_secondary_indexes(vec![vec!["id".to_string()]])
+        .create(CreateTableOptions {
+            table_name: NAME.to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url.clone(),
+            partition_column: None,
+            vortex_config: four_file_count_trigger(),
+        })
+        .await
+        .expect("create the placed table");
+    assert!(
+        provider.data_in_object_native_location(),
+        "precondition: the table is placed"
+    );
+    for i in 0..4 {
+        insert_batch(&provider, id_value_rows(&schema, i * 100, 100)).await;
+    }
+    let listed = list_current(&provider).await;
+    assert_eq!(listed.files.len(), 4, "fixture: one file per append");
+    let index = provider
+        .lookup_index
+        .as_ref()
+        .map(Arc::clone)
+        .expect("the table keeps a lookup index");
+    let covered = |paths: &[&str]| {
+        let view = index.published();
+        paths.iter().filter(|path| view.covers(path)).count()
+    };
+    let all: Vec<&str> = listed.files.iter().map(|(path, _)| path.as_str()).collect();
+    // Point lookups build the index over every file.
+    let lookups = SessionContext::new();
+    lookups
+        .register_table("t", Arc::new(provider.clone_for_write()))
+        .expect("register the table");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while covered(&all) < all.len() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lookup index never covered the four files: {} of {}",
+            covered(&all),
+            all.len()
+        );
+        lookups
+            .sql("SELECT value FROM t WHERE id = 7")
+            .await
+            .expect("plan the lookup")
+            .collect()
+            .await
+            .expect("run the lookup");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let candidate = subset_candidate_of_first_two(&listed.files);
+    let committed = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        )
+        .await
+        .expect("the subset rewrite runs");
+    assert!(committed, "the pass committed");
+    assert_eq!(
+        provider.get_current_snapshot_id(),
+        listed.snapshot_id,
+        "precondition: the pass committed in place"
+    );
+
+    // No scan from here: only the pass can retire the inputs' runs.
+    let inputs: Vec<&str> = candidate.paths.clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while covered(&inputs) > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lookup index still holds runs of {} of the pass's {} inputs",
+            covered(&inputs),
+            inputs.len()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let unpicked: Vec<&str> = all[2..].to_vec();
+    assert_eq!(
+        covered(&unpicked),
+        2,
+        "the files the pass left keep their runs"
+    );
+}
+
 /// A table whose data is in the object-native location commits its subset
 /// rewrite in place: it reads its picked files where they are, and its commit
 /// replaces them with the files it wrote in the current snapshot, which keeps

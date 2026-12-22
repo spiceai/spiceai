@@ -32918,9 +32918,9 @@ impl CayenneTableProvider {
             None,
         ) else {
             lost("the catalog holds a delete of a file it picked that it did not read");
-            self.cleanup_failed_compaction_snapshot(new_snapshot_id)
-                .await;
-            return self
+            // The reload releases the writers; the outputs are deleted after,
+            // so writers do not wait on the store's deletes.
+            let reloaded = self
                 .reload_deletes_unless_sealed(
                     PositionRewriteGuards {
                         _write: write,
@@ -32931,6 +32931,9 @@ impl CayenneTableProvider {
                     &no_carried,
                 )
                 .await;
+            self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                .await;
+            return reloaded;
         };
         let retired = split.retired;
         let retired_ids: Vec<String> = retired
@@ -33027,6 +33030,9 @@ impl CayenneTableProvider {
             // Also leaves the sorted-run claim withdrawn: the outputs overlap the
             // files the pass left.
             self.publish_current_snapshot_files_changed_under_held_fence();
+            // The snapshot id stays, so retire the inputs' secondary index runs
+            // here, as a snapshot change does.
+            self.spawn_lookup_index_reconcile();
             outcome.disarm();
             self.retire_position_deletes(picked_names, None);
             self.reclaim_yield_inputs
