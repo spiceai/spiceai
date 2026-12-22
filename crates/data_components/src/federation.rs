@@ -1792,7 +1792,7 @@ mod tests {
             .prepare(sql)
             .map_err(|error| format!("SQLite refused it: {error}"))?;
         let width = statement.column_count();
-        let mut rows = statement
+        let rows = statement
             .query_map([], |row| {
                 (0..width)
                     .map(|index| {
