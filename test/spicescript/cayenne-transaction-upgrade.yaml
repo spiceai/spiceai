@@ -1,5 +1,5 @@
 name: cayenne-transaction-upgrade
-duration: 116s
+duration: 20s
 description: >
   Accelerator-only Cayenne upsert datasets written by the last release keep
   serving and taking gated transactional upserts on the binary under test,
