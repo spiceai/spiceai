@@ -2562,6 +2562,10 @@ async fn a_late_append_during_compaction_stays_in_place() {
         .new_files_since_last_compaction
         .load(Ordering::Acquire);
 
+    // Hand the post-write task back, or the drain waits on it forever.
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_IDLE, Ordering::Release);
     provider.quiesce().await;
     let reopen_ctx = SessionContext::new();
     let reopened =
@@ -2701,6 +2705,89 @@ impl PlacedFourFiles {
         .await
         .expect("reopen the placed table")
     }
+}
+
+/// A compaction in place whose input another writer of the table took out of
+/// the snapshot after the pass looked up its inputs, with the pass already
+/// holding writers, loses on the record's input guard: the pass reports
+/// nothing committed, the catalog keeps the other writer's change, and no row
+/// of the taken file comes back through the pass's outputs, nor is any row of
+/// the other picked file doubled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_in_place_loses_to_a_writer_that_took_an_input() {
+    let placed = PlacedFourFiles::new("flat_in_place_input_taken").await;
+    let provider = &placed.provider;
+    let listed = list_current(provider).await;
+    assert_eq!(listed.files.len(), 4, "fixture: one file per append");
+    let candidate = subset_candidate_of_first_two(&listed.files);
+    let taken = candidate.paths[0].to_string();
+
+    // Inside the commit, writers held: another writer of the table retires
+    // the first picked file through the catalog, writing nothing in its place.
+    let catalog = Arc::clone(provider.catalog());
+    let table_id = provider.table_id().to_string();
+    let snapshot = listed.snapshot_id.clone();
+    let race_input = taken.clone();
+    *provider.test_in_place_before_buffer_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            catalog
+                .commit_replace_files(
+                    &table_id,
+                    &snapshot,
+                    &[race_input],
+                    &[],
+                    crate::catalog::SnapshotManifest {
+                        files: &[],
+                        full_text_run: None,
+                        lookup_runs: &[],
+                    },
+                )
+                .await
+                .expect("the other writer takes the file");
+        })
+    }));
+
+    let committed = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+            listed.credits,
+        )
+        .await
+        .expect("the pass runs");
+    let hook_ran = provider.test_in_place_before_buffer_hook.lock().is_none();
+    let reopened = placed.reopen().await;
+    let named: BTreeSet<String> = reopened
+        .catalog()
+        .get_snapshot_files(reopened.table_id(), &listed.snapshot_id)
+        .await
+        .expect("the snapshot's manifest")
+        .into_iter()
+        .map(|file| file.file_path)
+        .collect();
+    let expected_named: BTreeSet<String> = listed
+        .files
+        .iter()
+        .map(|(name, _)| name.clone())
+        .filter(|name| *name != taken)
+        .collect();
+    let rows = scan_sorted_ids(&reopened).await;
+    let mut distinct = rows.clone();
+    distinct.dedup();
+    assert_eq!(
+        (
+            committed,
+            hook_ran,
+            reopened.get_current_snapshot_id() == listed.snapshot_id,
+            named == expected_named,
+            rows.len(),
+            distinct.len(),
+        ),
+        (false, true, true, true, 300, 300),
+        "committed, the other writer ran inside the commit, the snapshot kept, the files named {named:?} (expected {expected_named:?}), rows, distinct rows"
+    );
 }
 
 /// On a table in the object-native location, a delete that takes a file out of
