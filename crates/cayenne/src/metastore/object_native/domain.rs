@@ -504,8 +504,7 @@ impl Domain {
         let buffered = crate::catalog::reads_buffered();
         // A scope holding a change to this dataset reads it through the
         // state's lease, which serves the scope that change.
-        let holds_change = crate::catalog::held_changes()
-            .is_some_and(|held| held.actions_for(&self.name[..]).is_some());
+        let holds_change = crate::catalog::held_changes().is_some_and(|held| held.holds_any());
         let published = if holds_change {
             None
         } else if buffered {
@@ -1362,6 +1361,17 @@ impl Inner {
             let committed = self.commit_applied(actions, false).await;
             self.enter_held_view().await;
             return committed;
+        }
+        // A later write of the scope that rewrote an inline row or a data
+        // file's deletes an earlier one also rewrote would have built its
+        // rewrite on the state before the earlier one, and committing both
+        // would bring back rows the earlier one removed.
+        let earlier = held_targets(&held.actions_for(&self.dataset).unwrap_or_default());
+        if let Some(target) = held_targets(&actions).intersection(&earlier).next() {
+            return Err(invalid(format!(
+                "Failed to apply a change to dataset '{}', so the change was not made: two writes of one statement rewrote {target}",
+                self.dataset
+            )));
         }
         // Stamped once, here: the scope reads the change as it commits.
         let mut actions = actions;
@@ -4472,4 +4482,30 @@ mod tests {
              folder under the table's directory, and keeps the other's by digest"
         );
     }
+}
+
+/// The inline rows and data files' deletes `actions` rewrite: what a later
+/// write of the same one-change scope must not rewrite again.
+fn held_targets(actions: &[Action]) -> std::collections::BTreeSet<String> {
+    let mut targets = std::collections::BTreeSet::new();
+    for action in actions {
+        match action.kind.as_ref() {
+            Some(Kind::UpdateInlinedData(update)) => {
+                targets.insert(format!("inline row {}", update.id));
+            }
+            Some(Kind::RemoveInlinedData(remove)) => {
+                targets.extend(remove.ids.iter().map(|id| format!("inline row {id}")));
+            }
+            Some(Kind::AddDeleteFiles(add) | Kind::AddInlineDeleteFiles(add)) => {
+                targets.extend(
+                    add.files
+                        .iter()
+                        .filter_map(|file| file.source.as_ref())
+                        .map(|source| format!("the deletes of data file {source}")),
+                );
+            }
+            _ => {}
+        }
+    }
+    targets
 }

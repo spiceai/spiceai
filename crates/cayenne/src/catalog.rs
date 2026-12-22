@@ -1526,10 +1526,16 @@ impl AfterCommit {
         let commit = HELD_CHANGES.scope(Arc::clone(held), async {
             match held.take() {
                 Some((_, actions)) => {
+                    // Before the hand-over: applying the change buffers it,
+                    // and a buffer may start the record's upload and head
+                    // write before `commit_held` returns. Only a stale base,
+                    // refused before anything applies, leaves it unsent.
+                    held.reached_log
+                        .store(true, std::sync::atomic::Ordering::Release);
                     let applied = catalog.commit_held(table_id, base, actions).await;
-                    if !matches!(applied, Ok(false)) {
+                    if matches!(applied, Ok(false)) {
                         held.reached_log
-                            .store(true, std::sync::atomic::Ordering::Release);
+                            .store(false, std::sync::atomic::Ordering::Release);
                     }
                     applied
                 }
@@ -1799,6 +1805,11 @@ impl HeldChanges {
             .as_ref()
             .filter(|(held_dataset, _)| held_dataset == dataset)
             .map(|(_, actions)| actions.clone())
+    }
+
+    /// Whether the scope holds a change to any dataset.
+    pub(crate) fn holds_any(&self) -> bool {
+        self.held.lock().is_some()
     }
 
     /// Take the held change: its dataset and its actions, oldest first. The

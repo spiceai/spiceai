@@ -6621,19 +6621,12 @@ async fn a_keyless_update_is_one_head_write_and_readers_never_see_it_in_part() {
     };
     let set_v = "UPDATE ledger SET v = v + 1 WHERE id <= 10";
     let move_key = "UPDATE ledger SET id = id + 1000, v = v + 1 WHERE id <= 10";
-    // Moves ids 1..=10 onto the existing ids 11..=20, which the upsert then
-    // replaces: the insert leg's conflict delete lands in the same files or
-    // inline rows the UPDATE's own delete leg changed.
+    // Moves ids 1..=10 onto the existing ids 11..=20. The UPDATE is refused
+    // and changes nothing, as on trunk ("the new 'id' of 10 rows match a key
+    // already stored, so nothing was changed").
     let onto_existing = "UPDATE ledger SET id = id + 10, v = v + 1 WHERE id <= 10";
-    let changed = (100, expected_sum(1, 100) + 10);
-    // Spec: rows 1..=10 (v = 10 * id) leave, and rows 11..=20 are replaced
-    // by v = 10 * (id - 10) + 1: 90 rows, whose sum is 48,960.
-    let onto_existing_after = (
-        90,
-        expected_sum(1, 100) - expected_sum(1, 10) - expected_sum(11, 20)
-            + expected_sum(1, 10)
-            + 10,
-    );
+    let changed = Some((100, expected_sum(1, 100) + 10));
+    let onto_existing_after = None;
     let cases: Vec<(&str, Vec<&str>, Option<OnConflict>, VortexConfig, &str, _)> = vec![
         ("keyless files", vec![], None, vortex_config(), set_v, changed),
         // Rows 1..=10 are spread over three files, one per INSERT.
@@ -6718,17 +6711,40 @@ async fn a_keyless_update_is_one_head_write_and_readers_never_see_it_in_part() {
             after_held = Some(held);
         }
         setup.faults.clear_rules();
-        tokio::time::timeout(std::time::Duration::from_secs(30), update)
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), update)
             .await
             .expect("the UPDATE ends")
-            .expect("update task")
-            .expect("the UPDATE succeeds");
+            .expect("update task");
+        eprintln!(
+            "{label}: UPDATE {:?}; records since: {:?}",
+            outcome.as_ref().map(|_| ()),
+            &log_action_kinds(&setup.store, "ledger").await[records_before.len()..]
+        );
+        let after = match (after, outcome) {
+            (Some(after), outcome) => {
+                outcome.expect("the UPDATE succeeds");
+                after
+            }
+            (None, Err(error)) => {
+                assert!(
+                    error.to_string().contains("rows match a key already stored, so nothing was changed"),
+                    "{label}: {error}"
+                );
+                before
+            }
+            (None, Ok(_)) => panic!("{label}: the UPDATE onto stored keys was not refused"),
+        };
         let writes = dataset_head_writes(&setup, from);
         let records_after = log_action_kinds(&setup.store, "ledger").await;
         let new_records = records_after[records_before.len()..].to_vec();
         let data_records: Vec<_> = new_records
             .iter()
-            .filter(|record| record.iter().any(|kind| kind != "SetTableStats"))
+            // Statistics and sequence reservations change no row.
+            .filter(|record| {
+                record
+                    .iter()
+                    .any(|kind| kind != "SetTableStats" && kind != "AdvanceSeq")
+            })
             .collect();
         eprintln!("{label}: records the UPDATE and its maintenance added {new_records:?}");
         eprintln!("{label}: reader during held head writes saw {seen:?}; head writes {}", writes.len());
@@ -6736,7 +6752,7 @@ async fn a_keyless_update_is_one_head_write_and_readers_never_see_it_in_part() {
         if final_state != after {
             failures.push(format!("{label}: final {final_state:?} != {after:?}"));
         }
-        if seen.is_empty() {
+        if seen.is_empty() && after != before {
             failures.push(format!("{label}: no head write was held, so no reader ran during one"));
         }
         if !seen.iter().all(|seen| *seen == Some(before) || *seen == Some(after)) {
@@ -6749,7 +6765,7 @@ async fn a_keyless_update_is_one_head_write_and_readers_never_see_it_in_part() {
         {
             failures.push(format!("{label}: a reader between head writes saw {between_reads:?}"));
         }
-        if data_records.len() != 1 {
+        if data_records.len() != usize::from(after != before) {
             failures.push(format!("{label}: the UPDATE's rows and deletes span {} records: {data_records:?}", data_records.len()));
         }
     }
@@ -6889,5 +6905,117 @@ fn succeeded_or_failed(
     match result {
         Ok(_) => *succeeded += 1,
         Err(error) => failed.push(error.to_string()),
+    }
+}
+
+/// Count and sum, or the error a query returns while the table reloads.
+async fn try_count_and_sum(ctx: &SessionContext, name: &str) -> Result<(i64, i64), String> {
+    let batches = ctx
+        .sql(&format!("SELECT count(*), coalesce(sum(v), 0) FROM {name}"))
+        .await
+        .map_err(|error| error.to_string())?
+        .collect()
+        .await
+        .map_err(|error| error.to_string())?;
+    let batch = &batches[0];
+    let value = |column: usize| {
+        batch
+            .column(column)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("int64 column")
+            .value(0)
+    };
+    Ok((value(0), value(1)))
+}
+
+/// A keyless UPDATE cancelled after its record's head write landed, but
+/// before it learned so, has an unknown outcome from its own point of view:
+/// the table reads its state back and serves the UPDATE's rows, never the
+/// state before it with the committed record's rows unpublished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyless_update_cancelled_with_its_landed_head_write_unanswered_is_read_back() {
+    for (label, config) in [
+        ("keyless files", vortex_config()),
+        ("keyless inline", VortexConfig::default()),
+    ] {
+        let (setup, _catalog, _table, ctx) =
+            create_keyed_with_config("ledger", &[], None, config).await;
+        run(
+            &ctx,
+            "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+        )
+        .await;
+        let before = (100, expected_sum(1, 100));
+        let after = (100, expected_sum(1, 100) + 10);
+        let records_before = log_action_kinds(&setup.store, "ledger").await.len();
+        let dataset = setup
+            .data_prefix
+            .strip_suffix("/data")
+            .expect("data prefix")
+            .to_string();
+        let is_head = move |path: &Path| {
+            path.as_ref().starts_with(&dataset) && path.as_ref().ends_with("head")
+        };
+        setup.faults.arm(Op::Cas, is_head.clone(), Fault::Hold);
+        let update = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                ctx.sql("UPDATE ledger SET v = v + 1 WHERE id <= 10")
+                    .await?
+                    .collect()
+                    .await
+            }
+        });
+        let wait = std::time::Duration::from_secs(5);
+        let mut after_held = None;
+        let mut cancelled_unanswered = false;
+        while let Ok(held) =
+            tokio::time::timeout(wait, setup.faults.wait_held(after_held)).await
+        {
+            setup.faults.arm(Op::Cas, is_head.clone(), Fault::Hold);
+            tokio::time::timeout(wait, setup.faults.deliver(held))
+                .await
+                .expect("deliver the head write")
+                .expect("the head write lands");
+            let records = log_action_kinds(&setup.store, "ledger").await;
+            let landed_data = records[records_before..].iter().any(|record| {
+                record
+                    .iter()
+                    .any(|kind| kind != "SetTableStats" && kind != "AdvanceSeq")
+            });
+            if landed_data {
+                update.abort();
+                cancelled_unanswered = true;
+                break;
+            }
+            setup.faults.respond(held).expect("answer the head write");
+            after_held = Some(held);
+        }
+        setup.faults.clear_rules();
+        assert!(cancelled_unanswered, "{label}: the UPDATE's record landed while its head write was held");
+        let _ = update.await;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut reads = Vec::new();
+        loop {
+            let read = try_count_and_sum(&ctx, "ledger").await;
+            let done = read == Ok(after);
+            reads.push(read);
+            if done || Instant::now() > deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        eprintln!(
+            "{label}: {} reads after the cancellation; first {:?}, last {:?}",
+            reads.len(),
+            reads.first(),
+            reads.last()
+        );
+        assert_eq!(reads.last(), Some(&Ok(after)), "{label}: the landed UPDATE is read back");
+        assert!(
+            !reads.iter().any(|read| read.as_ref().is_ok_and(|read| *read != before && *read != after)),
+            "{label}: a read saw part of the UPDATE: {reads:?}"
+        );
     }
 }

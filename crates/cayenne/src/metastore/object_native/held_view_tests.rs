@@ -277,6 +277,14 @@ async fn hold_then_commit<F: std::future::Future<Output = ()>>(
             .await
             .expect("hold the second row");
         assert_eq!(leased_inline_rows(catalog, table_id).await, 2, "the scope reads its held row");
+        assert_eq!(
+            crate::catalog::read_buffered(catalog.get_inlined_data_stats(table_id))
+                .await
+                .expect("the scope's buffered read")
+                .record_count,
+            2,
+            "the scope's catalog reads see its held row"
+        );
     })
     .await;
     between.await;
@@ -339,4 +347,47 @@ async fn a_held_change_over_a_changed_table_commits_nothing() {
         .await
         .expect("commit a later row");
     assert_eq!(leased_inline_rows(&catalog, &table_id).await, 3);
+}
+
+/// Two writes of one scope that rewrite the same inline row: the second is
+/// refused, since it was built on the state its scope's first rewrite
+/// replaces, and nothing of either reaches the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scope_that_rewrites_one_inline_row_twice_is_refused() {
+    let (catalog, table_id) = catalog_with_one_row().await;
+    let stored = catalog
+        .get_inlined_data(&table_id)
+        .await
+        .expect("read the stored row");
+    assert_eq!(stored.len(), 1);
+    let rewrite = || {
+        let mut row = stored[0].clone();
+        row.data_ipc = vec![4, 5, 6];
+        row
+    };
+    let (second, _after, held) = crate::catalog::with_one_change_commits(async {
+        catalog
+            .commit_inlined_mutation(&table_id, vec![rewrite()], vec![], vec![], 0, vec![])
+            .await
+            .expect("hold the first rewrite");
+        catalog
+            .commit_inlined_mutation(&table_id, vec![rewrite()], vec![], vec![], 0, vec![])
+            .await
+    })
+    .await;
+    let error = second.expect_err("the second rewrite of the row is refused");
+    assert!(
+        error.to_string().contains(&format!("two writes of one statement rewrote inline row {}", stored[0].inlined_id)),
+        "{error}"
+    );
+    drop(held);
+    assert_eq!(
+        catalog
+            .get_inlined_data(&table_id)
+            .await
+            .expect("read the stored row")[0]
+            .data_ipc,
+        stored[0].data_ipc,
+        "nothing reached the log"
+    );
 }
