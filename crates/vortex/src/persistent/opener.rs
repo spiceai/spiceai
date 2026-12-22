@@ -1252,6 +1252,7 @@ mod tests {
     use datafusion_expr::Operator;
     use datafusion_physical_expr::expressions as df_expr;
     use datafusion_physical_expr::projection::ProjectionExpr;
+    use futures::future::BoxFuture;
     use insta::assert_snapshot;
     use itertools::Itertools;
     use object_store::ObjectStore;
@@ -1260,6 +1261,13 @@ mod tests {
     use roaring::RoaringTreemap;
     use rstest::rstest;
     use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Wake;
+    use std::task::Waker;
     use vortex::VortexSessionDefault;
     use vortex::array::IntoArray;
     use vortex::array::arrays::ChunkedArray;
@@ -1270,6 +1278,11 @@ mod tests {
     use vortex::file::WriteOptionsSessionExt;
     use vortex::io::VortexWrite;
     use vortex::io::object_store::ObjectStoreWrite;
+    use vortex::io::runtime::AbortHandle;
+    use vortex::io::runtime::AbortHandleRef;
+    use vortex::io::runtime::Executor;
+    use vortex::io::runtime::Handle;
+    use vortex::io::session::RuntimeSessionExt;
     use vortex::metrics::DefaultMetricsRegistry;
     use vortex::scan::selection::Selection;
     use vortex::session::VortexSession;
@@ -4027,6 +4040,239 @@ mod tests {
             );
             assert_eq!(point_cache.hits() - hits_before, 2, "{label}");
         }
+        Ok(())
+    }
+
+    /// A task of [`SteppedExecutor`].
+    struct SteppedTask {
+        future: Mutex<Option<BoxFuture<'static, ()>>>,
+        queued: AtomicBool,
+        reads_file: bool,
+        executor: Weak<SteppedExecutor>,
+    }
+
+    impl Wake for SteppedTask {
+        fn wake(self: Arc<Self>) {
+            let Some(executor) = self.executor.upgrade() else {
+                return;
+            };
+            let reads_file = self.reads_file;
+            if !self.queued.swap(true, Ordering::SeqCst) {
+                executor.queue.lock().push_back(self);
+            }
+            if reads_file {
+                executor.finish_read_during_poll();
+            }
+        }
+    }
+
+    struct AbortStepped(Arc<SteppedTask>);
+
+    impl AbortHandle for AbortStepped {
+        fn abort(self: Box<Self>) {
+            let future = self.0.future.lock().take();
+            drop(future);
+        }
+    }
+
+    /// Runs spawned tasks on the test's thread, in one of the orders threads can run
+    /// them in: a read finishes while the scan task that asked for it is still being
+    /// polled, and every other scan task runs in the rest of that poll.
+    struct SteppedExecutor {
+        this: Weak<SteppedExecutor>,
+        queue: Mutex<VecDeque<Arc<SteppedTask>>>,
+        /// Whether spawned tasks read files rather than scan them.
+        opening: AtomicBool,
+        /// The scan task being polled, until a read finishes under it.
+        polling: Mutex<Option<Arc<SteppedTask>>>,
+        read_finished_during_poll: AtomicBool,
+    }
+
+    impl SteppedExecutor {
+        fn new() -> Arc<Self> {
+            Arc::new_cyclic(|this| Self {
+                this: Weak::clone(this),
+                queue: Mutex::default(),
+                opening: AtomicBool::new(false),
+                polling: Mutex::default(),
+                read_finished_during_poll: AtomicBool::new(false),
+            })
+        }
+
+        fn push(&self, future: BoxFuture<'static, ()>, reads_file: bool) -> AbortHandleRef {
+            let task = Arc::new(SteppedTask {
+                future: Mutex::new(Some(future)),
+                queued: AtomicBool::new(true),
+                reads_file,
+                executor: Weak::clone(&self.this),
+            });
+            self.queue.lock().push_back(Arc::clone(&task));
+            Box::new(AbortStepped(task))
+        }
+
+        fn next(&self, matches: impl Fn(&SteppedTask) -> bool) -> Option<Arc<SteppedTask>> {
+            let mut queue = self.queue.lock();
+            let index = queue.iter().position(|task| matches(task))?;
+            queue.remove(index)
+        }
+
+        fn poll(task: &Arc<SteppedTask>) {
+            task.queued.store(false, Ordering::SeqCst);
+            let waker = Waker::from(Arc::clone(task));
+            let mut future = task.future.lock();
+            if let Some(running) = future.as_mut()
+                && running
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_ready()
+            {
+                *future = None;
+            }
+        }
+
+        fn finish_read_during_poll(&self) {
+            let Some(polling) = self.polling.lock().take() else {
+                return;
+            };
+            while let Some(task) = self.next(|task| task.reads_file) {
+                Self::poll(&task);
+            }
+            if polling.queued.load(Ordering::SeqCst) {
+                while let Some(task) = self.next(|task| !std::ptr::eq(task, &raw const *polling)) {
+                    Self::poll(&task);
+                }
+                self.read_finished_during_poll.store(true, Ordering::SeqCst);
+            } else {
+                *self.polling.lock() = Some(polling);
+            }
+        }
+
+        /// Runs scan tasks up to the end of the first poll a read finished under.
+        fn run_until_read_finishes_during_poll(&self) {
+            while !self.read_finished_during_poll.load(Ordering::SeqCst) {
+                let task = self.next(|_| true).expect("a scan task should read");
+                *self.polling.lock() = (!task.reads_file).then(|| Arc::clone(&task));
+                Self::poll(&task);
+                *self.polling.lock() = None;
+            }
+        }
+
+        /// Drives `future` and the spawned tasks. `None` once nothing is left to wake it.
+        fn run<F: Future>(&self, future: F) -> Option<F::Output> {
+            let mut future = std::pin::pin!(future);
+            let (waker, woken) = flag_waker();
+            loop {
+                let polled = future.as_mut().poll(&mut Context::from_waker(&waker));
+                if let Poll::Ready(output) = polled {
+                    return Some(output);
+                }
+                while let Some(task) = self.next(|_| true) {
+                    Self::poll(&task);
+                }
+                if !woken.swap(false, Ordering::SeqCst) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// A waker and the flag it sets.
+    fn flag_waker() -> (Waker, Arc<AtomicBool>) {
+        struct Flag(Arc<AtomicBool>);
+        impl Wake for Flag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let woken = Arc::new(AtomicBool::new(false));
+        (Waker::from(Arc::new(Flag(Arc::clone(&woken)))), woken)
+    }
+
+    impl Executor for SteppedExecutor {
+        fn spawn(&self, future: BoxFuture<'static, ()>) -> AbortHandleRef {
+            self.push(future, self.opening.load(Ordering::SeqCst))
+        }
+
+        fn spawn_io(&self, future: BoxFuture<'static, ()>) -> AbortHandleRef {
+            self.push(future, true)
+        }
+
+        fn spawn_cpu(&self, task: Box<dyn FnOnce() + Send + 'static>) -> AbortHandleRef {
+            self.push(async move { task() }.boxed(), false)
+        }
+
+        fn spawn_blocking_io(&self, task: Box<dyn FnOnce() + Send + 'static>) -> AbortHandleRef {
+            self.push(async move { task() }.boxed(), true)
+        }
+    }
+
+    /// Two partitions scan byte ranges of one file that fall in one chunk of `a`, so they
+    /// share its read. The read finishes while the first partition polls it, the second
+    /// joins it during that poll, and the first is dropped before it is polled again, as
+    /// a satisfied `LIMIT` or a tightened `TopK` filter drops it. The second partition
+    /// still gets the chunk.
+    #[tokio::test]
+    async fn a_dropped_partition_does_not_strand_a_read_it_shares() -> anyhow::Result<()> {
+        const CHUNKS: u32 = 8;
+        const ROWS_PER_CHUNK: u32 = 8192;
+
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "/path/shared.vortex";
+        let size = write_chunked_ascending(Arc::clone(&object_store), path, CHUNKS, ROWS_PER_CHUNK)
+            .await?;
+        let table_schema = TableSchema::from(Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("p", DataType::Utf8, false),
+        ])));
+
+        let executor = SteppedExecutor::new();
+        let runtime = Arc::clone(&executor) as Arc<dyn Executor>;
+        let session = VortexSession::default().with_handle(Handle::new(Arc::downgrade(&runtime)));
+        let layout_readers = Arc::<DashMap<Path, Weak<dyn LayoutReader>>>::default();
+        // Reading a footer also reads the end of the file, which can hold all of `a`.
+        let footers = datafusion::prelude::SessionContext::new()
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        cache_footer(
+            &footers,
+            PartitionedFile::new(path.to_string(), size).object_meta,
+            Arc::new(CachedVortexMetadata::new(
+                &SESSION
+                    .open_options()
+                    .open_object_store(&object_store, Path::parse(path)?)
+                    .await?,
+            )),
+            "test",
+        );
+        let open = |start: u64, end: u64| -> anyhow::Result<_> {
+            let mut opener = make_opener(Arc::clone(&object_store), table_schema.clone(), None);
+            opener.session = session.clone();
+            opener.layout_readers = Arc::clone(&layout_readers);
+            opener.file_metadata_cache = Some(Arc::clone(&footers));
+            let file = PartitionedFile::new(path.to_string(), size)
+                .with_range(i64::try_from(start)?, i64::try_from(end)?);
+            executor.opening.store(true, Ordering::SeqCst);
+            let stream = executor
+                .run(opener.open(file)?)
+                .expect("the open should finish")?;
+            executor.opening.store(false, Ordering::SeqCst);
+            Ok(stream)
+        };
+        let mut first = open(0, size / 2)?;
+        let mut second = open(size / 2, size)?.try_collect::<Vec<_>>();
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.poll_next_unpin(&mut cx).is_pending());
+        assert!(second.poll_unpin(&mut cx).is_pending());
+        executor.run_until_read_finishes_during_poll();
+        drop(first);
+
+        let batches = executor
+            .run(second)
+            .expect("the second partition should not wait forever")?;
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, (CHUNKS * ROWS_PER_CHUNK / 2) as usize);
         Ok(())
     }
 }
