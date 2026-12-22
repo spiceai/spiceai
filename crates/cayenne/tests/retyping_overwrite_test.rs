@@ -1200,22 +1200,56 @@ async fn dml_planned_before(fixture: TestFixture) -> Result<(), Box<dyn std::err
 }
 
 #[test]
-fn a_staged_append_in_the_replaced_types_stores_nothing() -> Result<(), String> {
+fn a_staged_append_in_the_replaced_types_stores_nothing_sqlite() -> Result<(), String> {
     common::run_with_backend_blocking(BackendType::Sqlite, staged_append_after)
 }
 
+#[test]
+fn a_staged_append_in_the_replaced_types_stores_nothing_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, staged_append_after)
+}
+
+/// The ways a keyless append is staged before its commit.
+#[derive(Debug, Clone, Copy)]
+enum Staging {
+    /// [`CayenneTableProvider::begin_staged_append`], committed on its own.
+    Alone,
+    /// [`CayenneTableProvider::begin_deferred_snapshot_append`], deferred to a
+    /// partitioned table's commit.
+    Deferred,
+    /// [`CayenneTableProvider::stage_append_files`], whose batch
+    /// [`CayenneTableProvider::commit_staged_files`] commits: written at its
+    /// final keys by any instance, and committed by the one that writes the
+    /// dataset.
+    Batch,
+}
+
+/// The staging each backend's tables take: a table outside the object-native
+/// location stages through a staging snapshot, and one in it writes its
+/// staged batches at their final keys.
+fn stagings(backend: BackendType) -> &'static [Staging] {
+    match backend {
+        BackendType::Sqlite => &[Staging::Alone, Staging::Deferred],
+        BackendType::ObjectNative => &[Staging::Batch],
+    }
+}
+
+fn staged_batch_id(slice: &str, number: u64) -> cayenne::provider::StagedBatchId {
+    cayenne::provider::StagedBatchId {
+        slice: slice.to_string(),
+        number,
+    }
+}
+
 /// A staged append whose rows are in the naive types, begun after the table
-/// took the zoned schema, is refused naming the column, and the table holds
-/// exactly the retyping's rows: an append staged for its own commit, and one
-/// deferred to a partitioned table's commit. Staging is for tables outside
-/// the object-native location, so this runs on the SQLite metastore only.
+/// took the zoned schema, is refused naming the column, before it writes
+/// anything, and the table holds exactly the retyping's rows, each way the
+/// backend stages an append. A batch in the zoned types then stages and
+/// commits, so the refusal is the replaced type's and not the path's.
 async fn staged_append_after(fixture: TestFixture) -> Result<(), Box<dyn std::error::Error>> {
-    for deferred in [false, true] {
+    for &staging in stagings(fixture.backend_type) {
         for (layout, config) in layouts() {
-            let name = format!(
-                "{TABLE}_staged_{}_{layout}",
-                if deferred { "deferred" } else { "alone" }
-            );
+            let name = format!("{TABLE}_staged_{staging:?}_{layout}").to_lowercase();
             let ctx = SessionContext::new();
             let table = create(&fixture, &ctx, &name, naive(), Vec::new(), config).await?;
             common::insert_batch(&table, batch(&naive(), &generation(0))).await?;
@@ -1228,16 +1262,15 @@ async fn staged_append_after(fixture: TestFixture) -> Result<(), Box<dyn std::er
                 )
                 .await?;
             let stale = common::single_batch_stream(batch(&naive(), &vec![(424_242, Some(7))]));
-            if deferred {
-                match table.begin_deferred_snapshot_append(stale, 1).await {
+            match staging {
+                Staging::Deferred => match table.begin_deferred_snapshot_append(stale, 1).await {
                     Ok(prepared) => {
                         drop(prepared);
                         panic!("{name}: an append in the replaced types was staged");
                     }
                     Err(refusal) => assert_planned_at_replaced(&refusal, &name, &name),
-                }
-            } else {
-                match table.begin_staged_append(stale, 1).await {
+                },
+                Staging::Alone => match table.begin_staged_append(stale, 1).await {
                     Ok(staged) => {
                         let committed = staged.commit().await;
                         let held = select_all(&ctx, &name).await;
@@ -1246,10 +1279,95 @@ async fn staged_append_after(fixture: TestFixture) -> Result<(), Box<dyn std::er
                         );
                     }
                     Err(refusal) => assert_planned_at_replaced(&refusal, &name, &name),
+                },
+                Staging::Batch => {
+                    match table
+                        .stage_append_files(stale, staged_batch_id("stale", 1))
+                        .await
+                    {
+                        Ok(staged) => {
+                            let committed = table.commit_staged_files(staged).await;
+                            let held = select_all(&ctx, &name).await;
+                            panic!(
+                                "{name}: a batch in the replaced types was staged; its commit gave {committed:?} and the table now answers {held:?}"
+                            );
+                        }
+                        Err(refusal) => assert_planned_at_replaced(&refusal, &name, &name),
+                    }
+                    assert_holds(&fixture, &ctx, &table, &name, &zoned(), &next, &name).await?;
+                    let fresh = vec![(424_243, Some(8))];
+                    let staged = table
+                        .stage_append_files(
+                            common::single_batch_stream(batch(&zoned(), &fresh)),
+                            staged_batch_id("fresh", 1),
+                        )
+                        .await?;
+                    assert_eq!(
+                        table.commit_staged_files(staged).await?,
+                        cayenne::provider::StagedCommit::Committed { rows: 1 },
+                        "{name}: a batch in the zoned types commits"
+                    );
+                    let mut held = next.clone();
+                    held.extend(fresh);
+                    held.sort_unstable();
+                    assert_holds(&fixture, &ctx, &table, &name, &zoned(), &held, &name).await?;
+                    continue;
                 }
             }
             assert_holds(&fixture, &ctx, &table, &name, &zoned(), &next, &name).await?;
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_overwrite_in_the_replaced_types_stores_nothing_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, overwrite_after)
+}
+
+#[test]
+fn an_overwrite_in_the_replaced_types_stores_nothing_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, overwrite_after)
+}
+
+/// An overwrite whose rows are in the naive types, begun after the table took
+/// the zoned schema without being a retyping itself, is refused naming the
+/// column, and the table holds exactly the retyping's rows. An overwrite in
+/// the zoned types then replaces them, so the refusal is the replaced type's.
+async fn overwrite_after(fixture: TestFixture) -> Result<(), Box<dyn std::error::Error>> {
+    for (layout, config) in layouts() {
+        let name = format!("{TABLE}_overwritten_{layout}");
+        let ctx = SessionContext::new();
+        let table = create(&fixture, &ctx, &name, naive(), Vec::new(), config).await?;
+        common::insert_batch(&table, batch(&naive(), &generation(0))).await?;
+        let next = generation(1);
+        table
+            .overwrite_with_schema(
+                common::single_batch_stream(batch(&zoned(), &next)),
+                4,
+                &zoned(),
+            )
+            .await?;
+        let stale = common::single_batch_stream(batch(&naive(), &generation(2)));
+        match table.begin_overwrite(stale, 4).await {
+            Ok(prepared) => {
+                let committed = prepared.apply_owned_txn().await;
+                let finished = prepared.finish().await;
+                let held = select_all(&ctx, &name).await;
+                panic!(
+                    "{name}: an overwrite in the replaced types began; its commit gave {committed:?}, its publish {finished:?}, and the table now answers {held:?}"
+                );
+            }
+            Err(refusal) => assert_planned_at_replaced(&refusal, &name, &name),
+        }
+        assert_holds(&fixture, &ctx, &table, &name, &zoned(), &next, &name).await?;
+        let fresh = generation(3);
+        let prepared = table
+            .begin_overwrite(common::single_batch_stream(batch(&zoned(), &fresh)), 4)
+            .await?;
+        prepared.apply_owned_txn().await?;
+        prepared.finish().await?;
+        assert_holds(&fixture, &ctx, &table, &name, &zoned(), &fresh, &name).await?;
     }
     Ok(())
 }
@@ -1877,6 +1995,501 @@ async fn merge_racing_retypings(backend: BackendType) -> Result<(), Box<dyn std:
         ended(MergeEnd::RefusedRetyping) > 0,
         "a merge was let go while a retyping ran and refused at admission: {report:#?}"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_batch_racing_a_retyping_stores_nothing_cast_sqlite()
+-> Result<(), Box<dyn std::error::Error>> {
+    staged_batches_racing_retypings(BackendType::Sqlite).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_batch_racing_a_retyping_stores_nothing_cast_object_native()
+-> Result<(), Box<dyn std::error::Error>> {
+    staged_batches_racing_retypings(BackendType::ObjectNative).await
+}
+
+/// The rows of race iteration `k`'s staged batch: ids no generation has, and a
+/// NULL `at` every third row.
+fn staged_rows(k: u64) -> Rows {
+    let first = 9_000_000 + i64::try_from(k).expect("small") * 100;
+    (first..first + 7)
+        .map(|id| (id, (id % 3 != 0).then_some(id * 11)))
+        .collect()
+}
+
+/// How a staged writer ended against the retyping it raced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StagedEnd {
+    /// Its rows committed, before the retyping replaced every row.
+    Committed,
+    /// Refused at its commit: its files' statistics are for the schema the
+    /// retyping replaced.
+    Conflict,
+    /// Refused before it wrote anything: its rows are in a type the retyping
+    /// replaced.
+    RefusedPlannedBefore,
+    /// Refused when it began: the retyping was running alone.
+    RefusedRetyping,
+}
+
+/// When the staged writer began, against the retyping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum WriterBegan {
+    BeforeTheRetyping,
+    WhileItRan,
+    AfterItReturned,
+}
+
+fn staged_end(error: &cayenne::provider::Error) -> Option<StagedEnd> {
+    match error {
+        cayenne::provider::Error::StagedBatchConflict { .. } => Some(StagedEnd::Conflict),
+        cayenne::provider::Error::PlannedAtReplacedSchema { .. } => {
+            Some(StagedEnd::RefusedPlannedBefore)
+        }
+        cayenne::provider::Error::TableSchemaChanging { .. } => Some(StagedEnd::RefusedRetyping),
+        _ => None,
+    }
+}
+
+type WriterOutcome = (Result<StagedEnd, String>, std::time::Instant);
+
+/// Commit a batch [`CayenneTableProvider::stage_append_files`] staged.
+async fn commit_staged_batch(
+    table: Arc<CayenneTableProvider>,
+    staged: cayenne::provider::StagedBatch,
+    rows: u64,
+) -> WriterOutcome {
+    let began = std::time::Instant::now();
+    let end = match table.commit_staged_files(staged).await {
+        Ok(cayenne::provider::StagedCommit::Committed { rows: committed }) if committed == rows => {
+            Ok(StagedEnd::Committed)
+        }
+        Ok(other) => Err(format!("the commit answered {other:?}")),
+        Err(error) => staged_end(&error).ok_or_else(|| format!("the commit failed: {error}")),
+    };
+    (end, began)
+}
+
+/// Stage `rows` in `schema` with [`CayenneTableProvider::stage_append_files`],
+/// then commit them.
+async fn stage_and_commit_batch(
+    table: Arc<CayenneTableProvider>,
+    schema: SchemaRef,
+    rows: Rows,
+    slice: String,
+) -> WriterOutcome {
+    let began = std::time::Instant::now();
+    let staged = table
+        .stage_append_files(
+            common::single_batch_stream(batch(&schema, &rows)),
+            staged_batch_id(&slice, 1),
+        )
+        .await;
+    match staged {
+        Ok(staged) => {
+            let (end, _) =
+                commit_staged_batch(table, staged, u64::try_from(rows.len()).expect("small")).await;
+            (end, began)
+        }
+        Err(error) => (
+            staged_end(&error).ok_or_else(|| format!("staging failed: {error}")),
+            began,
+        ),
+    }
+}
+
+/// Begin `rows` in `schema` with [`CayenneTableProvider::begin_staged_append`],
+/// then commit them.
+async fn begin_and_commit_staged(
+    table: Arc<CayenneTableProvider>,
+    schema: SchemaRef,
+    rows: Rows,
+) -> WriterOutcome {
+    let began = std::time::Instant::now();
+    let end = match table
+        .begin_staged_append(common::single_batch_stream(batch(&schema, &rows)), 1)
+        .await
+    {
+        Ok(staged) => match staged.commit().await {
+            Ok(n) if usize::try_from(n).ok() == Some(rows.len()) => Ok(StagedEnd::Committed),
+            Ok(n) => Err(format!("the commit answered {n} rows, not {}", rows.len())),
+            Err(error) => staged_end(&error).ok_or_else(|| format!("the commit failed: {error}")),
+        },
+        Err(error) => staged_end(&error).ok_or_else(|| format!("staging failed: {error}")),
+    };
+    (end, began)
+}
+
+/// Two fixed orders of a staged writer and a retyping, for each layout.
+///
+/// While the retyping waits to run alone (a write admitted before it still
+/// runs) it does not hold the write lock yet: a batch staged before it may
+/// commit then, and the retyping, running after, replaces its rows; a staged
+/// append begun then is refused. While the retyping holds the write lock,
+/// reading its rows, a writer waits for it, and is then refused: the batch
+/// staged before it is in the replaced schema. Either way the table ends
+/// holding exactly the retyping's rows.
+async fn staged_writers_in_fixed_orders(
+    fixture: &TestFixture,
+    backend: BackendType,
+) -> Result<Vec<Expected>, Box<dyn std::error::Error>> {
+    let mut expected = Vec::new();
+    for (layout, config) in layouts() {
+        let name = format!("{TABLE}_staged_waiting_{layout}");
+        let ctx = SessionContext::new();
+        let table = create(fixture, &ctx, &name, naive(), Vec::new(), config.clone()).await?;
+        common::insert_batch(&table, batch(&naive(), &generation(0))).await?;
+        let staged = match backend {
+            BackendType::ObjectNative => Some(
+                table
+                    .stage_append_files(
+                        common::single_batch_stream(batch(&naive(), &staged_rows(0))),
+                        staged_batch_id("waiting", 1),
+                    )
+                    .await?,
+            ),
+            BackendType::Sqlite => None,
+        };
+        let earlier = table.admit_write()?;
+        let retyping = tokio::spawn({
+            let table = Arc::clone(&table);
+            async move {
+                table
+                    .overwrite_with_schema(
+                        common::single_batch_stream(batch(&zoned(), &generation(1))),
+                        4,
+                        &zoned(),
+                    )
+                    .await
+            }
+        });
+        until_a_retyping_waits(&table).await?;
+        let writer = match staged {
+            Some(staged) => tokio::spawn(commit_staged_batch(Arc::clone(&table), staged, 7)),
+            None => tokio::spawn(begin_and_commit_staged(
+                Arc::clone(&table),
+                naive(),
+                staged_rows(0),
+            )),
+        };
+        let (end, _) = tokio::time::timeout(std::time::Duration::from_secs(30), writer).await??;
+        drop(earlier);
+        tokio::time::timeout(std::time::Duration::from_secs(30), retyping).await???;
+        let allowed = match backend {
+            BackendType::ObjectNative => StagedEnd::Committed,
+            BackendType::Sqlite => StagedEnd::RefusedRetyping,
+        };
+        assert_eq!(
+            end,
+            Ok(allowed),
+            "{name}: the staged writer while the retyping waited to run alone"
+        );
+        assert_holds(
+            fixture,
+            &ctx,
+            &table,
+            &name,
+            &zoned(),
+            &generation(1),
+            &name,
+        )
+        .await?;
+        expected.push((name, zoned(), generation(1)));
+
+        let name = format!("{TABLE}_staged_locked_{layout}");
+        let ctx = SessionContext::new();
+        let table = create(fixture, &ctx, &name, naive(), Vec::new(), config.clone()).await?;
+        common::insert_batch(&table, batch(&naive(), &generation(0))).await?;
+        let staged = match backend {
+            BackendType::ObjectNative => Some(
+                table
+                    .stage_append_files(
+                        common::single_batch_stream(batch(&naive(), &staged_rows(0))),
+                        staged_batch_id("locked", 1),
+                    )
+                    .await?,
+            ),
+            BackendType::Sqlite => None,
+        };
+        let (release, retyping) = park_retyping(&table, &generation(1)).await?;
+        let writer = match staged {
+            Some(staged) => tokio::spawn(commit_staged_batch(Arc::clone(&table), staged, 7)),
+            None => tokio::spawn(begin_and_commit_staged(
+                Arc::clone(&table),
+                naive(),
+                staged_rows(0),
+            )),
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !writer.is_finished(),
+            "{name}: the staged writer waits for the retyping's write lock"
+        );
+        release
+            .send(())
+            .map_err(|()| "the retyping stopped reading its rows")?;
+        tokio::time::timeout(std::time::Duration::from_secs(30), retyping).await???;
+        let (end, _) = tokio::time::timeout(std::time::Duration::from_secs(30), writer).await??;
+        let refused = match backend {
+            BackendType::ObjectNative => StagedEnd::Conflict,
+            BackendType::Sqlite => StagedEnd::RefusedPlannedBefore,
+        };
+        assert_eq!(
+            end,
+            Ok(refused),
+            "{name}: the staged writer that waited for the retyping"
+        );
+        assert_holds(
+            fixture,
+            &ctx,
+            &table,
+            &name,
+            &zoned(),
+            &generation(1),
+            &name,
+        )
+        .await?;
+        expected.push((name, zoned(), generation(1)));
+    }
+    Ok(expected)
+}
+
+/// A keyless staged writer in one schema races a retyping to the other
+/// schema `STRESS_RETYPES` times per layout, after the fixed orders of
+/// [`staged_writers_in_fixed_orders`]. The writer begins at a seeded random
+/// time from 5 ms before the retyping starts to three times the median of the
+/// recent retypings after (as `a_merge_racing_a_retyping_*` measures it).
+///
+/// On the object-native backend every other batch is staged before the
+/// retyping and only its commit races; the rest are staged and committed at
+/// the drawn time, so some are staged after the retyping installed its schema.
+/// On SQLite the writer is the staged append that metastore takes, begun and
+/// committed at the drawn time.
+///
+/// Each time the writer commits before the retyping or is refused naming why,
+/// none that began after the retyping returned commits, and the table holds
+/// exactly the retyping's rows at its schema: live, in a fresh query, and as
+/// stored. A batch staged in the replaced types after the retyping would
+/// leave its rows, cast. Failures are counted per iteration, and every table
+/// is opened again at the end.
+async fn staged_batches_racing_retypings(
+    backend: BackendType,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let seed: u64 = std::env::var("STAGED_RACE_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or(0x5EED_17422);
+    eprintln!("staged race seed {seed:#x} ({backend:?})");
+    let mut random = seed;
+    let mut next_offset_us = move || {
+        random = random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        i64::try_from((random >> 33) % 45_000).expect("small") - 5_000
+    };
+    let fixture = TestFixture::new(backend).await?;
+    let mut expected = staged_writers_in_fixed_orders(&fixture, backend).await?;
+    let mut report = Vec::new();
+    for (layout, config) in layouts() {
+        let name = format!("{TABLE}_staged_race_{layout}");
+        let ctx = SessionContext::new();
+        let table = create(&fixture, &ctx, &name, naive(), Vec::new(), config.clone()).await?;
+        assert_eq!(
+            table.stages_files(),
+            backend == BackendType::ObjectNative,
+            "{name}: which backend's tables take staged batches"
+        );
+        let mut schema = naive();
+        common::insert_batch(&table, batch(&schema, &generation(0))).await?;
+        let timed = create(
+            &fixture,
+            &ctx,
+            &format!("{name}_timing"),
+            naive(),
+            Vec::new(),
+            config,
+        )
+        .await?;
+        common::insert_batch(&timed, batch(&naive(), &generation(0))).await?;
+        let mut recent = std::collections::VecDeque::with_capacity(RACE_WINDOW_SAMPLES + 1);
+        for to in [zoned(), naive()] {
+            let started = std::time::Instant::now();
+            timed
+                .overwrite_with_schema(
+                    common::single_batch_stream(batch(&to, &generation(0))),
+                    4,
+                    &to,
+                )
+                .await?;
+            recent.push_back(started.elapsed());
+        }
+        let mut failures_per_iteration = Vec::with_capacity(STRESS_RETYPES);
+        let mut ends = std::collections::BTreeMap::<(StagedEnd, WriterBegan), usize>::new();
+        for k in 1..=u64::try_from(STRESS_RETYPES)? {
+            let next_schema = if k % 2 == 1 { zoned() } else { naive() };
+            let next_rows = generation(k);
+            let rows = staged_rows(k);
+            let slice = format!("race-{k}");
+            let staged = if backend == BackendType::ObjectNative && k % 2 == 0 {
+                Some(
+                    table
+                        .stage_append_files(
+                            common::single_batch_stream(batch(&schema, &rows)),
+                            staged_batch_id(&slice, 1),
+                        )
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let mut sorted: Vec<_> = recent.iter().copied().collect();
+            sorted.sort_unstable();
+            let median = sorted.get(sorted.len() / 2).copied().unwrap_or_default();
+            let window_us = i64::try_from(median.as_micros().saturating_mul(3))?;
+            let drawn = next_offset_us();
+            let offset = if drawn < 0 {
+                drawn
+            } else {
+                drawn * window_us / 40_000
+            };
+            let delay = std::time::Duration::from_micros(offset.unsigned_abs());
+            let writer = {
+                let (table, schema, rows) = (Arc::clone(&table), Arc::clone(&schema), rows.clone());
+                async move {
+                    match (staged, backend) {
+                        (Some(staged), _) => commit_staged_batch(table, staged, 7).await,
+                        (None, BackendType::ObjectNative) => {
+                            stage_and_commit_batch(table, schema, rows, slice).await
+                        }
+                        (None, BackendType::Sqlite) => {
+                            begin_and_commit_staged(table, schema, rows).await
+                        }
+                    }
+                }
+            };
+            let retype = {
+                let (table, next_schema) = (Arc::clone(&table), Arc::clone(&next_schema));
+                let rows = batch(&next_schema, &next_rows);
+                async move {
+                    let started = std::time::Instant::now();
+                    let retyped = table
+                        .overwrite_with_schema(common::single_batch_stream(rows), 4, &next_schema)
+                        .await;
+                    (retyped, started, std::time::Instant::now())
+                }
+            };
+            let (writing, retyping) = if offset < 0 {
+                let writing = tokio::spawn(writer);
+                tokio::time::sleep(delay).await;
+                (writing, tokio::spawn(retype))
+            } else {
+                let retyping = tokio::spawn(retype);
+                tokio::time::sleep(delay).await;
+                (tokio::spawn(writer), retyping)
+            };
+            let (end, writer_began) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), writing).await??;
+            let (retyped, retyping_began, retyping_returned) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), retyping).await??;
+            retyped?;
+            recent.push_back(retyping_returned - retyping_began);
+            if recent.len() > RACE_WINDOW_SAMPLES {
+                recent.pop_front();
+            }
+            let began = if writer_began < retyping_began {
+                WriterBegan::BeforeTheRetyping
+            } else if writer_began < retyping_returned {
+                WriterBegan::WhileItRan
+            } else {
+                WriterBegan::AfterItReturned
+            };
+            let mut failures = Vec::new();
+            match &end {
+                Ok(end) => {
+                    *ends.entry((*end, began)).or_default() += 1;
+                    if *end == StagedEnd::Committed && began == WriterBegan::AfterItReturned {
+                        failures.push(
+                            "a writer that began after the retyping returned committed".to_string(),
+                        );
+                    }
+                }
+                Err(e) => failures.push(e.clone()),
+            }
+            if table.table_schema() != next_schema {
+                failures.push(format!("the live schema is {:?}", table.table_schema()));
+            }
+            match select_all(&ctx, &name).await {
+                Ok((at_type, got)) => {
+                    if at_type.as_ref() != Some(next_schema.field(1).data_type()) {
+                        failures.push(format!("a fresh query answers `at` as {at_type:?}"));
+                    }
+                    if got != next_rows {
+                        let foreign: Vec<_> = got
+                            .iter()
+                            .filter(|row| !next_rows.contains(row))
+                            .take(3)
+                            .collect();
+                        failures.push(format!(
+                            "the table holds {} rows, not the retyping's {}; rows it should not: {foreign:?}",
+                            got.len(),
+                            next_rows.len()
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!("a fresh query failed: {e}")),
+            }
+            let stored = fixture.catalog.get_table(&name).await?.schema;
+            if stored != next_schema {
+                failures.push(format!("the stored schema is {stored:?}"));
+            }
+            failures_per_iteration.push((k, offset, began, end, failures));
+            schema = next_schema;
+        }
+        let failed: Vec<_> = failures_per_iteration
+            .iter()
+            .filter(|(_, _, _, _, failures)| !failures.is_empty())
+            .collect();
+        eprintln!(
+            "{name}: {} iterations, {} with failures; ends {ends:?}",
+            failures_per_iteration.len(),
+            failed.len()
+        );
+        for (k, offset, began, end, failures) in failed.iter().take(5) {
+            eprintln!(
+                "  iteration {k} (writer began {offset} us after the retyping, {began:?}, {end:?}): {failures:?}"
+            );
+        }
+        report.push((
+            name.clone(),
+            failures_per_iteration.len(),
+            failed.len(),
+            ends,
+        ));
+        expected.push((name, schema, generation(u64::try_from(STRESS_RETYPES)?)));
+    }
+    let failed: usize = report.iter().map(|(_, _, failed, _)| failed).sum();
+    assert_eq!(failed, 0, "iterations with failures: {report:#?}");
+    let ended = |end: StagedEnd| -> usize {
+        report
+            .iter()
+            .flat_map(|(_, _, _, ends)| ends.iter())
+            .filter(|((ended, _), _)| *ended == end)
+            .map(|(_, count)| count)
+            .sum()
+    };
+    assert!(
+        ended(StagedEnd::Committed) > 0 && ended(StagedEnd::RefusedPlannedBefore) > 0,
+        "writers committed before a retyping and were refused in the replaced types after one, so they raced it: {report:#?}"
+    );
+    if backend == BackendType::ObjectNative {
+        assert!(
+            ended(StagedEnd::Conflict) > 0,
+            "a batch staged before a retyping was refused at its commit after it: {report:#?}"
+        );
+    }
+    assert_reopen_holding(&fixture, &expected).await?;
     Ok(())
 }
 

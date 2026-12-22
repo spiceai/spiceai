@@ -11506,7 +11506,13 @@ impl CayenneTableProvider {
     /// a plan made before the table changed the column
     /// ([`Self::overwrite_with_schema`]). Any other difference from the
     /// table's schema stays the write's to resolve, as it was. Called by an
-    /// admitted write, which no change of schema overtakes while it runs.
+    /// admitted write, which no change of schema overtakes while it runs, and
+    /// by [`Self::stage_append_files`], which takes no admission, before it
+    /// writes and again once it has written.
+    ///
+    /// Every path that stores rows a caller passes checks them here, or checks
+    /// the schema the write was planned at
+    /// ([`Self::ensure_planned_at_current_schema`]).
     pub(crate) fn ensure_rows_not_in_replaced_types(&self, rows: &SchemaRef) -> Result<()> {
         let live = self.table_schema.load();
         if live.replaced.is_empty() {

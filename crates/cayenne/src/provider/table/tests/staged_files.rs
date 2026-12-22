@@ -6534,3 +6534,167 @@ async fn maintained_aggregates_are_stale_between_a_rounds_commit_and_its_publish
          count was stale there)"
     );
 }
+
+/// `at` as a timestamp without a zone, or as an instant in UTC.
+fn timestamp_schema(zoned: bool) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "at",
+            DataType::Timestamp(
+                arrow::datatypes::TimeUnit::Microsecond,
+                zoned.then(|| Arc::from("UTC")),
+            ),
+            true,
+        ),
+    ]))
+}
+
+fn timestamp_rows(schema: &SchemaRef, ids: &[i64]) -> SendableRecordBatchStream {
+    let DataType::Timestamp(_, zone) = schema.field(1).data_type() else {
+        panic!("`at` is a timestamp");
+    };
+    let rows = RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(arrow::array::Int64Array::from(ids.to_vec())),
+            Arc::new(
+                arrow::array::TimestampMicrosecondArray::from(
+                    ids.iter().map(|id| id * 1_000_003).collect::<Vec<_>>(),
+                )
+                .with_timezone_opt(zone.clone()),
+            ),
+        ],
+    )
+    .expect("rows in their schema");
+    Box::pin(RecordBatchStreamAdapter::new(
+        Arc::clone(schema),
+        futures::stream::iter(vec![Ok(rows)]),
+    ))
+}
+
+/// A retyping that installs its schema after a stager checked its rows' types
+/// and before it writes them would leave the batch's files recorded for the new
+/// schema, which the commit's check of the batch's schema accepts, and the rows
+/// stored cast. The stager checks again once written: it refuses the batch
+/// naming the column, keeps none of its files, and the table holds the
+/// retyping's rows alone, at its schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retyping_while_a_batch_is_written_refuses_the_batch() {
+    let ctx = SessionContext::new();
+    let name = "staged_while_retyped";
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog = open_catalog(&bucket).await;
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let provider = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
+        .with_object_store(Fixture::store_config(&bucket, &data_url))
+        .private_to_this_instance()
+        .create(CreateTableOptions {
+            table_name: name.to_string(),
+            schema: timestamp_schema(false),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create the object-native table");
+    assert!(provider.stages_files(), "the table takes staged batches");
+
+    // Retypes the table once the stager has checked its rows and chosen where
+    // to write them, before it writes them.
+    let table = provider.clone_for_write();
+    let (retyped_tx, retyped_rx) = tokio::sync::oneshot::channel();
+    *provider.test_append_target_chosen_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let zoned = timestamp_schema(true);
+            let retyped = table
+                .overwrite_with_schema(timestamp_rows(&zoned, &[7]), 1, &zoned)
+                .await;
+            let _ = retyped_tx.send(retyped);
+        })
+    }));
+    let staged = provider
+        .stage_append_files(
+            timestamp_rows(&timestamp_schema(false), &[100, 101]),
+            StagedBatchId {
+                slice: "while-retyped".to_string(),
+                number: 1,
+            },
+        )
+        .await;
+    let retyped = tokio::time::timeout(std::time::Duration::from_secs(30), retyped_rx)
+        .await
+        .expect("the stager reached its write within 30 s")
+        .expect("the hook ran the retyping");
+    assert_eq!(retyped.expect("the retyping"), 1, "the retyping's rows");
+    match staged {
+        Err(Error::PlannedAtReplacedSchema {
+            table,
+            column,
+            planned,
+            current,
+        }) => assert_eq!(
+            (table.as_str(), column.as_str(), &planned, &current),
+            (
+                name,
+                "at",
+                timestamp_schema(false).field(1).data_type(),
+                timestamp_schema(true).field(1).data_type()
+            ),
+            "the refusal names the column and both types"
+        ),
+        Ok(batch) => {
+            let committed = provider.commit_staged_files(batch).await;
+            let rows: usize = read_all(&ctx, &provider, name)
+                .await
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum();
+            panic!(
+                "a batch written in the replaced types after the retyping was staged; its commit gave {committed:?}, and the table holds {rows} rows"
+            );
+        }
+        Err(other) => panic!("expected the planned-at-replaced-schema refusal, got {other}"),
+    }
+    assert_eq!(
+        provider.table_schema(),
+        timestamp_schema(true),
+        "the table keeps the retyping's schema"
+    );
+    let batches = read_all(&ctx, &provider, name).await;
+    let mut ids = Vec::new();
+    for batch in &batches {
+        assert_eq!(
+            batch
+                .schema()
+                .field_with_name("at")
+                .map(|f| f.data_type().clone())
+                .ok(),
+            Some(timestamp_schema(true).field(1).data_type().clone()),
+            "a scan answers `at` in the retyping's type"
+        );
+        let column = batch
+            .column_by_name("id")
+            .and_then(|c| c.as_any().downcast_ref::<arrow::array::Int64Array>())
+            .expect("id is Int64");
+        ids.extend(column.values().iter().copied());
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, vec![7], "the table holds the retyping's rows alone");
+    assert!(
+        held(&provider).is_empty(),
+        "the refused batch's files are not held: {:?}",
+        held(&provider)
+    );
+}

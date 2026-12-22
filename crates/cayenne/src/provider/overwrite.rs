@@ -856,6 +856,12 @@ impl CayenneTableProvider {
             .lock_write_after_staged_appends("the full refresh or INSERT OVERWRITE")
             .await?;
         let permit = self.admit_write()?;
+        // A retyping's rows are in the schema it installs. Any other overwrite's
+        // rows in a type a retyping replaced would be stored cast to the type
+        // that replaced it.
+        if retype.is_none() {
+            self.ensure_rows_not_in_replaced_types(&data.schema())?;
+        }
         // Also hold `mem_checkpoint_lock` until the overwrite is published or
         // rolled back. A checkpoint or seal of the in-memory CDC tier takes only
         // this lock at one shard, and the rows it would make durable are rows this

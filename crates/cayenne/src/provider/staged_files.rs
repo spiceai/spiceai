@@ -1077,14 +1077,24 @@ impl CayenneTableProvider {
     /// [`Error::StagedAppendUnsupported`] for a table outside the object-native
     /// location or not in a store, whose metastore cannot record a batch's
     /// position with its files, with a primary key, or with a partition
-    /// column; the write's error otherwise, after the files written
-    /// so far are deleted.
+    /// column; [`Error::PlannedAtReplacedSchema`] for rows in a type a
+    /// retyping overwrite replaced
+    /// ([`Self::ensure_rows_not_in_replaced_types`]), before anything is
+    /// written, or after the files written are deleted when the retyping
+    /// installed its schema during the write; the write's error otherwise,
+    /// after the files written so far are deleted.
     pub async fn stage_append_files(
         &self,
         data: SendableRecordBatchStream,
         id: StagedBatchId,
     ) -> Result<StagedBatch> {
         self.ensure_stages_files()?;
+        // Rows in a type a retyping overwrite replaced would be stored cast to
+        // the type that replaced it, and their files' statistics recorded for
+        // the table's schema, which the commit checks: refused before anything
+        // is written, and again once written (below).
+        let rows_schema = data.schema();
+        self.ensure_rows_not_in_replaced_types(&rows_schema)?;
         let write_key = Self::new_staging_snapshot_id();
         // Any snapshot's directory is the table's own (the table is flat), and
         // the batch commits into the snapshot current at its commit, so its
@@ -1140,6 +1150,13 @@ impl CayenneTableProvider {
                 return Err(error);
             }
         };
+        // Staging takes no write admission, so a retyping may have installed
+        // its schema while the rows were written, and their files' statistics
+        // may be recorded for it.
+        if let Err(refusal) = self.ensure_rows_not_in_replaced_types(&rows_schema) {
+            self.discard_staged_files(&write_key).await;
+            return Err(refusal);
+        }
         if rows == 0 {
             // A batch of no rows declares no files: its commit advances its
             // slice's position alone. The empty file the write closed is not
