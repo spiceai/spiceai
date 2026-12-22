@@ -753,7 +753,9 @@ async fn openai_test_chat_beta_requirements() -> Result<(), anyhow::Error> {
                 {"role": "tool", "tool_call_id": "call_1", "content": "-37"},
             ]);
 
-            for (messages, expected, uses_spice_tool) in [
+            // Spice itself runs `list_datasets` for every request, so only `sql` shows that the model
+            // called a tool.
+            for (messages, expected, uses_sql_tool) in [
                 (needs_a_tool, count.as_str(), true),
                 (has_a_tool_result, "37", false),
             ] {
@@ -795,7 +797,7 @@ async fn openai_test_chat_beta_requirements() -> Result<(), anyhow::Error> {
                     // The request's own task ends just after its reply does, so wait until each
                     // completion's parent is recorded.
                     let mut waited = 0;
-                    let [completions, under_the_request, tool_uses] = loop {
+                    let [completions, under_the_request, sql_calls] = loop {
                         let _ = trace_provider.force_flush();
                         let tasks = sql_to_single_json_value(
                             &rt,
@@ -803,7 +805,7 @@ async fn openai_test_chat_beta_requirements() -> Result<(), anyhow::Error> {
                                 "SELECT arrow_cast(concat('[', \
                                     count(*) FILTER (WHERE c.task = 'ai_completion'), ',', \
                                     count(*) FILTER (WHERE c.task = 'ai_completion' AND p.task = 'ai_chat'), ',', \
-                                    count(*) FILTER (WHERE c.task LIKE 'tool_use::%'), ']'), 'Utf8') \
+                                    count(*) FILTER (WHERE c.task IN ('tool_use::sql', 'tool_use::sql_query')), ']'), 'Utf8') \
                                  FROM runtime.task_history c LEFT JOIN runtime.task_history p \
                                     ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id \
                                  WHERE c.start_time >= '{since}'"
@@ -819,7 +821,7 @@ async fn openai_test_chat_beta_requirements() -> Result<(), anyhow::Error> {
                     };
                     assert!(completions > 0, "{case}: no `ai_completion` task");
                     assert_eq!(under_the_request, completions, "{case}: a completion's parent");
-                    assert_eq!(tool_uses > 0, uses_spice_tool, "{case}: Spice tool calls");
+                    assert_eq!(sql_calls > 0, uses_sql_tool, "{case}: the model's `sql` calls");
 
                     let after = counters();
                     let [requests, failures, prompt, completion] =
