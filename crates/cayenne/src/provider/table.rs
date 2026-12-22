@@ -14053,7 +14053,6 @@ impl CayenneTableProvider {
         let encode_and_upload =
             |group: Vec<(String, Arc<crate::full_text_index::ObservedFile>)>| {
                 let pool = Arc::clone(&self.context.runtime_env().memory_pool);
-                let worker_config = Arc::clone(config);
                 let store = Arc::clone(&store);
                 let prefix = url.prefix().clone();
                 let table_id = self.table_id().to_owned();
@@ -14062,7 +14061,7 @@ impl CayenneTableProvider {
                     let (send, receive) = tokio::sync::oneshot::channel();
                     rayon::spawn(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            crate::full_text_index::encode_observed(&worker_config, &group, &pool)
+                            crate::full_text_index::encode_observed(&group, &pool)
                         }))
                         .unwrap_or_else(|_| {
                             Err("Full-text index encoding task panicked".to_owned())

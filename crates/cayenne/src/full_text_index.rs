@@ -38,7 +38,7 @@ use parking_lot::Mutex;
 
 use crate::provider::uncommitted_files::UncommittedFiles;
 use cayenne_text_search::query::{RunHeaderCache, TextSearchConfig};
-use cayenne_text_search::{EncodedRun, FullTextColumn};
+use cayenne_text_search::{EncodedRun, FileBuilder, FullTextColumn};
 use object_store::path::Path;
 
 use crate::metadata::IndexRunRecord;
@@ -208,14 +208,20 @@ impl FullTextWrite {
     #[must_use]
     pub fn for_local_search(column: String) -> Self {
         use tantivy::tokenizer::TokenStream;
+        thread_local! {
+            // One analyzer per thread: building one per row allocates for every row.
+            static ANALYZER: std::cell::RefCell<tantivy::tokenizer::TextAnalyzer> =
+                std::cell::RefCell::new(demo_analyzer());
+        }
         Self::new(column, SIMPLE_ANALYZER.to_owned(), |text, emit| {
-            let mut analyzer = demo_analyzer();
-            let mut tokens = analyzer.token_stream(text);
-            while tokens.advance() {
-                let token = tokens.token();
-                emit(&token.text, token.position as u64)?;
-            }
-            Ok(())
+            ANALYZER.with_borrow_mut(|analyzer| {
+                let mut tokens = analyzer.token_stream(text);
+                while tokens.advance() {
+                    let token = tokens.token();
+                    emit(&token.text, token.position as u64)?;
+                }
+                Ok(())
+            })
         })
     }
 
@@ -316,32 +322,61 @@ pub(crate) fn validate_storage(
 
 pub(crate) type Observed = Result<Arc<ObservedFile>, String>;
 
+/// A file being written: its rows so far, analyzed as they are written. No raw column
+/// values are kept until the publication encodes its runs.
 struct PendingFile {
-    rows: u64,
-    arrays: Vec<ArrayRef>,
+    builder: FileBuilder,
     memory: MemoryReservation,
 }
 
 impl PendingFile {
     fn new(pool: &Arc<dyn MemoryPool>) -> Self {
         Self {
-            rows: 0,
-            arrays: Vec::new(),
+            builder: FileBuilder::default(),
             memory: MemoryConsumer::new("CayenneFullTextWrite").register(pool),
         }
     }
+
+    /// Analyze `column`'s rows into the builder, and size the reservation to the builder.
+    fn analyze(&mut self, config: &FullTextWrite, column: &ArrayRef) -> Result<(), String> {
+        for row in 0..column.len() {
+            let text = string_at(column, row)?;
+            if !text.is_empty() {
+                let builder = &mut self.builder;
+                (config.analyze)(text, &mut |term, position| {
+                    builder
+                        .add_token(term, position)
+                        .map_err(|error| error.to_string())
+                })?;
+            }
+            self.builder
+                .end_row(text.len() as u64)
+                .map_err(|error| error.to_string())?;
+        }
+        self.memory
+            .try_resize(self.builder.approx_bytes())
+            .map_err(|error| error.to_string())
+    }
 }
 
-#[derive(Debug)]
+/// A written file's analyzed rows, waiting for the publication that encodes its run.
 pub(crate) struct ObservedFile {
-    arrays: Vec<ArrayRef>,
+    builder: FileBuilder,
     _memory: MemoryReservation,
+}
+
+impl fmt::Debug for ObservedFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObservedFile")
+            .field("rows", &self.builder.row_count())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ObservedFile {
     /// Physical rows captured for the file.
     pub(crate) fn row_count(&self) -> usize {
-        self.arrays.iter().map(arrow::array::Array::len).sum()
+        usize::try_from(self.builder.row_count()).unwrap_or(usize::MAX)
     }
 }
 
@@ -350,7 +385,9 @@ pub(crate) struct WriteObserver {
     snapshot: String,
     files: Arc<UncommittedFiles>,
     pool: Arc<dyn MemoryPool>,
-    pending: Mutex<HashMap<String, Result<PendingFile, String>>>,
+    /// Files being written. Each has its own lock, so files written in parallel are analyzed
+    /// in parallel.
+    pending: Mutex<HashMap<String, Arc<Mutex<Result<PendingFile, String>>>>>,
 }
 
 impl fmt::Debug for WriteObserver {
@@ -366,14 +403,17 @@ impl vortex_datafusion::VortexWriteObserver for WriteObserver {
         let Some(name) = path.filename() else {
             return;
         };
-        let mut pending = self.pending.lock();
-        let capture = pending
-            .entry(name.to_owned())
-            .or_insert_with(|| Ok(PendingFile::new(&self.pool)));
-        let Ok(file) = capture else {
+        let entry = Arc::clone(
+            self.pending
+                .lock()
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(Ok(PendingFile::new(&self.pool))))),
+        );
+        let mut capture = entry.lock();
+        let Ok(file) = capture.as_mut() else {
             return;
         };
-        if file.rows != first {
+        if file.builder.row_count() != first {
             *capture = Err(format!("Invalid physical row offset for '{name}'"));
             return;
         }
@@ -384,16 +424,9 @@ impl vortex_datafusion::VortexWriteObserver for WriteObserver {
             ));
             return;
         };
-        if let Err(error) = file.memory.try_grow(column.get_array_memory_size()) {
-            *capture = Err(error.to_string());
-            return;
+        if let Err(error) = file.analyze(&self.config, column) {
+            *capture = Err(format!("Analyze full-text rows of '{name}': {error}"));
         }
-        let Some(rows) = file.rows.checked_add(batch.num_rows() as u64) else {
-            *capture = Err(format!("Physical row count overflow for '{name}'"));
-            return;
-        };
-        file.rows = rows;
-        file.arrays.push(Arc::clone(column));
     }
 
     fn file_written(
@@ -407,21 +440,21 @@ impl vortex_datafusion::VortexWriteObserver for WriteObserver {
         let Some(name) = path.filename() else {
             return;
         };
-        let captured = self
-            .pending
-            .lock()
-            .remove(name)
-            .unwrap_or_else(|| Ok(PendingFile::new(&self.pool)));
+        let entry = self.pending.lock().remove(name);
+        let captured = match entry {
+            Some(entry) => std::mem::replace(&mut *entry.lock(), Err(String::new())),
+            None => Ok(PendingFile::new(&self.pool)),
+        };
         let captured = captured.and_then(|file| {
-            if file.rows != footer.row_count() {
+            if file.builder.row_count() != footer.row_count() {
                 return Err(format!(
                     "Captured {} full-text rows for '{name}', expected {}",
-                    file.rows,
+                    file.builder.row_count(),
                     footer.row_count()
                 ));
             }
             Ok(Arc::new(ObservedFile {
-                arrays: file.arrays,
+                builder: file.builder,
                 _memory: file.memory,
             }))
         });
@@ -429,50 +462,28 @@ impl vortex_datafusion::VortexWriteObserver for WriteObserver {
     }
 }
 
-/// Memory reserved per row while a run is built: its length in the builder and the output.
-const RUN_BYTES_PER_ROW: usize = 64;
-/// Memory reserved per token while a run is built: its position and listing share in the
-/// builder, the same again in the output, and the term's share of the dictionary.
-const RUN_BYTES_PER_TOKEN: usize = 48;
-
+/// Encode the analyzed rows of `files`, under their final keys, into one run. The files'
+/// builders are only read, so a retried publication can encode them again.
 pub(crate) fn encode_observed(
-    config: &FullTextWrite,
     files: &[(String, Arc<ObservedFile>)],
     pool: &Arc<dyn MemoryPool>,
 ) -> Result<(EncodedRun, MemoryReservation), String> {
-    use cayenne_text_search::RunBuilder;
-
     let memory = MemoryConsumer::new("CayenneFullTextRun").register(pool);
-    // Tokens go straight into the builder's posting lists; no analyzed copy of the snapshot
-    // is kept.
-    let mut builder = RunBuilder::default();
-    for (name, file) in files {
-        builder
-            .start_file(name)
-            .map_err(|error| error.to_string())?;
-        for array in &file.arrays {
-            for row in 0..array.len() {
-                let text = string_at(array, row)?;
-                memory
-                    .try_grow(RUN_BYTES_PER_ROW)
-                    .map_err(|error| error.to_string())?;
-                if !text.is_empty() {
-                    (config.analyze)(text, &mut |term, position| {
-                        memory
-                            .try_grow(RUN_BYTES_PER_TOKEN.saturating_add(term.len()))
-                            .map_err(|error| error.to_string())?;
-                        builder
-                            .add_token(term, position)
-                            .map_err(|error| error.to_string())
-                    })?;
-                }
-                builder
-                    .end_row(text.len() as u64)
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-    }
-    let run = builder.finish().map_err(|error| error.to_string())?;
+    // The encoded run is about the size of its builders.
+    memory
+        .try_grow(
+            files
+                .iter()
+                .map(|(_, file)| file.builder.approx_bytes())
+                .sum(),
+        )
+        .map_err(|error| error.to_string())?;
+    let run = cayenne_text_search::encode_files(
+        files
+            .iter()
+            .map(|(name, file)| (name.as_str(), &file.builder)),
+    )
+    .map_err(|error| error.to_string())?;
     Ok((run, memory))
 }
 

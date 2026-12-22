@@ -282,3 +282,69 @@ fn rejects_repeated_positions_for_a_term_in_one_row() {
         })
     );
 }
+
+#[test]
+fn separate_file_builders_encode_like_one_build() {
+    let mut a = FileBuilder::default();
+    a.end_row(0).expect("null row");
+    for (term, position) in [("fox", 0), ("red", 1), ("fox", 3)] {
+        a.add_token(term, position).expect("add token");
+    }
+    a.end_row(14).expect("end row");
+    let mut b = FileBuilder::default();
+    b.add_token("red", 0).expect("add token");
+    b.add_token("reds", 1).expect("add token");
+    b.end_row(8).expect("end row");
+    assert_eq!(a.row_count(), 2);
+
+    let run = encode_files([("b.vortex", &b), ("a.vortex", &a)]).expect("encode");
+    assert_eq!(run.bytes, fixture());
+    assert_eq!(run.row_count, 3);
+    // The builders are only read, so a retried publication can encode them again.
+    let again = encode_files([("a.vortex", &a), ("b.vortex", &b)]).expect("encode again");
+    assert_eq!(again.bytes, run.bytes);
+    assert_eq!(
+        encode_files([("a.vortex", &a), ("a.vortex", &b)]).err(),
+        Some(Error::InvalidRun {
+            reason: "duplicate data file"
+        })
+    );
+}
+
+#[test]
+fn dictionary_blocks_split_across_merged_files() {
+    // More terms than one dictionary block, spread over two files, with shared terms.
+    let mut a = FileBuilder::default();
+    let mut b = FileBuilder::default();
+    let mut one = RunBuilder::default();
+    one.start_file("a.vortex").expect("start a");
+    for index in 0..40_u64 {
+        let term = format!("t{index:02}");
+        a.add_token(&term, 0).expect("add token");
+        a.end_row(3).expect("end row");
+        one.add_token(&term, 0).expect("add token");
+        one.end_row(3).expect("end row");
+    }
+    one.start_file("b.vortex").expect("start b");
+    for index in (20..70_u64).step_by(2) {
+        let term = format!("t{index:02}");
+        b.add_token(&term, 0).expect("add token");
+        b.add_token(&term, 2).expect("add token");
+        b.end_row(5).expect("end row");
+        one.add_token(&term, 0).expect("add token");
+        one.add_token(&term, 2).expect("add token");
+        one.end_row(5).expect("end row");
+    }
+    let merged = encode_files([("b.vortex", &b), ("a.vortex", &a)]).expect("encode");
+    assert_eq!(merged.bytes, one.finish().expect("encode one").bytes);
+    let header = Header::decode(&merged.bytes, merged.bytes.len() as u64).expect("decode");
+    assert_eq!(header.terms.len(), 55);
+    assert_eq!(
+        header
+            .terms
+            .iter()
+            .find(|entry| entry.term == "t30")
+            .map(|entry| entry.listings.len()),
+        Some(2)
+    );
+}

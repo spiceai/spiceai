@@ -75,6 +75,7 @@ limitations under the License.
 //! `position - previous position - 1`. A posting's positions start after the positions of
 //! the earlier postings in its block, so they need no stored offset.
 //!
+//! A data file has at most 2^32 physical rows, so every row number fits in a `u32`.
 //! File IDs, physical row numbers, and analyzer positions are zero-based. Preserve analyzer
 //! position gaps. Null and empty fields have length zero and no terms. A nonempty field may
 //! produce no terms. External deletion vectors do not change the row numbers, counts, or
@@ -85,7 +86,9 @@ limitations under the License.
 mod listing;
 pub mod query;
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::binary_heap::PeekMut;
+use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
 
 use object_store::path::Path;
@@ -101,6 +104,8 @@ const PREFIX_BYTES: u64 = 2 * WORD;
 const MIN_HEADER_BYTES: u64 = PREFIX_BYTES + 6;
 /// Terms per dictionary block.
 const DICTIONARY_BLOCK_TERMS: usize = 32;
+/// Most physical rows in one data file, so every row number fits in a `u32`.
+pub const MAX_FILE_ROWS: u64 = 1 << 32;
 const INDEX_DIR: &str = "_fts_index";
 
 /// The column and analyzer that give a run's terms and positions their meaning.
@@ -219,32 +224,13 @@ pub fn encode_run(files: &[IndexedFile<'_>]) -> Result<EncodedRun> {
     builder.finish()
 }
 
-/// Builds a run one row at a time, so a caller never holds every token of a snapshot at once:
-/// each token is added to its term's posting list as it is analyzed. [`Self::finish`] writes
-/// the same bytes as [`encode_run`] for the same input.
+/// Builds a run one row at a time, so a caller never holds every token of a snapshot at once.
+/// Each file's rows are analyzed into a [`FileBuilder`]. [`Self::finish`] writes the same
+/// bytes as [`encode_run`] for the same input.
 #[derive(Default)]
 pub struct RunBuilder {
     /// Files in the order they were started.
-    files: Vec<BuilderFile>,
-    /// Each term's posting lists, one per file, in the order the files were started.
-    terms: HashMap<Box<str>, Vec<TermFile>>,
-    /// Whether the current row has a token, to reject tokens in a zero-length field.
-    row_has_tokens: bool,
-}
-
-struct BuilderFile {
-    name: String,
-    /// UTF-8 byte length of each row.
-    row_lengths: Vec<u64>,
-}
-
-/// One term's postings in one file.
-struct TermFile {
-    /// Index into [`RunBuilder::files`].
-    file: usize,
-    /// Rows with the term, ascending, each with the end of its positions in `positions`.
-    docs: Vec<(u64, usize)>,
-    positions: Vec<u64>,
+    files: Vec<(String, FileBuilder)>,
 }
 
 impl RunBuilder {
@@ -254,19 +240,21 @@ impl RunBuilder {
     /// Returns an error for an invalid table-relative path.
     pub fn start_file(&mut self, name: &str) -> Result<()> {
         validate_file_name(name)?;
-        self.files.push(BuilderFile {
-            name: name.to_owned(),
-            row_lengths: Vec::new(),
-        });
-        self.row_has_tokens = false;
+        self.files.push((name.to_owned(), FileBuilder::default()));
         Ok(())
+    }
+
+    fn current(&mut self, reason: &'static str) -> Result<&mut FileBuilder> {
+        self.files
+            .last_mut()
+            .map(|(_, file)| file)
+            .context(InvalidRunSnafu { reason })
     }
 
     /// Add a token of the current row. Positions of one term in a row must increase.
     ///
     /// # Errors
-    /// Returns an error for an empty term, a token before any file, or a position that does
-    /// not increase.
+    /// Returns an error for an empty term or a token before any file.
     pub fn add_token(&mut self, term: &str, position: u64) -> Result<()> {
         ensure!(
             !term.is_empty(),
@@ -274,66 +262,16 @@ impl RunBuilder {
                 reason: "empty term"
             }
         );
-        let file = self.files.len().checked_sub(1).context(InvalidRunSnafu {
-            reason: "token before any file",
-        })?;
-        let row = self.files[file].row_lengths.len() as u64;
-        let lists = match self.terms.get_mut(term) {
-            Some(lists) => lists,
-            None => self.terms.entry(term.into()).or_default(),
-        };
-        if lists.last().is_none_or(|list| list.file != file) {
-            lists.push(TermFile {
-                file,
-                docs: Vec::new(),
-                positions: Vec::new(),
-            });
-        }
-        let list = lists.last_mut().context(InvalidRunSnafu {
-            reason: "missing posting list",
-        })?;
-        match list.docs.last_mut() {
-            Some((last_row, end)) if *last_row == row => {
-                ensure!(
-                    list.positions
-                        .last()
-                        .is_none_or(|previous| *previous < position),
-                    InvalidRunSnafu {
-                        reason: "positions for a row and term must increase"
-                    }
-                );
-                list.positions.push(position);
-                *end = list.positions.len();
-            }
-            _ => {
-                list.positions.push(position);
-                list.docs.push((row, list.positions.len()));
-            }
-        }
-        self.row_has_tokens = true;
-        Ok(())
+        self.current("token before any file")?
+            .add_token(term, position)
     }
 
     /// End the current row: `byte_len` is the UTF-8 byte length of its value, zero for null.
     ///
     /// # Errors
-    /// Returns an error for a row before any file, or tokens in a zero-length field.
+    /// As for [`FileBuilder::end_row`], and for a row before any file.
     pub fn end_row(&mut self, byte_len: u64) -> Result<()> {
-        ensure!(
-            byte_len > 0 || !self.row_has_tokens,
-            InvalidRunSnafu {
-                reason: "tokens in a zero-length field"
-            }
-        );
-        self.files
-            .last_mut()
-            .context(InvalidRunSnafu {
-                reason: "row before any file",
-            })?
-            .row_lengths
-            .push(byte_len);
-        self.row_has_tokens = false;
-        Ok(())
+        self.current("row before any file")?.end_row(byte_len)
     }
 
     /// Encode the run, with files in canonical (path) order.
@@ -341,114 +279,325 @@ impl RunBuilder {
     /// # Errors
     /// Returns an error for a duplicate file or a run whose size cannot be represented.
     pub fn finish(self) -> Result<EncodedRun> {
-        let mut order: Vec<usize> = (0..self.files.len()).collect();
-        order.sort_unstable_by(|&a, &b| self.files[a].name.cmp(&self.files[b].name));
+        encode_files(self.files.iter().map(|(name, file)| (name.as_str(), file)))
+    }
+}
+
+/// The analyzed rows of one data file. Each term's postings are kept as a compact varint
+/// stream, so a builder holds a few bytes per token. [`encode_files`] encodes one or more
+/// builders into a run without consuming them.
+#[derive(Default)]
+pub struct FileBuilder {
+    /// Index into `postings` by term.
+    ids: HashMap<Box<str>, usize>,
+    postings: Vec<TermStream>,
+    /// The current row's tokens as (term index, position), flushed by [`Self::end_row`].
+    row: Vec<(usize, u64)>,
+    /// UTF-8 byte length of each row.
+    row_lengths: Vec<u64>,
+    /// Bytes held by every `TermStream::bytes`.
+    stream_bytes: usize,
+    /// Bytes held by every term string.
+    term_bytes: usize,
+}
+
+/// One term's postings in one file: per row with the term, the row delta (the first row as
+/// is), the frequency, the first position, then each later position minus the one before.
+struct TermStream {
+    last_row: u64,
+    bytes: Vec<u8>,
+}
+
+/// Fixed heap bytes per distinct term of a [`FileBuilder`]: its map entry and stream.
+const TERM_OVERHEAD_BYTES: usize = 96;
+
+impl FileBuilder {
+    /// Add a token of the current row. Positions of one term in a row must increase.
+    ///
+    /// # Errors
+    /// Returns an error for an empty term.
+    pub fn add_token(&mut self, term: &str, position: u64) -> Result<()> {
         ensure!(
-            order
-                .windows(2)
-                .all(|pair| self.files[pair[0]].name != self.files[pair[1]].name),
+            !term.is_empty(),
             InvalidRunSnafu {
-                reason: "duplicate data file"
+                reason: "empty term"
             }
         );
-        // File ID in the run, by index in `self.files`.
-        let mut file_id = vec![0_u64; self.files.len()];
-        for (id, &index) in order.iter().enumerate() {
-            file_id[index] = id as u64;
-        }
-        let mut terms: Vec<(Box<str>, Vec<TermFile>)> = self.terms.into_iter().collect();
-        terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (_, lists) in &mut terms {
-            lists.sort_unstable_by_key(|list| file_id[list.file]);
-        }
+        let id = match self.ids.get(term) {
+            Some(&id) => id,
+            None => {
+                let id = self.postings.len();
+                self.ids.insert(term.into(), id);
+                self.postings.push(TermStream {
+                    last_row: 0,
+                    bytes: Vec::new(),
+                });
+                self.term_bytes += term.len();
+                id
+            }
+        };
+        self.row.push((id, position));
+        Ok(())
+    }
 
-        let mut row_count = 0;
-        for file in &self.files {
-            row_count = add(row_count, file.row_lengths.len() as u64)?;
-        }
-
-        // Listing slices, dictionary blocks and their index, in dictionary order.
-        let mut rows_section = Vec::new();
-        let mut positions_section = Vec::new();
-        let mut dictionary_index = Vec::new();
-        let mut dictionary_blocks = Vec::new();
-        for block in terms.chunks(DICTIONARY_BLOCK_TERMS) {
-            let Some((first, _)) = block.first() else {
-                continue;
+    /// End the current row: `byte_len` is the UTF-8 byte length of its value, zero for null.
+    ///
+    /// # Errors
+    /// Returns an error for tokens in a zero-length field, a term whose positions in the row
+    /// do not increase, or a file with more than [`MAX_FILE_ROWS`] rows.
+    pub fn end_row(&mut self, byte_len: u64) -> Result<()> {
+        ensure!(
+            byte_len > 0 || self.row.is_empty(),
+            InvalidRunSnafu {
+                reason: "tokens in a zero-length field"
+            }
+        );
+        let row = self.row_lengths.len() as u64;
+        ensure!(
+            row < MAX_FILE_ROWS,
+            InvalidRunSnafu {
+                reason: "too many rows in one data file"
+            }
+        );
+        // Tokens arrive in position order; a stable sort groups them by term in that order.
+        self.row.sort_by_key(|&(id, _)| id);
+        let mut tokens = self.row.as_slice();
+        while let Some(&(id, _)) = tokens.first() {
+            let count = tokens.iter().take_while(|&&(other, _)| other == id).count();
+            let (group, rest) = tokens.split_at(count);
+            tokens = rest;
+            ensure!(
+                group.windows(2).all(|pair| pair[0].1 < pair[1].1),
+                InvalidRunSnafu {
+                    reason: "positions for a row and term must increase"
+                }
+            );
+            let stream = &mut self.postings[id];
+            let before = stream.bytes.len();
+            let delta = if stream.bytes.is_empty() {
+                row
+            } else {
+                row - stream.last_row
             };
-            write_str(&mut dictionary_index, first);
+            write_varint(&mut stream.bytes, delta);
+            stream.last_row = row;
+            write_varint(&mut stream.bytes, group.len() as u64);
+            let mut previous = None;
+            for &(_, position) in group {
+                write_varint(
+                    &mut stream.bytes,
+                    previous.map_or(position, |previous| position - previous),
+                );
+                previous = Some(position);
+            }
+            self.stream_bytes += stream.bytes.len() - before;
+        }
+        self.row.clear();
+        self.row_lengths.push(byte_len);
+        Ok(())
+    }
+
+    /// Physical rows added so far.
+    #[must_use]
+    pub fn row_count(&self) -> u64 {
+        self.row_lengths.len() as u64
+    }
+
+    /// Approximate heap bytes held: posting streams, terms, row lengths and the current row.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        self.stream_bytes
+            + 2 * self.term_bytes
+            + TERM_OVERHEAD_BYTES * self.postings.len()
+            + size_of::<u64>() * self.row_lengths.len()
+            + size_of::<(usize, u64)>() * self.row.capacity()
+    }
+
+    /// Terms in UTF-8 byte order, each with its posting stream.
+    fn sorted_terms(&self) -> Vec<(&str, &TermStream)> {
+        let mut terms = self
+            .ids
+            .iter()
+            .map(|(term, &id)| (&**term, &self.postings[id]))
+            .collect::<Vec<_>>();
+        terms.sort_unstable_by_key(|&(term, _)| term);
+        terms
+    }
+}
+
+/// Decode a [`TermStream`] into the input of [`listing::encode_listing`]: each row with the
+/// end of its positions in `positions`.
+fn decode_stream(
+    bytes: &[u8],
+    docs: &mut Vec<(u64, usize)>,
+    positions: &mut Vec<u64>,
+) -> Result<()> {
+    docs.clear();
+    positions.clear();
+    let mut input = Input(bytes);
+    let mut row = None;
+    while !input.0.is_empty() {
+        let delta = input.varint()?;
+        let next = row.map_or(Some(delta), |row: u64| row.checked_add(delta));
+        row = Some(next.context(SizeOverflowSnafu)?);
+        let mut position = None;
+        for _ in 0..input.varint()? {
+            let delta = input.varint()?;
+            let next = position.map_or(Some(delta), |position: u64| position.checked_add(delta));
+            let next = next.context(SizeOverflowSnafu)?;
+            positions.push(next);
+            position = Some(next);
+        }
+        docs.push((row.context(SizeOverflowSnafu)?, positions.len()));
+    }
+    Ok(())
+}
+
+/// Encode the analyzed rows of `files`, each named by its table-relative path, into one run
+/// with files in canonical (path) order. The builders are only read, so a caller can encode
+/// them again.
+///
+/// # Errors
+/// Returns an error for an invalid or duplicate file path, or a run whose size cannot be
+/// represented.
+pub fn encode_files<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a FileBuilder)>,
+) -> Result<EncodedRun> {
+    let mut files = files.into_iter().collect::<Vec<_>>();
+    for (name, _) in &files {
+        validate_file_name(name)?;
+    }
+    files.sort_by_key(|&(name, _)| name);
+    ensure!(
+        files.windows(2).all(|pair| pair[0].0 != pair[1].0),
+        InvalidRunSnafu {
+            reason: "duplicate data file"
+        }
+    );
+    let mut row_count = 0;
+    for (_, file) in &files {
+        ensure!(
+            file.row_count() <= MAX_FILE_ROWS,
+            InvalidRunSnafu {
+                reason: "too many rows in one data file"
+            }
+        );
+        row_count = add(row_count, file.row_count())?;
+    }
+
+    // Each file's terms in order, merged across files: the heap holds the next term of each
+    // file, and ties pop in file ID order.
+    let sorted = files
+        .iter()
+        .map(|(_, file)| file.sorted_terms())
+        .collect::<Vec<_>>();
+    let mut next = sorted
+        .iter()
+        .enumerate()
+        .filter_map(|(file_id, terms)| terms.first().map(|&(term, _)| Reverse((term, file_id, 0))))
+        .collect::<BinaryHeap<_>>();
+
+    // Listing slices, dictionary blocks and their index, in dictionary order.
+    let mut rows_section = Vec::new();
+    let mut positions_section = Vec::new();
+    let mut dictionary_index = Vec::new();
+    let mut dictionary_blocks = Vec::new();
+    let mut term_count = 0_usize;
+    let mut previous = String::new();
+    let mut lists: Vec<(u64, &TermStream)> = Vec::new();
+    let mut docs = Vec::new();
+    let mut positions = Vec::new();
+    while let Some(&Reverse((term, _, _))) = next.peek() {
+        lists.clear();
+        while let Some(entry) = next.peek_mut() {
+            let Reverse((other, file_id, index)) = *entry;
+            if other != term {
+                break;
+            }
+            lists.push((file_id as u64, sorted[file_id][index].1));
+            match sorted[file_id].get(index + 1) {
+                Some(&(following, _)) => *entry = Reverse((following, file_id, index + 1)),
+                None => {
+                    PeekMut::pop(entry);
+                }
+            }
+        }
+        if term_count.is_multiple_of(DICTIONARY_BLOCK_TERMS) {
+            write_str(&mut dictionary_index, term);
             write_varint(&mut dictionary_index, dictionary_blocks.len() as u64);
             write_varint(&mut dictionary_index, rows_section.len() as u64);
             write_varint(&mut dictionary_index, positions_section.len() as u64);
-            let mut previous: &str = "";
-            for (term, lists) in block {
-                let shared = shared_prefix(previous, term);
-                write_varint(&mut dictionary_blocks, shared as u64);
-                write_str(&mut dictionary_blocks, &term[shared..]);
-                write_varint(&mut dictionary_blocks, lists.len() as u64);
-                let mut previous_file = None;
-                for list in lists {
-                    let id = file_id[list.file];
-                    write_varint(
-                        &mut dictionary_blocks,
-                        previous_file.map_or(id, |last| id - last),
-                    );
-                    previous_file = Some(id);
-                    let encoded = listing::encode_listing(&list.docs, &list.positions);
-                    write_varint(&mut dictionary_blocks, encoded.rows.len() as u64);
-                    write_varint(&mut dictionary_blocks, encoded.positions.len() as u64);
-                    rows_section.extend_from_slice(&encoded.rows);
-                    positions_section.extend_from_slice(&encoded.positions);
-                }
-                previous = &**term;
-            }
+            previous.clear();
         }
-
-        // The header after its fixed-size prefix.
-        let mut header = Vec::new();
-        write_varint(&mut header, rows_section.len() as u64);
-        write_varint(&mut header, positions_section.len() as u64);
-        write_varint(&mut header, self.files.len() as u64);
-        for &index in &order {
-            let file = &self.files[index];
-            write_str(&mut header, &file.name);
-            write_varint(&mut header, file.row_lengths.len() as u64);
+        term_count += 1;
+        let shared = shared_prefix(&previous, term);
+        write_varint(&mut dictionary_blocks, shared as u64);
+        write_str(&mut dictionary_blocks, &term[shared..]);
+        write_varint(&mut dictionary_blocks, lists.len() as u64);
+        let mut previous_file = None;
+        for &(file_id, stream) in &lists {
+            write_varint(
+                &mut dictionary_blocks,
+                previous_file.map_or(file_id, |last| file_id - last),
+            );
+            previous_file = Some(file_id);
+            decode_stream(&stream.bytes, &mut docs, &mut positions)?;
+            let encoded = listing::encode_listing(&docs, &positions);
+            write_varint(&mut dictionary_blocks, encoded.rows.len() as u64);
+            write_varint(&mut dictionary_blocks, encoded.positions.len() as u64);
+            rows_section.extend_from_slice(&encoded.rows);
+            positions_section.extend_from_slice(&encoded.positions);
         }
-        write_varint(&mut header, terms.len() as u64);
-        write_varint(
-            &mut header,
-            terms.len().div_ceil(DICTIONARY_BLOCK_TERMS) as u64,
-        );
-        write_varint(&mut header, dictionary_blocks.len() as u64);
-        header.extend_from_slice(&dictionary_index);
-        header.extend_from_slice(&dictionary_blocks);
-        let header_bytes = add(PREFIX_BYTES, header.len() as u64)?;
-
-        let size_bytes = add(
-            add(header_bytes, rows_section.len() as u64)?,
-            add(positions_section.len() as u64, mul(row_count, WORD)?)?,
-        )?;
-        let capacity = usize::try_from(size_bytes)
-            .ok()
-            .context(SizeOverflowSnafu)?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(capacity)
-            .ok()
-            .context(SizeOverflowSnafu)?;
-        write_word(&mut bytes, ENCODING_V1);
-        write_word(&mut bytes, header_bytes);
-        bytes.extend_from_slice(&header);
-        bytes.extend_from_slice(&rows_section);
-        bytes.extend_from_slice(&positions_section);
-        for &index in &order {
-            for &length in &self.files[index].row_lengths {
-                write_word(&mut bytes, length);
-            }
-        }
-        debug_assert_eq!(bytes.len(), capacity);
-        Ok(EncodedRun { bytes, row_count })
+        previous.clear();
+        previous.push_str(term);
     }
+    drop(lists);
+    drop(next);
+    drop(sorted);
+
+    // The header after its fixed-size prefix.
+    let mut header = Vec::new();
+    write_varint(&mut header, rows_section.len() as u64);
+    write_varint(&mut header, positions_section.len() as u64);
+    write_varint(&mut header, files.len() as u64);
+    for (name, file) in &files {
+        write_str(&mut header, name);
+        write_varint(&mut header, file.row_count());
+    }
+    write_varint(&mut header, term_count as u64);
+    write_varint(
+        &mut header,
+        term_count.div_ceil(DICTIONARY_BLOCK_TERMS) as u64,
+    );
+    write_varint(&mut header, dictionary_blocks.len() as u64);
+    header.extend_from_slice(&dictionary_index);
+    header.extend_from_slice(&dictionary_blocks);
+    let header_bytes = add(PREFIX_BYTES, header.len() as u64)?;
+
+    let size_bytes = add(
+        add(header_bytes, rows_section.len() as u64)?,
+        add(positions_section.len() as u64, mul(row_count, WORD)?)?,
+    )?;
+    let capacity = usize::try_from(size_bytes)
+        .ok()
+        .context(SizeOverflowSnafu)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(capacity)
+        .ok()
+        .context(SizeOverflowSnafu)?;
+    write_word(&mut bytes, ENCODING_V1);
+    write_word(&mut bytes, header_bytes);
+    bytes.extend_from_slice(&header);
+    bytes.extend_from_slice(&rows_section);
+    bytes.extend_from_slice(&positions_section);
+    for (_, file) in &files {
+        for &length in &file.row_lengths {
+            write_word(&mut bytes, length);
+        }
+    }
+    debug_assert_eq!(bytes.len(), capacity);
+    Ok(EncodedRun { bytes, row_count })
 }
 
 /// Bytes `term` shares with `previous`, cut back to a UTF-8 character boundary so the
@@ -592,6 +741,12 @@ impl<'a> Header<'a> {
                 }
             );
             let row_count = input.varint()?;
+            ensure!(
+                row_count <= MAX_FILE_ROWS,
+                InvalidRunSnafu {
+                    reason: "too many rows in one data file"
+                }
+            );
             let start = row_lengths_end;
             row_lengths_end = add(start, mul(row_count, WORD)?)?;
             files.push(FileEntry {
