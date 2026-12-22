@@ -131,7 +131,8 @@ const WITHIN_GROUP_AGGREGATES: &[&str] = &[
     "approx_percentile_cont_with_weight",
 ];
 
-/// Files whose footers a run reads at once to prove its filter on them.
+/// Files whose footers a run reads at once to prove its filter on them, when
+/// the statistics they were listed with do not decide it.
 const PROOF_CONCURRENCY: usize = 16;
 
 /// `plan` wrapped so it may answer data files from the per-file aggregate
@@ -1005,9 +1006,7 @@ fn filter_conjuncts(source: &VortexSource) -> Vec<PhysicalExprRef> {
 /// Proves the scan's range conjuncts on every file of the scan and sorts the
 /// files into those the ordinary scan reads and those the cache may serve.
 /// Only range conjuncts decide which files are cached, so a filter without one
-/// opens no file here, and neither does a file an earlier run of `shape` found
-/// the same range conjuncts unproven on. Remembers the files this run finds
-/// them unproven on for the next run. `None` when the filter is not
+/// needs no proof (see [`prove_ranges`]). `None` when the filter is not
 /// deterministic or two files share a name.
 async fn classify_files(
     matched: &Matched,
@@ -1023,69 +1022,10 @@ async fn classify_files(
         return Ok(None);
     };
 
-    // Whether each file's statistics prove every range conjunct TRUE for all
-    // its rows; `None` when its proof failed, which the next run tries again.
-    let proven: Vec<Option<bool>> = if ranges.is_empty() {
+    let proven = if ranges.is_empty() {
         vec![Some(true); files.len()]
     } else {
-        let known = matched.cache.unprovable(shape, &ranges);
-        let known: Vec<bool> = files
-            .iter()
-            .map(|file| {
-                known
-                    .as_ref()
-                    .is_some_and(|known| known.contains(file_name(&file.location), file.size))
-            })
-            .collect();
-        let object_store = context
-            .runtime_env()
-            .object_store(&matched.config.object_store_url)?;
-        // Boxed before they are streamed: a closure inside the stream would
-        // make this future's `Send` bound depend on a higher-ranked lifetime
-        // the compiler cannot prove.
-        let mut proving: Vec<BoxFuture<'_, Result<Vec<bool>>>> = Vec::with_capacity(files.len());
-        for (file, _) in files.iter().zip(&known).filter(|(_, known)| !**known) {
-            let Some(split) = file.splits.first() else {
-                return Ok(None);
-            };
-            proving.push(
-                matched
-                    .source
-                    .conjuncts_proven_true(
-                        Arc::clone(&object_store),
-                        &matched.config,
-                        split,
-                        &ranges,
-                    )
-                    .boxed(),
-            );
-        }
-        matched.cache.record_proofs(proving.len() as u64);
-        let mut proofs = futures::stream::iter(proving)
-            .buffered(PROOF_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter();
-        let mut unprovable = Unprovable::new(&ranges);
-        let proven = files
-            .iter()
-            .zip(known)
-            .map(|(file, known)| {
-                let proven = if known {
-                    Some(false)
-                } else {
-                    proofs.next().and_then(Result::ok).map(|proven| {
-                        proven.len() == ranges.len() && proven.iter().all(|&proven| proven)
-                    })
-                };
-                if proven == Some(false) {
-                    unprovable.insert(file_name(&file.location), file.size);
-                }
-                proven
-            })
-            .collect();
-        matched.cache.remember_unprovable(shape, unprovable);
-        proven
+        prove_ranges(matched, context, shape, &files, &ranges).await?
     };
 
     let mut plans: Vec<Plan> = Vec::with_capacity(files.len());
@@ -1101,6 +1041,88 @@ async fn classify_files(
         plans.push(Plan::Cacheable { deletions });
     }
     Ok(Some(Classified { files, plans }))
+}
+
+/// Whether each of `files` has every one of `ranges` proven TRUE for all its
+/// rows; `None` when its proof failed, which the next run tries again. The
+/// statistics the scan listed a file with decide it when they can. Only a file
+/// they leave undecided is opened, for its footer's, and then only if no
+/// earlier run of `shape` found the same `ranges` unproven on it. Remembers the
+/// files this run finds them unproven on for the next run.
+async fn prove_ranges(
+    matched: &Matched,
+    context: &Arc<TaskContext>,
+    shape: &Arc<ShapeKey>,
+    files: &[ScanFile],
+    ranges: &[PhysicalExprRef],
+) -> Result<Vec<Option<bool>>> {
+    // Every split of a file carries the whole file's statistics.
+    let splits: Vec<&PartitionedFile> = files
+        .iter()
+        .filter_map(|file| file.splits.first())
+        .collect();
+    if splits.len() != files.len() {
+        return Ok(vec![None; files.len()]);
+    }
+    let known = matched.cache.unprovable(shape, ranges);
+    let mut proven: Vec<Option<bool>> = matched
+        .source
+        .conjuncts_proven_by_listing(&splits, ranges)
+        .into_iter()
+        .zip(files)
+        .map(|(listed, file)| {
+            listed.or_else(|| {
+                known
+                    .as_ref()
+                    .is_some_and(|known| known.contains(file_name(&file.location), file.size))
+                    .then_some(false)
+            })
+        })
+        .collect();
+
+    if proven.contains(&None) {
+        let object_store = context
+            .runtime_env()
+            .object_store(&matched.config.object_store_url)?;
+        // Boxed before they are streamed: a closure inside the stream would
+        // make this future's `Send` bound depend on a higher-ranked lifetime
+        // the compiler cannot prove.
+        let mut proving: Vec<BoxFuture<'_, Result<Vec<bool>>>> = Vec::new();
+        for (split, _) in splits.iter().zip(&proven).filter(|(_, p)| p.is_none()) {
+            proving.push(
+                matched
+                    .source
+                    .conjuncts_proven_true(
+                        Arc::clone(&object_store),
+                        &matched.config,
+                        split,
+                        ranges,
+                    )
+                    .boxed(),
+            );
+        }
+        matched.cache.record_proofs(proving.len() as u64);
+        let proofs = futures::stream::iter(proving)
+            .buffered(PROOF_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        for (proven, proof) in proven.iter_mut().filter(|p| p.is_none()).zip(proofs) {
+            *proven = proof
+                .ok()
+                .map(|proof| proof.len() == ranges.len() && proof.iter().all(|&proven| proven));
+        }
+    }
+
+    let mut unprovable = Unprovable::new(ranges);
+    for (file, _) in files
+        .iter()
+        .zip(&proven)
+        .filter(|(_, p)| **p == Some(false))
+    {
+        unprovable.insert(file_name(&file.location), file.size);
+    }
+    matched.cache.remember_unprovable(shape, unprovable);
+    Ok(proven)
 }
 
 /// Takes each cacheable file from the cache under `tracked`, or plans the fill
