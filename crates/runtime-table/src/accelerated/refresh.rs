@@ -1959,8 +1959,8 @@ impl Refresher {
                         tracing::debug!("Received refresh task completion callback for request {request_id}: {res:?}");
 
                         let refresh_succeeded = res.is_ok();
-                        // A retention failure can happen after a successful write, so cached
-                        // query results must be invalidated even though the refresh reports an error.
+                        // A copy can fail after the parent and other copies committed.
+                        // Invalidate their derived caches even on that failure.
                         // An `UpToDate` refresh wrote nothing, so cached results stay valid.
                         let refresh_changed_accelerator = refresh_result_changed_accelerator(&res);
 
@@ -2229,7 +2229,10 @@ pub(crate) fn get_timestamp(time: SystemTime) -> u128 {
 }
 
 fn refresh_result_changed_accelerator(result: &super::Result<RefreshOutcome>) -> bool {
-    matches!(result, Ok(RefreshOutcome::Refreshed))
+    matches!(
+        result,
+        Ok(RefreshOutcome::Refreshed) | Err(super::Error::RefreshFailedAfterCommit { .. })
+    )
 }
 
 /// After a refresh task finishes: invalidate plans and search caches, then publish
@@ -2997,6 +3000,15 @@ mod tests {
             RefreshOutcome::UpToDate
         )));
 
+        assert!(refresh_result_changed_accelerator(&Err(
+            super::super::Error::RefreshFailedAfterCommit {
+                source: Box::new(super::super::Error::FailedToWriteData {
+                    source: datafusion::error::DataFusionError::Execution(
+                        "copy refused write".into()
+                    ),
+                }),
+            }
+        )));
         assert!(!refresh_result_changed_accelerator(&Err(
             super::super::Error::FailedToRefreshDataset {
                 source: datafusion::error::DataFusionError::Execution(
