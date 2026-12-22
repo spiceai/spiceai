@@ -16,15 +16,22 @@ limitations under the License.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::num::NonZeroU64;
 
 use cayenne_text_search::query::{
-    Error, FileVisibility, HeaderCache, Hit, RunObject, SearchRequest, Snapshot, matches, search,
+    Error, FileVisibility, Hit, RunHeaderCache, RunObject, SearchRequest, Snapshot,
+    TextSearchConfig, matches, search,
 };
 use cayenne_text_search::{Header, IndexedFile, IndexedRow, Token, encode_run};
 use object_store::{
     ObjectStore, ObjectStoreExt, local::LocalFileSystem, memory::InMemory, path::Path,
 };
 use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, StopWordFilter, TextAnalyzer, TokenStream};
+
+// A fresh cache per search: tests reuse run paths with different bytes.
+fn headers() -> RunHeaderCache {
+    RunHeaderCache::new(NonZeroU64::new(1 << 20).expect("nonzero cache size"))
+}
 
 fn analyzer() -> TextAnalyzer {
     TextAnalyzer::builder(SimpleTokenizer::default())
@@ -104,9 +111,17 @@ async fn execute(
     limit: usize,
 ) -> Vec<Hit> {
     let request = SearchRequest::new(query, "body", limit);
-    search(store, runs, snapshot, &mut analyzer(), &request)
-        .await
-        .expect("execute query")
+    search(
+        store,
+        &headers(),
+        runs,
+        snapshot,
+        &mut analyzer(),
+        &request,
+        &TextSearchConfig::default(),
+    )
+    .await
+    .expect("execute query")
 }
 
 async fn execute_with_regexes(
@@ -118,9 +133,17 @@ async fn execute_with_regexes(
 ) -> Vec<Hit> {
     let mut request = SearchRequest::new(query, "body", limit);
     request.allow_regexes();
-    search(store, runs, snapshot, &mut analyzer(), &request)
-        .await
-        .expect("execute query")
+    search(
+        store,
+        &headers(),
+        runs,
+        snapshot,
+        &mut analyzer(),
+        &request,
+        &TextSearchConfig::default(),
+    )
+    .await
+    .expect("execute query")
 }
 
 fn addresses(hits: &[Hit]) -> Vec<(&str, u64)> {
@@ -201,21 +224,26 @@ async fn query_matches_snapshot() {
         "\"connection retry\"^3 OR timeout",
     ] {
         let hits = execute(&store, &runs, &snapshot, query, 100).await;
-        // `matches` returns the same rows unscored, with or without a header cache, in
-        // file and row order.
-        let cache = HeaderCache::new(1 << 20);
+        // `matches` returns the same rows unscored, in file and row order, when the header
+        // cache is empty and when it already holds the headers.
+        let cache = headers();
         for cached in [false, true] {
-            let mut request = SearchRequest::new(query, "body", usize::MAX);
-            if cached {
-                request.with_header_cache(&cache);
-            }
-            let rows = matches(&store, &runs, &snapshot, &mut analyzer(), &request)
-                .await
-                .expect("match query");
-            let rows: Vec<(&str, u64)> =
-                rows.iter()
-                    .flat_map(|file| file.rows.iter().map(|&row| (&*file.file, row)))
-                    .collect();
+            let request = SearchRequest::new(query, "body", usize::MAX);
+            let rows = matches(
+                &store,
+                &cache,
+                &runs,
+                &snapshot,
+                &mut analyzer(),
+                &request,
+                &TextSearchConfig::default(),
+            )
+            .await
+            .expect("match query");
+            let rows: Vec<(&str, u64)> = rows
+                .iter()
+                .flat_map(|file| file.rows.iter().map(|&row| (&*file.file, row)))
+                .collect();
             assert_eq!(rows, addresses(&hits), "{query:?}, cached header: {cached}");
         }
         writeln!(matches_by_query, "{query:?} => {:?}", addresses(&hits))
@@ -326,9 +354,17 @@ async fn rejects_out_of_order_positions_in_a_posting() {
         total_field_bytes: 19,
     };
     let request = SearchRequest::new("\"red red\"", "body", 5);
-    let error = search(&store, &runs, &snapshot, &mut analyzer(), &request)
-        .await
-        .err();
+    let error = search(
+        &store,
+        &headers(),
+        &runs,
+        &snapshot,
+        &mut analyzer(),
+        &request,
+        &TextSearchConfig::default(),
+    )
+    .await
+    .err();
     assert!(
         matches!(
             error,
@@ -358,7 +394,16 @@ async fn missing_coverage_returns_an_error() {
     };
     let request = SearchRequest::new("red", "body", 1);
     assert!(matches!(
-        search(&store, &[], &snapshot, &mut analyzer(), &request).await,
+        search(
+            &store,
+            &headers(),
+            &[],
+            &snapshot,
+            &mut analyzer(),
+            &request,
+            &TextSearchConfig::default()
+        )
+        .await,
         Err(Error::InvalidSnapshot {
             reason: "at least one live file has no index run"
         }),
@@ -366,7 +411,7 @@ async fn missing_coverage_returns_an_error() {
 }
 
 #[tokio::test]
-async fn truncated_file_run_returns_a_read_error() {
+async fn truncated_file_run_disagrees_with_published_size() {
     let root = tempfile::tempdir().expect("create file store directory");
     let store = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
     let mut bytes = build_run(&[("a", &["red"])]);
@@ -387,8 +432,47 @@ async fn truncated_file_run_returns_a_read_error() {
     };
     let request = SearchRequest::new("red", "body", 1);
     assert!(matches!(
-        search(&store, &[run], &snapshot, &mut analyzer(), &request).await,
-        Err(Error::Read { path, .. }) if path == Path::from("truncated")
+        search(&store, &headers(), &[run], &snapshot, &mut analyzer(), &request, &TextSearchConfig::default()).await,
+        Err(Error::ObjectSize { path, expected, actual })
+            if path == Path::from("truncated") && expected == published_size && actual == published_size - 1
+    ));
+}
+
+#[tokio::test]
+async fn malformed_fetched_row_length_returns_format_error() {
+    let store = InMemory::new();
+    let mut bytes = build_run(&[("a", &["red"])]);
+    let length_start = bytes.len() - size_of::<u64>();
+    bytes[length_start..].fill(0);
+    let run = upload(&store, "bad-length", bytes).await;
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: 1,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 3,
+    };
+    let request = SearchRequest::new("red", "body", 1);
+    assert!(matches!(
+        search(
+            &store,
+            &headers(),
+            &[run],
+            &snapshot,
+            &mut analyzer(),
+            &request,
+            &TextSearchConfig::default()
+        )
+        .await,
+        Err(Error::Format {
+            source: cayenne_text_search::Error::InvalidRun {
+                reason: "zero-length field with a matching term"
+            }
+        })
     ));
 }
 
@@ -412,6 +496,93 @@ async fn top_hits_include_later_batches_and_preserve_tie_order() {
     };
     let hits = execute(&store, &runs, &snapshot, "red", 2).await;
     assert_eq!(hits.iter().map(|hit| hit.row).collect::<Vec<_>>(), [299, 1]);
+}
+
+#[path = "query/read_store.rs"]
+mod read_store;
+
+#[tokio::test]
+async fn maxscore_keeps_exact_top_k_and_skips_file_length_reads() {
+    let root = tempfile::tempdir().expect("create file store directory");
+    let store = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let filler = "red redacted redacted redacted";
+    let mut early = vec![filler; 130];
+    early[..4].fill("red blue");
+    let mut late = vec![filler; 273];
+    late[200..202].fill("red blue red blue");
+    late[202] = "red blue";
+    let uniform = vec![filler; 130];
+
+    let mut sections = BTreeMap::new();
+    let mut runs = Vec::new();
+    for (file, rows) in [("a", &early), ("b", &late), ("c", &uniform)] {
+        let bytes = build_run(&[(file, rows)]);
+        let header = Header::decode(&bytes, bytes.len() as u64).expect("decode fixture header");
+        sections.insert(Path::from(file), header.files[0].row_lengths.clone());
+        runs.push(upload(&store, file, bytes).await);
+    }
+    let store = read_store::ReadStore::new(store, sections);
+    let files = BTreeMap::from([
+        (
+            "a".to_owned(),
+            FileVisibility {
+                row_count: early.len() as u64,
+                deleted_rows: &[0],
+            },
+        ),
+        (
+            "b".to_owned(),
+            FileVisibility {
+                row_count: late.len() as u64,
+                deleted_rows: &[201],
+            },
+        ),
+        (
+            "c".to_owned(),
+            FileVisibility {
+                row_count: uniform.len() as u64,
+                deleted_rows: &[],
+            },
+        ),
+    ]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: early
+            .iter()
+            .chain(&late)
+            .chain(&uniform)
+            .map(|row| row.len() as u64)
+            .sum::<u64>()
+            - (early[0].len() + late[201].len()) as u64,
+    };
+    let max_hits = early.len() + late.len() + uniform.len();
+    for query in [
+        "red blue",
+        "red AND blue",
+        "(red OR blue) AND NOT redacted",
+        "red",
+        "NOT redacted",
+        "*",
+        "\"red blue\"",
+    ] {
+        let exhaustive = execute(&store, &runs, &snapshot, query, max_hits).await;
+        let exhaustive_bytes = store.take_length_bytes();
+        assert!(exhaustive.len() >= 3, "non-vacuous top-k case {query}");
+        let limited = execute(&store, &runs, &snapshot, query, 3).await;
+        let limited_bytes = store.take_length_bytes();
+        assert_eq!(limited, exhaustive[..3], "{query}");
+        if query == "red blue" {
+            assert_eq!(
+                limited
+                    .iter()
+                    .map(|hit| (hit.file.as_str(), hit.row))
+                    .collect::<Vec<_>>(),
+                [("b", 200), ("a", 1), ("a", 2)]
+            );
+            assert_eq!(exhaustive_bytes, 4_248);
+            assert_eq!(limited_bytes, 1_040);
+        }
+    }
 }
 
 #[tokio::test]
@@ -642,10 +813,12 @@ async fn predicates_on_other_columns_are_rejected() {
             matches!(
                 search(
                     &store,
+                    &headers(),
                     std::slice::from_ref(&run),
                     &snapshot,
                     &mut analyzer(),
-                    &request
+                    &request,
+                    &TextSearchConfig::default()
                 )
                 .await,
                 Err(Error::Unsupported {

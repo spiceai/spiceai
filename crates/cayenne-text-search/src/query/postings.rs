@@ -30,12 +30,12 @@ use object_store::ObjectStore;
 use object_store::path::Path;
 use snafu::{OptionExt, ResultExt, ensure};
 
-use super::headers::{HeaderCache, LoadedBlocks, RunIndex, read_blocks, read_index};
+use super::headers::{LoadedBlocks, RunHeaderCache, RunIndex, read_blocks};
 use super::matching::FileRows;
 use super::plan::Plan;
 use super::{
-    Error, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, READ_CONCURRENCY, Result, RunObject,
-    Snapshot, invalid_payload, read_ranges,
+    Error, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, Result, RunObject, Snapshot,
+    TextSearchConfig, invalid_payload, read_ranges,
 };
 use crate::{Dictionary, PostingList, read_varint};
 
@@ -67,7 +67,10 @@ impl RowBits {
     }
 
     /// The rows of every posting in `lists`.
-    pub(super) fn union<'p>(row_count: u64, lists: impl IntoIterator<Item = &'p [Posting]>) -> Self {
+    pub(super) fn union<'p>(
+        row_count: u64,
+        lists: impl IntoIterator<Item = &'p [Posting]>,
+    ) -> Self {
         let mut bits = Self::new(row_count);
         for list in lists {
             for posting in list {
@@ -156,6 +159,9 @@ pub(super) struct FilePostings {
     pub(super) deleted: Arc<[u64]>,
     pub(super) lengths: Range<u64>,
     pub(super) terms: Vec<Vec<Posting>>,
+    /// Each queried term is absent or has the same nonzero frequency in every
+    /// live row, so query membership and score bounds are uniform here.
+    pub(super) uniform_terms: bool,
     /// Per term, whether its positions are in `positions`. Only phrase terms need them.
     positional: Arc<[bool]>,
     /// Positions of every posting of a positional term in `terms`.
@@ -255,19 +261,21 @@ impl DecodeShape {
 // expansions need, resolve the expansions, and return the posting reads of every live file.
 pub(super) async fn plan_reads(
     store: &dyn ObjectStore,
+    cache: &RunHeaderCache,
     runs: &[RunObject],
     snapshot: &Snapshot<'_>,
     plan: &mut Plan,
-    cache: Option<&HeaderCache>,
+    config: &TextSearchConfig,
 ) -> Result<Vec<FileRead>> {
+    let read_concurrency = config.read_concurrency.get();
     // Futures built up front: a stream whose closure borrows `store` makes callers' futures
     // fail `Send` inside `async_trait`.
     let indexes: Vec<Arc<RunIndex>> = futures::stream::iter(
         runs.iter()
-            .map(|run| read_index(store, run, cache))
+            .map(|run| cache.read(store, run))
             .collect::<Vec<_>>(),
     )
-    .buffered(READ_CONCURRENCY)
+    .buffered(read_concurrency)
     .try_collect()
     .await?;
     // The first run that covers a file owns the whole file for this search.
@@ -322,7 +330,7 @@ pub(super) async fn plan_reads(
         })
         .collect::<Vec<_>>();
     let blocks: Vec<LoadedBlocks> = futures::stream::iter(block_reads)
-        .buffered(READ_CONCURRENCY)
+        .buffered(read_concurrency)
         .try_collect()
         .await?;
 
@@ -426,12 +434,14 @@ pub(super) async fn load_with<D: 'static, T: Send + 'static>(
 // Read the postings of every live file, decoded, by file name.
 pub(super) async fn read_postings(
     store: &dyn ObjectStore,
+    cache: &RunHeaderCache,
     runs: &[RunObject],
     snapshot: &Snapshot<'_>,
     plan: &mut Plan,
-    cache: Option<&HeaderCache>,
+    config: &TextSearchConfig,
 ) -> Result<BTreeMap<String, FilePostings>> {
-    let reads = plan_reads(store, runs, snapshot, plan, cache).await?;
+    let read_concurrency = config.read_concurrency.get();
+    let reads = plan_reads(store, cache, runs, snapshot, plan, config).await?;
     let shape = Arc::new(DecodeShape::new(plan));
     let loads = reads
         .into_iter()
@@ -446,7 +456,7 @@ pub(super) async fn read_postings(
         })
         .collect::<Vec<_>>();
     futures::stream::iter(loads)
-        .buffered(READ_CONCURRENCY)
+        .buffered(read_concurrency)
         .try_collect()
         .await
 }
@@ -459,9 +469,17 @@ fn decode_file(
 ) -> Result<FilePostings> {
     let mut postings = (0..shape.terms).map(|_| Vec::new()).collect::<Vec<_>>();
     let mut positions = Vec::new();
+    let live_rows = read.row_count.saturating_sub(read.deleted.len() as u64);
+    let mut uniform_terms = true;
     for ((term, _), bytes) in read.requested.iter().zip(buffers) {
         let keep = shape.positional[*term].then_some(&mut positions);
-        postings[*term] = decode_postings(bytes, read.row_count, &read.deleted, keep)?;
+        let rows = decode_postings(bytes, read.row_count, &read.deleted, keep)?;
+        uniform_terms &= rows.is_empty()
+            || (rows.len() as u64 == live_rows
+                && rows
+                    .iter()
+                    .all(|posting| posting.frequency == rows[0].frequency));
+        postings[*term] = rows;
     }
     let expansions = shape
         .expansions
@@ -479,6 +497,7 @@ fn decode_file(
         deleted: Arc::clone(&read.deleted),
         lengths: read.lengths.clone(),
         cursors: FilePostings::new_cursors(postings.len()),
+        uniform_terms,
         expansions,
         terms: postings,
         positional: Arc::clone(&shape.positional),

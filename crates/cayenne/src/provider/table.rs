@@ -200,11 +200,6 @@ use vortex_datafusion::VortexWriteObserver;
 
 const POST_WRITE_MAINTENANCE_DEBOUNCE: Duration = Duration::from_millis(100);
 
-/// Rows of data files per full-text run a publication stages. Bounds the memory one run
-/// takes to encode, and lets the runs of a large write encode in parallel.
-const FULL_TEXT_RUN_TARGET_ROWS: usize = 1_000_000;
-/// Full-text runs a publication encodes and uploads at the same time.
-const FULL_TEXT_RUN_MAX_PARALLEL: usize = 8;
 /// The post-write maintenance debounce of a table in the state location. Each
 /// pass that persists statistics commits a record to the dataset's log, and the
 /// log takes one commit at a time, so on a steady change stream a 100 ms
@@ -14205,7 +14200,7 @@ impl CayenneTableProvider {
 
     /// Build the runs over this publication's final file keys and upload them
     /// before returning their records for the data commit. Files are grouped into
-    /// runs of about [`FULL_TEXT_RUN_TARGET_ROWS`] rows, encoded in parallel.
+    /// runs of about `NativeTextSearchConfig::run_target_rows` rows, encoded in parallel.
     pub(crate) async fn stage_full_text_run(
         &self,
         write_key: &str,
@@ -14303,11 +14298,13 @@ impl CayenneTableProvider {
                 }
             }
         }
-        // Consecutive files, about FULL_TEXT_RUN_TARGET_ROWS rows per group; a file is never split.
+        let search_config = config.search_config();
+        let target_rows = search_config.run_target_rows.get();
+        // Consecutive files, about `target_rows` rows per group; a file is never split.
         let mut groups: Vec<Vec<(String, cayenne_text_search::RunBuilder)>> = Vec::new();
         let mut group_rows = 0_usize;
         for (key, rows, builder) in rest {
-            if groups.is_empty() || group_rows >= FULL_TEXT_RUN_TARGET_ROWS {
+            if groups.is_empty() || group_rows >= target_rows {
                 groups.push(Vec::new());
                 group_rows = 0;
             }
@@ -14351,20 +14348,25 @@ impl CayenneTableProvider {
                 let record =
                     crate::full_text_index::index_run_record(&table_id, &config.column(), &run);
                 let path = crate::full_text_index::object_path(&prefix, &record);
-                crate::full_text_index::upload(&store, &path, run.bytes)
-                    .await
-                    .map_err(|source| Error::ObjectStore {
-                        operation: "write a full-text run",
-                        table: table.to_owned(),
-                        source,
-                    })?;
+                crate::full_text_index::upload(
+                    &store,
+                    &path,
+                    run.bytes,
+                    config.search_config().multipart,
+                )
+                .await
+                .map_err(|source| Error::ObjectStore {
+                    operation: "write a full-text run",
+                    table: table.to_owned(),
+                    source,
+                })?;
                 drop(run_memory);
                 Ok::<_, Error>(record)
             }
         };
-        let parallelism = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(FULL_TEXT_RUN_MAX_PARALLEL);
+        let parallelism = cpu_budget::cpu_budget()
+            .cayenne_write_concurrency_ceiling()
+            .min(search_config.run_max_parallel.get());
         let grouped: Vec<_> = futures::stream::iter(groups)
             .map(encode_and_upload)
             .buffered(parallelism)
@@ -19212,7 +19214,6 @@ impl CayenneTableProvider {
             fan_out,
             encode_budget,
             routing,
-            observe_full_text,
             lookup_runs,
             max_shards,
             sorted_input,
@@ -19593,7 +19594,7 @@ impl CayenneTableProvider {
                 },
             ));
         }
-        if observe_full_text && let Some(config) = &self.full_text_write {
+        if let Some(config) = &self.full_text_write {
             observers.push(config.observer(
                 snapshot_id.to_owned(),
                 Arc::clone(&self.uncommitted_files),
@@ -32093,6 +32094,10 @@ impl CayenneTableProvider {
         #[cfg(test)]
         self.run_test_pre_rewrite_commit_hook().await;
 
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
+
         // 4. Atomic publish: generation fence + pointer flip. Key tombstones
         //    stay — unpicked files may still need merge-on-read. The picked
         //    files' position deletes are retired with the flip; the rest stay
@@ -32223,7 +32228,7 @@ impl CayenneTableProvider {
                 .as_deref()
                 .map(|files| crate::catalog::SnapshotManifest {
                     files,
-                    full_text_runs: &[],
+                    full_text_runs: &full_text_runs,
                     lookup_runs: &lookup_runs,
                 });
 
@@ -38881,13 +38886,16 @@ impl CayenneTableProvider {
             }
         };
 
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
         let lookup_runs = self.stage_rewrite_lookup_runs(&new_snapshot_id).await?;
         let native_manifest =
             native_manifest
                 .as_deref()
                 .map(|files| crate::catalog::SnapshotManifest {
                     files,
-                    full_text_runs: &[],
+                    full_text_runs: &full_text_runs,
                     lookup_runs: &lookup_runs,
                 });
 
@@ -42270,6 +42278,9 @@ impl CayenneTableProvider {
         // --- Phase 3: CAS commit. ---
         let phase2_rewrite_ms = phase2_start.elapsed().as_millis();
         let phase3_start = std::time::Instant::now();
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
         let swapped = match self
             .catalog
             .swap_protected_snapshots(
@@ -42281,7 +42292,7 @@ impl CayenneTableProvider {
                     .as_deref()
                     .map(|files| crate::catalog::SnapshotManifest {
                         files,
-                        full_text_runs: &[],
+                        full_text_runs: &full_text_runs,
                         lookup_runs: &lookup_runs,
                     }),
             )
@@ -43299,6 +43310,9 @@ impl CayenneTableProvider {
         let lookup_runs = self.stage_rewrite_lookup_runs(&new_snapshot_id).await?;
 
         // --- Phase 3: CAS commit (atomically deactivate inputs, activate M). ---
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
         let swapped = match self
             .catalog
             .swap_protected_snapshots(
@@ -43310,7 +43324,7 @@ impl CayenneTableProvider {
                     .as_deref()
                     .map(|files| crate::catalog::SnapshotManifest {
                         files,
-                        full_text_runs: &[],
+                        full_text_runs: &full_text_runs,
                         lookup_runs: &lookup_runs,
                     }),
             )
@@ -43879,6 +43893,31 @@ impl CayenneTableProvider {
             .collect();
         if !paths.is_empty() {
             super::fadvise_tier::evict_clean_files(paths).await;
+        }
+    }
+
+    async fn stage_compaction_full_text_runs(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Vec<crate::metadata::IndexRunRecord>> {
+        let Some(config) = &self.full_text_write else {
+            return Ok(Vec::new());
+        };
+        // Carried files are absent from the writer's record. Their physical
+        // addresses are unchanged and remain covered by their existing runs.
+        let files = self.uncommitted_files.files(snapshot_id);
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self
+            .stage_observed_full_text_runs(config, snapshot_id, snapshot_id, &files)
+            .await
+        {
+            Ok(runs) => Ok(runs),
+            Err(error) => {
+                self.cleanup_failed_compaction_snapshot(snapshot_id).await;
+                Err(error)
+            }
         }
     }
 

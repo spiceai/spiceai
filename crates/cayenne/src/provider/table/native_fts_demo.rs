@@ -23,11 +23,11 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, AsArray, Float64Array, RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Field, Fields, Int64Type, Schema, SchemaRef};
 use async_trait::async_trait;
+use cayenne_text_search::object_path;
 use cayenne_text_search::query::{
-    FileMatches, FileVisibility, HeaderCache, MatchPlan, RunObject, SearchRequest, Snapshot,
+    FileMatches, FileVisibility, MatchPlan, RunHeaderCache, RunObject, SearchRequest, Snapshot,
     plan_matches, search,
 };
-use cayenne_text_search::{Header, RunHeader, object_path};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -60,25 +60,12 @@ use vortex::arrow::ArrowSessionExt;
 use vortex::file::OpenOptionsSessionExt;
 
 use super::CayenneTableProvider;
-use crate::full_text_index::{SIMPLE_ANALYZER, demo_analyzer};
+use crate::full_text_index::{NativeTextSearchConfig, SIMPLE_ANALYZER, demo_analyzer};
 use crate::provider::delete::{InsertRecordHandling, is_pk_visible_i64, is_pk_visible_row_key};
 use crate::provider::on_conflict::PkDeletionSnapshot;
 
-/// Bytes of full-text run headers kept in memory, for all tables.
-const RUN_HEADER_CACHE_BYTES: u64 = 1 << 30;
-
-/// Run headers of every table. Safe to share: a run's object name is the hash of its bytes,
-/// under its table's storage root.
-static RUN_HEADERS: std::sync::LazyLock<HeaderCache> =
-    std::sync::LazyLock::new(|| HeaderCache::new(RUN_HEADER_CACHE_BYTES));
-
-/// Data files read at the same time when matching rows are read back, each on its own task.
 /// Files whose statistics [`NativeTextQuery::file_statistics`] loads at once.
 const FILE_STATISTICS_CONCURRENCY: usize = 16;
-
-const HYDRATE_CONCURRENCY: usize = 16;
-/// Rows per output batch when no data file is read.
-const OUTPUT_BATCH_ROWS: usize = 8192;
 
 #[derive(Debug)]
 struct NativeTextQuery {
@@ -88,6 +75,7 @@ struct NativeTextQuery {
     text: String,
     query: LocalTextQuery,
     schema: SchemaRef,
+    config: NativeTextSearchConfig,
 }
 
 /// The rows a [`NativeTextQuery`] returns.
@@ -170,14 +158,14 @@ impl CayenneTableProvider {
         text: &str,
         query: LocalTextQuery,
     ) -> Result<Arc<dyn TableProvider>> {
-        let config = self
+        let index = self
             .full_text_write
             .as_ref()
-            .map(|config| config.column())
-            .filter(|config| config.analyzer == SIMPLE_ANALYZER)
+            .filter(|index| index.column().analyzer == SIMPLE_ANALYZER)
             .ok_or_else(|| {
                 DataFusionError::Plan("This table has no native text index".to_owned())
             })?;
+        let column = index.column();
         let schema = self.table_schema();
         let schema = if query.include_score() {
             let mut fields = schema.fields().to_vec();
@@ -188,11 +176,12 @@ impl CayenneTableProvider {
         };
         Ok(Arc::new(NativeTextQuery {
             table: Arc::clone(self),
-            index_key: config.index_key(),
-            column: config.name.to_owned(),
+            index_key: column.index_key(),
+            column: column.name.to_owned(),
             text: text.to_owned(),
             query,
             schema,
+            config: index.search_config(),
         }))
     }
 }
@@ -311,8 +300,7 @@ impl NativeTextQuery {
                 let mut deleted: Vec<u64> = files
                     .positions
                     .get(&location.to_string())
-                    .map(|vector| vector.to_bitmap().iter().map(u64::from).collect())
-                    .unwrap_or_default();
+                    .map_or_default(|vector| vector.to_bitmap().iter().map(u64::from).collect());
                 deleted.extend(
                     key_deleted_rows(table, store, &location, &view.merged_deletions, rule).await?,
                 );
@@ -472,13 +460,14 @@ impl NativeTextQuery {
             .collect::<BTreeMap<_, _>>();
         let batches = match self.query {
             LocalTextQuery::Search { .. } => {
+                let run_headers = table.context.full_text_index().run_headers();
                 let total_field_bytes =
-                    live_field_bytes(store.as_ref(), &runs, &visibility).await?;
-                let mut request = self.query.request(&self.text, &self.column);
-                request.with_header_cache(&RUN_HEADERS);
+                    live_field_bytes(store.as_ref(), run_headers, &runs, &visibility).await?;
+                let request = self.query.request(&self.text, &self.column);
                 // (file, physical row, score) per hit, in output order.
                 let hits: Vec<Hit> = search(
                     store.as_ref(),
+                    run_headers,
                     &runs,
                     &Snapshot {
                         files: &visibility,
@@ -486,6 +475,7 @@ impl NativeTextQuery {
                     },
                     &mut demo_analyzer(),
                     &request,
+                    &self.config.text_search,
                 )
                 .await
                 .map_err(external)?
@@ -552,10 +542,10 @@ impl NativeTextQuery {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        let mut request = self.query.request(&self.text, &self.column);
-        request.with_header_cache(&RUN_HEADERS);
+        let request = self.query.request(&self.text, &self.column);
         let plan = plan_matches(
             data.store.as_ref(),
+            self.table.context.full_text_index().run_headers(),
             &runs,
             &Snapshot {
                 files: &visibility,
@@ -563,6 +553,7 @@ impl NativeTextQuery {
             },
             &mut demo_analyzer(),
             &request,
+            &self.config.text_search,
         )
         .await
         .map_err(external)?;
@@ -583,6 +574,7 @@ impl NativeTextQuery {
             predicate,
             partitions,
             limit,
+            config: self.config,
         };
         Ok(Arc::new(NativeMatchExec::new(
             Arc::new(inputs),
@@ -695,11 +687,11 @@ impl NativeTextQuery {
 
         if table_columns.is_empty() {
             return (0..hits.len())
-                .step_by(OUTPUT_BATCH_ROWS)
+                .step_by(self.config.output_batch_rows.get())
                 .map(|start| {
                     assemble(
                         Vec::new(),
-                        start..(start + OUTPUT_BATCH_ROWS).min(hits.len()),
+                        start..(start + self.config.output_batch_rows.get()).min(hits.len()),
                     )
                 })
                 .collect();
@@ -742,7 +734,7 @@ impl NativeTextQuery {
                     Ok::<_, DataFusionError>((name, batch))
                 }
             })
-            .buffered(HYDRATE_CONCURRENCY)
+            .buffered(self.config.hydrate_concurrency.get())
             .try_collect()
             .await?;
 
@@ -767,9 +759,10 @@ impl NativeTextQuery {
                     order.push((source, position));
                 }
                 (0..hits.len())
-                    .step_by(OUTPUT_BATCH_ROWS)
+                    .step_by(self.config.output_batch_rows.get())
                     .map(|start| {
-                        let range = start..(start + OUTPUT_BATCH_ROWS).min(hits.len());
+                        let range =
+                            start..(start + self.config.output_batch_rows.get()).min(hits.len());
                         let batch = arrow::compute::interleave_record_batch(
                             &sources,
                             &order[range.clone()],
@@ -991,35 +984,19 @@ fn row_filter(filter: &Expr, schema: &Schema) -> bool {
 /// the row lengths the runs record. Fails when a live file has no run.
 async fn live_field_bytes(
     store: &dyn ObjectStore,
+    headers: &RunHeaderCache,
     runs: &[RunObject],
     files: &BTreeMap<String, FileVisibility<'_>>,
 ) -> Result<u64> {
     let mut counted = std::collections::HashSet::new();
     let mut sum = 0_u64;
     for run in runs {
-        // The files section is before the dictionary blocks: read up to the end of the
-        // dictionary index, not the whole header.
-        let mut bytes = store
-            .get_range(&run.path, 0..run.size_bytes.min(1 << 20))
-            .await
-            .map_err(external)?;
-        let end = match RunHeader::index_end(&bytes, run.size_bytes).map_err(external)? {
-            Some(end) => end,
-            None => Header::byte_len(&bytes, run.size_bytes).map_err(external)?,
-        };
-        if end > bytes.len() as u64 {
-            let rest = store
-                .get_range(&run.path, bytes.len() as u64..end)
-                .await
-                .map_err(external)?;
-            bytes = [bytes, rest].concat().into();
-        }
-        let header = RunHeader::decode(&bytes, run.size_bytes).map_err(external)?;
-        for file in header.files {
-            let Some(live) = files.get(file.name) else {
+        let header = headers.read(store, run).await.map_err(external)?;
+        for file in header.files() {
+            let Some(live) = files.get(&*file.name) else {
                 continue;
             };
-            if !counted.insert(file.name.to_owned()) {
+            if !counted.insert(file.name.to_string()) {
                 continue;
             }
             if file.row_count != live.row_count {
@@ -1028,7 +1005,7 @@ async fn live_field_bytes(
                 ));
             }
             let lengths = store
-                .get_range(&run.path, file.row_lengths)
+                .get_range(&run.path, file.row_lengths.clone())
                 .await
                 .map_err(external)?;
             for (row, word) in (0_u64..).zip(lengths.as_chunks::<8>().0) {
@@ -1161,6 +1138,7 @@ struct MatchInputs {
     partitions: usize,
     /// Rows each partition returns at most.
     limit: Option<usize>,
+    config: NativeTextSearchConfig,
 }
 
 /// `text_match` over a table's native index, run lazily: each partition matches, filters and
@@ -1189,9 +1167,6 @@ impl std::fmt::Debug for MatchInputs {
             .finish_non_exhaustive()
     }
 }
-
-/// Postings read and decoded at once over all partitions of a [`NativeMatchExec`].
-const MATCH_READ_CONCURRENCY: usize = 16;
 
 impl NativeMatchExec {
     fn new(
@@ -1495,7 +1470,9 @@ async fn match_partition(
     check: Option<RowCheck>,
     tx: tokio::sync::mpsc::Sender<Result<RecordBatch>>,
 ) -> Result<()> {
-    let concurrency = (MATCH_READ_CONCURRENCY / inputs.partitions.max(1)).max(2);
+    // The read concurrency is shared by all partitions of the plan.
+    let concurrency =
+        (inputs.config.text_search.read_concurrency.get() / inputs.partitions.max(1)).max(2);
     let mut files = inputs.plan.stream(
         inputs.data.store.as_ref(),
         &inputs.runs,
@@ -1574,14 +1551,15 @@ async fn read_matched(
     }
     if schema.fields().is_empty() {
         // Only the row count is needed, as for `count(*)`.
+        let output_batch_rows = inputs.config.output_batch_rows.get();
         return (0..rows.len())
-            .step_by(OUTPUT_BATCH_ROWS)
+            .step_by(output_batch_rows)
             .map(|start| {
                 Ok(RecordBatch::try_new_with_options(
                     Arc::clone(&schema),
                     Vec::new(),
                     &RecordBatchOptions::new()
-                        .with_row_count(Some(OUTPUT_BATCH_ROWS.min(rows.len() - start))),
+                        .with_row_count(Some(output_batch_rows.min(rows.len() - start))),
                 )?)
             })
             .collect();

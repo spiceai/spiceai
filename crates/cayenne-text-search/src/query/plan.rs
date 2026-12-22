@@ -100,7 +100,11 @@ impl Expr {
     /// few postings by `postings` (a term's posting count), or `None` when a row can match
     /// with none of the query's terms (match-all, or only excluded clauses). An empty cover
     /// means that no row matches.
-    pub(super) fn cover(&self, plan: &Plan, postings: &impl Fn(usize) -> usize) -> Option<Vec<usize>> {
+    pub(super) fn cover(
+        &self,
+        plan: &Plan,
+        postings: &impl Fn(usize) -> usize,
+    ) -> Option<Vec<usize>> {
         let rarest = |terms: &[(usize, u64)]| {
             terms
                 .iter()
@@ -152,6 +156,27 @@ impl Expr {
                 union.dedup();
                 Some(union)
             }
+        }
+    }
+
+    fn has_scoring_term(&self) -> bool {
+        match self {
+            Self::Leaf(Leaf::Term(_)) => true,
+            Self::Leaf(_) => false,
+            Self::Boost(child, _) => child.has_scoring_term(),
+            Self::Clause(children) => children
+                .iter()
+                .any(|(occur, expr)| *occur != Occur::MustNot && expr.has_scoring_term()),
+        }
+    }
+
+    /// Whether no boost is negative or NaN, so a clause's score grows with each
+    /// of its matching children's scores.
+    fn boosts_nonnegative(&self) -> bool {
+        match self {
+            Self::Leaf(_) => true,
+            Self::Boost(child, boost) => *boost >= 0.0 && child.boosts_nonnegative(),
+            Self::Clause(children) => children.iter().all(|(_, expr)| expr.boosts_nonnegative()),
         }
     }
 
@@ -352,6 +377,13 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn can_prune_lengths(&self) -> bool {
+        self.phrases.is_empty()
+            && self.prefix_phrases.is_empty()
+            && self.expr.boosts_nonnegative()
+            && self.expr.has_scoring_term()
+    }
+
     pub(super) fn matches_without_terms(&self) -> bool {
         self.expr.matches(&|leaf| match leaf {
             Leaf::All => Match::Yes,

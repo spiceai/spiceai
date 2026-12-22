@@ -801,21 +801,25 @@ impl<B: DictionaryBlocks + ?Sized> Dictionary<'_, B> {
             }
             let last = bytes(order[end - 1]);
             let mut cursor = next;
-            self.for_each_between(Bound::Included(first), Bound::Included(last), |entry, listings| {
-                let entry = entry.as_bytes();
-                while cursor < end && bytes(order[cursor]) < entry {
-                    cursor += 1;
-                }
-                while cursor < end && bytes(order[cursor]) == entry {
-                    found[order[cursor]] = Some(listings.to_vec());
-                    cursor += 1;
-                }
-                if cursor < end {
-                    ControlFlow::Continue(())
-                } else {
-                    ControlFlow::Break(())
-                }
-            })?;
+            self.for_each_between(
+                Bound::Included(first),
+                Bound::Included(last),
+                |entry, listings| {
+                    let entry = entry.as_bytes();
+                    while cursor < end && bytes(order[cursor]) < entry {
+                        cursor += 1;
+                    }
+                    while cursor < end && bytes(order[cursor]) == entry {
+                        found[order[cursor]] = Some(listings.to_vec());
+                        cursor += 1;
+                    }
+                    if cursor < end {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(())
+                    }
+                },
+            )?;
             next = end;
         }
         Ok(found)

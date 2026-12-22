@@ -18,6 +18,7 @@ limitations under the License.
 //! a query, read file by file.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
@@ -30,7 +31,9 @@ use super::plan::{Leaf, Match, Plan};
 use super::postings::{
     DecodeShape, FilePostings, FileRead, RowBits, decode_rows, load_file, load_with, plan_reads,
 };
-use super::{Error, Result, RunObject, SearchRequest, Snapshot, count_live_rows, plan};
+use super::{
+    Error, Result, RunHeaderCache, RunObject, SearchRequest, Snapshot, count_live_rows, plan,
+};
 
 /// The rows of `file` that `expr` matches, by set operations on posting lists, or `None`
 /// when `expr` has a phrase, whose match needs positions. Mirrors [`plan::Expr::matches`].
@@ -136,8 +139,37 @@ pub struct FileMatches {
     pub rows: Vec<u64>,
 }
 
-/// Candidate rows checked for phrases at a time in [`matches`], to bound the candidates held.
-const MATCH_BATCH_SIZE: usize = 16_384;
+const DEFAULT_MATCH_BATCH_SIZE: NonZeroUsize = match NonZeroUsize::new(16_384) {
+    Some(size) => size,
+    None => panic!("the default match batch size is nonzero"),
+};
+
+const DEFAULT_READ_CONCURRENCY: NonZeroUsize = match NonZeroUsize::new(16) {
+    Some(reads) => reads,
+    None => panic!("the default read concurrency is nonzero"),
+};
+
+/// Tuning for [`matches`] and [`search`](super::search).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSearchConfig {
+    /// Candidate rows checked for phrases at a time in [`matches`], to bound the candidates
+    /// held.
+    pub match_batch_size: NonZeroUsize,
+    /// Object reads in flight at once while run headers and postings are read. Each file's
+    /// postings are decoded on a blocking thread as soon as they arrive, so this also bounds
+    /// the files decoded at once. Lower it when several searches run side by side, such as
+    /// the partitions of one scan.
+    pub read_concurrency: NonZeroUsize,
+}
+
+impl Default for TextSearchConfig {
+    fn default() -> Self {
+        Self {
+            match_batch_size: DEFAULT_MATCH_BATCH_SIZE,
+            read_concurrency: DEFAULT_READ_CONCURRENCY,
+        }
+    }
+}
 
 /// The rows that match `request.query`, unscored, grouped by file in file order, up to
 /// `request.limit` rows. Files without a match are left out. It accepts the same query syntax
@@ -147,15 +179,17 @@ const MATCH_BATCH_SIZE: usize = 16_384;
 /// As for [`search`](super::search).
 pub async fn matches(
     store: &dyn ObjectStore,
+    headers: &RunHeaderCache,
     runs: &[RunObject],
     snapshot: &Snapshot<'_>,
     analyzer: &mut TextAnalyzer,
     request: &SearchRequest<'_>,
+    config: &TextSearchConfig,
 ) -> Result<Vec<FileMatches>> {
     if request.limit == 0 {
         return Ok(Vec::new());
     }
-    let mut files = match_files(store, runs, snapshot, analyzer, request).await?;
+    let mut files = match_files(store, headers, runs, snapshot, analyzer, request, config).await?;
     let mut matched = Vec::new();
     let mut total = 0_usize;
     while let Some(mut file) = files.try_next().await? {
@@ -181,19 +215,21 @@ pub async fn matches(
 /// returned here; errors reading a file's postings are items of the stream.
 pub async fn match_files<'a>(
     store: &'a dyn ObjectStore,
+    headers: &RunHeaderCache,
     runs: &'a [RunObject],
     snapshot: &Snapshot<'_>,
     analyzer: &mut TextAnalyzer,
     request: &SearchRequest<'_>,
+    config: &TextSearchConfig,
 ) -> Result<futures::stream::BoxStream<'a, Result<FileMatches>>> {
-    let plan = plan_matches(store, runs, snapshot, analyzer, request).await?;
+    let plan = plan_matches(store, headers, runs, snapshot, analyzer, request, config).await?;
     let files: Vec<String> = plan.files().map(str::to_owned).collect();
     Ok(plan.stream(
         store,
         runs,
         files,
         Arc::new(|_| true),
-        request.read_concurrency,
+        config.read_concurrency.get(),
     ))
 }
 
@@ -204,6 +240,7 @@ pub struct MatchPlan {
     /// `None` when the query matches nothing.
     plan: Option<(Arc<Plan>, Arc<DecodeShape>)>,
     reads: Vec<Arc<FileRead>>,
+    match_batch_size: usize,
 }
 
 /// Plan [`matches`] over `snapshot`: read the run headers and the dictionary blocks the query
@@ -213,11 +250,14 @@ pub struct MatchPlan {
 /// As for [`search`](super::search).
 pub async fn plan_matches(
     store: &dyn ObjectStore,
+    headers: &RunHeaderCache,
     runs: &[RunObject],
     snapshot: &Snapshot<'_>,
     analyzer: &mut TextAnalyzer,
     request: &SearchRequest<'_>,
+    config: &TextSearchConfig,
 ) -> Result<MatchPlan> {
+    let match_batch_size = config.match_batch_size.get();
     let Some(mut plan) = plan::plan(
         request.query,
         request.column,
@@ -228,14 +268,16 @@ pub async fn plan_matches(
         return Ok(MatchPlan {
             plan: None,
             reads: Vec::new(),
+            match_batch_size,
         });
     };
     count_live_rows(snapshot)?;
-    let reads = plan_reads(store, runs, snapshot, &mut plan, request.header_cache).await?;
+    let reads = plan_reads(store, headers, runs, snapshot, &mut plan, config).await?;
     let shape = Arc::new(DecodeShape::new(&plan));
     Ok(MatchPlan {
         plan: Some((Arc::new(plan), shape)),
         reads: reads.into_iter().map(Arc::new).collect(),
+        match_batch_size,
     })
 }
 
@@ -274,6 +316,7 @@ impl MatchPlan {
                 let plan = Arc::clone(plan);
                 let shape = Arc::clone(shape);
                 let keep = Arc::clone(&keep);
+                let match_batch_size = self.match_batch_size;
                 async move {
                     let name = Arc::clone(&read.name);
                     if !keep(&name) {
@@ -291,7 +334,7 @@ impl MatchPlan {
                         .await?
                     } else {
                         load_file(store, path, read, shape, move |file| {
-                            match_file(&file, &plan)
+                            match_file(&file, &plan, match_batch_size)
                         })
                         .await?
                     };
@@ -307,7 +350,7 @@ impl MatchPlan {
 }
 
 /// The rows of `file` that `plan` matches, ascending.
-fn match_file(file: &FilePostings, plan: &Plan) -> Result<Vec<u64>> {
+fn match_file(file: &FilePostings, plan: &Plan, match_batch_size: usize) -> Result<Vec<u64>> {
     // A query without phrases matches by set operations on its posting lists.
     if let Some(bits) = match_bits(&plan.expr, file) {
         return Ok(bits.rows());
@@ -318,7 +361,7 @@ fn match_file(file: &FilePostings, plan: &Plan) -> Result<Vec<u64>> {
     let mut unsure = possible;
     unsure.and_not(&yes);
     let mut verified = Vec::new();
-    for batch in unsure.rows().chunks(MATCH_BATCH_SIZE) {
+    for batch in unsure.rows().chunks(match_batch_size) {
         match_candidates(file, plan, batch, &mut verified)?;
     }
     let mut matched = yes;

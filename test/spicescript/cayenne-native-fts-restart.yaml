@@ -7,8 +7,9 @@ description: >
   scores it gave before and without loading the source again: the source
   changed while spiced was stopped, and the answers keep the old rows until a
   refresh. Enabling full-text search on a dataset that already holds data
-  reloads it from the source; after its next refresh, which writes those
-  rows as data files with index runs, its search matches the source. The removed
+  keeps its rows, and its search asks for a full refresh until one writes
+  those rows as data files with index runs; then its search matches the
+  source. The removed
   `index_store` and `index_directory` settings are ignored with a warning and
   write no local index.
 
@@ -98,6 +99,7 @@ steps:
     oracle-sql: SELECT id, score FROM bm25('apple')
     id: scores
   - query: SELECT "NoteId", "Text" FROM notes ORDER BY "NoteId"
+    id: notes_before
   - assert-log: { count: { 'Loaded \d+ rows .* for dataset docs': 1 } }
 
   # The source changes while spiced is stopped: every later answer, until the
@@ -172,10 +174,13 @@ steps:
             columns:
               - name: Text
                 full_text_search: { enabled: true, row_id: [NoteId] }
-  # Enabling it reloads the dataset from its source: it holds the source's
-  # rows before any refresh.
+  # Enabling it does not load the dataset again: it keeps the rows written
+  # before, and its search, with no index runs for them, asks for a full
+  # refresh.
   - query: SELECT "NoteId", "Text" FROM notes ORDER BY "NoteId"
-    id: reloaded
+    expect: { same-as: notes_before }
+  - query: SELECT "NoteId" FROM text_search(notes, 'plum')
+    expect-error: Run a full refresh
   - refresh: notes
   - query: SELECT "NoteId", "Text" FROM notes ORDER BY "NoteId"
   - query: SELECT "NoteId" FROM text_search(notes, 'plum') ORDER BY "NoteId"

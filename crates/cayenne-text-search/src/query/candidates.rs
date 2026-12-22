@@ -22,6 +22,7 @@ use super::Result;
 use super::phrase_query::{phrase_count, prefix_phrase_count};
 use super::plan::{Leaf, Match, Phrase, Plan};
 use super::postings::FilePostings;
+use super::scoring::Weights;
 
 pub(super) struct Candidate {
     pub(super) row: u64,
@@ -65,6 +66,7 @@ pub(super) fn find_candidates(
     file: &FilePostings,
     plan: &Plan,
     rows: &[u64],
+    mut cutoff: Option<(&Weights, f32)>,
 ) -> Result<Vec<Candidate>> {
     let mut hits = Vec::new();
     for &row in rows {
@@ -79,11 +81,29 @@ pub(super) fn find_candidates(
         if matched == Match::No {
             continue;
         }
-        hits.push(Candidate {
+        let hit = Candidate {
             row,
             phrases: Vec::new(),
             prefix_phrases: Vec::new(),
-        });
+        };
+        if let Some((weights, threshold)) = cutoff {
+            let bound = weights.score(plan, file, &hit, None)?;
+            if bound < threshold {
+                if file.uniform_terms {
+                    return Ok(hits);
+                }
+                continue;
+            }
+            // Every row in this batch has the same bound, so the first
+            // comparison also establishes that the others need their lengths.
+            if file.uniform_terms {
+                cutoff = None;
+            }
+        }
+        hits.push(hit);
+    }
+    if plan.phrases.is_empty() && plan.prefix_phrases.is_empty() {
+        return Ok(hits);
     }
     let mut matched = Vec::new();
     for mut hit in hits {

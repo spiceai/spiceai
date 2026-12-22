@@ -133,10 +133,22 @@ impl Weights {
         })
     }
 
-    pub(super) fn score(&self, plan: &Plan, file: &FilePostings, hit: &Candidate, length: u64) -> Result<f32> {
+    pub(super) fn score(
+        &self,
+        plan: &Plan,
+        file: &FilePostings,
+        hit: &Candidate,
+        length: Option<u64>,
+    ) -> Result<f32> {
+        // Without phrases we know which clauses match and their exact term
+        // frequencies. Using the smallest field norm produces an upper bound
+        // on every nonnegative contribution and preserves the score's f32 sum
+        // order. Compare strictly below the threshold to retain score ties.
         // Tantivy quantizes all lengths above its largest fieldnorm to the same
         // ID, including lengths above the u32 input range of the encoder.
-        let norm = FieldNormReader::fieldnorm_to_id(u32::try_from(length).unwrap_or(u32::MAX));
+        let norm = FieldNormReader::fieldnorm_to_id(
+            u32::try_from(length.unwrap_or(0)).unwrap_or(u32::MAX),
+        );
         let score = plan
             .expr
             .score(&|leaf| match_leaf(file, hit, leaf), &|leaf| {
@@ -153,7 +165,7 @@ impl Weights {
                     },
                     Leaf::Phrase(id) => (&self.phrases[id], hit.phrases[id]),
                 };
-                if length == 0 {
+                if length == Some(0) {
                     return Err(invalid_payload("zero-length field with a matching term"));
                 }
                 let frequency = u32::try_from(frequency).ok().context(OverflowSnafu)?;

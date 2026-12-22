@@ -18,6 +18,8 @@ limitations under the License.
 //! between searches.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -26,17 +28,16 @@ use object_store::ObjectStore;
 use object_store::path::Path;
 use snafu::{OptionExt, ResultExt};
 
-use super::{FormatSnafu, OverflowSnafu, Result, RunObject, read_range, read_ranges};
+use super::{FormatSnafu, OverflowSnafu, Result, RunObject, read_prefix, read_range, read_ranges};
 use crate::{DictionaryBlocks, DictionaryIndex, Header, RunHeader};
 
 /// Decoded run dictionary indexes by object path and dictionary blocks by (path, block),
-/// kept across searches.
+/// kept between searches.
 ///
-/// Use one only for runs whose object names identify their bytes (as
-/// `EncodedRun::run_name` does), in stores where a path names one object: a cached entry
-/// is never checked against the store again.
+/// A run's name is the hash of its bytes, so the object at a path never changes and a cached
+/// entry never goes stale.
 #[derive(Clone)]
-pub struct HeaderCache {
+pub struct RunHeaderCache {
     indexes: moka::sync::Cache<Path, Arc<RunIndex>>,
     blocks: moka::sync::Cache<(Path, usize), Bytes>,
 }
@@ -44,11 +45,12 @@ pub struct HeaderCache {
 /// Bytes a cached block costs beyond its contents, approximately.
 const BLOCK_ENTRY_OVERHEAD: usize = 96;
 
-impl HeaderCache {
+impl RunHeaderCache {
     /// A cache that holds up to about `max_bytes` in memory: a quarter for dictionary
     /// indexes, the rest for dictionary blocks.
     #[must_use]
-    pub fn new(max_bytes: u64) -> Self {
+    pub fn new(max_bytes: NonZeroU64) -> Self {
+        let max_bytes = max_bytes.get();
         Self {
             indexes: moka::sync::Cache::builder()
                 .weigher(|_, index: &Arc<RunIndex>| {
@@ -64,18 +66,46 @@ impl HeaderCache {
                 .build(),
         }
     }
+
+    /// The decoded files and dictionary index of `run`, from the cache or the store. On a
+    /// miss, it checks the object size against `run.size_bytes`, decodes the index once,
+    /// and caches it.
+    ///
+    /// # Errors
+    /// Returns an error if the object size differs from `run.size_bytes`, the header is
+    /// invalid, or the store read fails.
+    pub async fn read(&self, store: &dyn ObjectStore, run: &RunObject) -> Result<Arc<RunIndex>> {
+        if let Some(index) = self.indexes.get(&run.path) {
+            return Ok(index);
+        }
+        let mut bytes = read_prefix(store, run, INDEX_READ_BYTES.min(run.size_bytes)).await?;
+        let end = match RunHeader::index_end(&bytes, run.size_bytes).context(FormatSnafu)? {
+            Some(end) => end,
+            // The files section is larger than the first read: read the whole header.
+            None => Header::byte_len(&bytes, run.size_bytes).context(FormatSnafu)?,
+        };
+        if end > bytes.len() as u64 {
+            let rest = read_range(store, &run.path, bytes.len() as u64..end).await?;
+            bytes = [bytes, rest].concat().into();
+        }
+        let index = Arc::new(RunIndex::decode(&bytes, run.size_bytes)?);
+        self.indexes.insert(run.path.clone(), Arc::clone(&index));
+        Ok(index)
+    }
 }
 
-impl std::fmt::Debug for HeaderCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HeaderCache")
-            .field("indexes_weighted_size", &self.indexes.weighted_size())
-            .field("blocks_weighted_size", &self.blocks.weighted_size())
+impl fmt::Debug for RunHeaderCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunHeaderCache")
+            .field("indexes", &self.indexes.entry_count())
+            .field("indexes_bytes", &self.indexes.weighted_size())
+            .field("blocks", &self.blocks.entry_count())
+            .field("blocks_bytes", &self.blocks.weighted_size())
             .finish()
     }
 }
 
-/// A run's files and dictionary index, decoded once into owned data so a [`HeaderCache`]
+/// A run's files and dictionary index, decoded once into owned data so a [`RunHeaderCache`]
 /// can keep it. Dictionary blocks are read on demand.
 pub struct RunIndex {
     /// Physical files in file ID order.
@@ -85,10 +115,14 @@ pub struct RunIndex {
     memory_bytes: usize,
 }
 
-pub(super) struct RunFile {
-    pub(super) name: Box<str>,
-    pub(super) row_count: u64,
-    pub(super) row_lengths: Range<u64>,
+/// One physical file that a run indexes.
+pub struct RunFile {
+    /// Table-relative data file path.
+    pub name: Box<str>,
+    /// Physical row count of the file.
+    pub row_count: u64,
+    /// Byte range of the file's row lengths in the run object.
+    pub row_lengths: Range<u64>,
 }
 
 impl RunIndex {
@@ -114,37 +148,17 @@ impl RunIndex {
             memory_bytes,
         })
     }
+
+    /// Physical files in file ID order.
+    #[must_use]
+    pub fn files(&self) -> &[RunFile] {
+        &self.files
+    }
 }
 
 /// Bytes read from the start of a run to find its dictionary index. Usually enough for the
 /// whole index, so one request suffices.
 const INDEX_READ_BYTES: u64 = 1 << 20;
-
-/// The decoded files and dictionary index of `run`, from `cache` or the store.
-pub(super) async fn read_index(
-    store: &dyn ObjectStore,
-    run: &RunObject,
-    cache: Option<&HeaderCache>,
-) -> Result<Arc<RunIndex>> {
-    if let Some(index) = cache.and_then(|cache| cache.indexes.get(&run.path)) {
-        return Ok(index);
-    }
-    let mut bytes = read_range(store, &run.path, 0..INDEX_READ_BYTES.min(run.size_bytes)).await?;
-    let end = match RunHeader::index_end(&bytes, run.size_bytes).context(FormatSnafu)? {
-        Some(end) => end,
-        // The files section is larger than the first read: read the whole header.
-        None => Header::byte_len(&bytes, run.size_bytes).context(FormatSnafu)?,
-    };
-    if end > bytes.len() as u64 {
-        let rest = read_range(store, &run.path, bytes.len() as u64..end).await?;
-        bytes = [bytes, rest].concat().into();
-    }
-    let index = Arc::new(RunIndex::decode(&bytes, run.size_bytes)?);
-    if let Some(cache) = cache {
-        cache.indexes.insert(run.path.clone(), Arc::clone(&index));
-    }
-    Ok(index)
-}
 
 /// Dictionary blocks of one run, by block index.
 pub(super) struct LoadedBlocks(BTreeMap<usize, Bytes>);
@@ -161,12 +175,12 @@ pub(super) async fn read_blocks(
     run: &RunObject,
     dictionary: &DictionaryIndex,
     needed: BTreeSet<usize>,
-    cache: Option<&HeaderCache>,
+    cache: &RunHeaderCache,
 ) -> Result<LoadedBlocks> {
     let mut loaded = BTreeMap::new();
     let mut missing = Vec::new();
     for block in needed {
-        match cache.and_then(|cache| cache.blocks.get(&(run.path.clone(), block))) {
+        match cache.blocks.get(&(run.path.clone(), block)) {
             Some(bytes) => {
                 loaded.insert(block, bytes);
             }
@@ -201,11 +215,9 @@ pub(super) async fn read_blocks(
                 .context(OverflowSnafu)?;
             // Copy so a cached block does not keep a larger read buffer alive.
             let block_bytes = Bytes::copy_from_slice(&bytes[start..end]);
-            if let Some(cache) = cache {
-                cache
-                    .blocks
-                    .insert((run.path.clone(), block), block_bytes.clone());
-            }
+            cache
+                .blocks
+                .insert((run.path.clone(), block), block_bytes.clone());
             loaded.insert(block, block_bytes);
         }
     }

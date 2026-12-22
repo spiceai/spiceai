@@ -38,9 +38,11 @@ limitations under the License.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::num::NonZeroU64;
 
 use cayenne_text_search::query::{
-    FileVisibility, RunObject, SearchRequest, Snapshot, matches, search,
+    FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, TextSearchConfig, matches,
+    search,
 };
 use cayenne_text_search::{IndexedFile, IndexedRow, Token, encode_run};
 use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
@@ -325,19 +327,36 @@ async fn compare(regexes_allowed: bool) -> String {
         if regexes_allowed {
             request.allow_regexes();
         }
-        let actual: Outcome = search(&store, &runs, &snapshot, &mut analyzer(), &request)
-            .await
-            .map(|hits| hits.into_iter().map(|hit| hit.row).collect())
-            .map_err(|error| error.to_string());
+        // A fresh cache per query keeps each comparison independent.
+        let headers = RunHeaderCache::new(NonZeroU64::new(1 << 20).expect("nonzero cache size"));
+        let actual: Outcome = search(
+            &store,
+            &headers,
+            &runs,
+            &snapshot,
+            &mut analyzer(),
+            &request,
+            &TextSearchConfig::default(),
+        )
+        .await
+        .map(|hits| hits.into_iter().map(|hit| hit.row).collect())
+        .map_err(|error| error.to_string());
         // `matches` (unscored, every row) must find Tantivy's rows too.
         if let (Ok(want), Ok(_)) = (&expected, &actual) {
-            let rows_matched: BTreeSet<u64> =
-                matches(&store, &runs, &snapshot, &mut analyzer(), &request)
-                    .await
-                    .expect("matches runs where search runs")
-                    .into_iter()
-                    .flat_map(|file| file.rows)
-                    .collect();
+            let rows_matched: BTreeSet<u64> = matches(
+                &store,
+                &headers,
+                &runs,
+                &snapshot,
+                &mut analyzer(),
+                &request,
+                &TextSearchConfig::default(),
+            )
+            .await
+            .expect("matches runs where search runs")
+            .into_iter()
+            .flat_map(|file| file.rows)
+            .collect();
             let want: BTreeSet<u64> = want.iter().copied().collect();
             if rows_matched != want {
                 writeln!(

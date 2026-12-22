@@ -445,7 +445,9 @@ impl NecessaryTerms {
 
 impl Necessary {
     fn of(query: &dyn Query, terms: &mut NecessaryTerms) -> Self {
-        use tantivy::query::{BooleanQuery, FuzzyTermQuery, Occur, PhraseQuery, RegexQuery, TermQuery};
+        use tantivy::query::{
+            BooleanQuery, FuzzyTermQuery, Occur, PhraseQuery, RegexQuery, TermQuery,
+        };
         if let Some(term) = query.downcast_ref::<TermQuery>() {
             return terms.has(term.term());
         }
@@ -455,7 +457,13 @@ impl Necessary {
             return terms.has_any_term_of(query);
         }
         if let Some(phrase) = query.downcast_ref::<PhraseQuery>() {
-            return Self::all(phrase.phrase_terms().iter().map(|term| terms.has(term)).collect());
+            return Self::all(
+                phrase
+                    .phrase_terms()
+                    .iter()
+                    .map(|term| terms.has(term))
+                    .collect(),
+            );
         }
         if let Some(boolean) = query.downcast_ref::<BooleanQuery>() {
             let musts: Vec<_> = boolean
@@ -655,7 +663,9 @@ impl InMemoryTextMatcher {
         field: Field,
         rows: &[Option<&str>],
     ) -> Option<Vec<bool>> {
-        use tantivy::tokenizer::{LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer, TokenStream};
+        use tantivy::tokenizer::{
+            LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer, TokenStream,
+        };
         let mut terms = NecessaryTerms::default();
         let necessary = Necessary::of(query, &mut terms);
         if matches!(necessary, Necessary::Anything) {
@@ -705,7 +715,11 @@ impl InMemoryTextMatcher {
                 }
             }
         }
-        if terms.slots.iter().any(|slot| matches!(slot, TermSlot::Matching(_))) {
+        if terms
+            .slots
+            .iter()
+            .any(|slot| matches!(slot, TermSlot::Matching(_)))
+        {
             // One document per distinct word, analyzed as the rows are: a single-term query
             // matches a word's document exactly when it matches the word's analyzed term.
             let matched = self.matching_words(schema, field, &words, &terms.slots)?;
@@ -1145,9 +1159,7 @@ mod tests {
         /// The rows of `rows` that `query` matches in a Tantivy index of every row, with the
         /// same tokenizer and query parsing: the reference the prefilter must not change.
         fn reference(rows: &[&str], query: &str) -> Vec<bool> {
-            use tantivy::{
-                Index, TantivyDocument, collector::DocSetCollector, schema::Schema,
-            };
+            use tantivy::{Index, TantivyDocument, collector::DocSetCollector, schema::Schema};
             let mut builder = Schema::builder();
             let field = builder.add_text_field(
                 "Body",
@@ -1227,10 +1239,8 @@ mod tests {
                 "Body:/zzz.*/",
                 "missing",
             ] {
-                let expected: Vec<Option<bool>> = reference(&rows, query)
-                    .into_iter()
-                    .map(Some)
-                    .collect();
+                let expected: Vec<Option<bool>> =
+                    reference(&rows, query).into_iter().map(Some).collect();
                 assert_eq!(matches("Body", &values, query), expected, "{query}");
             }
         }

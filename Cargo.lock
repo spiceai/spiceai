@@ -3770,6 +3770,7 @@ dependencies = [
 name = "cayenne-text-search"
 version = "2.5.0-unstable"
 dependencies = [
+ "async-trait",
  "blake3",
  "bytes",
  "futures",
