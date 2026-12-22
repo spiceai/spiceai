@@ -799,7 +799,16 @@ mod tests {
                 "source connection closed".to_string(),
             )))
             .expect("source open");
-        write.await.expect("join").expect_err("the source failed");
+        let error = write.await.expect("join").expect_err("the source failed");
+        assert!(
+            matches!(
+                &error,
+                RetryError::Permanent(crate::accelerated::Error::FailedToRefreshDataset {
+                    source: DataFusionError::Execution(message),
+                }) if message == "source connection closed"
+            ),
+            "unexpected refresh error: {error:?}"
+        );
         for table in &tables {
             assert_eq!(rows(table).await, 1, "no new row after the refresh failed");
         }
