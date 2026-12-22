@@ -25,7 +25,7 @@ use cayenne::{CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::{
     catalog::TableProvider, common::TableReference, error::DataFusionError,
     execution::SendableRecordBatchStream, logical_expr::dml::InsertOp,
-    physical_plan::stream::RecordBatchStreamAdapter, prelude::col,
+    physical_plan::stream::RecordBatchStreamAdapter, prelude::ident,
 };
 use futures::{StreamExt, stream};
 use std::{ops::Range, sync::Arc, time::Duration};
@@ -95,7 +95,7 @@ async fn assert_rows(tables: &[&Table], expected: Range<i32>) {
         let batches = ctx
             .read_table(Arc::clone(table))
             .expect("table")
-            .sort(vec![col("\"EventId\"").sort(true, false)])
+            .sort(vec![ident("EventId").sort(true, false)])
             .expect("sort")
             .collect()
             .await
