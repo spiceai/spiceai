@@ -10,6 +10,12 @@ description: >
   fails so the accelerated copy keeps the last good rows; restoring the
   header clears the error.
 
+  A CSV file whose header record does not end within the first 1 MiB of
+  decoded bytes fails to load with an error that names the file and the
+  limit, whether the file is plain or gzip-compressed. A header with a
+  quoted name that holds an escaped quote binds that name and returns its
+  row.
+
 sources:
   api: { kind: mock-http }
   lake: { kind: files }
@@ -35,6 +41,16 @@ spicepod:
       name: file_acc
       params: { file_format: csv }
       acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: full, refresh_retry_max_attempts: 1 }
+    # The header-size datasets stay in Error, so spiced starts with `ready: false`.
+    - from: ${sources.api.url}/wide.csv
+      name: wide
+      params: { file_format: csv }
+    - from: ${sources.api.url}/wide.csv.gz
+      name: wide_gz
+      params: { file_format: csv }
+    - from: file://${sources.lake.path}/quoted.csv
+      name: quoted
+      params: { file_format: csv, csv_escape: '"' }
 
 steps:
   # Registered schema: id, user_id, region, amount_cents.
@@ -58,16 +74,40 @@ steps:
           - { name: small, int: [1, 9] }
           - { name: label, choice: [red, green, blue] }
           - { name: large, int: [1000, 9999] }
-  - start: {}
+  # One header record of 300,000 names (about 2.2 MB) with no line end, plain and as a
+  # gzip file (`.gz`: the bytes are gzip on the wire, and Spice decompresses them).
+  - source-exec:
+      api:
+        - |
+          path: /wide.csv
+          headers: { content-type: text/csv }
+          body: 'c{i},'
+          repeat: 300000
+        - |
+          path: /wide.csv.gz
+          headers: { content-type: text/csv }
+          body: 'c{i},'
+          repeat: 300000
+          encoding: gzip
+  - source-exec:
+      lake: |
+        quoted.csv: |
+          "a""b",c
+          1,2
+  # `wide` and `wide_gz` never become Ready, so readiness is not awaited and
+  # the first query on each dataset polls until it is registered.
+  - start: { ready: false }
 
   - query: SELECT sum(amount_cents) AS amount_cents, sum(user_id) AS user_id FROM csv_fed
     expect: { rows: [['300', '30']] }
+    eventually: 30s
   - query: SELECT sum(amount_cents) AS amount_cents, sum(user_id) AS user_id FROM csv_acc
     expect: { rows: [['300', '30']] }
     eventually: 30s
   - query: SELECT id, small, label, large FROM file_fed ORDER BY id
     id: file-baseline
     expect: {}
+    eventually: 30s
   - query: SELECT id, small, label, large FROM file_acc ORDER BY id
     expect: { same-as: file-baseline }
     eventually: 30s
@@ -140,3 +180,19 @@ steps:
     eventually: 30s
   - query: SELECT sum(amount_cents) AS amount_cents, sum(user_id) AS user_id FROM csv_acc
     expect: { rows: [['300', '30']] }
+
+  # Header size limit: the error names the file and the limit.
+  - assert-status:
+      dataset: wide
+      status: Error
+      message-contains: "wide.csv': the header record does not end within the first 1048576 decoded bytes, the header size limit"
+    eventually: 60s
+  - assert-status:
+      dataset: wide_gz
+      status: Error
+      message-contains: "wide.csv.gz': the header record does not end within the first 1048576 decoded bytes, the header size limit"
+    eventually: 60s
+
+  - query: SELECT "a""b" AS ab, c FROM quoted
+    expect: { rows: [['1', '2']] }
+    eventually: 30s

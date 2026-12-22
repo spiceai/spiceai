@@ -11,7 +11,10 @@ description: >
   probe or a refused request carrying them loads nothing. An API key whose
   secret part does not resolve, or resolves to an empty value, stops spiced from
   starting instead of being accepted as its literal part, and a key whose secret
-  resolves serves.
+  resolves serves. HTTP request metrics take no label values from the headers
+  of a refused request: 401 responses with different User-Agents add to one
+  series without a `client` or `cache_namespace_kind` label (#15758), while an
+  accepted request keeps its `client` label.
 
 sources:
   src: { kind: postgres }
@@ -161,3 +164,43 @@ steps:
     expect: { status: 200 }
   - http: { path: /v1/status, api-key: prefix- }
     expect: { status: 401 }
+
+  # Request metrics take no label values from the headers of a refused request
+  # (#15758). The restart above reset the counters, and no step since sent a
+  # request to `/v1/datasets`, so the 401 series below holds only these requests.
+  - mark-metrics: before-refused
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/1 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/2 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/3 } }
+    expect: { status: 401 }
+  - http: { path: /v1/datasets, api-key: none, headers: { user-agent: probe-ua/4 } }
+    expect: { status: 401 }
+  # The refused requests add to one series that has only method, path, status
+  # and protocol.
+  - wait-metric:
+      name: http_requests_total
+      labels: { method: GET, path: /v1/datasets, status: '401', protocol: http }
+      increased-by: 4
+      since: before-refused
+      timeout: 30s
+  # No 401 series has a label from the request headers, as an accepted request has.
+  - wait-metric:
+      name: http_requests_total
+      labels: { path: /v1/datasets, status: '401', client: other }
+      absent: true
+      timeout: 10s
+  - wait-metric:
+      name: http_requests_total
+      labels: { path: /v1/datasets, status: '401', cache_namespace_kind: public }
+      absent: true
+      timeout: 10s
+  # An accepted request keeps its client label, so the path that adds it ran.
+  - http: { path: /v1/datasets, headers: { user-agent: probe-ua/5 } }
+    expect: { status: 200 }
+  - wait-metric:
+      name: http_requests_total
+      labels: { method: GET, path: /v1/datasets, status: '200', protocol: http, client: other }
+      above: 0
+      timeout: 30s

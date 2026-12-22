@@ -8,8 +8,12 @@ description: >
   those rows stores `[redacted]`, and a value the caller sent survives only in
   the SQL text of the queries that carried it, which captured_context does not
   cover. Under the default, `truncated`, an ai() prompt over 4,096 characters
-  is cut there and marked, and SQL text is stored whole. A mock server stands
-  in for the model.
+  is cut there and marked, and SQL text is stored whole. With Zipkin export on,
+  a collector that answers the startup check and then stops answering does not
+  stop task history: each query's row is written within seconds, and the
+  stalled export fails at the Zipkin client's 20 s timeout with a log line
+  instead of being cancelled without a message (#16963). A mock server stands
+  in for the model and the collector.
 
 sources:
   api: { kind: mock-http }
@@ -132,3 +136,65 @@ steps:
       SELECT task, input FROM runtime.task_history
       WHERE task = 'sql_query' AND input LIKE '%repeat(%'
     expect: { rows: [['sql_query', "SELECT ai(repeat('p', 5000), 'mock') AS answer"]] }
+
+  # With Zipkin export on, a collector that answers the startup check and then
+  # stops answering does not stop task history (#16963): task history and
+  # Zipkin have separate span processors. Zipkin is turned on only here, after
+  # the checks above, so a stalled export cannot delay them. spiced checks the
+  # collector with a GET at startup and exports spans with a POST. The check
+  # succeeds; every export is held open for 120 s, past the Zipkin client's
+  # 20 s timeout. The model's health check at start asks for one JSON body.
+  - source-exec:
+      api:
+        - *json
+        - |
+          path: /zipkin/api/v2/spans
+          method: GET
+          status: 200
+        - |
+          path: /zipkin/api/v2/spans
+          method: POST
+          status: 202
+          delay-ms: 120000
+  - restart:
+      patch:
+        spicepod:
+          runtime:
+            tracing:
+              zipkin_enabled: true
+              zipkin_endpoint: ${sources.api.url}/zipkin/api/v2/spans
+  # The first export (the check, then one POST) is stalled before the marked
+  # queries run.
+  - query: SELECT count(*) AS n FROM docs
+    expect: { rows: [['3']] }
+  - source-query: { api: count /zipkin/api/v2/spans }
+    expect: { rows: [['2']] }
+    eventually: 15s
+  - query: SELECT count(*) AS n, 'zmark-1' AS m FROM docs
+    expect: { rows: [['3', 'zmark-1']] }
+  - query: SELECT count(*) AS n, 'zmark-2' AS m FROM docs
+    expect: { rows: [['3', 'zmark-2']] }
+  - query: SELECT count(*) AS n, 'zmark-3' AS m FROM docs
+    expect: { rows: [['3', 'zmark-3']] }
+  - query: SELECT count(*) AS n, 'zmark-4' AS m FROM docs
+    expect: { rows: [['3', 'zmark-4']] }
+  - query: SELECT count(*) AS n, 'zmark-5' AS m FROM docs
+    expect: { rows: [['3', 'zmark-5']] }
+  # Task history is written while the export to the collector is stalled; it
+  # does not wait for the export timeout and then drop the rows.
+  - query: >-
+      SELECT input FROM runtime.task_history
+      WHERE task = 'sql_query' AND input LIKE '%''zmark-%' AND input NOT LIKE '%task_history%'
+    expect:
+      rows:
+        - ["SELECT count(*) AS n, 'zmark-1' AS m FROM docs"]
+        - ["SELECT count(*) AS n, 'zmark-2' AS m FROM docs"]
+        - ["SELECT count(*) AS n, 'zmark-3' AS m FROM docs"]
+        - ["SELECT count(*) AS n, 'zmark-4' AS m FROM docs"]
+        - ["SELECT count(*) AS n, 'zmark-5' AS m FROM docs"]
+    eventually: 10s
+  # The stalled export fails at the client timeout and is logged.
+  - assert-log:
+      contains: ['Failed to send traces to Zipkin']
+      lacks: ['Skipping Zipkin exporter initialization', 'Failed to write to task history']
+    eventually: 60s

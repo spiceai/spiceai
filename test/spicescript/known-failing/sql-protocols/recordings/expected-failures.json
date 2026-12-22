@@ -34,6 +34,14 @@
       "kind": "error",
       "signature": "Spice rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"s\", data_type: LargeUtf8 }], metadata: {\"spice.inferred_primary_key\":\"[\\\"id\\\"]\",\"spice.inferred_sort_columns\":\"[{\\\"column\\\":\\\"id\\\",\\\"de",
       "group": "sql-protocols"
+    },
+    {
+      "run": "flight-sql-schema-metadata",
+      "who": "cayenne",
+      "key": "query: SELECT id, amount FROM amounts WHERE amount = $1",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight SQL advertised schema Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\":\"integer\"} }, Field { name: \"amount\", data_type: Decimal128(10, 2), nullable: true, metadata: {\"source_type\":\"numeric(10,2)\"} }], metadata: {\"spice.accelerator\":\"ca",
+      "group": "sql-protocols"
     }
   ],
   "grouping-result-nullability": [
@@ -54,6 +62,24 @@
       "key": "query: SELECT 6 ^ 3 AS value",
       "kind": "wrong-answer",
       "signature": "answer differs from the expected one: DataMismatch { column: \"value\", row_number: 1, expected: \"\\\"5\\\"\", actual: \"\\\"216\\\"\" }",
+      "group": "sql-protocols"
+    }
+  ],
+  "sidecar-types-dictionary-group-by": [
+    {
+      "run": "sidecar-types-dictionary-group-by",
+      "who": "default",
+      "key": "query: SELECT dct, count(*) AS n FROM nested GROUP BY dct",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Internal error', message: \"Invalid argument error: Dictionary replacement detected when writing IPC file format. Arrow IPC files only support a single dictionary for a given field across all batches.\": code: 'Internal error', message: \"Invalid argument e",
+      "group": "sql-protocols"
+    },
+    {
+      "run": "sidecar-types-dictionary-group-by",
+      "who": "default",
+      "key": "query: SELECT dct, count(*) AS n FROM nested GROUP BY dct #2",
+      "kind": "error",
+      "signature": "Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Query execution failed. Tonic error: code: 'Internal error', message: \\\"Invalid argument error: Dictionary replacement detected when writing IPC file format. Arrow IPC files only support a single dictionar",
       "group": "sql-protocols"
     }
   ],

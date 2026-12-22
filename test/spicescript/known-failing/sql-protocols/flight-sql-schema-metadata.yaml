@@ -1,9 +1,9 @@
 name: flight-sql-schema-metadata
 duration: 35s
 description: >
-  A Flight SQL query advertises in GetFlightInfo the schema it then streams in
-  DoGet, metadata included, for a table accelerated on Cayenne and for a view
-  that casts a column. Today, over Cayenne, the advertised schema carries
+  A Flight SQL query, plain or prepared with a bound parameter, advertises in
+  GetFlightInfo the schema it then streams in DoGet, metadata included, for a
+  table accelerated on Cayenne and for a view that casts a column. Today, over Cayenne, the advertised schema carries
   table metadata (`spice.inferred_primary_key`, `spice.inferred_table_bytes`,
   `spice.inferred_sort_columns`) that the stream does not, and for the view
   the advertised field lacks the `source_type` metadata the streamed field
@@ -22,6 +22,7 @@ spicepod:
   name: flight-sql-schema-metadata
   datasets:
     - { from: 'postgres:public.t', name: t, params: '${sources.src.params}' }
+    - { from: 'postgres:public.amounts', name: amounts, params: '${sources.src.params}' }
   views:
     - name: t_view
       sql: SELECT id, arrow_cast(s, 'Utf8View') AS s FROM t
@@ -34,6 +35,8 @@ steps:
       src: |
         CREATE TABLE t (id int PRIMARY KEY, s text NOT NULL);
         INSERT INTO t SELECT i, 'row ' || i FROM generate_series(1, 20) i;
+        CREATE TABLE amounts (id int PRIMARY KEY, amount numeric(10,2), s text);
+        INSERT INTO amounts SELECT i, i * 0.5, 's' || i FROM generate_series(1, 200) i;
   - start: {}
   - query: SELECT id, s FROM t
     protocols: [flight, flightsql]
@@ -41,3 +44,11 @@ steps:
   - query: SELECT id, s FROM t_view
     oracle-sql: SELECT id, s FROM t
     protocols: [flight, flightsql]
+  # A prepared statement with a bound parameter plans its schema on another
+  # path, which must agree with its stream too.
+  - assert-status: { dataset: amounts, status: Ready }
+    eventually: 30s
+  - query: SELECT id, amount FROM amounts WHERE amount = $1
+    parameters: [12.5]
+    oracle-sql: SELECT id, amount FROM amounts WHERE amount = 12.50
+    protocols: [flightsql]
