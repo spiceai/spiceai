@@ -47564,6 +47564,20 @@ impl CayenneTableProvider {
         Ok(())
     }
 
+    /// Stop scans from reading the current snapshot as one sorted run, before a
+    /// commit that adds files to it without holding the listing fence: a scan
+    /// may list those files as soon as the commit lands. The caller holds the
+    /// write lock until its files are published, so no rewrite marks the
+    /// snapshot sorted meanwhile.
+    pub(crate) async fn unmark_current_snapshot_sorted(&self) {
+        if self.context.has_sort_columns() {
+            // The fence orders this with a file removal, which keeps the mark
+            // it finds.
+            let _fence = self.lock_listing_fence_write_owned().await;
+            self.current_sorted_snapshot.store(Arc::new(None));
+        }
+    }
+
     /// Publish a committed change that took files out of the current snapshot
     /// without replacing it: drop the cached views and expire the listing that
     /// name the files, then publish the current snapshot's changed file set, so

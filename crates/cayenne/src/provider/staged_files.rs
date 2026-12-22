@@ -465,7 +465,14 @@ pub(crate) struct StagedCommitQueue {
     waiting: parking_lot::Mutex<Vec<QueuedBatch>>,
     retirement: SliceRetirement,
     store_time: StoreTime,
+    /// For tests: run once, after a round's record commits and before its
+    /// files are published.
+    #[cfg(test)]
+    committed_hook: parking_lot::Mutex<Option<CommittedHook>>,
 }
+
+#[cfg(test)]
+type CommittedHook = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
 
 impl Default for StagedCommitQueue {
     fn default() -> Self {
@@ -473,6 +480,8 @@ impl Default for StagedCommitQueue {
             waiting: parking_lot::Mutex::default(),
             retirement: SliceRetirement::new(SLICE_RETIREMENT_DELAY),
             store_time: StoreTime::default(),
+            #[cfg(test)]
+            committed_hook: parking_lot::Mutex::default(),
         }
     }
 }
@@ -629,6 +638,13 @@ impl SliceRetirement {
 }
 
 impl StagedCommitQueue {
+    /// For tests: run `hook` once, after the next round's record commits and
+    /// before its files are published.
+    #[cfg(test)]
+    pub(crate) fn on_round_committed(&self, hook: CommittedHook) {
+        *self.committed_hook.lock() = Some(hook);
+    }
+
     /// For tests: retire a slice after `delay` without a commit, instead of
     /// [`SLICE_RETIREMENT_DELAY`].
     #[cfg(test)]
@@ -1659,6 +1675,9 @@ impl CayenneTableProvider {
         // that lock. The batches' files are in this snapshot's directory as in
         // every other's: the table is flat.
         let current = self.get_current_snapshot_id();
+        if with_rows > 0 {
+            self.unmark_current_snapshot_sorted().await;
+        }
         let mut buffered: Vec<(
             Reply,
             AcceptedBatch,
@@ -1789,6 +1808,13 @@ impl CayenneTableProvider {
                 .iter()
                 .map(|(_, batch, _)| batch.id.slice.as_str()),
         );
+        #[cfg(test)]
+        {
+            let hook = self.staged_commits.committed_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
         let published_files = published.iter().any(|(_, batch, _)| batch.rows > 0);
         if published_files {
             // Not held while the record commits: staging and scans take the

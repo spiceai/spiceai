@@ -29,6 +29,7 @@ use crate::metastore::object_native::{
     Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
 };
 use crate::provider::{StagedBatch, StagedBatchId, StagedCommit, StagedFile};
+use arrow::array::AsArray;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
@@ -131,6 +132,19 @@ impl Fixture {
         catalog: NativeCatalogConfig,
         key: Vec<crate::provider::partition_key::PartitionKeyField>,
     ) -> Self {
+        Self::of_schema(name, ctx, config, bucket, catalog, key, schema()).await
+    }
+
+    /// [`Self::partitioned_in_bucket`] for a table of `schema`.
+    async fn of_schema(
+        name: &'static str,
+        ctx: &SessionContext,
+        config: VortexConfig,
+        bucket: Arc<dyn ObjectStore>,
+        catalog: NativeCatalogConfig,
+        key: Vec<crate::provider::partition_key::PartitionKeyField>,
+        schema: SchemaRef,
+    ) -> Self {
         let catalog = open_catalog_with(&bucket, catalog).await;
         let data_url = format!(
             "s3://bucket/{}/{}/data",
@@ -142,7 +156,7 @@ impl Fixture {
             .with_partition_key(key.clone())
             .create(CreateTableOptions {
                 table_name: name.to_string(),
-                schema: schema(),
+                schema,
                 primary_key: Vec::new(),
                 on_conflict: None,
                 base_path: data_url.clone(),
@@ -2334,6 +2348,107 @@ async fn staging_and_queries_do_not_wait_for_a_rounds_head_write() {
     assert_eq!(
         collect_id_value_pairs(&restart_ctx, &restarted, fixture.name).await,
         expected
+    );
+}
+
+/// A query planned after a round's record commits and before its files are
+/// published sorts the round's rows into the table's. The compacted table is
+/// one sorted run, and a file chained to it by its bounds would put its NULL
+/// ahead of the table's values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_query_between_a_rounds_commit_and_its_publish_keeps_the_order() {
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("value", DataType::Int64, true),
+    ]));
+    let rows = |values: &[Option<i64>]| {
+        let ids = Int64Array::from_iter_values(values.iter().map(|value| value.unwrap_or(0)));
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(ids), Arc::new(Int64Array::from(values.to_vec()))],
+        )
+        .expect("a batch")
+    };
+    let mut config = SessionConfig::new().with_target_partitions(1);
+    config
+        .options_mut()
+        .execution
+        .split_file_groups_by_statistics = true;
+    let ctx = SessionContext::new_with_config(config);
+    let fixture = Fixture::of_schema(
+        "staged_sorted",
+        &ctx,
+        VortexConfig {
+            sort_columns: vec!["value".to_string()],
+            ..VortexConfig::default()
+        },
+        Arc::new(InMemory::new()),
+        NativeCatalogConfig::default(),
+        Vec::new(),
+        Arc::clone(&schema),
+    )
+    .await;
+    let provider = &fixture.provider;
+    insert_batch(provider, rows(&[Some(3), Some(4), Some(5)])).await;
+    assert!(
+        provider
+            .force_full_compaction()
+            .await
+            .expect("compact the table"),
+        "precondition: the full compaction committed"
+    );
+    assert_eq!(
+        provider.current_sorted_snapshot.load_full().as_deref(),
+        Some(provider.get_current_snapshot_id().as_str()),
+        "precondition: the compacted snapshot is one sorted run"
+    );
+    let staged = provider
+        .stage_append_files(
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                futures::stream::iter(vec![Ok(rows(&[Some(1), Some(2), None]))]),
+            )),
+            StagedBatchId {
+                slice: "a".to_string(),
+                number: 1,
+            },
+        )
+        .await
+        .expect("stage the batch");
+    ctx.register_table(fixture.name, Arc::new(provider.clone_for_write()))
+        .expect("register the table");
+    let (sender, first) = tokio::sync::oneshot::channel();
+    provider
+        .staged_commits
+        .on_round_committed(Box::new(move || {
+            Box::pin(async move {
+                let batches = ctx
+                    .sql("SELECT value FROM staged_sorted ORDER BY value LIMIT 3")
+                    .await
+                    .expect("plan the query")
+                    .collect()
+                    .await
+                    .expect("run the query");
+                let values: Vec<Option<i64>> = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_primitive::<arrow::datatypes::Int64Type>()
+                            .iter()
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                sender.send(values).expect("the test waits for the rows");
+            })
+        }));
+    commit_encoded(provider, &staged.encode())
+        .await
+        .expect("commit the batch");
+    assert_eq!(
+        first.await.expect("the query ran before the publish"),
+        vec![Some(1), Some(2), Some(3)],
+        "the lowest values, the batch's NULL not among them"
     );
 }
 
