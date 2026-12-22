@@ -1,5 +1,5 @@
 name: object-native-update-one-commit
-duration: 141s
+duration: 58s
 description: >
   An UPDATE of an object-native Cayenne dataset without a primary key is one
   statement, so it changes every row it matches or none of them, and a reader
