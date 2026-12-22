@@ -742,7 +742,11 @@ impl RuntimeBuilder {
         .with_url_tables(url_tables_enabled)
         .cayenne_sort_merge_min_rows(cayenne_sort_merge_min_rows)
         .cayenne_sort_merge_memory_pool_fraction(cayenne_sort_merge_memory_pool_fraction)
-        .cayenne_footer_cache_mb(cayenne_footer_cache_mb)
+        .cayenne_footer_cache_mb(cayenne_footer_cache_mb.or_else(|| {
+            cayenne_configured
+                .then(|| default_footer_cache_mb(crate::resource_monitor::get_total_memory()))
+                .and_then(|mb| usize::try_from(mb).ok())
+        }))
         .compaction_memory_fraction(compaction_memory_fraction)
         .cayenne_workload(cayenne_workload)
         .dedicated_thread_pools_enabled(dedicated_thread_pools_enabled)
@@ -1147,6 +1151,22 @@ fn scan_cache_budget_bytes(total_memory: u64) -> u64 {
     (total_memory / HOST_FRACTION / MIB)
         .clamp(FLOOR_MIB, CEIL_MIB)
         .saturating_mul(MIB)
+}
+
+/// Default size, in MiB, of the footer cache queries read Cayenne files through,
+/// for a runtime with a Cayenne table: 1/32 of `total_memory`, clamped to
+/// [50 MiB, 2 GiB]. The floor is `DataFusion`'s own default.
+///
+/// The cache evicts the least recently used footer, so when it cannot hold the
+/// footers of every file a repeated scan reads, that scan reads all of them again
+/// each time.
+fn default_footer_cache_mb(total_memory: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const FLOOR_MIB: u64 = 50;
+    const CEIL_MIB: u64 = 2048;
+    const HOST_FRACTION: u64 = 32;
+
+    (total_memory / HOST_FRACTION / MIB).clamp(FLOOR_MIB, CEIL_MIB)
 }
 
 fn log_applied_cayenne_param<V: std::fmt::Display>(key: &str, value: Option<V>) {
@@ -1713,7 +1733,12 @@ fn estimate_cayenne_reservation_bytes(
     if has_cayenne_acceleration || reads_from_cayenne_catalog(app) {
         total = total
             .saturating_add(vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0))
-            .saturating_add(scan_cache_budget_bytes(total_memory));
+            .saturating_add(scan_cache_budget_bytes(total_memory))
+            .saturating_add(
+                parse_u64(runtime_params, &[CAYENNE_FOOTER_CACHE_MB_PARAM])
+                    .unwrap_or_else(|| default_footer_cache_mb(total_memory))
+                    .saturating_mul(MIB),
+            );
     }
     total
 }
@@ -2096,11 +2121,13 @@ mod test {
         let cache_before = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
         let estimate = estimate_cayenne_reservation_bytes(Some(app), &HashMap::new());
         let cache_after = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
-        let expected = write_path + scan_caches;
+        let footer_cache =
+            default_footer_cache_mb(crate::resource_monitor::get_total_memory()) * 1024 * 1024;
+        let expected = write_path + scan_caches + footer_cache;
         assert!(
             estimate == expected + cache_before || estimate == expected + cache_after,
-            "expected {write_path} bytes of write-path state, {scan_caches} of scan caches \
-             and the segment cache ({cache_before} or {cache_after} bytes), got {estimate}"
+            "expected {write_path} bytes of write-path state, {scan_caches} of scan caches, \
+             {footer_cache} of footer cache and the segment cache ({cache_before} or {cache_after} bytes), got {estimate}"
         );
     }
 
@@ -2113,6 +2140,76 @@ mod test {
         assert_eq!(scan_cache_budget_bytes(2 * GIB), 192 * MIB);
         assert_eq!(scan_cache_budget_bytes(48 * GIB), 48 * GIB / 40 / MIB * MIB);
         assert_eq!(scan_cache_budget_bytes(1024 * GIB), 2 * GIB);
+    }
+
+    #[test]
+    fn default_footer_cache_is_clamped() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(default_footer_cache_mb(GIB), 50);
+        assert_eq!(default_footer_cache_mb(4 * GIB), 128);
+        assert_eq!(default_footer_cache_mb(48 * GIB), 1536);
+        assert_eq!(default_footer_cache_mb(1024 * GIB), 2048);
+    }
+
+    /// The queries' footer cache gets the memory-sized default only in a runtime with
+    /// a Cayenne table, and the operator's size wins over it.
+    #[tokio::test]
+    async fn the_footer_cache_limit_reaches_the_query_environment() {
+        const MIB: usize = 1024 * 1024;
+        let limit = async |from_cayenne: bool, configured: Option<&str>| {
+            let mut runtime = spicepod::component::runtime::Runtime::default();
+            if let Some(mb) = configured {
+                runtime
+                    .params
+                    .insert(CAYENNE_FOOTER_CACHE_MB_PARAM.to_string(), mb.to_string());
+            }
+            let dataset = if from_cayenne {
+                dataset_with_cayenne("accelerated", None)
+            } else {
+                spicepod::component::dataset::Dataset::new("postgres:public.t", "plain")
+            };
+            let rt = crate::Runtime::builder()
+                .with_app(app::AppBuilder::new("test").with_dataset(dataset).build())
+                .with_runtime_config(crate::config::Config {
+                    runtime: Some(runtime),
+                    ..Default::default()
+                })
+                .build()
+                .await;
+            rt.datafusion()
+                .ctx
+                .runtime_env()
+                .cache_manager
+                .get_metadata_cache_limit()
+        };
+
+        let default_mb = default_footer_cache_mb(crate::resource_monitor::get_total_memory());
+        let default_mb = usize::try_from(default_mb).expect("the default fits in usize");
+        assert_eq!(limit(true, None).await, default_mb * MIB);
+        assert_eq!(limit(true, Some("77")).await, 77 * MIB);
+        assert_eq!(
+            limit(false, None).await,
+            datafusion::execution::cache::cache_manager::DEFAULT_METADATA_CACHE_LIMIT
+        );
+    }
+
+    /// The query pool gives up what the footer cache may hold, whether the size is
+    /// the default or the operator's.
+    #[test]
+    fn the_footer_cache_is_reserved_at_its_configured_size() {
+        const MIB: u64 = 1024 * 1024;
+        let app = Arc::new(
+            app::AppBuilder::new("test")
+                .with_dataset(dataset_with_cayenne("accelerated", None))
+                .build(),
+        );
+        let reserved = |mb: &str| {
+            estimate_cayenne_reservation_bytes(
+                Some(&app),
+                &HashMap::from([(CAYENNE_FOOTER_CACHE_MB_PARAM.to_string(), mb.to_string())]),
+            )
+        };
+        assert_eq!(reserved("300") - reserved("100"), 200 * MIB);
     }
 
     /// A catalog-only pod hosts Cayenne tables with no dataset acceleration block,
