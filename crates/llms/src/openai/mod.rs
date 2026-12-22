@@ -18,6 +18,7 @@ limitations under the License.
 use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use async_openai::config::AzureConfig;
 use async_openai::config::{Config, OPENAI_API_BASE};
@@ -75,6 +76,9 @@ enum Endpoint {
     OpenAiCompatible,
     /// An Azure `OpenAI` deployment, whose accepted parameters depend on the `api-version`.
     Azure(AzureApiVersion),
+    /// The Spice.ai Cloud Platform or another Spice runtime, which reads both names of the reply
+    /// limit and gives the model behind it the one that model takes.
+    Spice,
 }
 
 /// The Azure `OpenAI` data-plane `api-version` a client sends.
@@ -189,6 +193,8 @@ pub struct Openai<C: Config + Clone> {
     rate_controller: Arc<RateController>,
     chat_backend: ChatBackend,
     endpoint: Endpoint,
+    /// Set once the server refuses `max_tokens`, so that later requests do not ask with it again.
+    refuses_max_tokens: Arc<AtomicBool>,
 }
 
 pub(crate) fn default_rate_controller() -> Arc<RateController> {
@@ -259,6 +265,7 @@ pub fn new_azure_client_with_chat_backend(
         rate_controller: default_rate_controller(),
         chat_backend,
         endpoint: Endpoint::Azure(AzureApiVersion::parse(api_version)),
+        refuses_max_tokens: Arc::default(),
     })
 }
 
@@ -348,6 +355,7 @@ pub fn new_azure_client_with_token_provider(
         rate_controller: default_rate_controller(),
         chat_backend,
         endpoint: Endpoint::Azure(AzureApiVersion::parse(api_version)),
+        refuses_max_tokens: Arc::default(),
     })
 }
 
@@ -415,6 +423,7 @@ pub fn new_openai_client_with_chat_backend(
         rate_controller: usage_tier.map_or_else(default_rate_controller, Into::into),
         chat_backend,
         endpoint: Endpoint::OpenAiCompatible,
+        refuses_max_tokens: Arc::default(),
     })
 }
 
@@ -454,6 +463,7 @@ pub fn new_openai_client_with_token_provider(
         rate_controller: usage_tier.map_or_else(default_rate_controller, Into::into),
         chat_backend,
         endpoint: Endpoint::OpenAiCompatible,
+        refuses_max_tokens: Arc::default(),
     })
 }
 
@@ -473,14 +483,23 @@ pub fn new_openai_client_with_config<C: async_openai::config::Config + Clone>(
     ))
 }
 
+/// A model of the Spice.ai Cloud Platform or another Spice runtime, reached through `client`.
+pub(crate) fn spice_with_client<C: Config + Clone>(model: String, client: Client<C>) -> Openai<C> {
+    Openai {
+        endpoint: Endpoint::Spice,
+        ..openai_with_client(model, client)
+    }
+}
+
 /// An OpenAI-compatible model reached through `client`.
-pub(crate) fn openai_with_client<C: Config + Clone>(model: String, client: Client<C>) -> Openai<C> {
+fn openai_with_client<C: Config + Clone>(model: String, client: Client<C>) -> Openai<C> {
     Openai {
         client,
         model,
         rate_controller: default_rate_controller(),
         chat_backend: ChatBackend::ChatCompletions,
         endpoint: Endpoint::OpenAiCompatible,
+        refuses_max_tokens: Arc::default(),
     }
 }
 
@@ -494,8 +513,6 @@ impl<C: Config + Clone> Openai<C> {
     /// Returns true if the request should limit tokens with `max_completion_tokens` in
     /// [`CreateChatCompletionRequest`] instead of the deprecated `max_tokens`.
     ///
-    /// This is useful for limiting the number of tokens used in health checks.
-    ///
     /// Reasoning models refuse `max_tokens` wherever they are served, so `max_completion_tokens`
     /// is their only chance, even on an old Azure `api-version` and behind a gateway or proxy
     /// with a custom `endpoint`.
@@ -507,7 +524,17 @@ impl<C: Config + Clone> Openai<C> {
             Endpoint::OpenAiCompatible => {
                 self.client.config().api_base() == OPENAI_API_BASE || self.is_reasoning_model()
             }
+            Endpoint::Spice => self.is_reasoning_model(),
         }
+    }
+
+    /// Returns true if a request's `max_completion_tokens` should reach the endpoint as the older
+    /// `max_tokens`. Many servers compatible with `OpenAI` know only that name, and some, such as
+    /// `DeepSeek`, ignore the newer one and send the whole reply.
+    fn limits_with_max_tokens(&self) -> bool {
+        self.endpoint != Endpoint::Spice
+            && !self.supports_max_completion_tokens()
+            && !self.refuses_max_tokens.load(Ordering::Relaxed)
     }
 
     /// Returns true if the model accepts `reasoning_effort`: a reasoning model served by `OpenAI`,
@@ -517,6 +544,7 @@ impl<C: Config + Clone> Openai<C> {
         let endpoint_accepts = match self.endpoint {
             Endpoint::Azure(version) => version >= AzureApiVersion::REASONING_EFFORT,
             Endpoint::OpenAiCompatible => self.client.config().api_base() == OPENAI_API_BASE,
+            Endpoint::Spice => false,
         };
         endpoint_accepts && self.is_reasoning_model()
     }
