@@ -162,8 +162,20 @@ pub async fn download_release_asset_with_fallback(
     asset_names: &[String],
     download_dir: &Path,
 ) -> Result<String, GitHubError> {
-    for asset_name in asset_names {
+    for (index, asset_name) in asset_names.iter().enumerate() {
         if release.has_asset(asset_name) {
+            // The last name is the build without an accelerator. Taking it when an
+            // accelerated build was asked for first (for example CUDA, which open
+            // source releases no longer publish) must not go unnoticed.
+            if index > 0
+                && index == asset_names.len() - 1
+                && let Some(preferred) = asset_names.first()
+            {
+                tracing::warn!(
+                    "Release {} has no {preferred}, so {asset_name} (without GPU acceleration) is installed instead.",
+                    release.tag_name
+                );
+            }
             download_release_asset(client, release, asset_name, download_dir).await?;
             return Ok(asset_name.clone());
         }

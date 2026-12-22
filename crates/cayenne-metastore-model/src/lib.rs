@@ -35,6 +35,7 @@ mod seq_order;
 mod snapshot_deltas;
 mod source_positions;
 mod staged_files;
+mod staged_stamps;
 mod standby;
 mod state_rules;
 mod transactions;
@@ -2367,6 +2368,46 @@ pub fn runs() -> Vec<Run> {
             failure: "a named file is never retired or deleted",
         },
         Run {
+            name: "staged-stamps-reservation-gate-only-2-exhaust",
+            family: "staged-stamps",
+            mode: "reservation-gate-only",
+            bound: 2,
+            seed: None,
+            failure: "a named file is never retired or deleted",
+        },
+        Run {
+            name: "staged-stamps-gate-2-exhaust",
+            family: "staged-stamps",
+            mode: "gate",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "staged-stamps-gate-unbound-2-exhaust",
+            family: "staged-stamps",
+            mode: "gate-unbound",
+            bound: 2,
+            seed: None,
+            failure: "a named file is never retired or deleted",
+        },
+        Run {
+            name: "staged-stamps-gate-ignores-generation-2-exhaust",
+            family: "staged-stamps",
+            mode: "gate-ignores-generation",
+            bound: 2,
+            seed: None,
+            failure: "a named file is never retired or deleted",
+        },
+        Run {
+            name: "staged-stamps-takeover-keeps-buffer-2-exhaust",
+            family: "staged-stamps",
+            mode: "takeover-keeps-buffer",
+            bound: 2,
+            seed: None,
+            failure: "a named file is never retired or deleted",
+        },
+        Run {
             name: "group-commit-ordered-4-exhaust",
             family: "group-commit",
             mode: "ordered",
@@ -4677,6 +4718,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "group-commit" => v.visit(group_commit::Protocol::new(r.mode, r.bound), r, None),
         "publisher" => v.visit(publisher::Protocol::new(r.mode, r.bound), r, None),
         "staged-files" => v.visit(staged_files::Protocol::new(r.mode, r.bound), r, None),
+        "staged-stamps" => v.visit(staged_stamps::Protocol::new(r.mode, r.bound), r, None),
         "publisher-conflicts" => {
             v.visit(publisher_conflicts::Protocol::new(r.mode, r.bound), r, None)
         }
@@ -5020,7 +5062,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 14] = [
+    const TEXT_ONLY: [&str; 15] = [
         "action-compatibility",
         "checkpoint-pages",
         "group-commit",
@@ -5028,6 +5070,7 @@ mod explorer_tests {
         "publisher-conflicts",
         "publisher-retirement",
         "staged-files",
+        "staged-stamps",
         "index-runs",
         "position-deletes",
         "predicate-progress",
@@ -5133,7 +5176,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 40, "{:?}", render.families);
+        assert_eq!(render.families.len(), 41, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",
