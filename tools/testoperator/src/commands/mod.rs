@@ -458,7 +458,7 @@ pub(crate) async fn load_app(args: &CommonArgs) -> anyhow::Result<App> {
 /// `runtime.state.location` as written, so testoperator resolves these there: a
 /// CI spicepod scopes its state to the run with `${ env:GITHUB_RUN_ID }`. Any
 /// other reference, or an unset or empty variable, is an error, never left in place.
-fn resolve_env_references(
+pub(crate) fn resolve_env_references(
     text: &str,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<String> {
