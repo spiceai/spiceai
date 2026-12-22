@@ -62,6 +62,38 @@ pub(super) async fn table() -> (
 }
 
 #[tokio::test]
+async fn reload_drain_does_not_wait_for_a_streaming_insert() {
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use futures::StreamExt;
+    use runtime_acceleration::dataupdate::StreamingDataUpdateExecutionPlan;
+    use spice_table::TableLayer;
+
+    let (mut table, accelerator, write_lock) = table().await;
+    table.write_mode = super::WriteMode::AcceleratorOnly;
+    let ctx = SessionContext::new();
+    let input = RecordBatchStreamAdapter::new(accelerator.schema(), futures::stream::pending());
+    let plan = TableLayer::insert_into(
+        &table,
+        &accelerator,
+        &ctx.state(),
+        Arc::new(StreamingDataUpdateExecutionPlan::new(Box::pin(input))),
+        super::InsertOp::Append,
+    )
+    .await
+    .expect("plan direct insert");
+    let mut write = plan.execute(0, ctx.task_ctx()).expect("execute insert");
+    assert!(futures::poll!(write.next()).is_pending());
+    write_lock.try_lock().expect_err("insert holds the lock");
+    tokio::time::timeout(WAIT, table.drain_changes())
+        .await
+        .expect("reload must not wait for the client's stream to end")
+        .expect("drain");
+    write_lock
+        .try_lock()
+        .expect_err("insert still holds the lock");
+}
+
+#[tokio::test]
 async fn change_sink_drain_joins_producer_and_retains_accepted_write() {
     tokio::time::timeout(WAIT, async {
         let (mut table, accelerator, write_lock) = table().await;

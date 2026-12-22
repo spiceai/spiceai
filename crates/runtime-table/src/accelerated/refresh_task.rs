@@ -527,6 +527,10 @@ impl RefreshTaskBuilder {
 
     #[must_use]
     pub fn build(self) -> RefreshTask {
+        self.build_with_refresh_write(Arc::default())
+    }
+
+    pub(super) fn build_with_refresh_write(self, refresh_write: Arc<Mutex<()>>) -> RefreshTask {
         let semaphore = self
             .semaphore
             .unwrap_or_else(|| Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)));
@@ -600,7 +604,7 @@ impl RefreshTaskBuilder {
             source_schema_evolution: self.source_schema_evolution,
             last_append_fallback: parking_lot::Mutex::new(None),
             session_state,
-            refresh_write: Arc::default(),
+            refresh_write,
         }
     }
 }
@@ -708,6 +712,7 @@ pub struct RefreshTask {
     /// Built once instead of a fresh `SessionContext` per stale entry.
     session_state: Arc<SessionState>,
     /// A replacement must see the previous save before choosing its append window.
+    /// Lock order is subscriber fence, `refresh_write`, sink, accelerator write lock.
     refresh_write: Arc<Mutex<()>>,
 }
 
@@ -882,9 +887,6 @@ impl RefreshTask {
             .last()
             .unwrap_or_else(|| unreachable!("There is always at least one span"));
         let result = retry(retry_strategy, || async {
-            if matches!(refresh.mode, RefreshMode::Full | RefreshMode::Append) {
-                drop(self.refresh_write.lock().await);
-            }
             // Limit parallel refreshes via a semaphore. The permit covers one attempt, so a
             // refresh waiting out a retry backoff does not hold back other datasets.
             let _permit = self.semaphore.acquire().await;
@@ -959,6 +961,13 @@ impl RefreshTask {
         .await;
 
         let dataset_metrics_label_sets = self.get_dataset_label_sets(&refresh.mode).await;
+
+        let started = Instant::now();
+        let _slow_refresh_watch = self.watch_for_slow_refresh(refresh.mode);
+        // Even the lag query must see the previous save. That save needs no refresh slot.
+        if matches!(refresh.mode, RefreshMode::Full | RefreshMode::Append) {
+            drop(self.refresh_write.lock().await);
+        }
 
         // max_timestamp_before_refresh is needed if at least one of the following metrics is enabled:
         //  * METRIC_MAX_TIMESTAMP_BEFORE_REFRESH_MS
@@ -1049,10 +1058,6 @@ impl RefreshTask {
         );
 
         let start_time = SystemTime::now();
-        let started = Instant::now();
-        // Warns if this refresh runs far longer than the dataset's recent ones did. Dropped,
-        // and so cancelled, when the refresh returns.
-        let _slow_refresh_watch = self.watch_for_slow_refresh(refresh.mode);
 
         // The source commit an append refresh loads, saved only once its rows are
         // written: a refresh that fails or is cancelled must be read again.
@@ -1450,10 +1455,7 @@ impl RefreshTask {
                             )),
                         }
                     } else {
-                        // The receiver lives in the refresh that reads these stats after its
-                        // write, so it is gone only when that refresh ended first: cancelled,
-                        // as at shutdown, or failed. Either way no one reads the stats, and the
-                        // refresh reported anything that went wrong itself.
+                        // The save reads these stats after the insert succeeds.
                         if notify_refresh_stat_available.send(stat).is_err() {
                             tracing::debug!(
                                 "Dataset {ds_name}: the refresh ended before it read the amount of data it wrote"
@@ -1483,11 +1485,19 @@ impl RefreshTask {
             row_versions,
             as_one_write: true,
         };
+        let last_updated_at = Arc::clone(&self.last_updated_at);
+        let append = data_update.update_type == UpdateType::Append;
         let insert = async move {
             let _refresh_write = refresh_write;
             let result = sink_lock
                 .insert_into(record_batch_stream, overwrite, &write)
                 .await;
+            let refresh_stat = on_written_data_stat_available.try_recv().ok();
+            let has_rows = refresh_stat.as_ref().is_some_and(|stat| stat.num_rows > 0);
+            // A snapshot must see the change even if the refresh was dropped during commit.
+            if result.is_ok() && (!append || has_rows) {
+                super::AcceleratedTable::set_timestamp_to_now(&last_updated_at);
+            }
             // Keep the fence even without retained rows, until the write has finished.
             if result.is_ok()
                 && let Some((publisher, guard, Some(rows))) = forward
@@ -1501,7 +1511,7 @@ impl RefreshTask {
                 )
                 .await;
             }
-            (result, lock_guard)
+            (result, lock_guard, refresh_stat)
         };
         let runtime = self.cpu_runtime.clone().unwrap_or_else(Handle::current);
         let context = RequestContext::current(AsyncMarker::new().await);
@@ -1509,12 +1519,13 @@ impl RefreshTask {
             state,
             task: runtime.spawn(context.scope(insert).instrument(Span::current())),
         };
-        let (result, _lock_guard) = match (&mut save.task).await {
-            Ok((result, guard)) => (result, Some(guard)),
+        let (result, _lock_guard, refresh_stat) = match (&mut save.task).await {
+            Ok((result, guard, stat)) => (result, Some(guard), stat),
             Err(error) => (
                 Err(RetryError::transient(super::Error::FailedToWriteData {
                     source: DataFusionError::External(Box::new(error)),
                 })),
+                None,
                 None,
             ),
         };
@@ -1532,8 +1543,6 @@ impl RefreshTask {
         // a failed refresh changes nothing.
         super::superseded::record(&self.dataset_metric_labels, &superseded);
 
-        let refresh_stat = on_written_data_stat_available.try_recv().ok();
-
         if let (Some(start_time), Some(stat)) = (start_time, &refresh_stat) {
             self.trace_load_completed(start_time, stat.num_rows, stat.memory_size)
                 .await;
@@ -1547,8 +1556,6 @@ impl RefreshTask {
             }
         }
 
-        let num_rows = refresh_stat.as_ref().map_or(0, |s| s.num_rows);
-
         if data_update.update_type == UpdateType::Overwrite {
             self.runtime_status
                 .clear_changes_decode_degraded(&self.dataset_name);
@@ -1556,8 +1563,6 @@ impl RefreshTask {
 
         self.set_refresh_status(sql, status::ComponentStatus::Ready)
             .await;
-
-        self.maybe_update_last_updated_at(&data_update.update_type, num_rows);
 
         Ok(())
     }
@@ -3627,21 +3632,6 @@ impl RefreshTask {
             status::ComponentStatus::error_with_message(error_message),
         )
         .await;
-    }
-
-    /// Updates `last_updated_at` timestamp based on refresh type and row count.
-    ///
-    /// - For `Overwrite` and `Changes`: Always updates (data is replaced/modified)
-    /// - For `Append`: Only updates if rows were actually written (`num_rows > 0`)
-    fn maybe_update_last_updated_at(&self, update_type: &UpdateType, num_rows: usize) {
-        let should_update = match update_type {
-            UpdateType::Overwrite | UpdateType::Changes => true,
-            UpdateType::Append => num_rows > 0,
-        };
-
-        if should_update {
-            self.update_last_updated_at();
-        }
     }
 
     fn update_last_updated_at(&self) {
@@ -6549,10 +6539,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dropped_append_marks_the_save_for_on_change_snapshots() {
+        let (_dir, catalog, table) = event_cayenne().await;
+        let stored = table as Arc<dyn TableProvider>;
+        let source = event_memory(event_rows(1..=2));
+        let task = event_task(&source, &stored);
+        let sink = pause_writes(&task).await;
+        let writer = catalog
+            .begin_transaction()
+            .await
+            .expect("hold the SQLite writer");
+        assert!(drop_refresh(&task, &sink, event_append(), PauseWrite::ObserveEnd, 0).await);
+        assert_eq!(task.last_updated_at.load(Ordering::Acquire), 0);
+        writer.rollback().await.expect("release writer");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            drop(task.refresh_write.lock().await);
+            let saved = task.last_updated_at.load(Ordering::Acquire);
+            assert_eq!(event_values(&stored).await, event_values(&source).await);
+            assert!(saved > 0, "committed append left the marker at {saved}");
+            // A second stamp in the same millisecond would look unchanged.
+            let saved_ms = u128::try_from(saved).expect("positive timestamp");
+            while UNIX_EPOCH.elapsed().expect("clock").as_millis() <= saved_ms {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                task.run(event_append()).await.expect("empty append"),
+                RefreshOutcome::Refreshed
+            );
+            assert_eq!(task.last_updated_at.load(Ordering::Acquire), saved);
+            assert_eq!(event_values(&stored).await, event_values(&source).await);
+        })
+        .await
+        .expect("save and empty append finish");
+    }
+
+    #[tokio::test]
     async fn an_append_waits_for_a_dropped_refresh_to_commit() {
         let source = event_memory(event_rows(1..=2));
         let stored = event_memory(event_rows(1..=1));
-        let task = event_task(&source, &stored);
+        let mut task = event_task(&source, &stored);
+        task.semaphore = Arc::new(Semaphore::new(1));
         let sink = pause_writes(&task).await;
         let (release, gate) = oneshot::channel();
         assert!(
@@ -6566,8 +6592,10 @@ mod tests {
             .await
         );
         replace_during_commit(&task, &sink, async {
+            let slots = task.semaphore.available_permits();
             release.send(()).expect("release");
             sink.committed.notified().await;
+            assert_eq!(slots, 0, "the waiting refresh holds the only slot");
         })
         .await;
         assert_eq!(event_values(&stored).await, event_values(&source).await);
@@ -6688,11 +6716,6 @@ mod tests {
             .expect("reopen"),
         );
         let durable = event_values(&reopened).await;
-        eprintln!(
-            "cancelled={cancelled}/32 inline={inline} live={} reopened={}",
-            live.len(),
-            durable.len()
-        );
         assert!(cancelled > 0);
         assert_eq!((&live, &durable), (&expected, &expected));
         assert_eq!(inline, 33);
