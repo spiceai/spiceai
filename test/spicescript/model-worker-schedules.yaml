@@ -30,6 +30,12 @@ spicepod:
       cron: '*/2 * * * * *'
       params: { prompt: [worker-fixture-invalid] }
       load_balance: { routing: [{ from: hosted }] }
+    - name: missing-prompt
+      cron: '*/2 * * * * *'
+      load_balance: { routing: [{ from: hosted }] }
+    - name: missing-schedule
+      params: { prompt: 'worker-fixture-unscheduled' }
+      load_balance: { routing: [{ from: hosted }] }
     - name: marker
       cron: '*/2 * * * * *'
       sql: SELECT 'worker-fixture-sql' AS marker
@@ -55,7 +61,8 @@ steps:
   - wait-metric: { name: model_route_requests, labels: { model: invalid, target: hosted }, increased-at-most: 0, since: started, timeout: 5s }
   - query: >
       SELECT count(DISTINCT labels['worker']) = 2 FROM runtime.task_history
-      WHERE task = 'scheduled_worker' AND labels['worker'] IN ('scheduled', 'marker') AND input = '[redacted]'
+      WHERE task = 'scheduled_worker' AND labels['worker'] IN ('scheduled', 'marker')
+      AND input = '[redacted]' AND error_message IS NULL
     expect: { rows: [['true']] }
     eventually: 30s
   - query: >
@@ -75,12 +82,18 @@ steps:
         - "  - name: plain"
         - "  - name: scheduled"
         - "        - model: hosted"
-        - "Worker 'invalid' cannot run on schedule"
+        - "Worker 'invalid' cannot run on schedule.*set `cron` and use a string for `params.prompt`"
+        - "Worker 'missing-prompt' has `cron` but no `params.prompt`"
+        - "Worker 'missing-schedule' has `params.prompt` but no `cron`"
         - "Worker 'invalid' sets load_balance, which is deprecated. Keep this worker"
       lacks:
         - "Worker 'scheduled' sets load_balance, which is deprecated. Define the route as a model instead"
         - "Worker 'marker' sets load_balance"
         - 'worker-fixture'
+  - query: >
+      SELECT count(*) FROM runtime.task_history
+      WHERE task = 'scheduled_worker' AND labels['worker'] IN ('invalid', 'missing-prompt', 'missing-schedule', 'plain')
+    expect: { rows: [['0']] }
   - query: >
       SELECT count(*) AS kept FROM runtime.task_history
       WHERE strpos(concat(input, captured_output, error_message, array_to_string(map_values(labels), ' ')), 'worker-fixture') > 0
@@ -90,7 +103,7 @@ steps:
         spicepod: { runtime: { data_retention: standard, task_history: { captured_output: truncated } } }
   - query: >
       SELECT count(*) > 0 FROM runtime.task_history
-      WHERE task = 'sql_query' AND input LIKE ('%worker-' || 'fixture-sql%')
+      WHERE task = 'sql_query' AND input LIKE ('%worker-' || 'fixture-sql%') AND error_message IS NULL
     expect: { rows: [['true']] }
     eventually: 30s
   - query: >

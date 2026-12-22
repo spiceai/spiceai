@@ -74,7 +74,7 @@ const WORKER_DOCS: &str = "https://spiceai.org/docs/reference/spicepod/workers";
 fn invalid_prompt_warning(name: &str) -> String {
     let name = name.escape_debug();
     format!(
-        "Worker '{name}' cannot run on schedule because `params.prompt` is not a string. Set `params.prompt` to a string. See {WORKER_DOCS}."
+        "Worker '{name}' cannot run on schedule because `params.prompt` is not a string. To schedule this worker, set `cron` and use a string for `params.prompt`. See {WORKER_DOCS}."
     )
 }
 
@@ -123,15 +123,15 @@ pub fn try_construct_worker(worker: &WorkerComponent, rt: &Runtime) -> Result<Ar
                 }
                 (Some(_), None) => {
                     tracing::warn!(
-                        "Worker '{}' has a 'cron' but no prompt is specified.\nThe worker will not be scheduled to run.\nSpecify a 'prompt' parameter and try again.",
-                        worker.name
+                        "Worker '{}' has `cron` but no `params.prompt`. Set `params.prompt` to a string to run this worker on schedule.",
+                        worker.name.escape_debug()
                     );
                     None
                 }
                 (None, Some(Value::String(_))) => {
                     tracing::warn!(
-                        "Worker '{}' has a 'prompt' but no 'cron' is specified.\nThe worker will not be scheduled to run.\nSpecify a 'cron' parameter and try again.",
-                        worker.name
+                        "Worker '{}' has `params.prompt` but no `cron`. Set `cron` to run this worker on schedule.",
+                        worker.name.escape_debug()
                     );
                     None
                 }
@@ -329,7 +329,7 @@ mod tests {
     fn an_invalid_prompt_warning_identifies_only_the_worker_and_the_field() {
         assert_eq!(
             invalid_prompt_warning("chat"),
-            "Worker 'chat' cannot run on schedule because `params.prompt` is not a string. Set `params.prompt` to a string. See https://spiceai.org/docs/reference/spicepod/workers."
+            "Worker 'chat' cannot run on schedule because `params.prompt` is not a string. To schedule this worker, set `cron` and use a string for `params.prompt`. See https://spiceai.org/docs/reference/spicepod/workers."
         );
     }
 }

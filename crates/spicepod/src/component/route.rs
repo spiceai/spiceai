@@ -162,7 +162,7 @@ impl ModelRoute {
     ///
     /// # Errors
     ///
-    /// Returns the YAML error if the entry cannot be serialized.
+    /// Returns an error if the YAML cannot be serialized or contains unescaped control characters.
     pub fn models_entry(&self, name: &str) -> yaml::Result<String> {
         #[derive(Serialize)]
         struct Entry<'a> {
@@ -175,9 +175,15 @@ impl ModelRoute {
             models: [Entry<'a>; 1],
         }
 
-        yaml::to_string(&Routes {
+        let entry = yaml::to_string(&Routes {
             models: [Entry { name, route: self }],
-        })
+        })?;
+        if entry.chars().any(|c| c != '\n' && c.is_control()) {
+            return Err(serde::ser::Error::custom(
+                "The model entry contains an unescaped control character.",
+            ));
+        }
+        Ok(entry)
     }
 
     /// The route that a worker's `load_balance.routing` list describes: entries with `order` are
@@ -332,13 +338,40 @@ mod tests {
 
     #[test]
     fn a_models_entry_preserves_names_that_yaml_would_parse_as_other_values() {
-        let original = route("targets: [{ model: hosted }]");
-        for name in ["true", "42", "west: chat", "chat #1", "a\nb"] {
+        let mut original = route("targets: [{ model: hosted }]");
+        for name in [
+            "",
+            "true",
+            "42",
+            "null",
+            "~",
+            "1.5",
+            "- x",
+            " chat ",
+            "west: chat",
+            "chat #1",
+            "a\nb",
+        ] {
+            original.targets[0].model = name.to_string();
             let entry = original.models_entry(name).expect("valid entry");
             let parsed: serde_json::Value = yaml::from_str(&entry).expect("valid YAML");
-            assert_eq!(parsed["models"][0]["name"], name, "{entry}");
+            let model = &parsed["models"][0];
+            assert_eq!(model["name"], name, "{entry}");
+            assert_eq!(model["route"]["targets"][0]["model"], name, "{entry}");
             assert_eq!(entry.lines().count(), 6, "{entry}");
         }
+    }
+
+    #[test]
+    fn a_models_entry_never_emits_raw_terminal_controls() {
+        let mut original = route("targets: [{ model: hosted }]");
+        let check = |result: yaml::Result<String>| match result {
+            Ok(entry) => assert!(!entry.contains('\x1b')),
+            Err(error) => assert!(error.to_string().contains("unescaped control character")),
+        };
+        check(original.models_entry("a\x1bb"));
+        original.targets[0].model = "a\x1bb".to_string();
+        check(original.models_entry("chat"));
     }
 
     #[test]
