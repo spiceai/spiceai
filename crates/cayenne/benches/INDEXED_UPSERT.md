@@ -108,7 +108,9 @@ runs 20,000 lookups of random seed keys (after a 1,000-lookup warmup) for P99
 and P99.9, and the plan of one is printed. `INDEXED_UPSERT_QUIET_QUERIES=<n>`
 changes the count, for an arm without an index whose lookups scan the table
 (P99 needs at least 1,000, P99.9 at least 10,000). `INDEXED_UPSERT_PACE_MS=<ms>`
-gives each transaction a minimum time, to compare arms at one ingest rate: a
+gives each transaction a minimum period, from batch construction through any
+wait, to compare arms at one ingest rate. A paced run's rates measure the pace,
+not what the arm can sustain, and its `throughput` line prints `pace_ms`. A
 faster arm otherwise builds a larger maintenance backlog, and with it more
 memory, in the same number of transactions. The run reports peak RSS through
 the writes and drain, and the RSS, live and protected files, and index bytes
@@ -127,7 +129,8 @@ runtime's adaptive tuning or connector ingestion pipeline. One writer issues
 sequential transactions; this is not a writer-concurrency saturation sweep.
 
 The acknowledgement timer includes batch construction, the small key/version
-oracle update, and every transaction through commit. The second rate includes
+oracle update, and every transaction through commit. Neither timer includes the
+catalog state read at each quarter of the writes. The second rate includes
 end-of-run catalog/metric observations and draining queued maintenance. It does
 not promise all future periodic maintenance, retention or index persistence is
 finished. Inspect quarter-window rates, live/protected files, retirement

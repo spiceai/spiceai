@@ -595,8 +595,11 @@ pub async fn run() -> TestResult {
     let mut windows = Vec::new();
     let mut window_rows = 0_usize;
     let mut window_start = Instant::now();
+    // Time spent reading catalog state at window boundaries, left out of the rates.
+    let mut observed = Duration::ZERO;
     let start = Instant::now();
     for sequence in 0..transactions {
+        let period = Instant::now();
         let version = i64::try_from(sequence + 1)?;
         let mut keys = Vec::with_capacity(batch_rows);
         for row in 0..batch_rows {
@@ -623,7 +626,7 @@ pub async fn run() -> TestResult {
         commit(&table, input).await?;
         latencies.push(operation.elapsed().as_secs_f64() * 1000.0);
         if let Some(pace) = pace {
-            tokio::time::sleep(pace.saturating_sub(operation.elapsed())).await;
+            tokio::time::sleep(pace.saturating_sub(period.elapsed())).await;
         }
         window_rows += batch_rows;
         if (sequence + 1) % (transactions / 4).max(1) == 0 || sequence + 1 == transactions {
@@ -633,16 +636,18 @@ pub async fn run() -> TestResult {
             println!(
                 "window committed_transactions={} elapsed_s={:.6} logical_mb_s={mb_s:.6} indexed_batches={} rss_bytes={}",
                 sequence + 1,
-                start.elapsed().as_secs_f64(),
+                start.elapsed().saturating_sub(observed).as_secs_f64(),
                 table.indexed_upsert_batches(),
                 rss_bytes()
             );
+            let observation = Instant::now();
             state(&catalog, &table, &format!("window{}", sequence + 1)).await?;
+            observed += observation.elapsed();
             window_rows = 0;
             window_start = Instant::now();
         }
     }
-    let ack_seconds = start.elapsed().as_secs_f64();
+    let ack_seconds = start.elapsed().saturating_sub(observed).as_secs_f64();
     stop.store(true, Ordering::Relaxed);
     let mut concurrent = Vec::new();
     for client in clients {
@@ -657,13 +662,14 @@ pub async fn run() -> TestResult {
     )
     .await??;
     let drain_seconds = drain_start.elapsed().as_secs_f64();
-    let drain_inclusive_seconds = start.elapsed().as_secs_f64();
+    let drain_inclusive_seconds = start.elapsed().saturating_sub(observed).as_secs_f64();
     drained.store(true, Ordering::Relaxed);
     rss_sampler.await?;
     let bytes = (transactions * batch_rows * row_bytes) as u64;
     println!(
-        "throughput key_type={kind:?} workload={workload} arm={} batch_rows={batch_rows} transactions={transactions} query_clients={query_clients} logical_input_bytes={bytes} acknowledgement_s={ack_seconds:.6} drain_s={drain_seconds:.6} drain_inclusive_s={drain_inclusive_seconds:.6} ack_mb_s={:.6} drain_inclusive_mb_s={:.6} indexed_batches={} max_transaction_ms={:.6} samples={} peak_rss_bytes={} windows_mb_s={windows:?}\ntransaction_samples_ms={latencies:?}",
+        "throughput key_type={kind:?} workload={workload} arm={} batch_rows={batch_rows} transactions={transactions} query_clients={query_clients} pace_ms={} logical_input_bytes={bytes} acknowledgement_s={ack_seconds:.6} drain_s={drain_seconds:.6} drain_inclusive_s={drain_inclusive_seconds:.6} ack_mb_s={:.6} drain_inclusive_mb_s={:.6} indexed_batches={} max_transaction_ms={:.6} samples={} peak_rss_bytes={} windows_mb_s={windows:?}\ntransaction_samples_ms={latencies:?}",
         args[3],
+        pace.map_or(0, |pace| pace.as_millis()),
         bytes as f64 / 1e6 / ack_seconds,
         bytes as f64 / 1e6 / drain_inclusive_seconds,
         table.indexed_upsert_batches(),
