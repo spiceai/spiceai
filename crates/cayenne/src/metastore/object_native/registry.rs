@@ -1185,21 +1185,33 @@ impl ObjectNativeCatalog {
         key: &str,
         counters: &[(String, i64)],
     ) -> CatalogResult<Option<String>> {
-        self.add_new_snapshot_files_and_advance_counters_under(files, None, &[(key, counters)])
-            .await
+        self.add_new_snapshot_files_and_advance_counters_under(
+            files,
+            None,
+            &[(key, counters)],
+            None,
+        )
+        .await
     }
 
     /// [`Self::add_new_snapshot_files_and_advance_counters`] with counters
     /// under several keys, `(key, counters)`, each of which must name the
     /// files' dataset: the files, every counter, and the full-text run over
     /// the files (when given) commit together, or none.
+    ///
+    /// With `gate`, the write gate of the table that checked the files,
+    /// nothing commits unless the gate allows the write when the files are
+    /// recorded, under the log: after a takeover since that table opened,
+    /// another instance may have removed files its checks covered.
     /// # Errors
-    /// As [`Self::add_new_snapshot_files_and_advance_counters`], for any key.
+    /// As [`Self::add_new_snapshot_files_and_advance_counters`], for any key,
+    /// and the gate's refusal when it no longer allows the write.
     pub async fn add_new_snapshot_files_and_advance_counters_under(
         &self,
         files: &[crate::metadata::SnapshotFile],
         full_text_run: Option<&crate::metadata::IndexRunRecord>,
         groups: &[(&str, &[(String, i64)])],
+        gate: Option<&crate::catalog::DataWriteGate>,
     ) -> CatalogResult<Option<String>> {
         let Some(first) = files.first() else {
             return Err(invalid(format!(
@@ -1228,6 +1240,7 @@ impl ObjectNativeCatalog {
                 files,
                 full_text_run,
                 groups,
+                gate,
             )
             .await
     }

@@ -50,13 +50,17 @@ impl VectorUDTFGeneration {
 #[async_trait::async_trait]
 impl CandidateGeneration for VectorUDTFGeneration {
     #[expect(deprecated)] // DF54: TableFunctionImpl::call deferred (needs Session); see follow-up
-    fn search(&self, query: String) -> Result<Arc<dyn TableProvider>, DataFusionError> {
+    fn search(
+        &self,
+        query: String,
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn TableProvider>, DataFusionError> {
         let udtf_args = VectorSearchTableFuncArgs {
             tbl: self.tbl.clone(),
             queries: vec![query.clone()],
             query,
             column: Some(self.embedding_column.clone()),
-            limit: None,
+            limit: crate::candidate::udtf_candidate_limit(limit),
             include_score: Some(true),
             distance_metric: None,
         }
