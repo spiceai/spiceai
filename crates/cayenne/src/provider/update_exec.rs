@@ -265,7 +265,10 @@ async fn apply_update(
     } else {
         // Rows a change stream holds in memory are made durable in a record of
         // their own first, which a checkpoint inside the held change cannot do.
-        table.checkpoint_mem_tier_for_delete().await?;
+        // Rows that arrive after this check make the held change refuse.
+        if table.mem_tier_holds_rows() {
+            table.checkpoint_mem_tier_for_delete().await?;
+        }
         catalog.table_change_revision(table.table_id()).await
     };
     let Some(base) = base else {

@@ -58481,6 +58481,15 @@ impl CayenneTableProvider {
     /// `lock_current_snapshot_for_apply`. Waiting for that registration to clear
     /// under the held lock therefore blocks the publish being waited for, and a
     /// DELETE that raced one could only end in the drain's timeout.
+    /// Whether a change stream holds rows in the table's in-memory tier.
+    pub(crate) fn mem_tier_holds_rows(&self) -> bool {
+        !self
+            .mem_tier
+            .shards()
+            .iter()
+            .all(|shard| shard.load().is_empty())
+    }
+
     pub(crate) async fn checkpoint_mem_tier_for_delete(&self) -> datafusion_common::Result<()> {
         self.checkpoint_mem_tier_holding_write_lock()
             .await
