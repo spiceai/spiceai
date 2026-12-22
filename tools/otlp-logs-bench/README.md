@@ -129,3 +129,34 @@ otlp-logs-bench scenario \
   --search-table otel_logs_fts \
   --search-http-endpoint http://sink-0.sink-headless:8090,http://sink-1.sink-headless:8090
 ```
+
+## Read-Only Benchmark (`read-bench`)
+
+`otlp-logs-bench read-bench` measures object-native Cayenne reads of the `log-ingest-query` query mix (`SCENARIO_QUERY_MIX`, 12 queries) on a static `otel_logs` snapshot, with no ingestion while it measures. It needs Docker (for `RustFS`) and the `aws` CLI; CPU profiles need macOS `sample`.
+
+- **`populate`** writes the snapshot once into `--data-dir`: a `RustFS` bucket bind-mounted from `<data-dir>/rustfs`, filled through one `spiced` with the scenario's `otel_logs` sink (`cayenne_vnext: enabled`, `mode: file`, `refresh_mode: append`, `partition_by: date_trunc('hour', timestamp)`, `cayenne_cluster_by: scope_name`, results cache off; no retention, no primary key, no other datasets). It replays a harvested corpus (`--corpus-dir`) until `--target-raw-mib` raw OTLP bytes are acknowledged, stamping each frame with a Zipf-picked tenant (`tenant-01`..) in `scope_name` and a timestamp spread evenly over the `--hours` whole hours before the current hour, so the snapshot has exactly that many hourly partitions. It then waits until every acknowledged row is visible and no data file (`.vortex`) is written for `--settle-quiet-secs`, and stops `spiced`. It reopens the snapshot `--reopen-cycles` times (default 1) with the same settings, waiting for quiet again each time, and records the data files each reopen wrote, since a restarted writer may compact again. Finally it reopens with background compaction off (`cayenne_compaction_background_interval_ms: 0`) to take an inventory into `<data-dir>/snapshot.json`: row counts per tenant checked against the generator's ledger, `MAX(timestamp)`, severity mix, rows matching each queried term, live files per hourly partition, and `.vortex` object sizes. The inventory reopen must write no data file.
+- **Time anchor.** The queries filter on `now() - INTERVAL ...`. Every query replaces `now()` with `arrow_cast(<MAX(timestamp) in ns>, '<type of now()>')`, so the snapshot stays reusable. `populate` checks that the anchor equals `MAX(timestamp)` (no row above it, at least one at it) and that each `now()` query and its anchored copy have the same logical plan once literals are masked; physical plans can differ because `now()` is later than `MAX(timestamp)` and prunes to fewer files.
+- **`run`** measures one storage arm against the snapshot, with background compaction off so the files read stay the snapshot's files, starting a new `RustFS` container on the same directory and a counting S3 proxy (`--s3-latency`, default `20ms` per request):
+  - `--arm cold-s3`: `cayenne_warm_tier_mb: 0`.
+  - `--arm warm-nvme`: a warm tier in the arm's working directory (`--warm-tier-mb`). A pre-warm pass runs every query once, then `spiced` restarts and the warm tier's resident bytes are recorded before and after.
+  - Phases: `first` runs each query once on a freshly started `spiced` (memory caches empty; `--cold-restart-each`), `repeat` runs it `--runs` times after `--warmup` untimed runs on `--concurrency` clients. P99 is reported only from 1,000 samples and P99.9 from 10,000.
+  - For each measurement it records `/metrics` deltas (`cayenne_read_bytes` by tier, `state_store_read_bytes_total`, `state_store_request_duration_ms` count, `cayenne_scan_files_listed_total`/`_pruned_total`), proxy request counts split into data files and other objects, and a digest of the answer. Afterwards it captures `EXPLAIN ANALYZE` for `--explain-tenant` and, with `--profile <query,...>`, a macOS `sample` profile of each named query running in a loop.
+  - The arm must write no data file; the proxy counts confirm it.
+- **`report`** renders the snapshot inventory, a table per arm, the answer digests compared across arms and phases, and the queries ranked by mix weight × latency, as Markdown.
+
+```bash
+otlp-logs-bench corpus harvest --out ./log-corpus --sources github-actions --target-raw-mib 1024
+
+otlp-logs-bench read-bench populate --spiced target/release/spiced \
+  --data-dir ./read-bench --corpus-dir ./log-corpus --target-raw-mib 8192
+
+otlp-logs-bench read-bench run --spiced target/release/spiced --data-dir ./read-bench \
+  --arm cold-s3 --segment-cache-mb 256 --runs 1000 --out ./results/cold-s3.json
+otlp-logs-bench read-bench run --spiced target/release/spiced --data-dir ./read-bench \
+  --arm warm-nvme --segment-cache-mb 256 --runs 1000 \
+  --profile count_term_hi,fetch_recent_top100,groupby_top20_service --out ./results/warm-nvme.json
+
+otlp-logs-bench read-bench report --data-dir ./read-bench ./results/cold-s3.json ./results/warm-nvme.json
+```
+
+The snapshot directory and results stay out of the repository.

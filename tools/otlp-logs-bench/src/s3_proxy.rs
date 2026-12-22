@@ -93,6 +93,79 @@ pub struct S3OpCounters {
     pub conflicts_412: AtomicU64,
     pub bytes_up: AtomicU64,
     pub bytes_down: AtomicU64,
+    /// Requests on Cayenne data files (keys ending in `.vortex`), and on every other key.
+    pub data: ClassCounters,
+    pub other: ClassCounters,
+}
+
+/// Requests on one class of keys, by kind, plus the response bytes of its GETs.
+#[derive(Debug, Default)]
+pub struct ClassCounters {
+    pub get_ops: AtomicU64,
+    pub get_bytes: AtomicU64,
+    pub head_ops: AtomicU64,
+    pub put_ops: AtomicU64,
+    pub delete_ops: AtomicU64,
+    pub list_ops: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClassSnapshot {
+    pub get_ops: u64,
+    pub get_bytes: u64,
+    pub head_ops: u64,
+    pub put_ops: u64,
+    pub delete_ops: u64,
+    pub list_ops: u64,
+}
+
+impl ClassCounters {
+    fn snapshot(&self) -> ClassSnapshot {
+        ClassSnapshot {
+            get_ops: self.get_ops.load(Ordering::Relaxed),
+            get_bytes: self.get_bytes.load(Ordering::Relaxed),
+            head_ops: self.head_ops.load(Ordering::Relaxed),
+            put_ops: self.put_ops.load(Ordering::Relaxed),
+            delete_ops: self.delete_ops.load(Ordering::Relaxed),
+            list_ops: self.list_ops.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl ClassSnapshot {
+    #[must_use]
+    pub fn delta_since(&self, before: &Self) -> Self {
+        Self {
+            get_ops: self.get_ops.saturating_sub(before.get_ops),
+            get_bytes: self.get_bytes.saturating_sub(before.get_bytes),
+            head_ops: self.head_ops.saturating_sub(before.head_ops),
+            put_ops: self.put_ops.saturating_sub(before.put_ops),
+            delete_ops: self.delete_ops.saturating_sub(before.delete_ops),
+            list_ops: self.list_ops.saturating_sub(before.list_ops),
+        }
+    }
+
+    #[must_use]
+    pub fn writes(&self) -> u64 {
+        self.put_ops + self.delete_ops
+    }
+}
+
+/// Proxy request counts split into Cayenne data files and everything else.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct S3ClassSnapshot {
+    pub data: ClassSnapshot,
+    pub other: ClassSnapshot,
+}
+
+impl S3ClassSnapshot {
+    #[must_use]
+    pub fn delta_since(&self, before: &Self) -> Self {
+        Self {
+            data: self.data.delta_since(&before.data),
+            other: self.other.delta_since(&before.other),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -115,6 +188,14 @@ impl S3OpCounters {
             delete_ops: self.delete_ops.load(Ordering::Relaxed),
             list_ops: self.list_ops.load(Ordering::Relaxed),
             conflicts_412: self.conflicts_412.load(Ordering::Relaxed),
+        }
+    }
+
+    #[must_use]
+    pub fn class_snapshot(&self) -> S3ClassSnapshot {
+        S3ClassSnapshot {
+            data: self.data.snapshot(),
+            other: self.other.snapshot(),
         }
     }
 
@@ -141,33 +222,75 @@ pub struct S3Backend {
     proxy_task: JoinHandle<()>,
 }
 
+/// A `RustFS` container to start: its name, credentials, bucket, and an optional host
+/// directory bind-mounted as its `/data`, so the objects outlive the container.
+pub struct RustfsOptions<'a> {
+    pub container_name: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub bucket: String,
+    pub data_dir: Option<&'a Path>,
+}
+
 impl S3Backend {
     pub async fn start_rustfs(run_id: &str, latency: S3LatencyMode) -> Result<Self> {
-        let container_name = format!("otlp-bench-rustfs-{run_id}");
-        let access_key = "benchuser".to_string();
-        let secret_key = format!("benchsecret-{run_id}");
-        let bucket = "logs-bench".to_string();
+        Self::start_rustfs_with(
+            RustfsOptions {
+                container_name: format!("otlp-bench-rustfs-{run_id}"),
+                access_key: "benchuser".to_string(),
+                secret_key: format!("benchsecret-{run_id}"),
+                bucket: "logs-bench".to_string(),
+                data_dir: None,
+            },
+            latency,
+        )
+        .await
+    }
+
+    pub async fn start_rustfs_with(opts: RustfsOptions<'_>, latency: S3LatencyMode) -> Result<Self> {
+        let RustfsOptions {
+            container_name,
+            access_key,
+            secret_key,
+            bucket,
+            data_dir,
+        } = opts;
+        let volume_arg = match data_dir {
+            Some(dir) => {
+                std::fs::create_dir_all(dir)?;
+                let abs = dir
+                    .canonicalize()
+                    .with_context(|| format!("Failed to resolve {}", dir.display()))?;
+                Some(format!("{}:/data", abs.display()))
+            }
+            None => None,
+        };
 
         let tmp_listener = TcpListener::bind("127.0.0.1:0").await?;
         let host_port = tmp_listener.local_addr()?.port();
         drop(tmp_listener);
 
+        let mut docker_args = vec![
+            "run".to_string(),
+            "-d".to_string(),
+            "--rm".to_string(),
+            "--name".to_string(),
+            container_name.clone(),
+            "-p".to_string(),
+            format!("127.0.0.1:{host_port}:9000"),
+            "-e".to_string(),
+            format!("RUSTFS_ACCESS_KEY={access_key}"),
+            "-e".to_string(),
+            format!("RUSTFS_SECRET_KEY={secret_key}"),
+        ];
+        if let Some(v) = &volume_arg {
+            docker_args.push("-v".to_string());
+            docker_args.push(v.clone());
+        }
+        docker_args.push("rustfs/rustfs:1.0.1".to_string());
+        docker_args.push("/data".to_string());
         let status = Command::new("docker")
-            .args([
-                "run",
-                "-d",
-                "--rm",
-                "--name",
-                &container_name,
-                "-p",
-                &format!("127.0.0.1:{host_port}:9000"),
-                "-e",
-                &format!("RUSTFS_ACCESS_KEY={access_key}"),
-                "-e",
-                &format!("RUSTFS_SECRET_KEY={secret_key}"),
-                "rustfs/rustfs:1.0.1",
-                "/data",
-            ])
+            .args(&docker_args)
             .output()
             .context("Failed to start rustfs/rustfs:1.0.1 container via docker")?;
 
@@ -215,11 +338,11 @@ impl S3Backend {
                 .env("AWS_DEFAULT_REGION", "us-east-1")
                 .output()
                 .context("Failed to execute aws CLI to create RustFS bucket")?;
-            if out.status.success() {
+            last_err = String::from_utf8_lossy(&out.stderr).to_string();
+            if out.status.success() || last_err.contains("BucketAlreadyOwnedByYou") {
                 created = true;
                 break;
             }
-            last_err = String::from_utf8_lossy(&out.stderr).to_string();
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         if !created {
@@ -247,7 +370,18 @@ impl S3Backend {
 
     /// List all `.vortex` object sizes directly against `RustFS` (bypassing the proxy).
     pub fn list_vortex_file_sizes(&self) -> Result<Vec<u64>> {
-        let mut sizes = Vec::new();
+        Ok(self
+            .list_objects()?
+            .into_iter()
+            .filter(|(key, _)| key.ends_with(".vortex"))
+            .map(|(_, size)| size)
+            .collect())
+    }
+
+    /// List every object key and size in the bucket directly against `RustFS` (bypassing the
+    /// proxy).
+    pub fn list_objects(&self) -> Result<Vec<(String, u64)>> {
+        let mut objects = Vec::new();
         let mut continuation_token: Option<String> = None;
 
         loop {
@@ -287,10 +421,8 @@ impl S3Backend {
             if let Some(contents) = v.get("Contents").and_then(|c| c.as_array()) {
                 for item in contents {
                     let key = item.get("Key").and_then(|k| k.as_str()).unwrap_or("");
-                    if key.ends_with(".vortex")
-                        && let Some(size) = item.get("Size").and_then(serde_json::Value::as_u64)
-                    {
-                        sizes.push(size);
+                    if let Some(size) = item.get("Size").and_then(serde_json::Value::as_u64) {
+                        objects.push((key.to_string(), size));
                     }
                 }
             }
@@ -311,7 +443,7 @@ impl S3Backend {
                 break;
             }
         }
-        Ok(sizes)
+        Ok(objects)
     }
 
     pub fn cleanup(&mut self) {
@@ -401,25 +533,37 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request<Body>) -> R
 
     let is_list = method == Method::GET
         && (pq.contains("list-type=2") || pq.contains("prefix=") || pq.contains("delimiter="));
+    let is_data = pq.split('?').next().is_some_and(|p| p.ends_with(".vortex"));
+    let class = if is_data {
+        &state.counters.data
+    } else {
+        &state.counters.other
+    };
     match method {
         Method::PUT | Method::POST => {
             state.counters.put_ops.fetch_add(1, Ordering::Relaxed);
+            class.put_ops.fetch_add(1, Ordering::Relaxed);
         }
         Method::HEAD => {
             state.counters.head_ops.fetch_add(1, Ordering::Relaxed);
+            class.head_ops.fetch_add(1, Ordering::Relaxed);
         }
         Method::DELETE => {
             state.counters.delete_ops.fetch_add(1, Ordering::Relaxed);
+            class.delete_ops.fetch_add(1, Ordering::Relaxed);
         }
         Method::GET => {
             if is_list {
                 state.counters.list_ops.fetch_add(1, Ordering::Relaxed);
+                class.list_ops.fetch_add(1, Ordering::Relaxed);
             } else {
                 state.counters.get_ops.fetch_add(1, Ordering::Relaxed);
+                class.get_ops.fetch_add(1, Ordering::Relaxed);
             }
         }
         _ => {}
     }
+    let count_get_bytes = method == Method::GET && !is_list;
 
     let delay = state.latency.delay_for(&method);
     if !delay.is_zero() {
@@ -474,6 +618,11 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request<Body>) -> R
         .counters
         .bytes_down
         .fetch_add(resp_bytes.len() as u64, Ordering::Relaxed);
+    if count_get_bytes {
+        class
+            .get_bytes
+            .fetch_add(resp_bytes.len() as u64, Ordering::Relaxed);
+    }
 
     let mut builder = Response::builder().status(status);
     for (k, v) in &resp_headers {

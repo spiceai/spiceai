@@ -20,6 +20,7 @@ mod corpus;
 mod generator;
 mod harvest;
 mod metrics;
+mod read_bench;
 mod s3_proxy;
 mod scenario;
 mod scorecard;
@@ -77,6 +78,12 @@ enum Commands {
     },
     /// Drive an external Spice runtime with adaptive ramp/soak corpus replay, concurrent SQL queries, freshness probes, and OTLP metrics export.
     Scenario(Box<scenario::ScenarioArgs>),
+    /// Read-only query benchmark on a static `otel_logs` snapshot: `populate` it once, then
+    /// `run` one storage arm at a time and `report` them.
+    ReadBench {
+        #[command(subcommand)]
+        command: read_bench::ReadBenchCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -262,6 +269,10 @@ struct RunArgs {
     #[arg(long, default_value_t = 20)]
     post_query_runs: usize,
 
+    /// Optional `runtime.query.memory_limit` in the generated `spicepod.yaml` (e.g. `4GiB`, `2GiB`).
+    #[arg(long)]
+    memory_limit: Option<String>,
+
     /// Optional CPU budget per `spiced` node (passed via `--cpu-cores`). When set, `total_cores = nodes * cpu_per_node`; otherwise uses the host's CPU count.
     #[arg(long)]
     cpu_per_node: Option<usize>,
@@ -403,6 +414,7 @@ async fn main() -> Result<()> {
             println!("\n{}", scorecard::render_single(&result, use_color));
             println!("Saved {}", out_path.display());
         }
+        Commands::ReadBench { command } => read_bench::run(command).await?,
         Commands::Scenario(args) => {
             let cancelled = scenario::run_scenario(&args).await?;
             if cancelled {
@@ -466,10 +478,16 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
         args.nodes,
         &state_cfg,
         &args.partition_by,
+        args.memory_limit.as_deref(),
         args.cpu_per_node,
         &args.spiced_args,
     )
     .await?;
+
+    let metrics_http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .context("Failed to create metrics HTTP client")?;
 
     // Reset S3 and CPU counters right before the timed workload so startup ops don't pollute measurements.
     if let Some(ref s3) = s3_backend {
@@ -478,6 +496,7 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
     for node in &cluster.nodes {
         node.reset_cpu_stats();
     }
+    let compaction_before = scrape_cluster_compaction_metrics(&metrics_http, &cluster).await;
 
     let write_mode = match args.write_mode {
         WriteModeArg::WriterOnly => WriteMode::WriterOnly,
@@ -513,7 +532,11 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
     )
     .await?;
 
-    // Collect storage & S3 stats before shutting down.
+    // Collect compaction metrics, storage & S3 stats before shutting down.
+    let compaction_after = scrape_cluster_compaction_metrics(&metrics_http, &cluster).await;
+    let compaction_metrics =
+        metrics::compaction_metric_deltas(&compaction_before, &compaction_after);
+
     let (s3_snap, tracked_s3, mut file_sizes) = if let Some(ref s3) = s3_backend {
         let sizes = s3.list_vortex_file_sizes().unwrap_or_default();
         (workload_out.ingest_s3_snapshot, true, sizes)
@@ -621,6 +644,7 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
         seed: args.seed,
         partition_by: args.partition_by.clone(),
         grpc_keepalive_secs: args.grpc_keepalive_secs,
+        memory_limit: args.memory_limit.clone(),
         cpu_per_node: args.cpu_per_node,
         total_cores,
         host_os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
@@ -641,7 +665,30 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
         fts_status: FTS_PENDING_NOTE.to_string(),
         storage,
         correctness: workload_out.correctness,
+        compaction_metrics,
     })
+}
+
+async fn scrape_cluster_compaction_metrics(
+    http: &reqwest::Client,
+    cluster: &LocalCluster,
+) -> std::collections::BTreeMap<String, f64> {
+    let mut totals = std::collections::BTreeMap::new();
+    for node in &cluster.nodes {
+        let Some(url) = node.metrics_url() else {
+            continue;
+        };
+        let Ok(resp) = http.get(&url).send().await else {
+            continue;
+        };
+        let Ok(text) = resp.text().await else {
+            continue;
+        };
+        for (series, val) in metrics::parse_compaction_metrics(&text) {
+            *totals.entry(series).or_insert(0.0) += val;
+        }
+    }
+    totals
 }
 
 fn detect_spiced_version(spiced: &Path) -> String {

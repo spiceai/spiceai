@@ -60,8 +60,8 @@ const LATENCY_BOUNDS_MS: &[f64] = &[
     60000.0,
 ];
 
-const MAX_GRPC_MSG_BYTES: usize = 32 * 1024 * 1024;
-const INGEST_TENANT_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
+pub(crate) const MAX_GRPC_MSG_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const INGEST_TENANT_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
 const QUERY_TENANT_SALT: u64 = 0xbf58_476d_1ce4_e5b9;
 const FRESHNESS_TENANT_SALT: u64 = 0x94d0_49bb_1331_11eb;
 const SEARCH_PROBE_TENANT_SALT: u64 = 0xd6e8_feb8_6659_fd93;
@@ -99,7 +99,7 @@ impl TenantDistribution {
 }
 
 #[derive(Debug, Clone)]
-struct TenantPool {
+pub(crate) struct TenantPool {
     column: String,
     distribution: TenantDistribution,
     names: Vec<String>,
@@ -121,13 +121,19 @@ impl TenantPool {
         if col != "scope_name" {
             anyhow::bail!("Unsupported --tenant-column '{col}'; supported values: scope_name");
         }
-        let width = args.tenants.to_string().len().max(2);
-        let names: Vec<String> = (1..=args.tenants)
+        Ok(Some(Self::new(args.tenants, args.tenant_distribution)))
+    }
+
+    /// `tenants` tenants named `tenant-01`.. on `scope_name`, picked with `distribution`.
+    pub(crate) fn new(tenants: usize, distribution: TenantDistribution) -> Self {
+        let col = "scope_name";
+        let width = tenants.to_string().len().max(2);
+        let names: Vec<String> = (1..=tenants)
             .map(|i| format!("tenant-{i:0width$}"))
             .collect();
-        let mut zipf_cdf = Vec::with_capacity(args.tenants);
+        let mut zipf_cdf = Vec::with_capacity(tenants);
         let mut sum = 0.0f64;
-        for rank in 1..=args.tenants {
+        for rank in 1..=tenants {
             #[expect(clippy::cast_precision_loss, reason = "tenant rank fits in f64")]
             {
                 sum += 1.0 / (rank as f64);
@@ -142,15 +148,19 @@ impl TenantPool {
                 *last = 1.0;
             }
         }
-        Ok(Some(Self {
+        Self {
             column: col.to_string(),
-            distribution: args.tenant_distribution,
+            distribution,
             names,
             zipf_cdf,
-        }))
+        }
     }
 
-    fn pick(&self, seq: u64, salt: u64) -> &str {
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    pub(crate) fn pick(&self, seq: u64, salt: u64) -> &str {
         let h = splitmix64(seq.wrapping_add(salt));
         match self.distribution {
             TenantDistribution::Uniform => {
@@ -781,23 +791,23 @@ fn is_false(v: &bool) -> bool {
 }
 
 #[derive(Debug, Clone)]
-struct ReplayFrame {
-    template: ExportLogsServiceRequest,
-    rows: u64,
-    raw_bytes: u64,
+pub(crate) struct ReplayFrame {
+    pub(crate) template: ExportLogsServiceRequest,
+    pub(crate) rows: u64,
+    pub(crate) raw_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
-struct ScenarioCorpusRing {
-    frames: Vec<ReplayFrame>,
-    total_rows: u64,
-    total_raw_bytes: u64,
-    chunks_loaded: usize,
+pub(crate) struct ScenarioCorpusRing {
+    pub(crate) frames: Vec<ReplayFrame>,
+    pub(crate) total_rows: u64,
+    pub(crate) total_raw_bytes: u64,
+    pub(crate) chunks_loaded: usize,
     source_summary: BTreeMap<String, usize>,
-    services: Vec<String>,
-    high_terms: Vec<String>,
-    low_terms: Vec<String>,
-    synthetic: bool,
+    pub(crate) services: Vec<String>,
+    pub(crate) high_terms: Vec<String>,
+    pub(crate) low_terms: Vec<String>,
+    pub(crate) synthetic: bool,
 }
 
 /// Runs the cluster scenario benchmark and returns `Ok(true)` if interrupted by `SIGTERM`/`SIGINT`
@@ -2518,6 +2528,38 @@ const SEARCH_QUERY_MIX: &[QuerySpec] = &[
         },
     },
 ];
+
+/// One query of `SCENARIO_QUERY_MIX`, built for one tenant and vocabulary.
+pub(crate) struct MixQuery {
+    pub(crate) name: &'static str,
+    pub(crate) family: &'static str,
+    pub(crate) weight: usize,
+    pub(crate) sql: String,
+}
+
+/// Every query of the log-analytics mix (`SCENARIO_QUERY_MIX`, no full-text searches) for
+/// `tenant` on `scope_name`, with vocabulary picked by `seq` exactly as a scenario run picks it.
+pub(crate) fn scenario_mix_queries(
+    ring: &ScenarioCorpusRing,
+    seq: u64,
+    tenant: Option<&str>,
+) -> Result<Vec<MixQuery>> {
+    let scope = tenant.map(|tenant| TenantScope {
+        column: "scope_name",
+        tenant,
+    });
+    SCENARIO_QUERY_MIX
+        .iter()
+        .map(|spec| {
+            Ok(MixQuery {
+                name: spec.name,
+                family: spec.family,
+                weight: spec.weight,
+                sql: build_scenario_sql(spec, seq, ring, scope, "")?,
+            })
+        })
+        .collect()
+}
 
 /// The queries a run sends: the log-analytics mix, plus the full-text searches with
 /// `--search-table`.
@@ -4911,7 +4953,7 @@ async fn load_scenario_corpus(cfg: &ScenarioConfig) -> Result<ScenarioCorpusRing
     );
 }
 
-fn load_corpus_from_dir(dir: &Path, max_raw_bytes: u64) -> Result<ScenarioCorpusRing> {
+pub(crate) fn load_corpus_from_dir(dir: &Path, max_raw_bytes: u64) -> Result<ScenarioCorpusRing> {
     let manifest_path = dir.join("manifest").join("chunks.jsonl");
     let entries = if manifest_path.exists() {
         let raw = std::fs::read(&manifest_path)
@@ -5468,7 +5510,7 @@ fn finalize_vocabulary(
     (services, high_terms, low_terms)
 }
 
-fn clone_for_replay(
+pub(crate) fn clone_for_replay(
     frame: &ReplayFrame,
     run_id: &str,
     base_ns: u64,
@@ -5509,7 +5551,7 @@ fn upsert_attr(attrs: &mut Vec<KeyValue>, key: &str, val: &str) {
     attrs.push(kv_str(key, val));
 }
 
-fn build_synthetic_ring() -> ScenarioCorpusRing {
+pub(crate) fn build_synthetic_ring() -> ScenarioCorpusRing {
     let services = [
         "spiced/runtime",
         "gha/ci-runner",

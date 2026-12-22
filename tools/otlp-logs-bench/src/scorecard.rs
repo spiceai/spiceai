@@ -378,6 +378,32 @@ pub fn render_single(res: &BenchResult, color: bool) -> String {
         ))
     );
 
+    if !res.compaction_metrics.is_empty() {
+        let _ = writeln!(out, "{}", p.mid("COMPACTION"));
+        for (series, delta) in &res.compaction_metrics {
+            let short = series
+                .strip_prefix("cayenne_compaction_")
+                .unwrap_or(series);
+            let value = if (delta.fract()).abs() < 1e-9 {
+                format!("{delta:.0}")
+            } else {
+                format!("{delta:.1}")
+            };
+            let max_label = INNER.saturating_sub(value.len() + 4);
+            let label = if short.chars().count() > max_label {
+                let prefix: String = short.chars().take(max_label.saturating_sub(3)).collect();
+                format!("{prefix}...")
+            } else {
+                short.to_string()
+            };
+            let _ = writeln!(
+                out,
+                "{}",
+                p.row(&format!("  {} {}", p.dim(&label), p.white(&value)))
+            );
+        }
+    }
+
     let _ = writeln!(out, "{}", p.bot());
     out
 }
@@ -532,6 +558,40 @@ pub fn render_compare(base: &BenchResult, cand: &BenchResult, color: bool) -> St
                 " ".repeat(cpad),
             ))
         );
+    }
+
+    if !base.compaction_metrics.is_empty() || !cand.compaction_metrics.is_empty() {
+        let _ = writeln!(out, "{}", p.mid("COMPACTION"));
+        let keys: std::collections::BTreeSet<&String> = base
+            .compaction_metrics
+            .keys()
+            .chain(cand.compaction_metrics.keys())
+            .collect();
+        for key in keys {
+            let b = base.compaction_metrics.get(key).copied().unwrap_or(0.0);
+            let c = cand.compaction_metrics.get(key).copied().unwrap_or(0.0);
+            let short = key.strip_prefix("cayenne_compaction_").unwrap_or(key);
+            let fmt_num = |v: f64| {
+                if v.fract().abs() < 1e-9 {
+                    format!("{v:.0}")
+                } else {
+                    format!("{v:.1}")
+                }
+            };
+            let vals = format!("{} -> {}", fmt_num(b), fmt_num(c));
+            let max_label = INNER.saturating_sub(vals.len() + 4);
+            let label = if short.chars().count() > max_label {
+                let prefix: String = short.chars().take(max_label.saturating_sub(3)).collect();
+                format!("{prefix}...")
+            } else {
+                short.to_string()
+            };
+            let _ = writeln!(
+                out,
+                "{}",
+                p.row(&format!("  {} {}", p.dim(&label), p.white(&vals)))
+            );
+        }
     }
 
     let _ = writeln!(out, "{}", p.bot());
@@ -789,6 +849,7 @@ fn make_mock(
             seed: 42,
             partition_by: vec![],
             grpc_keepalive_secs: None,
+            memory_limit: None,
             cpu_per_node: Some(total_cores / nodes.max(1)),
             total_cores,
             host_os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
@@ -803,5 +864,6 @@ fn make_mock(
         fts_status: "FTS: omitted".into(),
         storage,
         correctness,
+        compaction_metrics: std::collections::BTreeMap::new(),
     }
 }

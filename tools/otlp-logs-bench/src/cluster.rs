@@ -17,7 +17,6 @@ limitations under the License.
 use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs::File;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -41,6 +40,8 @@ pub struct NodeHandle {
     pub node_id: String,
     pub http_port: u16,
     pub flight_port: u16,
+    /// Prometheus `/metrics` port, when the node was started with one.
+    pub metrics_port: Option<u16>,
     pub log_path: PathBuf,
     child: Child,
     pub peak_rss_kib: Arc<AtomicU64>,
@@ -59,6 +60,17 @@ impl NodeHandle {
     #[must_use]
     pub fn flight_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.flight_port)
+    }
+
+    #[must_use]
+    pub fn metrics_url(&self) -> Option<String> {
+        self.metrics_port
+            .map(|port| format!("http://127.0.0.1:{port}/metrics"))
+    }
+
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     #[must_use]
@@ -94,11 +106,15 @@ impl NodeHandle {
         if let Some(task) = self.rss_task.take() {
             task.abort();
         }
+        if let Ok(Some(_)) = self.child.try_wait() {
+            return;
+        }
         let pid = self.child.id();
         let _ = Command::new("kill")
             .args(["-TERM", &pid.to_string()])
+            .stderr(Stdio::null())
             .status();
-        for _ in 0..30 {
+        for _ in 0..600 {
             if let Ok(Some(_)) = self.child.try_wait() {
                 return;
             }
@@ -130,6 +146,7 @@ impl LocalCluster {
         node_count: usize,
         state: &StateLocationConfig,
         partition_by: &[String],
+        memory_limit: Option<&str>,
         cpu_per_node: Option<usize>,
         spiced_args: &[String],
     ) -> Result<Self> {
@@ -138,84 +155,23 @@ impl LocalCluster {
             .tempdir()
             .context("Failed to create temporary workspace directory")?;
 
-        let spicepod_yaml = render_spicepod(state, partition_by);
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()?;
-
+        let spicepod_yaml = render_spicepod(state, partition_by, memory_limit);
         let mut nodes = Vec::with_capacity(node_count);
 
         for idx in 0..node_count {
             let node_id = format!("node-{}", idx + 1);
             let work_dir = work_root.path().join(&node_id);
-            std::fs::create_dir_all(&work_dir)?;
-
-            let spicepod_path = work_dir.join("spicepod.yaml");
-            std::fs::write(&spicepod_path, &spicepod_yaml)?;
-
-            let http_port = free_port()?;
-            let flight_port = free_port()?;
-            let node_port = free_port()?;
-
-            let log_path = work_dir.join("spiced.log");
-            let stdout_file = File::create(&log_path)?;
-            let stderr_file = stdout_file.try_clone()?;
-
-            let mut cmd = Command::new(spiced_path);
-            cmd.current_dir(&work_dir)
-                .args(node_args(
-                    &spicepod_path,
-                    http_port,
-                    flight_port,
-                    node_port,
-                    cpu_per_node,
-                ))
-                .env("SPICE_INSTANCE_ID", &node_id)
-                .env("RUST_LOG", "warn,runtime=info")
-                .stdout(Stdio::from(stdout_file))
-                .stderr(Stdio::from(stderr_file));
-
-            cmd.args(spiced_args);
-
-            let child = cmd.spawn().with_context(|| {
-                format!(
-                    "Failed to spawn spiced '{}' for {node_id}",
-                    spiced_path.display()
-                )
-            })?;
-
-            let pid = child.id();
-            let peak_rss_kib = Arc::new(AtomicU64::new(0));
-            let cpu_pct_tenths_sum = Arc::new(AtomicU64::new(0));
-            let cpu_samples = Arc::new(AtomicU64::new(0));
-            let rss_stop = Arc::new(AtomicBool::new(false));
-            let rss_task = spawn_resource_monitor(
-                pid,
-                Arc::clone(&peak_rss_kib),
-                Arc::clone(&cpu_pct_tenths_sum),
-                Arc::clone(&cpu_samples),
-                Arc::clone(&rss_stop),
-            );
-
-            let mut handle = NodeHandle {
-                node_id: node_id.clone(),
-                http_port,
-                flight_port,
-                log_path,
-                child,
-                peak_rss_kib,
-                cpu_pct_tenths_sum,
-                cpu_samples,
-                rss_task: Some(rss_task),
-                rss_stop,
-            };
-
-            if let Err(err) = wait_until_ready(&http, &mut handle).await {
-                let tail = read_log_tail(&handle.log_path, 30);
-                handle.stop_graceful();
-                bail!("{node_id} failed to become ready: {err}\n--- spiced.log tail ---\n{tail}");
-            }
-
+            let handle = spawn_node(&NodeSpec {
+                spiced_path,
+                node_id: &node_id,
+                work_dir: &work_dir,
+                spicepod_yaml: &spicepod_yaml,
+                cpu_cores: cpu_per_node,
+                extra_args: spiced_args,
+                metrics: true,
+                rust_log: "warn,runtime=info",
+            })
+            .await?;
             nodes.push(handle);
         }
 
@@ -249,7 +205,11 @@ impl LocalCluster {
     }
 }
 
-fn render_spicepod(state: &StateLocationConfig, partition_by: &[String]) -> String {
+fn render_spicepod(
+    state: &StateLocationConfig,
+    partition_by: &[String],
+    memory_limit: Option<&str>,
+) -> String {
     let state_block = match state {
         StateLocationConfig::LocalDir(dir) => {
             format!("    location: file://{}/", dir.display())
@@ -273,6 +233,10 @@ fn render_spicepod(state: &StateLocationConfig, partition_by: &[String]) -> Stri
         }
     };
 
+    let query_block = memory_limit.map_or_else(String::new, |limit| {
+        format!("  query:\n    memory_limit: '{limit}'\n")
+    });
+
     let partition_block = if partition_by.is_empty() {
         String::new()
     } else {
@@ -290,6 +254,7 @@ fn render_spicepod(state: &StateLocationConfig, partition_by: &[String]) -> Stri
          runtime:\n\
          \x20 params:\n\
          \x20   cayenne_vnext: enabled\n\
+         {query_block}\
          \x20 caching:\n\
          \x20   sql_results:\n\
          \x20     enabled: false\n\
@@ -309,9 +274,110 @@ fn render_spicepod(state: &StateLocationConfig, partition_by: &[String]) -> Stri
     )
 }
 
+/// One `spiced` process to start: its Spicepod, working directory and flags.
+pub struct NodeSpec<'a> {
+    pub spiced_path: &'a Path,
+    pub node_id: &'a str,
+    /// Created if missing; holds `spicepod.yaml` and `spiced.log` (appended to across restarts).
+    pub work_dir: &'a Path,
+    pub spicepod_yaml: &'a str,
+    pub cpu_cores: Option<usize>,
+    pub extra_args: &'a [String],
+    /// Bind Prometheus `/metrics` on a free loopback port.
+    pub metrics: bool,
+    pub rust_log: &'a str,
+}
+
+/// Starts one `spiced` and waits until `/v1/ready` answers.
+pub async fn spawn_node(spec: &NodeSpec<'_>) -> Result<NodeHandle> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let node_id = spec.node_id.to_string();
+    std::fs::create_dir_all(spec.work_dir)?;
+
+    let spicepod_path = spec.work_dir.join("spicepod.yaml");
+    std::fs::write(&spicepod_path, spec.spicepod_yaml)?;
+
+    let http_port = free_port()?;
+    let flight_port = free_port()?;
+    let node_port = free_port()?;
+    let metrics_port = if spec.metrics {
+        Some(free_port()?)
+    } else {
+        None
+    };
+
+    let log_path = spec.work_dir.join("spiced.log");
+    let stdout_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+    let stderr_file = stdout_file.try_clone()?;
+
+    let mut cmd = Command::new(spec.spiced_path);
+    cmd.current_dir(spec.work_dir)
+        .args(node_args(
+            &spicepod_path,
+            http_port,
+            flight_port,
+            node_port,
+            spec.cpu_cores,
+        ))
+        .env("SPICE_INSTANCE_ID", &node_id)
+        .env("RUST_LOG", spec.rust_log)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+    if let Some(port) = metrics_port {
+        cmd.arg("--metrics").arg(format!("127.0.0.1:{port}"));
+    }
+    cmd.args(spec.extra_args);
+
+    let child = cmd.spawn().with_context(|| {
+        format!(
+            "Failed to spawn spiced '{}' for {node_id}",
+            spec.spiced_path.display()
+        )
+    })?;
+
+    let pid = child.id();
+    let peak_rss_kib = Arc::new(AtomicU64::new(0));
+    let cpu_pct_tenths_sum = Arc::new(AtomicU64::new(0));
+    let cpu_samples = Arc::new(AtomicU64::new(0));
+    let rss_stop = Arc::new(AtomicBool::new(false));
+    let rss_task = spawn_resource_monitor(
+        pid,
+        Arc::clone(&peak_rss_kib),
+        Arc::clone(&cpu_pct_tenths_sum),
+        Arc::clone(&cpu_samples),
+        Arc::clone(&rss_stop),
+    );
+
+    let mut handle = NodeHandle {
+        node_id: node_id.clone(),
+        http_port,
+        flight_port,
+        metrics_port,
+        log_path,
+        child,
+        peak_rss_kib,
+        cpu_pct_tenths_sum,
+        cpu_samples,
+        rss_task: Some(rss_task),
+        rss_stop,
+    };
+
+    if let Err(err) = wait_until_ready(&http, &mut handle).await {
+        let tail = read_log_tail(&handle.log_path, 30);
+        handle.stop_graceful();
+        bail!("{node_id} failed to become ready: {err}\n--- spiced.log tail ---\n{tail}");
+    }
+    Ok(handle)
+}
+
 async fn wait_until_ready(http: &reqwest::Client, node: &mut NodeHandle) -> Result<()> {
     let ready_url = format!("{}/v1/ready", node.http_url());
-    for _ in 0..240 {
+    for _ in 0..1200 {
         if let Ok(Some(exit)) = node.child.try_wait() {
             bail!("spiced exited early with status {exit}");
         }
@@ -322,7 +388,7 @@ async fn wait_until_ready(http: &reqwest::Client, node: &mut NodeHandle) -> Resu
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    bail!("timed out after 60s waiting for {ready_url}")
+    bail!("timed out after 300s waiting for {ready_url}")
 }
 
 fn spawn_resource_monitor(
@@ -414,5 +480,18 @@ mod tests {
             spiced_args::try_parse_from(std::iter::once(OsString::from("spiced")).chain(args))
                 .unwrap_or_else(|err| panic!("spiced rejects the node command line: {err}"));
         assert_eq!(parsed.cpu_cores.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn render_spicepod_includes_memory_limit_only_when_set() {
+        let state = StateLocationConfig::LocalDir(PathBuf::from("/tmp/state"));
+        let without = render_spicepod(&state, &[], None);
+        assert!(!without.contains("memory_limit"), "{without}");
+
+        let with = render_spicepod(&state, &[], Some("4GiB"));
+        assert!(
+            with.contains("  query:\n    memory_limit: '4GiB'\n"),
+            "{with}"
+        );
     }
 }

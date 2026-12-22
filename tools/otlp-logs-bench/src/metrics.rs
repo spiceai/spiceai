@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Fixed reference targets where each sub-score equals 100 pts (no upper ceiling).
@@ -280,6 +281,9 @@ pub struct RunMetadata {
     /// HTTP/2 keepalive interval on the OTLP gRPC connections, when enabled.
     #[serde(default)]
     pub grpc_keepalive_secs: Option<u64>,
+    /// Optional `runtime.query.memory_limit` configured in the generated Spicepod.
+    #[serde(default)]
+    pub memory_limit: Option<String>,
     pub cpu_per_node: Option<usize>,
     pub total_cores: usize,
     pub host_os: String,
@@ -405,6 +409,59 @@ pub struct BenchResult {
     pub fts_status: String,
     pub storage: StorageMetrics,
     pub correctness: CorrectnessMetrics,
+    /// Non-zero deltas of Prometheus `cayenne_compaction_*` series across the timed workload
+    /// (summed over all nodes; excludes histogram `_bucket` and summary `quantile=` series).
+    #[serde(default)]
+    pub compaction_metrics: BTreeMap<String, f64>,
+}
+
+/// Parses Prometheus exposition text and returns all `cayenne_compaction_*` series
+/// (excluding histogram `_bucket` and summary `quantile=` lines).
+#[must_use]
+pub fn parse_compaction_metrics(text: &str) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((series, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let metric_name = series.split('{').next().unwrap_or(series);
+        if !metric_name.starts_with("cayenne_compaction_")
+            || metric_name.ends_with("_bucket")
+            || series.contains("quantile=")
+        {
+            continue;
+        }
+        let Some(value_str) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if let Ok(value) = value_str.parse::<f64>()
+            && value.is_finite()
+        {
+            *out.entry(series.to_string()).or_insert(0.0) += value;
+        }
+    }
+    out
+}
+
+/// Computes non-zero `after - before` deltas for every series in `after`.
+#[must_use]
+pub fn compaction_metric_deltas(
+    before: &BTreeMap<String, f64>,
+    after: &BTreeMap<String, f64>,
+) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    for (series, &after_val) in after {
+        let before_val = before.get(series).copied().unwrap_or(0.0);
+        let delta = after_val - before_val;
+        if delta.abs() > 0.0 {
+            out.insert(series.clone(), delta);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -478,6 +535,58 @@ mod tests {
                 "timed_out_rows={timed_out_rows} observed={observed:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_and_diff_cayenne_compaction_metrics() {
+        let before = parse_compaction_metrics(
+            "\
+# HELP cayenne_compaction_outcome_total Compaction outcomes
+cayenne_compaction_outcome_total{kind=\"subset_current\",outcome=\"committed\",table=\"otel_logs\"} 1
+cayenne_compaction_duration_ms_bucket{kind=\"subset_current\",le=\"100\"} 1
+cayenne_compaction_duration_ms_count{kind=\"subset_current\",table=\"otel_logs\"} 1
+cayenne_compaction_duration_ms_sum{kind=\"subset_current\",table=\"otel_logs\"} 42.5
+cayenne_read_bytes{tier=\"hot\"} 999
+",
+        );
+        let after = parse_compaction_metrics(
+            "\
+cayenne_compaction_outcome_total{kind=\"subset_current\",outcome=\"committed\",table=\"otel_logs\"} 4
+cayenne_compaction_outcome_total{kind=\"full\",outcome=\"failed\",table=\"otel_logs\"} 2
+cayenne_compaction_duration_ms_bucket{kind=\"subset_current\",le=\"100\"} 4
+cayenne_compaction_duration_ms_count{kind=\"subset_current\",table=\"otel_logs\"} 4
+cayenne_compaction_duration_ms_sum{kind=\"subset_current\",table=\"otel_logs\"} 210.0
+cayenne_compaction_merged_bytes_sum{kind=\"subset_current\",table=\"otel_logs\"} 524288000
+cayenne_compaction_duration_ms_summary{kind=\"subset_current\",quantile=\"0.99\"} 55.0
+cayenne_read_bytes{tier=\"hot\"} 5000
+",
+        );
+        let deltas = compaction_metric_deltas(&before, &after);
+        assert_eq!(
+            deltas.get(
+                "cayenne_compaction_outcome_total{kind=\"subset_current\",outcome=\"committed\",table=\"otel_logs\"}"
+            ),
+            Some(&3.0)
+        );
+        assert_eq!(
+            deltas.get(
+                "cayenne_compaction_outcome_total{kind=\"full\",outcome=\"failed\",table=\"otel_logs\"}"
+            ),
+            Some(&2.0)
+        );
+        assert_eq!(
+            deltas.get(
+                "cayenne_compaction_duration_ms_sum{kind=\"subset_current\",table=\"otel_logs\"}"
+            ),
+            Some(&167.5)
+        );
+        assert_eq!(
+            deltas.get(
+                "cayenne_compaction_merged_bytes_sum{kind=\"subset_current\",table=\"otel_logs\"}"
+            ),
+            Some(&524_288_000.0)
+        );
+        assert_eq!(deltas.len(), 5);
     }
 
     #[test]
