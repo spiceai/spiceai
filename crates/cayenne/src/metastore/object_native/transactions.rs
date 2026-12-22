@@ -952,6 +952,25 @@ impl ObjectNativeCatalog {
             .map_err(invalid)?;
         Ok(Some(stored == Some(generation)))
     }
+    /// Test-only: take the log that holds `table_id` over again in place, at
+    /// the generation after the stored head's, and open its data writes, as
+    /// a unit's lease loop does once it holds the lease again
+    /// ([`Domain::take_over_at`], then the unit opening its writes).
+    /// # Errors
+    /// Returns an error when the head cannot be read or the takeover fails.
+    #[cfg(test)]
+    pub(crate) async fn take_over_again_for_test(&self, table_id: &str) -> CatalogResult<u64> {
+        let domain = self.for_table(table_id);
+        let prefix = self.log_of(&domain.folder);
+        let stored = object_store_occ::headlog::head_generation(self.store.as_ref(), &prefix)
+            .await
+            .map_err(invalid)?
+            .unwrap_or(0);
+        let generation = stored + 1;
+        domain.take_over_at(generation).await?;
+        domain.data_writes.set(true);
+        Ok(generation)
+    }
     /// The lease generation this process writes the log that holds
     /// `table_id` at, while it writes it and the log accepts changes; `None`
     /// otherwise. A takeover, by this process or another, moves it.

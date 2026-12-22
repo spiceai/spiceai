@@ -465,14 +465,7 @@ pub(crate) struct StagedCommitQueue {
     waiting: parking_lot::Mutex<Vec<QueuedBatch>>,
     retirement: SliceRetirement,
     store_time: StoreTime,
-    /// For tests: run once, after a round's record commits and before its
-    /// files are published.
-    #[cfg(test)]
-    committed_hook: parking_lot::Mutex<Option<CommittedHook>>,
 }
-
-#[cfg(test)]
-type CommittedHook = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
 
 impl Default for StagedCommitQueue {
     fn default() -> Self {
@@ -480,8 +473,6 @@ impl Default for StagedCommitQueue {
             waiting: parking_lot::Mutex::default(),
             retirement: SliceRetirement::new(SLICE_RETIREMENT_DELAY),
             store_time: StoreTime::default(),
-            #[cfg(test)]
-            committed_hook: parking_lot::Mutex::default(),
         }
     }
 }
@@ -638,13 +629,6 @@ impl SliceRetirement {
 }
 
 impl StagedCommitQueue {
-    /// For tests: run `hook` once, after the next round's record commits and
-    /// before its files are published.
-    #[cfg(test)]
-    pub(crate) fn on_round_committed(&self, hook: CommittedHook) {
-        *self.committed_hook.lock() = Some(hook);
-    }
-
     /// For tests: retire a slice after `delay` without a commit, instead of
     /// [`SLICE_RETIREMENT_DELAY`].
     #[cfg(test)]
@@ -1102,16 +1086,15 @@ impl CayenneTableProvider {
     ) -> Result<StagedBatch> {
         self.ensure_stages_files()?;
         let write_key = Self::new_staging_snapshot_id();
-        // Any snapshot's directory is the table's own (the table is flat): the
-        // current one is where its appends write.
-        // The batch commits into the snapshot current at its commit, so its
-        // write follows rewrites rather than holding compaction off.
-        let (_, write) = self
-            .begin_append_into_current_snapshot(
-                &write_key,
-                super::uncommitted_files::FinalKeyTarget::FollowsRewrites,
-            )
-            .await;
+        // Any snapshot's directory is the table's own (the table is flat), and
+        // the batch commits into the snapshot current at its commit, so its
+        // write follows rewrites rather than holding compaction off, and begins
+        // without waiting on the listing fence.
+        let target = self.staged_batch_write_target();
+        // A test acts here, between the snapshot read and the begin.
+        #[cfg(test)]
+        self.run_test_append_target_chosen_hook().await;
+        let write = target.map(|target| self.begin_staged_batch_write(&write_key, target));
         let Some(write) = write else {
             return StagedAppendUnsupportedSnafu {
                 table: self.table_name(),
@@ -1639,6 +1622,16 @@ impl CayenneTableProvider {
     /// files committed ([`Self::final_key_write_landed`]); one that did is
     /// published as committed, so the table's rows never miss a commit its
     /// catalog holds.
+    ///
+    /// The write lock and the visibility lock exclude every other change to
+    /// the table's snapshot or files for the whole round. The listing fence
+    /// is taken only to make the committed rows visible, so scans do not wait
+    /// for the commit's storage requests. A scan that lists the snapshot reads
+    /// the catalog's manifest, which holds the round's files once its commit
+    /// is accepted, before that publish: those rows are committed, and the
+    /// round withdraws the sorted-order claim and the maintained aggregates'
+    /// currency before it records anything, so no such scan reads them as part
+    /// of a sorted run or answers from an aggregate that lacks them.
     async fn record_staged_round(&self, accepted: Vec<(Reply, AcceptedBatch)>) -> RecordedRound {
         let mut recorded = RecordedRound::default();
         if accepted.is_empty() {
@@ -1669,15 +1662,23 @@ impl CayenneTableProvider {
                 }
             }
         };
-        // Read under the write lock, so the snapshot named here stays current
-        // until this record is published: only a keyless table stages, and its
-        // overwrites, reloads and compactions all replace the snapshot under
-        // that lock. The batches' files are in this snapshot's directory as in
-        // every other's: the table is flat.
-        let current = self.get_current_snapshot_id();
+        // Between the gate's check (the reservation above) and the first
+        // change buffered below.
+        #[cfg(test)]
         if with_rows > 0 {
-            self.unmark_current_snapshot_sorted().await;
+            self.run_test_staged_round_checked_hook().await;
         }
+        // Before the first change is recorded: once recorded, any commit of
+        // the log may carry it, and a scan may then list its files.
+        if with_rows > 0 {
+            self.withdraw_file_set_claims_before_files_added();
+        }
+        // Read under the write lock, so the snapshot named here stays current
+        // until this record is published: an overwrite, a reload, and every
+        // compaction of a keyless table replace it only under the write lock.
+        // The batches' files are in this snapshot's directory as in every
+        // other's: the table is flat.
+        let current = self.get_current_snapshot_id();
         let mut buffered: Vec<(
             Reply,
             AcceptedBatch,
@@ -1768,12 +1769,23 @@ impl CayenneTableProvider {
             .await;
         record_cayenne_write_phase(self.table_name(), "staged_round_commit", commit_started);
         recorded.answer_started = Some(Instant::now());
-        let mut published = Vec::new();
+        // Each batch's outcome, read back from the catalog when the commit
+        // failed, before the fence: scans need not wait for those reads.
+        let mut outcomes = Vec::with_capacity(buffered.len());
         for (reply, batch, reserved_delta) in buffered {
             let landed = match &flushed {
                 Ok(()) => Ok(()),
                 Err(error) => self.staged_batch_landed(&current, &batch, error).await,
             };
+            outcomes.push((reply, batch, reserved_delta, landed));
+        }
+        // A test scans here, after the commit and before the publish.
+        #[cfg(test)]
+        self.run_test_staged_round_committed_hook().await;
+        // From here the committed batches become visible, as one step for scans.
+        let _fence = self.lock_listing_fence_write_owned().await;
+        let mut published = Vec::new();
+        for (reply, batch, reserved_delta, landed) in outcomes {
             match landed {
                 Ok(()) => {
                     self.uncommitted_files()
@@ -1808,18 +1820,8 @@ impl CayenneTableProvider {
                 .iter()
                 .map(|(_, batch, _)| batch.id.slice.as_str()),
         );
-        #[cfg(test)]
-        {
-            let hook = self.staged_commits.committed_hook.lock().take();
-            if let Some(hook) = hook {
-                hook().await;
-            }
-        }
         let published_files = published.iter().any(|(_, batch, _)| batch.rows > 0);
         if published_files {
-            // Not held while the record commits: staging and scans take the
-            // fence too, and scans read only what the catalog has committed.
-            let _fence = self.lock_listing_fence_write_owned().await;
             self.publish_current_snapshot_files_changed_under_held_fence();
             self.mark_maintained_aggregates_stale();
         }
@@ -1977,6 +1979,10 @@ impl CayenneTableProvider {
                     ),
                     (activity_key.as_str(), written.as_slice()),
                 ],
+                // The files' checks were made by this table: a takeover since
+                // it opened, which its gate refuses, may have let another
+                // instance's orphan sweep remove them.
+                Some(&self.table_writes),
             )
             .await
             .map_err(|source| Error::Catalog { source })?;
