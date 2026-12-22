@@ -32707,6 +32707,7 @@ impl CayenneTableProvider {
             picked_bytes = candidate.total_bytes,
             unpicked_files = unpicked.len(),
             duration_ms = pass_start.elapsed().as_millis(),
+            commit = "new_snapshot",
             "Completed subset current-snapshot small-file rewrite"
         );
         Ok(true)
@@ -33063,6 +33064,7 @@ impl CayenneTableProvider {
             picked_bytes = candidate.total_bytes,
             unpicked_files = files.len().saturating_sub(candidate.paths.len()),
             duration_ms = pass_start.elapsed().as_millis(),
+            commit = "in_place",
             "Completed subset current-snapshot small-file rewrite"
         );
         Ok(true)

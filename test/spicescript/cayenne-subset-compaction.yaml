@@ -197,6 +197,16 @@ steps:
       labels: { table: churn_ev, kind: subset_current, outcome: committed }
       above: 3
       timeout: 60s
+  # Those passes committed in place in the object-native location, and as a new
+  # snapshot in the local one.
+  - assert-log:
+      count: { 'small-file rewrite table="?churn_ev"? .*commit="?in_place': '>=4' }
+      lacks: ['small-file rewrite table="?churn_ev"? .*commit="?new_snapshot']
+    except: local
+  - assert-log:
+      count: { 'small-file rewrite table="?churn_ev"? .*commit="?new_snapshot': '>=4' }
+      lacks: ['commit="?in_place']
+    only: local
 
   # The sorted table merges its small files with the subset pass, never the full rewrite.
   - wait-metric:
