@@ -481,23 +481,47 @@ impl DatasetState {
             let Some(table) = self.tables.get(&added.table_id) else {
                 continue;
             };
+            let live = table.live_snapshots();
             for dv in &added.files {
                 let Some(source) = dv.source.as_deref() else {
                     continue;
                 };
-                // A later action of the record removed it.
-                if !table.delete_files.values().any(|kept| kept.path == dv.path) {
+                // A later action of the record removed it. Vectors are kept by
+                // their id, so the lookup by id decides it unless the record
+                // stored this one under another key.
+                let kept = table
+                    .delete_files
+                    .get(&dv.id)
+                    .is_some_and(|kept| kept.path == dv.path)
+                    || table.delete_files.values().any(|kept| kept.path == dv.path);
+                if !kept {
                     continue;
                 }
-                let names = live_names.entry(added.table_id.as_str()).or_insert_with(|| {
-                    let live = table.live_snapshots();
-                    table
-                        .files
-                        .keys()
-                        .filter(|(snapshot, _)| live.contains(snapshot.as_ref()))
-                        .map(|(_, path)| file_name(path))
-                        .collect()
-                });
+                // A source is usually a live snapshot's file under a suffix of its
+                // path; only one that is not costs a pass over the table's files,
+                // which then compares file names alone.
+                let mut suffixes = std::iter::once(source)
+                    .chain(source.match_indices('/').map(|(at, _)| &source[at + 1..]));
+                if suffixes.any(|suffix| {
+                    let path: Arc<str> = Arc::from(suffix);
+                    live.iter().any(|snapshot| {
+                        table
+                            .files
+                            .contains_key(&(Arc::from(*snapshot), Arc::clone(&path)))
+                    })
+                }) {
+                    continue;
+                }
+                let names = live_names
+                    .entry(added.table_id.as_str())
+                    .or_insert_with(|| {
+                        table
+                            .files
+                            .keys()
+                            .filter(|(snapshot, _)| live.contains(snapshot.as_ref()))
+                            .map(|(_, path)| file_name(path))
+                            .collect()
+                    });
                 if !names.contains(file_name(source)) {
                     return LostSnafu {
                         action: action.name(),
@@ -1062,7 +1086,9 @@ impl DatasetState {
             upsert: false,
         })))
         .map_err(|error| match error {
-            ApplyError::Guard { table_id, guard, .. } => ApplyError::Guard {
+            ApplyError::Guard {
+                table_id, guard, ..
+            } => ApplyError::Guard {
                 action: name,
                 table_id,
                 guard,
@@ -3533,7 +3559,13 @@ mod tests {
         }
         let inline = written(&state, inline);
         assert!(
-            matches!(&inline, Err(ApplyError::Lost { action: "AddInlineDeleteFiles", .. })),
+            matches!(
+                &inline,
+                Err(ApplyError::Lost {
+                    action: "AddInlineDeleteFiles",
+                    ..
+                })
+            ),
             "{inline:?}"
         );
         written(&state, position_dv("d4", "m")).expect("the output is live");
