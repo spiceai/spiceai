@@ -1,0 +1,51 @@
+name: localpod-copy-refresh-sql
+duration: 45s
+description: A localpod copy keeps the filter in its refresh_sql after its parent refreshes
+sources:
+  src: { kind: postgres }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: localpod-copy-refresh-sql
+  runtime:
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: postgres:public.events
+      name: events
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h }
+    - from: localpod:events
+      name: events_copy
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_sql: 'SELECT * FROM events_copy WHERE id <= 10' }
+defaults:
+  compare-variants: false
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE events (id int NOT NULL, v text NOT NULL);
+        INSERT INTO events SELECT i, 'a' FROM generate_series(1, 100) i;
+  - start: {}
+  - query: SELECT count(*) AS n FROM events_copy
+    expect: { rows: [['10']] }
+    eventually: 15s
+  - source-exec: { src: "INSERT INTO events VALUES (101, 'a')" }
+  - refresh: events
+  - query: SELECT count(*) AS n FROM events
+    expect: { rows: [['101']] }
+  - query: SELECT count(*) AS n FROM events_copy
+    expect: { rows: [['10']] }
+    eventually: 15s
+
+  - source-exec: { src: "INSERT INTO events VALUES (0, 'new')" }
+  - refresh: events
+  - &check_parent
+    query: SELECT count(*) AS n FROM events
+    expect: { rows: [['102']] }
+  - &check_copy
+    query: SELECT id, v FROM events_copy
+    expect: { oracle: src }
+    oracle-sql: SELECT id, v FROM events WHERE id <= 10
+
+  - restart: {}
+  - *check_parent
+  - *check_copy

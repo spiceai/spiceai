@@ -2894,7 +2894,7 @@ impl RefreshTask {
     /// Static helper method to create a `DataFusion` context for refresh operations.
     /// This is separated from `refresh_df_context` to allow it to be called from async closures
     /// without requiring `self`, avoiding the need to create the context twice.
-    async fn create_refresh_df_context(
+    pub(super) async fn create_refresh_df_context(
         federated_provider: Arc<dyn TableProvider>,
         dataset_name: &TableReference,
         accelerator: &Arc<dyn TableProvider>,

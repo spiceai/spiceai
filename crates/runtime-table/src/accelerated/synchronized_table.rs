@@ -21,13 +21,14 @@ use std::sync::{
 
 use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
-use tokio::sync::OwnedRwLockWriteGuard;
+use tokio::runtime::Handle;
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
 use crate::accelerated::AcceleratedTable;
 use crate::accelerated::caching::{
     CacheRefreshHelper, InFlightRevalidations, SynchronizedCacheTarget, SynchronizedChildren,
 };
-use crate::accelerated::refresh::Refresher;
+use crate::accelerated::refresh::{Refresh, RefreshSQL, Refresher};
 
 #[cfg(test)]
 mod tests;
@@ -37,6 +38,7 @@ pub struct SynchronizedTable {
     parent_dataset_name: TableReference,
     child_dataset_name: TableReference,
     child_accelerator: Arc<dyn TableProvider>,
+    child_refresh: Option<(Arc<RwLock<Refresh>>, Handle)>,
     child_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
     refresher: Arc<Refresher>,
     /// Reference to parent's synchronized children list (for caching mode registration)
@@ -85,6 +87,7 @@ impl SynchronizedTable {
             parent_dataset_name: accelerated_table.dataset_name.clone(),
             child_dataset_name,
             child_accelerator,
+            child_refresh: None,
             child_type_rewrites: &[],
             refresher: accelerated_table.refresher(),
             parent_synchronized_children: accelerated_table.synchronized_children(),
@@ -93,6 +96,21 @@ impl SynchronizedTable {
             parent_write_mutex: Arc::clone(&accelerated_table.accelerator_write_mutex),
             parent_change_sink: accelerated_table.change_sink().cloned(),
         }
+    }
+
+    pub(super) fn with_child_refresh(
+        mut self,
+        refresh: Arc<RwLock<Refresh>>,
+        io_runtime: Handle,
+    ) -> Self {
+        self.child_refresh = Some((refresh, io_runtime));
+        self
+    }
+
+    pub(super) async fn child_refresh_sql(&self) -> Option<(RefreshSQL, Handle)> {
+        let (refresh, io_runtime) = self.child_refresh.as_ref()?;
+        let sql = refresh.read().await.sql.clone()?;
+        Some((sql, io_runtime.clone()))
     }
 
     /// The type rewrites of the copy's engine, which can differ from its parent's.
