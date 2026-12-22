@@ -1168,15 +1168,28 @@ mod passive {
         assert_eq!(either.rows_evaluated, cached.rows_evaluated);
         assert_eq!(either.resident_entries, 6);
 
-        // Nor does an `OR` with a branch no row matches, or one nested in an `AND`.
-        for sql in [
-            "SELECT id FROM t WHERE (body LIKE '%time-out%' OR body LIKE '%timeout%') AND ts > 3000 ORDER BY id",
-            "SELECT id FROM t WHERE body LIKE '%timeout%' \
-             AND (body LIKE '%time-out%' OR body LIKE '%timeout%') ORDER BY id",
-        ] {
-            fixture.check(sql).await?;
+        // Nor does an `OR` beside another conjunct, which prunes one file here, or
+        // one with a branch no row matches.
+        for _ in 0..2 {
+            fixture.cayenne(&like("%absent%")).await?;
         }
-        assert_eq!(fixture.counters().rows_evaluated, cached.rows_evaluated);
+        for (sql, files) in [
+            (
+                "SELECT id FROM t WHERE (body LIKE '%time-out%' OR body LIKE '%timeout%') AND ts > 3000 ORDER BY id",
+                2,
+            ),
+            (
+                "SELECT id FROM t WHERE body LIKE '%absent%' OR body LIKE '%timeout%' ORDER BY id",
+                3,
+            ),
+        ] {
+            let before = fixture.counters();
+            fixture.check(sql).await?;
+            let after = fixture.counters();
+            assert_eq!(after.files_decided - before.files_decided, files, "{sql}");
+            assert_eq!(after.hits - before.hits, 2 * files, "{sql}");
+            assert_eq!(after.rows_evaluated, before.rows_evaluated, "{sql}");
+        }
         Ok(())
     }
 
@@ -1229,7 +1242,9 @@ mod passive {
         assert_eq!(filled.rows_evaluated - partial.rows_evaluated, 6_000);
         assert_eq!(filled.rows_reused - partial.rows_reused, 6_000);
         fixture.check(both).await?;
-        assert_eq!(fixture.counters().rows_evaluated, filled.rows_evaluated);
+        let complete = fixture.counters();
+        assert_eq!(complete.rows_evaluated, filled.rows_evaluated);
+        assert_eq!(complete.files_decided - filled.files_decided, 3);
         Ok(())
     }
 
