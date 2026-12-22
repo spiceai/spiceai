@@ -8,7 +8,7 @@ description: >
   such as DeepSeek, ignores it and sends the whole reply. An endpoint that is
   not OpenAI's own gets `max_tokens`, streamed or not. A model that refuses
   `max_tokens` gets `max_completion_tokens`, and is asked with `max_tokens`
-  only once, at load. A reasoning model always gets `max_completion_tokens`,
+  only once. A reasoning model always gets `max_completion_tokens`,
   and a `spiceai:` model gets the limit as the client sent it, because Spice
   reads both. A mock server stands in for each endpoint and records what it is
   sent.
@@ -27,6 +27,12 @@ spicepod:
     - from: openai:gpt-6-luna
       name: refuses
       params: { endpoint: '${sources.api.url}/refuses/v1', openai_api_key: test }
+    - from: openai:gpt-6-luna
+      name: turns
+      params: { endpoint: '${sources.api.url}/turns/v1', openai_api_key: test }
+    - from: openai:gpt-6-luna
+      name: turns_streamed
+      params: { endpoint: '${sources.api.url}/turns-streamed/v1', openai_api_key: test }
     - from: openai:gpt-5-mini
       name: reasoning
       params: { endpoint: '${sources.api.url}/reasoning/v1', openai_api_key: test }
@@ -61,6 +67,14 @@ steps:
           headers: { content-type: application/json }
           body: '{"error":{"message":"Unsupported parameter: ''max_tokens'' is not supported with this model. Use ''max_completion_tokens'' instead.","type":"invalid_request_error","param":"max_tokens","code":"unsupported_parameter"}}'
         - |
+          path: /turns/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"cut"},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":5,"total_tokens":6}}'
+        - |
+          path: /turns-streamed/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"cut"},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":5,"total_tokens":6}}'
+        - |
           path: /reasoning/v1/chat/completions
           headers: { content-type: application/json }
           body: '{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"cut"},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":5,"total_tokens":6}}'
@@ -77,7 +91,7 @@ steps:
     expect:
       status: 200
       json:
-        - { pointer: /data/*/status, equals: Ready, count: 5 }
+        - { pointer: /data/*/status, equals: Ready, count: 7 }
 
   # The Messages API: the limit of 5 arrives as `max_tokens`, and only there.
   - http:
@@ -185,6 +199,72 @@ steps:
     expect: { rows: [['[300]'], ['[]'], ['[]']] }
   - source-query: { api: json /refuses/v1/chat/completions /max_completion_tokens }
     expect: { rows: [['[]'], ['[300]'], ['[5]']] }
+
+  # An endpoint that took `max_tokens` at load and refuses it later, as a gateway does once its
+  # model name points to a newer model: the client's request is sent once more with
+  # `max_completion_tokens` and answered, and the next one is sent that way at once.
+  - source-exec:
+      api:
+        - |
+          path: /turns/v1/chat/completions
+          times: 1
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Unsupported parameter: ''max_tokens'' is not supported with this model. Use ''max_completion_tokens'' instead.","type":"invalid_request_error","param":"max_tokens","code":"unsupported_parameter"}}'
+        - |+
+          path: /turns-streamed/v1/chat/completions
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"cut"},"finish_reason":"length"}]}
+
+            data: [DONE]
+
+        - |
+          path: /turns-streamed/v1/chat/completions
+          times: 1
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Unsupported parameter: ''max_tokens'' is not supported with this model. Use ''max_completion_tokens'' instead.","type":"invalid_request_error","param":"max_tokens","code":"unsupported_parameter"}}'
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json }
+      body: '{"model": "turns", "max_tokens": 5, "messages": [{"role": "user", "content": "Write a story."}]}'
+    expect:
+      status: 200
+      body-matches: ['"stop_reason":"max_tokens"']
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json }
+      body: '{"model": "turns", "max_tokens": 6, "messages": [{"role": "user", "content": "Write a story."}]}'
+    expect:
+      status: 200
+      body-matches: ['"stop_reason":"max_tokens"']
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json }
+      body: '{"model": "turns_streamed", "max_tokens": 5, "stream": true, "messages": [{"role": "user", "content": "Write a story."}]}'
+    expect:
+      status: 200
+      body-matches: ['"stop_reason":"max_tokens"']
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json }
+      body: '{"model": "turns_streamed", "max_tokens": 6, "stream": true, "messages": [{"role": "user", "content": "Write a story."}]}'
+    expect:
+      status: 200
+      body-matches: ['"stop_reason":"max_tokens"']
+  - source-query: { api: json /turns/v1/chat/completions /max_tokens }
+    expect: { rows: [['[300]'], ['[5]'], ['[]'], ['[]']] }
+  - source-query: { api: json /turns/v1/chat/completions /max_completion_tokens }
+    expect: { rows: [['[]'], ['[]'], ['[5]'], ['[6]']] }
+  - source-query: { api: json /turns-streamed/v1/chat/completions /max_tokens }
+    expect: { rows: [['[300]'], ['[5]'], ['[]'], ['[]']] }
+  - source-query: { api: json /turns-streamed/v1/chat/completions /max_completion_tokens }
+    expect: { rows: [['[]'], ['[]'], ['[5]'], ['[6]']] }
 
   # A reasoning model.
   - http:
