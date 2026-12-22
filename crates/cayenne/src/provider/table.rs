@@ -6963,6 +6963,8 @@ struct SubsetInPlace<'a> {
     picked_names: &'a HashSet<&'a str>,
     applied_lengths: &'a HashMap<&'a str, u64>,
     rows_deleted_by_filters: u64,
+    /// The trigger counter, sampled before the pass listed `files`.
+    credits_seen: usize,
 }
 
 /// The `write_lock` and `visibility_lock` guards a position-delete full rewrite
@@ -31049,6 +31051,7 @@ impl CayenneTableProvider {
                     &files,
                     &snapshot_id,
                     generation_before,
+                    credits_seen,
                 )
                 .await
             {
@@ -31809,6 +31812,7 @@ impl CayenneTableProvider {
         files: &[(String, u64)],
         source_snapshot_id: &str,
         generation_before: u64,
+        credits_seen: usize,
     ) -> Result<bool> {
         let pass_start = Instant::now();
         #[cfg(test)]
@@ -32234,6 +32238,7 @@ impl CayenneTableProvider {
                     picked_names: &picked_names,
                     applied_lengths: &applied_lengths,
                     rows_deleted_by_filters,
+                    credits_seen,
                 })
                 .await;
         }
@@ -32736,6 +32741,7 @@ impl CayenneTableProvider {
             picked_names,
             applied_lengths,
             rows_deleted_by_filters,
+            credits_seen,
         } = pass;
         let table = self.table_metadata.table_name.as_str();
         let picked: Vec<String> = candidate
@@ -32872,26 +32878,9 @@ impl CayenneTableProvider {
                 .await;
             return Ok(false);
         }
-        let listed_now = match self
-            .list_snapshot_files_with_sizes(source_snapshot_id)
-            .await
-        {
-            Ok(listed) => listed,
-            Err(error) => {
-                drop((visibility, write));
-                self.cleanup_failed_compaction_snapshot(new_snapshot_id)
-                    .await;
-                return Err(error);
-            }
-        };
-        let present: HashSet<&str> = listed_now.iter().map(|(path, _)| path.as_str()).collect();
-        if picked.iter().any(|name| !present.contains(name.as_str())) {
-            lost("a file it merged was removed during the encode");
-            drop((visibility, write));
-            self.cleanup_failed_compaction_snapshot(new_snapshot_id)
-                .await;
-            return Ok(false);
-        }
+        // An input another change removed during the encode is not listed here:
+        // the record's guard refuses it ([`CatalogError::ChangeOvertaken`]), so
+        // writers are not held for a listing of the whole snapshot.
         // The catalog's delete rows of the picked files, which the record retires:
         // each must be a vector the scan applied.
         let rows = match self
@@ -33043,18 +33032,25 @@ impl CayenneTableProvider {
             self.retire_position_deletes(picked_names, None);
             self.reclaim_yield_inputs
                 .record_rows_removed_before_reclaim(rows_deleted_by_filters);
-            // The compaction-eligible files the pass left, and those appended during
-            // its encode, stay on the trigger counter, so a remaining backlog still
-            // triggers a pass; the files it wrote owe none.
+            // The compaction-eligible files the pass left, and the credits of those
+            // appended during its encode, stay on the trigger counter, so a
+            // remaining backlog still triggers a pass; the files it wrote owe none.
+            // Writers are held, so the counter holds every credit added since the
+            // pass sampled it. A file another change removed during the encode
+            // stays counted, which costs a listing, never a missed pass.
             let tiers = self.context.compaction_picker_config().tiers;
             let eligible = |size: u64| super::compaction::Tier::classify(size, &tiers).is_some();
             let picked_set: HashSet<&str> = picked.iter().map(String::as_str).collect();
-            let unmerged = listed_now
+            let left = files
                 .iter()
                 .filter(|(path, size)| !picked_set.contains(path.as_str()) && eligible(*size))
                 .count();
+            let appended = self
+                .new_files_since_last_compaction
+                .load(Ordering::Acquire)
+                .saturating_sub(credits_seen);
             self.new_files_since_last_compaction
-                .store(unmerged, Ordering::Release);
+                .store(left.saturating_add(appended), Ordering::Release);
             let outputs_eligible = written.iter().filter(|(_, size)| eligible(*size)).count();
             self.small_files_owing_no_pass
                 .store(outputs_eligible, Ordering::Release);
@@ -36785,6 +36781,7 @@ impl CayenneTableProvider {
                     &files,
                     &snapshot_id,
                     generation_before,
+                    credits_seen,
                 )
                 .await
             {
@@ -69970,6 +69967,9 @@ mod tests {
 
         let snapshot_id = provider.get_current_snapshot_id();
         let generation_before = provider.current_dir_generation.load(Ordering::Relaxed);
+        let credits_seen = provider
+            .new_files_since_last_compaction
+            .load(Ordering::Acquire);
         let files = provider
             .list_snapshot_files_with_sizes(&snapshot_id)
             .await
@@ -70011,6 +70011,7 @@ mod tests {
                 &files,
                 &snapshot_id,
                 generation_before,
+                credits_seen,
             ),
         )
         .await
@@ -70100,6 +70101,9 @@ mod tests {
         // fence BEFORE the listing that feeds the rewrite.
         let snapshot_id = provider.get_current_snapshot_id();
         let generation_before = provider.current_dir_generation.load(Ordering::Relaxed);
+        let credits_seen = provider
+            .new_files_since_last_compaction
+            .load(Ordering::Acquire);
         let files = provider
             .list_snapshot_files_with_sizes(&snapshot_id)
             .await
@@ -70136,6 +70140,7 @@ mod tests {
                 &files,
                 &snapshot_id,
                 generation_before,
+                credits_seen,
             )
             .await
             .expect("subset rewrite must abort cleanly, not error");
@@ -70204,6 +70209,9 @@ mod tests {
 
         let snapshot_id = provider.get_current_snapshot_id();
         let generation_before = provider.current_dir_generation.load(Ordering::Relaxed);
+        let credits_seen = provider
+            .new_files_since_last_compaction
+            .load(Ordering::Acquire);
         let files = provider
             .list_snapshot_files_with_sizes(&snapshot_id)
             .await
@@ -70225,6 +70233,7 @@ mod tests {
                 &files,
                 &snapshot_id,
                 generation_before,
+                credits_seen,
             )
             .await
             .expect("subset rewrite succeeds");
@@ -70308,6 +70317,9 @@ mod tests {
 
         let source_snapshot_id = provider.get_current_snapshot_id();
         let generation_before = provider.current_dir_generation.load(Ordering::Relaxed);
+        let credits_seen = provider
+            .new_files_since_last_compaction
+            .load(Ordering::Acquire);
         let files = provider
             .list_snapshot_files_with_sizes(&source_snapshot_id)
             .await
@@ -70366,6 +70378,7 @@ mod tests {
                 &files,
                 &source_snapshot_id,
                 generation_before,
+                credits_seen,
             )
             .await
             .expect("subset rewrite succeeds");

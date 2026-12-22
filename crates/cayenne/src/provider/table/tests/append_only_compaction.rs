@@ -84,12 +84,16 @@ async fn ids_after_reopen(provider: &CayenneTableProvider, name: &str) -> Vec<i6
 struct Listed {
     snapshot_id: String,
     generation: u64,
+    credits: usize,
     files: Vec<(String, u64)>,
 }
 
 async fn list_current(provider: &CayenneTableProvider) -> Listed {
     let snapshot_id = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Relaxed);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
     let files = provider
         .list_snapshot_files_with_sizes(&snapshot_id)
         .await
@@ -97,6 +101,7 @@ async fn list_current(provider: &CayenneTableProvider) -> Listed {
     Listed {
         snapshot_id,
         generation,
+        credits,
         files,
     }
 }
@@ -151,6 +156,7 @@ async fn pk_less_subset_rewrite_carries_an_append_that_raced_it() {
                 &listed.files,
                 &listed.snapshot_id,
                 listed.generation,
+                listed.credits,
             )
             .await
             .expect("the subset rewrite runs"),
@@ -195,6 +201,7 @@ async fn rewrite_subset(
             &listed.files,
             &listed.snapshot_id,
             listed.generation,
+            listed.credits,
         )
         .await
         .expect("the subset rewrite runs")
@@ -676,6 +683,7 @@ async fn pk_less_subset_rewrite_reloads_a_delete_of_a_file_it_did_not_pick() {
             &listed.files,
             &listed.snapshot_id,
             listed.generation,
+            listed.credits,
         )
         .await
         .expect_err("the pass fails: the catalog holds a delete memory lacks");
@@ -706,6 +714,7 @@ async fn pk_less_subset_rewrite_reloads_a_delete_of_a_file_it_did_not_pick() {
                 &listed.files,
                 &listed.snapshot_id,
                 listed.generation,
+                listed.credits,
             )
             .await
             .expect("the subset rewrite runs"),
@@ -760,6 +769,7 @@ async fn a_divergence_whose_reload_fails_leaves_the_table_refusing_work() {
             &listed.files,
             &listed.snapshot_id,
             listed.generation,
+            listed.credits,
         )
         .await
         .expect_err("the pass fails: the reload fails");
@@ -824,6 +834,7 @@ async fn pk_less_subset_rewrite_reloads_an_unseen_first_delete() {
             &listed.files,
             &listed.snapshot_id,
             listed.generation,
+            listed.credits,
         )
         .await
         .expect_err("the pass fails: the catalog holds a delete memory lacks");
@@ -847,6 +858,7 @@ async fn pk_less_subset_rewrite_reloads_an_unseen_first_delete() {
                 &listed.files,
                 &listed.snapshot_id,
                 listed.generation,
+                listed.credits,
             )
             .await
             .expect("the subset rewrite runs"),
@@ -907,6 +919,7 @@ async fn pk_less_subset_rewrite_commits_past_a_change_buffered_while_it_queued()
             &listed.files,
             &listed.snapshot_id,
             listed.generation,
+            listed.credits,
         ),
     )
     .await
@@ -943,6 +956,7 @@ async fn pk_less_subset_rewrite_reloads_nothing_while_a_change_awaits_its_commit
                 &listed.files,
                 &listed.snapshot_id,
                 listed.generation,
+                listed.credits,
             )
             .await
             .expect("the subset rewrite runs"),
@@ -1005,6 +1019,7 @@ async fn pk_less_subset_rewrite_reloads_once_a_sealed_change_publishes() {
             &listed.files,
             &listed.snapshot_id,
             listed.generation,
+            listed.credits,
         ),
     )
     .await
@@ -1047,6 +1062,7 @@ async fn pk_less_subset_rewrite_reloads_nothing_while_an_outcome_is_unknown() {
                 &listed.files,
                 &listed.snapshot_id,
                 listed.generation,
+                listed.credits,
             )
             .await
             .expect("the subset rewrite runs"),
@@ -1091,6 +1107,7 @@ async fn pk_less_subset_rewrite_reloads_a_vector_memory_holds_short() {
             &listed.files,
             &listed.snapshot_id,
             listed.generation,
+            listed.credits,
         )
         .await
         .expect_err("the pass fails: the scan held a shorter vector than the catalog records");
@@ -1113,6 +1130,7 @@ async fn pk_less_subset_rewrite_reloads_a_vector_memory_holds_short() {
                 &listed.files,
                 &listed.snapshot_id,
                 listed.generation,
+                listed.credits,
             )
             .await
             .expect("the subset rewrite runs"),
@@ -1165,6 +1183,7 @@ async fn pk_less_table_subset_rewrite_takes_in_the_files_its_position_deletes_na
                 &listed.files,
                 &listed.snapshot_id,
                 listed.generation,
+                listed.credits,
             )
             .await
             .expect("the subset rewrite runs"),
@@ -1269,6 +1288,7 @@ async fn pk_less_table_subset_rewrite_takes_in_the_files_its_position_deletes_na
                 &listed.files,
                 &listed.snapshot_id,
                 listed.generation,
+                listed.credits,
             )
             .await
             .expect("the subset rewrite runs"),
@@ -1331,6 +1351,7 @@ async fn pk_less_table_compacts_its_whole_file_set_by_subset() {
                 &listed.files,
                 &listed.snapshot_id,
                 listed.generation,
+                listed.credits,
             )
             .await
             .expect("the subset rewrite runs"),
@@ -1412,6 +1433,7 @@ async fn pk_less_subset_rewrite_carries_an_inline_flush_that_raced_it() {
                 &listed.files,
                 &listed.snapshot_id,
                 listed.generation,
+                listed.credits,
             )
             .await
             .expect("the subset rewrite runs"),
@@ -1596,6 +1618,7 @@ async fn subset_rewrite_aborts_when_retention_unlinks_a_picked_file(
                 &listed.files,
                 &listed.snapshot_id,
                 listed.generation,
+                listed.credits,
             )
             .await
             .expect("the subset rewrite runs"),
@@ -1957,6 +1980,7 @@ async fn pk_less_subset_rewrite_waits_out_a_pipelined_append() {
                 &listed.files,
                 &listed.snapshot_id,
                 listed.generation,
+                listed.credits,
             )
             .await
             .expect("the subset rewrite runs"),
@@ -2368,6 +2392,7 @@ async fn a_compaction_in_place_retires_its_inputs_index_runs_without_a_scan() {
             &now.files,
             &now.snapshot_id,
             now.generation,
+            now.credits,
         )
         .await
         .expect("the subset rewrite runs");
@@ -2402,7 +2427,8 @@ async fn a_compaction_in_place_retires_its_inputs_index_runs_without_a_scan() {
 /// its id. A file appended during the encode stays where its append put it and
 /// is not named by the commit. No store request is a copy, the current
 /// snapshot names the late file, the unpicked files and the outputs but not the
-/// picked files, and every row is there, now and after a reopen.
+/// picked files, the unpicked files and the late file still owe a pass, and every
+/// row is there, now and after a reopen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_append_during_compaction_stays_in_place() {
     use crate::metadata::ObjectStoreConfig;
@@ -2456,6 +2482,10 @@ async fn a_late_append_during_compaction_stays_in_place() {
         provider.data_in_object_native_location(),
         "precondition: the table is placed"
     );
+    // No background pass: the trigger counter this test reads is the pass's own.
+    provider
+        .post_write_compaction_state
+        .store(super::super::COALESCED_TASK_RUNNING, Ordering::Release);
     for i in 0..4 {
         insert_batch(&provider, id_value_rows(&schema, i * 100, 100)).await;
     }
@@ -2497,6 +2527,7 @@ async fn a_late_append_during_compaction_stays_in_place() {
             &listed.files,
             &listed.snapshot_id,
             listed.generation,
+            listed.credits,
         )
         .await
         .expect("the subset rewrite runs");
@@ -2527,6 +2558,9 @@ async fn a_late_append_during_compaction_stays_in_place() {
         .count();
     let expected: Vec<i64> = (0..400).chain(100_000..100_100).collect();
     let rows = scan_sorted_ids(&provider).await;
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
 
     provider.quiesce().await;
     let reopen_ctx = SessionContext::new();
@@ -2549,6 +2583,7 @@ async fn a_late_append_during_compaction_stays_in_place() {
             picked_named,
             named.len(),
             current == listed.snapshot_id,
+            credits,
             rows,
             reopened_rows,
         ),
@@ -2563,10 +2598,12 @@ async fn a_late_append_during_compaction_stays_in_place() {
             // Two unpicked files, the late file and the pass's one output.
             4,
             true,
+            // The two unpicked files and the late file still owe a pass.
+            3,
             expected.clone(),
             expected,
         ),
-        "committed, the append raced the pass, copies, the late file named in the current snapshot {named:?}, the unpicked files named, the picked files named, files named, the snapshot kept, rows now and after a reopen"
+        "committed, the append raced the pass, copies, the late file named in the current snapshot {named:?}, the unpicked files named, the picked files named, files named, the snapshot kept, the trigger counter, rows now and after a reopen"
     );
 }
 
@@ -2995,6 +3032,7 @@ async fn subset_compaction_excludes_settled_unpicked_files_from_trigger_credit()
                 &listed.files,
                 &listed.snapshot_id,
                 listed.generation,
+                listed.credits,
             )
             .await
             .expect("subset rewrite runs"),
@@ -3098,6 +3136,7 @@ async fn subset_compaction_retains_unpicked_compaction_eligible_files() {
                 &listed.files,
                 &listed.snapshot_id,
                 listed.generation,
+                listed.credits,
             )
             .await
             .expect("subset rewrite runs"),
@@ -3371,6 +3410,7 @@ async fn a_grouped_pass_missing_a_group_is_not_committed() {
             &listed.files,
             &listed.snapshot_id,
             listed.generation,
+            listed.credits,
         )
         .await;
     let message = match refused {
@@ -3711,6 +3751,7 @@ async fn a_compaction_in_place_the_store_refused_deletes_only_its_outputs() {
             &listed.files,
             &listed.snapshot_id,
             listed.generation,
+            listed.credits,
         )
         .await;
     assert_eq!(
@@ -3760,6 +3801,7 @@ async fn a_protected_snapshot_published_during_a_compaction_in_place_aborts_it()
             &listed.files,
             &listed.snapshot_id,
             listed.generation,
+            listed.credits,
         )
         .await;
     assert!(
@@ -3914,6 +3956,7 @@ async fn a_compaction_in_place_overtaken_by_another_writer_leaves_no_half() {
             &listed.files,
             &listed.snapshot_id,
             listed.generation,
+            listed.credits,
         )
         .await;
     assert!(
@@ -3946,6 +3989,7 @@ async fn a_compaction_in_place_overtaken_by_another_writer_leaves_no_half() {
             &listed.files,
             &listed.snapshot_id,
             listed.generation,
+            listed.credits,
         )
         .await;
     assert_eq!(

@@ -508,6 +508,9 @@ async fn a_subset_rewrite_commits_while_an_append_writes_into_its_snapshot() {
     }
     let snapshot_id = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
     let files = provider
         .list_snapshot_files_with_sizes(&snapshot_id)
         .await
@@ -528,6 +531,7 @@ async fn a_subset_rewrite_commits_while_an_append_writes_into_its_snapshot() {
             &files,
             &snapshot_id,
             generation,
+            credits,
         ),
         0..200,
         1_000..1_050,
@@ -620,6 +624,9 @@ async fn a_subset_rewrite_commits_while_a_staged_append_waits_to_publish_into_it
     }
     let snapshot_id = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
     let files = provider
         .list_snapshot_files_with_sizes(&snapshot_id)
         .await
@@ -639,6 +646,7 @@ async fn a_subset_rewrite_commits_while_a_staged_append_waits_to_publish_into_it
             &files,
             &snapshot_id,
             generation,
+            credits,
         ),
         0..200,
         1_000..1_050,
@@ -662,6 +670,9 @@ async fn a_compaction_cannot_replace_the_snapshot_an_append_chose_before_it_begi
     }
     let snapshot_id = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
     let files = provider
         .list_snapshot_files_with_sizes(&snapshot_id)
         .await
@@ -691,6 +702,7 @@ async fn a_compaction_cannot_replace_the_snapshot_an_append_chose_before_it_begi
                         &files,
                         &snapshot_id,
                         generation,
+                        credits,
                     )
                     .await
             });
@@ -742,6 +754,9 @@ async fn a_compaction_yields_to_a_pinned_append_that_chose_its_snapshot_before_i
     }
     let snapshot_id = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
     let files = provider
         .list_snapshot_files_with_sizes(&snapshot_id)
         .await
@@ -768,7 +783,7 @@ async fn a_compaction_yields_to_a_pinned_append_that_chose_its_snapshot_before_i
                 };
                 compactor
                     .rewrite_current_snapshot_small_file_subset(
-                        &candidate, &files, &source, generation,
+                        &candidate, &files, &source, generation, credits,
                     )
                     .await
             });
@@ -1217,6 +1232,9 @@ async fn a_subset_rewrite_of_a_keyless_table_commits_while_a_streamed_append_is_
     }
     let snapshot_id = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
     let files = provider
         .list_snapshot_files_with_sizes(&snapshot_id)
         .await
@@ -1229,7 +1247,13 @@ async fn a_subset_rewrite_of_a_keyless_table_commits_while_a_streamed_append_is_
     };
     let staged = stage_streamed_append(&provider, 1_000..1_050).await;
     let compacted = provider
-        .rewrite_current_snapshot_small_file_subset(&candidate, &files, &snapshot_id, generation)
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &files,
+            &snapshot_id,
+            generation,
+            credits,
+        )
         .await
         .expect("the compaction pass runs");
     assert_the_streamed_append_joins_the_compaction(
@@ -1532,6 +1556,9 @@ async fn a_full_rewrite_keeps_a_commit_accepted_after_it_read_the_snapshot() {
 async fn rewrite_the_first_two_files(provider: &CayenneTableProvider) -> Result<bool> {
     let snapshot_id = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
     let files = provider
         .list_snapshot_files_with_sizes(&snapshot_id)
         .await
@@ -1542,7 +1569,13 @@ async fn rewrite_the_first_two_files(provider: &CayenneTableProvider) -> Result<
         total_bytes: files[..2].iter().map(|(_, size)| *size).sum(),
     };
     provider
-        .rewrite_current_snapshot_small_file_subset(&candidate, &files, &snapshot_id, generation)
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &files,
+            &snapshot_id,
+            generation,
+            credits,
+        )
         .await
 }
 
