@@ -6326,6 +6326,7 @@ mod tests {
             context_window: 0,
             reused_prompt_tokens: Arc::default(),
             prompt_ends_in_steps: Arc::default(),
+            ranks: None,
         }
     }
 
