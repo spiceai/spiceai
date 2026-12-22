@@ -32,10 +32,13 @@ source_path="$1"
 target_path="$2"
 
 # The messages mc prints when the store or the network failed, not the request:
-# an HTTP 5xx status with its reason phrase, MinIO's own "busy" and "starting"
-# errors, a timeout, or a connection the peer dropped or refused. The status
-# code alone is not enough, because object keys can contain digits.
-transient='5(00 Internal Server Error|02 Bad Gateway|03 Service Unavailable|04 Gateway Time-?out)|Please reduce your request rate|Server not initialized|TLS handshake timeout|i/o timeout|connection reset by peer|connection refused|unexpected EOF|context deadline exceeded|net/http: request canceled'
+# an HTTP 5xx status with its reason phrase; the S3 error message the store
+# returns with a 5xx, which is what mc prints when an upload fails
+# (InternalError, ServiceUnavailable and SlowDown, in MinIO's and Amazon S3's
+# wording); MinIO's own "starting" error; a timeout; or a connection the peer
+# dropped or refused. The status code alone is not enough, because object keys
+# can contain digits.
+transient='5(00 Internal Server Error|02 Bad Gateway|03 Service Unavailable|04 Gateway Time-?out)|We encountered an internal error|The service is unavailable|Service is unable to handle request|[Rr]educe your request rate|Server not initialized|TLS handshake timeout|i/o timeout|connection reset by peer|connection refused|unexpected EOF|context deadline exceeded|net/http: request canceled'
 
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT

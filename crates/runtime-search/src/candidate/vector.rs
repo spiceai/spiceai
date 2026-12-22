@@ -16,7 +16,7 @@ limitations under the License.
 
 use datafusion::catalog::TableProvider;
 use datafusion::common::TableReference;
-use datafusion::common::{Column, UnnestOptions};
+use datafusion::common::{Column, NullEquality, UnnestOptions};
 use datafusion::datasource::{DefaultTableSource, ViewTable};
 use datafusion::error::DataFusionError;
 use datafusion::functions::math::isnan;
@@ -391,7 +391,13 @@ static AGG_SCORE_COLUMN_NAME: &str = "_agg_score";
 
 #[async_trait::async_trait]
 impl CandidateGeneration for ChunkedNonIndexVectorGeneration {
-    fn search(&self, query: String) -> Result<Arc<dyn TableProvider>, DataFusionError> {
+    /// Scores every chunk of the table, so it never returns fewer than `limit` candidates; the
+    /// caller's sort applies `limit`.
+    fn search(
+        &self,
+        query: String,
+        _limit: Option<usize>,
+    ) -> Result<Arc<dyn TableProvider>, DataFusionError> {
         match &self.mode {
             VectorScanMode::ChunkedScalar => self.search_chunked_scalar(query),
             VectorScanMode::ListMulti { .. } => self.search_list_multi(query),
@@ -473,13 +479,16 @@ impl ChunkedNonIndexVectorGeneration {
                 LogicalExpr::Column(Column::new(Some("rank"), SEARCH_SCORE_COLUMN_NAME))
                     .sort(false, false),
             ])?
-            .join(
+            .join_detailed(
                 additional_table,
                 JoinType::Left,
                 pks.iter()
                     .map(|pk| (Column::from_name(pk), Column::from_name(pk)))
                     .collect(),
                 None,
+                // A NULL key component is part of the key: a row whose key has one takes its
+                // columns from its own base row, not NULLs.
+                NullEquality::NullEqualsNull,
             )?
             .project(
                 [
@@ -578,13 +587,16 @@ impl ChunkedNonIndexVectorGeneration {
                 LogicalExpr::Column(Column::new(Some("rank"), AGG_SCORE_COLUMN_NAME))
                     .sort(false, false),
             ])?
-            .join(
+            .join_detailed(
                 additional_table,
                 JoinType::Left,
                 pks.iter()
                     .map(|pk| (Column::from_name(pk), Column::from_name(pk)))
                     .collect(),
                 None,
+                // A NULL key component is part of the key: a row whose key has one takes its
+                // columns from its own base row, not NULLs.
+                NullEquality::NullEqualsNull,
             )?
             .project(
                 [
@@ -714,13 +726,16 @@ impl ChunkedNonIndexVectorGeneration {
 
         let plan = aggregated
             .sort(vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])?
-            .join(
+            .join_detailed(
                 additional_table,
                 JoinType::Left,
                 pks.iter()
                     .map(|pk| (Column::from_name(pk), Column::from_name(pk)))
                     .collect(),
                 None,
+                // A NULL key component is part of the key: a row whose key has one takes its
+                // columns from its own base row, not NULLs.
+                NullEquality::NullEqualsNull,
             )?
             .project(
                 [

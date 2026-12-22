@@ -38,9 +38,9 @@ pub struct RefreshWrite {
     /// Orders the copies of a key the write repeats by version, for
     /// a refresh that orders versions by `time_column`.
     pub row_versions: Option<Arc<dyn util::session_state::RowVersions>>,
-    /// Publish the write's rows in one commit when its input ends, or none of
-    /// them: a refresh's, since the next refresh resumes from the rows stored.
-    pub publish_at_end: bool,
+    /// Commit the write's rows together once its input ends, or none of them:
+    /// a refresh's, since the next refresh resumes from the rows stored.
+    pub as_one_write: bool,
 }
 
 impl RefreshWrite {
@@ -49,11 +49,7 @@ impl RefreshWrite {
         &self,
         state: &datafusion::execution::SessionState,
     ) -> datafusion::execution::SessionState {
-        let state = if self.publish_at_end {
-            util::session_state::with_publish_at_end(state)
-        } else {
-            state.clone()
-        };
+        let state = self.shared_state(state);
         let state = match &self.superseded {
             Some(rows) => util::session_state::with_superseded_rows(&state, Arc::clone(rows)),
             None => state,
@@ -62,6 +58,22 @@ impl RefreshWrite {
             Some(versions) => util::session_state::with_row_versions(&state, Arc::clone(versions)),
             None => state,
         }
+    }
+
+    /// `state` carrying what this write asks of every table it runs against,
+    /// synchronized ones included: the row counts and versions are the
+    /// dataset's own table's.
+    pub(crate) fn shared_state(
+        &self,
+        state: &datafusion::execution::SessionState,
+    ) -> datafusion::execution::SessionState {
+        let mut state = state.clone();
+        if self.as_one_write {
+            state
+                .config_mut()
+                .set_extension(Arc::new(datafusion_dml::InsertAsOneWrite));
+        }
+        state
     }
 }
 

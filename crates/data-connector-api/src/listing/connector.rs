@@ -2071,6 +2071,11 @@ pub trait ListingTableConnector: DataConnector {
                 },
             })?;
 
+        let resolved_schema = with_declared_types(
+            resolved_schema,
+            dataset.schema.as_deref(),
+            file_format.as_ref(),
+        );
         let expanded_schema = Arc::new(expand_views_schema(&resolved_schema));
 
         options = add_metadata_columns_if_required(options, url, &expanded_schema, dataset);
@@ -2573,6 +2578,67 @@ fn listing_suffix(
     }
 }
 
+/// `inferred` with each column that the dataset declares in `columns[].type` and that inference
+/// saw no value of given its declared type, for a format whose reader decodes text values into
+/// the file schema's types (JSON and CSV). Their inference reads only a sample of records, so a
+/// field that is empty in every sampled record is inferred as `Null`: the JSON reader then
+/// rejects the first later value and the CSV reader reads it as NULL. A column that inference
+/// typed from its values keeps that type, so a dataset that loads today reads the same types.
+/// Parquet, ORC and Vortex files store their own types.
+fn with_declared_types(
+    inferred: SchemaRef,
+    declared: Option<&Schema>,
+    format: &dyn FileFormat,
+) -> SchemaRef {
+    let decodes_text = format.downcast_ref::<HeaderProjectedCsvFormat>().is_some()
+        || format.downcast_ref::<CsvFormat>().is_some()
+        || format.downcast_ref::<JsonFormat>().is_some()
+        || format.downcast_ref::<SpiceJsonFormat>().is_some();
+    let Some(declared) = declared.filter(|_| decodes_text) else {
+        return inferred;
+    };
+    let fields: Vec<Field> = inferred
+        .fields()
+        .iter()
+        .map(|field| match declared.field_with_name(field.name()) {
+            Ok(declared) if inferred_from_no_values(field.data_type(), declared.data_type()) => {
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(declared.data_type().clone())
+            }
+            _ => field.as_ref().clone(),
+        })
+        .collect();
+    Arc::new(Schema::new_with_metadata(
+        fields,
+        inferred.metadata().clone(),
+    ))
+}
+
+/// Whether inference saw no value of a column it typed `inferred`, and `declared` has its shape:
+/// `inferred` is `Null`, or a list or struct made only of `Null` (an array that is empty in every
+/// sampled record infers a list of `Null`) and `declared` is a list or struct of the same names.
+fn inferred_from_no_values(inferred: &DataType, declared: &DataType) -> bool {
+    match (inferred, declared) {
+        (DataType::Null, _) => true,
+        (
+            DataType::List(inferred)
+            | DataType::LargeList(inferred)
+            | DataType::FixedSizeList(inferred, _),
+            DataType::List(declared)
+            | DataType::LargeList(declared)
+            | DataType::FixedSizeList(declared, _),
+        ) => inferred_from_no_values(inferred.data_type(), declared.data_type()),
+        (DataType::Struct(inferred), DataType::Struct(declared)) => inferred.iter().all(|field| {
+            declared.find(field.name()).is_some_and(|(_, declared)| {
+                inferred_from_no_values(field.data_type(), declared.data_type())
+            })
+        }),
+        _ => false,
+    }
+}
+
 fn default_jsonl_extension(
     file_format_param: Option<&str>,
     inferred_file_extension: Option<&str>,
@@ -2754,8 +2820,7 @@ fn empty_file_format_message(dataset: &DatasetSpec, params: &Parameters) -> Stri
     let dataset_name = dataset.name.to_string();
     let source_clause = params
         .secret_source("file_format")
-        .map(|source| format!(" (it came from {source})"))
-        .unwrap_or_default();
+        .map_or_default(|source| format!(" (it came from {source})"));
     format!(
         "The `file_format` parameter for dataset '{dataset_name}' is empty{source_clause}. Set it to one of: {valid_list}, or remove it to infer the format from the file extension. See: https://spiceai.org/docs/components/data-connectors#object-store-file-formats"
     )
@@ -2772,8 +2837,7 @@ fn unknown_file_format_message(dataset: &DatasetSpec, params: &Parameters, forma
     };
     let suggestion = if suggest {
         closest_file_format(format, &structured_file_formats())
-            .map(|hint| format!(" Did you mean `{hint}`?"))
-            .unwrap_or_default()
+            .map_or_default(|hint| format!(" Did you mean `{hint}`?"))
     } else {
         String::new()
     };
@@ -2797,8 +2861,7 @@ fn unknown_file_format_fallback_warning(
         None => (String::new(), false),
     };
     let suggestion = if suggest {
-        hint.map(|hint| format!(" Did you mean `{hint}`?"))
-            .unwrap_or_default()
+        hint.map_or_default(|hint| format!(" Did you mean `{hint}`?"))
     } else {
         String::new()
     };
@@ -2868,7 +2931,7 @@ async fn get_last_modified(
         }
 
         if let Some(file_ext) = detect_file_extension_from_path(file.location.as_ref()) {
-            found_extensions.insert(file_ext.file_extension.clone());
+            found_extensions.insert(file_ext.file_extension);
         } else if !found_extensions.contains(NO_EXTENSION_SENTINEL) {
             // Hive `_committed_*` / `000000_0` objects share one sentinel so
             // the mismatch-error summary stays bounded on large tables.
@@ -5093,6 +5156,237 @@ mod tests {
             .to_string();
         assert!(message.contains("'amount_cents'"), "{message}");
         assert!(message.contains("Dataset 'test'"), "{message}");
+    }
+
+    /// A column that is empty in every record schema inference samples is read with the type
+    /// the dataset declares for it, so a value after the sample loads instead of being decoded
+    /// as `Null`. A declared column that inference typed from its values keeps that type, and
+    /// an undeclared column keeps its inferred type.
+    #[tokio::test]
+    async fn create_listing_table_reads_a_declared_column_with_its_declared_type() {
+        // The default `schema_infer_max_records`: inference reads only these records.
+        const SAMPLED: usize = datafusion::datasource::file_format::DEFAULT_SCHEMA_INFER_MAX_RECORD;
+        let late = SAMPLED + 1;
+        let json: Vec<String> = (1..=late)
+            .map(|id| {
+                let (domain, tags, meta) = if id == late {
+                    ("\"d0.com\"", "[\"a\"]", "\"x\"")
+                } else {
+                    ("null", "[]", "null")
+                };
+                format!(
+                    "{{\"id\":{id},\"domain\":{domain},\"tags\":{tags},\"empty\":[],\
+                     \"meta\":{{\"a\":{meta}}},\"part\":{{\"a\":1,\"b\":null}},\"loose\":{{\"a\":null,\"c\":null}},\
+                     \"other\":null}}"
+                )
+            })
+            .collect();
+        let csv: Vec<String> = (1..=late)
+            .map(|id| format!("{id},{},", if id == late { "d0.com" } else { "" }))
+            .collect();
+        let headed_csv: Vec<String> = std::iter::once("id,domain,other".to_string())
+            .chain(csv.iter().cloned())
+            .collect();
+        let tags_type = DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)));
+        let meta_type = DataType::Struct(arrow_schema::Fields::from(vec![Field::new(
+            "a",
+            DataType::Utf8,
+            true,
+        )]));
+        // Format parameters, file, lines, the names of the `id`, `domain` and `other`
+        // columns, and whether the file has the nested `tags`, `empty`, `meta`, `part` and
+        // `loose` columns.
+        let cases = [
+            (
+                vec![("file_format", "ndjson")],
+                "list.ndjson",
+                json.clone(),
+                ["id", "domain", "other"],
+                true,
+            ),
+            (
+                vec![("file_format", "json")],
+                "list.json",
+                json,
+                ["id", "domain", "other"],
+                true,
+            ),
+            (
+                vec![("file_format", "csv")],
+                "list.csv",
+                headed_csv,
+                ["id", "domain", "other"],
+                false,
+            ),
+            (
+                vec![("file_format", "csv"), ("csv_has_header", "false")],
+                "list.csv",
+                csv,
+                ["column_1", "column_2", "column_3"],
+                false,
+            ),
+        ];
+        for (params, file_name, lines, [id, domain, other], nested) in cases {
+            let label = format!("{params:?}");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join(file_name);
+            std::fs::write(&path, lines.join("\n") + "\n").expect("write file");
+
+            let table_url = format!("file://{}", path.display());
+            let params = params
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect();
+            let (connector, mut dataset) = setup_connector(table_url.clone(), params);
+            let mut declared = vec![
+                Field::new(id, DataType::Utf8, true),
+                Field::new(domain, DataType::Utf8, true),
+            ];
+            if nested {
+                declared.push(Field::new("tags", tags_type.clone(), true));
+                declared.push(Field::new("empty", DataType::Utf8, true));
+                declared.push(Field::new("meta", meta_type.clone(), true));
+                declared.push(Field::new(
+                    "part",
+                    DataType::Struct(arrow_schema::Fields::from(vec![
+                        Field::new("a", DataType::Utf8, true),
+                        Field::new("b", DataType::Utf8, true),
+                    ])),
+                    true,
+                ));
+                declared.push(Field::new("loose", meta_type.clone(), true));
+            }
+            dataset.schema = Some(Arc::new(Schema::new(declared)));
+            let url = Url::parse(&table_url).expect("url");
+            let (Some(format), extension) = connector
+                .get_file_format_and_extension(&dataset)
+                .await
+                .expect("file format")
+            else {
+                panic!("{label}: expected a file format");
+            };
+            let provider = connector
+                .create_listing_table(
+                    &dataset,
+                    &url,
+                    &extension,
+                    format,
+                    &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                        as Arc<dyn MemoryPool>),
+                )
+                .await
+                .expect("listing table");
+
+            let schema = provider.schema();
+            let type_of = |name: &str| {
+                schema
+                    .field_with_name(name)
+                    .unwrap_or_else(|e| panic!("{label}: {e}"))
+                    .data_type()
+                    .clone()
+            };
+            assert_eq!(
+                type_of(domain),
+                DataType::Utf8,
+                "{label}: a declared column inferred as Null has its declared type"
+            );
+            assert_eq!(
+                type_of(id),
+                DataType::Int64,
+                "{label}: a declared column inferred from its values keeps its inferred type"
+            );
+            assert_eq!(
+                type_of(other),
+                DataType::Null,
+                "{label}: an undeclared column keeps its inferred type"
+            );
+            if nested {
+                assert_eq!(
+                    type_of("tags"),
+                    tags_type,
+                    "{label}: a declared list inferred from empty arrays has its declared type"
+                );
+                assert_eq!(
+                    type_of("empty"),
+                    DataType::List(Arc::new(Field::new_list_field(DataType::Null, true))),
+                    "{label}: an empty array keeps its inferred list type when the declared type is not a list"
+                );
+                assert_eq!(
+                    type_of("meta"),
+                    meta_type,
+                    "{label}: a declared struct inferred from null children has its declared type"
+                );
+                let DataType::Struct(part) = type_of("part") else {
+                    panic!("{label}: `part` is a struct");
+                };
+                assert_eq!(
+                    ["a", "b"]
+                        .map(|name| part.find(name).map(|(_, field)| field.data_type().clone())),
+                    [Some(DataType::Int64), Some(DataType::Null)],
+                    "{label}: a declared struct with a child inferred from its values keeps its inferred type"
+                );
+                let DataType::Struct(loose) = type_of("loose") else {
+                    panic!("{label}: `loose` is a struct");
+                };
+                assert_eq!(
+                    ["a", "c"]
+                        .map(|name| loose.find(name).map(|(_, field)| field.data_type().clone())),
+                    [Some(DataType::Null), Some(DataType::Null)],
+                    "{label}: a struct with a child the declared struct lacks keeps its inferred type"
+                );
+            }
+
+            let ctx = SessionContext::new();
+            ctx.register_table("list", provider)
+                .expect("register listing table");
+            let tag = if nested {
+                ", max(tags[1]), max(meta['a']), count(meta['a'])"
+            } else {
+                ""
+            };
+            let batches = ctx
+                .sql(&format!(
+                    "SELECT count(*), count({domain}), max({domain}){tag} FROM list"
+                ))
+                .await
+                .expect("plan")
+                .collect()
+                .await
+                .unwrap_or_else(|e| panic!("{label}: every row loads: {e}"));
+            let batch = &batches[0];
+            let count = |i: usize| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .expect("count")
+                    .value(0)
+            };
+            let string = |i: usize| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<arrow::array::StringArray>()
+                    .expect("max")
+                    .value(0)
+                    .to_string()
+            };
+            assert_eq!(
+                (
+                    count(0),
+                    count(1),
+                    string(2),
+                    nested.then(|| (string(3), string(4), count(5)))
+                ),
+                (
+                    i64::try_from(late).expect("row count"),
+                    1,
+                    "d0.com".to_string(),
+                    nested.then(|| ("a".to_string(), "x".to_string(), 1))
+                ),
+                "{label}"
+            );
+        }
     }
 
     const EVENTS_JSON_BASELINE: &[&str] = &[

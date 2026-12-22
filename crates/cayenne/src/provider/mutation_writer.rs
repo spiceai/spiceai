@@ -1492,10 +1492,20 @@ impl<'a> AppendMutationWriter<'a> {
         let mut estimated_bytes: Option<u64> = None;
 
         if inline_policy.can_inline() {
-            match self
-                .try_inline_or_restream(prepared_stream, &post_validation)
-                .await?
-            {
+            let attempt = self.try_inline_or_restream(prepared_stream, &post_validation);
+            // Inside a grouped write, an inline write buffers its catalog
+            // change and leaves its publish to the caller, which commits after
+            // releasing the write lock, in one commit with other writes.
+            let outcome = match crate::catalog::grouped_inline() {
+                Some(grouped) => {
+                    let (outcome, after_commit) =
+                        crate::catalog::with_same_record_commits(attempt).await;
+                    grouped.leave(after_commit);
+                    outcome?
+                }
+                None => attempt.await?,
+            };
+            match outcome {
                 InlineMutationOutcome::Inlined {
                     rows,
                     post_validation,
@@ -1545,7 +1555,11 @@ impl<'a> AppendMutationWriter<'a> {
             // append commits.
             let permit = self.table.admit_write()?;
             let staged = self
-                .stage_plain_append(prepared_stream, target_size_bytes, estimated_bytes)
+                .stage_plain_append(
+                    prepared_stream,
+                    target_size_bytes,
+                    self.plain_append_size(estimated_bytes),
+                )
                 .await?;
             // Once staged, the append commits: its staging WAL is rolled forward by
             // recovery. So its publish and accounting run to completion in their own
@@ -1788,6 +1802,27 @@ impl<'a> AppendMutationWriter<'a> {
         rows: u64,
         on_conflict_deletions: super::on_conflict::OnConflictDeletions,
     ) -> Result<()> {
+        // A refused index upload must precede any durable conflict deletion.
+        let files = self.table.uncommitted_files().files(new_snapshot_id);
+        let staged = async {
+            let full_text_run = self
+                .table
+                .stage_full_text_run(new_snapshot_id, new_snapshot_id, &files)
+                .await?;
+            let lookup_runs = self
+                .table
+                .stage_lookup_runs(new_snapshot_id, &files)
+                .await?;
+            Ok((full_text_run, lookup_runs))
+        };
+        let (full_text_run, lookup_runs) = match staged.await {
+            Ok(runs) => runs,
+            Err(error) => {
+                self.table.uncommitted_files().forget(new_snapshot_id);
+                return Err(error);
+            }
+        };
+
         // Acquiring the visibility lock + listing fence serializes this table's
         // commits; under concurrent upserts `publish_lock_wait` is the contention
         // signal (commits queueing). Split it out so it is not hidden inside the
@@ -1835,7 +1870,12 @@ impl<'a> AppendMutationWriter<'a> {
 
         // Durably record the new snapshot's sequence before making it visible.
         self.table
-            .record_written_snapshot_sequence(new_snapshot_id, new_sequence)
+            .record_written_snapshot_sequence(
+                new_snapshot_id,
+                new_sequence,
+                full_text_run.as_ref(),
+                &lookup_runs,
+            )
             .await?;
         record_cayenne_write_phase(self.table.table_name(), "publish_seq", seq_start);
         // Atomically publish the deletion-cache update and the protected snapshot
@@ -1881,6 +1921,17 @@ impl<'a> AppendMutationWriter<'a> {
                 });
             }
 
+            // The column statistics the publish schedules maintenance with,
+            // accumulated on rayon's pool while the inline write encodes and
+            // commits instead of after it, inside the table's serialized write.
+            // Inline tier0 (metastore BLOB) write — the synchronous CDC hot
+            // loop. Always skip NDV here (lazy): these rows contribute their
+            // distinct-count for free when the inline memtable later spills to
+            // a Vortex file at checkpoint (`write_to_snapshot` folds NDV
+            // there). Min/max/null-count stats are maintained regardless.
+            let pending_stats =
+                InlineStats::spawn(&schema, buffer.batches(), self.table.table_name())?;
+
             // Taken before the inline write's publish, which makes its rows
             // visible. The resident-inline-row proxy covers that window today,
             // but it is cleared by a checkpoint that does not drain the delta
@@ -1898,22 +1949,7 @@ impl<'a> AppendMutationWriter<'a> {
                 )
                 .await?
             {
-                // Inline tier0 (metastore BLOB) write — the synchronous CDC hot
-                // loop. Always skip NDV here (lazy): these rows contribute their
-                // distinct-count for free when the inline memtable later spills to
-                // a Vortex file at checkpoint (`write_to_snapshot` folds NDV
-                // there). Min/max/null-count stats are maintained regardless.
-                let stats_acc =
-                    ColumnStatsAccumulator::new_with_ndv(&schema, false).map_err(|e| {
-                        super::Error::Vortex {
-                            operation: "derive the column statistics types from the table schema",
-                            table: self.table.table_name().to_string(),
-                            source: Box::new(e),
-                        }
-                    })?;
-                for batch in buffer.batches() {
-                    stats_acc.update(batch);
-                }
+                let stats_acc = pending_stats.finish(buffer.batches()).await?;
 
                 // Net live-row delta: inlined inserts minus rows superseded by
                 // this inline upsert (across inlined + file-backed deletes).
@@ -2014,6 +2050,30 @@ impl<'a> AppendMutationWriter<'a> {
             stream: re_stream,
             estimated_bytes,
         })
+    }
+
+    /// The size a plain append's data-file write is planned from, given
+    /// `buffered`: what the inline admission buffer held when its cap tripped.
+    ///
+    /// An insert whose caller holds every row states their size
+    /// ([`datafusion_dml::InsertSizeBytes`]), and the write is planned from
+    /// that, as a flush of the inline tier is planned from the rows it holds:
+    /// a backlog of appends written as one group encodes as many files side by
+    /// side as its size fills. A stream of unknown size keeps `buffered`, a
+    /// lower bound, which holds a burst that just passed the cap to few files
+    /// (see `try_inline_or_restream`). The stated size never lowers the plan:
+    /// `buffered` counts an allocation once for each batch that points into
+    /// it, so it can exceed a stated size that counts it once.
+    ///
+    /// `None` (a table that never inlines) stays `None`: such a write fans out
+    /// across the table's write concurrency whatever its size.
+    fn plain_append_size(&self, buffered: Option<u64>) -> Option<u64> {
+        let stated = self
+            .task_context
+            .session_config()
+            .get_extension::<datafusion_dml::InsertSizeBytes>()
+            .map(|size| size.0);
+        buffered.map(|buffered| stated.map_or(buffered, |stated| stated.max(buffered)))
     }
 
     /// Write a batch into a private staging directory, invisible to readers.
@@ -2270,6 +2330,59 @@ impl<'a> AppendMutationWriter<'a> {
         prepared_append.set_ivm_feed_batches(ivm_captured);
 
         Ok((rows, writer_ops, stats_acc, prepared_append))
+    }
+}
+
+/// An inline write's column statistics (min / max / null count, no NDV),
+/// accumulated on rayon's pool while the write encodes and commits.
+struct InlineStats {
+    receiver: tokio::sync::oneshot::Receiver<Option<ColumnStatsAccumulator>>,
+    schema: SchemaRef,
+    table: String,
+}
+
+impl InlineStats {
+    fn new_accumulator(schema: &SchemaRef, table: &str) -> Result<ColumnStatsAccumulator> {
+        ColumnStatsAccumulator::new_with_ndv(schema, false).map_err(|e| super::Error::Vortex {
+            operation: "derive the column statistics types from the table schema",
+            table: table.to_string(),
+            source: Box::new(e),
+        })
+    }
+
+    /// Start accumulating the statistics of `batches` on rayon's pool.
+    fn spawn(schema: &SchemaRef, batches: &[RecordBatch], table: &str) -> Result<Self> {
+        let accumulator = Self::new_accumulator(schema, table)?;
+        let batches = batches.to_vec();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        rayon::spawn(move || {
+            let accumulated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for batch in &batches {
+                    accumulator.update(batch);
+                }
+                accumulator
+            }));
+            let _ = sender.send(accumulated.ok());
+        });
+        Ok(Self {
+            receiver,
+            schema: Arc::clone(schema),
+            table: table.to_string(),
+        })
+    }
+
+    /// The statistics of `batches`, the batches [`Self::spawn`] was given: from
+    /// the pool, or accumulated here when that work was lost (it panicked), so
+    /// the write's statistics are never missing.
+    async fn finish(self, batches: &[RecordBatch]) -> Result<ColumnStatsAccumulator> {
+        if let Ok(Some(accumulator)) = self.receiver.await {
+            return Ok(accumulator);
+        }
+        let accumulator = Self::new_accumulator(&self.schema, &self.table)?;
+        for batch in batches {
+            accumulator.update(batch);
+        }
+        Ok(accumulator)
     }
 }
 

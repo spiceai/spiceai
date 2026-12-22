@@ -379,20 +379,6 @@ fn walk_table(t: &str, s: &TableState, old: Option<&TableState>, visit: &mut Vis
             }))
         },
     );
-    // After the groups: statistics are kept for live snapshots and ones with
-    // rows only.
-    entries(
-        visit,
-        old.map(|o| &o.file_stats),
-        &s.file_stats,
-        |(snapshot, path)| item_key(t, 4, &[snapshot.as_bytes(), path.as_bytes()]),
-        |_, stat| {
-            Action::new(Kind::SetFileStats(p::SetFileStats {
-                table_id: table(),
-                stat: Some((**stat).clone()),
-            }))
-        },
-    );
     // After the live snapshots, which they may not name.
     entries(
         visit,
@@ -415,48 +401,50 @@ fn walk_table(t: &str, s: &TableState, old: Option<&TableState>, visit: &mut Vis
             &s.delete_files,
             |key| item_key(t, 6, &[key.as_bytes()]),
             |_, file| {
-                Action::new(Kind::AddDeleteFiles(p::AddDeleteFiles {
-                    table_id: table(),
-                    files: vec![file.clone()],
-                }))
+                crate::state::add_delete_files_action(
+                    &table(),
+                    vec![file.clone()],
+                    file.inline.is_some(),
+                )
             },
         );
     }
-    // After every entry that makes a file live: a retired key is live
-    // nowhere. A key's item is the key alone, so one held before is clean.
-    let retired_before = old.map(|o| &o.retired);
-    for key in &s.retired {
-        let clean = retired_before.is_some_and(|before| before.contains(key));
-        visit(&item_key(t, 7, &[key.as_bytes()]), clean, &|| {
-            Action::new(Kind::RetireFiles(p::FileKeys {
-                table_id: table(),
-                keys: vec![key.clone()],
-            }))
-        });
-    }
     if let Some(stat) = &s.stats {
-        single(visit, t, 8, &|| {
+        single(visit, t, 7, &|| {
             Action::new(Kind::SetTableStats(p::SetTableStats {
                 table_id: table(),
                 blob: Some(stat.blob.clone()),
                 num_rows: stat.num_rows,
                 ndv: stat.ndv.clone(),
                 exact: stat.exact,
+                sketched: Vec::new(),
             }))
         });
     }
-    single(visit, t, 9, &|| {
+    single(visit, t, 8, &|| {
         Action::new(Kind::AddColdFiles(p::AddColdFiles {
             table_id: table(),
             files: s.cold.values().cloned().collect(),
         }))
     });
     if let Some((snapshot, index)) = &s.pk_index {
-        single(visit, t, 10, &|| {
+        single(visit, t, 9, &|| {
             Action::new(Kind::SetPkIndex(p::SetPkIndex {
                 table_id: table(),
                 snapshot_id: snapshot.clone(),
                 index: Some(index.clone()),
+            }))
+        });
+    }
+    // After every entry that makes a file live, data files and blobs alike: a
+    // retired key is live nowhere. A key's item is the key alone, so one held before is clean.
+    let retired_before = old.map(|o| &o.retired);
+    for key in &s.retired {
+        let clean = retired_before.is_some_and(|before| before.contains(key));
+        visit(&item_key(t, 10, &[key.as_bytes()]), clean, &|| {
+            Action::new(Kind::RetireFiles(p::FileKeys {
+                table_id: table(),
+                keys: vec![key.clone()],
             }))
         });
     }
@@ -487,6 +475,7 @@ fn walk_table(t: &str, s: &TableState, old: Option<&TableState>, visit: &mut Vis
                 id: id.clone(),
                 partition_key: row.partition_key.clone(),
                 payload: row.raw_payload.to_vec(),
+                encoding: row.encoding,
                 count: row.count,
                 seq: row.seq,
             }))
@@ -548,4 +537,15 @@ fn walk_table(t: &str, s: &TableState, old: Option<&TableState>, visit: &mut Vis
             }))
         },
     );
+    // After the files they name. A key's item is the key alone.
+    let unsketched_before = old.map(|o| &o.unsketched);
+    for key in &s.unsketched {
+        let clean = unsketched_before.is_some_and(|before| before.contains(key));
+        visit(&item_key(t, 17, &[key.as_bytes()]), clean, &|| {
+            Action::new(Kind::MarkUnsketched(p::FileKeys {
+                table_id: table(),
+                keys: vec![key.clone()],
+            }))
+        });
+    }
 }

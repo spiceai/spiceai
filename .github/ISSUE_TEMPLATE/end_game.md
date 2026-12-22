@@ -15,6 +15,8 @@ assignees: ''
 | Docs           |              |
 | Comms          | @wyattwenzel |
 
+The Primary DRI is the Engineering DRI. The Engineering DRI publishes the OSS release post to [spiceai.org/releases](https://spiceai.org/releases) using the `release-blog-post` skill, and this endgame stays open until that post is live. Comms owns the social and community announcements.
+
 **Note**: Until this endgame is closed, whenever Primary DRI goes offline, he/she should clearly handoff control of the release to the Secondary DRI in the
 release coordination channel. Secondary DRI should positively acknowledge the handoff.
 
@@ -259,7 +261,7 @@ In these steps, `{version}` is the version in `version.txt` on the release branc
 - [ ] Run [publish_release](https://github.com/spiceai/spiceai/actions/workflows/publish_release.yml) on the release branch with `release_version` set to `{version}`. If commits that don't change the release were merged to the release branch after the build, set `commit` to the full SHA that `build_release` built.
   - [ ] Have a release approver other than the person who started the run approve the `publish` job. It publishes the release and marks it automatically: an RC as a pre-release, and a stable version as the latest release when it's the highest stable version released.
   - [ ] Check the [GitHub Release](https://github.com/spiceai/spiceai/releases) has its binaries and is marked as described above. There is nothing to mark by hand.
-  - [ ] Monitor the [publish_release run](https://github.com/spiceai/spiceai/actions/workflows/publish_release.yml) for the Docker image builds. When they finish, approve the two Docker image publish jobs. They push the `{version}` and `{version}-cuda` image tags, and move `latest` and `latest-cuda` automatically when the release is the latest release.
+  - [ ] Monitor the [publish_release run](https://github.com/spiceai/spiceai/actions/workflows/publish_release.yml) for the Docker image builds. When they finish, approve the Docker image publish job. It pushes the `{version}` image tag, and moves `latest` automatically when the release is the latest release. Open source releases publish no CUDA image.
   - [ ] Check the [Docker Hub](https://hub.docker.com/r/spiceai/spiceai/tags) and [GHCR](https://github.com/spiceai/spiceai/pkgs/container/spiceai) image tags.
   - If a job fails, re-run the failed jobs of the same run.
 - [ ] **Latest release only:** Pin `v{version}` on install.spiceai.org. Follow "Updating the scripts" in the install.spiceai.org Worker's README, and merge the pull request once its checks pass. Merging starts the Worker's deploy, which waits for a second person to approve it ("Deploying" in the same README); the pin is live once that deploy finishes. Until then, the `Check install.spiceai.org` job of the publish_release run warns with the pin to make.
@@ -277,6 +279,11 @@ In these steps, `{version}` is the version in `version.txt` on the release branc
       - Branch: `trunk`
       - Build the CLI: `false`
       - Release Version: the version tag released.
+- [ ] **Engineering DRI (Primary):** Publish the OSS release post to [spiceai.org/releases](https://spiceai.org/releases) using the `release-blog-post` skill. Do this after the GitHub Release is published. Do not close this endgame until the post is live.
+  - [ ] Add `website/releases/v{version}.md` in [spiceai/docs](https://github.com/spiceai/docs) under `website/releases/`, and merge that pull request.
+  - [ ] When applicable, update the docs banner version in [docusaurus.config.ts](https://github.com/spiceai/docs/blob/trunk/website/docusaurus.config.ts). The banner names this release only when GitHub marks it Latest. Release candidates and patches on an older line leave the banner unchanged.
+  - [ ] Ensure version numbers and references match the release.
+  - [ ] Confirm the post is live at `https://spiceai.org/releases/v{version}`.
 - [ ] Notify that the OSS release is complete and ready for communications in the release coordination channel.
 
 ## Post-Release Housekeeping
@@ -296,10 +303,9 @@ In these steps, `{version}` is the version in `version.txt` on the release branc
 
 ## Announcement Checklist
 
+Comms owns these social and community announcements.
+
 - [ ] X (Twitter): [@spice_ai](https://x.com/spice_ai)
 - [ ] Reddit: [reddit.com/r/spiceai](https://reddit.com/r/spiceai)
 - [ ] Discord: [#announcements](https://discord.gg/zv8ahzZVpf)
 - [ ] Telegram: [spiceai](https://t.me/spiceai)
-- [ ] Release Notes: [spiceai.org/releases](https://spiceai.org/releases)
-  - [ ] Update docs banner version in [docusaurus.config.ts](https://github.com/spiceai/docs/blob/trunk/website/docusaurus.config.ts#L95).
-  - [ ] Ensure version numbers and references match the release.
