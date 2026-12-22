@@ -236,6 +236,7 @@ pub(crate) fn attach_publication<'a>(
 struct IndexParticipant(Arc<dyn Index + Send + Sync>);
 
 #[async_trait::async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl PublicationParticipant for IndexParticipant {
     fn name(&self) -> &'static str {
         self.0.name()

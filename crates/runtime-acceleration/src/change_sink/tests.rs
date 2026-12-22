@@ -1382,7 +1382,10 @@ impl ChangeSinkBackend for PanicsOnSecondApply {
         context: &SessionContext,
         positions: Vec<super::PositionWrite>,
     ) -> Result<BackendWrite> {
-        assert!(self.applies.fetch_add(1, Ordering::SeqCst) != 1, "the second apply fails");
+        assert!(
+            self.applies.fetch_add(1, Ordering::SeqCst) != 1,
+            "the second apply fails"
+        );
         self.inner.apply(write, options, context, positions).await
     }
 

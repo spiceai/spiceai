@@ -29,8 +29,8 @@ limitations under the License.
 //! segment and suspends the slot for its whole write (see
 //! [`data_publication_api::PublicationSlot::suspend`]).
 
-use datafusion_common::DataFusionError;
 use data_publication_api::{PrepareError, PreparedSet, PublicationSlot};
+use datafusion_common::DataFusionError;
 
 /// Prepares the state attached to `slot` for the commit about to happen.
 ///
@@ -102,7 +102,9 @@ mod tests {
     async fn a_participant_that_cannot_prepare_fails_the_write_before_it_commits() {
         let slot = Arc::new(PublicationSlot::default());
         let _attached = slot
-            .attach(vec![Arc::new(CannotPrepare) as Arc<dyn PublicationParticipant>])
+            .attach(vec![
+                Arc::new(CannotPrepare) as Arc<dyn PublicationParticipant>
+            ])
             .expect("an idle slot accepts a write's participants");
 
         let error = super::prepare(&slot)

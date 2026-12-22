@@ -225,6 +225,13 @@ impl PreparedOverwrite {
             .await
     }
 
+    /// Publishes `prepared` inside this overwrite's flip, so a reader that sees
+    /// the new snapshot also sees the state the write filled outside the table.
+    /// Call it once the input is written and before the overwrite commits.
+    pub(crate) fn publish_with(&mut self, prepared: data_publication_api::PreparedSet) {
+        self.publication = Some(prepared);
+    }
+
     /// Apply the catalog mutation by opening a dedicated single-partition
     /// transaction.
     ///
@@ -243,13 +250,6 @@ impl PreparedOverwrite {
     /// # Errors
     ///
     /// Returns any error surfaced by the catalog's `commit_overwrite`.
-    /// Publishes `prepared` inside this overwrite's flip, so a reader that sees
-    /// the new snapshot also sees the state the write filled outside the table.
-    /// Call it once the input is written and before the overwrite commits.
-    pub(crate) fn publish_with(&mut self, prepared: data_publication_api::PreparedSet) {
-        self.publication = Some(prepared);
-    }
-
     pub async fn apply_owned_txn(&self) -> CatalogResult<()> {
         let _stats_persistence_guard = self.table.lock_table_statistics_persistence().await;
         let table_statistics = self
@@ -781,7 +781,7 @@ impl CayenneTableProvider {
                     full_text_run: None,
                     lookup_runs: Vec::new(),
                     committed_statistics: OnceLock::new(),
-            publication: None,
+                    publication: None,
                     _permit: permit,
                 });
             }

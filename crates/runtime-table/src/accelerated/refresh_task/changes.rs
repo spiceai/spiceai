@@ -7900,6 +7900,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_change_stream_aborted_while_its_snapshot_publishes_keeps_the_dataset_out_of_the_search_cache()
      {
+        // Rows in the snapshot: too many to inline.
+        const ROWS: i32 = 2_000;
         use cayenne::metadata::{CreateTableOptions, VortexConfig};
         use cayenne::{CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog};
         use datafusion_table_providers::util::column_reference::ColumnReference;
@@ -7965,9 +7967,8 @@ mod tests {
             })
         });
 
-        // A snapshot too large to inline, its boundary, then a source that stays
-        // open.
-        const ROWS: i32 = 2_000;
+        // A snapshot too large to inline (see `ROWS`), its boundary, then a source
+        // that stays open.
         let log = CommitLog::new();
         let names: Vec<String> = (1..=ROWS).map(|id| format!("row {id}")).collect();
         let snapshot = ChangeEnvelope::new(

@@ -104,6 +104,7 @@ impl CompoundVectorIndex {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl VectorIndex for CompoundVectorIndex {
     fn list_table_provider(&self) -> Result<LogicalPlan, DataFusionError> {
         match self.read_mode {
@@ -341,6 +342,7 @@ impl Index for CompoundVectorIndex {
 }
 
 #[async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl SearchIndex for CompoundVectorIndex {
     fn search_column(&self) -> String {
         self.primary.search_column()

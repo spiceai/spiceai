@@ -24,12 +24,12 @@ limitations under the License.
 use async_trait::async_trait;
 use std::{any::Any, fmt::Debug, sync::Arc};
 
+pub use data_publication_api::{self, PreparedPublication};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::error::Result;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::prelude::Expr;
-pub use data_publication_api::{self, PreparedPublication};
 
 mod delete;
 mod layer;

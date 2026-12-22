@@ -53,7 +53,9 @@
 //! snapshot's manifest as gone; `in-flight-unseen` counts a file its own
 //! process holds as an upload as gone, as a provider that does not share the
 //! record of the provider it replaced would; `register-before-files-live`
-//! registers the data commit's run without making the data files live.
+//! registers the data commit's run without making the data files live;
+//! `register-before-upload` commits the data with the run it is still
+//! building, so the record names a run whose object is not written yet.
 use stateright::{Model, Property};
 
 /// Data files.
@@ -98,6 +100,7 @@ enum Rule {
     ManifestNotReadable,
     InFlightUnseen,
     RegisterBeforeFilesLive,
+    RegisterBeforeUpload,
 }
 
 #[derive(Clone, Debug)]
@@ -203,6 +206,8 @@ impl Protocol {
             Rule::InFlightUnseen
         } else if mode.contains("register-before-files-live") {
             Rule::RegisterBeforeFilesLive
+        } else if mode.contains("register-before-upload") {
+            Rule::RegisterBeforeUpload
         } else {
             Rule::Protocol
         };
@@ -237,7 +242,8 @@ impl Protocol {
             Rule::Protocol
             | Rule::ManifestNotReadable
             | Rule::InFlightUnseen
-            | Rule::RegisterBeforeFilesLive => !retired && !self.any_gone(s, w, name),
+            | Rule::RegisterBeforeFilesLive
+            | Rule::RegisterBeforeUpload => !retired && !self.any_gone(s, w, name),
             Rule::SkipRetired | Rule::PersistForgotten => !retired,
             Rule::DeleteWhileLive => true,
         }
@@ -250,7 +256,8 @@ impl Protocol {
             | Rule::PersistForgotten
             | Rule::ManifestNotReadable
             | Rule::InFlightUnseen
-            | Rule::RegisterBeforeFilesLive => self.any_gone(s, w, name),
+            | Rule::RegisterBeforeFilesLive
+            | Rule::RegisterBeforeUpload => self.any_gone(s, w, name),
             Rule::DeleteWhileLive | Rule::SkipRetired => true,
         }
     }
@@ -345,7 +352,7 @@ impl Model for Protocol {
             Action::DataManifest(f) => next.data[f] = Data::Manifested,
             Action::DataPublish(f) => next.data[f] = Data::Live,
             Action::DataCommitWithRun(w) => {
-                let name = s.writers[w].put?;
+                let name = self.data_commit_run(s, w)?;
                 if Self::holds_lease(s, w) {
                     if self.rule != Rule::RegisterBeforeFilesLive {
                         for (f, data) in next.data.iter_mut().enumerate() {
@@ -356,7 +363,11 @@ impl Model for Protocol {
                     }
                     next.last_indexed_data_commit = Some(name);
                     next.registered |= bit(name);
-                    next.writers[w].put = None;
+                    // A run still being built stays in its build, and its
+                    // upload follows the commit.
+                    if s.writers[w].put == Some(name) {
+                        next.writers[w].put = None;
+                    }
                 } else {
                     Self::refuse(&mut next, w);
                 }
@@ -531,6 +542,15 @@ impl Model for Protocol {
 }
 
 impl Protocol {
+    /// The run writer `w`'s data commit records: its uploaded run, or under
+    /// `register-before-upload` the run it is still building.
+    fn data_commit_run(&self, s: &State, w: usize) -> Option<Name> {
+        let writer = &s.writers[w];
+        match self.rule {
+            Rule::RegisterBeforeUpload => writer.put.or(writer.build),
+            _ => writer.put,
+        }
+    }
     fn enabled(&self, s: &State, action: &Action) -> bool {
         let writer = |w: usize| &s.writers[w];
         let holder = Self::holder(s).is_some();
@@ -544,7 +564,7 @@ impl Protocol {
             Action::DataPublish(f) | Action::DataAbandon(f) => {
                 holder && s.data[f] == Data::Manifested
             }
-            Action::DataCommitWithRun(w) => writer(w).put.is_some_and(|name| {
+            Action::DataCommitWithRun(w) => self.data_commit_run(s, w).is_some_and(|name| {
                 (0..DATA).all(|f| {
                     !covers(name, f)
                         || s.data[f] == Data::Uploaded(w)

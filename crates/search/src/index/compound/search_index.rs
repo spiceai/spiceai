@@ -269,6 +269,7 @@ impl Index for CompoundSearchIndex {
 }
 
 #[async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl SearchIndex for CompoundSearchIndex {
     fn search_column(&self) -> String {
         self.primary.search_column()

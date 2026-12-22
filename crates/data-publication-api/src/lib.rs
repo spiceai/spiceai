@@ -117,6 +117,7 @@ struct Combined {
 }
 
 #[async_trait]
+#[deny(clippy::missing_trait_methods)]
 impl PreparedPublication for Combined {
     fn name(&self) -> &'static str {
         self.name
@@ -224,8 +225,7 @@ impl PublicationSlot {
             state
                 .attached
                 .as_mut()
-                .map(|attachment| std::mem::take(&mut attachment.participants))
-                .unwrap_or_default()
+                .map_or_default(|attachment| std::mem::take(&mut attachment.participants))
         };
         let mut prepared = Vec::with_capacity(participants.len());
         for participant in &participants {
@@ -453,7 +453,7 @@ mod tests {
             entry.published = true;
             entry.log.push(format!("publish {}", entry.name));
             if entry.fails {
-                Err(format!("{} cannot publish", self.name).into())
+                Err(format!("{} cannot publish", entry.name).into())
             } else {
                 Ok(())
             }

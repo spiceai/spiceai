@@ -1380,45 +1380,87 @@ write, the object-native placement did not show the file. The same test counted
 
 The model's `data-files*` runs check the rules ([Data-files model](#data-files-model)).
 
-### Full-text index segments
+### Tantivy segments as index runs
 
-Designed, not built. A dataset's full-text index is committed state, like its
-data files, so SQL and search answer the same commit on every instance.
+Designed, not built. A dataset that searches through Tantivy commits its index
+the way Cayenne commits a native full-text run: each segment is an index run,
+recorded in the commit that makes its rows live, so SQL and search answer the
+same commit on every instance. No action, object kind, or sweep is added.
 
-- **Segments at final keys.** The writer writes each Tantivy segment file once,
-  under a unique name (the segment's id; a delete bitset by segment and
-  opstamp), at `data/<table_id>/_search/<index>/`, through the dataset's store,
-  and holds it in the writer's record of uncommitted uploads until a record
-  names it, as for a data file. A write prepares the index's commit
-  (`prepare_commit`), uploads its segments and a manifest blob, and commits one
-  record carrying the write's file actions and a `SetSearchIndex` action that
-  names the manifest. A segment no committed record names is an orphan.
-- **Readers open by revision.** An instance opens the segment set its revision
-  names, through the dataset's store and the warm tier (segments are write-once
-  under unique names). A replica opens a newly confirmed revision's segments,
-  then publishes that revision's scan view and searcher together. If opening
-  takes longer than the freshness the user asked for (`target_freshness` under
-  adaptive tuning, else the view lag S), it publishes the scan view anyway and
-  search answers from the previous segments until they open, which it reports.
-  A replica confirms again before it opens a revision confirmed more than T ago.
-- **Merges are maintenance commits.** A merge uploads its output and commits a
-  `SetSearchIndex` without the segments it replaces, under the writer's lease.
-- **Retirement and orphans.** `apply` retires every segment file that leaves the
-  set, and the retirement sweep deletes it after T, as for data files; a query
-  reads a revision's segments only until T after its confirmation. The orphan
-  sweep retires unnamed segments through a record conditional on the view it
-  judged from, never by a direct delete, and no record makes a retired segment
-  live again.
-- **Rollout.** A `search_segments` head feature gates the action: read from
-  release N, written from N+1. Each dataset builds its committed index on its
-  next write after the upgrade, one at a time per instance.
+- **A segment is one run.** A write builds one Tantivy segment over the rows it
+  writes to data files, and stores each document's row address (the data file
+  and the row's physical position) in a fast field. The segment's files are
+  bundled into one immutable object: the files, then a directory of their byte
+  ranges. The object is named for its content, as a native run is, and stored at
+  `data/<table_id>/_fts_index/<index_key>/<run_name>`. The index key is
+  `fts-tantivy-v1-` and a digest of the index's fields, tokenizers, and
+  encoding. A changed analyzer therefore gets a new key, and its runs never mix
+  with the old ones. The `fts-` prefix gives the run the native runs' path,
+  replication, and reclamation. A native index reads only the key it derives,
+  so it never decodes a Tantivy run.
+- **Upload first, then commit with the data.** The write uploads the run before
+  it commits and holds it in its record of uncommitted uploads. The record that
+  makes the run's data files live carries `AddIndexRun` for it. If the upload
+  fails, the record is not published. The run covers the files it was built
+  over.
+- **The data decides visibility.** A run never changes after upload, and a
+  segment has no Tantivy delete files. An instance opens each segment with an
+  alive set computed from the version it reads. A document is alive while its
+  data file is live at that version and no deletion vector of that version
+  removes its row. An update or delete writes nothing to the index: its deletion
+  vector hides the old document, and the write's own run holds the new row.
+  Search at a version reads the files and deletion vectors that SQL reads at
+  that version.
+- **Uncovered rows are indexed from the data.** Rows that no run covers are
+  indexed by each instance from the data at the version it reads. These are
+  inline-tier rows, which are small by construction and get a run when a
+  checkpoint writes their file. They also include files committed by a release
+  that does not write runs, and files whose run cannot be loaded. An uncovered
+  file therefore costs time and never rows. The same rule migrates a dataset:
+  its first write after the upgrade registers runs for its live files, one
+  dataset at a time per instance. Until that record lands, search uses the local
+  index, and the local folder is removed after it lands.
+- **Merges and compaction register runs.** A merge builds one run over its
+  inputs' files, keeping each document's address. A maintenance record under
+  the writer's lease carries `AddIndexRun` for the new run and `RemoveIndexRun`
+  for its inputs. A compaction builds the run for its output files from the rows
+  it writes, and its record carries that run with the files, so a compaction
+  leaves no live file uncovered.
+- **Reclamation follows the index-run rules.** A run that is no longer
+  registered keeps its object while its name can be registered again. The run
+  is retired once a file it covers is gone, and the retirement sweep deletes it
+  T after that. The orphan sweep keeps uploads whose outcome is unresolved. A
+  query reads a version's runs only until T after that version's confirmation,
+  as it does for data files.
+- **A replica switches versions with its runs.** The version switch loads the
+  new version's segment runs together with its lookup runs, file list, schema,
+  and statistics. It then publishes the scan view and the searcher together.
+  Until the switch completes, a bounded replica serves the previous version to
+  both SQL and search, even past S, and reports the gap
+  (`search_index.state: loading`). A lookup run that cannot load is skipped,
+  because SQL then reads its files in full. A search run cannot be skipped the
+  same way: search would miss rows that SQL returns. So the replica indexes the
+  run's files at the new version, as for any uncovered file, and switches once
+  that index is built.
+- **The writer.** The writer's searcher is the same set of runs, with the alive
+  sets of its current version. A write prepares its run (builds and uploads it)
+  before the visibility flip, and adds the run to the searcher inside the flip
+  (the publication contract in `data-publication-api`). The writer therefore
+  never shows rows that search cannot find. With the SQLite metastore and in
+  memory mode, there are no replicas. There the writer keeps a local Tantivy
+  index and commits it inside the same flip.
 
-Model: `search-segments` (holds); controls that must fail:
-`search-segments-after-commit` (segments uploaded after the record names them),
-`search-segments-no-retire` (replaced segments deleted at once),
-`search-segments-orphan-direct-delete` (the orphan sweep deletes from a stale
-view), `search-segments-view-before-open` (the scan view published before its
-segments open, unreported).
+The `index-runs` model checks the run rules this section reuses. Its control
+`index-runs-register-before-upload` registers the data commit's run before the
+run's object is uploaded. The `search-runs` model checks the replica's switch.
+A version's scan view and searcher are published together, and every row of the
+published files is either in a loaded run or indexed from the files. Controls
+that must fail: `search-runs-view-before-load` publishes the scan view before
+its runs load, so SQL and search answer different commits.
+`search-runs-skip-unloadable` skips a run that cannot load, as a lookup run is
+skipped, so search misses rows that SQL returns (model: `index-runs`,
+`index-runs-register-before-upload`, `search-runs`,
+`search-runs-view-before-load`, `search-runs-skip-unloadable`).
 
 ### Deletion vectors under CDC
 

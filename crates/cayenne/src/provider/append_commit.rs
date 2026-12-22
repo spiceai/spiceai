@@ -474,7 +474,7 @@ pub(crate) mod test_seams {
         RolledBack,
     }
 
-    pub(crate) use super::commit_pause::{Pause, pause_before_commit};
+    pub(crate) use super::commit_pause::pause_before_commit;
 
     static FAULTS: LazyLock<Mutex<HashMap<String, CommitFault>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));

@@ -462,23 +462,24 @@ impl spice_table::PreparedPublication for PreparedWindowCommit {
         "full_text"
     }
 
-    async fn publish(
-        self: Box<Self>,
-    ) -> Result<(), spice_table::data_publication_api::BoxError> {
+    async fn publish(self: Box<Self>) -> Result<(), spice_table::data_publication_api::BoxError> {
         let Self {
             decision,
             published,
             failure,
         } = *self;
         let outcome = if decision.send(()).is_err() {
-            Err("the full-text index stopped holding the entries before the table published them".to_string())
+            Err(
+                "the full-text index stopped holding the entries before the table published them"
+                    .to_string(),
+            )
         } else {
             match published.await {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(error)) => Err(error.to_string()),
-                Err(_) => Err(
-                    "the full-text index stopped before it published the entries".to_string(),
-                ),
+                Err(_) => {
+                    Err("the full-text index stopped before it published the entries".to_string())
+                }
             }
         };
         outcome.map_err(|cause| {
