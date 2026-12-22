@@ -20885,16 +20885,18 @@ impl CayenneTableProvider {
     }
 
     /// A writer for an UPDATE's replacement rows, which appends them without
-    /// looking their keys up among the stored rows. Inside the UPDATE's one
-    /// change, the stored rows still hold the rows its delete leg removes, so a
-    /// lookup would take each replacement for a duplicate of the row it
-    /// replaces. Under the write lock, no other row can hold a replacement's
-    /// key: a key-preserving UPDATE writes back exactly the keys it matched,
-    /// and `UpdateKeyCheck` refuses a new key that is NULL, repeated, or held by
-    /// a row the statement leaves in place.
+    /// looking their keys up among the stored rows or resolving them against
+    /// one another. Inside the UPDATE's one change, the stored rows still hold
+    /// the rows its delete leg removes, so a lookup would take each replacement
+    /// for a duplicate of the row it replaces, and an upsert would supersede
+    /// rows the delete leg already removed. Under the write lock, no other row
+    /// can hold a replacement's key: a key-preserving UPDATE writes back
+    /// exactly the keys it matched, and `UpdateKeyCheck` refuses a new key
+    /// that is NULL, repeated, or held by a row the statement leaves in place.
     pub(crate) fn for_update_replacements(&self) -> Self {
         let mut writer = self.clone_for_write();
         writer.table_metadata.vortex_config.pk_conflict_detection = PkConflictDetection::None;
+        writer.table_metadata.on_conflict = None;
         writer
     }
 
