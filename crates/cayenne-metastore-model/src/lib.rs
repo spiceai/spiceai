@@ -16,6 +16,7 @@ mod definitions;
 mod explorer;
 mod floors;
 mod group_commit;
+mod held_update;
 mod index_runs;
 mod intent_partitioned;
 mod intent_roll_forward;
@@ -2414,6 +2415,39 @@ pub fn runs() -> Vec<Run> {
             seed: None,
             failure: "unknown commit never lands after the log resumes",
         },
+        // A keyless UPDATE's removal and addition in one record (#17673).
+        Run {
+            name: "held-update-held-exhaust",
+            family: "held-update",
+            mode: "held",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "held-update-two-commits-exhaust",
+            family: "held-update",
+            mode: "two-commits",
+            bound: 0,
+            seed: None,
+            failure: "the head holds the rows before or after the UPDATE",
+        },
+        Run {
+            name: "held-update-no-mark-after-hand-over-exhaust",
+            family: "held-update",
+            mode: "no-mark-after-hand-over",
+            bound: 0,
+            seed: None,
+            failure: "a query served after the UPDATE answers the head",
+        },
+        Run {
+            name: "held-update-no-mark-for-holds-exhaust",
+            family: "held-update",
+            mode: "no-mark-for-holds",
+            bound: 0,
+            seed: None,
+            failure: "a query served after the UPDATE answers the head",
+        },
         // A replaced snapshot kept as a delta from its successor (#17333).
         Run {
             name: "snapshot-deltas",
@@ -4264,7 +4298,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
         && *expectation == Expectation::Sometimes;
     let standby_required = matches!(
         run.family,
-        "standby" | "object-names" | "reads" | "data-files" | "unknown-outcome"
+        "standby" | "object-names" | "reads" | "data-files" | "unknown-outcome" | "held-update"
     ) && run.failure.is_empty()
         && *expectation == Expectation::Sometimes;
     let promotion_required = run.family == "cold-promotion"
@@ -4674,6 +4708,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "floors" => v.visit(floors::Protocol::new(r.mode, r.bound), r, None),
         "snapshot-deltas" => v.visit(snapshot_deltas::Protocol::new(r.mode), r, None),
         "unknown-outcome" => v.visit(unknown_outcome::Protocol::new(r.mode, r.bound), r, None),
+        "held-update" => v.visit(held_update::Protocol::new(r.mode), r, None),
         "group-commit" => v.visit(group_commit::Protocol::new(r.mode, r.bound), r, None),
         "publisher" => v.visit(publisher::Protocol::new(r.mode, r.bound), r, None),
         "staged-files" => v.visit(staged_files::Protocol::new(r.mode, r.bound), r, None),
@@ -5020,7 +5055,8 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 14] = [
+    const TEXT_ONLY: [&str; 15] = [
+        "held-update",
         "action-compatibility",
         "checkpoint-pages",
         "group-commit",
@@ -5133,7 +5169,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 40, "{:?}", render.families);
+        assert_eq!(render.families.len(), 41, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

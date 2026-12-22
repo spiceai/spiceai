@@ -489,26 +489,69 @@ fn written_rows(table_name: &str, batches: &[RecordBatch]) -> Result<u64, DataFu
 }
 
 /// The first volatile function `filters` call, by name: one whose value
-/// changes on each call, such as `random()`.
+/// changes on each call, such as `random()`. Subqueries in `filters` are
+/// searched too.
 pub(crate) fn first_volatile_function(filters: &[Expr]) -> Option<String> {
+    filters.iter().find_map(first_volatile_in_expr)
+}
+
+fn first_volatile_in_expr(expr: &Expr) -> Option<String> {
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion_expr::expr::{Exists, InSubquery, SetComparison};
+    let mut found = None;
+    // The closure never fails.
+    let _ = expr.apply(|expr| {
+        found = if expr.is_volatile_node() {
+            Some(volatile_function_name(expr))
+        } else if let Expr::Exists(Exists { subquery, .. })
+        | Expr::InSubquery(InSubquery { subquery, .. })
+        | Expr::SetComparison(SetComparison { subquery, .. })
+        | Expr::ScalarSubquery(subquery) = expr
+        {
+            first_volatile_in_plan(&subquery.subquery)
+        } else {
+            None
+        };
+        Ok(if found.is_some() {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    found
+}
+
+fn first_volatile_in_plan(plan: &LogicalPlan) -> Option<String> {
     use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
     let mut found = None;
-    for filter in filters {
-        // The closure never fails.
-        let _ = filter.apply(|expr| {
-            if let Expr::ScalarFunction(function) = expr
-                && function.func.signature().volatility == datafusion_expr::Volatility::Volatile
-            {
-                found = Some(function.func.name().to_string());
-                return Ok(TreeNodeRecursion::Stop);
-            }
-            Ok(TreeNodeRecursion::Continue)
+    // The closures never fail.
+    let _ = plan.apply(|node| {
+        let _ = node.apply_expressions(|expr| {
+            found = first_volatile_in_expr(expr);
+            Ok(if found.is_some() {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
         });
-        if found.is_some() {
-            break;
-        }
-    }
+        Ok(if found.is_some() {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
     found
+}
+
+/// The name of the function `expr`, a volatile node, calls.
+fn volatile_function_name(expr: &Expr) -> String {
+    match expr {
+        Expr::ScalarFunction(function) => function.func.name().to_string(),
+        Expr::AggregateFunction(function) => function.func.name().to_string(),
+        Expr::WindowFunction(function) => function.fun.name().to_string(),
+        Expr::HigherOrderFunction(function) => function.name().to_string(),
+        other => other.schema_name().to_string(),
+    }
 }
 
 /// What an UPDATE whose WHERE clause calls `function`, a volatile function,
@@ -594,6 +637,86 @@ mod written_rows_tests {
             volatile_where_message("t", "random"),
             "Failed to update dataset 't': its WHERE clause calls random(), which returns a different value on each call, so the rows to update can't be chosen once. Nothing was changed. Use a condition that doesn't call a volatile function."
         );
+    }
+
+    #[test]
+    fn a_volatile_function_in_a_subquery_or_a_higher_order_call_is_named() {
+        use datafusion_expr::{LogicalPlanBuilder, Subquery, col, lit};
+        let random = datafusion::functions::math::expr_fn::random();
+        let plan = LogicalPlanBuilder::empty(true)
+            .project(vec![random.alias("r")])
+            .expect("project random()")
+            .build()
+            .expect("build the subquery");
+        let subquery = Expr::ScalarSubquery(Subquery {
+            subquery: Arc::new(plan),
+            outer_ref_columns: vec![],
+            spans: datafusion_common::Spans::default(),
+        });
+        assert_eq!(
+            first_volatile_function(&[col("id").lt(subquery)]).as_deref(),
+            Some("random")
+        );
+
+        let pick = |volatility| {
+            Expr::HigherOrderFunction(datafusion_expr::expr::HigherOrderFunction::new(
+                Arc::new(datafusion_expr::HigherOrderUDF::new_from_impl(Pick {
+                    signature: datafusion_expr::HigherOrderSignature::any(1, volatility),
+                })),
+                vec![col("id")],
+            ))
+        };
+        assert_eq!(
+            first_volatile_function(&[pick(datafusion_expr::Volatility::Volatile).eq(lit(true))])
+                .as_deref(),
+            Some("pick")
+        );
+        assert_eq!(
+            first_volatile_function(&[pick(datafusion_expr::Volatility::Immutable).eq(lit(true))]),
+            None
+        );
+    }
+
+    /// A higher-order function of the given volatility; only its name and
+    /// signature are read.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Pick {
+        signature: datafusion_expr::HigherOrderSignature,
+    }
+
+    impl datafusion_expr::HigherOrderUDFImpl for Pick {
+        fn name(&self) -> &'static str {
+            "pick"
+        }
+
+        fn signature(&self) -> &datafusion_expr::HigherOrderSignature {
+            &self.signature
+        }
+
+        fn lambda_parameters(
+            &self,
+            _step: usize,
+            _fields: &[datafusion_expr::ValueOrLambda<
+                arrow::datatypes::FieldRef,
+                Option<arrow::datatypes::FieldRef>,
+            >],
+        ) -> datafusion_common::Result<datafusion_expr::LambdaParametersProgress> {
+            datafusion_common::not_impl_err!("pick is never planned")
+        }
+
+        fn return_field_from_args(
+            &self,
+            _args: datafusion_expr::HigherOrderReturnFieldArgs,
+        ) -> datafusion_common::Result<arrow::datatypes::FieldRef> {
+            datafusion_common::not_impl_err!("pick is never planned")
+        }
+
+        fn invoke_with_args(
+            &self,
+            _args: datafusion_expr::HigherOrderFunctionArgs,
+        ) -> datafusion_common::Result<datafusion_expr::ColumnarValue> {
+            datafusion_common::not_impl_err!("pick is never evaluated")
+        }
     }
 
     #[test]

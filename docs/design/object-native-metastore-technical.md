@@ -1327,6 +1327,30 @@ write, the object-native placement did not show the file. The same test counted
   table from the store: with two commits, a kill before the second left neither
   all the rows from before the write nor all from after it; with one record,
   every kill point leaves one or the other.
+- **An UPDATE commits once.** An UPDATE of a dataset without an upsert key
+  removes the rows it matches and adds their new versions. Both changes are
+  held back in the statement's held change (`with_one_change_commits` in
+  `crates/cayenne/src/catalog.rs`) and handed to the log as one record,
+  conditional on the table not having changed since the UPDATE read it. A
+  change in between refuses the UPDATE. Readers see the table before or after
+  the UPDATE, never between. Rows a change stream holds only in memory are made
+  durable in their own record before the held change opens, so the UPDATE never
+  carries them and no source position is acknowledged for rows only the
+  UPDATE's record would make durable.
+  - **Cancellation.** The in-memory holds an UPDATE takes are counted and
+    released when dropped. An UPDATE cancelled before its record was handed to
+    the log, with every hold released, changed nothing anywhere: its uploads
+    are orphans and the table is not reloaded. Any other unfinished UPDATE (its
+    record handed over, or a hold not released) marks its outcome unknown: the
+    table refuses queries until it reloads from the head.
+  - **A volatile WHERE clause is refused.** The rows an UPDATE changes are
+    chosen once to compute their new versions and again to remove them. A
+    WHERE clause that calls a volatile function, such as `random()`, could
+    choose different rows each time, so the UPDATE is refused before it writes.
+    A volatile function in `SET` is computed once and is allowed.
+  - Not covered: an UPDATE of a partitioned table, and memory mode.
+
+  Model: `held-update-held-exhaust`, and the controls `held-update-two-commits-exhaust` (two records tear the head), `held-update-no-mark-after-hand-over-exhaust` and `held-update-no-mark-for-holds-exhaust` (skipping the mark serves rows the head does not hold).
 - **S3 Express One Zone `RenameObject`** is not used. It renames an object
   atomically and moves no data, but only in directory buckets, and the
   `object_store` client does not expose it. With every write at its final key,

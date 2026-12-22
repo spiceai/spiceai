@@ -6668,6 +6668,17 @@ async fn a_keyless_update_whose_upload_fails_changes_no_row() {
     );
 }
 
+/// A table setup an UPDATE runs over: a label, the key columns, the conflict
+/// handling, the storage, the statement, and the expected outcome.
+type UpdateCase<'a, Outcome> = (
+    &'a str,
+    Vec<&'a str>,
+    Option<OnConflict>,
+    VortexConfig,
+    &'a str,
+    Outcome,
+);
+
 /// A keyless UPDATE publishes the dataset head once, and a reader that runs
 /// while that head write is in flight sees the table before the UPDATE.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6686,7 +6697,7 @@ async fn a_keyless_update_is_one_head_write_and_readers_never_see_it_in_part() {
     let onto_existing = "UPDATE ledger SET id = id + 10, v = v + 1 WHERE id <= 10";
     let changed = Some((100, expected_sum(1, 100) + 10));
     let onto_existing_after = None;
-    let cases: Vec<(&str, Vec<&str>, Option<OnConflict>, VortexConfig, &str, _)> = vec![
+    let cases: Vec<UpdateCase<'_, _>> = vec![
         (
             "keyless files",
             vec![],
@@ -6794,9 +6805,9 @@ async fn a_keyless_update_is_one_head_write_and_readers_never_see_it_in_part() {
         let mut between_reads = Vec::new();
         let mut after_held = None;
         loop {
-            let held = match tokio::time::timeout(wait, setup.faults.wait_held(after_held)).await {
-                Ok(held) => held,
-                Err(_) => break,
+            let Ok(held) = tokio::time::timeout(wait, setup.faults.wait_held(after_held)).await
+            else {
+                break;
             };
             // A scan may wait behind the UPDATE's publish fences while its
             // head write is in flight; it then reads once the write lands.
@@ -7020,7 +7031,8 @@ async fn keyed_updates_match_duckdb() {
                             let value = next_random(&mut random);
                             (
                                 key,
-                                (value % 10 != 0)
+                                !value
+                                    .is_multiple_of(10)
                                     .then(|| i64::try_from(value % 1000).expect("fits")),
                             )
                         })
@@ -7056,22 +7068,19 @@ async fn keyed_updates_match_duckdb() {
                     )[0]
                     .0
                     .expect("a count");
-                    let expected = match oracle.execute_batch(&update) {
-                        Err(error) => {
-                            eprintln!("{label}: the oracle refuses: {error}");
-                            None
-                        }
-                        Ok(()) => {
-                            let after = sorted_pairs(int64_pairs(
-                                &oracle
-                                    .query(&quote("SELECT {id}, {v} FROM t"))
-                                    .expect("read the oracle"),
-                            ));
-                            let mut keys: Vec<_> = after.iter().map(|(key, _)| *key).collect();
-                            keys.dedup();
-                            (keys.len() == after.len() && keys.iter().all(Option::is_some))
-                                .then_some(after)
-                        }
+                    let expected = if let Err(error) = oracle.execute_batch(&update) {
+                        eprintln!("{label}: the oracle refuses: {error}");
+                        None
+                    } else {
+                        let after = sorted_pairs(int64_pairs(
+                            &oracle
+                                .query(&quote("SELECT {id}, {v} FROM t"))
+                                .expect("read the oracle"),
+                        ));
+                        let mut keys: Vec<_> = after.iter().map(|(key, _)| *key).collect();
+                        keys.dedup();
+                        (keys.len() == after.len() && keys.iter().all(Option::is_some))
+                            .then_some(after)
                     };
 
                     let schema = Arc::new(Schema::new(vec![
@@ -7100,7 +7109,7 @@ async fn keyed_updates_match_duckdb() {
                         .expect("plan the read")
                         .collect()
                         .await;
-                    let seen = match read {
+                    let served_rows = match read {
                         Ok(batches) => sorted_pairs(int64_pairs(&batches)),
                         Err(error) => panic!(
                             "{label}: the table does not serve reads after the UPDATE ({result:?}): {error} (seed {seed})"
@@ -7128,7 +7137,7 @@ async fn keyed_updates_match_duckdb() {
                         (None, Err(error)) => {
                             eprintln!("{label}: refused: {error}");
                             assert_eq!(
-                                seen, before,
+                                served_rows, before,
                                 "{label}: a refused UPDATE changes nothing (seed {seed})"
                             );
                         }
@@ -7143,7 +7152,7 @@ async fn keyed_updates_match_duckdb() {
                                 })
                                 .map(|counts| counts.value(0));
                             assert_eq!(
-                                &seen, after,
+                                &served_rows, after,
                                 "{label}: the rows DuckDB gives (seed {seed})"
                             );
                             assert_eq!(
@@ -7153,7 +7162,7 @@ async fn keyed_updates_match_duckdb() {
                             );
                         }
                         (expected, result) => panic!(
-                            "{label}: expected {}, got {result:?}; table {seen:?} (seed {seed})",
+                            "{label}: expected {}, got {result:?}; table {served_rows:?} (seed {seed})",
                             if expected.is_some() {
                                 "the oracle's rows"
                             } else {
@@ -7286,7 +7295,7 @@ async fn readers_never_see_part_of_a_keyless_update_even_when_updates_are_cancel
                         .await
                 }
             });
-            let result = if next_random(&mut random) % 3 == 0 {
+            let result = if next_random(&mut random).is_multiple_of(3) {
                 Some(update.await.expect("update task"))
             } else {
                 let delay = next_random(&mut random) % 40;
@@ -7687,7 +7696,10 @@ async fn a_cancelled_update_never_loses_rows_a_change_stream_held_in_memory() {
     // `UPDATE ... SET id = id + 1000 WHERE id <= 5` by hand.
     let mut updated: Vec<(i64, i64)> = (6..=20).map(|id| (id, id * 10)).collect();
     updated.extend((1..=5).map(|id| (id + 1000, id * 10)));
-    let mut cancelled_mid_update = 0;
+    // Upload 1 is the change stream's own record; later ones belong to the
+    // UPDATE's held change.
+    let mut cancelled_in_held_change = 0;
+    let mut completed = 0;
     for abort_at in 1..=4_usize {
         let name = "cdc_orders";
         let (setup, catalog) = KeyedSetup::new(name).await;
@@ -7750,32 +7762,52 @@ async fn a_cancelled_update_never_loses_rows_a_change_stream_held_in_memory() {
         }
         faults.clear_rules();
         let outcome = update.await;
-        if aborted && outcome.is_err() {
-            cancelled_mid_update += 1;
-        }
         let either = |rows: &Result<Vec<(i64, i64)>, String>| {
             rows.as_ref()
                 .is_ok_and(|rows| *rows == seed || *rows == updated)
         };
         let read = sorted_rows_or_error(&ctx, name).await;
-        assert!(
-            either(&read),
-            "abort at upload {abort_at}: the table serves {read:?}"
-        );
-        table
-            .checkpoint_mem_tier()
-            .await
-            .expect("checkpoint after the UPDATE");
+        match &outcome {
+            Err(join) if aborted && join.is_cancelled() => {
+                if abort_at >= 2 {
+                    cancelled_in_held_change += 1;
+                }
+                assert!(
+                    either(&read),
+                    "abort at upload {abort_at}: the table serves {read:?}"
+                );
+            }
+            Ok(Ok(_)) if !aborted => {
+                completed += 1;
+                assert_eq!(
+                    read,
+                    Ok(updated.clone()),
+                    "abort at upload {abort_at} never reached ({reached} uploads): the UPDATE applied"
+                );
+            }
+            other => panic!(
+                "abort at upload {abort_at} (aborted {aborted}, {reached} uploads): the UPDATE ended {other:?}; the table serves {read:?}"
+            ),
+        }
+        // A source position acknowledged as durable means its rows survive
+        // without another checkpoint: reopen first, checkpoint only if none was.
+        let acknowledged = advancer.durable.lock().clone();
+        if acknowledged.is_empty() {
+            table
+                .checkpoint_mem_tier()
+                .await
+                .expect("checkpoint after the UPDATE");
+        }
         let (_reopened, reopened_ctx, _) = setup.reopen(name, &store).await;
         let stored = sorted_rows_or_error(&reopened_ctx, name).await;
         assert_eq!(
             stored, read,
-            "abort at upload {abort_at}: the store after a checkpoint holds what the table served"
+            "abort at upload {abort_at} (acknowledged epochs {acknowledged:?}): the store holds what the table served"
         );
     }
     assert!(
-        cancelled_mid_update > 0,
-        "at least one UPDATE was cancelled mid-way"
+        cancelled_in_held_change > 0 && completed > 0,
+        "an UPDATE was cancelled inside its held change ({cancelled_in_held_change}) and one ran to the end ({completed})"
     );
 }
 
@@ -7831,22 +7863,20 @@ async fn an_update_whose_where_clause_is_volatile_is_refused() {
                 .sql("UPDATE ledger SET v = v + 1 WHERE random() < 0.5")
                 .await
                 .expect("plan the statement");
-            let error = match refused.collect().await {
-                Err(error) => error.to_string(),
-                Ok(_) => {
-                    let rows = sorted_rows_or_error(&ctx, "ledger").await;
-                    let distinct = rows.as_ref().map(|rows| {
-                        rows.iter()
-                            .map(|(id, _)| *id)
-                            .collect::<std::collections::BTreeSet<_>>()
-                            .len()
-                    });
-                    panic!(
-                        "{label} round {round}: the UPDATE was applied; the table now has {:?} rows and {distinct:?} distinct ids (seeded 100)",
-                        rows.as_ref().map(Vec::len)
-                    );
-                }
+            let Err(error) = refused.collect().await else {
+                let rows = sorted_rows_or_error(&ctx, "ledger").await;
+                let distinct = rows.as_ref().map(|rows| {
+                    rows.iter()
+                        .map(|(id, _)| *id)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                });
+                panic!(
+                    "{label} round {round}: the UPDATE was applied; the table now has {:?} rows and {distinct:?} distinct ids (seeded 100)",
+                    rows.as_ref().map(Vec::len)
+                );
             };
+            let error = error.to_string();
             assert!(
                 error.contains("Failed to update dataset 'ledger': its WHERE clause calls random(), which returns a different value on each call, so the rows to update can't be chosen once. Nothing was changed. Use a condition that doesn't call a volatile function."),
                 "{label} round {round}: {error}"
@@ -7855,6 +7885,28 @@ async fn an_update_whose_where_clause_is_volatile_is_refused() {
                 sorted_rows_or_error(&ctx, "ledger").await,
                 Ok(seeded.clone()),
                 "{label} round {round}: the refused UPDATE changed no row"
+            );
+        }
+        for statement in [
+            "UPDATE ledger SET v = v + 1 WHERE id IN (SELECT id FROM ledger WHERE random() < 0.5)",
+            "UPDATE ledger SET v = v + 1 WHERE id < (SELECT CAST(random() * 100 AS BIGINT))",
+        ] {
+            let outcome = match ctx.sql(statement).await {
+                Ok(frame) => frame.collect().await.map(|_| ()),
+                Err(error) => Err(error),
+            };
+            let rows = sorted_rows_or_error(&ctx, "ledger").await;
+            eprintln!("{label}: {statement}: {outcome:?}");
+            let Err(error) = outcome else {
+                panic!(
+                    "{label}: {statement} was applied; the table now has {:?} rows",
+                    rows.as_ref().map(Vec::len)
+                );
+            };
+            assert_eq!(
+                rows,
+                Ok(seeded.clone()),
+                "{label}: {statement} changed no row ({error})"
             );
         }
         let batches = ctx
