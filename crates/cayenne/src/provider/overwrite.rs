@@ -136,14 +136,15 @@ pub struct PreparedOverwrite {
 }
 
 /// What a prepared overwrite's own publication has done.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Publication {
     /// No commit has been tried, so nothing can name the overwrite's files.
     Unattempted,
-    /// A commit was tried and may have been accepted: its files stay. Holds
-    /// the lookup runs staged for it, which a retry commits again: the
-    /// snapshot's files are no longer tracked as in flight to stage them anew.
-    Attempted(Vec<crate::metadata::IndexRunRecord>),
+    /// A commit was tried and may have been accepted: its files stay, and the
+    /// handle publishes no more. Once the commit returns, the files are no
+    /// longer held as in flight, so a retry could name files the orphan sweep
+    /// removed after a refused commit.
+    Attempted,
     /// A lookup-index upload failed before any commit and the overwrite's
     /// files were removed: the handle can no longer publish.
     Abandoned,
@@ -278,16 +279,26 @@ impl PreparedOverwrite {
         let mut publication = self.publication.lock().await;
         // Upload index objects only for a write entering publication. A prepared
         // overwrite can be discarded without leaving unregistered run objects.
-        let lookup_runs = if let Publication::Attempted(runs) = &*publication {
-            runs.clone()
-        } else if matches!(*publication, Publication::Abandoned) {
-            return Err(crate::catalog::CatalogError::InvalidOperationNoSource {
-                message: format!(
-                    "The overwrite of table {} was abandoned after its lookup index could not be uploaded; run the overwrite again",
-                    self.table.table_name()
-                ),
-            });
-        } else if self.manifest.is_some() {
+        match *publication {
+            Publication::Unattempted => {}
+            Publication::Attempted => {
+                return Err(crate::catalog::CatalogError::InvalidOperationNoSource {
+                    message: format!(
+                        "The overwrite of table {} was already committed or failed to commit; run the overwrite again",
+                        self.table.table_name()
+                    ),
+                });
+            }
+            Publication::Abandoned => {
+                return Err(crate::catalog::CatalogError::InvalidOperationNoSource {
+                    message: format!(
+                        "The overwrite of table {} was abandoned after its lookup index could not be uploaded; run the overwrite again",
+                        self.table.table_name()
+                    ),
+                });
+            }
+        }
+        let lookup_runs = if self.manifest.is_some() {
             match self
                 .table
                 .stage_lookup_runs(
@@ -320,7 +331,7 @@ impl PreparedOverwrite {
         } else {
             Vec::new()
         };
-        *publication = Publication::Attempted(lookup_runs.clone());
+        *publication = Publication::Attempted;
         let _stats_persistence_guard = self.table.lock_table_statistics_persistence().await;
         let table_statistics = self
             .table
