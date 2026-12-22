@@ -35,7 +35,8 @@ limitations under the License.
 //!   committed after it are refused once admitted, naming the column, and a
 //!   write sent while the retyping runs is refused;
 //!   A MERGE also races retypings (`a_merge_racing_a_retyping_*`, at least 200
-//!   per backend and layout, the join let go at a seeded random time);
+//!   per backend and layout, the join let go at a seeded random time in a
+//!   window scaled to how long the last retypings took on the machine);
 //! - a widening the retyping waited for keeps its column: the retyping,
 //!   checked against the schema before it, is refused and changes nothing;
 //! - a scan never reads one schema's rows as the other's types: a scan built
@@ -88,6 +89,10 @@ const STRESS_RETYPES: usize = 200;
 
 /// Readers racing each retyping.
 const STRESS_READERS: usize = 4;
+
+/// Retypings whose median sets how long after a retyping starts a racing
+/// MERGE's join may be let go (`a_merge_racing_a_retyping_*`).
+const RACE_WINDOW_SAMPLES: usize = 8;
 
 fn schema_at(zone: Option<&str>) -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -1644,7 +1649,17 @@ enum MergeEnd {
 /// holds exactly the retyping's rows at its schema: a MERGE that ran after it
 /// would leave its row, cast. Failures are counted per iteration; each backend
 /// must see a MERGE run and one refused once the retyping installed its
-/// schema, the window the check after admission guards.
+/// schema, the window the check after admission guards, and one refused at
+/// admission while the retyping ran.
+///
+/// "Well after" is measured on the machine running the test: the window after
+/// the retyping starts is three times the median of the last
+/// `RACE_WINDOW_SAMPLES` retypings of that layout, at first two unraced ones of
+/// a table of its own. A fixed window shorter than a retyping lets every MERGE
+/// go while the retyping still runs, so each is refused at admission and none
+/// reaches the check after it; one far longer lets none go while it runs. The
+/// median follows a machine that slows for good and not one stalled
+/// retyping.
 async fn merge_racing_retypings(backend: BackendType) -> Result<(), Box<dyn std::error::Error>> {
     let seed: u64 = std::env::var("MERGE_RACE_SEED")
         .ok()
@@ -1652,7 +1667,8 @@ async fn merge_racing_retypings(backend: BackendType) -> Result<(), Box<dyn std:
         .unwrap_or(0x5EED_17422);
     eprintln!("merge race seed {seed:#x} ({backend:?})");
     let mut random = seed;
-    // From 5 ms before the retyping starts to 40 ms after.
+    // From 5 ms before the retyping starts to 40 ms after, before a draw after
+    // the start is scaled to the measured window.
     let mut next_offset_us = move || {
         random = random
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -1671,11 +1687,39 @@ async fn merge_racing_retypings(backend: BackendType) -> Result<(), Box<dyn std:
             naive(),
             vec!["id".to_string()],
             Some(upsert_on_id()),
-            config,
+            config.clone(),
         )
         .await?;
         let mut schema = naive();
         common::insert_batch(&table, batch(&schema, &reloaded(0))).await?;
+        // Time two retypings of a table of its own with the same layout and
+        // rows, to the zoned schema and back, so the raced table starts as
+        // the insert left it.
+        let timed = create_resolving(
+            &fixture,
+            &ctx,
+            &format!("{name}_timing"),
+            naive(),
+            vec!["id".to_string()],
+            Some(upsert_on_id()),
+            config,
+        )
+        .await?;
+        common::insert_batch(&timed, batch(&naive(), &reloaded(0))).await?;
+        let mut recent = std::collections::VecDeque::with_capacity(RACE_WINDOW_SAMPLES + 1);
+        for to in [zoned(), naive()] {
+            let started = std::time::Instant::now();
+            timed
+                .overwrite_with_schema(
+                    common::single_batch_stream(batch(&to, &reloaded(0))),
+                    4,
+                    &to,
+                )
+                .await?;
+            recent.push_back(started.elapsed());
+        }
+        eprintln!("{name}: two unraced retypings took {recent:?}");
+        let (mut narrowest_us, mut widest_us) = (i64::MAX, 0);
         let (matched, _) = reloaded(0)[1];
         let mut failures_per_iteration = Vec::with_capacity(STRESS_RETYPES);
         let mut ends = std::collections::BTreeMap::<MergeEnd, usize>::new();
@@ -1709,15 +1753,27 @@ async fn merge_racing_retypings(backend: BackendType) -> Result<(), Box<dyn std:
             ));
             let merging = tokio::spawn(collect(merge, ctx.task_ctx()));
             tokio::time::timeout(std::time::Duration::from_secs(30), at_join).await??;
-            let offset = next_offset_us();
+            let mut sorted: Vec<_> = recent.iter().copied().collect();
+            sorted.sort_unstable();
+            let median = sorted.get(sorted.len() / 2).copied().unwrap_or_default();
+            let window_us = i64::try_from(median.as_micros().saturating_mul(3))?;
+            (narrowest_us, widest_us) = (narrowest_us.min(window_us), widest_us.max(window_us));
+            let drawn = next_offset_us();
+            let offset = if drawn < 0 {
+                drawn
+            } else {
+                drawn * window_us / 40_000
+            };
             let delay = std::time::Duration::from_micros(offset.unsigned_abs());
             let retype = {
                 let (table, next_schema) = (Arc::clone(&table), Arc::clone(&next_schema));
                 let rows = batch(&next_schema, &next_rows);
                 async move {
-                    table
+                    let started = std::time::Instant::now();
+                    let retyped = table
                         .overwrite_with_schema(common::single_batch_stream(rows), 4, &next_schema)
-                        .await
+                        .await;
+                    (retyped, started.elapsed())
                 }
             };
             let retyping = if offset < 0 {
@@ -1736,7 +1792,13 @@ async fn merge_racing_retypings(backend: BackendType) -> Result<(), Box<dyn std:
             };
             let merged =
                 tokio::time::timeout(std::time::Duration::from_secs(30), merging).await??;
-            tokio::time::timeout(std::time::Duration::from_secs(30), retyping).await???;
+            let (retyped, took) =
+                tokio::time::timeout(std::time::Duration::from_secs(30), retyping).await??;
+            retyped?;
+            recent.push_back(took);
+            if recent.len() > RACE_WINDOW_SAMPLES {
+                recent.pop_front();
+            }
 
             let mut failures = Vec::new();
             let end = match &merged {
@@ -1788,7 +1850,7 @@ async fn merge_racing_retypings(backend: BackendType) -> Result<(), Box<dyn std:
             .filter(|(_, _, _, failures)| !failures.is_empty())
             .collect();
         eprintln!(
-            "{name}: {} iterations, {} with failures; ends {ends:?}",
+            "{name}: {} iterations, {} with failures; ends {ends:?}; the join let go up to {narrowest_us} to {widest_us} us after a retyping started",
             failures_per_iteration.len(),
             failed.len()
         );
@@ -1810,6 +1872,10 @@ async fn merge_racing_retypings(backend: BackendType) -> Result<(), Box<dyn std:
     assert!(
         ended(MergeEnd::Ran) > 0 && ended(MergeEnd::RefusedPlannedBefore) > 0,
         "the merges ran before a retyping and were refused after one installed its schema, so they raced it: {report:#?}"
+    );
+    assert!(
+        ended(MergeEnd::RefusedRetyping) > 0,
+        "a merge was let go while a retyping ran and refused at admission: {report:#?}"
     );
     Ok(())
 }
