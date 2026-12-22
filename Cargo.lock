@@ -3700,6 +3700,7 @@ dependencies = [
  "serde_json",
  "snafu",
  "snmalloc-rs",
+ "tantivy",
  "telemetry",
  "tempfile",
  "test-framework",
@@ -3769,10 +3770,17 @@ dependencies = [
 name = "cayenne-text-search"
 version = "2.5.0-unstable"
 dependencies = [
+ "async-trait",
  "blake3",
+ "bytes",
+ "futures",
+ "insta",
+ "moka",
  "object_store 0.13.2",
  "snafu",
  "tantivy",
+ "tantivy-fst",
+ "tempfile",
  "tokio",
 ]
 

@@ -77,6 +77,9 @@ pub struct CayenneContext {
     /// The partial aggregate states of this table's data files that repeated
     /// aggregate queries reuse (see [`super::file_aggregate_cache`]).
     file_aggregate_cache: Arc<super::file_aggregate_cache::FileAggregateCache>,
+    /// Native full-text index state, such as the run header cache. One instance serves
+    /// every table on this context, including partition children.
+    full_text_index: Arc<crate::full_text_index::FullTextIndexState>,
     /// Shared `RuntimeEnv` from the main Spice runtime.
     ///
     /// Cayenne uses this `RuntimeEnv` for all internal `SessionContext`
@@ -337,6 +340,9 @@ impl CayenneContext {
             overwrite_inline_admission: Arc::new(Semaphore::new(1)),
             predicate_cache: Arc::default(),
             file_aggregate_cache: Arc::default(),
+            full_text_index: Arc::new(crate::full_text_index::FullTextIndexState::new(
+                crate::full_text_index::FullTextIndexConfig::default(),
+            )),
             runtime_env,
             live_actuators,
             ingest_stats: Arc::new(IngestStats::new()),
@@ -477,6 +483,11 @@ impl CayenneContext {
         &self,
     ) -> &Arc<super::file_aggregate_cache::FileAggregateCache> {
         &self.file_aggregate_cache
+    }
+
+    /// Native full-text index state shared by every table on this context.
+    pub(crate) fn full_text_index(&self) -> &Arc<crate::full_text_index::FullTextIndexState> {
+        &self.full_text_index
     }
 
     /// Get the Vortex configuration.
