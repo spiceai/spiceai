@@ -31914,11 +31914,11 @@ impl CayenneTableProvider {
         // Only a pass whose catalog records its picked files' rows is split: the row
         // check below then shows the groups' merges together passed each of their
         // rows to a writer once, so no group was dropped or read a file twice.
-        // A partitioned table's pass is never split: groups cut in pick order would
-        // give a key whose files fall in two groups a file from each, so the key
-        // would keep as many files as it had, and its write already encodes keys
-        // side by side.
-        let ranges = if one_writer && picked_row_count.is_some() && self.partition_key.is_none() {
+        // A partitioned table's pass is split by key first: a key whose files fell in
+        // two groups would keep a file from each, so each key goes to one group whole,
+        // and only a key larger than a group's share is cut, into parts of at least a
+        // Mid-tier file's worth each.
+        let groups = if one_writer && picked_row_count.is_some() {
             let sizes: Vec<u64> = picked_files
                 .files
                 .iter()
@@ -31947,7 +31947,21 @@ impl CayenneTableProvider {
                 0 => (max_groups, min_group_bytes),
                 forced => (forced, 0),
             };
-            super::compaction::merge_group_ranges(&sizes, max_groups, min_group_bytes)
+            if self.partition_key.is_some() {
+                let keys: Vec<Option<Arc<[String]>>> =
+                    picked_files.files.iter().map(file_partition_tags).collect();
+                super::compaction::partitioned_merge_groups(
+                    &keys,
+                    &sizes,
+                    max_groups,
+                    min_group_bytes,
+                )
+            } else {
+                super::compaction::merge_group_ranges(&sizes, max_groups, min_group_bytes)
+                    .into_iter()
+                    .map(Iterator::collect)
+                    .collect()
+            }
         } else {
             Vec::new()
         };
@@ -31955,10 +31969,18 @@ impl CayenneTableProvider {
         // attest as sorted) sizes its sort to the pool's free memory when it is
         // planned, as every other group does, and they all sort at once, so the pass
         // is planned again as one merge, whose sort spills where it must.
-        let grouped = if ranges.len() > 1 {
-            let groups: Vec<CapturedSnapshotFiles> = ranges
+        let grouped = if groups.len() > 1 {
+            let group_count = groups.len();
+            let groups: Vec<CapturedSnapshotFiles> = groups
                 .iter()
-                .map(|range| picked_files.narrowed_to(picked_files.files[range.clone()].to_vec()))
+                .map(|group| {
+                    picked_files.narrowed_to(
+                        group
+                            .iter()
+                            .map(|index| picked_files.files[*index].clone())
+                            .collect(),
+                    )
+                })
                 .collect();
             let planned = self
                 .plan_subset_merge_groups(&state, scan_snapshot_id, &scan_ordering, &order, &groups)
@@ -31980,7 +32002,7 @@ impl CayenneTableProvider {
                     tracing::debug!(
                         target: "cayenne::compaction",
                         table = %self.table_metadata.table_name,
-                        groups = ranges.len(),
+                        groups = group_count,
                         "A merge group's rows need a sort, so the pass merges as one group"
                     );
                     None
@@ -31990,7 +32012,7 @@ impl CayenneTableProvider {
                         target: "cayenne::compaction",
                         table = %self.table_metadata.table_name,
                         files = picked_files.files.len(),
-                        groups = ranges.len(),
+                        groups = group_count,
                         "Splitting a small-file compaction pass into merge groups"
                     );
                     Some(planned)
@@ -32002,7 +32024,7 @@ impl CayenneTableProvider {
                     tracing::debug!(
                         target: "cayenne::compaction",
                         table = %self.table_metadata.table_name,
-                        groups = ranges.len(),
+                        groups = group_count,
                         error = %e,
                         "Planning a pass's merge groups failed, so the pass merges as one group"
                     );
