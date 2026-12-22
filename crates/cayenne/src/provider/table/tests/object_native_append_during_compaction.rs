@@ -2972,9 +2972,27 @@ fn reported_counts(batches: &[RecordBatch]) -> Vec<u64> {
         .collect()
 }
 
+/// Run `UPDATE <placed> SET v = v + 1 WHERE id < 10` on `placed`'s provider:
+/// applied twice, it leaves `v + 2`.
+async fn increment_first_ten(placed: &Placed) -> datafusion::error::Result<Vec<RecordBatch>> {
+    let ctx = SessionContext::new();
+    let plan = placed
+        .provider
+        .update(
+            &ctx.state(),
+            vec![(
+                "v".to_string(),
+                datafusion::prelude::col("v") + datafusion::prelude::lit(1_i64),
+            )],
+            vec![datafusion::prelude::col("id").lt(datafusion::prelude::lit(10_i64))],
+        )
+        .await?;
+    collect(plan, ctx.task_ctx()).await
+}
+
 /// A held UPDATE whose first attempt is refused because a compaction committed
 /// while its legs ran runs again on the table the compaction left, and
-/// applies once: ids 0 through 9 take the new value, every other row is as
+/// applies once: ids 0 through 9 gain exactly 1, every other row is as
 /// seeded, now and after the table is reopened from the store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_update_refused_once_applies_on_its_second_attempt() {
@@ -2988,7 +3006,7 @@ async fn a_held_update_refused_once_applies_on_its_second_attempt() {
             note_attempt(&second_attempt),
         ],
     );
-    let update = update_first_ten(&placed).await;
+    let update = increment_first_ten(&placed).await;
     let left = BEFORE_HELD_COMMIT.lock().remove(placed.name);
     let counts = update.expect("the UPDATE applies on its second attempt");
     assert!(
@@ -2996,7 +3014,7 @@ async fn a_held_update_refused_once_applies_on_its_second_attempt() {
         "the first attempt was refused and a second one ran"
     );
     assert_eq!(reported_counts(&counts), vec![10], "the rows it matched");
-    let mut expected: Vec<(i64, i64)> = (0..10).map(|id| (id, -1)).collect();
+    let mut expected: Vec<(i64, i64)> = (0..10).map(|id| (id, id * 10 + 1)).collect();
     expected.extend(rows_in(10..SEEDED_WRITES * ROWS_PER_WRITE));
     expected.sort_unstable();
     assert_eq!(
