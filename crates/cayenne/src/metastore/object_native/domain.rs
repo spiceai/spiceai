@@ -1363,7 +1363,17 @@ impl Inner {
             Err(cayenne_metastore_actions::state::ApplyError::Lost {
                 table_id, guard, ..
             }) if crate::catalog::scope_changes_due(&self.outcomes.changed, None).is_empty() => {
-                return Err(CatalogError::ChangeOvertaken { table_id, guard });
+                let table_name = self
+                    .reader
+                    .state
+                    .tables
+                    .get(&table_id)
+                    .map_or_else(|| table_id.clone(), |table| table.name.clone());
+                return Err(CatalogError::ChangeOvertaken {
+                    table_id,
+                    table_name,
+                    guard,
+                });
             }
             applied => applied,
         };
@@ -3349,7 +3359,7 @@ mod tests {
             .await;
             assert!(
                 matches!(&lost, Err(CatalogError::ChangeOvertaken { guard, .. })
-                    if guard.starts_with("the source data file a.vortex of deletion vector")),
+                    if guard.starts_with("the data file a.vortex that deletion vector")),
                 "inline {inline}: {lost:?}"
             );
             crate::catalog::with_deferred_commits(
@@ -3386,8 +3396,15 @@ mod tests {
                 .await;
             assert!(
                 matches!(&lost, Err(CatalogError::ChangeOvertaken { guard, .. })
-                    if guard.ends_with("on an input is one the outputs apply")),
+                    if guard.ends_with("was added to an input after the compaction read it")),
                 "inline {inline}: {lost:?}"
+            );
+            let message = lost.as_ref().map_err(ToString::to_string).err();
+            assert!(
+                message.as_deref().is_some_and(|message| message.starts_with(
+                    "Failed to change table 't': another change to it landed first, so nothing was changed; retry the change. Cause: deletion vector "
+                )),
+                "the error names the table and what changed: {message:?}"
             );
             assert_eq!(
                 current_files(&domain, &table).await,
@@ -3458,7 +3475,7 @@ mod tests {
         assert!(
             matches!(&refused, Err(CatalogError::InvalidOperationNoSource { message })
                 if message.contains("stopped accepting changes")
-                    && message.contains("the source data file a.vortex of deletion vector")),
+                    && message.contains("the data file a.vortex that deletion vector")),
             "{refused:?}"
         );
         let next = domain

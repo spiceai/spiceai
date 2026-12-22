@@ -163,11 +163,13 @@ pub enum CatalogError {
     /// compaction retired. Nothing was changed: a compaction picks again, and
     /// a write fails with this error, so its caller can retry it.
     #[snafu(display(
-        "Failed to change table {table_id}: another change to it landed first, so nothing was changed; retry the change. Cause: {guard}"
+        "Failed to change table '{table_name}': another change to it landed first, so nothing was changed; retry the change. Cause: {guard}"
     ))]
     ChangeOvertaken {
         /// The table the change was for
         table_id: String,
+        /// Its name, or its id when the catalog no longer names it
+        table_name: String,
         /// What the other change altered
         guard: String,
     },

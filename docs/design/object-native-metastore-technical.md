@@ -1403,7 +1403,9 @@ pages of files it did not touch keep their bytes.
 outputs, applied_deletes }` applies only when:
 
 - `snapshot_id` is the table's current snapshot;
-- every input is a file of that snapshot's manifest;
+- every input is a file of that snapshot's manifest, and of no protected
+  snapshot's: the applied vectors retire table-wide, so a protected snapshot
+  naming an input would lose its deletes;
 - the position deletes whose target file is an input, matched by file name, are
   exactly `applied_deletes`: a delete that landed on an input after the
   compaction read it names rows the outputs still hold, and a vector the

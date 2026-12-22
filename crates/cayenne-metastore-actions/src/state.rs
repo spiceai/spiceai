@@ -457,6 +457,15 @@ impl DatasetState {
             let Ok(record) = Record::decode(prepare.actions.as_slice()) else {
                 continue;
             };
+            // The check reads only the vectors a record adds.
+            if !record.actions.iter().any(|action| {
+                matches!(
+                    action.kind,
+                    Some(Kind::AddDeleteFiles(_) | Kind::AddInlineDeleteFiles(_))
+                )
+            }) {
+                continue;
+            }
             // Built as `prepare` builds its own, so both apply the same steps.
             let mut scratch = DatasetState::default();
             for table_id in &prepare.footprint {
@@ -531,7 +540,7 @@ impl DatasetState {
                         action: action.name(),
                         table_id: added.table_id.clone(),
                         guard: format!(
-                            "the source data file {} of deletion vector {} is live",
+                            "the data file {} that deletion vector {} deletes from is no longer live: a compaction replaced it",
                             file_name(source),
                             dv.path
                         ),
@@ -1018,7 +1027,7 @@ impl DatasetState {
         let table = self.table(name, &a.table_id)?;
         if table.current_snapshot_id != a.snapshot_id {
             return Err(lost(format!(
-                "current snapshot is {}, found {}",
+                "snapshot {} is no longer current: {} is",
                 a.snapshot_id, table.current_snapshot_id
             )));
         }
@@ -1043,10 +1052,21 @@ impl DatasetState {
             let key: FileKey = (Arc::clone(&snapshot), Arc::from(input.as_str()));
             if !table.files.contains_key(&key) {
                 return Err(lost(format!(
-                    "input {input} is a file of snapshot {}",
+                    "input {input} is no longer a file of snapshot {}",
                     a.snapshot_id
                 )));
             }
+        }
+        // No protected snapshot names an input: the applied vectors retire
+        // table-wide, so such a snapshot would lose its deletes.
+        if let Some((protected, path)) = table.files.keys().find(|(owner, path)| {
+            owner.as_ref() != a.snapshot_id
+                && table.groups.contains_key(owner.as_ref())
+                && input_names.contains(file_name(path))
+        }) {
+            return Err(lost(format!(
+                "protected snapshot {protected} now names input {path}"
+            )));
         }
         // The deletion vectors on the inputs are exactly the ones the outputs
         // apply: one added after the compaction read its inputs names rows
@@ -1067,12 +1087,12 @@ impl DatasetState {
             let gone = applied.difference(&on_inputs).next();
             return Err(lost(match (unapplied, gone) {
                 (Some(id), _) => {
-                    format!("deletion vector {id} on an input is one the outputs apply")
+                    format!("deletion vector {id} was added to an input after the compaction read it")
                 }
                 (None, Some(id)) => {
-                    format!("applied deletion vector {id} is on an input of the replace")
+                    format!("applied deletion vector {id} is no longer on an input")
                 }
-                (None, None) => "applied deletion vectors are the inputs' ones".to_string(),
+                (None, None) => "the inputs' deletion vectors changed".to_string(),
             }));
         }
         for input in &a.inputs {
@@ -3465,40 +3485,47 @@ mod tests {
     #[test]
     fn a_replace_is_refused_unless_every_guard_holds() {
         // (case, records before, the replace, guard, lost a race)
-        let cases: [(&str, Vec<Action>, Action, &str, bool); 8] = [
+        let cases: [(&str, Vec<Action>, Action, &str, bool); 9] = [
             (
                 "stale snapshot",
                 vec![files("t", "s2", &["x"]), set_current("t", "s2")],
                 replace("s", &["a", "b"], &["m"], &["d1"]),
-                "current snapshot is s, found s2",
+                "snapshot s is no longer current: s2 is",
                 true,
             ),
             (
                 "input already replaced",
                 vec![replace("s", &["a", "b"], &["m"], &["d1"])],
                 replace("s", &["b", "c"], &["n"], &[]),
-                "input b is a file of snapshot s",
+                "input b is no longer a file of snapshot s",
                 true,
             ),
             (
                 "delete added after the capture",
                 vec![position_dv("d2", "b")],
                 replace("s", &["a", "b"], &["m"], &["d1"]),
-                "deletion vector d2 on an input is one the outputs apply",
+                "deletion vector d2 was added to an input after the compaction read it",
                 true,
             ),
             (
                 "applied delete replaced",
                 vec![remove_dvs("t", &["d1"]), position_dv("d3", "a")],
                 replace("s", &["a", "b"], &["m"], &["d1"]),
-                "deletion vector d3 on an input is one the outputs apply",
+                "deletion vector d3 was added to an input after the compaction read it",
                 true,
             ),
             (
                 "applied delete is not on an input",
                 vec![],
                 replace("s", &["b", "c"], &["m"], &["d1"]),
-                "applied deletion vector d1 is on an input of the replace",
+                "applied deletion vector d1 is no longer on an input",
+                true,
+            ),
+            (
+                "a protected snapshot names an input",
+                vec![files("t", "p", &["a"]), set_group("t", "p")],
+                replace("s", &["a", "b"], &["m"], &["d1"]),
+                "protected snapshot p now names input a",
                 true,
             ),
             (
@@ -3576,7 +3603,7 @@ mod tests {
         let in_object = written(&state, position_dv("d2", "b"));
         assert!(
             matches!(&in_object, Err(ApplyError::Lost { guard, .. })
-                if guard == "the source data file b of deletion vector data/deletions/d2.arrow is live"),
+                if guard == "the data file b that deletion vector data/deletions/d2.arrow deletes from is no longer live: a compaction replaced it"),
             "{in_object:?}"
         );
         let mut inline = position_dv("d3", "b");
