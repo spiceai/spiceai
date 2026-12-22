@@ -1058,12 +1058,23 @@ impl DatasetState {
             }
         }
         // No protected snapshot names an input: the applied vectors retire
-        // table-wide, so such a snapshot would lose its deletes.
-        if let Some((protected, path)) = table.files.keys().find(|(owner, path)| {
-            owner.as_ref() != a.snapshot_id
-                && table.groups.contains_key(owner.as_ref())
-                && input_names.contains(file_name(path))
-        }) {
+        // table-wide, so such a snapshot would lose its deletes. Only the
+        // protected snapshots' own files are read, so a table with none (every
+        // table that compacts in place) pays nothing here.
+        let protected_input = table
+            .groups
+            .keys()
+            .filter(|group| group.as_str() != a.snapshot_id)
+            .find_map(|group| {
+                let owner: Arc<str> = Arc::from(group.as_str());
+                table
+                    .files
+                    .range((Arc::clone(&owner), Arc::from(""))..)
+                    .take_while(|((file_owner, _), _)| *file_owner == owner)
+                    .find(|((_, path), _)| input_names.contains(file_name(path)))
+                    .map(|((_, path), _)| (Arc::clone(&owner), Arc::clone(path)))
+            });
+        if let Some((protected, path)) = protected_input {
             return Err(lost(format!(
                 "protected snapshot {protected} now names input {path}"
             )));
