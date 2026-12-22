@@ -4211,6 +4211,13 @@
             ],
             "description": "An optional name for the participant. Provides the model information to differentiate between participants of the same role."
           },
+          "reasoning_content": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The reasoning the model produced for this message, as an earlier response gave it in\n[`ChatCompletionResponseMessage::reasoning_content`]. Not part of the `OpenAI` API: a\nclient of a reasoning model sends it back so that the model's chat template can render it.\nAbsent when `None`, so it is never `null` on the wire."
+          },
           "refusal": {
             "type": [
               "string",
