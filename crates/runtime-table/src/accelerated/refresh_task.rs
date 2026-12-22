@@ -4448,9 +4448,11 @@ pub(crate) fn retry_from_df_error(error: DataFusionError) -> RetryError<super::E
     }
     // Data a connector refused as a compression bomb would expand as far again, and a
     // query over the request bound would be refused again, so neither is asked for again,
-    // however the scan marked the failure.
+    // however the scan marked the failure. Nor is an embedding model that returned
+    // vectors of the wrong size, which it would return again.
     if data_components::refusal::is_compression_refusal(&error)
         || data_components::refusal::is_request_bound_refusal(&error)
+        || runtime_search::embeddings::is_wrong_dimensions(&error)
     {
         return RetryError::permanent(super::Error::FailedToRefreshDataset {
             source: find_datafusion_root(error),
