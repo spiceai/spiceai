@@ -168,8 +168,8 @@ pub enum CatalogError {
     ChangeOvertaken {
         /// The table the change was for
         table_id: String,
-        /// How the message names the table: `table 'name'`, or, once the
-        /// catalog no longer names it, `the table with id \`id\``
+        /// How the message names the table: its name in single quotes, or,
+        /// once the catalog no longer names it, its id in backticks
         table: String,
         /// What the other change altered
         guard: String,
