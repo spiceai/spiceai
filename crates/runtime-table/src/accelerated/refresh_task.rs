@@ -4640,7 +4640,7 @@ fn error_chain_matches(error: &dyn std::error::Error, predicate: fn(&str) -> boo
     false
 }
 
-fn inner_err_from_retry_ref(error: &RetryError<super::Error>) -> &super::Error {
+pub(crate) fn inner_err_from_retry_ref(error: &RetryError<super::Error>) -> &super::Error {
     match error {
         RetryError::Permanent(inner_err) | RetryError::Transient { err: inner_err, .. } => {
             inner_err

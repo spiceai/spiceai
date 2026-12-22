@@ -378,7 +378,7 @@ impl TableSink {
             start.elapsed().as_secs_f64(),
             collect_start.elapsed().as_secs_f64()
         );
-        finalized.map_err(|error| super::after_commit(retry_from_df_error(error)))
+        finalized.map_err(|error| super::after_commit(retry_from_df_error(error), overwrite))
     }
 }
 

@@ -1707,7 +1707,11 @@ impl Builder {
         refresher.disable_federation(self.disable_federation);
         refresher.with_metrics(self.metrics);
         if let Some(synchronize_with) = &self.synchronize_with {
-            refresher.synchronize_with(synchronize_with.clone());
+            refresher.synchronize_with(
+                synchronize_with
+                    .clone()
+                    .with_engine_type_rewrites(self.engine_type_rewrites),
+            );
         }
         if let Some(semaphore) = self.refresh_semaphore {
             refresher.semaphore(semaphore);
