@@ -1321,13 +1321,15 @@ fn repository_identity(repo_url: &str) -> String {
 
 /// The directory name of a repository's default cache: a readable form of its identity, then a
 /// digest of it. The readable form alone is not unique, because `/`, `:` and `_` all read as `_`,
-/// so `host/a/b_c` and `host/a_b/c` would share one clone.
+/// so `host/a/b_c` and `host/a_b/c` would share one clone. It is cut short so that a long URL still
+/// makes a file name, which most file systems limit to 255 bytes.
 fn default_cache_dir_name(repo_url: &str) -> String {
     let identity = repository_identity(repo_url);
     let readable = identity
         .replace("https://", "")
         .replace("git@", "")
         .replace([':', '/'], "_");
+    let readable = &readable[..readable.floor_char_boundary(200)];
     let digest = Sha256::digest(identity.as_bytes());
     let suffix = digest[..8].iter().fold(String::new(), |mut hex, byte| {
         let _ = write!(hex, "{byte:02x}");
@@ -2480,6 +2482,19 @@ mod tests {
         assert_eq!(names.len(), urls.len(), "{names:?}");
         for name in &names {
             assert!(!name.contains(['/', ':']), "one path component: {name}");
+        }
+    }
+
+    #[test]
+    fn a_long_url_still_makes_a_file_name() {
+        for group in ["group/", "\u{e9}\u{6f22}/"] {
+            let groups = group.repeat(100);
+            let names = ["one", "two"].map(|repo| {
+                let name = default_cache_dir_name(&format!("git@example.com:{groups}{repo}"));
+                assert!(name.len() <= 255, "{} bytes: {name}", name.len());
+                name
+            });
+            assert_ne!(names[0], names[1], "the digest covers the whole URL");
         }
     }
 
