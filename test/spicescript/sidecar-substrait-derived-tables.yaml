@@ -1,17 +1,18 @@
 # A sidecar sends its plan to the upstream as Substrait, which has no subquery
 # alias, so the upstream decodes derived tables with no name while the columns
-# above them still name the relation inside. Over a federated PostgreSQL
-# upstream it then wrote SQL PostgreSQL rejected: `GROUP BY ... ORDER BY` and
-# joins with an aggregating subquery (#17555), `INTERSECT` and `EXCEPT`
-# (#17556), and it refused a join with a `LIMIT` subquery (#17557). The
-# unparser now names those derived tables (spiceai/datafusion#344).
+# above them still name the relation inside. The upstream must name those
+# derived tables so the SQL it sends the source binds: `GROUP BY ... ORDER BY`
+# and joins with an aggregating subquery (#17555), `INTERSECT` and `EXCEPT`
+# (#17556), and a join with a `LIMIT` subquery (#17557). Guards
+# spiceai/datafusion#344 and spiceai/datafusion#346.
 name: sidecar-substrait-derived-tables
 duration: 27s
 description: >
   Through a sidecar over an upstream that federates to PostgreSQL, MySQL,
   DuckDB or ClickHouse, grouped and sorted queries, joins with aggregating,
   DISTINCT and LIMIT subqueries, self joins, and INTERSECT and EXCEPT with
-  and without filters answer as PostgreSQL does over the same rows.
+  and without filters answer as PostgreSQL does over the same rows, in
+  order where they sort, also over columns named in mixed case.
 
 sources:
   backend: { kind: '${matrix.backend}' }
@@ -27,6 +28,7 @@ spicepod:
   datasets:
     - { from: '${matrix.backend}:t', name: t, params: '${sources.backend.params}' }
     - { from: '${matrix.backend}:u', name: u, params: '${sources.backend.params}' }
+    - { from: '${matrix.backend}:m', name: mt, params: '${sources.backend.params}' }
 
 sidecar:
   spicepod:
@@ -39,6 +41,9 @@ sidecar:
         params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
       - from: spice.ai:u
         name: u
+        params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
+      - from: spice.ai:mt
+        name: mt
         params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
 
 defaults:
@@ -66,11 +71,26 @@ steps:
           - { name: id, sequence: 1 }
           - { name: g, choice: [a, c, e, g, h], nulls: 0.05 }
     mirror: ref
+  - generate:
+      backend:
+        table: m
+        rows: 120
+        seed: 17557
+        primary-key: Id
+        columns:
+          - { name: Id, sequence: 1 }
+          - { name: Grp, choice: [a, b, c, g], nulls: 0.05 }
+          - { name: Val, int: [0, 100], nulls: 0.05 }
+    mirror: ref
   - start: {}
   # #17555: a sort over an aggregate, a join with an aggregating subquery, and
   # a filtered INTERSECT.
   - query: SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g
   - query: SELECT g, sum(v) AS s FROM t GROUP BY g ORDER BY s DESC, g
+  # The same, compared in order: rows are compared in order only under a
+  # top-level `ORDER BY ... LIMIT`, and there are at most 7 groups.
+  - query: SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g LIMIT 100
+  - query: SELECT g, sum(v) AS s FROM t GROUP BY g ORDER BY s DESC, g LIMIT 100
   - query: SELECT g, count(*) AS n FROM t GROUP BY g
   - query: SELECT u.id, s.total FROM (SELECT g, sum(v) AS total FROM t GROUP BY g) s JOIN u ON u.g = s.g
   - query: SELECT u.id FROM (SELECT DISTINCT g FROM t) s JOIN u ON u.g = s.g
@@ -85,3 +105,13 @@ steps:
   - query: SELECT o.id, u.g FROM (SELECT id, g FROM t ORDER BY id LIMIT 20) o JOIN u ON o.g = u.g
   - query: SELECT o.id, u.g FROM (SELECT * FROM t ORDER BY id LIMIT 20) o JOIN u ON o.g = u.g
   - query: SELECT s.g, s.n FROM (SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g LIMIT 3) s JOIN u ON u.g = s.g
+  # Columns named in mixed case, which the references above a derived table
+  # must quote.
+  - query: SELECT "Grp", count(*) AS n FROM mt GROUP BY "Grp" ORDER BY "Grp" LIMIT 100
+    oracle-sql: SELECT "Grp", count(*) AS n FROM m GROUP BY "Grp" ORDER BY "Grp" LIMIT 100
+  - query: SELECT u.id, s.total FROM (SELECT "Grp", sum("Val") AS total FROM mt GROUP BY "Grp") s JOIN u ON u.g = s."Grp"
+    oracle-sql: SELECT u.id, s.total FROM (SELECT "Grp", sum("Val") AS total FROM m GROUP BY "Grp") s JOIN u ON u.g = s."Grp"
+  - query: SELECT "Grp" FROM mt WHERE "Val" > 15 INTERSECT SELECT g FROM u
+    oracle-sql: SELECT "Grp" FROM m WHERE "Val" > 15 INTERSECT SELECT g FROM u
+  - query: SELECT o."Id", u.g FROM (SELECT "Id", "Grp" FROM mt ORDER BY "Id" LIMIT 20) o JOIN u ON o."Grp" = u.g
+    oracle-sql: SELECT o."Id", u.g FROM (SELECT "Id", "Grp" FROM m ORDER BY "Id" LIMIT 20) o JOIN u ON o."Grp" = u.g

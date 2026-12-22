@@ -1254,6 +1254,13 @@ mod tests {
 
     /// `batches` as sorted text rows.
     fn rows_of(batches: &[datafusion::arrow::array::RecordBatch]) -> Rows {
+        let mut rows = rows_in_order(batches);
+        rows.sort();
+        rows
+    }
+
+    /// `batches` as text rows, in the order they hold them.
+    fn rows_in_order(batches: &[datafusion::arrow::array::RecordBatch]) -> Rows {
         use datafusion::arrow::array::{Array, AsArray};
         use datafusion::arrow::compute::cast;
 
@@ -1276,7 +1283,6 @@ mod tests {
                 );
             }
         }
-        rows.sort();
         rows
     }
 
@@ -1700,12 +1706,11 @@ mod tests {
 
     /// `SQLite` flattens a derived table into the query that selects from it and
     /// then evaluates a volatile output once for each reference to it, unless a
-    /// `LIMIT` inside the derived table stops it. The unparser moved the
-    /// `ORDER BY` and `LIMIT` below a projection up to the query above, so each
-    /// row of `SELECT r AS s, r AS u FROM (SELECT id, random() AS r FROM t
-    /// ORDER BY id LIMIT 10)` came back from `SQLite` with two different values.
-    /// Runs the unparsed SQL on `SQLite`, which draws a new `random()` on every
-    /// call. Guards spiceai/datafusion#343.
+    /// `LIMIT` inside the derived table stops it. So the `ORDER BY` and `LIMIT`
+    /// below a projection must stay inside the derived table, or each row of
+    /// `SELECT r AS s, r AS u FROM (SELECT id, random() AS r FROM t ORDER BY id
+    /// LIMIT 10)` holds two different values. Runs the unparsed SQL on `SQLite`,
+    /// which draws a new `random()` on every call. Guards spiceai/datafusion#343.
     #[test]
     fn a_row_limit_beside_a_volatile_output_keeps_one_value_per_row() {
         use rusqlite::types::Value;
@@ -1770,16 +1775,17 @@ mod tests {
     }
 
     /// The rows `SQLite` returns for `sql` over `t(id, g, v)` and `u(id, g)`
-    /// holding the rows of [`substrait_round_trip_context`], as sorted text.
+    /// holding the rows of [`substrait_round_trip_context`], as text in the order
+    /// `SQLite` returns them.
     fn sqlite_rows_over_t_and_u(sql: &str) -> Result<Rows, String> {
         use rusqlite::types::ValueRef;
 
         let conn = rusqlite::Connection::open_in_memory().expect("open SQLite");
         conn.execute_batch(
             "CREATE TABLE t (id INTEGER NOT NULL, g TEXT, v INTEGER);
-             INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30), (4, 'c', 40), (5, 'b', 50);
+             INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', 30), (4, 'c', 40), (5, 'b', 50), (6, NULL, 60);
              CREATE TABLE u (id INTEGER NOT NULL, g TEXT);
-             INSERT INTO u VALUES (1, 'a'), (2, 'c'), (3, 'd');",
+             INSERT INTO u VALUES (1, 'a'), (2, 'c'), (3, 'd'), (4, NULL);",
         )
         .expect("create t and u");
         let mut statement = conn
@@ -1803,13 +1809,13 @@ mod tests {
             })
             .and_then(Iterator::collect::<Result<Rows, _>>)
             .map_err(|error| format!("SQLite failed running it: {error}"))?;
-        rows.sort();
         Ok(rows)
     }
 
     /// `t(id, g, v)` and `u(id, g)`: `t` has groups `a`, `b`, `c` with two rows in
     /// `a` and `b`, and `u` shares `a` and `c` with it and adds `d`, so a join that
-    /// lost its grouping returns duplicate rows.
+    /// lost its grouping returns duplicate rows. Each has a row whose `g` is NULL,
+    /// which is a group of its own, sorts last, and joins nothing.
     fn substrait_round_trip_context() -> SessionContext {
         use datafusion::arrow::array::{Int32Array, RecordBatch, StringArray};
         use datafusion::datasource::MemTable;
@@ -1823,9 +1829,16 @@ mod tests {
         let t_rows = RecordBatch::try_new(
             Arc::clone(&t),
             vec![
-                Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])),
-                Arc::new(StringArray::from(vec!["a", "b", "a", "c", "b"])),
-                Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50])),
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5, 6])),
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    Some("b"),
+                    Some("a"),
+                    Some("c"),
+                    Some("b"),
+                    None,
+                ])),
+                Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50, 60])),
             ],
         )
         .expect("build t");
@@ -1841,8 +1854,13 @@ mod tests {
         let u_rows = RecordBatch::try_new(
             Arc::clone(&u),
             vec![
-                Arc::new(Int32Array::from(vec![1, 2, 3])),
-                Arc::new(StringArray::from(vec!["a", "c", "d"])),
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec![
+                    Some("a"),
+                    Some("c"),
+                    Some("d"),
+                    None,
+                ])),
             ],
         )
         .expect("build u");
@@ -1857,13 +1875,12 @@ mod tests {
     /// Regression test for #17555, #17556 and #17557. A sidecar sends its
     /// optimized plan to the upstream as Substrait, which has no subquery alias,
     /// so the plan the upstream decodes has derived tables with no name while the
-    /// columns above them still name the relation inside. The upstream wrote SQL
-    /// that the source rejected (`missing FROM-clause entry for table "t"`,
-    /// `column "count(Int64(1))" does not exist`), or refused a join over a
-    /// `LIMIT` subquery. Each query goes the sidecar's way, through Substrait,
-    /// and the decoded plan, as decoded and once optimized again as the upstream
-    /// does, is unparsed for `SQLite` and must return `DataFusion`'s rows for the
-    /// query. Guards spiceai/datafusion#344.
+    /// columns above them still name the relation inside; the unparser must name
+    /// those derived tables so the columns still bind. Each query goes the
+    /// sidecar's way, through Substrait, and the decoded plan, as decoded and once
+    /// optimized again as the upstream does, is unparsed for `SQLite` and must
+    /// return `DataFusion`'s rows for the query, in order for a query that sorts.
+    /// Guards spiceai/datafusion#344 and spiceai/datafusion#346.
     #[tokio::test]
     async fn a_plan_decoded_from_substrait_unparses_to_the_querys_rows() {
         use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
@@ -1871,9 +1888,15 @@ mod tests {
 
         let ctx = substrait_round_trip_context();
         let mut failures = Vec::new();
-        let queries = [
+        // Rows are compared in order for the queries whose top level sorts on a
+        // unique key, and as a multiset for the rest.
+        let ordered = [
             "SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g",
-            "SELECT g, sum(v) AS s FROM t GROUP BY g ORDER BY s DESC",
+            "SELECT g, sum(v) AS s FROM t GROUP BY g ORDER BY s DESC, g",
+        ];
+        let queries = [
+            ordered[0],
+            ordered[1],
             "SELECT u.id, s.total FROM (SELECT g, sum(v) AS total FROM t GROUP BY g) s JOIN u ON u.g = s.g",
             "SELECT u.id FROM (SELECT DISTINCT g FROM t) s JOIN u ON u.g = s.g",
             "SELECT g FROM t WHERE v > 15 INTERSECT SELECT g FROM u",
@@ -1886,14 +1909,19 @@ mod tests {
             "SELECT t.id FROM (SELECT DISTINCT g FROM t) s JOIN t ON t.g = s.g",
         ];
         for query in queries {
-            let expected = rows_of(
-                &ctx.sql(query)
-                    .await
-                    .unwrap_or_else(|error| panic!("plan {query}: {error}"))
-                    .collect()
-                    .await
-                    .unwrap_or_else(|error| panic!("run {query}: {error}")),
-            );
+            let in_order = ordered.contains(&query);
+            let batches = ctx
+                .sql(query)
+                .await
+                .unwrap_or_else(|error| panic!("plan {query}: {error}"))
+                .collect()
+                .await
+                .unwrap_or_else(|error| panic!("run {query}: {error}"));
+            let expected = if in_order {
+                rows_in_order(&batches)
+            } else {
+                rows_of(&batches)
+            };
             assert!(!expected.is_empty(), "{query}: the oracle returned no rows");
             let sent = ctx
                 .sql(query)
@@ -1918,7 +1946,12 @@ mod tests {
                         continue;
                     }
                 };
-                match sqlite_rows_over_t_and_u(&sql) {
+                match sqlite_rows_over_t_and_u(&sql).map(|mut rows| {
+                    if !in_order {
+                        rows.sort();
+                    }
+                    rows
+                }) {
                     Ok(rows) if rows == expected => {}
                     Ok(rows) => failures.push(format!(
                         "{query} ({stage}): SQLite returned {rows:?}, not {expected:?}, for {sql}"
