@@ -3603,6 +3603,65 @@ async fn a_compaction_in_place_the_store_refused_deletes_only_its_outputs() {
     assert_eq!(fixture.reopened_ids().await, (0..400).collect::<Vec<i64>>());
 }
 
+/// A protected snapshot published while a compaction in place encodes can
+/// name a file under an input's path, so the pass gives up under writers
+/// rather than retire the inputs' deletes table-wide: it commits nothing and
+/// deletes only its outputs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_protected_snapshot_published_during_a_compaction_in_place_aborts_it() {
+    let fixture = InPlaceFixture::new("in_place_protected").await;
+    let provider = &fixture.provider;
+    let listed = list_current(provider).await;
+    let candidate = subset_candidate_of_first_two(&listed.files);
+    let named_before = fixture.named().await;
+    let objects_before = fixture.data_objects().await;
+    let generation_before = provider.current_dir_generation.load(Ordering::Relaxed);
+    assert!(
+        provider.protected_snapshots.load().is_empty(),
+        "fixture: no protected snapshot, so the pass is eligible"
+    );
+
+    let protected = Arc::clone(&provider.protected_snapshots);
+    *provider.test_pre_rewrite_commit_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            protected.rcu(|current| {
+                let mut map = (**current).clone();
+                map.insert("published-during-encode".to_string(), 0);
+                Arc::new(map)
+            });
+        })
+    }));
+    let outcome = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        )
+        .await;
+    assert!(
+        provider.test_pre_rewrite_commit_hook.lock().is_none(),
+        "the pass reached its commit"
+    );
+    assert_eq!(
+        (
+            outcome.as_ref().ok().copied(),
+            fixture.named().await == named_before,
+            fixture.data_objects().await == objects_before,
+            provider.current_dir_generation.load(Ordering::Relaxed) == generation_before,
+        ),
+        (Some(false), true, true, true),
+        "outcome ({outcome:?}), the manifest unchanged, only the inputs' objects, nothing published"
+    );
+    provider
+        .protected_snapshots
+        .store(Arc::new(std::collections::HashMap::new()));
+    assert_eq!(
+        scan_sorted_ids(provider).await,
+        (0..400).collect::<Vec<i64>>()
+    );
+}
+
 /// A scan between a compaction's commit in place and its publish lists the
 /// committed manifest, which names the outputs and not the inputs, under the
 /// position deletes in memory, which still name the inputs: it reads every live
