@@ -237,7 +237,7 @@ pub(crate) struct ShapeKey {
     /// `plan` and `residual` hashed once, so a lookup does not walk them.
     hash: u64,
     /// Whether the plan's form keeps a file's state small: no groups, or groups
-    /// of time buckets, and functions whose states are single values. Follows
+    /// of time buckets, and functions whose states are a few values. Follows
     /// from `plan`, so it is not compared.
     small: bool,
     /// The count of rows its states hold, if they hold one. Follows from `plan`
@@ -425,8 +425,9 @@ struct SeenShapes {
     /// second index contains only ticks with an unprovable file set.
     recency: BTreeMap<u64, Arc<ShapeKey>>,
     unprovable_ticks: BTreeSet<u64>,
-    /// The shapes other than totals that count rows, by the rows they count
-    /// (see [`RowCount::rows`]), as [`Tracked::counted_by`] names them.
+    /// The shapes other than totals that count rows and whose files are cached,
+    /// by the rows they count (see [`RowCount::rows`]), as
+    /// [`Tracked::counted_by`] names them.
     counting: HashMap<Arc<ShapeKey>, Vec<(u64, usize)>>,
     /// Files in every shape's `unprovable`, at most [`MAX_UNPROVABLE_FILES`].
     unprovable_files: usize,
@@ -474,16 +475,9 @@ impl SeenShapes {
         }
         let entry = self.seen.entry(Arc::clone(key));
         let shape = Arc::clone(entry.key());
-        let counting = &mut self.counting;
         let last_id = &mut self.last_id;
         let seen = entry.or_insert_with(|| {
             *last_id += 1;
-            if let Some(count) = key.row_count.as_ref().filter(|count| !count.total) {
-                counting
-                    .entry(Arc::clone(&count.rows))
-                    .or_default()
-                    .push((*last_id, count.column));
-            }
             Seen {
                 id: *last_id,
                 schema: Arc::clone(schema),
@@ -502,6 +496,14 @@ impl SeenShapes {
         }
         seen.last = clock;
         let first_run = seen.runs < ADMIT_AFTER_RUNS;
+        if seen.runs == if shape.small { 1 } else { ADMIT_AFTER_RUNS }
+            && let Some(count) = shape.row_count.as_ref().filter(|count| !count.total)
+        {
+            self.counting
+                .entry(Arc::clone(&count.rows))
+                .or_default()
+                .push((seen.id, count.column));
+        }
         (!seen.oversized && (!first_run || shape.small)).then(|| Tracked {
             id: seen.id,
             schema: Arc::clone(&seen.schema),
@@ -866,7 +868,6 @@ impl FileAggregateCache {
         if fill.first_run && bytes > MAX_FIRST_RUN_ENTRY_BYTES {
             return;
         }
-        let mut fills = self.fills.lock();
         let (key, state) = (fill.key.clone(), Arc::from(compacted));
         let mut store = self.store.lock();
         let kept = if fill.first_run {
@@ -878,7 +879,6 @@ impl FileAggregateCache {
         if kept {
             self.counters.inserts.fetch_add(1, Ordering::Relaxed);
         }
-        fills.remove(&fill.key);
     }
 
     /// Stops caching `shape`: one of its files' states is too large.
@@ -993,6 +993,8 @@ impl Fill {
     }
 }
 
+/// Only this removes a fill's key, after its state is kept or given up: a
+/// second removal could take the key of a later fill of the same file.
 impl Drop for Fill {
     fn drop(&mut self) {
         self.cache.fills.lock().remove(&self.key);
@@ -1080,6 +1082,72 @@ mod tests {
         assert!(seen.record(&shape, &schema).is_some());
         seen.mark_oversized(&shape);
         assert!(seen.record(&shape, &schema).is_none());
+    }
+
+    /// A total is offered the counts of a grouped shape only once that shape's
+    /// files are cached: from its second run, or its first when it is small.
+    #[test]
+    fn a_total_looks_only_at_shapes_that_are_cached() {
+        let counts = |tag, small, total| {
+            Arc::new(
+                ShapeKey::new(Arc::from(vec![Part::Tag(tag)]), Vec::new()).with_state(
+                    small,
+                    Some(RowCount {
+                        rows: shape("rows"),
+                        column: 0,
+                        total,
+                    }),
+                ),
+            )
+        };
+        let (total, by_host, by_minute) = (
+            counts("total", true, true),
+            counts("by host", false, false),
+            counts("by minute", true, false),
+        );
+        let (mut seen, schema) = (SeenShapes::default(), schema());
+        let mut offered = |run: &Arc<ShapeKey>| {
+            seen.record(run, &schema);
+            seen.record(&total, &schema)
+                .map(|total| total.counted_by.len())
+        };
+        assert_eq!(offered(&by_host), Some(0));
+        assert_eq!(offered(&by_host), Some(1));
+        assert_eq!(offered(&by_minute), Some(2));
+        assert_eq!(offered(&by_minute), Some(2), "named once");
+    }
+
+    /// A fill whose state was not kept holds its place until it is dropped, and
+    /// then leaves the place of a later fill of the same file alone.
+    #[test]
+    fn a_finished_fill_never_frees_a_later_fill() {
+        let store: &'static Mutex<Store<EntryKey, Arc<[RecordBatch]>>> =
+            Box::leak(Box::new(Mutex::new(Store::new(0))));
+        let cache = Arc::new(FileAggregateCache {
+            id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            store,
+            seen: Mutex::default(),
+            fills: Mutex::default(),
+            counters: Counters::default(),
+        });
+        let (shape, schema) = (shape("s"), schema());
+        cache.consult(&shape, &schema, &[], |_| false);
+        let tracked = cache
+            .consult(&shape, &schema, &[], |_| false)
+            .expect("a second run is tracked");
+        let fill = || match cache.lookup("f.vortex", 1, None, &tracked) {
+            Lookup::Fill(fill) => Some(fill),
+            Lookup::Hit(_) | Lookup::Busy => None,
+        };
+        let first = fill().expect("the file is free");
+        first.record(&batch(1)[0]);
+        first.partition_finished(1);
+        assert!(fill().is_none(), "the first fill is still there");
+        drop(first);
+        let second = fill().expect("the file is free again");
+        assert!(fill().is_none(), "the second fill is running");
+        drop(second);
+        assert!(fill().is_some());
     }
 
     /// Queries that never come back leave the states in use where they are:
