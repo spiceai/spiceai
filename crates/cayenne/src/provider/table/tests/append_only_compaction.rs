@@ -3840,9 +3840,17 @@ async fn a_compaction_in_place_that_writes_no_file_reads_back_by_its_inputs() {
             .await;
         let named = fixture.named().await;
         let live: Vec<i64> = (200..400).collect();
+        // An outcome the read-back could not decide names the files the head
+        // holds; a refused record that read back as not landed keeps the
+        // store's own error.
+        let undecided = outcome
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.to_string().contains("of the compaction's"));
         assert_eq!(
             (
                 outcome.as_ref().ok().copied(),
+                undecided,
                 named == named_before,
                 picked.intersection(&named).count(),
                 provider.refuses_work_until_reload(),
@@ -3850,12 +3858,13 @@ async fn a_compaction_in_place_that_writes_no_file_reads_back_by_its_inputs() {
             ),
             (
                 lost_answer.then_some(true),
+                false,
                 !lost_answer,
                 if lost_answer { 0 } else { 2 },
                 false,
                 live.clone(),
             ),
-            "{name}: outcome ({outcome:?}), the manifest unchanged, the picked files named, refusing work, rows"
+            "{name}: outcome ({outcome:?}), undecided, the manifest unchanged, the picked files named, refusing work, rows"
         );
         assert_eq!(
             fixture.reopened_ids().await,
