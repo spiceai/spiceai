@@ -177,6 +177,7 @@ steps:
     oracle-sql: SELECT id, v FROM churn_src
   # An overwrite: the full refresh replaces the table's rows with the source's,
   # then writes, deletes and passes run on the new snapshot.
+  - mark-metrics: churn_overwrite
   - source-exec:
       src: |
         DELETE FROM churn_src;
@@ -195,10 +196,12 @@ steps:
   - wait-metric:
       name: cayenne_compaction_outcome_total
       labels: { table: churn_ev, kind: subset_current, outcome: committed }
-      above: 3
+      increases: true
+      since: churn_overwrite
       timeout: 60s
-  # Those passes committed in place in the object-native location, and as a new
-  # snapshot in the local one.
+  # Passes committed in place in the object-native location, those after the
+  # overwrite too (none logged a new snapshot), and as a new snapshot in the
+  # local one.
   - assert-log:
       count: { 'small-file rewrite table="?churn_ev"? .*commit="?in_place': '>=4' }
       lacks: ['small-file rewrite table="?churn_ev"? .*commit="?new_snapshot']

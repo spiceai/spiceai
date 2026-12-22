@@ -457,10 +457,14 @@ impl DatasetState {
             let Ok(record) = Record::decode(prepare.actions.as_slice()) else {
                 continue;
             };
+            // Built as `prepare` builds its own, so both apply the same steps.
             let mut scratch = DatasetState::default();
             for table_id in &prepare.footprint {
                 if let Some(table) = state.tables.get(table_id) {
                     scratch.tables.insert(table_id.clone(), table.clone());
+                    if state.unknown.contains(table_id) {
+                        scratch.unknown.insert(table_id.clone());
+                    }
                 }
             }
             scratch.apply_actions(&record.actions)?;
@@ -2828,6 +2832,33 @@ mod tests {
             })
             .expect("move the current snapshot, carrying both files");
         assert_eq!(retired(&state, "t"), ["b.vortex"]);
+    }
+
+    /// The writer checks a `Prepare` on the tables it reserves as `prepare`
+    /// does, so it accepts what every reader accepts: here a table whose
+    /// history a build could not convert, where the retired-file guard does
+    /// not apply.
+    #[test]
+    fn the_writer_accepts_a_prepare_on_an_unconverted_table_as_readers_do() {
+        let mut state = DatasetState::default();
+        state.apply(&one(create_at("t"))).expect("create");
+        state.apply(&one(files("t", "s", &["a"]))).expect("append");
+        state
+            .apply(&Record {
+                committed_unix_ms: 0,
+                actions: vec![files("t", "s2", &["b"]), set_current("t", "s2")],
+            })
+            .expect("replace s");
+        state
+            .apply(&one(Action::new(Kind::Unconverted(Unconverted {
+                table_id: "t".into(),
+                method: "m".into(),
+            }))))
+            .expect("unconverted");
+        let record = || vec![prepare("x", &["t"], vec![files("t", "s2", &["a"])])];
+        let read = state.applied(&mut record(), false).map(|_| ());
+        let written = state.applied_written(&mut record(), false).map(|_| ());
+        assert_eq!((read, written), (Ok(()), Ok(())));
     }
 
     /// No record makes a retired file live again: not moving the current

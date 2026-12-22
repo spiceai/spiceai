@@ -644,9 +644,11 @@ async fn subset_compaction(rig: &Rig) {
         .await
         .expect("drain");
     let (_, new_snapshot) = rig.current_snapshot(&table.name).await;
+    // In the state location the compaction commits in place and keeps the
+    // snapshot; elsewhere it publishes a new one.
     assert!(
-        compacted && new_snapshot != old_snapshot,
-        "{}: the compaction ran and published a new snapshot",
+        compacted && (new_snapshot == old_snapshot) == table.provider.commits_in_state_location(),
+        "{}: the compaction ran, keeping the snapshot exactly when it commits in place",
         rig.label
     );
     rig.assert_not_adopted(&table, &orphan, "subset compaction")

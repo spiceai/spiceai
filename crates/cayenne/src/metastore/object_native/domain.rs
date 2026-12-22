@@ -1355,13 +1355,18 @@ impl Inner {
             .all(|buffer| buffer.tables.is_disjoint(&tables));
         let (record, applied) = self.apply_next(actions, carry).await?;
         // A change that lost a race to one applied before it leaves the state
-        // as it was: its writer plans it again.
-        if let Err(cayenne_metastore_actions::state::ApplyError::Lost {
-            table_id, guard, ..
-        }) = applied
-        {
-            return Err(CatalogError::ChangeOvertaken { table_id, guard });
-        }
+        // as it was: its writer plans it again. Not when its scope buffered
+        // changes this log has not committed yet: those already apply to the
+        // state and would publish without this one, so the log stops as for
+        // any other refused record.
+        let applied = match applied {
+            Err(cayenne_metastore_actions::state::ApplyError::Lost {
+                table_id, guard, ..
+            }) if crate::catalog::scope_changes_due(&self.outcomes.changed, None).is_empty() => {
+                return Err(CatalogError::ChangeOvertaken { table_id, guard });
+            }
+            applied => applied,
+        };
         // Any other refused record is a guard this catalog's own checks should
         // have caught, so the log stops until the process restarts.
         if let Err(error) = applied {
@@ -3327,26 +3332,32 @@ mod tests {
             // The compaction first: the delete on its retired input loses.
             let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
             let output = [compaction_output(&table, "m")];
-            crate::catalog::with_deferred_commits(async {
-                domain
-                    .commit_replace_files(&table, &snapshot, &inputs, &[], output[..].into())
-                    .await
-                    .expect("buffer the replace");
-                let lost = domain
-                    .add_delete_files(vec![position_delete(&table, "a", inline)])
-                    .await;
-                assert!(
-                    matches!(&lost, Err(CatalogError::ChangeOvertaken { guard, .. })
-                        if guard.starts_with("the source data file a.vortex of deletion vector")),
-                    "inline {inline}: {lost:?}"
-                );
-                domain
-                    .add_delete_files(vec![position_delete(&table, "c", inline)])
-                    .await
-                    .expect("a delete on a live file");
-                domain.commit_pending().await.expect("publish");
-            })
+            // The replace is buffered by the compaction's own scope; the deletes
+            // come from other writers' scopes before it publishes.
+            crate::catalog::with_deferred_commits(domain.commit_replace_files(
+                &table,
+                &snapshot,
+                &inputs,
+                &[],
+                output[..].into(),
+            ))
+            .await
+            .expect("buffer the replace");
+            let lost = crate::catalog::with_deferred_commits(
+                domain.add_delete_files(vec![position_delete(&table, "a", inline)]),
+            )
             .await;
+            assert!(
+                matches!(&lost, Err(CatalogError::ChangeOvertaken { guard, .. })
+                    if guard.starts_with("the source data file a.vortex of deletion vector")),
+                "inline {inline}: {lost:?}"
+            );
+            crate::catalog::with_deferred_commits(
+                domain.add_delete_files(vec![position_delete(&table, "c", inline)]),
+            )
+            .await
+            .expect("a delete on a live file");
+            domain.commit_pending().await.expect("publish");
             assert_eq!(
                 current_files(&domain, &table).await,
                 ["data/c.vortex", "data/m.vortex"]
@@ -3398,6 +3409,78 @@ mod tests {
                 "the input retires"
             );
         }
+    }
+
+    /// A change that loses a race inside a scope that already buffered a change
+    /// stops the log: the buffered change applies to the state, so answering
+    /// that only this one was overtaken would publish the other alone. Here an
+    /// append is buffered, then a delete on a file a replace retired loses; the
+    /// log stops and storage never holds the append.
+    #[tokio::test]
+    async fn a_lost_change_in_a_scope_that_buffered_another_stops_the_log() {
+        use crate::catalog::{CatalogError, MetadataCatalog};
+        use cayenne_metastore_actions::{Action, Kind, proto};
+        let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
+        let output = [compaction_output(&table, "m")];
+        domain
+            .commit_replace_files(
+                &table,
+                &snapshot,
+                &["data/a.vortex".to_string(), "data/b.vortex".to_string()],
+                &[],
+                output[..].into(),
+            )
+            .await
+            .expect("the replace");
+        let append = Action::new(Kind::AddFiles(proto::AddFiles {
+            table_id: table.clone(),
+            snapshot_id: snapshot.clone(),
+            files: vec![proto::FileEntry {
+                path: "data/d.vortex".to_string(),
+                rows: 4,
+                size: 100,
+                min_seq: 2,
+                max_seq: 2,
+                ..proto::FileEntry::default()
+            }],
+            upsert: false,
+        }));
+        let refused = crate::catalog::with_deferred_commits(async {
+            domain
+                .commit_actions(vec![append])
+                .await
+                .expect("buffer the append");
+            domain
+                .add_delete_files(vec![position_delete(&table, "a", false)])
+                .await
+        })
+        .await;
+        assert!(
+            matches!(&refused, Err(CatalogError::InvalidOperationNoSource { message })
+                if message.contains("stopped accepting changes")
+                    && message.contains("the source data file a.vortex of deletion vector")),
+            "{refused:?}"
+        );
+        let next = domain
+            .add_delete_files(vec![position_delete(&table, "c", false)])
+            .await;
+        assert!(
+            matches!(&next, Err(CatalogError::InvalidOperationNoSource { message })
+                if message.contains("see the earlier error")),
+            "the log stops: {next:?}"
+        );
+        let (_, opened) = Reader::open(Arc::clone(&store), Path::from("catalog"))
+            .await
+            .expect("open the log from storage");
+        let replayed = replay_state(opened).expect("replay the log").state;
+        let saved = &replayed.tables[&table];
+        let files: Vec<String> = saved
+            .snapshot_manifest(&saved.current_snapshot_id)
+            .expect("the current snapshot resolves")
+            .keys()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(files, ["data/c.vortex", "data/m.vortex"], "no append saved");
     }
 
     /// A replace planned before the snapshot was replaced loses, and the log

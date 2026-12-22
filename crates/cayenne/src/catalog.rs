@@ -160,10 +160,10 @@ pub enum CatalogError {
     /// A change built from the table's earlier state lost to a change committed
     /// or buffered since: a compaction committed in place whose inputs or their
     /// deletes changed, or a position delete that names a data file such a
-    /// compaction retired. Nothing was changed; the writer builds the change
-    /// again from the table as it is now.
+    /// compaction retired. Nothing was changed: a compaction picks again, and
+    /// a write fails with this error, so its caller can retry it.
     #[snafu(display(
-        "A change to table {table_id} was not made because another change landed first ({guard}); it is planned again against the table as it is now"
+        "Failed to change table {table_id}: another change to it landed first, so nothing was changed; retry the change. Cause: {guard}"
     ))]
     ChangeOvertaken {
         /// The table the change was for

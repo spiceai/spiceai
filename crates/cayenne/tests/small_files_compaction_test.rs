@@ -1108,7 +1108,13 @@ async fn compact_current_after_seed_then_more_preserves_all_rows(
         wait_until_current_snapshot_compacts(&table, &fixture, "two_phase_compact", files_before)
             .await?
     {
-        assert_ne!(snap_after, snap_before);
+        // A table in the state location compacts in place and keeps its
+        // snapshot; elsewhere the compaction publishes a new one.
+        assert_eq!(
+            snap_after == snap_before,
+            table.commits_in_state_location(),
+            "the snapshot is kept exactly when the table commits in place"
+        );
         assert!(
             files_after < files_before,
             "explicit phase-B compact must reduce file count ({files_before} → {files_after})"
@@ -2526,7 +2532,11 @@ async fn full_rewrite_reduces_small_file_fanout(
         panic!("small-file compaction should fire");
     };
 
-    assert_ne!(post_snap, pre_snapshot, "compact must advance the snapshot");
+    assert_eq!(
+        post_snap == pre_snapshot,
+        table.commits_in_state_location(),
+        "compaction keeps the snapshot exactly when the table commits in place"
+    );
     assert!(
         post_count < seeded_appends,
         "compaction must strictly reduce fan-out (seeded={seeded_appends}, post={post_count})"
