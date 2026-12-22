@@ -31,6 +31,7 @@ mod list_models_errors;
 mod model2vec_hf_cache;
 #[cfg(feature = "local_llm")]
 mod safetensors_hf_cache;
+mod spiceai_errors;
 mod xai_errors;
 
 use std::{collections::HashSet, sync::LazyLock};
