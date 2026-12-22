@@ -1262,7 +1262,6 @@ mod tests {
     use arrow::array::{
         ArrayRef, FixedSizeListArray, LargeListBuilder, ListBuilder, StringBuilder,
     };
-    use std::sync::Arc;
 
     fn mk_list_array(rows: &[Option<Vec<Option<&str>>>]) -> ArrayRef {
         let mut builder = ListBuilder::new(StringBuilder::new());

@@ -4,8 +4,8 @@ description: >
   An embedding model that returns vectors of another size than its `from`
   names cannot fill the dataset's embedding column. The dataset reports an
   error naming the column, the model, both sizes and the fix, spiced does not
-  panic, and the refresh is not retried, since every retry would send the same
-  text to the provider again. The dataset loads once `from` is
+  panic, and the refresh is not retried, since the model would return the same
+  size again. The dataset loads once `from` is
   corrected and spiced restarted. A dataset that embeds with a second, correct model on the
   same endpoint is unaffected.
 
@@ -82,10 +82,8 @@ steps:
     expect: { rows: [['1', '1.0']] }
     eventually: 30s
 
-  # One request checks the model when it loads and one embeds the row. A retried
-  # refresh would send the row again, first after about a second.
-  - source-query: { api: count /wrong/v1/embeddings }
-    expect: { count: '<=2' }
+  # A retried refresh would load again after about a second, then every few seconds.
+  - assert-log: { count: { 'Loading data for dataset docs$': 1 } }
     consistently: 6s
 
   # `from` names a model whose vector size Spice learns from the endpoint.
