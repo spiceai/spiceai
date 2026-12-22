@@ -570,6 +570,8 @@ static SEEN_IN_PROCESS: std::sync::LazyLock<Mutex<HashSet<SeenKey>>> =
 struct LeaseState {
     /// The lease version last read, and when it was first read.
     seen: Option<Seen>,
+    /// The generation read at that version, if the record was readable.
+    seen_generation: Option<u64>,
     /// The lease as this holder last wrote it, so it can release it.
     written: Option<(UpdateVersion, LeaseRecord)>,
     renew: RenewClock,
@@ -691,6 +693,7 @@ impl Lease {
         let role = retry_on_conflict(policy, || async {
             let read_at = Instant::now();
             let observed = self.read(io, path).await?;
+            let unchanged_for = self.unchanged_for(observed.as_ref(), read_at);
             if let Some(observed) = &observed {
                 // A refused write can still have landed: a retry after a lost
                 // response is refused by the write it repeats.
@@ -711,7 +714,6 @@ impl Lease {
                 }
             }
 
-            let unchanged_for = self.unchanged_for(observed.as_ref(), read_at);
             let sight = self.sight(path);
             let now_ms = self.next_renew_time_ms();
             let (expected, record, acquired) = match plan_as(
@@ -1018,10 +1020,20 @@ impl Lease {
             .and_then(|seen| seen.version.clone())
     }
 
+    /// The generation in the last read, or `None` before a read or for an
+    /// absent or unreadable lease.
+    #[must_use]
+    pub fn last_seen_generation(&self) -> Option<u64> {
+        self.state.lock().seen_generation
+    }
+
     /// How long this holder has seen the lease's current version unchanged, as
     /// of a read that started at `read_at`.
     fn unchanged_for(&self, observed: Option<&ObservedLease>, read_at: Instant) -> Duration {
         let mut state = self.state.lock();
+        state.seen_generation = observed
+            .and_then(|lease| lease.record.as_ref())
+            .map(|record| record.generation);
         if let Some(observed) = observed {
             Seen::observe(&mut state.seen, Some(&observed.version), read_at)
         } else {

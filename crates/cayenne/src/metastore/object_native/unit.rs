@@ -42,12 +42,12 @@ limitations under the License.
 //!   each renewal nor ignores a handoff request.
 //! - **Handoff.** An instance that writes fewer units than its share asks the
 //!   instance writing the most for one, by writing a request object beside
-//!   that unit's lease that names that instance. The holder reads it at its
-//!   next renewal. When the request names it, the holder stops the unit's
-//!   data writes, commits what it accepted, and hands the lease to the
-//!   requester, which takes it over at once. Any other holder ignores it, so
-//!   a unit that moved after the requester last read its holder stays where
-//!   it is. Each instance asks at most once per lease duration, and a holder
+//!   that unit's lease. At its next renewal the holder answers only a request
+//!   naming it and its current lease generation, even after a restart under
+//!   the same identity. It stops data writes, commits what it accepted, and
+//!   hands the lease to the requester. If the requester died since asking,
+//!   writes pause once until the lease lapses and a standby takes over.
+//!   Each instance asks at most once per lease duration, and a holder
 //!   hands each unit over at most once per lease duration.
 //! - **Shutdown.** A graceful shutdown hands every unit it writes back the
 //!   same way before anything else stops, so another instance takes over
@@ -149,9 +149,9 @@ fn consumer_record_path(prefix: &Path) -> Path {
 #[serde(rename_all = "kebab-case")]
 struct HandoffRequest {
     requester: String,
-    /// The instance the requester read holding the unit, and asks: only it
-    /// answers the request.
+    /// The holder and lease generation the requester last read.
     holder: String,
+    generation: u64,
     /// Unique to each request, so a repeated request is a new version of the
     /// object, even on a store whose version is a hash of the content: the
     /// holder answers each version once.
@@ -160,10 +160,11 @@ struct HandoffRequest {
 }
 
 impl HandoffRequest {
-    fn new(requester: &str, holder: &str) -> Self {
+    fn new(requester: &str, holder: &str, generation: u64) -> Self {
         Self {
             requester: requester.to_string(),
             holder: holder.to_string(),
+            generation,
             request_id: uuid::Uuid::now_v7().to_string(),
         }
     }
@@ -598,7 +599,11 @@ impl Units {
         else {
             return;
         };
-        let body = match serde_json::to_vec(&HandoffRequest::new(&self.identity, &busiest)) {
+        let Some(generation) = unit.lease.last_seen_generation() else {
+            return;
+        };
+        let request = HandoffRequest::new(&self.identity, &busiest, generation);
+        let body = match serde_json::to_vec(&request) {
             Ok(body) => body,
             Err(error) => {
                 tracing::debug!("Failed to serialize a handoff request: {error}");
@@ -612,9 +617,7 @@ impl Units {
                     unit.subject(),
                     held.len(),
                 );
-                // This instance keeps one request open: one for another unit
-                // that its holder ignored would otherwise move that unit if it
-                // returned to the instance the request names.
+                // Keep only one request open so two units cannot both move here.
                 let previous = self.requested.lock().replace(unit.request.clone());
                 if let Some(previous) = previous.filter(|previous| *previous != unit.request)
                     && let Err(error) = self.store.delete(&previous).await
@@ -1852,6 +1855,7 @@ impl UnitLease {
                         .step_down(holder.as_deref().filter(|_| observed))
                         .await;
                 }
+                let generation = held.generation;
                 drop(held);
                 if !self.member_held_elsewhere.swap(true, Ordering::AcqRel) {
                     tracing::warn!(
@@ -1859,7 +1863,7 @@ impl UnitLease {
                         self.subject()
                     );
                 }
-                self.answer_handoff_request().await;
+                self.answer_handoff_request(generation).await;
                 next
             }
             Renewal::Holder {
@@ -1914,7 +1918,7 @@ impl UnitLease {
                         }
                     }
                     drop(held);
-                    self.answer_handoff_request().await;
+                    self.answer_handoff_request(generation).await;
                     return next;
                 }
                 // Some member is not written at this generation (a failed
@@ -2003,9 +2007,9 @@ impl UnitLease {
     }
 
     /// Hand the unit to the instance whose request is waiting beside the
-    /// lease, when the request asks this instance, at most once per lease
-    /// duration.
-    async fn answer_handoff_request(&self) {
+    /// lease, when it asks this instance at this generation, at most once
+    /// per lease duration.
+    async fn answer_handoff_request(&self, generation: u64) {
         let request = match self.store.get(&self.request).await {
             Ok(request) => request,
             Err(object_store::Error::NotFound { .. }) => return,
@@ -2032,16 +2036,21 @@ impl UnitLease {
             return;
         };
         *self.handled_request.lock() = Some(version);
-        let Ok(HandoffRequest {
-            requester, holder, ..
-        }) = serde_json::from_slice(&bytes)
-        else {
+        let Ok(request) = serde_json::from_slice::<HandoffRequest>(&bytes) else {
             return;
         };
-        if requester == self.identity() || holder != self.identity() {
+        if request.requester == self.identity()
+            || request.holder != self.identity()
+            || request.generation != generation
+        {
             return;
         }
-        self.hand_over(Handoff::Transfer(Some(&requester))).await;
+        // An open can advance the generation while the request is being read.
+        let mut held = self.held.lock().await;
+        if held.generation == generation {
+            self.hand_over_held(&mut held, Handoff::Transfer(Some(&request.requester)))
+                .await;
+        }
     }
 
     /// Stop every member's data writes, commit what each accepted, follow the
@@ -2065,16 +2074,19 @@ impl UnitLease {
     /// ([`Self::withdraw_requests`]), so a request whose write failed, was
     /// cancelled, or has an unknown outcome is still withdrawn.
     ///
-    /// The request names the holder as last read, and only that holder answers
-    /// it. When the lease names no other instance, nothing is asked: a vacant
-    /// lease is taken at this instance's next renewal.
+    /// Without a holder and generation to ask, wait for the next lease read.
+    /// A vacant lease is taken at this instance's next renewal.
     pub(super) async fn request_handoff(&self, id: &str) {
         let Some(holder) = self.other_holder() else {
+            return;
+        };
+        let Some(generation) = self.lease.last_seen_generation() else {
             return;
         };
         let request = HandoffRequest {
             requester: self.identity().to_string(),
             holder: holder.to_string(),
+            generation,
             request_id: id.to_string(),
         };
         self.own_requests.lock().insert(id.to_string());
@@ -2093,15 +2105,15 @@ impl UnitLease {
 
     /// Withdraw whichever of the requests `ids` is stored, and leave any other
     /// request, another instance's or a later one of this instance's: a request
-    /// left behind would hand the lease to this instance whenever its next
-    /// holder renews. The ids stay recorded until the read finds none of them
+    /// left behind can still move the lease at the named generation's next
+    /// renewal. The ids stay recorded until the read finds none of them
     /// stored or the delete lands, so a graceful shutdown retries a withdrawal
     /// that failed ([`Units::release_all`]).
     ///
     /// The read and the delete are two requests, so another request written
     /// between them is deleted too, and its requester asks again a lease
     /// duration later. A request of `ids` whose write lands after the read is
-    /// left; the holder then hands the lease to this instance once, and if
+    /// left. The holder can then hand the lease to this instance once, and if
     /// this instance does not take it, the lease lapses a lease duration
     /// later, as when an instance stops without withdrawing its request.
     pub(super) async fn withdraw_requests(&self, ids: &[String]) {
@@ -2367,8 +2379,8 @@ mod tests {
     /// holder would never answer it.
     #[test]
     fn each_handoff_request_is_new_content() {
-        let first = serde_json::to_vec(&HandoffRequest::new("b", "a")).expect("serialize");
-        let second = serde_json::to_vec(&HandoffRequest::new("b", "a")).expect("serialize");
+        let first = serde_json::to_vec(&HandoffRequest::new("b", "a", 1)).expect("serialize");
+        let second = serde_json::to_vec(&HandoffRequest::new("b", "a", 1)).expect("serialize");
         assert_ne!(first, second);
         let read: HandoffRequest = serde_json::from_slice(&first).expect("parse");
         assert_eq!(read.requester, "b");
@@ -2509,7 +2521,7 @@ mod tests {
                 .put(
                     &request_path(&unit.path),
                     PutPayload::from(
-                        serde_json::to_vec(&HandoffRequest::new("r", "w")).expect("serialize"),
+                        serde_json::to_vec(&HandoffRequest::new("r", "w", 1)).expect("serialize"),
                     ),
                 )
                 .await
@@ -2675,6 +2687,52 @@ mod tests {
                 ),
                 Err(object_store::Error::NotFound { .. }) => None,
                 Err(error) => panic!("read the request: {error}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn the_registry_holder_answers_a_fresh_request_after_ignoring_a_stale_one() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let writer = units_of_process(&store, "w", "registry-request-first");
+            let reader = units(&store, "r", WriteUnits::default());
+            let w = open(&store, &writer, "w", "", true).await;
+            let r = open(&store, &reader, "r", "", false).await;
+            let unit = r.unit.as_ref().expect("the registry has a unit");
+            unit.request_handoff("first").await;
+            drop((w, writer));
+
+            let restarted = units_of_process(&store, "w", "registry-request-restarted");
+            let w = open(&store, &restarted, "w", "", false).await;
+            keep(&w).await;
+            assert_eq!(w.writer_generation().await, Some(2));
+            assert_eq!(
+                stored_request(&store, unit)
+                    .await
+                    .map(|request| request.generation),
+                Some(1)
+            );
+            keep(&r).await;
+            unit.request_handoff("second").await;
+            keep(&w).await;
+            keep(&r).await;
+            assert_eq!(
+                (w.writer_generation().await, r.writer_generation().await),
+                (None, Some(3))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_holder_ignores_unparseable_requests_and_requests_without_a_generation() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let writer = units(&store, "w", WriteUnits::default());
+            let w = open(&store, &writer, "w", "x", true).await;
+            let path = &w.unit.as_ref().expect("a leased log has a unit").request;
+            for body in ["{", r#"{"requester":"r","holder":"w","request-id":"old"}"#] {
+                store.put(path, body.into()).await.expect("write request");
+                keep(&w).await;
+                assert_eq!(w.writer_generation().await, Some(1), "{body}");
+                let stored = store.get(path).await.expect("ignored request stays");
+                assert_eq!(stored.bytes().await.expect("read request"), body);
             }
         }
 
@@ -2895,10 +2953,31 @@ mod tests {
             Some((request.requester, request.holder))
         }
 
+        #[tokio::test]
+        async fn a_restarted_holder_ignores_a_request_for_its_previous_generation() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let a = units_of_process(&store, "a", "stale-request-first");
+            let c = units(&store, "c", WriteUnits::default());
+            let a_x = open(&store, &a, "a", "x", true).await;
+            let a_y = open(&store, &a, "a", "y", true).await;
+            let c_x = open(&store, &c, "c", "x", false).await;
+            let c_y = open(&store, &c, "c", "y", false).await;
+            assert_eq!(a_x.writer_generation().await, Some(1));
+            c.balance().await;
+            let pending = Some(("c".to_string(), "a".to_string()));
+            assert_eq!(request(&store, "x").await, pending);
+            drop((c_x, c_y, c, a_x, a_y, a));
+
+            let restarted = units_of_process(&store, "a", "stale-request-restarted");
+            let x = open(&store, &restarted, "a", "x", false).await;
+            assert_eq!(x.writer_generation().await, Some(2));
+            keep(&x).await;
+            assert_eq!(x.writer_generation().await, Some(2), "a handed x to dead c");
+            assert_eq!(request(&store, "x").await, pending);
+        }
+
         /// An instance that asks for another unit withdraws the request it
-        /// made before: a request its holder ignored would otherwise wait
-        /// beside that lease and move the unit if it returned to the instance
-        /// the request names.
+        /// made before so it asks for only one unit at a time.
         #[tokio::test]
         async fn a_request_for_another_unit_withdraws_the_one_before() {
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -2978,7 +3057,7 @@ mod tests {
                 .put(
                     &request_path(&unit.path),
                     PutPayload::from(
-                        serde_json::to_vec(&HandoffRequest::new("r", "w")).expect("serialize"),
+                        serde_json::to_vec(&HandoffRequest::new("r", "w", 1)).expect("serialize"),
                     ),
                 )
                 .await

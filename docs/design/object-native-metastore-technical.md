@@ -387,9 +387,10 @@ all or none, so instances that disagree on the grouping never both write one
 dataset: the one that finds a member's own lease held elsewhere releases its own
 and writes none of the unit (model: `write-units-grouping`).
 An instance asks for a unit by writing `<lease>-request.json` beside it, naming
-the holder it asks; only that holder answers, so a unit that moved since the
-requester read its holder stays put. The holder hands it over at a commit
-boundary, naming the requester in the lease.
+the holder and lease generation it last read. Only that holder at that
+generation answers, so a request left over when the same instance takes the
+lease again has no effect. The holder hands the unit over at a commit boundary,
+naming the requester in the lease.
 Every older writer's CAS is conditioned on an earlier version and fails; on
 re-reading the head, the generation tells it to stop. Nothing about ownership is
 checked at replay, and the old writer's unacknowledged buffer is discarded.
@@ -503,9 +504,9 @@ registry stays the same that long, or keeps changing longer, the holder may not
 load the dataset at all. That happens in a rolling
 update that adds a dataset, while the holder still runs the previous Spicepod.
 So the instance asks for the registry with a handoff request, repeated each
-lease duration, naming the holder it last read. The holder hands the registry
-over at its next renewal, at a commit boundary; a request naming a holder that
-has since handed it on is ignored, and the next one names the new holder. The instance then opens every dataset registered meanwhile
+lease duration. The holder hands the registry over at its next renewal, at a
+commit boundary, only if the request names it and its current lease generation.
+The instance then opens every dataset registered meanwhile
 and creates the dataset under its own lease. After four lease durations without
 the dataset, the registry, or a dataset newly registered within the first four,
 the load fails with an error that names the holder.
@@ -517,12 +518,13 @@ later hands the registry to an instance that no longer asks for it, with two
 exceptions. A request another instance writes between the withdrawal's read
 and its delete is deleted too, and its requester asks again a lease duration
 later. A request whose write lands after the withdrawal's read is left, as is
-the request of an instance that stops without a graceful shutdown. A holder
-that reads such a request hands the registry to that instance, and when it
-does not take it, the registry's lease lapses a lease duration later. Only the
-holder a request names answers it, and it deletes the request it answered.
-Each failed delete can cost one more lease duration.
-Balancing requests have the same bound.
+the request of an instance that stops without a graceful shutdown. If the
+requester dies between its request and the holder's next renewal, the holder
+can still hand it the registry. This costs one pause until a standby observes
+the lease lapse and takes over. The holder deletes a request it answers and
+leaves an ignored request alone, since a newer one may have replaced it.
+Even if the delete fails, the request cannot cause another handoff in a later
+generation. Balancing requests have the same bound.
 
 A create's registration commits only while the registry still names no folder
 for the dataset, and holds exactly the bookkeeping the create moved into its
