@@ -136,12 +136,14 @@ pub struct PreparedOverwrite {
 }
 
 /// What a prepared overwrite's own publication has done.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum Publication {
     /// No commit has been tried, so nothing can name the overwrite's files.
     Unattempted,
-    /// A commit was tried and may have been accepted: its files stay.
-    Attempted,
+    /// A commit was tried and may have been accepted: its files stay. Holds
+    /// the lookup runs staged for it, which a retry commits again: the
+    /// snapshot's files are no longer tracked as in flight to stage them anew.
+    Attempted(Vec<crate::metadata::IndexRunRecord>),
     /// A lookup-index upload failed before any commit and the overwrite's
     /// files were removed: the handle can no longer publish.
     Abandoned,
@@ -274,17 +276,18 @@ impl PreparedOverwrite {
     /// Returns any error surfaced by the catalog's `commit_overwrite`.
     pub async fn apply_owned_txn(&self) -> CatalogResult<()> {
         let mut publication = self.publication.lock().await;
-        if *publication == Publication::Abandoned {
+        // Upload index objects only for a write entering publication. A prepared
+        // overwrite can be discarded without leaving unregistered run objects.
+        let lookup_runs = if let Publication::Attempted(runs) = &*publication {
+            runs.clone()
+        } else if matches!(*publication, Publication::Abandoned) {
             return Err(crate::catalog::CatalogError::InvalidOperationNoSource {
                 message: format!(
                     "The overwrite of table {} was abandoned after its lookup index could not be uploaded; run the overwrite again",
                     self.table.table_name()
                 ),
             });
-        }
-        // Upload index objects only for a write entering publication. A prepared
-        // overwrite can be discarded without leaving unregistered run objects.
-        let lookup_runs = if self.manifest.is_some() {
+        } else if self.manifest.is_some() {
             match self
                 .table
                 .stage_lookup_runs(
@@ -298,20 +301,16 @@ impl PreparedOverwrite {
                     // Before any commit nothing names these files, so remove
                     // them now, as a failed prepare would, rather than leave a
                     // whole snapshot to the orphan sweep. The handle holds the
-                    // table's write guard, so no other commit can name them. A
-                    // retry after a commit was tried keeps them: that commit
-                    // may have been accepted.
-                    if *publication == Publication::Unattempted {
-                        *publication = Publication::Abandoned;
-                        self.table
-                            .remove_unpublished_snapshot_dir(&self.new_snapshot_id)
-                            .await;
-                        remove_deletion_vectors(
-                            &self.delete_files,
-                            self.table.dataset_storage().map(AsRef::as_ref),
-                        )
+                    // table's write guard, so no other commit can name them.
+                    *publication = Publication::Abandoned;
+                    self.table
+                        .remove_unpublished_snapshot_dir(&self.new_snapshot_id)
                         .await;
-                    }
+                    remove_deletion_vectors(
+                        &self.delete_files,
+                        self.table.dataset_storage().map(AsRef::as_ref),
+                    )
+                    .await;
                     return Err(crate::catalog::CatalogError::InvalidOperation {
                         message: "Could not prepare the overwrite's lookup index".to_string(),
                         source: Box::new(source),
@@ -321,7 +320,7 @@ impl PreparedOverwrite {
         } else {
             Vec::new()
         };
-        *publication = Publication::Attempted;
+        *publication = Publication::Attempted(lookup_runs.clone());
         let _stats_persistence_guard = self.table.lock_table_statistics_persistence().await;
         let table_statistics = self
             .table

@@ -17472,12 +17472,18 @@ impl CayenneTableProvider {
         table_name: &str,
         catalog: Arc<dyn MetadataCatalog>,
         runtime_env: Arc<RuntimeEnv>,
-        options: CayenneTableProviderOpenOptions,
+        mut options: CayenneTableProviderOpenOptions,
     ) -> CatalogResult<Self> {
         let mut metadata = catalog.get_table(table_name).await?;
         // Bind the same lease generation to opening the catalog and to the
         // provider's storage and sequence allocator.
         let table_writes = catalog.data_write_gate(&metadata.table_id).for_table();
+        // An instance that never writes the table stages no writes, so it
+        // builds no automatic primary-key index. A standby keeps it: it can
+        // become the writer without reopening the table.
+        if table_writes.is_read_only() {
+            options.automatic_primary_key_index = PrimaryKeyIndex::Declared;
+        }
         let replica_view = if options.index_persistence == IndexPersistence::Enabled
             && !metadata.vortex_config.memory_mode
             && crate::metastore_layout::is_object_native_data_path(&metadata.path)
