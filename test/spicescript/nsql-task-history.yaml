@@ -1,5 +1,5 @@
 name: nsql-task-history
-duration: 1s
+duration: 21s
 description: >
   runtime.task_history links the SQL that /v1/nsql runs to the request. Each
   generated query's `sql_query` task has the request's `nsql` task as its
