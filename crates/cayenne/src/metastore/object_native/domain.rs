@@ -3418,6 +3418,20 @@ mod tests {
             ))])
             .await
             .expect("overwrite");
+        let add_to = |snapshot_id: &str, name: &str| {
+            Action::new(Kind::AddFiles(proto::AddFiles {
+                table_id: table.clone(),
+                snapshot_id: snapshot_id.to_string(),
+                files: vec![proto::FileEntry {
+                    path: format!("data/{name}.vortex"),
+                    rows: 4,
+                    size: 100,
+                    min_seq: 1,
+                    max_seq: 1,
+                    ..proto::FileEntry::default()
+                }],
+            }))
+        };
         let output = [compaction_output(&table, "m")];
         let lost = domain
             .commit_replace_files(
@@ -3433,9 +3447,10 @@ mod tests {
             "{lost:?}"
         );
         domain
-            .add_delete_files(Vec::new())
+            .commit_actions(vec![add_to(&next, "d")])
             .await
             .expect("the log still accepts changes");
+        assert_eq!(current_files(&domain, &table).await, ["data/d.vortex"]);
     }
 
     /// Only a replace's race guards answer that the change was overtaken: a
@@ -3464,7 +3479,9 @@ mod tests {
                     if message.contains("ReplaceFiles")),
                 "{case}: {refused:?}"
             );
-            let next = domain.add_delete_files(Vec::new()).await;
+            let next = domain
+                .add_delete_files(vec![position_delete(&table, "c", false)])
+                .await;
             assert!(
                 matches!(&next, Err(CatalogError::InvalidOperationNoSource { message })
                     if message.contains("see the earlier error")),
