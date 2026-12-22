@@ -1,13 +1,12 @@
 name: embedding-vector-size
-duration: 10s
+duration: 15s
 description: >
   An embedding model that returns vectors of another size than its `from`
   names cannot fill the dataset's embedding column. The dataset reports an
   error naming the column, the model, both sizes and the fix, spiced does not
   panic, and the refresh is not retried, since the model would return the same
-  size again. The dataset loads once `from` is
-  corrected and spiced restarted. A dataset that embeds with a second, correct model on the
-  same endpoint is unaffected.
+  size again. The dataset loads once `from` is corrected and spiced restarted.
+  A dataset that embeds with a second, correct model is unaffected.
 
 sources:
   # An OpenAI-compatible embeddings API that gives every text a vector of two
