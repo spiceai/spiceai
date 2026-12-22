@@ -1161,7 +1161,7 @@ dependencies = [
 [[package]]
 name = "async-openai"
 version = "0.32.0"
-source = "git+https://github.com/spiceai/async-openai?rev=e92cdef14c1e1c027f4e18cdbd5a957148462889#e92cdef14c1e1c027f4e18cdbd5a957148462889"
+source = "git+https://github.com/spiceai/async-openai?rev=652040f216286ae8dff15c128fdcc58388a83ed3#652040f216286ae8dff15c128fdcc58388a83ed3"
 dependencies = [
  "async-openai-macros",
  "base64 0.22.1",
@@ -1189,7 +1189,7 @@ dependencies = [
 [[package]]
 name = "async-openai-macros"
 version = "0.3.0"
-source = "git+https://github.com/spiceai/async-openai?rev=e92cdef14c1e1c027f4e18cdbd5a957148462889#e92cdef14c1e1c027f4e18cdbd5a957148462889"
+source = "git+https://github.com/spiceai/async-openai?rev=652040f216286ae8dff15c128fdcc58388a83ed3#652040f216286ae8dff15c128fdcc58388a83ed3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -11951,8 +11951,8 @@ dependencies = [
 
 [[package]]
 name = "llama-cpp-src"
-version = "1.1.0"
-source = "git+https://github.com/spiceai/llama.cpp?rev=75f065a6a4942bef1b1bf5bdef459102c98204e1#75f065a6a4942bef1b1bf5bdef459102c98204e1"
+version = "1.2.0"
+source = "git+https://github.com/spiceai/llama.cpp?rev=15692611698b68b6b851079e96fd5d32de96a184#15692611698b68b6b851079e96fd5d32de96a184"
 
 [[package]]
 name = "llguidance"
@@ -19090,6 +19090,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "twox-hash",
+ "url",
  "util",
  "utoipa 6.0.0",
 ]

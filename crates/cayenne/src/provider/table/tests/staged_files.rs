@@ -1651,6 +1651,70 @@ async fn a_batch_without_sketches_leaves_its_files_for_the_next_open_to_sketch()
     assert!(!exact, "the re-sketched count is not claimed exact");
 }
 
+/// On reopen the statistics pass reads files whose staged batch lost its
+/// sketches. Closing maintenance must end a pending read and leave the file
+/// for the next open, with all its rows still readable.
+#[tokio::test]
+async fn quiesce_ends_an_open_time_sketch_read() {
+    use tokio::time::{Duration, timeout};
+
+    let ctx = SessionContext::new();
+    let (hold, mut reads) = tokio::sync::mpsc::channel(1);
+    let store = Arc::new(SizeReadStore {
+        hold_after_arm: Some(hold),
+        ..SizeReadStore::new(Arc::new(InMemory::new()))
+    });
+    let fixture = Fixture::in_bucket(
+        "staged_close_sketch",
+        &ctx,
+        VortexConfig::default(),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let mut batch = stage_on(&fixture.provider, &[1, 2, 3]).await;
+    batch.ndv_sketches = None;
+    let files = names(&batch);
+    assert_eq!(files.len(), 1);
+    fixture.commit(batch).await;
+    fixture.provider.quiesce().await;
+    assert_eq!(
+        fixture
+            .provider
+            .catalog()
+            .unsketched_files(fixture.provider.table_id())
+            .await
+            .expect("read the unsketched files before reopening"),
+        files
+    );
+
+    store.arm();
+    let reopened = timeout(Duration::from_secs(10), fixture.reopen(&ctx))
+        .await
+        .expect("the open schedules the sketch without waiting for it");
+    let release = timeout(Duration::from_secs(10), reads.recv())
+        .await
+        .expect("the open starts reading the unsketched file")
+        .expect("the store holds the read");
+    timeout(Duration::from_secs(1), reopened.quiesce())
+        .await
+        .expect("quiesce must not wait for the open-time sketch read");
+    assert!(release.is_closed(), "the read ended before the handoff");
+    store.reset();
+    assert_eq!(
+        reopened
+            .catalog()
+            .unsketched_files(reopened.table_id())
+            .await
+            .expect("read the unsketched files after quiesce"),
+        files
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, fixture.name).await,
+        rows_of(1..=3)
+    );
+}
+
 /// The writer's periodic background pass sketches the files of a batch that
 /// arrived without sketches, with no further write and no reopen: the files
 /// leave the unsketched set, and the table's statistics are those of local
@@ -4401,6 +4465,8 @@ async fn a_staged_write_asks_for_one_encode_permit() {
 struct SizeReadStore {
     inner: Arc<dyn ObjectStore>,
     armed: std::sync::atomic::AtomicBool,
+    /// When armed, hand the test a handle that releases the pending size read.
+    hold_after_arm: Option<tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>>,
     before: std::sync::atomic::AtomicUsize,
     after: std::sync::atomic::AtomicUsize,
 }
@@ -4412,6 +4478,7 @@ impl SizeReadStore {
         Self {
             inner,
             armed: std::sync::atomic::AtomicBool::new(false),
+            hold_after_arm: None,
             before: std::sync::atomic::AtomicUsize::new(0),
             after: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -4470,6 +4537,12 @@ impl ObjectStore for SizeReadStore {
     ) -> object_store::Result<object_store::GetResult> {
         if options.head && location.extension() == Some("vortex") {
             let counter = if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Some(hold) = &self.hold_after_arm {
+                    let (release, wait) = tokio::sync::oneshot::channel();
+                    if hold.send(release).await.is_ok() {
+                        let _ = wait.await;
+                    }
+                }
                 &self.after
             } else {
                 &self.before
