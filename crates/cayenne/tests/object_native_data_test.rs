@@ -398,6 +398,24 @@ async fn create_in_with_deletion_vectors(
     Arc<CayenneTableProvider>,
     SessionContext,
 ) {
+    create_with_schema(name, schema(), primary_key, on_conflict, vortex_config, root, deletion_vectors).await
+}
+
+/// [`create_in_with_deletion_vectors`] for a table of `schema`.
+async fn create_with_schema(
+    name: &str,
+    schema: Arc<Schema>,
+    primary_key: &[&str],
+    on_conflict: Option<OnConflict>,
+    vortex_config: VortexConfig,
+    root: &str,
+    deletion_vectors: InlineDeletionVectors,
+) -> (
+    Setup,
+    Arc<dyn MetadataCatalog>,
+    Arc<CayenneTableProvider>,
+    SessionContext,
+) {
     let counting = Arc::new(CountingStore::new());
     let faults = Arc::new(FaultStore::new(
         Arc::clone(&counting) as Arc<dyn ObjectStore>
@@ -420,7 +438,7 @@ async fn create_in_with_deletion_vectors(
         builder(&setup, Arc::clone(&catalog), &ctx)
             .create(CreateTableOptions {
                 table_name: name.to_string(),
-                schema: schema(),
+                schema,
                 primary_key: primary_key.iter().map(ToString::to_string).collect(),
                 on_conflict,
                 base_path: setup.data_url.clone(),
@@ -6819,6 +6837,188 @@ fn next_random(state: &mut u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// Keyed UPDATEs give the rows `DuckDB` gives for the same statement on the
+/// same seeded rows, on keep-first and upsert tables, inline and in files,
+/// with lower- and mixed-case columns. The oracle's table has no key
+/// constraint, because `DuckDB` checks a key row by row while an UPDATE runs
+/// and would refuse a permutation the statement as a whole leaves valid. A
+/// statement is refused, changing nothing, exactly when its result has a NULL
+/// or repeated key (#14576); otherwise it reports the rows its predicate
+/// matched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyed_updates_match_duckdb() {
+    let seed: u64 = std::env::var("KEYED_UPDATE_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or_else(|| {
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock after epoch")
+                    .as_nanos()
+                    % u128::from(u64::MAX),
+            )
+            .expect("fits")
+        });
+    eprintln!("KEYED_UPDATE_SEED={seed}");
+    let oracle = duckdb_oracle::Connection::open_in_memory()
+        .expect("load the DuckDB oracle (ADBC_DRIVER_PATH from scripts/libduckdb.py)");
+    // (SET, WHERE) over `{id}` and `{v}`; 40 rows with keys 1..=40.
+    let statements = [
+        ("{v} = {v} + 1", "{id} <= 10"),
+        ("{id} = 11 - {id}", "{id} <= 10"),
+        ("{id} = CASE WHEN {id} = 3 THEN 4 ELSE 3 END", "{id} IN (3, 4)"),
+        ("{id} = {id} + 1", "{id} >= 30"),
+        ("{id} = 41 - {id}", "TRUE"),
+        ("{id} = {id} + 1000, {v} = {v} + 1", "{id} % 7 = 0"),
+        ("{id} = NULL", "{id} = 5"),
+        ("{id} = 100", "{id} <= 2"),
+        ("{id} = {id} + 10", "{id} <= 10"),
+        ("{id} = {id} * 2", "{id} <= 20"),
+        ("{v} = NULL", "{id} % 3 = 0"),
+        ("{v} = {v} - 1", "TRUE"),
+        ("{v} = {v} * 2", "{id} > 1000"),
+    ];
+    let mut random = seed;
+    let mut cases = 0;
+    for (id, v) in [("id", "v"), ("Id", "Val")] {
+        let quote = |sql: &str| {
+            sql.replace("{id}", &format!("\"{id}\""))
+                .replace("{v}", &format!("\"{v}\""))
+        };
+        for keeps in ["keep-first", "upsert"] {
+            let on_conflict = (keeps == "upsert")
+                .then(|| OnConflict::Upsert(ColumnReference::new(vec![id.to_string()])));
+            for (storage, config) in [("inline", VortexConfig::default()), ("files", vortex_config())] {
+                for (set, predicate) in statements {
+                    cases += 1;
+                    let label = format!("{keeps} {storage} \"{id}\": SET {set} WHERE {predicate}");
+                    let rows: Vec<(i64, Option<i64>)> = (1..=40)
+                        .map(|key| {
+                            let value = next_random(&mut random);
+                            (key, (value % 10 != 0).then(|| i64::try_from(value % 1000).expect("fits")))
+                        })
+                        .collect();
+                    let values = rows
+                        .iter()
+                        .map(|(key, value)| {
+                            format!("({key}, {})", value.map_or("NULL".to_string(), |value| value.to_string()))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let update = quote(&format!("UPDATE t SET {set} WHERE {predicate}"));
+                    let before = sorted_pairs(rows.iter().map(|(key, value)| (Some(*key), *value)).collect());
+
+                    oracle
+                        .execute_batch(&quote(&format!(
+                            "DROP TABLE IF EXISTS t; CREATE TABLE t ({{id}} BIGINT NOT NULL, {{v}} BIGINT); INSERT INTO t VALUES {values}"
+                        )))
+                        .expect("load the oracle's rows");
+                    let matched = int64_pairs(
+                        &oracle
+                            .query(&quote(&format!("SELECT count(*), NULL::BIGINT FROM t WHERE {predicate}")))
+                            .expect("count the oracle's matched rows"),
+                    )[0]
+                    .0
+                    .expect("a count");
+                    let expected = match oracle.execute_batch(&update) {
+                        Err(error) => {
+                            eprintln!("{label}: the oracle refuses: {error}");
+                            None
+                        }
+                        Ok(()) => {
+                            let after = sorted_pairs(int64_pairs(
+                                &oracle.query(&quote("SELECT {id}, {v} FROM t")).expect("read the oracle"),
+                            ));
+                            let mut keys: Vec<_> = after.iter().map(|(key, _)| *key).collect();
+                            keys.dedup();
+                            (keys.len() == after.len() && keys.iter().all(Option::is_some)).then_some(after)
+                        }
+                    };
+
+                    let schema = Arc::new(Schema::new(vec![
+                        Field::new(id, DataType::Int64, false),
+                        Field::new(v, DataType::Int64, true),
+                    ]));
+                    let (_setup, _catalog, _table, ctx) = create_with_schema(
+                        "t",
+                        schema,
+                        &[id],
+                        on_conflict.clone(),
+                        config.clone(),
+                        "s3://bucket",
+                        InlineDeletionVectors::default(),
+                    )
+                    .await;
+                    run(&ctx, &format!("INSERT INTO t VALUES {values}")).await;
+                    let result = match ctx.sql(&update).await {
+                        Ok(frame) => frame.collect().await,
+                        Err(error) => Err(error),
+                    };
+                    let seen = sorted_pairs(int64_pairs(
+                        &ctx.sql(&quote("SELECT {id}, {v} FROM t"))
+                            .await
+                            .expect("plan the read")
+                            .collect()
+                            .await
+                            .expect("read the table"),
+                    ));
+                    match (&expected, result) {
+                        (None, Err(error)) => {
+                            eprintln!("{label}: refused: {error}");
+                            assert_eq!(seen, before, "{label}: a refused UPDATE changes nothing (seed {seed})");
+                        }
+                        (Some(after), Ok(batches)) => {
+                            let reported = batches
+                                .first()
+                                .and_then(|batch| batch.column(0).as_any().downcast_ref::<arrow::array::UInt64Array>())
+                                .map(|counts| counts.value(0));
+                            assert_eq!(&seen, after, "{label}: the rows DuckDB gives (seed {seed})");
+                            assert_eq!(
+                                reported,
+                                Some(u64::try_from(matched).expect("a count")),
+                                "{label}: the UPDATE reports the rows it matched (seed {seed})"
+                            );
+                        }
+                        (expected, result) => panic!(
+                            "{label}: expected {}, got {result:?}; table {seen:?} (seed {seed})",
+                            if expected.is_some() { "the oracle's rows" } else { "a refusal" }
+                        ),
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("{cases} keyed UPDATE cases matched DuckDB (seed {seed})");
+}
+
+/// The rows of two-column `Int64` batches.
+fn int64_pairs(batches: &[arrow::record_batch::RecordBatch]) -> Vec<(Option<i64>, Option<i64>)> {
+    let mut pairs = Vec::new();
+    for batch in batches {
+        let column = |index: usize| {
+            batch
+                .column(index)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .expect("an Int64 column")
+        };
+        let (keys, values) = (column(0), column(1));
+        for row in 0..batch.num_rows() {
+            pairs.push((
+                (!keys.is_null(row)).then(|| keys.value(row)),
+                (!values.is_null(row)).then(|| values.value(row)),
+            ));
+        }
+    }
+    pairs
+}
+
+fn sorted_pairs(mut pairs: Vec<(Option<i64>, Option<i64>)>) -> Vec<(Option<i64>, Option<i64>)> {
+    pairs.sort_unstable();
+    pairs
 }
 
 /// While keyless UPDATEs repeat, some cancelled at a random point (a client
