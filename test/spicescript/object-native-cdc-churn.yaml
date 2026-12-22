@@ -1,5 +1,5 @@
 name: object-native-cdc-churn
-duration: 295s
+duration: 312s
 tags: [long]
 description: >
   A PostgreSQL CDC dataset whose data is in an S3 state location (#16131) keeps

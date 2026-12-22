@@ -4363,6 +4363,13 @@ impl Timeseries {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FreshnessPoll {
+    Visible,
+    NotYet,
+    Error,
+}
+
 async fn run_freshness_probe(
     logs_client: &mut LogsServiceClient<Channel>,
     sql_client: &reqwest::Client,
@@ -4414,6 +4421,7 @@ async fn run_freshness_probe(
     if let Some(auth) = auth_header {
         req.metadata_mut().insert("authorization", auth.clone());
     }
+    let export_start = Instant::now();
     let write_res = if let Some(ledger) = rows {
         let res = logs_client.export(req).await;
         ledger.record(1, &res);
@@ -4427,29 +4435,48 @@ async fn run_freshness_probe(
             r = logs_client.export(req) => r,
         }
     };
-    if write_res.is_err() {
-        return (start.elapsed().as_secs_f64() * 1000.0, false);
-    }
-
+    let export_ms = export_start.elapsed().as_secs_f64() * 1000.0;
     let tp = tenant_where_prefix(probe_scope);
     let sql = format!(
         "SELECT count(*) AS n FROM otel_logs WHERE {tp}timestamp >= now() - INTERVAL '5 minutes' AND body = '{}'",
         sql_str_lit(&marker)
     );
     let deadline = start + Duration::from_secs(cfg.args.freshness_timeout_seconds.max(1));
-    while Instant::now() < deadline {
-        let found = tokio::select! {
-            () = cancel.cancelled() => return (start.elapsed().as_secs_f64() * 1000.0, false),
-            r = check_freshness_count(sql_client, &cfg.args.http_endpoint, &cfg.read_key, &sql) => r,
-        };
-        if found {
-            return (start.elapsed().as_secs_f64() * 1000.0, true);
+    let mut polls = 0;
+    let mut sql_ms = 0.0;
+    let (result, finished) = loop {
+        let poll_start = Instant::now();
+        let left = deadline.saturating_duration_since(poll_start);
+        if write_res.is_err() || left.is_zero() {
+            break (FreshnessPoll::Error, poll_start);
         }
-        if !cancel.sleep(Duration::from_millis(150)).await {
+        polls += 1;
+        let count = tokio::select! {
+            () = cancel.cancelled() => return (start.elapsed().as_secs_f64() * 1000.0, false),
+            r = count_rows_within(sql_client, &cfg.args.http_endpoint, &cfg.read_key, &sql, left) => r,
+        };
+        let answered = Instant::now();
+        sql_ms += (answered - poll_start).as_secs_f64() * 1000.0;
+        let result = match count {
+            Ok(0) if answered < deadline => FreshnessPoll::NotYet,
+            Ok(1..) if answered <= deadline => FreshnessPoll::Visible,
+            _ => FreshnessPoll::Error,
+        };
+        if result != FreshnessPoll::NotYet {
+            break (result, answered);
+        }
+        let wait = Duration::from_millis(150).min(deadline - answered);
+        if !cancel.sleep(wait).await {
             return (start.elapsed().as_secs_f64() * 1000.0, false);
         }
+    };
+    let dur_ms = (finished - start).as_secs_f64() * 1000.0;
+    if !cancel.is_cancelled() {
+        eprintln!(
+            "[freshness] seq={seq} result={result:?} dur_ms={dur_ms:.3} export_ms={export_ms:.3} sql_ms={sql_ms:.3} polls={polls}"
+        );
     }
-    (start.elapsed().as_secs_f64() * 1000.0, false)
+    (dur_ms, result == FreshnessPoll::Visible)
 }
 
 /// `count(*)` of `otel_logs` rows that `--verify-rows` compares: rows stamped at or after the
@@ -4523,10 +4550,12 @@ async fn count_rows_within(
     let rows = resp
         .json::<Vec<serde_json::Map<String, serde_json::Value>>>()
         .await?;
-    rows.first()
-        .and_then(|row| row.get("n"))
+    let [row] = rows.as_slice() else {
+        anyhow::bail!("count(*) returned {} rows, expected one", rows.len());
+    };
+    row.get("n")
         .and_then(serde_json::Value::as_u64)
-        .context("count(*) returned no row")
+        .context("count(*) returned an invalid count")
 }
 
 /// Counts `otel_logs` after the run until it holds `before` plus every acknowledged row or
@@ -4576,44 +4605,6 @@ async fn final_row_check(
         .rows_added()
         .map(|added| added - i128::from(acked_rows));
     check
-}
-
-async fn check_freshness_count(
-    client: &reqwest::Client,
-    endpoint: &str,
-    read_key: &str,
-    sql: &str,
-) -> bool {
-    let url = format!("{}/v1/sql", endpoint.trim_end_matches('/'));
-    let mut req = client
-        .post(url)
-        .timeout(Duration::from_secs(5))
-        .header("Content-Type", "text/plain")
-        .header("Cache-Control", "no-cache")
-        .body(sql.to_string());
-    if !read_key.is_empty() {
-        req = req.header("X-API-Key", read_key);
-    }
-    let Ok(resp) = req.send().await else {
-        return false;
-    };
-    if !resp.status().is_success() {
-        return false;
-    }
-    let Ok(rows) = resp
-        .json::<Vec<serde_json::Map<String, serde_json::Value>>>()
-        .await
-    else {
-        return false;
-    };
-    let Some(first) = rows.first() else {
-        return false;
-    };
-    first.values().any(|v| {
-        v.as_u64().is_some_and(|n| n >= 1)
-            || v.as_i64().is_some_and(|n| n >= 1)
-            || v.as_f64().is_some_and(|n| n >= 1.0)
-    })
 }
 
 /// What one search probe saw on one endpoint: milliseconds from the probe's acknowledgement
@@ -5775,11 +5766,7 @@ mod tests {
             let mut rejected = 0i64;
             for rl in &req.resource_logs {
                 for sl in &rl.scope_logs {
-                    let scope_name = sl
-                        .scope
-                        .as_ref()
-                        .map(|s| s.name.as_str())
-                        .unwrap_or_default();
+                    let scope_name = sl.scope.as_ref().map_or_default(|s| s.name.as_str());
                     if scope_name.is_empty() {
                         self.empty_scopes.fetch_add(1, Ordering::Relaxed);
                     } else {
@@ -6297,6 +6284,70 @@ mod tests {
             corpus_s3_access_key: "smoke".to_string(),
             corpus_s3_secret_key: "smoke".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn freshness_respects_the_probe_deadline_and_retries_only_zero_counts() -> Result<()> {
+        let (grpc, _, server) = start_holding_server(Duration::from_millis(600)).await?;
+        let channel = Endpoint::from_shared(format!("http://{grpc}"))?
+            .connect()
+            .await?;
+        let mut logs = LogsServiceClient::new(channel);
+        let client = reqwest::Client::new();
+        let visible = r#"[{"n":1}]"#;
+        let mut outcomes = Vec::new();
+        // A 600 ms export leaves too little of a 1 s budget for an 800 ms query.
+        // Every retry sees the row, so retrying an error would mask the failure.
+        for (delay, timeout, status, body) in [
+            (6000, 8, StatusCode::OK, visible),
+            (800, 1, StatusCode::OK, visible),
+            (3000, 1, StatusCode::OK, visible),
+            (0, 2, StatusCode::OK, r#"[{"n":0}]"#),
+            (0, 2, StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            (0, 2, StatusCode::OK, "[]"),
+            (0, 2, StatusCode::OK, r#"[{"n":0},{"n":1}]"#),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}", listener.local_addr()?);
+            let mut cfg = base_scenario_config(grpc.clone(), url, 1, 1);
+            cfg.args.freshness_timeout_seconds = timeout;
+            let polls = Arc::new(AtomicUsize::new(0));
+            let app = Router::new()
+                .route(
+                    "/v1/sql",
+                    post(move |State(seen): State<Arc<AtomicUsize>>| async move {
+                        let attempt = seen.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        if attempt == 0 {
+                            (status, body)
+                        } else {
+                            (StatusCode::OK, visible)
+                        }
+                    }),
+                )
+                .with_state(Arc::clone(&polls));
+            let http = tokio::spawn(async move { axum::serve(listener, app).await });
+            let cancel = CancelToken::new();
+            let probe = run_freshness_probe(&mut logs, &client, &cfg, None, &cancel, 1, None);
+            // A late answer must fail promptly, even if the server keeps working.
+            let (_, ok) = tokio::time::timeout(Duration::from_secs(timeout + 1), probe).await?;
+            outcomes.push((ok, polls.load(Ordering::Relaxed)));
+            http.abort();
+        }
+        server.abort();
+        assert_eq!(
+            outcomes,
+            [
+                (true, 1),
+                (false, 1),
+                (false, 1),
+                (true, 2),
+                (false, 1),
+                (false, 1),
+                (false, 1)
+            ]
+        );
+        Ok(())
     }
 
     #[tokio::test]

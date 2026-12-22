@@ -511,9 +511,7 @@ pub async fn run(
 
     if !is_executor {
         // Resolve immediately from the local spicepod (or use default).
-        let config = runtime_config
-            .map(|rt| rt.telemetry.clone())
-            .unwrap_or_default();
+        let config = runtime_config.map_or_default(|rt| rt.telemetry.clone());
         if let Some(exporter) = &config.otel_exporter {
             runtime::otel_push_exporter::validate_exporter(exporter)
                 .map_err(|message| Error::InvalidOtelExporter { message })?;
@@ -733,6 +731,16 @@ pub async fn run(
                 .context(UnableToInitializeDatafusionTokioRuntimeSnafu)?;
 
             rt.datafusion().set_cpu_runtime(cpu_runtime);
+
+            if ingests_otlp_records {
+                let ingest_runtime = ManagedTokioRuntime::builder()
+                    .with_thread_name("otlp-ingest")
+                    .with_worker_threads(cpu_budget::cpu_budget().ingest_runtime_worker_threads())
+                    .build()
+                    .boxed()
+                    .context(UnableToInitializeDatafusionTokioRuntimeSnafu)?;
+                rt.datafusion().set_ingest_runtime(ingest_runtime);
+            }
 
             // Queries that read a bounded set of rows by primary key run on their own
             // runtime, so a lookup does not queue behind the analytical queries
@@ -1646,14 +1654,12 @@ async fn resolve_otel_headers(
 
 /// `runtime.telemetry.properties` as resource attributes.
 fn telemetry_properties(properties: Option<&HashMap<String, String>>) -> Vec<KeyValue> {
-    properties
-        .map(|properties| {
-            properties
-                .iter()
-                .map(|(k, v)| KeyValue::new(k.clone(), v.clone()))
-                .collect()
-        })
-        .unwrap_or_default()
+    properties.map_or_default(|properties| {
+        properties
+            .iter()
+            .map(|(k, v)| KeyValue::new(k.clone(), v.clone()))
+            .collect()
+    })
 }
 
 /// The resource every exported signal describes this process with.

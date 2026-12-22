@@ -260,7 +260,7 @@ pub enum Error {
 
     #[snafu(display(
         "Unknown data connector '{data_connector}'.{}{} For details, visit: https://spiceai.org/docs/components/data-connectors",
-        suggestion.as_ref().map(|s| format!(" Did you mean '{s}'?")).unwrap_or_default(),
+        suggestion.as_ref().map_or_default(|s| format!(" Did you mean '{s}'?")),
         if available.is_empty() { String::new() } else { format!(" Available: {}.", available.join(", ")) },
     ))]
     UnknownDataConnector {
@@ -271,7 +271,7 @@ pub enum Error {
 
     #[snafu(display(
         "Unknown catalog connector '{catalog_connector}'.{}{} For details, visit: https://spiceai.org/docs/components/catalogs",
-        suggestion.as_ref().map(|s| format!(" Did you mean '{s}'?")).unwrap_or_default(),
+        suggestion.as_ref().map_or_default(|s| format!(" Did you mean '{s}'?")),
         if available.is_empty() { String::new() } else { format!(" Available: {}.", available.join(", ")) },
     ))]
     UnknownCatalogConnector {
@@ -512,10 +512,7 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Dataset names should not include a catalog. Unexpected '{}' in '{}'. Remove '{}' from the dataset name and try again.",
-        catalog,
-        name,
-        catalog,
+        "Dataset names should not include a catalog. Unexpected '{catalog}' in '{name}'. Remove '{catalog}' from the dataset name and try again."
     ))]
     DatasetNameIncludesCatalog { catalog: Arc<str>, name: Arc<str> },
 
@@ -526,6 +523,18 @@ pub enum Error {
     PermanentDatasetFailure {
         dataset: TableReference,
         reason: String,
+    },
+
+    #[snafu(display("{}", status::dataset_waiting_for_arrival_message(&dataset.to_string(), configured_address)))]
+    ReplicaTableNotArrived {
+        dataset: TableReference,
+        configured_address: String,
+    },
+
+    #[snafu(display("Failed to load dataset '{dataset}' (cayenne): {source}"))]
+    StoredReplicaTable {
+        dataset: TableReference,
+        source: data_accelerator_api::StoredReplicaTableError,
     },
 
     #[snafu(display(
@@ -1297,7 +1306,7 @@ impl Runtime {
         for (table_name, partitions) in &new_partitions {
             let table_ref = TableReference::parse_str(table_name)
                 .resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA);
-            let current_partitions = prospective.entry(table_ref.clone()).or_default();
+            let current_partitions = prospective.entry(table_ref).or_default();
             for partition_bytes in partitions {
                 let partition_expr = ::datafusion_expr::Expr::from_bytes_with_ctx(
                     partition_bytes,
@@ -1376,8 +1385,7 @@ impl Runtime {
         };
         let assigned: HashSet<Vec<u8>> = assignments
             .get(&table)
-            .map(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name))
-            .unwrap_or_default()
+            .map_or_default(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name))
             .into_iter()
             .collect();
         if loaded.into_iter().collect::<HashSet<_>>() == assigned {
@@ -1409,8 +1417,7 @@ impl Runtime {
         let loaded: HashSet<&Expr> = loaded.iter().collect();
         let assigned: HashSet<&Expr> = current
             .get(&table)
-            .map(|exprs| exprs.iter().collect())
-            .unwrap_or_default();
+            .map_or_default(|exprs| exprs.iter().collect());
         if loaded == assigned {
             return Ok(());
         }
@@ -1498,8 +1505,7 @@ impl Runtime {
         // key so the encoding is deterministic across re-serialization.
         let partition_expr_bytes: Vec<Vec<u8>> = assignments
             .get(&table)
-            .map(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name))
-            .unwrap_or_default();
+            .map_or_default(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name));
 
         if let (Some(broadcaster), Some(load)) = (broadcaster, load) {
             // Send the ack even when `partition_expr_bytes` is empty — a
@@ -1927,8 +1933,7 @@ impl Runtime {
                     Arc::new(move || {
                         metrics_reader_for_collector
                             .as_ref()
-                            .map(telemetry::metrics_reader::MetricsReader::collect_otlp)
-                            .unwrap_or_default()
+                            .map_or_default(telemetry::metrics_reader::MetricsReader::collect_otlp)
                     });
                 (
                     fut,

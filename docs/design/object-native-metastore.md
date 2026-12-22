@@ -75,21 +75,30 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
 - **Every read sees a consistent snapshot** of committed state, and a node's
   view only moves forward.
 - **A replica's query sees every commit acknowledged at least S (the view
-  lag) before it started.** S is the dataset's scan view lag, the one a
-  read-only `changes` dataset's writer reuses a view for
+  lag) before it started, except while a lookup index load is in progress.**
+  Loading the lookup index is part of switching to a new version. A bounded
+  replica serves the previous version until the switch completes, even past S,
+  and `dataset_acceleration_replica_lag_ms` reports the gap. The previous version
+  keeps its original confirmation time. A run that fails to load or makes no
+  progress for G leaves its files readable in full at the new version. With
+  S = 0, a query waits for the switch to the version it confirmed after it
+  arrived, even if a newer version is already loading.
+  Bounding the switch by the freshness target is a possible follow-up.
+  S is the dataset's scan view lag, the one a read-only `changes` dataset's
+  writer reuses a view for
   (`CAYENNE_SCAN_VIEW_FRESHNESS_MS`; by default 1 s, or an eighth of the
   freshness goal the tuner runs toward when that is shorter), and it applies
-  to every dataset a replica follows; with S = 0 replicas are strict. A query
-  serves a state confirmed by a conditional GET of the head sent at most S
-  before the query arrived, or else sent after it arrived and shared with the
+  to every dataset a replica follows. A query normally serves a state confirmed
+  by a conditional GET of the head sent at most S before the query arrived, or
+  else sent after it arrived and shared with the
   queries around it. A write statement's reads always take the second path. A
   background refresh confirms the head every S/2 while the table is queried,
   so a queried table costs each replica about two head reads per S, however
   many queries it serves. A query with no such state whose GET has not
   returned within G (the head-read deadline, 10 s) of its send fails with an
   error rather than answer from a state it could not confirm, so while the
-  destination is unreachable replicas fail queries once their state is older
-  than S, instead of serving old state (model: `reads-bounded`, a staleness
+  destination is unreachable replicas without a confirmed head awaiting its
+  index fail queries once their state is older than S (model: `reads-bounded`, a staleness
   bound of one tick, and `reads-linearizable`, S = 0). A query that runs past
   the retention T may find a file reclaimed and fails with an error, never
   other rows (model: `dataset-query-expiry*`).
@@ -110,7 +119,8 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   confirms the latest head before it serves sees every write acknowledged
   before the query started, wherever it was made; replicas do this with a zero
   view lag, and by default serve every write acknowledged at least the lag
-  before the query (above). The writing node serves its own state instead, including buffered
+  before the query, subject to the lookup index load above. The writing node
+  serves its own state, including buffered
   writes, which are queryable before they commit, as today. So a read there
   can see a value that a crash, a fence or an unresolved commit then drops; that
   value was never acknowledged. The writer could serve only committed state
@@ -151,6 +161,13 @@ rules the metastore can enforce (decisions D1 to D4 and G1).
   ("add these files", "replace these files with their compaction"). Data files
   and bulk content, such as file manifests and the primary-key (PK) index, are
   immutable objects that actions reference.
+- **Lookup indexes follow the data commit.** An append or rewrite that builds a
+  lookup-index run uploads its file before committing and records the run with
+  the files it indexes. The first reader of that version can load the run as
+  it follows the head. The model checks that registered run objects exist and
+  the files covered by a data commit's run are live in that record (model:
+  `index-runs`, `index-runs-register-before-files-live`). Read-back
+  builds and runtime merges register their runs separately.
 - **Acknowledgement points.** Writers buffer changes and commit only when
   something must be acknowledged: a CDC source position every ~2 s, a SQL
   `COMMIT`, or a freshness bound. Remote writes scale with acknowledgements,
@@ -548,7 +565,7 @@ and SlateDB all write data files this way.
   makes each compaction copy every file it does not rewrite, about one copy per
   file in the table, and the copies run one request at a time (a 128 MB copy
   measured P99 2.2 s on S3 Standard). Copied files lose their caches, and
-  position deletes do not survive a copy. None of Iceberg, Delta Lake,
+  each copy's position deletes must be pointed at it. None of Iceberg, Delta Lake,
   DuckLake, Lance, Hudi or Paimon keeps a folder per version.
 - *Alternative: keep staging and copying.* Correct, but each staged file adds a
   write-ahead file, a copy, two deletes and about eight sequential round trips,
@@ -646,11 +663,13 @@ decides only which long queries can fail, never which rows a query returns.
   store's clock.
 - *Pending removals are durable:* checkpoint roots carry them until the
   delete, and a takeover restarts their timers.
-- *Readers write nothing.* A query starts from a head whose GET was sent at
-  most max(S, G) earlier (the view lag, or the head-read deadline when it
-  waits for a GET), so every object it needs survives at least T − max(S, G).
-  One that outlives that may fail, with an error saying to rerun it; it never
-  gets other rows. A read-only node needs only read access. A replica's scan
+- *Readers write nothing.* A query normally starts from a head whose GET was
+  sent at most max(S, G) earlier (the view lag, or the head-read deadline
+  when it waits for a GET), so every object it needs survives at least
+  T − max(S, G). While a switch loads lookup indexes, a bounded query may
+  start from an older confirmation and a strict query may spend part of the
+  retention window waiting for the switch. A query that outlives its files
+  may fail with an error saying to rerun it. A read-only node needs only read access. A replica's scan
   stops before any read once T has passed on its own clock since its GET was
   sent, and reports any read error after that as having outlived its files; GC
   waits T plus a twelfth after first observing a removal, so a read meets a
@@ -838,14 +857,19 @@ the drop landed in [#16917](https://github.com/spiceai/spiceai/pull/16917).
 
 ## Multi-region
 
-Not in any scope above. Replicating data, and the state one way, works with a
-single writer (decision G1). These rules keep the rest possible:
+Replicating data, and the state one way, works with a single writer
+(decision G1).
 
-- **Write in one region, read in others.** Regional read-only replicas are a
-  separate Enhancement. Writers, the lease and GC use the source. Regional
-  readers wait for replication by default: a reader adopts a head only once
-  every object it newly references is in its replica, so no query reads across
-  regions.
+- **Write in one region, read in others.** An instance whose configured state
+  location differs from the address recorded in the format file serves as a
+  read replica. Writers, the lease and GC use the source. The replica serves
+  the copy as the objects arrive and the source's deletes reclaim it through
+  replication. The replica waits for one version at a time: the newest commit
+  it has read, served once its whole state is present.
+  A query is protected from source deletion for the writer's retention minus
+  the copy's lag, if positive. An older head version shown last can hide
+  unread final commits until the writer commits again. See the
+  [technical design](object-native-metastore-technical.md#future-multi-region).
 - **Writers in several regions** over disjoint keys use one bucket; overlapping
   keys need key ownership; no commit is atomic across regions.
 

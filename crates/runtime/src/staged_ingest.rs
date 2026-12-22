@@ -166,6 +166,8 @@ async fn staging_store(
     dataset: &str,
     signal: Option<OtlpSignal>,
 ) -> std::result::Result<Arc<dyn AcceleratedStore>, StoreLookup> {
+    df.refuse_read_replica_write(&TableReference::parse_str(dataset))
+        .map_err(|error| StoreLookup::Unsupported(error.to_string()))?;
     let provider = df
         .get_accelerated_table_provider(dataset)
         .await
@@ -277,7 +279,7 @@ fn request_signal(request: &PublishRequest) -> std::result::Result<Option<OtlpSi
 /// Served on the internal port only, by [`serves_publisher`] instances.
 pub(crate) struct Publisher {
     df: Arc<DataFusion>,
-    /// One permit per commit kept for the query runtime, up to
+    /// One permit per commit kept for the ingest runtime, up to
     /// [`PUBLISHER_MAX_WAITING_COMMITS`], shared with this instance's own
     /// commits ([`send`] to itself).
     admission: Arc<tokio::sync::Semaphore>,
@@ -313,10 +315,10 @@ impl PublisherService for Publisher {
 /// declaration, or an inline append's rows.
 pub(crate) const PUBLISHER_MAX_DECODING_MESSAGE_SIZE: usize = MAX_MESSAGE_BYTES;
 
-/// The most commits of staged batches a publisher keeps for its query
+/// The most commits of staged batches a publisher keeps for its ingest
 /// runtime at once, waiting or running, whether another instance sent the
 /// batch or the publisher itself did. Once kept, a commit runs to its end
-/// even when its sender stops waiting, so while the query runtime's workers
+/// even when its sender stops waiting, so while the ingest runtime's workers
 /// are all busy, senders that give up and send again would otherwise leave a
 /// commit behind each time. A dataset's commits take its write lock one at a
 /// time, so more waiting adds memory, not throughput.
@@ -368,7 +370,7 @@ pub(crate) async fn handle_commit(
     };
     let (Change::StagedFiles(bytes) | Change::InlineRows(bytes)) = &change;
     let bytes = bytes.len();
-    // Kept for the query runtime only while fewer than the bound are. Past
+    // Kept for the ingest runtime only while fewer than the bound are. Past
     // it the send waits its turn, starting nothing (its sender that stops
     // waiting leaves nothing behind), unless too many already wait or its
     // turn does not come in time: then it is answered busy, and its sender
@@ -387,7 +389,7 @@ pub(crate) async fn handle_commit(
         }
     };
     // The commit decodes the declaration, rebuilds its statistics and
-    // writes the dataset's log: work for the query runtime, not the runtime
+    // writes the dataset's log: work for the ingest runtime, not the runtime
     // that serves this port beside `/health`. Once spawned it runs to its end
     // even if the sender stops waiting.
     let commit = {
@@ -426,8 +428,8 @@ pub(crate) async fn handle_commit(
     // Without a dedicated query runtime (`runtime.params.dedicated_thread_pool:
     // disabled`), queries run on the runtime spiced started on, and so does
     // the commit.
-    let query_runtime = df.cpu_runtime().unwrap_or(&df.io_runtime);
-    let outcome = query_runtime.spawn(commit).await.map_err(|error| {
+    let ingest_runtime = df.ingest_runtime();
+    let outcome = ingest_runtime.spawn(commit).await.map_err(|error| {
         Status::internal(format!(
             "the commit of a staged batch of dataset '{}' stopped: {error}",
             request.dataset
@@ -531,7 +533,7 @@ fn writer_id(known: runtime_status::WriterKnown) -> Option<String> {
         runtime_status::WriterKnown::NotShared => {
             Some(util::instance_id::instance_id().to_string())
         }
-        runtime_status::WriterKnown::Unknown => None,
+        runtime_status::WriterKnown::ReadReplica(_) | runtime_status::WriterKnown::Unknown => None,
     }
 }
 
@@ -574,6 +576,8 @@ fn find_publisher(df: &DataFusion, dataset: &str) -> Result<Destination> {
         dataset: dataset.to_string(),
         cause,
     };
+    df.refuse_read_replica_write(&TableReference::parse_str(dataset))
+        .map_err(|error| not_sent(error.to_string()))?;
     let Some(id) = known_writer(df, dataset) else {
         return Err(not_sent("no instance is known to write it yet".to_string()));
     };
@@ -840,7 +844,7 @@ pub async fn send(
 }
 
 /// Commit `batch` of `dataset` on this instance, which publishes it, as a
-/// batch another instance sent is committed: kept for the query runtime under
+/// batch another instance sent is committed: kept for the ingest runtime under
 /// the same bound ([`PUBLISHER_MAX_WAITING_COMMITS`]), and run to its end there
 /// once kept, holding its permit until it ends, even when the caller stops
 /// waiting. Past the bound the caller waits for a permit; a caller that stops
@@ -885,8 +889,8 @@ async fn commit_here(
             outcome
         }
     };
-    let query_runtime = df.cpu_runtime().unwrap_or(&df.io_runtime);
-    let committed = query_runtime
+    let ingest_runtime = df.ingest_runtime();
+    let committed = ingest_runtime
         .spawn(commit)
         .await
         .map_err(|error| Error::OutcomeUnknown {
@@ -1012,9 +1016,7 @@ fn publish_request(dataset: &str, change: Change, signal: Option<OtlpSignal>) ->
         },
         dataset: dataset.to_string(),
         change: Some(change),
-        signal: signal
-            .map(|signal| signal.name().to_string())
-            .unwrap_or_default(),
+        signal: signal.map_or_default(|signal| signal.name().to_string()),
     }
 }
 
@@ -1121,9 +1123,7 @@ fn server_name_for(
 #[must_use]
 pub fn internal_endpoint(cluster: &ResolvedClusterConfig, shares_state: bool) -> Option<String> {
     internal_endpoint_resolving(cluster, shares_state, |host, port| {
-        std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
-            .map(Iterator::collect)
-            .unwrap_or_default()
+        std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).map_or_default(Iterator::collect)
     })
 }
 
@@ -2592,7 +2592,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Frees the query runtime workers a test holds when dropped, also when
+    /// Frees the runtime workers a test holds when dropped, also when
     /// an assertion fails, so the runtime can shut down.
     struct Release(Arc<std::sync::atomic::AtomicBool>);
 
@@ -2694,7 +2694,44 @@ pub(crate) mod tests {
         assert_not_loaded(&status);
     }
 
-    /// A batch sent to the publisher is committed on the query runtime, not
+    #[tokio::test]
+    async fn an_otlp_commit_progresses_while_every_query_worker_is_busy() {
+        let df =
+            Arc::new(instance(&["--allow-insecure-connections"], "nobody", "http://unused").await);
+        let query = runtime_async::ManagedTokioRuntime::builder()
+            .with_worker_threads(1)
+            .build()
+            .expect("the query runtime should start");
+        let query_handle = query.handle().clone();
+        df.set_cpu_runtime(query);
+        let ingest = runtime_async::ManagedTokioRuntime::builder()
+            .with_worker_threads(1)
+            .build()
+            .expect("the ingest runtime should start");
+        let ingest_handle = ingest.handle().clone();
+        df.set_ingest_runtime(ingest);
+        let publisher = Publisher::new(Arc::clone(&df));
+        let request = publish_request(
+            "ev",
+            Change::StagedFiles(b"declaration".to_vec()),
+            Some(OtlpSignal::Logs),
+        );
+
+        let _held = hold_workers(&query_handle).await;
+        let status = tokio::time::timeout(
+            Duration::from_secs(10),
+            handle_commit(&df, &publisher.admission, &publisher.queue, request),
+        )
+        .await
+        .expect("OTLP commit must run while the query workers are busy")
+        .expect_err("no dataset 'ev' is loaded");
+        assert_not_loaded(&status);
+
+        let release = hold_workers(&ingest_handle).await;
+        assert_commits_on(&df, &ingest_handle, release).await;
+    }
+
+    /// Without an ingest pool a batch commits on the query runtime, not
     /// on the runtime that serves the internal port with `/health`: while
     /// every query runtime worker is busy, the commit waits there, and is
     /// answered once one is free.

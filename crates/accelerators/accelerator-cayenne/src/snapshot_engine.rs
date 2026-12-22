@@ -309,8 +309,7 @@ fn slice_tables(slice: &DatasetMetastoreSlice) -> (&[Vec<SliceValue>], Option<us
     let tables = slice
         .tables
         .get("cayenne_table")
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+        .map_or_default(Vec::as_slice);
     let name = slice_column("cayenne_table", "table_name");
     let parent = tables
         .iter()
@@ -667,6 +666,16 @@ impl SnapshotEngine for CayenneSnapshotEngine {
         Ok(())
     }
 
+    /// Nothing to check: Cayenne snapshots are directory-layout, and only the
+    /// file-layout restore invokes this hook.
+    async fn verify_downloaded_file(
+        &self,
+        _downloaded: &std::path::Path,
+        _dataset_name: &str,
+    ) -> Result<(), SnapshotEngineError> {
+        Ok(())
+    }
+
     async fn prepare_for_upload(
         &self,
         source_path: &std::path::Path,
@@ -769,8 +778,9 @@ impl SnapshotEngine for CayenneSnapshotEngine {
         let optional_files = dirs
             .iter()
             .find(|(dir, _)| *dir == self.data_dir_anchor)
-            .map(|(_, prefix)| persisted_run_files(&self.data_dir_anchor, prefix, &slice))
-            .unwrap_or_default();
+            .map_or_default(|(_, prefix)| {
+                persisted_run_files(&self.data_dir_anchor, prefix, &slice)
+            });
 
         Ok(DirectorySnapshotPlan {
             skip_relative_paths: skip,
