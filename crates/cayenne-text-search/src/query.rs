@@ -26,9 +26,9 @@ limitations under the License.
 //! The query analyzer must be the same pipeline used to create the runs. This
 //! module uses Tantivy query grammar, text analysis, and BM25. Term queries can
 //! skip row lengths using a conservative score bound and the current top-k.
-//! Posting intersections and phrase matching use the on-disk u64 row and
-//! position coordinates throughout. Sloppy phrases count matches the way
-//! Tantivy's scored phrase search does.
+//! Boolean clauses are evaluated with set operations on Roaring bitmaps of
+//! each file's rows; only rows that a phrase decides read positions. Sloppy
+//! phrases count matches the way Tantivy's scored phrase search does.
 
 mod candidates;
 mod headers;
@@ -36,6 +36,7 @@ mod matching;
 mod phrase_query;
 mod plan;
 mod postings;
+mod row_sets;
 mod scoring;
 mod top_hits;
 
@@ -50,7 +51,7 @@ use tantivy::tokenizer::TextAnalyzer;
 
 use crate::{PREFIX_BYTES, WORD};
 use candidates::{ROW_BATCH_SIZE, find_candidates};
-use postings::{candidate_rows, read_postings};
+use postings::{Scoring, read_postings};
 use scoring::Weights;
 use top_hits::TopHits;
 
@@ -226,7 +227,16 @@ pub async fn search(
         return Ok(Vec::new());
     }
     let total_docs = count_live_rows(snapshot)?;
-    let files = read_postings(store, headers, runs, snapshot, &mut plan, config).await?;
+    let files = read_postings(
+        store,
+        headers,
+        runs,
+        snapshot,
+        &mut plan,
+        config,
+        Scoring::Scored,
+    )
+    .await?;
     if total_docs == 0 {
         return Ok(Vec::new());
     }
@@ -242,8 +252,10 @@ pub async fn search(
     } else {
         files
             .values()
-            .flat_map(|file| &file.terms)
-            .fold(0_usize, |sum, list| sum.saturating_add(list.len()))
+            .flat_map(|file| &file.live_counts)
+            .fold(0_usize, |sum, &live| {
+                sum.saturating_add(usize::try_from(live).unwrap_or(usize::MAX))
+            })
             .min(total_docs)
     };
     let limit = request.limit.min(candidate_bound);
@@ -254,7 +266,12 @@ pub async fn search(
     let mut top = TopHits::new(limit, prune)?;
     for (name, file) in &files {
         let path = &runs[file.run_id].path;
-        let mut rows = candidate_rows(file, &plan);
+        // Only rows that can match are candidates: set operations on the posting lists
+        // decide every row except those a phrase decides.
+        let universe = file.universe();
+        let (_, possible) = row_sets::evaluate(&plan.expr, &plan, file, &universe).into_parts();
+        let possible = possible.into_rows(&universe);
+        let mut rows = possible.iter().map(u64::from);
         loop {
             let batch = rows.by_ref().take(ROW_BATCH_SIZE).collect::<Vec<_>>();
             if batch.is_empty() {

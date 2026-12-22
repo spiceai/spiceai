@@ -79,10 +79,10 @@ impl Weights {
             .collect::<Vec<_>>();
         let mut frequencies = vec![0; terms.len()];
         for file in files {
-            for (frequency, postings) in frequencies.iter_mut().zip(&file.terms) {
+            for (frequency, live) in frequencies.iter_mut().zip(&file.live_counts) {
                 // Every posting is for one live row, with at most one posting
                 // per row and term. The total live count was checked first.
-                *frequency += postings.len() as u64;
+                *frequency += live;
             }
         }
         ensure!(
@@ -154,7 +154,7 @@ impl Weights {
         );
         let score = plan
             .expr
-            .score(&|leaf| match_leaf(plan, file, hit, leaf), &|leaf| {
+            .score(&|leaf| match_leaf(file, hit, leaf), &|leaf| {
                 let (weight, frequency) = match leaf {
                     // Tantivy's range, set, regex and match-all queries score 1.
                     Leaf::All | Leaf::Expansion(_) => return Ok(1.0),

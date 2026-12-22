@@ -258,6 +258,31 @@ impl Plan {
         }) == Match::Yes
     }
 
+    /// Whether matching reads positions: the query has a phrase or a prefix phrase.
+    pub(super) fn has_phrases(&self) -> bool {
+        !self.phrases.is_empty() || !self.prefix_phrases.is_empty()
+    }
+
+    /// Per term id, whether the query names the term as a leaf, not only inside a phrase or
+    /// an expansion.
+    pub(super) fn leaf_terms(&self) -> Vec<bool> {
+        fn visit(expr: &Expr, leaves: &mut [bool]) {
+            match expr {
+                Expr::Leaf(Leaf::Term(term)) => leaves[*term] = true,
+                Expr::Leaf(_) => {}
+                Expr::Boost(child, _) => visit(child, leaves),
+                Expr::Clause(children) => {
+                    for (_, child) in children {
+                        visit(child, leaves);
+                    }
+                }
+            }
+        }
+        let mut leaves = vec![false; self.terms.len()];
+        visit(&self.expr, &mut leaves);
+        leaves
+    }
+
     /// Resolve each expansion to term ids, given the terms it selected from
     /// every dictionary. `selected` holds one set per expansion.
     pub(super) fn expand(&mut self, selected: Vec<BTreeSet<String>>) {

@@ -41,7 +41,8 @@ use std::fmt::Write as _;
 use std::num::NonZeroU64;
 
 use cayenne_text_search::query::{
-    FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, TextSearchConfig, search,
+    FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, TextSearchConfig, matches,
+    search,
 };
 use cayenne_text_search::{IndexedFile, IndexedRow, Token, encode_run};
 use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
@@ -321,6 +322,32 @@ async fn compare(regexes_allowed: bool) -> String {
         .await
         .map(|hits| hits.into_iter().map(|hit| hit.row).collect())
         .map_err(|error| error.to_string());
+        // `matches` (unscored, every row) must find Tantivy's rows too.
+        if let (Ok(want), Ok(_)) = (&expected, &actual) {
+            let matched: BTreeSet<u64> = matches(
+                &store,
+                &headers,
+                &runs,
+                &snapshot,
+                &mut analyzer(),
+                &request,
+                &TextSearchConfig::default(),
+            )
+            .await
+            .expect("matches runs where search runs")
+            .into_iter()
+            .map(|row| row.row)
+            .collect();
+            if &matched != want {
+                writeln!(
+                    mismatches,
+                    "{query:?} [{source}]: matches() only Tantivy {:?}, only Cayenne {:?}",
+                    want.difference(&matched).collect::<Vec<_>>(),
+                    matched.difference(want).collect::<Vec<_>>()
+                )
+                .expect("format");
+            }
+        }
         match (&expected, &actual) {
             (Ok(want), Ok(got)) if want == got => {}
             (Err(_), Err(_)) => {}

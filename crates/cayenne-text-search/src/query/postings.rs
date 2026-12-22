@@ -15,12 +15,10 @@ limitations under the License.
 */
 
 //! Term postings of the files a search reads: the index run that owns each
-//! live file, the rows and positions ranges of every query term in it, and the
-//! ordered merge of those rows into candidates.
+//! live file, and per query term in it either its live rows or its postings
+//! with their positions ranges.
 
-use std::cmp::Reverse;
-use std::collections::binary_heap::PeekMut;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,15 +26,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bytes::Bytes;
 use object_store::ObjectStore;
 use object_store::path::Path;
+use roaring::RoaringBitmap;
 use snafu::{OptionExt, ResultExt, ensure};
 
 use super::headers::{RunHeaderCache, RunIndex, RunTerm};
 use super::plan::Plan;
+use super::row_sets::{LeafRows, Universe};
 use super::{
     FileVisibility, FormatSnafu, InvalidSnapshotSnafu, OverflowSnafu, Result, RunObject, Snapshot,
     TextSearchConfig, invalid_payload, read_ranges,
 };
-use crate::listing::{POSTING_BLOCK, decode_listing, decode_positions_block};
+use crate::listing::{ListingReader, POSTING_BLOCK, decode_listing, decode_positions_block};
 
 /// Names the positions of one posting in a file: its query term and its index among all
 /// postings of that term's listing, deleted rows included.
@@ -77,13 +77,75 @@ struct ListingBlocks {
     eager_positions: Option<(u64, Bytes)>,
 }
 
+/// Whether a search scores its matches. A score needs the frequency of every leaf term.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scoring {
+    Scored,
+    Unscored,
+}
+
+/// How a search uses one query term's listing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TermUse {
+    /// Only through the expansions that select the term.
+    Expansions,
+    /// As a set of live rows.
+    Rows,
+    /// As live rows and postings with frequencies and positions, for a score or a phrase.
+    Postings,
+}
+
+/// How a search uses each query term.
+struct TermUses {
+    uses: Vec<TermUse>,
+    /// Per term, the plan expansions that select it.
+    expansions: Vec<Vec<usize>>,
+}
+
+impl TermUses {
+    fn new(plan: &Plan, scoring: Scoring) -> Self {
+        let leaves = plan.leaf_terms();
+        let positions = phrase_terms(plan);
+        let uses = (0..plan.terms.len())
+            .map(|term| {
+                if positions.contains(&term) || (scoring == Scoring::Scored && leaves[term]) {
+                    TermUse::Postings
+                } else if leaves[term] {
+                    TermUse::Rows
+                } else {
+                    TermUse::Expansions
+                }
+            })
+            .collect();
+        let mut expansions = vec![Vec::new(); plan.terms.len()];
+        for (id, expansion) in plan.expansions.iter().enumerate() {
+            for &term in &expansion.terms {
+                expansions[term].push(id);
+            }
+        }
+        Self { uses, expansions }
+    }
+
+    /// Whether the search reads anything of `term`'s listings.
+    fn reads(&self, term: usize) -> bool {
+        self.uses[term] != TermUse::Expansions || !self.expansions[term].is_empty()
+    }
+}
+
 pub(super) struct FilePostings<'a> {
     pub(super) run_id: usize,
     pub(super) row_count: u64,
     pub(super) deleted: &'a [u64],
     pub(super) lengths: Range<u64>,
-    /// Live postings of each query term, in row order.
-    pub(super) terms: Vec<Vec<Posting>>,
+    /// Live postings of each query term read as postings, in row order; empty for other
+    /// terms.
+    terms: Vec<Vec<Posting>>,
+    /// Live rows of each query term read as rows or postings; empty for other terms.
+    term_rows: Vec<RoaringBitmap>,
+    /// Live postings of each query term in this file.
+    pub(super) live_counts: Vec<u64>,
+    /// Per plan expansion, the live rows with any of its terms.
+    pub(super) expansions: Vec<RoaringBitmap>,
     /// Each queried term is absent or has the same nonzero frequency in every
     /// live document, so query membership and score bounds are uniform here.
     pub(super) uniform_terms: bool,
@@ -99,6 +161,22 @@ impl FilePostings<'_> {
         (0..terms).map(|_| AtomicUsize::new(0)).collect()
     }
 
+    /// Whether live row `row` has `term`, for a term read as rows or postings.
+    pub(super) fn contains(&self, row: u64, term: usize) -> bool {
+        u32::try_from(row).is_ok_and(|row| self.term_rows[term].contains(row))
+    }
+
+    /// Whether live row `row` has any term of expansion `id`.
+    pub(super) fn in_expansion(&self, row: u64, id: usize) -> bool {
+        u32::try_from(row).is_ok_and(|row| self.expansions[id].contains(row))
+    }
+
+    /// Every live row of the file, built only if a query needs it.
+    pub(super) fn universe(&self) -> Universe<'_> {
+        Universe::new(self.row_count, self.deleted, None)
+    }
+
+    /// The posting of `row`, for a term read as postings.
     pub(super) fn posting(&self, row: u64, term: usize) -> Option<&Posting> {
         let postings = &self.terms[term];
         let blocks = &self.listings[term].as_ref()?.blocks;
@@ -185,6 +263,16 @@ impl FilePostings<'_> {
     }
 }
 
+impl LeafRows for FilePostings<'_> {
+    fn term_rows(&self, term: usize) -> &RoaringBitmap {
+        &self.term_rows[term]
+    }
+
+    fn expansion_rows(&self, id: usize) -> &RoaringBitmap {
+        &self.expansions[id]
+    }
+}
+
 /// Terms whose positions a phrase or prefix phrase reads.
 fn phrase_terms(plan: &Plan) -> BTreeSet<usize> {
     let mut terms = BTreeSet::new();
@@ -207,6 +295,7 @@ pub(super) async fn read_postings<'a>(
     snapshot: &'a Snapshot<'_>,
     plan: &mut Plan,
     config: &TextSearchConfig,
+    scoring: Scoring,
 ) -> Result<BTreeMap<String, FilePostings<'a>>> {
     let read_concurrency = config.read_concurrency.get();
     // Every run's decoded header, read concurrently.
@@ -281,7 +370,7 @@ pub(super) async fn read_postings<'a>(
 
     // Terms with phrases read positions. A listing whose POSITIONS slice is small is read
     // whole with its ROWS slice; others read only the blocks that hold candidates.
-    let position_terms = phrase_terms(plan);
+    let uses = TermUses::new(plan, scoring);
     let eager_positions_bytes = config.eager_positions_bytes.get() as u64;
     // The listings of every owned file: (run, file, visibility, [(term, listing, eager)]).
     let mut requests = Vec::new();
@@ -308,11 +397,12 @@ pub(super) async fn read_postings<'a>(
             let requested = terms
                 .iter()
                 .enumerate()
+                .filter(|&(term, _)| uses.reads(term))
                 .filter_map(|(term, entry)| {
                     let lists = &entry.as_ref()?.listings;
                     let list = &lists[lists.binary_search_by_key(&id, |list| list.file_id).ok()?];
                     let positions = &list.positions_bytes;
-                    let eager = position_terms.contains(&term)
+                    let eager = uses.uses[term] == TermUse::Postings
                         && positions.end - positions.start <= eager_positions_bytes;
                     Some((term, list, eager))
                 })
@@ -343,28 +433,42 @@ pub(super) async fn read_postings<'a>(
 
     let mut files = BTreeMap::new();
     for ((run_id, file, visible, requested), buffers) in requests.into_iter().zip(fetched) {
-        let mut postings = (0..plan.terms.len())
-            .map(|_| Vec::new())
-            .collect::<Vec<_>>();
-        let mut listings = (0..plan.terms.len()).map(|_| None).collect::<Vec<_>>();
+        let terms = plan.terms.len();
+        let mut postings = (0..terms).map(|_| Vec::new()).collect::<Vec<_>>();
+        let mut term_rows = vec![RoaringBitmap::new(); terms];
+        let mut live_counts = vec![0; terms];
+        let mut expansions = vec![RoaringBitmap::new(); plan.expansions.len()];
+        let mut listings = (0..terms).map(|_| None).collect::<Vec<_>>();
         let live_rows = visible.row_count - visible.deleted_rows.len() as u64;
         let mut uniform_terms = true;
         let (rows_buffers, positions_buffers) = buffers.split_at(requested.len());
         let mut positions_buffers = positions_buffers.iter();
         for ((term, list, eager), bytes) in requested.into_iter().zip(rows_buffers) {
-            let eager_positions = if eager {
-                let bytes = positions_buffers.next().context(OverflowSnafu)?;
-                Some((list.positions_bytes.start, bytes.clone()))
+            tokio::task::consume_budget().await;
+            let (rows, uniform_frequency) = if uses.uses[term] == TermUse::Postings {
+                let eager_positions = if eager {
+                    let bytes = positions_buffers.next().context(OverflowSnafu)?;
+                    Some((list.positions_bytes.start, bytes.clone()))
+                } else {
+                    None
+                };
+                let decoded =
+                    decode_postings(bytes, visible, term, &list.positions_bytes, eager_positions)?;
+                postings[term] = decoded.postings;
+                listings[term] = Some(decoded.blocks);
+                (decoded.rows, decoded.uniform_frequency)
             } else {
-                None
+                // Only expansions, which score a constant, use these frequencies.
+                (decode_rows(bytes, visible)?, true)
             };
-            let (rows, blocks, uniform_frequency) =
-                decode_postings(bytes, visible, term, &list.positions_bytes, eager_positions)
-                    .await?;
-            uniform_terms &=
-                rows.is_empty() || (uniform_frequency && rows.len() as u64 == live_rows);
-            postings[term] = rows;
-            listings[term] = Some(blocks);
+            live_counts[term] = rows.len();
+            uniform_terms &= rows.is_empty() || (uniform_frequency && rows.len() == live_rows);
+            for &id in &uses.expansions[term] {
+                expansions[id] |= &rows;
+            }
+            if uses.uses[term] != TermUse::Expansions {
+                term_rows[term] = rows;
+            }
         }
         files.insert(
             file.name.to_string(),
@@ -377,25 +481,89 @@ pub(super) async fn read_postings<'a>(
                 listings,
                 cursors: FilePostings::new_cursors(postings.len()),
                 terms: postings,
+                term_rows,
+                live_counts,
+                expansions,
             },
         );
     }
     Ok(files)
 }
 
-/// Decode one listing's ROWS slice: its live postings, its block layout, and whether every
-/// live posting has the same frequency.
-async fn decode_postings(
+/// Removes deleted rows from rows that come in increasing order.
+struct LiveRows<'a> {
+    /// The deleted rows not yet passed, in increasing order.
+    deleted: &'a [u64],
+}
+
+impl LiveRows<'_> {
+    fn contains(&mut self, row: u64) -> bool {
+        if self.deleted.first().is_some_and(|&first| first < row) {
+            let passed = self.deleted.partition_point(|&deleted| deleted < row);
+            self.deleted = &self.deleted[passed..];
+        }
+        self.deleted.first() != Some(&row)
+    }
+}
+
+/// A row number as stored in a Roaring bitmap. Every row of a valid run fits.
+fn bitmap_row(row: u64) -> Result<u32> {
+    u32::try_from(row).ok().context(OverflowSnafu)
+}
+
+/// The live rows of `rows`, an increasing run of one listing's rows, added to `bitmap`.
+fn push_live(bitmap: &mut RoaringBitmap, rows: &[u64], live: &mut LiveRows<'_>) -> Result<()> {
+    for &row in rows {
+        if live.contains(row) {
+            bitmap.push(bitmap_row(row)?);
+        }
+    }
+    Ok(())
+}
+
+/// Decode one listing's ROWS slice into its live rows, skipping frequencies.
+fn decode_rows(bytes: &[u8], file: &FileVisibility<'_>) -> Result<RoaringBitmap> {
+    let reader = ListingReader::new(bytes, file.row_count).context(FormatSnafu)?;
+    let mut live = LiveRows {
+        deleted: file.deleted_rows,
+    };
+    let mut bitmap = RoaringBitmap::new();
+    let mut rows = Vec::with_capacity(POSTING_BLOCK);
+    for block in 0..reader.block_count() {
+        rows.clear();
+        reader
+            .decode_block(block, &mut rows, None)
+            .context(FormatSnafu)?;
+        push_live(&mut bitmap, &rows, &mut live)?;
+    }
+    Ok(bitmap)
+}
+
+/// A listing decoded with its postings.
+struct DecodedPostings {
+    postings: Vec<Posting>,
+    rows: RoaringBitmap,
+    blocks: ListingBlocks,
+    /// Every live posting has the same frequency.
+    uniform_frequency: bool,
+}
+
+/// Decode one listing's ROWS slice: its live postings and rows, its block layout, and
+/// whether every live posting has the same frequency.
+fn decode_postings(
     bytes: &[u8],
     file: &FileVisibility<'_>,
     term: usize,
     positions_bytes: &Range<u64>,
     eager_positions: Option<(u64, Bytes)>,
-) -> Result<(Vec<Posting>, ListingBlocks, bool)> {
-    tokio::task::consume_budget().await;
+) -> Result<DecodedPostings> {
     let listing = decode_listing(bytes, file.row_count).context(FormatSnafu)?;
     let positions_len = positions_bytes.end - positions_bytes.start;
     let mut postings = Vec::new();
+    let mut rows = RoaringBitmap::new();
+    let mut live = LiveRows {
+        deleted: file.deleted_rows,
+    };
     let mut blocks = Vec::with_capacity(listing.block_positions_offsets.len());
     let mut first_frequency = None;
     let mut uniform_frequency = true;
@@ -423,8 +591,9 @@ async fn decode_postings(
         for ordinal in first..last {
             let row = listing.rows[ordinal];
             let frequency = listing.frequencies[ordinal];
-            if file.deleted_rows.binary_search(&row).is_err() {
+            if live.contains(row) {
                 uniform_frequency &= *first_frequency.get_or_insert(frequency) == frequency;
+                rows.push(bitmap_row(row)?);
                 postings.push(Posting {
                     row,
                     frequency,
@@ -433,62 +602,14 @@ async fn decode_postings(
             }
         }
     }
-    Ok((
+    Ok(DecodedPostings {
         postings,
-        ListingBlocks {
+        rows,
+        blocks: ListingBlocks {
             blocks,
             frequencies: listing.frequencies,
             eager_positions,
         },
         uniform_frequency,
-    ))
-}
-
-pub(super) fn candidate_rows<'a>(
-    file: &'a FilePostings<'_>,
-    plan: &Plan,
-) -> Box<dyn Iterator<Item = u64> + Send + 'a> {
-    if plan.matches_without_terms() {
-        Box::new((0..file.row_count).filter(|row| file.deleted.binary_search(row).is_err()))
-    } else {
-        Box::new(PostingRows::new(&file.terms))
-    }
-}
-
-/// Merge the ordered postings for candidate generation without copying every row.
-struct PostingRows<'a> {
-    terms: &'a [Vec<Posting>],
-    next_rows: BinaryHeap<Reverse<(u64, usize, usize)>>,
-}
-
-impl<'a> PostingRows<'a> {
-    fn new(terms: &'a [Vec<Posting>]) -> Self {
-        let next_rows = terms
-            .iter()
-            .enumerate()
-            .filter_map(|(term, list)| list.first().map(|entry| Reverse((entry.row, term, 0))))
-            .collect();
-        Self { terms, next_rows }
-    }
-}
-
-impl Iterator for PostingRows<'_> {
-    type Item = u64;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let Reverse((row, _, _)) = *self.next_rows.peek()?;
-        while let Some(mut entry) = self.next_rows.peek_mut() {
-            let Reverse((next_row, term, offset)) = *entry;
-            if next_row != row {
-                break;
-            }
-            let next = offset + 1;
-            if let Some(posting) = self.terms[term].get(next) {
-                *entry = Reverse((posting.row, term, next));
-            } else {
-                PeekMut::pop(entry);
-            }
-        }
-        Some(row)
-    }
+    })
 }
