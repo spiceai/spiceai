@@ -114,7 +114,10 @@ async fn state_location_size(app: &App, state: &RuntimeState) -> anyhow::Result<
     let location = super::resolve_env_references(&state.location, |name| std::env::var(name).ok())?;
     // The app's secret stores, and always `env`, resolve `${ secrets:KEY }` in the params.
     let mut secrets = Secrets::new();
-    secrets.load_from(&app.secrets).await?;
+    secrets
+        .load_from(&app.secrets)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to load the spicepod secrets: {e}"))?;
     // A feature's own setting with a Cayenne feature gives the location's root as the
     // prefix, not one feature's folder in it.
     let target = StateLocation {
