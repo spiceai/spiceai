@@ -35,6 +35,7 @@ use crate::s3_proxy::{ClassSnapshot, RustfsOptions, S3Backend, S3ClassSnapshot, 
 use crate::scenario::{
     INGEST_TENANT_SALT, MAX_GRPC_MSG_BYTES, MixQuery, ScenarioCorpusRing, TenantDistribution,
     TenantPool, build_synthetic_ring, clone_for_replay, load_corpus_from_dir, scenario_mix_queries,
+    wait_for_termination_signal,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -61,6 +62,9 @@ const MANIFEST_FILE: &str = "snapshot.json";
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
 const HOUR_NS: u64 = 3_600_000_000_000;
 const FRAME_SALT: u64 = 0x2545_f491_4f6c_dd1d;
+/// The fewest attempts a percentile is reported from: ten beyond it.
+const P99_MIN_SAMPLES: usize = 1_000;
+const P999_MIN_SAMPLES: usize = 10_000;
 
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -182,8 +186,9 @@ pub struct RunArgs {
     #[arg(long, default_value = "20ms")]
     s3_latency: String,
 
-    /// Tenants to query.
-    #[arg(long, value_delimiter = ',', default_values_t = vec!["tenant-01".to_string(), "tenant-16".to_string()])]
+    /// Tenants to query (default: the two the snapshot's inventory covers, its first and
+    /// sixteenth). Each must have rows in the snapshot.
+    #[arg(long, value_delimiter = ',')]
     tenants: Vec<String>,
 
     /// Only these queries of the mix (default: all 12).
@@ -223,9 +228,10 @@ pub struct RunArgs {
     #[arg(long, default_value_t = 16)]
     cpu_cores: usize,
 
-    /// Tenant whose queries get `EXPLAIN ANALYZE` (empty skips it).
-    #[arg(long, default_value = "tenant-01")]
-    explain_tenant: String,
+    /// Tenant whose queries get `EXPLAIN ANALYZE` (default: the first of `--tenants`; empty
+    /// skips it).
+    #[arg(long)]
+    explain_tenant: Option<String>,
 
     /// Queries to CPU-profile with macOS `sample` on the explain tenant, after the timed runs.
     #[arg(long, value_delimiter = ',')]
@@ -262,11 +268,22 @@ pub struct ReportArgs {
 
 pub async fn run(cmd: ReadBenchCommand) -> Result<()> {
     match cmd {
-        ReadBenchCommand::Populate(args) => populate(&args).await,
-        ReadBenchCommand::Run(args) => run_arm(&args).await,
+        ReadBenchCommand::Populate(args) => until_interrupted(populate(&args)).await,
+        ReadBenchCommand::Run(args) => until_interrupted(run_arm(&args)).await,
         ReadBenchCommand::Report(args) => {
             print!("{}", render_report(&args)?);
             Ok(())
+        }
+    }
+}
+
+/// Runs `work` until it ends or the process gets `SIGINT` or `SIGTERM`. A signal drops `work`,
+/// which stops `spiced` and removes the `RustFS` container before the process exits.
+async fn until_interrupted(work: impl Future<Output = Result<()>>) -> Result<()> {
+    tokio::select! {
+        result = work => result,
+        () = wait_for_termination_signal() => {
+            bail!("interrupted: stopped `spiced` and removed the `RustFS` container")
         }
     }
 }
@@ -469,6 +486,18 @@ fn ring_with_vocabulary(v: &Vocabulary) -> ScenarioCorpusRing {
     ring
 }
 
+/// Fails when a service or term the queries quote contains `now()`: anchoring replaces every
+/// `now()` in the SQL text, so it would rewrite that literal too.
+fn ensure_anchorable(v: &Vocabulary) -> Result<()> {
+    for word in v.services.iter().chain(&v.high_terms).chain(&v.low_terms) {
+        ensure!(
+            !word.contains("now()"),
+            "the vocabulary entry '{word}' contains now(), which the time anchor would rewrite"
+        );
+    }
+    Ok(())
+}
+
 /// The scenario mix for `tenant`, with every `now()` replaced by the anchor.
 fn anchored_queries(
     v: &Vocabulary,
@@ -476,6 +505,7 @@ fn anchored_queries(
     seq: u64,
     tenant: &str,
 ) -> Result<Vec<MixQuery>> {
+    ensure_anchorable(v)?;
     let ring = ring_with_vocabulary(v);
     let mut qs = scenario_mix_queries(&ring, seq, Some(tenant))?;
     for q in &mut qs {
@@ -571,7 +601,11 @@ datasets:
 async fn start_backend(data_dir: &Path, latency: S3LatencyMode) -> Result<S3Backend> {
     S3Backend::start_rustfs_with(
         RustfsOptions {
-            container_name: format!("otlp-read-bench-rustfs-{}", std::process::id()),
+            // Named for the directory, so Docker refuses a second server on the same files.
+            container_name: format!(
+                "otlp-read-bench-rustfs-{}",
+                &hex::encode(Sha256::digest(data_dir.as_os_str().as_encoded_bytes()))[..12]
+            ),
             access_key: ACCESS_KEY.to_string(),
             secret_key: SECRET_KEY.to_string(),
             bucket: BUCKET.to_string(),
@@ -836,7 +870,7 @@ fn gauge(s: &Scrape, prefix: &str, tier: &str) -> Option<f64> {
 async fn populate(args: &PopulateArgs) -> Result<()> {
     ensure!(
         args.tenants >= 16,
-        "--tenants must be at least 16 (tenant-16 is queried)"
+        "--tenants must be at least 16 (the sixteenth tenant is queried)"
     );
     ensure!(args.hours >= 1, "--hours must be at least 1");
     let spiced = args
@@ -858,6 +892,16 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
         _ => bail!("pass --corpus-dir or --synthetic"),
     };
     ensure!(!ring.frames.is_empty(), "the corpus has no frames");
+    ensure!(
+        ring.frames.iter().all(|f| f.raw_bytes > 0),
+        "the corpus has a frame with no bytes"
+    );
+    let vocabulary = Vocabulary {
+        services: ring.services.clone(),
+        high_terms: ring.high_terms.clone(),
+        low_terms: ring.low_terms.clone(),
+    };
+    ensure_anchorable(&vocabulary)?;
     eprintln!(
         "[read-bench] corpus: {} chunks, {} frames, {} rows, {:.1} MiB raw, {} services, high terms {:?}, low terms {:?}",
         ring.chunks_loaded,
@@ -902,11 +946,8 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
     let window_start_ns = window_end_ns - args.hours * HOUR_NS;
     let span = args.hours * HOUR_NS;
     let target_raw = args.target_raw_mib.saturating_mul(1 << 20);
-    let n_frames = u64::try_from(
-        (u128::from(target_raw) * ring.frames.len() as u128)
-            .div_ceil(u128::from(ring.total_raw_bytes.max(1))),
-    )?
-    .max(1);
+    let frame_raw_bytes: Vec<u64> = ring.frames.iter().map(|f| f.raw_bytes).collect();
+    let n_frames = frames_for_target(&frame_raw_bytes, target_raw);
     let max_frame_rows = ring.frames.iter().map(|f| f.rows).max().unwrap_or(1);
     ensure!(
         span / n_frames > max_frame_rows,
@@ -914,7 +955,7 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
         args.hours
     );
     eprintln!(
-        "[read-bench] writing {n_frames} frames (~{} MiB raw) over [{}, {}) with {} writers",
+        "[read-bench] writing {n_frames} frames (at least {} MiB raw) over [{}, {}) with {} writers",
         args.target_raw_mib,
         utc(window_start_ns),
         utc(window_end_ns),
@@ -923,6 +964,8 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
 
     let pool = Arc::new(TenantPool::new(args.tenants, TenantDistribution::Zipf));
     let names: Vec<String> = pool.names().to_vec();
+    // The tenants the inventory and the anchor check cover: the largest, and a small one.
+    let probe_tenants = [names[0].clone(), names[15].clone()];
     let tenant_rows: Arc<Vec<AtomicU64>> =
         Arc::new((0..names.len()).map(|_| AtomicU64::new(0)).collect());
     let tenant_raw: Arc<Vec<AtomicU64>> =
@@ -962,9 +1005,7 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
                 }
                 // A hashed pick, not ring order: the ring is grouped by source and repository, and
                 // live ingestion interleaves services within every minute.
-                #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
-                let frame = &ring.frames
-                    [(splitmix64(idx ^ FRAME_SALT) % ring.frames.len() as u64) as usize];
+                let frame = &ring.frames[pick_frame(idx, ring.frames.len())];
                 let tenant = pool.pick(idx, INGEST_TENANT_SALT);
                 let t_idx = names.iter().position(|n| n == tenant).unwrap_or(0);
                 #[expect(clippy::cast_possible_truncation, reason = "idx * span / n < span")]
@@ -1132,7 +1173,7 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
         let n = row.get("n").and_then(json_u64).unwrap_or(0);
         let body_bytes = row.get("body_bytes").and_then(json_u64).unwrap_or(0);
         inventory.rows_per_tenant.insert(name.clone(), n);
-        if name == "tenant-01" || name == "tenant-16" {
+        if probe_tenants.contains(&name) {
             inventory.tenants.insert(
                 name.clone(),
                 TenantInventory {
@@ -1244,24 +1285,21 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
         "[read-bench] anchor: MAX(timestamp) = {t_max_utc} ({column_type}, raw {t_max_raw}); anchor = {anchor_ns} ns"
     );
 
-    let vocabulary = Vocabulary {
-        services: ring.services.clone(),
-        high_terms: ring.high_terms.clone(),
-        low_terms: ring.low_terms.clone(),
-    };
-
     // Anchor check: the `now()` and anchored queries plan identically, literals masked.
     let mut anchor_checks = Vec::new();
     let ring_v = ring_with_vocabulary(&vocabulary);
-    for tenant in ["tenant-01", "tenant-16"] {
+    for tenant in &probe_tenants {
         for q in scenario_mix_queries(&ring_v, args.seq, Some(tenant))? {
             let now_plan = sql.explain(&base, &format!("EXPLAIN {}", q.sql)).await?;
             let anchored_sql = q.sql.replace("now()", &anchor_expr);
             let anchored_plan = sql
                 .explain(&base, &format!("EXPLAIN {anchored_sql}"))
                 .await?;
-            let plans_match = mask_literals(plan_section(&now_plan, "logical_plan"))
-                == mask_literals(plan_section(&anchored_plan, "logical_plan"));
+            // Two plans the answer does not carry are not a match.
+            let logical_now = plan_section(&now_plan, "logical_plan");
+            let plans_match = !logical_now.is_empty()
+                && mask_literals(logical_now)
+                    == mask_literals(plan_section(&anchored_plan, "logical_plan"));
             let physical_match = mask_literals(plan_section(&now_plan, "physical_plan"))
                 == mask_literals(plan_section(&anchored_plan, "physical_plan"));
             if !plans_match {
@@ -1272,7 +1310,7 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
             }
             anchor_checks.push(AnchorCheck {
                 query: q.name.to_string(),
-                tenant: tenant.to_string(),
+                tenant: tenant.clone(),
                 plans_match,
                 physical_match,
                 now_plan: if plans_match && physical_match {
@@ -1304,11 +1342,7 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
             row.get("n").and_then(json_u64).unwrap_or(0),
         );
     }
-    let v_ring = ring_with_vocabulary(&Vocabulary {
-        services: ring.services.clone(),
-        high_terms: ring.high_terms.clone(),
-        low_terms: ring.low_terms.clone(),
-    });
+    let v_ring = ring_with_vocabulary(&vocabulary);
     let mut probes: Vec<(String, String)> = Vec::new();
     for (label, list, i) in [
         ("high", &v_ring.high_terms, args.seq),
@@ -1328,7 +1362,7 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
             format!("service_name = '{}'", svc.replace('\'', "''")),
         ));
     }
-    for tenant in ["tenant-01", "tenant-16"] {
+    for tenant in &probe_tenants {
         let mut hits = BTreeMap::new();
         let window =
             format!("scope_name = '{tenant}' AND timestamp >= {anchor_expr} - INTERVAL '1 hour'");
@@ -1361,7 +1395,7 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
                 .await?,
             );
         }
-        inventory.term_hits.insert(tenant.to_string(), hits);
+        inventory.term_hits.insert(tenant.clone(), hits);
     }
 
     inventory.live_files = files_scanned(
@@ -1497,6 +1531,26 @@ async fn wait_data_quiet(backend: &S3Backend, args: &PopulateArgs, since: Instan
             args.settle_timeout_secs
         );
     }
+}
+
+/// The frame the `idx`-th export sends. A hashed pick, not ring order: the ring is grouped by
+/// source and repository, and live ingestion interleaves services within every minute.
+fn pick_frame(idx: u64, frames: usize) -> usize {
+    #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
+    let i = (splitmix64(idx ^ FRAME_SALT) % frames as u64) as usize;
+    i
+}
+
+/// How many exports, picking frames as [`pick_frame`] does, send at least `target_raw` bytes.
+/// Every frame size must be above zero.
+fn frames_for_target(frame_raw_bytes: &[u64], target_raw: u64) -> u64 {
+    let mut sent = 0u64;
+    let mut frames = 0u64;
+    while sent < target_raw || frames == 0 {
+        sent = sent.saturating_add(frame_raw_bytes[pick_frame(frames, frame_raw_bytes.len())]);
+        frames += 1;
+    }
+    frames
 }
 
 /// The object-key directory of a data file that names its hourly partition, or the whole
@@ -1644,13 +1698,17 @@ struct Measurement {
     family: String,
     weight: usize,
     sql: String,
+    /// Timed runs that answered, and timed runs that failed. The percentiles are over both: a
+    /// failed run ranks as slower than every answer, so a percentile among the failures is
+    /// `None`.
     samples: usize,
     errors: usize,
     p50_ms: Option<f64>,
-    /// `None` below 1,000 samples.
+    /// `None` below 1,000 runs.
     p99_ms: Option<f64>,
-    /// `None` below 10,000 samples.
+    /// `None` below 10,000 runs.
     p999_ms: Option<f64>,
+    /// The slowest run that answered.
     max_ms: f64,
     rows: usize,
     digest: String,
@@ -1714,8 +1772,12 @@ struct ProfileCapture {
     top_frames: Vec<(String, u64)>,
 }
 
-fn percentile(sorted: &[f64], q: f64, min_samples: usize) -> Option<f64> {
-    if sorted.is_empty() || sorted.len() < min_samples {
+/// Nearest-rank percentile `q` over `sorted` successful latencies and `failures` failed
+/// attempts, which rank as slower than every success. `None` below `min_samples` attempts, and
+/// when the percentile falls among the failures.
+fn percentile(sorted: &[f64], failures: usize, q: f64, min_samples: usize) -> Option<f64> {
+    let attempts = sorted.len() + failures;
+    if attempts == 0 || attempts < min_samples {
         return None;
     }
     #[expect(
@@ -1724,8 +1786,22 @@ fn percentile(sorted: &[f64], q: f64, min_samples: usize) -> Option<f64> {
         clippy::cast_precision_loss,
         reason = "nearest-rank index"
     )]
-    let rank = ((q * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len());
-    Some(sorted[rank - 1])
+    let rank = ((q * attempts as f64).ceil() as usize).clamp(1, attempts);
+    sorted.get(rank - 1).copied()
+}
+
+/// Cuts `s` to at most `max` bytes, on a character boundary.
+fn truncate_utf8(s: &mut String, max: usize) {
+    if s.len() > max {
+        s.truncate(s.floor_char_boundary(max));
+    }
+}
+
+/// The first rows of an answer as JSON, at most 300 bytes.
+fn answer_preview(rows: &[serde_json::Value]) -> String {
+    let mut preview = serde_json::to_string(&rows[..rows.len().min(3)]).unwrap_or_default();
+    truncate_utf8(&mut preview, 300);
+    preview
 }
 
 struct Sample {
@@ -1776,10 +1852,7 @@ async fn measure(
                     Ok(a) => {
                         let (digest, ordered) = answer_digest(&a.rows);
                         let preview = if out.is_empty() {
-                            let mut p = serde_json::to_string(&a.rows[..a.rows.len().min(3)])
-                                .unwrap_or_default();
-                            p.truncate(300);
-                            p
+                            answer_preview(&a.rows)
                         } else {
                             String::new()
                         };
@@ -1834,9 +1907,9 @@ async fn measure(
         sql: q.sql.clone(),
         samples: lat.len(),
         errors: errors.len(),
-        p50_ms: percentile(&lat, 0.50, 1),
-        p99_ms: percentile(&lat, 0.99, 1_000),
-        p999_ms: percentile(&lat, 0.999, 10_000),
+        p50_ms: percentile(&lat, errors.len(), 0.50, 1),
+        p99_ms: percentile(&lat, errors.len(), 0.99, P99_MIN_SAMPLES),
+        p999_ms: percentile(&lat, errors.len(), 0.999, P999_MIN_SAMPLES),
         max_ms: lat.last().copied().unwrap_or(0.0),
         rows,
         digest,
@@ -1850,6 +1923,37 @@ async fn measure(
 
 const ROTATING_TENANT_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
 
+/// The rotating phase's (query name, SQL) sequence. Request `i` takes the next Zipf-picked tenant
+/// and the next query of the mix, and a query's `k`-th turn builds its SQL with vocabulary index
+/// `k`, so its terms and service change from turn to turn.
+fn rotating_schedule(
+    vocabulary: &Vocabulary,
+    anchor_expr: &str,
+    tenants: usize,
+    total_queries: usize,
+    only_queries: &[String],
+) -> Result<Vec<(String, String)>> {
+    let pool = TenantPool::new(tenants.max(1), TenantDistribution::Zipf);
+    let queries_for = |turn: u64, tenant: &str| -> Result<Vec<MixQuery>> {
+        let mut qs = anchored_queries(vocabulary, anchor_expr, turn, tenant)?;
+        if !only_queries.is_empty() {
+            qs.retain(|q| only_queries.iter().any(|n| n == q.name));
+        }
+        Ok(qs)
+    };
+    let mix_len = queries_for(0, pool.pick(0, ROTATING_TENANT_SALT))?.len() as u64;
+    ensure!(mix_len > 0, "no queries matched for rotating run");
+    let mut schedule = Vec::with_capacity(total_queries);
+    for seq in 0..total_queries as u64 {
+        let tenant = pool.pick(seq, ROTATING_TENANT_SALT);
+        let mut qs = queries_for(seq / mix_len, tenant)?;
+        #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
+        let chosen = qs.swap_remove((seq % mix_len) as usize);
+        schedule.push((chosen.name.to_string(), chosen.sql));
+    }
+    Ok(schedule)
+}
+
 /// Runs a deterministic rotating multi-tenant / multi-term sequence on a fresh process with zero
 /// warm-up, exposing cross-tenant cache admission and miss amplification directly.
 async fn measure_rotating(
@@ -1860,20 +1964,13 @@ async fn measure_rotating(
     concurrency: usize,
     only_queries: &[String],
 ) -> Result<RotatingSummary> {
-    let pool = TenantPool::new(manifest.config.tenants.max(1), TenantDistribution::Zipf);
-    let mut schedule: Vec<(String, String)> = Vec::with_capacity(total_queries);
-    for seq in 0..total_queries as u64 {
-        let tenant = pool.pick(seq, ROTATING_TENANT_SALT);
-        let mut qs = anchored_queries(&manifest.vocabulary, &manifest.anchor.expr, seq, tenant)?;
-        if !only_queries.is_empty() {
-            qs.retain(|q| only_queries.iter().any(|n| n == q.name));
-        }
-        ensure!(!qs.is_empty(), "no queries matched for rotating run");
-        #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
-        let chosen = &qs[(seq as usize) % qs.len()];
-        schedule.push((chosen.name.to_string(), chosen.sql.clone()));
-    }
-    let schedule = Arc::new(schedule);
+    let schedule = Arc::new(rotating_schedule(
+        &manifest.vocabulary,
+        &manifest.anchor.expr,
+        manifest.config.tenants,
+        total_queries,
+        only_queries,
+    )?);
     let base = node.http_url();
     let m_before = scrape(&ctx.metrics_client, node).await?;
     let s_before = ctx.backend.counters.class_snapshot();
@@ -1931,8 +2028,8 @@ async fn measure_rotating(
             query,
             samples: lats.len(),
             errors,
-            p50_ms: percentile(&lats, 0.50, 1),
-            p99_ms: percentile(&lats, 0.99, 100),
+            p50_ms: percentile(&lats, errors, 0.50, 1),
+            p99_ms: percentile(&lats, errors, 0.99, P99_MIN_SAMPLES),
             max_ms: lats.last().copied().unwrap_or(0.0),
         });
     }
@@ -1941,8 +2038,8 @@ async fn measure_rotating(
         errors: total_errors,
         concurrency: concurrency.max(1),
         wall_secs,
-        p50_ms: percentile(&all_lat, 0.50, 1),
-        p99_ms: percentile(&all_lat, 0.99, 100),
+        p50_ms: percentile(&all_lat, total_errors, 0.50, 1),
+        p99_ms: percentile(&all_lat, total_errors, 0.99, P99_MIN_SAMPLES),
         max_ms: all_lat.last().copied().unwrap_or(0.0),
         metrics: metrics_delta(&m_before, &m_after),
         s3: s_after.delta_since(&s_before),
@@ -1984,6 +2081,33 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
     let _lock = lock_data_dir(&data_dir)?;
     let manifest = load_manifest(&data_dir)?;
     let latency = S3LatencyMode::parse(&args.s3_latency)?;
+    // What the flags name is checked before anything starts: a mistake found after the timed
+    // phases would lose them.
+    let tenants = resolve_tenants(&manifest.inventory, &args.tenants)?;
+    let explain_tenant = args
+        .explain_tenant
+        .clone()
+        .unwrap_or_else(|| tenants[0].clone());
+    let plan = arm_plan(
+        &manifest.vocabulary,
+        &manifest.anchor.expr,
+        args.seq,
+        &tenants,
+        &args.queries,
+    )?;
+    if !args.profile.is_empty() {
+        ensure!(cfg!(target_os = "macos"), "--profile needs macOS `sample`");
+        let (_, qs) = plan
+            .iter()
+            .find(|(t, _)| *t == explain_tenant)
+            .context("--profile needs --explain-tenant among --tenants")?;
+        for name in &args.profile {
+            ensure!(
+                qs.iter().any(|q| q.name == name),
+                "--profile names '{name}', which is not among the queries this arm runs"
+            );
+        }
+    }
     let load_start = load_average();
     if let Some(parent) = args.out.parent()
         && !parent.as_os_str().is_empty()
@@ -2025,20 +2149,6 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
         backend: &backend,
     };
 
-    let mut plan: Vec<(String, Vec<MixQuery>)> = Vec::new();
-    for tenant in &args.tenants {
-        let mut qs = anchored_queries(
-            &manifest.vocabulary,
-            &manifest.anchor.expr,
-            args.seq,
-            tenant,
-        )?;
-        if !args.queries.is_empty() {
-            qs.retain(|q| args.queries.iter().any(|n| n == q.name));
-        }
-        plan.push((tenant.clone(), qs));
-    }
-
     let mut measurements = Vec::new();
     let mut warm_restart = None;
 
@@ -2057,15 +2167,17 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
         node.start().await?;
         tokio::time::sleep(Duration::from_secs(2)).await;
         let s = scrape(&ctx.metrics_client, node.handle()?).await?;
-        let after = gauge(&s, "cayenne_resident_bytes", "warm");
+        let after = gauge(&s, "cayenne_resident_bytes", "warm").context(
+            "after its restart `spiced` publishes no `cayenne_resident_bytes{tier=\"warm\"}`: the warm tier is not in use",
+        )?;
         eprintln!(
             "[read-bench] warm tier resident: {} MiB before restart, {} MiB after",
-            fmt_mib(resident),
-            fmt_mib(after)
+            fmt_mib(Some(resident)),
+            fmt_mib(Some(after))
         );
         warm_restart = Some(WarmRestart {
-            resident_before: resident,
-            resident_after: after,
+            resident_before: Some(resident),
+            resident_after: Some(after),
             capacity_after: gauge(&s, "cayenne_capacity_bytes", "warm"),
         });
     }
@@ -2142,7 +2254,7 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
 
     // EXPLAIN ANALYZE on the explain tenant, after the timed runs.
     let mut explains = Vec::new();
-    if let Some((tenant, qs)) = plan.iter().find(|(t, _)| *t == args.explain_tenant) {
+    if let Some((tenant, qs)) = plan.iter().find(|(t, _)| *t == explain_tenant) {
         let base = node.handle()?.http_url();
         for q in qs {
             let start = Instant::now();
@@ -2165,7 +2277,7 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
     if !args.profile.is_empty() {
         let (tenant, qs) = plan
             .iter()
-            .find(|(t, _)| *t == args.explain_tenant)
+            .find(|(t, _)| *t == explain_tenant)
             .context("--profile needs --explain-tenant among --tenants")?;
         let out_dir = args
             .out
@@ -2188,10 +2300,10 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
     node.stop();
 
     let s3_total = backend.counters.class_snapshot().delta_since(&s3_start);
-    if s3_total.data.writes() > 0 {
+    if s3_total.data.delete_ops > 0 {
         eprintln!(
-            "[read-bench] WARN the arm wrote data files ({} PUT, {} DELETE): the snapshot changed",
-            s3_total.data.put_ops, s3_total.data.delete_ops
+            "[read-bench] WARN {} data file(s) were deleted during the arm",
+            s3_total.data.delete_ops
         );
     }
     let results = ArmResults {
@@ -2202,7 +2314,7 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
             spiced_version: spiced_version(&spiced),
             host: host_description(),
             s3_latency: latency.display_name(),
-            tenants: args.tenants.clone(),
+            tenants,
             seq: args.seq,
             runs: args.runs,
             warmup: args.warmup,
@@ -2232,26 +2344,100 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
     eprintln!("[read-bench] wrote {}", args.out.display());
     drop(node);
     drop(backend);
+    ensure!(
+        results.s3_total.data.put_ops == 0,
+        "the arm wrote {} data file(s), so the snapshot changed while it was measured; {} holds what was measured",
+        results.s3_total.data.put_ops,
+        args.out.display()
+    );
     Ok(())
 }
 
-/// Waits until the warm tier's resident bytes stop growing for 10 s (at most 300 s).
-async fn wait_resident_stable(ctx: &Ctx<'_>, node: &NodeHandle) -> Result<Option<f64>> {
+/// The tenants an arm queries: `requested`, or the tenants the snapshot's inventory covers when
+/// none is requested. Each must have rows in the snapshot.
+fn resolve_tenants(inventory: &Inventory, requested: &[String]) -> Result<Vec<String>> {
+    let tenants: Vec<String> = if requested.is_empty() {
+        inventory.tenants.keys().cloned().collect()
+    } else {
+        requested.to_vec()
+    };
+    ensure!(
+        !tenants.is_empty(),
+        "the snapshot's inventory covers no tenant; pass --tenants"
+    );
+    for tenant in &tenants {
+        ensure!(
+            inventory
+                .rows_per_tenant
+                .get(tenant)
+                .is_some_and(|rows| *rows > 0),
+            "tenant '{tenant}' has no rows in the snapshot; its {} tenants are {} to {}",
+            inventory.rows_per_tenant.len(),
+            inventory
+                .rows_per_tenant
+                .keys()
+                .next()
+                .map_or("none", String::as_str),
+            inventory
+                .rows_per_tenant
+                .keys()
+                .next_back()
+                .map_or("none", String::as_str)
+        );
+    }
+    Ok(tenants)
+}
+
+/// The queries an arm runs for each tenant: the anchored mix, or the `only` queries of it.
+/// Fails on a name the mix does not have.
+fn arm_plan(
+    vocabulary: &Vocabulary,
+    anchor_expr: &str,
+    seq: u64,
+    tenants: &[String],
+    only: &[String],
+) -> Result<Vec<(String, Vec<MixQuery>)>> {
+    let mut plan = Vec::with_capacity(tenants.len());
+    for tenant in tenants {
+        let mut qs = anchored_queries(vocabulary, anchor_expr, seq, tenant)?;
+        for name in only {
+            ensure!(
+                qs.iter().any(|q| q.name == name),
+                "no query named '{name}'; the mix has {}",
+                qs.iter().map(|q| q.name).collect::<Vec<_>>().join(", ")
+            );
+        }
+        if !only.is_empty() {
+            qs.retain(|q| only.iter().any(|n| n == q.name));
+        }
+        plan.push((tenant.clone(), qs));
+    }
+    Ok(plan)
+}
+
+/// Waits until the warm tier's resident bytes have not changed for 10 s, and returns them.
+/// Fails when `spiced` publishes no warm-tier gauge, and when the bytes still change after
+/// 300 s.
+async fn wait_resident_stable(ctx: &Ctx<'_>, node: &NodeHandle) -> Result<f64> {
     let start = Instant::now();
     let mut last = None;
     let mut stable_since = Instant::now();
     loop {
         let s = scrape(&ctx.metrics_client, node).await?;
-        let cur = gauge(&s, "cayenne_resident_bytes", "warm");
-        if cur != last {
-            last = cur;
+        let cur = gauge(&s, "cayenne_resident_bytes", "warm").context(
+            "`spiced` publishes no `cayenne_resident_bytes{tier=\"warm\"}`: the warm tier is not in use",
+        )?;
+        if last != Some(cur) {
+            last = Some(cur);
             stable_since = Instant::now();
         }
-        if stable_since.elapsed() >= Duration::from_secs(10)
-            || start.elapsed() >= Duration::from_mins(5)
-        {
-            return Ok(last);
+        if stable_since.elapsed() >= Duration::from_secs(10) {
+            return Ok(cur);
         }
+        ensure!(
+            start.elapsed() < Duration::from_mins(5),
+            "the warm tier's resident bytes still change after 300 s"
+        );
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
@@ -2490,7 +2676,17 @@ fn render_report(args: &ReportArgs) -> Result<String> {
     let mut arms: Vec<ArmResults> = Vec::new();
     for p in &args.results {
         let bytes = std::fs::read(p).with_context(|| format!("Failed to read {}", p.display()))?;
-        arms.push(serde_json::from_slice(&bytes)?);
+        let arm: ArmResults = serde_json::from_slice(&bytes)
+            .with_context(|| format!("Failed to parse {}", p.display()))?;
+        ensure!(
+            arm.metadata.anchor_expr == m.anchor.expr,
+            "{} was measured on another snapshot than the one in {}: its queries are anchored at {}, the snapshot's at {}",
+            p.display(),
+            args.data_dir.display(),
+            arm.metadata.anchor_expr,
+            m.anchor.expr
+        );
+        arms.push(arm);
     }
     let mut out = String::new();
     let inv = &m.inventory;
@@ -2633,15 +2829,16 @@ fn render_report(args: &ReportArgs) -> Result<String> {
         }
         let _ = writeln!(
             out,
-            "\n| tenant | query | files scanned/live | listed/pruned per q | first ms | first data GETs | first cold MiB | p50 ms | p99 ms | p99.9 ms | max ms | n | GETs/q | S3 MiB/q | hot MiB/q | warm MiB/q | cold MiB/q | rows |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+            "\n| tenant | query | files scanned/live | listed/pruned per q | first ms | first data GETs | first cold MiB | p50 ms | p99 ms | p99.9 ms | max ms | n | errors | GETs/q | S3 MiB/q | hot MiB/q | warm MiB/q | cold MiB/q | rows |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
         );
         for rep in a.measurements.iter().filter(|x| x.phase == "repeat") {
             let first = a
                 .measurements
                 .iter()
                 .find(|x| x.phase == "first" && x.tenant == rep.tenant && x.query == rep.query);
+            // Requests and bytes are those of every timed run, failed ones included.
             #[expect(clippy::cast_precision_loss, reason = "per-query averages")]
-            let n = rep.samples.max(1) as f64;
+            let n = (rep.samples + rep.errors).max(1) as f64;
             #[expect(clippy::cast_precision_loss, reason = "per-query averages")]
             let per_q = |v: u64| v as f64 / n;
             let files = a
@@ -2652,7 +2849,7 @@ fn render_report(args: &ReportArgs) -> Result<String> {
                 .map_or_else(|| "-".to_string(), |f| format!("{f}/{}", inv.live_files));
             let _ = writeln!(
                 out,
-                "| {} | {} | {files} | {:.0}/{:.0} | {} | {} | {} | {} | {} | {} | {:.1} | {} | {:.1} | {:.2} | {} | {} | {} | {} |",
+                "| {} | {} | {files} | {:.0}/{:.0} | {} | {} | {} | {} | {} | {} | {:.1} | {} | {} | {:.1} | {:.2} | {} | {} | {} | {} |",
                 rep.tenant,
                 rep.query,
                 rep.metrics.files_listed / n,
@@ -2668,6 +2865,7 @@ fn render_report(args: &ReportArgs) -> Result<String> {
                 fmt_ms(rep.p999_ms),
                 rep.max_ms,
                 rep.samples,
+                rep.errors,
                 per_q(rep.s3.data.get_ops),
                 per_q(rep.s3.data.get_bytes) / 1_048_576.0,
                 fmt_mib(rep.metrics.hot_bytes.map(|v| v / n)),
@@ -2687,7 +2885,7 @@ fn render_report(args: &ReportArgs) -> Result<String> {
         );
         for x in a.measurements.iter().filter(|x| x.phase == "first") {
             let mut p = x.preview.replace('|', "\\|");
-            p.truncate(120);
+            truncate_utf8(&mut p, 120);
             let _ = writeln!(out, "| {} | {} | {} | `{p}` |", x.tenant, x.query, x.rows);
         }
     }
@@ -2746,7 +2944,7 @@ fn render_report(args: &ReportArgs) -> Result<String> {
             );
             for (frame, n) in p.top_frames.iter().take(12) {
                 let mut f = frame.clone();
-                f.truncate(140);
+                truncate_utf8(&mut f, 140);
                 #[expect(clippy::cast_precision_loss, reason = "display shares")]
                 let share = *n as f64 / total * 100.0;
                 let _ = writeln!(out, "  - {share:.1}% `{f}`");
@@ -2758,29 +2956,58 @@ fn render_report(args: &ReportArgs) -> Result<String> {
     if arms.len() >= 2 {
         let _ = writeln!(out, "\n## Correctness across arms\n");
         let mut bad = Vec::new();
+        let mut reordered = Vec::new();
+        let mut unmatched = Vec::new();
         let mut compared = 0usize;
         for x in arms[0].measurements.iter().filter(|x| x.phase != "prewarm") {
             for other in &arms[1..] {
+                let pair = |y: &Measurement| {
+                    format!(
+                        "{}/{} ({} {} vs {} {})",
+                        x.tenant,
+                        x.query,
+                        arms[0].metadata.arm.as_str(),
+                        x.phase,
+                        other.metadata.arm.as_str(),
+                        y.phase
+                    )
+                };
+                let mut matched = false;
                 for y in other
                     .measurements
                     .iter()
                     .filter(|y| y.phase != "prewarm" && y.tenant == x.tenant && y.query == x.query)
                 {
+                    // Answers to different SQL (another `--seq`) say nothing about each other.
+                    if x.sql != y.sql {
+                        continue;
+                    }
+                    matched = true;
                     compared += 1;
                     if x.digest != y.digest || x.digest_mismatches > 0 || y.digest_mismatches > 0 {
-                        bad.push(format!(
-                            "{}/{} ({} {} vs {} {})",
-                            x.tenant,
-                            x.query,
-                            arms[0].metadata.arm.as_str(),
-                            x.phase,
-                            other.metadata.arm.as_str(),
-                            y.phase
-                        ));
+                        bad.push(pair(y));
+                    } else if x.ordered_digest != y.ordered_digest && x.sql.contains("ORDER BY") {
+                        reordered.push(pair(y));
                     }
+                }
+                if !matched {
+                    unmatched.push(format!(
+                        "{}/{} {} (`{}`)",
+                        x.tenant,
+                        x.query,
+                        x.phase,
+                        other.metadata.arm.as_str()
+                    ));
                 }
             }
         }
+        let list = |items: &[String]| {
+            if items.is_empty() {
+                "none".to_string()
+            } else {
+                items.join(", ")
+            }
+        };
         let empty: Vec<_> = arms[0]
             .measurements
             .iter()
@@ -2790,27 +3017,26 @@ fn render_report(args: &ReportArgs) -> Result<String> {
         let _ = writeln!(
             out,
             "- {compared} (arm, phase) pairs compared by answer digest; mismatches: {}",
-            if bad.is_empty() {
-                "none".to_string()
-            } else {
-                bad.join(", ")
-            }
+            list(&bad)
         );
         let _ = writeln!(
             out,
-            "- Queries with empty answers: {}",
-            if empty.is_empty() {
-                "none".to_string()
-            } else {
-                empty.join(", ")
-            }
+            "- Same rows in another order, for queries with `ORDER BY`: {}",
+            list(&reordered)
         );
+        let _ = writeln!(
+            out,
+            "- Measured in `{}` with no measurement of the same SQL in another arm: {}",
+            arms[0].metadata.arm.as_str(),
+            list(&unmatched)
+        );
+        let _ = writeln!(out, "- Queries with empty answers: {}", list(&empty));
     }
 
     // Weighted bottlenecks.
     let _ = writeln!(
         out,
-        "\n## Weighted bottlenecks (weight x repeated-run latency; p99 where n >= 1000, else max)\n"
+        "\n## Weighted bottlenecks (weight x repeated-run latency: p99 where it is reported, else the slowest run that answered)\n"
     );
     for a in &arms {
         let mut rows: Vec<(f64, &Measurement, f64)> = a
@@ -2828,18 +3054,19 @@ fn render_report(args: &ReportArgs) -> Result<String> {
         rows.sort_by(|a, b| b.0.total_cmp(&a.0));
         let _ = writeln!(
             out,
-            "### `{}`\n\n| rank | tenant | query | weight | latency ms | share |\n|---:|---|---|---:|---:|---:|",
+            "### `{}`\n\n| rank | tenant | query | weight | latency ms | share | errors |\n|---:|---|---|---:|---:|---:|---:|",
             a.metadata.arm.as_str()
         );
         for (i, (score, x, lat)) in rows.iter().enumerate() {
             let _ = writeln!(
                 out,
-                "| {} | {} | {} | {} | {lat:.1} | {:.1}% |",
+                "| {} | {} | {} | {} | {lat:.1} | {:.1}% | {} |",
                 i + 1,
                 x.tenant,
                 x.query,
                 x.weight,
-                score / total.max(1e-9) * 100.0
+                score / total.max(1e-9) * 100.0,
+                x.errors
             );
         }
         let _ = writeln!(out);
@@ -3075,9 +3302,167 @@ mod tests {
     #[test]
     fn nearest_rank_percentiles_need_enough_samples() {
         let v: Vec<f64> = (1..=1000).map(f64::from).collect();
-        assert_eq!(percentile(&v, 0.5, 1), Some(500.0));
-        assert_eq!(percentile(&v, 0.99, 1000), Some(990.0));
-        assert_eq!(percentile(&v, 0.999, 10_000), None);
+        assert_eq!(percentile(&v, 0, 0.5, 1), Some(500.0));
+        assert_eq!(percentile(&v, 0, 0.99, P99_MIN_SAMPLES), Some(990.0));
+        assert_eq!(percentile(&v[..999], 0, 0.99, P99_MIN_SAMPLES), None);
+        assert_eq!(percentile(&v, 0, 0.999, P999_MIN_SAMPLES), None);
+        assert_eq!(percentile(&[], 0, 0.5, 1), None);
+    }
+
+    #[test]
+    fn failed_runs_rank_as_slower_than_every_answer() {
+        let v: Vec<f64> = (1..=1000).map(f64::from).collect();
+        // 990 answers and 10 failures: P99 is the slowest answer. One more failure puts it
+        // among the failures.
+        assert_eq!(
+            percentile(&v[..990], 10, 0.99, P99_MIN_SAMPLES),
+            Some(990.0)
+        );
+        assert_eq!(percentile(&v[..989], 11, 0.99, P99_MIN_SAMPLES), None);
+        assert_eq!(percentile(&v[..989], 11, 0.5, 1), Some(500.0));
+        assert_eq!(percentile(&[], 3, 0.5, 1), None);
+    }
+
+    #[test]
+    fn previews_are_cut_on_a_character_boundary() {
+        // Byte 300 of the serialized rows falls inside the first three-byte character.
+        let rows =
+            vec![serde_json::json!({ "body": format!("{}\u{754c}\u{754c}", "a".repeat(288)) })];
+        let json = serde_json::to_string(&rows).expect("serialize the rows");
+        assert!(
+            !json.is_char_boundary(300),
+            "the fixture must split a character"
+        );
+        let preview = answer_preview(&rows);
+        assert_eq!(preview.len(), 298);
+        assert!(json.starts_with(&preview));
+
+        let mut short = "ab".to_string();
+        truncate_utf8(&mut short, 300);
+        assert_eq!(short, "ab");
+    }
+
+    fn vocabulary() -> Vocabulary {
+        Vocabulary {
+            services: (0..4).map(|i| format!("svc-{i}")).collect(),
+            high_terms: (0..12).map(|i| format!("high{i:02}")).collect(),
+            low_terms: (0..12).map(|i| format!("low{i:02}")).collect(),
+        }
+    }
+
+    const ANCHOR: &str = "arrow_cast(1797965990954774368, 'Timestamp(ns, \"UTC\")')";
+
+    #[test]
+    fn tenants_come_from_the_snapshot_and_unknown_ones_are_rejected() {
+        // Names are as wide as the tenant count, so a 100-tenant snapshot has no `tenant-01`.
+        let names = TenantPool::new(100, TenantDistribution::Zipf)
+            .names()
+            .to_vec();
+        assert_eq!(
+            (names[0].as_str(), names[15].as_str()),
+            ("tenant-001", "tenant-016")
+        );
+        let inventory = Inventory {
+            rows_per_tenant: BTreeMap::from([
+                ("tenant-001".to_string(), 10),
+                ("tenant-016".to_string(), 3),
+                ("tenant-050".to_string(), 1),
+            ]),
+            tenants: BTreeMap::from([
+                ("tenant-001".to_string(), TenantInventory::default()),
+                ("tenant-016".to_string(), TenantInventory::default()),
+            ]),
+            ..Inventory::default()
+        };
+        assert_eq!(
+            resolve_tenants(&inventory, &[]).expect("the inventoried tenants"),
+            ["tenant-001", "tenant-016"]
+        );
+        assert_eq!(
+            resolve_tenants(&inventory, &["tenant-050".to_string()]).expect("a tenant with rows"),
+            ["tenant-050"]
+        );
+        let err = resolve_tenants(&inventory, &["tenant-01".to_string()])
+            .expect_err("a tenant the snapshot does not have");
+        assert_eq!(
+            err.to_string(),
+            "tenant 'tenant-01' has no rows in the snapshot; its 3 tenants are tenant-001 to tenant-050"
+        );
+    }
+
+    #[test]
+    fn arm_plan_anchors_every_query_and_rejects_unknown_names() {
+        let v = vocabulary();
+        let tenants = ["tenant-01".to_string()];
+        let all = arm_plan(&v, ANCHOR, 0, &tenants, &[]).expect("the whole mix");
+        assert_eq!(all[0].1.len(), 12);
+        assert!(
+            all[0]
+                .1
+                .iter()
+                .all(|q| !q.sql.contains("now()") && q.sql.contains(ANCHOR))
+        );
+        let one = arm_plan(&v, ANCHOR, 0, &tenants, &["count_term_hi".to_string()])
+            .expect("one query of the mix");
+        assert_eq!(
+            one[0].1.iter().map(|q| q.name).collect::<Vec<_>>(),
+            ["count_term_hi"]
+        );
+        let Err(err) = arm_plan(&v, ANCHOR, 0, &tenants, &["count_term_high".to_string()]) else {
+            panic!("a misspelled query name is accepted");
+        };
+        assert!(
+            err.to_string()
+                .starts_with("no query named 'count_term_high'; the mix has count_term_hi, "),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn anchoring_rejects_a_vocabulary_entry_that_contains_now() {
+        let mut v = vocabulary();
+        v.services[0] = "refresh-now()".to_string();
+        let Err(err) = anchored_queries(&v, ANCHOR, 0, "tenant-01") else {
+            panic!("a service named with now() is anchored");
+        };
+        assert_eq!(
+            err.to_string(),
+            "the vocabulary entry 'refresh-now()' contains now(), which the time anchor would rewrite"
+        );
+    }
+
+    #[test]
+    fn rotating_schedule_changes_each_query_terms_from_turn_to_turn() {
+        // 12 queries and 12 high terms: a query's turns must not all land on one term.
+        let schedule =
+            rotating_schedule(&vocabulary(), ANCHOR, 32, 1200, &[]).expect("the schedule");
+        assert_eq!(schedule.len(), 1200);
+        let turns: Vec<&str> = schedule
+            .iter()
+            .filter(|(name, _)| name == "count_term_hi")
+            .map(|(_, sql)| {
+                sql.split("LIKE '%")
+                    .nth(1)
+                    .and_then(|rest| rest.split('%').next())
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(turns.len(), 100);
+        let terms: std::collections::BTreeSet<&str> = turns.iter().copied().collect();
+        assert_eq!(terms.len(), 12, "{terms:?}");
+        assert_eq!(&turns[..3], ["high00", "high01", "high02"]);
+    }
+
+    #[test]
+    fn populate_sends_at_least_the_target_bytes() {
+        let sizes = [64 * 1024, 1984 * 1024];
+        let target = 8 << 20;
+        let sent =
+            |frames: u64| -> u64 { (0..frames).map(|i| sizes[pick_frame(i, sizes.len())]).sum() };
+        let frames = frames_for_target(&sizes, target);
+        assert!(sent(frames) >= target, "{} bytes", sent(frames));
+        assert!(sent(frames - 1) < target, "{} bytes", sent(frames - 1));
+        assert_eq!(frames_for_target(&sizes, 0), 1);
     }
 
     #[test]

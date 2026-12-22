@@ -302,10 +302,12 @@ pub async fn spawn_node(spec: &NodeSpec<'_>) -> Result<NodeHandle> {
     let http_port = free_port()?;
     let flight_port = free_port()?;
     let node_port = free_port()?;
-    let metrics_port = if spec.metrics {
-        Some(free_port()?)
-    } else {
-        None
+    // A `--metrics` among the caller's flags is the one `spiced` gets, so that is the port to
+    // scrape.
+    let metrics_port = match metrics_flag_addr(spec.extra_args) {
+        Some(addr) => port_of(addr),
+        None if spec.metrics => Some(free_port()?),
+        None => None,
     };
 
     let log_path = spec.work_dir.join("spiced.log");
@@ -323,15 +325,13 @@ pub async fn spawn_node(spec: &NodeSpec<'_>) -> Result<NodeHandle> {
             flight_port,
             node_port,
             spec.cpu_cores,
+            metrics_port,
+            spec.extra_args,
         ))
         .env("SPICE_INSTANCE_ID", &node_id)
         .env("RUST_LOG", spec.rust_log)
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
-    if let Some(port) = metrics_port {
-        cmd.arg("--metrics").arg(format!("127.0.0.1:{port}"));
-    }
-    cmd.args(spec.extra_args);
 
     let child = cmd.spawn().with_context(|| {
         format!(
@@ -431,13 +431,37 @@ fn spawn_resource_monitor(
     })
 }
 
-/// The `spiced` command line for one local node.
+/// The address of a `--metrics <addr>` or `--metrics=<addr>` among `args`, when the flag is there.
+fn metrics_flag_addr(args: &[String]) -> Option<&str> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--metrics" {
+            return Some(args.next().map_or("", String::as_str));
+        }
+        if let Some(addr) = arg.strip_prefix("--metrics=") {
+            return Some(addr);
+        }
+    }
+    None
+}
+
+/// The port of a `host:port` bind address.
+fn port_of(addr: &str) -> Option<u16> {
+    addr.rsplit_once(':')
+        .and_then(|(_, port)| port.parse().ok())
+}
+
+/// The `spiced` command line for one local node, ending with the caller's `extra_args`.
+/// `metrics_port` binds Prometheus `/metrics` on loopback unless `extra_args` carries its own
+/// `--metrics`, which `spiced` accepts only once.
 fn node_args(
     spicepod_path: &Path,
     http_port: u16,
     flight_port: u16,
     node_port: u16,
     cpu_per_node: Option<usize>,
+    metrics_port: Option<u16>,
+    extra_args: &[String],
 ) -> Vec<OsString> {
     let mut args = vec![
         spicepod_path.as_os_str().to_owned(),
@@ -452,6 +476,13 @@ fn node_args(
         args.push("--cpu-cores".into());
         args.push(cpus.to_string().into());
     }
+    if let Some(port) = metrics_port
+        && metrics_flag_addr(extra_args).is_none()
+    {
+        args.push("--metrics".into());
+        args.push(format!("127.0.0.1:{port}").into());
+    }
+    args.extend(extra_args.iter().map(OsString::from));
     args
 }
 
@@ -475,11 +506,52 @@ mod tests {
 
     #[test]
     fn spiced_accepts_node_args_with_cpu_budget() {
-        let args = node_args(Path::new("spicepod.yaml"), 8090, 50051, 50052, Some(2));
+        let args = node_args(
+            Path::new("spicepod.yaml"),
+            8090,
+            50051,
+            50052,
+            Some(2),
+            None,
+            &[],
+        );
         let parsed =
             spiced_args::try_parse_from(std::iter::once(OsString::from("spiced")).chain(args))
                 .unwrap_or_else(|err| panic!("spiced rejects the node command line: {err}"));
         assert_eq!(parsed.cpu_cores.as_deref(), Some("2"));
+        assert_eq!(parsed.metrics, None);
+    }
+
+    #[test]
+    fn spiced_gets_one_metrics_flag_and_the_callers_wins() {
+        let metrics_of = |extra: &[String]| {
+            let args = node_args(
+                Path::new("spicepod.yaml"),
+                8090,
+                50051,
+                50052,
+                None,
+                Some(9100),
+                extra,
+            );
+            spiced_args::try_parse_from(std::iter::once(OsString::from("spiced")).chain(args))
+                .unwrap_or_else(|err| panic!("spiced rejects the node command line: {err}"))
+                .metrics
+                .map(|addr| addr.to_string())
+        };
+        assert_eq!(metrics_of(&[]).as_deref(), Some("127.0.0.1:9100"));
+
+        let separate = ["--metrics".to_string(), "127.0.0.1:9090".to_string()];
+        assert_eq!(metrics_flag_addr(&separate), Some("127.0.0.1:9090"));
+        assert_eq!(metrics_of(&separate).as_deref(), Some("127.0.0.1:9090"));
+
+        let joined = ["--metrics=0.0.0.0:9091".to_string()];
+        assert_eq!(metrics_flag_addr(&joined), Some("0.0.0.0:9091"));
+        assert_eq!(port_of("0.0.0.0:9091"), Some(9091));
+        assert_eq!(port_of("not-an-address"), None);
+        assert_eq!(metrics_of(&joined).as_deref(), Some("0.0.0.0:9091"));
+
+        assert_eq!(metrics_flag_addr(&["--http".to_string()]), None);
     }
 
     #[test]

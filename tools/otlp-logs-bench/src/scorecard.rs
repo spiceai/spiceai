@@ -378,9 +378,13 @@ pub fn render_single(res: &BenchResult, color: bool) -> String {
         ))
     );
 
-    if !res.compaction_metrics.is_empty() {
+    if res.compaction_metrics.is_none() {
         let _ = writeln!(out, "{}", p.mid("COMPACTION"));
-        for (series, delta) in &res.compaction_metrics {
+        let _ = writeln!(out, "{}", p.row(&format!("  {}", p.dim("not recorded"))));
+    }
+    if let Some(compaction) = res.compaction_metrics.as_ref().filter(|m| !m.is_empty()) {
+        let _ = writeln!(out, "{}", p.mid("COMPACTION"));
+        for (series, delta) in compaction {
             let short = series.strip_prefix("cayenne_compaction_").unwrap_or(series);
             let value = if (delta.fract()).abs() < 1e-9 {
                 format!("{delta:.0}")
@@ -558,25 +562,35 @@ pub fn render_compare(base: &BenchResult, cand: &BenchResult, color: bool) -> St
         );
     }
 
-    if !base.compaction_metrics.is_empty() || !cand.compaction_metrics.is_empty() {
-        let _ = writeln!(out, "{}", p.mid("COMPACTION"));
-        let keys: std::collections::BTreeSet<&String> = base
-            .compaction_metrics
-            .keys()
-            .chain(cand.compaction_metrics.keys())
+    let keys: std::collections::BTreeSet<&String> =
+        [&base.compaction_metrics, &cand.compaction_metrics]
+            .into_iter()
+            .flatten()
+            .flat_map(std::collections::BTreeMap::keys)
             .collect();
+    if !keys.is_empty() {
+        let _ = writeln!(out, "{}", p.mid("COMPACTION"));
+        // A side that recorded no compaction metrics shows `n/a`, not `0`.
+        let value_of = |side: &Option<std::collections::BTreeMap<String, f64>>, key: &String| {
+            side.as_ref().map_or_else(
+                || "n/a".to_string(),
+                |m| {
+                    let v = m.get(key).copied().unwrap_or(0.0);
+                    if v.fract().abs() < 1e-9 {
+                        format!("{v:.0}")
+                    } else {
+                        format!("{v:.1}")
+                    }
+                },
+            )
+        };
         for key in keys {
-            let b = base.compaction_metrics.get(key).copied().unwrap_or(0.0);
-            let c = cand.compaction_metrics.get(key).copied().unwrap_or(0.0);
             let short = key.strip_prefix("cayenne_compaction_").unwrap_or(key);
-            let fmt_num = |v: f64| {
-                if v.fract().abs() < 1e-9 {
-                    format!("{v:.0}")
-                } else {
-                    format!("{v:.1}")
-                }
-            };
-            let vals = format!("{} -> {}", fmt_num(b), fmt_num(c));
+            let vals = format!(
+                "{} -> {}",
+                value_of(&base.compaction_metrics, key),
+                value_of(&cand.compaction_metrics, key)
+            );
             let max_label = INNER.saturating_sub(vals.len() + 4);
             let label = if short.chars().count() > max_label {
                 let prefix: String = short.chars().take(max_label.saturating_sub(3)).collect();
@@ -862,6 +876,42 @@ fn make_mock(
         fts_status: "FTS: omitted".into(),
         storage,
         correctness,
-        compaction_metrics: std::collections::BTreeMap::new(),
+        compaction_metrics: Some(std::collections::BTreeMap::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result_with(compaction: Option<&[(&str, f64)]>) -> BenchResult {
+        let mut res = make_mock("mock", 1, 4, 1000.0, 10.0, [1.0; 4], 1.0, 1.0, 1);
+        res.compaction_metrics = compaction.map(|series| {
+            series
+                .iter()
+                .map(|(name, delta)| ((*name).to_string(), *delta))
+                .collect()
+        });
+        res
+    }
+
+    #[test]
+    fn compaction_metrics_that_were_not_recorded_are_not_shown_as_zero() {
+        let series = "cayenne_compaction_outcome_total{outcome=\"committed\"}";
+        let recorded = result_with(Some(&[(series, 7.0)]));
+        let not_recorded = result_with(None);
+
+        let compare = render_compare(&not_recorded, &recorded, false);
+        assert!(compare.contains("n/a -> 7"), "{compare}");
+        let compare = render_compare(&recorded, &result_with(Some(&[])), false);
+        assert!(compare.contains("7 -> 0"), "{compare}");
+
+        let single = render_single(&not_recorded, false);
+        assert!(single.contains("COMPACTION"), "{single}");
+        assert!(single.contains("not recorded"), "{single}");
+        let single = render_single(&recorded, false);
+        assert!(single.contains("outcome_total"), "{single}");
+        let single = render_single(&result_with(Some(&[])), false);
+        assert!(!single.contains("COMPACTION"), "{single}");
     }
 }

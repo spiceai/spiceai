@@ -105,6 +105,7 @@ pub struct ClassCounters {
     pub get_bytes: AtomicU64,
     pub head_ops: AtomicU64,
     pub put_ops: AtomicU64,
+    /// Objects deleted: one per `DELETE`, and one per key a `DeleteObjects` request names.
     pub delete_ops: AtomicU64,
     pub list_ops: AtomicU64,
 }
@@ -298,11 +299,16 @@ impl S3Backend {
             .context("Failed to start rustfs/rustfs:1.0.1 container via docker")?;
 
         if !status.status.success() {
-            bail!(
-                "docker run rustfs failed: {}",
-                String::from_utf8_lossy(&status.stderr)
-            );
+            let stderr = String::from_utf8_lossy(&status.stderr);
+            if stderr.contains("is already in use") {
+                bail!(
+                    "container '{container_name}' already exists: an earlier run left it, or another run is using the same files. Once nothing uses it, remove it with `docker rm -fv {container_name}`"
+                );
+            }
+            bail!("docker run rustfs failed: {stderr}");
         }
+        // Until the backend owns the container, a step that fails below removes it.
+        let mut container = ContainerGuard(Some(container_name));
 
         let direct_endpoint = format!("http://127.0.0.1:{host_port}");
 
@@ -318,9 +324,6 @@ impl S3Backend {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         if !ready {
-            let _ = Command::new("docker")
-                .args(["rm", "-fv", &container_name])
-                .output();
             bail!("RustFS did not become healthy at {direct_endpoint}/health");
         }
 
@@ -349,9 +352,6 @@ impl S3Backend {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         if !created {
-            let _ = Command::new("docker")
-                .args(["rm", "-fv", &container_name])
-                .output();
             bail!("Failed to create bucket '{bucket}' on RustFS: {last_err}");
         }
 
@@ -360,7 +360,7 @@ impl S3Backend {
             start_counting_proxy(direct_endpoint.clone(), latency, Arc::clone(&counters)).await?;
 
         Ok(Self {
-            container_name: Some(container_name),
+            container_name: container.0.take(),
             direct_endpoint,
             proxy_endpoint: format!("http://{proxy_addr}"),
             bucket,
@@ -452,10 +452,25 @@ impl S3Backend {
     pub fn cleanup(&mut self) {
         self.proxy_task.abort();
         if let Some(name) = self.container_name.take() {
-            // -v: removing the container by hand would leave its anonymous /data volume behind.
-            let _ = Command::new("docker").args(["rm", "-fv", &name]).output();
+            remove_container(&name);
         }
     }
+}
+
+/// Removes a started container when dropped, unless its name was taken out first.
+struct ContainerGuard(Option<String>);
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        if let Some(name) = self.0.take() {
+            remove_container(&name);
+        }
+    }
+}
+
+fn remove_container(name: &str) {
+    // -v: removing the container by hand would leave its anonymous /data volume behind.
+    let _ = Command::new("docker").args(["rm", "-fv", name]).output();
 }
 
 impl Drop for S3Backend {
@@ -542,10 +557,14 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request<Body>) -> R
     } else {
         &state.counters.other
     };
+    let delete_objects = method == Method::POST && is_delete_objects(&pq);
     match method {
         Method::PUT | Method::POST => {
             state.counters.put_ops.fetch_add(1, Ordering::Relaxed);
-            class.put_ops.fetch_add(1, Ordering::Relaxed);
+            // A `DeleteObjects` request names its keys in the body: counted by class below.
+            if !delete_objects {
+                class.put_ops.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Method::HEAD => {
             state.counters.head_ops.fetch_add(1, Ordering::Relaxed);
@@ -584,6 +603,19 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request<Body>) -> R
         .counters
         .bytes_up
         .fetch_add(req_bytes.len() as u64, Ordering::Relaxed);
+    if delete_objects {
+        let (data, other) = delete_objects_key_counts(&req_bytes);
+        state
+            .counters
+            .data
+            .delete_ops
+            .fetch_add(data, Ordering::Relaxed);
+        state
+            .counters
+            .other
+            .delete_ops
+            .fetch_add(other, Ordering::Relaxed);
+    }
 
     let url = format!("{}{pq}", state.upstream_base);
     let mut upstream_req = state.client.request(parts.method, &url);
@@ -643,4 +675,97 @@ fn error_response(status: StatusCode, msg: &str) -> Response<Body> {
     let mut resp = Response::new(Body::from(msg.to_string()));
     *resp.status_mut() = status;
     resp
+}
+
+/// Whether `path_and_query` is an S3 `DeleteObjects` call (`POST /<bucket>?delete`).
+fn is_delete_objects(path_and_query: &str) -> bool {
+    path_and_query.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|param| param == "delete" || param.starts_with("delete="))
+    })
+}
+
+/// The keys a `DeleteObjects` body names, as (data files, other objects).
+fn delete_objects_key_counts(body: &[u8]) -> (u64, u64) {
+    let text = String::from_utf8_lossy(body);
+    let (mut data, mut other) = (0, 0);
+    for part in text.split("<Key>").skip(1) {
+        let key = part.split("</Key>").next().unwrap_or(part);
+        if key.ends_with(".vortex") {
+            data += 1;
+        } else {
+            other += 1;
+        }
+    }
+    (data, other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sends S3 requests through the counting proxy to a stub upstream and checks how each is
+    /// classified.
+    #[tokio::test]
+    async fn proxy_counts_data_file_requests_including_bulk_deletes() {
+        let upstream = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the stub upstream");
+        let upstream_addr = upstream.local_addr().expect("stub upstream address");
+        let stub = tokio::spawn(async move {
+            let app = Router::new().fallback(|| async { "ok" });
+            let _ = axum::serve(upstream, app).await;
+        });
+        let counters = Arc::new(S3OpCounters::default());
+        let (proxy_addr, proxy) = start_counting_proxy(
+            format!("http://{upstream_addr}"),
+            S3LatencyMode::None,
+            Arc::clone(&counters),
+        )
+        .await
+        .expect("start the counting proxy");
+        let base = format!("http://{proxy_addr}");
+        let http = reqwest::Client::new();
+
+        let bulk = "<Delete><Object><Key>state/data/a.vortex</Key></Object><Object><Key>state/data/b.vortex</Key></Object><Object><Key>state/_log/1.json</Key></Object></Delete>";
+        for req in [
+            http.put(format!("{base}/bucket/state/data/a.vortex"))
+                .body("x"),
+            http.get(format!("{base}/bucket/state/data/a.vortex")),
+            http.delete(format!("{base}/bucket/state/data/c.vortex")),
+            http.post(format!("{base}/bucket?delete=")).body(bulk),
+            http.post(format!("{base}/bucket?delete")).body(bulk),
+            http.put(format!("{base}/bucket/state/_log/2.json"))
+                .body("x"),
+            http.get(format!("{base}/bucket?list-type=2&prefix=state/")),
+        ] {
+            let status = req.send().await.expect("send through the proxy").status();
+            assert_eq!(status, StatusCode::OK);
+        }
+        proxy.abort();
+        stub.abort();
+
+        assert_eq!(
+            counters.class_snapshot(),
+            S3ClassSnapshot {
+                data: ClassSnapshot {
+                    get_ops: 1,
+                    get_bytes: 2,
+                    head_ops: 0,
+                    put_ops: 1,
+                    delete_ops: 5,
+                    list_ops: 0,
+                },
+                other: ClassSnapshot {
+                    get_ops: 0,
+                    get_bytes: 0,
+                    head_ops: 0,
+                    put_ops: 1,
+                    delete_ops: 2,
+                    list_ops: 1,
+                },
+            }
+        );
+    }
 }

@@ -49,12 +49,19 @@ cargo run --release -p otlp-logs-bench -- run \
   --nodes 3 --write-mode all-nodes --grpc-keepalive-secs 5 \
   --spiced-arg=--allow-insecure-connections
 
+# Cap each node's query memory (`runtime.query.memory_limit`)
+cargo run --release -p otlp-logs-bench -- run \
+  --spiced target/release/spiced \
+  --memory-limit 4GiB
+
 # Re-render a saved result
 cargo run -p otlp-logs-bench -- show results-20261208-e97c439b.json
 
 # Compare two saved runs side by side
 cargo run -p otlp-logs-bench -- compare results-20261208-e97c439b.json results-20261209-abc12345.json
 ```
+
+A `run` result carries the `cayenne_compaction_*` metric deltas of the timed workload, summed over the nodes, and the scorecard lists them under `COMPACTION`. When a node's `/metrics` cannot be read before or after the workload, they are `not recorded` (`n/a` in `compare`), never `0`. A `--metrics` address passed with `--spiced-arg` is the one scraped.
 
 ## Real-Log Corpus
 
@@ -134,17 +141,19 @@ otlp-logs-bench scenario \
 
 ## Read-Only Benchmark (`read-bench`)
 
-`otlp-logs-bench read-bench` measures object-native Cayenne reads of the `log-ingest-query` query mix (`SCENARIO_QUERY_MIX`, 12 queries) on a static `otel_logs` snapshot, with no ingestion while it measures. It needs Docker (for `RustFS`) and the `aws` CLI; CPU profiles need macOS `sample`.
+`otlp-logs-bench read-bench` measures object-native Cayenne reads of the `log-ingest-query` query mix (`SCENARIO_QUERY_MIX`, 12 queries) on a static `otel_logs` snapshot, with no ingestion while it measures. It needs Docker (for `RustFS`) and the `aws` CLI; CPU profiles need macOS `sample`. `SIGINT` or `SIGTERM` stops `spiced` and removes the `RustFS` container. The container is named for `--data-dir`, so Docker refuses a second server on the same files.
 
-- **`populate`** writes the snapshot once into `--data-dir`: a `RustFS` bucket bind-mounted from `<data-dir>/rustfs`, filled through one `spiced` with the scenario's `otel_logs` sink (`cayenne_vnext: enabled`, `mode: file`, `refresh_mode: append`, `partition_by: date_trunc('hour', timestamp)`, `cayenne_cluster_by: scope_name`, results cache off; no retention, no primary key, no other datasets). It replays a harvested corpus (`--corpus-dir`) until `--target-raw-mib` raw OTLP bytes are acknowledged, stamping each frame with a Zipf-picked tenant (`tenant-01`..) in `scope_name` and a timestamp spread evenly over the `--hours` whole hours before the current hour, so the snapshot has exactly that many hourly partitions. It then waits until every acknowledged row is visible and no data file (`.vortex`) is written for `--settle-quiet-secs`, and stops `spiced`. It reopens the snapshot `--reopen-cycles` times (default 1) with the same settings, waiting for quiet again each time, and records the data files each reopen wrote, since a restarted writer may compact again. Finally it reopens with background compaction off (`cayenne_compaction_background_interval_ms: 0`) to take an inventory into `<data-dir>/snapshot.json`: row counts per tenant checked against the generator's ledger, `MAX(timestamp)`, severity mix, rows matching each queried term, live files per hourly partition, and `.vortex` object sizes. The inventory reopen must write no data file.
-- **Time anchor.** The queries filter on `now() - INTERVAL ...`. Every query replaces `now()` with `arrow_cast(<MAX(timestamp) in ns>, '<type of now()>')`, so the snapshot stays reusable. `populate` checks that the anchor equals `MAX(timestamp)` (no row above it, at least one at it) and that each `now()` query and its anchored copy have the same logical plan once literals are masked; physical plans can differ because `now()` is later than `MAX(timestamp)` and prunes to fewer files.
+- **`populate`** writes the snapshot once into `--data-dir`: a `RustFS` bucket bind-mounted from `<data-dir>/rustfs`, filled through one `spiced` with the scenario's `otel_logs` sink (`cayenne_vnext: enabled`, `mode: file`, `refresh_mode: append`, `partition_by: date_trunc('hour', timestamp)`, `cayenne_cluster_by: scope_name`, results cache off; no retention, no primary key, no other datasets). It replays a harvested corpus (`--corpus-dir`) until at least `--target-raw-mib` raw OTLP bytes are acknowledged, stamping each frame with a Zipf-picked tenant (`tenant-01`..) in `scope_name` and a timestamp spread evenly over the `--hours` whole hours before the current hour, so the snapshot has exactly that many hourly partitions. It then waits until every acknowledged row is visible and no data file is written for `--settle-quiet-secs`, and stops `spiced`. A data-file write is a PUT or DELETE of a `.vortex` key, or a `.vortex` key that a `DeleteObjects` request names. It reopens the snapshot `--reopen-cycles` times (default 1) with the same settings, waiting for quiet again each time, and records the data files each reopen wrote, since a restarted writer may compact again. Finally it reopens with background compaction off (`cayenne_compaction_background_interval_ms: 0`) to take an inventory into `<data-dir>/snapshot.json`: row counts per tenant checked against the generator's ledger, `MAX(timestamp)`, severity mix, rows matching each queried term for the first and the sixteenth tenant, live files per hourly partition, and `.vortex` object sizes. The inventory reopen must write no data file.
+- **Time anchor.** The queries filter on `now() - INTERVAL ...`. Every query replaces `now()` with `arrow_cast(<MAX(timestamp) in ns>, '<type of now()>')`, so the snapshot stays reusable. `populate` checks that the anchor equals `MAX(timestamp)` (no row above it, at least one at it). It records whether each `now()` query and its anchored copy have the same logical plan once literals are masked, and `report` lists the ones that differ; physical plans can differ because `now()` is later than `MAX(timestamp)` and prunes to fewer files. A corpus with a service or term that contains `now()` is rejected, because the replacement would rewrite it.
 - **`run`** measures one storage arm against the snapshot, with background compaction off so the files read stay the snapshot's files, starting a new `RustFS` container on the same directory and a counting S3 proxy (`--s3-latency`, default `20ms` per request):
+  - `--tenants` defaults to the two tenants the inventory covers. A tenant without rows in the snapshot, or a `--queries` or `--profile` name the mix does not have, is rejected before anything starts.
   - `--arm cold-s3`: `cayenne_warm_tier_mb: 0`.
-  - `--arm warm-nvme`: a warm tier in the arm's working directory (`--warm-tier-mb`). A pre-warm pass runs every query once, then `spiced` restarts and the warm tier's resident bytes are recorded before and after.
-  - Phases: `first` runs each query once on a freshly started `spiced` (memory caches empty; `--cold-restart-each`), `repeat` runs it `--runs` times after `--warmup` untimed runs on `--concurrency` clients. P99 is reported only from 1,000 samples and P99.9 from 10,000.
+  - `--arm warm-nvme`: a warm tier in the arm's working directory (`--warm-tier-mb`). A pre-warm pass runs every query once, then `spiced` restarts and the warm tier's resident bytes are recorded before and after. The arm fails when `spiced` publishes no warm-tier resident bytes, or when they still change 300 s after the pre-warm pass.
+  - Phases: `first` runs each query once on a freshly started `spiced` (memory caches empty; `--cold-restart-each`), `repeat` runs it `--runs` times after `--warmup` untimed runs on `--concurrency` clients. P99 is reported only from 1,000 runs and P99.9 from 10,000. A failed run ranks as slower than every answer, so a percentile that falls among the failures is not reported, and the report shows each query's failed runs.
+  - `--rotating-runs <N>` adds a phase on a freshly started `spiced` with no warm-up: `N` queries that rotate through Zipf-picked tenants, the queries of the mix, and the vocabulary.
   - For each measurement it records `/metrics` deltas (`cayenne_read_bytes` by tier, `state_store_read_bytes_total`, `state_store_request_duration_ms` count, `cayenne_scan_files_listed_total`/`_pruned_total`), proxy request counts split into data files and other objects, and a digest of the answer. Afterwards it captures `EXPLAIN ANALYZE` for `--explain-tenant` and, with `--profile <query,...>`, a macOS `sample` profile of each named query running in a loop.
-  - The arm must write no data file; the proxy counts confirm it.
-- **`report`** renders the snapshot inventory, a table per arm, the answer digests compared across arms and phases, and the queries ranked by mix weight × latency, as Markdown.
+  - An arm that writes a data file fails after it saves its results. The report shows the data files deleted during the arm.
+- **`report`** renders the snapshot inventory, a table per arm, the answer digests compared across arms and phases, and the queries ranked by mix weight × latency, as Markdown. It rejects results measured on another snapshot, compares only answers to the same SQL, and lists the `ORDER BY` queries whose rows match in another order.
 
 ```bash
 otlp-logs-bench corpus harvest --out ./log-corpus --sources github-actions --target-raw-mib 1024

@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -411,8 +412,34 @@ pub struct BenchResult {
     pub correctness: CorrectnessMetrics,
     /// Non-zero deltas of Prometheus `cayenne_compaction_*` series across the timed workload
     /// (summed over all nodes; excludes histogram `_bucket` and summary `quantile=` series).
+    /// `None` when they were not recorded: a node's `/metrics` could not be read before or
+    /// after the workload, or the result file has no such field.
     #[serde(default)]
-    pub compaction_metrics: BTreeMap<String, f64>,
+    pub compaction_metrics: Option<BTreeMap<String, f64>>,
+}
+
+/// Sums the `cayenne_compaction_*` series of every node's `/metrics`. Fails when any node cannot
+/// be read: a sum that leaves a node out makes the deltas wrong.
+pub async fn scrape_compaction_metrics(
+    http: &reqwest::Client,
+    metrics_urls: &[String],
+) -> Result<BTreeMap<String, f64>> {
+    let mut totals = BTreeMap::new();
+    for url in metrics_urls {
+        let text = http
+            .get(url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .with_context(|| format!("Failed to scrape {url}"))?
+            .text()
+            .await
+            .with_context(|| format!("Failed to read the scrape of {url}"))?;
+        for (series, val) in parse_compaction_metrics(&text) {
+            *totals.entry(series).or_insert(0.0) += val;
+        }
+    }
+    Ok(totals)
 }
 
 /// Parses Prometheus exposition text and returns all `cayenne_compaction_*` series
@@ -534,6 +561,51 @@ mod tests {
                 "row count mismatch",
                 "timed_out_rows={timed_out_rows} observed={observed:?}"
             );
+        }
+    }
+
+    /// Two nodes, one of which answers its scrape with an error status.
+    #[tokio::test]
+    async fn compaction_scrape_fails_when_a_node_cannot_be_read() {
+        async fn serve(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind a stub node");
+            let addr = listener.local_addr().expect("stub node address");
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (format!("http://{addr}/metrics"), task)
+        }
+        let series = "cayenne_compaction_outcome_total{outcome=\"committed\"}";
+        let (healthy, t1) = serve(axum::Router::new().fallback(move || async move {
+            format!("{series} 10\ncayenne_read_bytes{{tier=\"hot\"}} 5\n")
+        }))
+        .await;
+        let (second, t2) =
+            serve(axum::Router::new().fallback(move || async move { format!("{series} 20\n") }))
+                .await;
+        let (broken, t3) = serve(
+            axum::Router::new()
+                .fallback(|| async { (axum::http::StatusCode::SERVICE_UNAVAILABLE, "starting") }),
+        )
+        .await;
+        let http = reqwest::Client::new();
+
+        let both = scrape_compaction_metrics(&http, &[healthy.clone(), second])
+            .await
+            .expect("both nodes answer");
+        assert_eq!(both, BTreeMap::from([(series.to_string(), 30.0)]));
+
+        let err = scrape_compaction_metrics(&http, &[healthy, broken.clone()])
+            .await
+            .expect_err("a node that answers 503 fails the scrape");
+        assert!(
+            format!("{err:#}").starts_with(&format!("Failed to scrape {broken}")),
+            "{err:#}"
+        );
+        for task in [t1, t2, t3] {
+            task.abort();
         }
     }
 

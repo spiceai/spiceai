@@ -914,7 +914,7 @@ pub async fn run_scenario(args: &ScenarioArgs) -> Result<bool> {
     Ok(headline.cancelled)
 }
 
-async fn wait_for_termination_signal() {
+pub(crate) async fn wait_for_termination_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

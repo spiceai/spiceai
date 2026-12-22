@@ -496,7 +496,16 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
     for node in &cluster.nodes {
         node.reset_cpu_stats();
     }
-    let compaction_before = scrape_cluster_compaction_metrics(&metrics_http, &cluster).await;
+    let metrics_urls: Option<Vec<String>> = cluster
+        .nodes
+        .iter()
+        .map(cluster::NodeHandle::metrics_url)
+        .collect();
+    let scrape_compaction = async || match &metrics_urls {
+        Some(urls) => metrics::scrape_compaction_metrics(&metrics_http, urls).await,
+        None => anyhow::bail!("a node has no `/metrics` port to scrape"),
+    };
+    let compaction_before = scrape_compaction().await;
 
     let write_mode = match args.write_mode {
         WriteModeArg::WriterOnly => WriteMode::WriterOnly,
@@ -533,9 +542,13 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
     .await?;
 
     // Collect compaction metrics, storage & S3 stats before shutting down.
-    let compaction_after = scrape_cluster_compaction_metrics(&metrics_http, &cluster).await;
-    let compaction_metrics =
-        metrics::compaction_metric_deltas(&compaction_before, &compaction_after);
+    let compaction_metrics = match (compaction_before, scrape_compaction().await) {
+        (Ok(before), Ok(after)) => Some(metrics::compaction_metric_deltas(&before, &after)),
+        (Err(err), _) | (_, Err(err)) => {
+            eprintln!("[otlp-logs-bench] WARN compaction metrics not recorded: {err:#}");
+            None
+        }
+    };
 
     let (s3_snap, tracked_s3, mut file_sizes) = if let Some(ref s3) = s3_backend {
         let sizes = s3.list_vortex_file_sizes().unwrap_or_default();
@@ -667,28 +680,6 @@ async fn execute_run(args: &RunArgs) -> Result<BenchResult> {
         correctness: workload_out.correctness,
         compaction_metrics,
     })
-}
-
-async fn scrape_cluster_compaction_metrics(
-    http: &reqwest::Client,
-    cluster: &LocalCluster,
-) -> std::collections::BTreeMap<String, f64> {
-    let mut totals = std::collections::BTreeMap::new();
-    for node in &cluster.nodes {
-        let Some(url) = node.metrics_url() else {
-            continue;
-        };
-        let Ok(resp) = http.get(&url).send().await else {
-            continue;
-        };
-        let Ok(text) = resp.text().await else {
-            continue;
-        };
-        for (series, val) in metrics::parse_compaction_metrics(&text) {
-            *totals.entry(series).or_insert(0.0) += val;
-        }
-    }
-    totals
 }
 
 fn detect_spiced_version(spiced: &Path) -> String {
