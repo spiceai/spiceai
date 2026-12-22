@@ -13,14 +13,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Reading the inline entries above a sequence number costs memory for those
+//! Reading the inline entries above a sequence number allocates for those
 //! entries, not for the backlog below them.
 
+use crate::allocated_bytes;
 use crate::common;
-use crate::{live_bytes, peak_bytes, reset_peak_bytes};
 use cayenne::MetadataCatalog;
 use cayenne::metadata::{CreateTableOptions, InlinedData, VortexConfig};
-use cayenne::metastore::object_native::ObjectNativeCatalog;
+use cayenne::metastore::object_native::{NativeCatalogConfig, ObjectNativeCatalog};
 use object_store::{ObjectStore, memory::InMemory, path::Path};
 use std::sync::Arc;
 
@@ -34,10 +34,16 @@ fn row(entry: &InlinedData) -> (i64, &str, &[u8]) {
 #[tokio::test]
 async fn entries_above_a_sequence_are_read_without_copying_the_backlog() {
     common::require_process_per_test(
-        "this test measures the process's live heap through a counting global allocator",
+        "this test measures the process's allocations through a counting global allocator",
     );
+    // No checkpoint is due within the commits below, so none allocates during
+    // the measured read.
+    let config = NativeCatalogConfig {
+        checkpoint_after_batches: usize::MAX,
+        ..NativeCatalogConfig::default()
+    };
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let catalog = ObjectNativeCatalog::create(Arc::clone(&store), Path::from("catalog"))
+    let catalog = ObjectNativeCatalog::create_with_config(store, Path::from("catalog"), config)
         .await
         .expect("create the catalog");
     let table_id = catalog
@@ -54,8 +60,8 @@ async fn entries_above_a_sequence_are_read_without_copying_the_backlog() {
         })
         .await
         .expect("create table");
-    // The backlog, then a write of two entries and a write of one, committed
-    // newest first so the read has to order them.
+    // A write of one entry and a write of two, committed in the reverse of their
+    // sequence order so the read has to sort them, then the backlog below them.
     for sequence in [BACKLOG + 2, BACKLOG + 1, BACKLOG + 1]
         .into_iter()
         .chain(1..=BACKLOG)
@@ -74,23 +80,15 @@ async fn entries_above_a_sequence_are_read_without_copying_the_backlog() {
             .await
             .expect("commit an entry");
     }
-    drop(catalog);
-
-    // A reopened catalog has no checkpoint of those commits running beside the
-    // measured read, and its first read loads the state.
-    let catalog = ObjectNativeCatalog::open(store, Path::from("catalog"))
-        .await
-        .expect("reopen");
     let all = catalog.get_inlined_data(&table_id).await.expect("all");
-    assert_eq!(all.len(), 67);
+    assert_eq!(i64::try_from(all.len()).expect("small"), BACKLOG + 3);
 
-    let baseline = live_bytes();
-    reset_peak_bytes(baseline);
+    let before = allocated_bytes();
     let above = catalog
         .get_inlined_data_above_sequence(&table_id, BACKLOG)
         .await
         .expect("entries above the backlog");
-    let growth = peak_bytes() - baseline;
+    let allocated = allocated_bytes() - before;
 
     assert_eq!(
         above.iter().map(row).collect::<Vec<_>>(),
@@ -107,8 +105,8 @@ async fn entries_above_a_sequence_are_read_without_copying_the_backlog() {
         [BACKLOG + 1, BACKLOG + 1, BACKLOG + 2]
     );
     assert!(
-        growth < 2 * above.len() * PAYLOAD_BYTES,
-        "reading {} entries of {PAYLOAD_BYTES} bytes above a backlog of {BACKLOG} allocated {growth} bytes",
+        allocated < 2 * above.len() * PAYLOAD_BYTES,
+        "reading {} entries of {PAYLOAD_BYTES} bytes above a backlog of {BACKLOG} allocated {allocated} bytes",
         above.len()
     );
 }

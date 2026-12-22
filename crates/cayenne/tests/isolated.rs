@@ -38,12 +38,14 @@ struct CountingAllocator;
 
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 // SAFETY: every call delegates to `System` with unchanged arguments.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
+            ALLOCATED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
             let live = LIVE_BYTES.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
             PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
         }
@@ -60,6 +62,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
         if !new_ptr.is_null() {
             let live = if new_size >= layout.size() {
                 let added = new_size - layout.size();
+                ALLOCATED_BYTES.fetch_add(added, Ordering::Relaxed);
                 LIVE_BYTES.fetch_add(added, Ordering::Relaxed) + added
             } else {
                 let removed = layout.size() - new_size;
@@ -76,6 +79,11 @@ static ALLOC: CountingAllocator = CountingAllocator;
 
 pub(crate) fn live_bytes() -> usize {
     LIVE_BYTES.load(Ordering::Relaxed)
+}
+
+/// Bytes allocated since the process started, freed ones included.
+pub(crate) fn allocated_bytes() -> usize {
+    ALLOCATED_BYTES.load(Ordering::Relaxed)
 }
 
 pub(crate) fn peak_bytes() -> usize {
