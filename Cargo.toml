@@ -545,15 +545,15 @@ flatbuffers = "25.2.10"
 # Vortex tagged releases publish version 0.1.0 in their Cargo.toml, not the actual release version,
 # so we specify git deps here directly. The [patch.crates-io] entries below exist to override
 # transitive vortex dependencies pulled in by other patched crates.
-vortex = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "55764c55d352001c371ac3e54186f919b1cdd157" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
-vortex-array = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "55764c55d352001c371ac3e54186f919b1cdd157" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
-vortex-btrblocks = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "55764c55d352001c371ac3e54186f919b1cdd157" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
-vortex-compressor = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "55764c55d352001c371ac3e54186f919b1cdd157" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
+vortex = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "0776d781dad1f38dcccc837db2c3473eee29cef6" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
+vortex-array = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "0776d781dad1f38dcccc837db2c3473eee29cef6" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
+vortex-btrblocks = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "0776d781dad1f38dcccc837db2c3473eee29cef6" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
+vortex-compressor = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "0776d781dad1f38dcccc837db2c3473eee29cef6" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
 vortex-datafusion = { path = "crates/vortex" }
-vortex-io = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "55764c55d352001c371ac3e54186f919b1cdd157", features = ["tokio"] } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
-vortex-scan = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "55764c55d352001c371ac3e54186f919b1cdd157" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
-vortex-session = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "55764c55d352001c371ac3e54186f919b1cdd157" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
-vortex-utils = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "55764c55d352001c371ac3e54186f919b1cdd157" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
+vortex-io = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "0776d781dad1f38dcccc837db2c3473eee29cef6", features = ["tokio"] } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
+vortex-scan = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "0776d781dad1f38dcccc837db2c3473eee29cef6" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
+vortex-session = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "0776d781dad1f38dcccc837db2c3473eee29cef6" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
+vortex-utils = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "0776d781dad1f38dcccc837db2c3473eee29cef6" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
 
 x509-certificate = "0.25.0"
 spiceai = "5.1.0"
@@ -744,12 +744,12 @@ arrow-select = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e
 arrow-string = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
 parquet = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }      # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
 
-vortex = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "55764c55d352001c371ac3e54186f919b1cdd157" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
-vortex-array = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "55764c55d352001c371ac3e54186f919b1cdd157" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
+vortex = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "0776d781dad1f38dcccc837db2c3473eee29cef6" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
+vortex-array = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "0776d781dad1f38dcccc837db2c3473eee29cef6" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
 vortex-datafusion = { path = "crates/vortex" }
-vortex-scan = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "55764c55d352001c371ac3e54186f919b1cdd157" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
-vortex-session = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "55764c55d352001c371ac3e54186f919b1cdd157" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
-vortex-utils = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "55764c55d352001c371ac3e54186f919b1cdd157" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
+vortex-scan = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "0776d781dad1f38dcccc837db2c3473eee29cef6" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
+vortex-session = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "0776d781dad1f38dcccc837db2c3473eee29cef6" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
+vortex-utils = { git = "file:///Users/ben/spice-experiments-data.noindex/compression-memory/vortex-fork.git", rev = "0776d781dad1f38dcccc837db2c3473eee29cef6" } # branch: spiceai-55-stateful-compression (vortex 0.93.0 + plan reuse; LOCAL ONLY, not pushed)
 
 # `ttf-parser` is unmaintained (RUSTSEC-2026-0192). The workspace vendors it under
 # `crates/vendor/ttf-parser` for `lopdf` and `pdf-extract`; this patch routes the
