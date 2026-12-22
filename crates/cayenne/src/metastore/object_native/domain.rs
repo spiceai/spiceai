@@ -1765,9 +1765,23 @@ impl Domain {
         files: &[SnapshotFile],
         full_text_runs: &[crate::metadata::IndexRunRecord],
         groups: &[(&str, &[(String, i64)])],
+        gate: Option<&crate::catalog::DataWriteGate>,
     ) -> CatalogResult<Option<String>> {
         let mut inner = self.inner.take().await;
-        if let Some(named) = first_named_file(inner.table(table_id)?, files) {
+        let table = inner.table(table_id)?;
+        // Under the log, which a takeover by this process holds while it
+        // closes the gate: a gate that allows the write here saw no takeover
+        // since its table opened, and one after this drops what is buffered
+        // here, so the files' checks, made by that table, still cover every
+        // sweep that could have removed them.
+        if let Some(gate) = gate
+            && !gate.allows()
+        {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: gate.refusal_during_write(&table.name),
+            });
+        }
+        if let Some(named) = first_named_file(table, files) {
             return Ok(Some(named));
         }
         let mut actions = snapshot_file_actions_with(files, false);
