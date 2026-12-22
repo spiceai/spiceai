@@ -6573,16 +6573,19 @@ fn timestamp_rows(schema: &SchemaRef, ids: &[i64]) -> SendableRecordBatchStream 
     ))
 }
 
-/// A retyping that installs its schema after a stager checked its rows' types
-/// and before it writes them would leave the batch's files recorded for the new
-/// schema, which the commit's check of the batch's schema accepts, and the rows
-/// stored cast. The stager checks again once written: it refuses the batch
-/// naming the column, keeps none of its files, and the table holds the
-/// retyping's rows alone, at its schema.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_retyping_while_a_batch_is_written_refuses_the_batch() {
-    let ctx = SessionContext::new();
-    let name = "staged_while_retyped";
+/// A keyless table in the object-native location of an in-memory store, with
+/// `at` naive, private to this instance so that it can be retyped, and taking
+/// staged batches.
+async fn retypable_table(ctx: &SessionContext, name: &str) -> CayenneTableProvider {
+    retypable_table_in(ctx, name, timestamp_schema(false)).await
+}
+
+/// [`retypable_table`], in `schema`.
+async fn retypable_table_in(
+    ctx: &SessionContext,
+    name: &str,
+    schema: SchemaRef,
+) -> CayenneTableProvider {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let catalog = open_catalog(&bucket).await;
     let data_url = format!(
@@ -6595,7 +6598,7 @@ async fn a_retyping_while_a_batch_is_written_refuses_the_batch() {
         .private_to_this_instance()
         .create(CreateTableOptions {
             table_name: name.to_string(),
-            schema: timestamp_schema(false),
+            schema,
             primary_key: Vec::new(),
             on_conflict: None,
             base_path: data_url.clone(),
@@ -6610,6 +6613,65 @@ async fn a_retyping_while_a_batch_is_written_refuses_the_batch() {
         .await
         .expect("create the object-native table");
     assert!(provider.stages_files(), "the table takes staged batches");
+    provider
+}
+
+/// The rows `name` holds, `(id, at)` sorted by id, after checking each batch
+/// answers `at` in `schema`'s type.
+async fn timestamps_held(
+    ctx: &SessionContext,
+    provider: &CayenneTableProvider,
+    name: &str,
+    schema: &SchemaRef,
+) -> Vec<(i64, Option<i64>)> {
+    let mut rows = Vec::new();
+    for batch in &read_all(ctx, provider, name).await {
+        assert_eq!(
+            batch
+                .schema()
+                .field_with_name("at")
+                .map(|f| f.data_type().clone())
+                .ok(),
+            Some(schema.field(1).data_type().clone()),
+            "a scan answers `at` in the table's type"
+        );
+        let ids = batch
+            .column_by_name("id")
+            .and_then(|c| c.as_any().downcast_ref::<arrow::array::Int64Array>())
+            .expect("id is Int64");
+        let at = batch
+            .column_by_name("at")
+            .and_then(|c| {
+                c.as_any()
+                    .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+            })
+            .expect("at is a timestamp in microseconds");
+        rows.extend(
+            (0..batch.num_rows())
+                .map(|row| (ids.value(row), at.is_valid(row).then(|| at.value(row)))),
+        );
+    }
+    rows.sort_unstable();
+    rows
+}
+
+/// The rows [`timestamp_rows`] writes for `ids`, as [`timestamps_held`] reads
+/// them.
+fn timestamps_written(ids: &[i64]) -> Vec<(i64, Option<i64>)> {
+    ids.iter().map(|id| (*id, Some(id * 1_000_003))).collect()
+}
+
+/// A retyping that installs its schema after a stager checked its rows' types
+/// and before it writes them would leave the batch's files recorded for the new
+/// schema, which the commit's check of the batch's schema accepts, and the rows
+/// stored cast. The stager checks again once written: it refuses the batch
+/// naming the column, keeps none of its files, and the table holds the
+/// retyping's rows alone, at its schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retyping_while_a_batch_is_written_refuses_the_batch() {
+    let ctx = SessionContext::new();
+    let name = "staged_while_retyped";
+    let provider = retypable_table(&ctx, name).await;
 
     // Retypes the table once the stager has checked its rows and chosen where
     // to write them, before it writes them.
@@ -6672,29 +6734,239 @@ async fn a_retyping_while_a_batch_is_written_refuses_the_batch() {
         timestamp_schema(true),
         "the table keeps the retyping's schema"
     );
-    let batches = read_all(&ctx, &provider, name).await;
-    let mut ids = Vec::new();
-    for batch in &batches {
-        assert_eq!(
-            batch
-                .schema()
-                .field_with_name("at")
-                .map(|f| f.data_type().clone())
-                .ok(),
-            Some(timestamp_schema(true).field(1).data_type().clone()),
-            "a scan answers `at` in the retyping's type"
-        );
-        let column = batch
-            .column_by_name("id")
-            .and_then(|c| c.as_any().downcast_ref::<arrow::array::Int64Array>())
-            .expect("id is Int64");
-        ids.extend(column.values().iter().copied());
-    }
-    ids.sort_unstable();
-    assert_eq!(ids, vec![7], "the table holds the retyping's rows alone");
+    assert_eq!(
+        timestamps_held(&ctx, &provider, name, &timestamp_schema(true)).await,
+        timestamps_written(&[7]),
+        "the table holds the retyping's rows alone"
+    );
     assert!(
         held(&provider).is_empty(),
         "the refused batch's files are not held: {:?}",
         held(&provider)
+    );
+}
+
+/// A batch whose write a change of the dataset's schema overlapped is refused,
+/// whatever the schema reads once it is written. Here the table goes from
+/// naive to zoned before the stager writes, so its naive rows are written cast
+/// to the zoned types and its files recorded for the zoned schema, and back to
+/// naive once the write returns, so the rows are in the table's types again.
+/// Taken, the batch would commit once the table is zoned again, its naive rows
+/// stored cast. The stager refuses it as staged across a change of the
+/// dataset's schema, keeps none of its files, and the table holds the last
+/// retyping's rows alone, at its schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_written_across_two_retypings_is_refused() {
+    let ctx = SessionContext::new();
+    let name = "staged_across_retypings";
+    let provider = retypable_table(&ctx, name).await;
+    let naive = timestamp_schema(false);
+    let zoned = timestamp_schema(true);
+
+    // To zoned once the stager has checked its rows and chosen where to write
+    // them, before its write begins.
+    let table = provider.clone_for_write();
+    let (to_zoned_tx, to_zoned_rx) = tokio::sync::oneshot::channel();
+    *provider.test_append_target_chosen_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let zoned = timestamp_schema(true);
+            let retyped = table
+                .overwrite_with_schema(timestamp_rows(&zoned, &[7]), 1, &zoned)
+                .await;
+            let _ = to_zoned_tx.send(retyped);
+        })
+    }));
+    // Back to naive once the write has returned, before the stager checks the
+    // batch again.
+    let table = provider.clone_for_write();
+    let (to_naive_tx, to_naive_rx) = tokio::sync::oneshot::channel();
+    *provider.test_staged_batch_written_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let naive = timestamp_schema(false);
+            let retyped = table
+                .overwrite_with_schema(timestamp_rows(&naive, &[8]), 1, &naive)
+                .await;
+            let _ = to_naive_tx.send(retyped);
+        })
+    }));
+    let staged = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        provider.stage_append_files(
+            timestamp_rows(&naive, &[100, 101]),
+            StagedBatchId {
+                slice: "across-retypings".to_string(),
+                number: 1,
+            },
+        ),
+    )
+    .await
+    .expect("the stager ends within a minute");
+    let to_zoned = to_zoned_rx.await.expect("the hook ran the first retyping");
+    assert_eq!(to_zoned.expect("the retyping to zoned"), 1);
+    let to_naive = to_naive_rx.await.expect("the hook ran the second retyping");
+    assert_eq!(to_naive.expect("the retyping back to naive"), 1);
+    // Zoned again, as the table would be when the batch's commit came.
+    provider
+        .clone_for_write()
+        .overwrite_with_schema(timestamp_rows(&zoned, &[9]), 1, &zoned)
+        .await
+        .expect("the retyping to zoned again");
+    match staged {
+        Err(Error::StagedBatchConflict { table, rows, .. }) => assert_eq!(
+            (table.as_str(), rows),
+            (name, 2),
+            "the refusal names the dataset and the rows staged"
+        ),
+        Ok(batch) => {
+            let committed = provider.commit_staged_files(batch).await;
+            let rows = timestamps_held(&ctx, &provider, name, &zoned).await;
+            panic!(
+                "a batch written across two retypings was staged; once the table was zoned again its commit gave {committed:?}, and the table holds {rows:?}"
+            );
+        }
+        Err(other) => panic!("expected the staged-batch conflict, got {other}"),
+    }
+    assert_eq!(provider.table_schema(), zoned, "the last retyping's schema");
+    assert_eq!(
+        timestamps_held(&ctx, &provider, name, &zoned).await,
+        timestamps_written(&[9]),
+        "the table holds the last retyping's rows alone"
+    );
+    assert!(
+        held(&provider).is_empty(),
+        "the refused batch's files are not held: {:?}",
+        held(&provider)
+    );
+}
+
+/// `id`, and `x` in `x_type`, a float.
+fn real_schema(x_type: DataType) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("x", x_type, true),
+    ]))
+}
+
+/// `rows` in `schema` ([`real_schema`]), `x` cast to its float type.
+fn real_rows(schema: &SchemaRef, rows: &[(i64, f64)]) -> SendableRecordBatchStream {
+    let ids = Arc::new(arrow::array::Int64Array::from(
+        rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+    ));
+    let x: arrow::array::ArrayRef = match schema.field(1).data_type() {
+        DataType::Float64 => Arc::new(arrow::array::Float64Array::from(
+            rows.iter().map(|(_, x)| *x).collect::<Vec<_>>(),
+        )),
+        DataType::Float32 => Arc::new(arrow::array::Float32Array::from(
+            rows.iter()
+                .map(|(_, x)| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "the test writes values a Float32 holds exactly"
+                    )]
+                    let x = *x as f32;
+                    x
+                })
+                .collect::<Vec<_>>(),
+        )),
+        other => panic!("`x` is a float, not {other}"),
+    };
+    let batch =
+        RecordBatch::try_new(Arc::clone(schema), vec![ids, x]).expect("rows in their schema");
+    Box::pin(RecordBatchStreamAdapter::new(
+        Arc::clone(schema),
+        futures::stream::iter(vec![Ok(batch)]),
+    ))
+}
+
+/// The rows `name` holds, `(id, x)` sorted by id, after checking each batch
+/// answers `x` as a `Float64`.
+async fn reals_held(
+    ctx: &SessionContext,
+    provider: &CayenneTableProvider,
+    name: &str,
+) -> Vec<(i64, Option<f64>)> {
+    let mut rows = Vec::new();
+    for batch in &read_all(ctx, provider, name).await {
+        let ids = batch
+            .column_by_name("id")
+            .and_then(|c| c.as_any().downcast_ref::<arrow::array::Int64Array>())
+            .expect("id is Int64");
+        let x = batch
+            .column_by_name("x")
+            .and_then(|c| c.as_any().downcast_ref::<arrow::array::Float64Array>())
+            .expect("a scan answers `x` as a Float64");
+        rows.extend(
+            (0..batch.num_rows())
+                .map(|row| (ids.value(row), x.is_valid(row).then(|| x.value(row)))),
+        );
+    }
+    rows.sort_unstable_by_key(|(id, _)| *id);
+    rows
+}
+
+/// A retyping that installs its schema after a staged upsert checked its rows
+/// and before it writes them leaves the rows written cast to its types: here
+/// from `Float64` to `Float32`, which holds `1 + 2^-52` as `1`. A retyping back
+/// to `Float64` before the commit leaves the rows in the table's types again,
+/// so the commit refuses, as a write conflict, an upsert whose table changed
+/// its schema after its rows were checked. The table then holds the last
+/// retyping's rows alone, at its schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upsert_written_across_two_retypings_is_refused() {
+    let ctx = SessionContext::new();
+    let name = "upsert_across_retypings";
+    let doubles = real_schema(DataType::Float64);
+    let provider = retypable_table_in(&ctx, name, Arc::clone(&doubles)).await;
+    let table = provider.clone_for_write();
+    let (to_singles_tx, to_singles_rx) = tokio::sync::oneshot::channel();
+    *provider.test_staged_upsert_checked_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let singles = real_schema(DataType::Float32);
+            let retyped = table
+                .overwrite_with_schema(real_rows(&singles, &[(7, 7.25)]), 1, &singles)
+                .await;
+            let _ = to_singles_tx.send(retyped);
+        })
+    }));
+    let token = provider.transaction_write_token().await;
+    let staged = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        provider.begin_staged_upsert_occ(
+            token,
+            real_rows(&doubles, &[(100, 1.0 + f64::EPSILON)]),
+            1,
+        ),
+    )
+    .await
+    .expect("the staging ends within a minute")
+    .expect("the upsert is staged: its rows were in the table's types when checked");
+    let to_singles = to_singles_rx.await.expect("the hook ran the retyping");
+    assert_eq!(to_singles.expect("the retyping to Float32"), 1);
+    provider
+        .clone_for_write()
+        .overwrite_with_schema(real_rows(&doubles, &[(8, 8.25)]), 1, &doubles)
+        .await
+        .expect("the retyping back to Float64");
+    match staged.commit(std::collections::HashSet::new(), true).await {
+        Err(Error::WriteConflict { table }) => {
+            assert_eq!(table, name, "the refusal names the dataset");
+        }
+        Ok(committed) => {
+            let rows = reals_held(&ctx, &provider, name).await;
+            panic!(
+                "an upsert written across two retypings committed {committed} row(s); the table holds {rows:?}"
+            );
+        }
+        Err(other) => panic!("expected the write conflict, got {other}"),
+    }
+    assert_eq!(
+        provider.table_schema(),
+        doubles,
+        "the last retyping's schema"
+    );
+    assert_eq!(
+        reals_held(&ctx, &provider, name).await,
+        vec![(8, Some(8.25))],
+        "the table holds the last retyping's rows alone"
     );
 }

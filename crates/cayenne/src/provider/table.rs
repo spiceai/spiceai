@@ -4048,6 +4048,16 @@ pub struct CayenneTableProvider {
     /// compaction in between. Consumed on first fire.
     #[cfg(test)]
     test_append_target_chosen_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired once a staged batch's write has returned and before
+    /// the stager checks the batch against the schema again, so a test can
+    /// change the schema in between. Consumed on first fire.
+    #[cfg(test)]
+    test_staged_batch_written_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired once a staged upsert has checked its rows against
+    /// the table's schema and before it writes them, so a test can change the
+    /// schema in between. Consumed on first fire.
+    #[cfg(test)]
+    test_staged_upsert_checked_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after a staged round has checked its batches and
     /// reserved their sequences, and before it records any of them, so a test
     /// can move the dataset's writer in between. Consumed on first fire.
@@ -6963,10 +6973,16 @@ struct SubsetRewriteCarry {
     generation: u64,
 }
 
-/// The arguments of one per-file statistics collection
-/// ([`CayenneTableProvider::collect_scan_file_statistics`]): the file and how to
-/// read it, the schema the statistics are computed in, and the cache generation
-/// the collection started in.
+/// The type a column of `data_type` holds its values in: through any
+/// dictionary or run-end encoding, the type of the values encoded.
+fn value_type(data_type: &DataType) -> &DataType {
+    match data_type {
+        DataType::Dictionary(_, values) => value_type(values),
+        DataType::RunEndEncoded(_, values) => value_type(values.data_type()),
+        other => other,
+    }
+}
+
 /// The table schema with the [`crate::stats::schema_identity`] that recorded
 /// file statistics laid out as it carry, swapped together.
 #[derive(Debug)]
@@ -7139,6 +7155,10 @@ fn retype_refusal(
         })
 }
 
+/// The arguments of one per-file statistics collection
+/// ([`CayenneTableProvider::collect_scan_file_statistics`]): the file and how to
+/// read it, the schema the statistics are computed in, and the cache generation
+/// the collection started in.
 struct ScanFileStatisticsRequest<'a> {
     state: &'a dyn Session,
     snapshot_id: &'a str,
@@ -11501,20 +11521,40 @@ impl CayenneTableProvider {
     }
 
     /// Refuse, with [`Error::PlannedAtReplacedSchema`], rows a caller built in
-    /// `rows` when a column's type there is one a retyping overwrite replaced
-    /// and that the column's type now does not read as it is: rows built from
-    /// a plan made before the table changed the column
+    /// `rows` when a column's type there (an encoded column's, the type of the
+    /// values it encodes) is one a retyping overwrite replaced and that the
+    /// column's type now does not read as it is: rows built from a plan made
+    /// before the table changed the column
     /// ([`Self::overwrite_with_schema`]). Any other difference from the
     /// table's schema stays the write's to resolve, as it was. Called by an
     /// admitted write, which no change of schema overtakes while it runs, and
-    /// by [`Self::stage_append_files`], which takes no admission, before it
-    /// writes and again once it has written.
+    /// by [`Self::stage_append_files`] and [`Self::begin_staged_upsert_occ`],
+    /// which take no admission, before they write. A staged batch is refused
+    /// when the schema changed while it was written, and a staged upsert when
+    /// it changed before its commit.
     ///
     /// Every path that stores rows a caller passes checks them here, or checks
     /// the schema the write was planned at
     /// ([`Self::ensure_planned_at_current_schema`]).
     pub(crate) fn ensure_rows_not_in_replaced_types(&self, rows: &SchemaRef) -> Result<()> {
-        let live = self.table_schema.load();
+        self.ensure_rows_not_in_types_replaced_in(&self.table_schema.load(), rows)
+    }
+
+    /// The live schema: the table's schema and the types retyping overwrites
+    /// replaced. Each change of the table's schema installs a new one, so a
+    /// caller that holds one tells by pointer whether the schema changed
+    /// since it loaded it.
+    pub(crate) fn live_schema(&self) -> Arc<LiveSchema> {
+        self.table_schema.load_full()
+    }
+
+    /// [`Self::ensure_rows_not_in_replaced_types`] against `live`, a live
+    /// schema the caller loaded ([`Self::live_schema`]).
+    pub(crate) fn ensure_rows_not_in_types_replaced_in(
+        &self,
+        live: &LiveSchema,
+        rows: &SchemaRef,
+    ) -> Result<()> {
         if live.replaced.is_empty() {
             return Ok(());
         }
@@ -11522,9 +11562,11 @@ impl CayenneTableProvider {
             let Ok(now) = live.schema.field_with_name(field.name()) else {
                 continue;
             };
+            // An encoded column holds its values in the type it encodes.
+            let held = value_type(field.data_type());
             let reads_as = |to: &DataType| {
-                field.data_type() == to
-                    || arrow_tools::schema_evolution::is_widening_cast(field.data_type(), to)
+                let to = value_type(to);
+                held == to || arrow_tools::schema_evolution::is_widening_cast(held, to)
             };
             if reads_as(now.data_type()) {
                 continue;
@@ -18371,6 +18413,10 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_append_target_chosen_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_staged_batch_written_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_staged_upsert_checked_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_staged_round_checked_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_staged_round_committed_hook: Arc::new(ParkingMutex::new(None)),
@@ -21547,6 +21593,10 @@ impl CayenneTableProvider {
             test_inline_flush_post_write_hook: Arc::clone(&self.test_inline_flush_post_write_hook),
             #[cfg(test)]
             test_append_target_chosen_hook: Arc::clone(&self.test_append_target_chosen_hook),
+            #[cfg(test)]
+            test_staged_batch_written_hook: Arc::clone(&self.test_staged_batch_written_hook),
+            #[cfg(test)]
+            test_staged_upsert_checked_hook: Arc::clone(&self.test_staged_upsert_checked_hook),
             #[cfg(test)]
             test_staged_round_checked_hook: Arc::clone(&self.test_staged_round_checked_hook),
             #[cfg(test)]
@@ -47185,6 +47235,26 @@ impl CayenneTableProvider {
     #[cfg(test)]
     pub(super) async fn run_test_append_target_chosen_hook(&self) {
         let hook = self.test_append_target_chosen_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only staged-upsert-checked hook, if one is
+    /// installed. See [`Self::test_staged_upsert_checked_hook`].
+    #[cfg(test)]
+    pub(super) async fn run_test_staged_upsert_checked_hook(&self) {
+        let hook = self.test_staged_upsert_checked_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only staged-batch-written hook, if one is
+    /// installed. See [`Self::test_staged_batch_written_hook`].
+    #[cfg(test)]
+    pub(super) async fn run_test_staged_batch_written_hook(&self) {
+        let hook = self.test_staged_batch_written_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }

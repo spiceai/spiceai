@@ -1373,6 +1373,341 @@ async fn overwrite_after(fixture: TestFixture) -> Result<(), Box<dyn std::error:
 }
 
 #[test]
+fn an_encoded_write_follows_the_types_it_encodes_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, encoded_writes)
+}
+
+#[test]
+fn an_encoded_write_follows_the_types_it_encodes_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, encoded_writes)
+}
+
+/// How a test encodes a column's values.
+#[derive(Clone, Copy, Debug)]
+enum Encoding {
+    Dictionary,
+    /// A dictionary whose values are a dictionary.
+    NestedDictionary,
+    RunEnd,
+}
+
+const ENCODINGS: [Encoding; 3] = [
+    Encoding::Dictionary,
+    Encoding::NestedDictionary,
+    Encoding::RunEnd,
+];
+
+/// Whether a table in `layout` stores rows encoded as `encoding`: the inline
+/// tier writes Arrow IPC, which refuses a dictionary of dictionaries.
+fn stores(layout: &str, encoding: Encoding) -> bool {
+    !(layout == "inline" && matches!(encoding, Encoding::NestedDictionary))
+}
+
+/// Panics, naming `context`, unless `written` is the inline tier's refusal of
+/// a dictionary of dictionaries ([`stores`]).
+fn assert_not_stored(
+    written: Result<cayenne::provider::PreparedOverwrite, cayenne::provider::Error>,
+    context: &str,
+) {
+    match written {
+        Ok(_) => panic!("{context}: the inline tier began a write of a dictionary of dictionaries"),
+        Err(refusal) => assert!(
+            refusal
+                .to_string()
+                .contains("cannot encode direct dictionary-of-dictionary values"),
+            "{context}: expected the inline tier's refusal of a dictionary of dictionaries, got {refusal}"
+        ),
+    }
+}
+
+/// `values` encoded as `encoding`, one key or run per value.
+fn encode(values: &arrow::array::ArrayRef, encoding: Encoding) -> arrow::array::ArrayRef {
+    let len = i32::try_from(values.len()).expect("rows fit i32");
+    let dictionary = |values: arrow::array::ArrayRef| -> arrow::array::ArrayRef {
+        Arc::new(
+            arrow::array::DictionaryArray::<arrow::datatypes::Int32Type>::try_new(
+                arrow::array::Int32Array::from((0..len).collect::<Vec<_>>()),
+                values,
+            )
+            .expect("a dictionary over the values"),
+        )
+    };
+    match encoding {
+        Encoding::Dictionary => dictionary(Arc::clone(values)),
+        Encoding::NestedDictionary => dictionary(dictionary(Arc::clone(values))),
+        Encoding::RunEnd => Arc::new(
+            arrow::array::RunArray::<arrow::datatypes::Int32Type>::try_new(
+                &arrow::array::Int32Array::from((1..=len).collect::<Vec<_>>()),
+                values.as_ref(),
+            )
+            .expect("runs over the values"),
+        ),
+    }
+}
+
+/// `plain` with its second column encoded as `encoding`.
+fn encoded_batch(plain: &RecordBatch, encoding: Encoding) -> RecordBatch {
+    let encoded = encode(plain.column(1), encoding);
+    let schema = plain.schema();
+    let fields = vec![
+        schema.field(0).clone(),
+        Field::new(schema.field(1).name(), encoded.data_type().clone(), true),
+    ];
+    RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        vec![Arc::clone(plain.column(0)), encoded],
+    )
+    .expect("rows in the encoded schema")
+}
+
+/// The planned-at-replaced-schema refusal of `name`'s column `at`, naming
+/// `encoded`, the type the rows hold it in, and the zoned type the column has
+/// now; panics naming `context` on anything else.
+fn assert_encoded_refused(
+    refusal: &cayenne::provider::Error,
+    name: &str,
+    encoded: &DataType,
+    context: &str,
+) {
+    match refusal {
+        cayenne::provider::Error::PlannedAtReplacedSchema {
+            table,
+            column,
+            planned,
+            current,
+        } => assert_eq!(
+            (table.as_str(), column.as_str(), planned, current),
+            (name, "at", encoded, zoned().field(1).data_type()),
+            "{context}: the refusal"
+        ),
+        other => panic!("{context}: expected the planned-at-replaced-schema refusal, got {other}"),
+    }
+}
+
+/// The type rows hold an encoded column in is the type of the values it
+/// encodes, through a dictionary, a dictionary of a dictionary, or runs. Rows
+/// in the naive types, encoded, are refused after the table took the zoned
+/// schema, by an overwrite and by a staged batch, naming the column, and the
+/// table holds exactly the rows it held. Rows in the zoned types, encoded the
+/// same way, then replace them; the inline tier refuses a dictionary of
+/// dictionaries ([`stores`]) and keeps the rows it held.
+async fn encoded_writes(fixture: TestFixture) -> Result<(), Box<dyn std::error::Error>> {
+    for (layout, config) in layouts() {
+        let name = format!("{TABLE}_encoded_{layout}");
+        let ctx = SessionContext::new();
+        let table = create(&fixture, &ctx, &name, naive(), Vec::new(), config).await?;
+        common::insert_batch(&table, batch(&naive(), &generation(0))).await?;
+        let mut held = generation(1);
+        table
+            .overwrite_with_schema(
+                common::single_batch_stream(batch(&zoned(), &held)),
+                4,
+                &zoned(),
+            )
+            .await?;
+        for (round, encoding) in (0_u64..).zip(ENCODINGS) {
+            let context = format!("{name}, {encoding:?}");
+            let stale = encoded_batch(&batch(&naive(), &generation(2)), encoding);
+            let encoded = stale.schema().field(1).data_type().clone();
+            match table
+                .begin_overwrite(common::single_batch_stream(stale), 4)
+                .await
+            {
+                Ok(prepared) => {
+                    let committed = prepared.apply_owned_txn().await;
+                    let finished = prepared.finish().await;
+                    let now = select_all(&ctx, &name).await;
+                    panic!(
+                        "{context}: an overwrite of encoded naive timestamps began after the retyping; its commit gave {committed:?}, its publish {finished:?}, and the table now answers {now:?}"
+                    );
+                }
+                Err(refusal) => assert_encoded_refused(&refusal, &name, &encoded, &context),
+            }
+            if table.stages_files() {
+                let rows: Rows = vec![(424_242, Some(7))];
+                match table
+                    .stage_append_files(
+                        common::single_batch_stream(encoded_batch(
+                            &batch(&naive(), &rows),
+                            encoding,
+                        )),
+                        staged_batch_id("encoded", round + 1),
+                    )
+                    .await
+                {
+                    Ok(staged) => {
+                        let committed = table.commit_staged_files(staged).await;
+                        let now = select_all(&ctx, &name).await;
+                        panic!(
+                            "{context}: a batch of encoded naive timestamps was staged after the retyping; its commit gave {committed:?}, and the table now answers {now:?}"
+                        );
+                    }
+                    Err(refusal) => assert_encoded_refused(&refusal, &name, &encoded, &context),
+                }
+            }
+            assert_holds(&fixture, &ctx, &table, &name, &zoned(), &held, &context).await?;
+            let fresh = generation(3 + round);
+            let written = table
+                .begin_overwrite(
+                    common::single_batch_stream(encoded_batch(&batch(&zoned(), &fresh), encoding)),
+                    4,
+                )
+                .await;
+            if !stores(layout, encoding) {
+                assert_not_stored(written, &context);
+                assert_holds(&fixture, &ctx, &table, &name, &zoned(), &held, &context).await?;
+                continue;
+            }
+            let prepared = written.map_err(|refusal| {
+                format!(
+                    "{context}: an overwrite of encoded zoned timestamps was refused: {refusal}"
+                )
+            })?;
+            prepared.apply_owned_txn().await?;
+            prepared.finish().await?;
+            assert_holds(&fixture, &ctx, &table, &name, &zoned(), &fresh, &context).await?;
+            held = fresh;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_encoded_column_in_a_narrowed_type_is_taken_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, encoded_in_the_narrowed_type)
+}
+
+#[test]
+fn an_encoded_column_in_a_narrowed_type_is_taken_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, encoded_in_the_narrowed_type)
+}
+
+/// `id`, and `n` in `n_type`.
+fn numbers_schema(n_type: DataType) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("n", n_type, true),
+    ]))
+}
+
+/// The rows `ids` in `schema` ([`numbers_schema`]): `n` is three times the
+/// id, and NULL every seventh row.
+fn numbers(schema: &SchemaRef, ids: std::ops::Range<i64>) -> RecordBatch {
+    let n = |id: i64| (id % 7 != 0).then_some(id * 3);
+    let column: arrow::array::ArrayRef = match schema.field(1).data_type() {
+        DataType::Int64 => Arc::new(Int64Array::from(ids.clone().map(n).collect::<Vec<_>>())),
+        DataType::Int32 => Arc::new(arrow::array::Int32Array::from(
+            ids.clone()
+                .map(|id| n(id).map(|n| i32::try_from(n).expect("small")))
+                .collect::<Vec<_>>(),
+        )),
+        other => panic!("`n` is an integer, not {other}"),
+    };
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![Arc::new(Int64Array::from(ids.collect::<Vec<_>>())), column],
+    )
+    .expect("rows in their schema")
+}
+
+/// A table whose `n` a retyping took from `Int64` to `Int32` takes an
+/// overwrite whose `n` is `Int32` encoded, as a dictionary, a dictionary of a
+/// dictionary, or runs: its rows are in the column's type, not in the one it
+/// replaced, which `Int32` widens to. The table then holds exactly those rows,
+/// NULLs included, at its schema. The inline tier refuses a dictionary of
+/// dictionaries ([`stores`]).
+async fn encoded_in_the_narrowed_type(
+    fixture: TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let wide = numbers_schema(DataType::Int64);
+    let narrow = numbers_schema(DataType::Int32);
+    for (layout, config) in layouts() {
+        let ctx = SessionContext::new();
+        let narrowed = format!("{TABLE}_narrowed_{layout}");
+        let table = create(
+            &fixture,
+            &ctx,
+            &narrowed,
+            Arc::clone(&wide),
+            Vec::new(),
+            config,
+        )
+        .await?;
+        common::insert_batch(&table, numbers(&wide, 0..10)).await?;
+        table
+            .overwrite_with_schema(
+                common::single_batch_stream(numbers(&narrow, 10..20)),
+                4,
+                &narrow,
+            )
+            .await?;
+        for (round, encoding) in (0_i64..).zip(ENCODINGS) {
+            let context = format!("{narrowed}, {encoding:?}");
+            let ids = 20 + round * 10..30 + round * 10;
+            let rows = encoded_batch(&numbers(&narrow, ids.clone()), encoding);
+            let written = table
+                .begin_overwrite(common::single_batch_stream(rows), 4)
+                .await;
+            if !stores(layout, encoding) {
+                assert_not_stored(written, &context);
+                continue;
+            }
+            let prepared = written
+                .map_err(|refusal| {
+                    format!(
+                        "{context}: an overwrite of encoded Int32 into an Int32 column was refused: {refusal}"
+                    )
+                })?;
+            prepared.apply_owned_txn().await?;
+            prepared.finish().await?;
+            assert_eq!(table.table_schema(), narrow, "{context}: the live schema");
+            let answered = ctx
+                .sql(&format!("SELECT id, n FROM {narrowed} ORDER BY id"))
+                .await?
+                .collect()
+                .await?;
+            let mut got = Vec::new();
+            for batch in &answered {
+                assert_eq!(
+                    batch.schema().field(1).data_type(),
+                    &DataType::Int32,
+                    "{context}: the type a fresh query answers `n` in"
+                );
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id is Int64");
+                let n = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int32Array>()
+                    .expect("n is Int32");
+                got.extend(
+                    (0..batch.num_rows())
+                        .map(|row| (ids.value(row), n.is_valid(row).then(|| n.value(row)))),
+                );
+            }
+            let expected: Vec<(i64, Option<i32>)> = ids
+                .map(|id| {
+                    (
+                        id,
+                        (id % 7 != 0).then(|| i32::try_from(id * 3).expect("small")),
+                    )
+                })
+                .collect();
+            assert_eq!(got, expected, "{context}: the rows a fresh query returns");
+            assert_eq!(
+                fixture.catalog.get_table(&narrowed).await?.schema,
+                narrow,
+                "{context}: the stored schema"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn an_upsert_staged_before_a_retyping_commits_nothing_sqlite() -> Result<(), String> {
     common::run_with_backend_blocking(BackendType::Sqlite, upsert_staged_before)
 }
@@ -1383,22 +1718,16 @@ fn an_upsert_staged_before_a_retyping_commits_nothing_object_native() -> Result<
 }
 
 /// An upsert staged in the naive types before the table took the zoned
-/// schema, committed after it through a transaction or on its own, is refused
-/// naming the column, and the table holds exactly the rows written at the
-/// zoned schema. A write at the new schema rebuilds the table's keys first,
+/// schema, committed after it through a transaction or on its own, or
+/// prepared for a transaction's commit directly
+/// (`CayenneStagedUpsert::prepare_commit`), is refused naming the column, and
+/// the table holds exactly the rows written at the zoned schema. A write at the new schema rebuilds the table's keys first,
 /// which, with a complete read footprint, leaves the commit's conflict check
 /// to the keys it writes: a key no later commit touched.
 async fn upsert_staged_before(fixture: TestFixture) -> Result<(), Box<dyn std::error::Error>> {
-    for through_transaction in [true, false] {
+    for commit in ["transaction", "alone", "prepared"] {
         for (layout, config) in layouts() {
-            let name = format!(
-                "{TABLE}_upsert_{}_{layout}",
-                if through_transaction {
-                    "transaction"
-                } else {
-                    "alone"
-                }
-            );
+            let name = format!("{TABLE}_upsert_{commit}_{layout}");
             let ctx = SessionContext::new();
             let table = create(
                 &fixture,
@@ -1434,20 +1763,28 @@ async fn upsert_staged_before(fixture: TestFixture) -> Result<(), Box<dyn std::e
             let mut held = next.clone();
             held.extend(extra);
             held.sort_unstable();
-            let committed = if through_transaction {
-                let transaction = cayenne::CayenneTransaction::new();
-                transaction.register(
-                    table.table_id().to_string(),
-                    token,
-                    table.clone_for_write_operations(),
-                );
-                transaction.set_staged(table.table_id(), staged);
-                transaction.commit().await.map(|_| ())
-            } else {
-                staged
+            let committed = match commit {
+                "transaction" => {
+                    let transaction = cayenne::CayenneTransaction::new();
+                    transaction.register(
+                        table.table_id().to_string(),
+                        token,
+                        table.clone_for_write_operations(),
+                    );
+                    transaction.set_staged(table.table_id(), staged);
+                    transaction.commit().await.map(|_| ())
+                }
+                "alone" => staged
                     .commit(std::collections::HashSet::new(), true)
                     .await
-                    .map(|_| ())
+                    .map(|_| ()),
+                _ => match staged.prepare_commit().await {
+                    Ok(prepared) => panic!(
+                        "{name}: the upsert staged at the replaced schema was prepared for a transaction's commit, with {} row(s)",
+                        prepared.row_count()
+                    ),
+                    Err(refusal) => Err(refusal),
+                },
             };
             match committed {
                 Ok(()) => {
@@ -1460,6 +1797,174 @@ async fn upsert_staged_before(fixture: TestFixture) -> Result<(), Box<dyn std::e
             }
             assert_holds(&fixture, &ctx, &table, &name, &zoned(), &held, &name).await?;
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_upsert_staged_in_a_replaced_type_stores_nothing_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, upsert_staged_in_a_replaced_type)
+}
+
+#[test]
+fn an_upsert_staged_in_a_replaced_type_stores_nothing_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, upsert_staged_in_a_replaced_type)
+}
+
+/// `id`, the key, and `x` in `x_type`, a float.
+fn reals_schema(x_type: DataType) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("x", x_type, true),
+    ]))
+}
+
+/// `rows` in `schema` ([`reals_schema`]), `x` cast to its float type.
+fn reals(schema: &SchemaRef, rows: &[(i64, f64)]) -> RecordBatch {
+    let x: arrow::array::ArrayRef = match schema.field(1).data_type() {
+        DataType::Float64 => Arc::new(arrow::array::Float64Array::from(
+            rows.iter().map(|(_, x)| *x).collect::<Vec<_>>(),
+        )),
+        DataType::Float32 => Arc::new(arrow::array::Float32Array::from(
+            rows.iter()
+                .map(|(_, x)| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "the test writes values a Float32 holds exactly"
+                    )]
+                    let x = *x as f32;
+                    x
+                })
+                .collect::<Vec<_>>(),
+        )),
+        other => panic!("`x` is a float, not {other}"),
+    };
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(
+                rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            )),
+            x,
+        ],
+    )
+    .expect("rows in their schema")
+}
+
+/// The rows a fresh query of `name` returns, `(id, x)` by id, after checking
+/// it answers `x` as a `Float64`.
+async fn reals_held(
+    ctx: &SessionContext,
+    name: &str,
+) -> Result<Vec<(i64, Option<f64>)>, Box<dyn std::error::Error>> {
+    let answered = ctx
+        .sql(&format!("SELECT id, x FROM {name} ORDER BY id"))
+        .await?
+        .collect()
+        .await?;
+    let mut rows = Vec::new();
+    for batch in &answered {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("id is Int64")?;
+        let x = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::Float64Array>()
+            .ok_or("a fresh query answers `x` as a Float64")?;
+        rows.extend(
+            (0..batch.num_rows())
+                .map(|row| (ids.value(row), x.is_valid(row).then(|| x.value(row)))),
+        );
+    }
+    Ok(rows)
+}
+
+/// An upsert staged in `Float64` after a retyping took `x` to `Float32` is
+/// refused before anything is written, naming the column. Staged, its rows
+/// would be written cast to `Float32`, which holds `1 + 2^-52` as `1`, and a
+/// retyping back to `Float64` before its commit would leave nothing in its
+/// rows' schema to refuse. The table holds exactly the rows written at its
+/// schema after that retyping.
+async fn upsert_staged_in_a_replaced_type(
+    fixture: TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let doubles = reals_schema(DataType::Float64);
+    let singles = reals_schema(DataType::Float32);
+    for (layout, config) in layouts() {
+        let name = format!("{TABLE}_upsert_replaced_{layout}");
+        let ctx = SessionContext::new();
+        let table = create(
+            &fixture,
+            &ctx,
+            &name,
+            Arc::clone(&doubles),
+            vec!["id".to_string()],
+            config,
+        )
+        .await?;
+        common::insert_batch(&table, reals(&doubles, &[(1, 1.5), (2, 2.5)])).await?;
+        table
+            .overwrite_with_schema(
+                common::single_batch_stream(reals(&singles, &[(3, 3.25), (4, 4.25)])),
+                4,
+                &singles,
+            )
+            .await?;
+        let token = table.transaction_write_token().await;
+        let staged = table
+            .begin_staged_upsert_occ(
+                token,
+                common::single_batch_stream(reals(&doubles, &[(424_242, 1.0 + f64::EPSILON)])),
+                1,
+            )
+            .await;
+        table
+            .overwrite_with_schema(
+                common::single_batch_stream(reals(&doubles, &[(5, 5.125), (6, 6.125)])),
+                4,
+                &doubles,
+            )
+            .await?;
+        // A write at the new schema rebuilds the table's keys, which leaves
+        // the commit's conflict check to the key it writes.
+        common::insert_batch(&table, reals(&doubles, &[(1_000_001, 7.5)])).await?;
+        let held = vec![(5, Some(5.125)), (6, Some(6.125)), (1_000_001, Some(7.5))];
+        match staged {
+            Ok(staged) => {
+                let committed = staged.commit(std::collections::HashSet::new(), true).await;
+                let now = reals_held(&ctx, &name).await?;
+                panic!(
+                    "{name}: an upsert in `Float64` was staged after the table took `Float32`; once the table was `Float64` again its commit gave {committed:?}, and the table answers {now:?}"
+                );
+            }
+            Err(cayenne::provider::Error::PlannedAtReplacedSchema {
+                table: refused,
+                column,
+                planned,
+                current,
+            }) => assert_eq!(
+                (refused.as_str(), column.as_str(), &planned, &current),
+                (name.as_str(), "x", &DataType::Float64, &DataType::Float32),
+                "{name}: the refusal"
+            ),
+            Err(other) => {
+                panic!("{name}: expected the planned-at-replaced-schema refusal, got {other}")
+            }
+        }
+        assert_eq!(table.table_schema(), doubles, "{name}: the live schema");
+        assert_eq!(
+            reals_held(&ctx, &name).await?,
+            held,
+            "{name}: the rows a fresh query returns"
+        );
+        assert_eq!(
+            fixture.catalog.get_table(&name).await?.schema,
+            doubles,
+            "{name}: the stored schema"
+        );
     }
     Ok(())
 }

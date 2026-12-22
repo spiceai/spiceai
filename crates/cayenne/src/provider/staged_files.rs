@@ -1080,9 +1080,11 @@ impl CayenneTableProvider {
     /// column; [`Error::PlannedAtReplacedSchema`] for rows in a type a
     /// retyping overwrite replaced
     /// ([`Self::ensure_rows_not_in_replaced_types`]), before anything is
-    /// written, or after the files written are deleted when the retyping
-    /// installed its schema during the write; the write's error otherwise,
-    /// after the files written so far are deleted.
+    /// written; when the dataset's schema changed while the rows were written,
+    /// after the files written are deleted, that refusal for rows in a type it
+    /// replaced, and [`Error::StagedBatchConflict`] otherwise, so the rows are
+    /// staged again; the write's error otherwise, after the files written so
+    /// far are deleted.
     pub async fn stage_append_files(
         &self,
         data: SendableRecordBatchStream,
@@ -1092,9 +1094,11 @@ impl CayenneTableProvider {
         // Rows in a type a retyping overwrite replaced would be stored cast to
         // the type that replaced it, and their files' statistics recorded for
         // the table's schema, which the commit checks: refused before anything
-        // is written, and again once written (below).
+        // is written. Staging takes no write admission, so the schema may
+        // change while the rows are written (checked below).
         let rows_schema = data.schema();
-        self.ensure_rows_not_in_replaced_types(&rows_schema)?;
+        let checked_at = self.live_schema();
+        self.ensure_rows_not_in_types_replaced_in(&checked_at, &rows_schema)?;
         let write_key = Self::new_staging_snapshot_id();
         // Any snapshot's directory is the table's own (the table is flat), and
         // the batch commits into the snapshot current at its commit, so its
@@ -1150,12 +1154,27 @@ impl CayenneTableProvider {
                 return Err(error);
             }
         };
-        // Staging takes no write admission, so a retyping may have installed
-        // its schema while the rows were written, and their files' statistics
-        // may be recorded for it.
-        if let Err(refusal) = self.ensure_rows_not_in_replaced_types(&rows_schema) {
+        // A test acts here, between the write and the check after it.
+        #[cfg(test)]
+        self.run_test_staged_batch_written_hook().await;
+        // The writer cast the rows to the schema live when it began, and
+        // recorded the files' statistics for it. When the live schema is no
+        // longer the one the rows were checked against, a schema change came
+        // between, and the batch is not kept: a retyping may have cast its
+        // rows to a type that replaced theirs, however the schema reads now,
+        // and the commit's check of the files' schema would not see it. The
+        // refusal is the one a commit gives a batch staged at another schema,
+        // so the sender stages the rows again.
+        let now = self.live_schema();
+        if !Arc::ptr_eq(&checked_at, &now) {
             self.discard_staged_files(&write_key).await;
-            return Err(refusal);
+            self.ensure_rows_not_in_types_replaced_in(&now, &rows_schema)?;
+            return StagedBatchConflictSnafu {
+                table: self.table_name().to_string(),
+                rows,
+                reason: "the dataset's schema",
+            }
+            .fail();
         }
         if rows == 0 {
             // A batch of no rows declares no files: its commit advances its
