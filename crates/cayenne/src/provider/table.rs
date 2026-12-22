@@ -32835,8 +32835,10 @@ impl CayenneTableProvider {
         }
         // A protected snapshot may name a file under an input's path, and
         // retiring the input's vectors table-wide would drop that snapshot's
-        // deletes. Eligibility refuses such tables; this re-checks it under
-        // `visibility_lock`, which every protected-snapshot publish holds.
+        // deletes. Eligibility refuses such tables, and a table without a
+        // primary key publishes none (its staged writes clone into a new
+        // snapshot, which the check above catches); this keeps that true if a
+        // write path ever publishes one during the encode.
         if !self.protected_snapshots.load().is_empty() {
             lost("a protected snapshot was published during the encode");
             drop((visibility, write));

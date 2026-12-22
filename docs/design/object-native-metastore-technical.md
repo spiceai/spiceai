@@ -1450,8 +1450,13 @@ held, as before; the files stay in the writer's uncommitted set, so the orphan
 sweep keeps away from them. Then it holds the table's writers (the write lock,
 then the visibility lock) and checks: the snapshot it read is still current,
 its inputs are still listed, the picked files' delete vectors have the lengths
-it applied, the catalog's delete rows for them are those vectors, and no
-earlier commit's outcome is unknown. It withdraws the sorted-run claim and the
+it applied, the catalog's delete rows for them are those vectors, no
+earlier commit's outcome is unknown, and the table has no protected snapshot.
+A protected snapshot can name a file under an input's path, and retiring the
+applied vectors table-wide would drop its deletes. A table without a primary
+key publishes none (its staged writes clone into a new snapshot, which the
+first check catches), and the pass is not picked while one exists; the last
+check keeps that true if a write path ever publishes one during an encode. It withdraws the sorted-run claim and the
 maintained aggregates of the current file set, buffers the record and commits
 it by its own head CAS. It holds the writers through the commit, as the
 snapshot commit did: a delete that planned against an input while the CAS was
