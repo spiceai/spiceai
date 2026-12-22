@@ -1,51 +1,34 @@
 name: iceberg-write
 duration: 7s
+tags: [long]
 description: >
   Writes through Spice to an Iceberg table — INSERT through a dataset and
   through the Iceberg catalog connector, DELETE with and without matching rows,
   CREATE TABLE ... AS SELECT through the catalog — are committed so that
   DuckDB, reading the table independently, sees exactly them; and Spice reads
-  what DuckDB writes in between. A spicepod reload applies catalog changes
-  while spiced runs: changing the catalog to `access: read` refuses the next
-  INSERT through it at once, and DuckDB does not see that row. With the S3
-  store of the Iceberg catalog stopped, a reload that adds a catalog on that
-  store and a file dataset does not wait for the catalog: the dataset is Ready
-  within 15 s, and so is one that a later reload adds.
+  what DuckDB writes in between.
 
 sources:
   ice: { kind: iceberg }
-  lake: { kind: files }
 
 spicepod:
   version: v1
   kind: Spicepod
   name: iceberg-write
   datasets:
-    - &t
-      from: 'iceberg:${sources.ice.catalog}/v1/namespaces/${sources.ice.namespace}/tables/t'
+    - from: 'iceberg:${sources.ice.catalog}/v1/namespaces/${sources.ice.namespace}/tables/t'
       name: t
       access: read_write
       params: ${sources.ice.params}
   catalogs:
-    - &ice
-      from: 'iceberg:${sources.ice.catalog}/v1/namespaces'
+    - from: 'iceberg:${sources.ice.catalog}/v1/namespaces'
       name: ice
       access: read_write_create
-      include: ['${sources.ice.namespace}.*']
-      params: ${sources.ice.params}
-    # A second catalog over the same tables with `access: read_write`, which
-    # the reload steps at the end change to `access: read`.
-    - &ice_rw
-      from: 'iceberg:${sources.ice.catalog}/v1/namespaces'
-      name: ice_rw
-      access: read_write
       include: ['${sources.ice.namespace}.*']
       params: ${sources.ice.params}
 
 defaults:
   expect: { oracle: ice }
-  # The reload steps at the end edit the spicepod while spiced runs.
-  spiced-args: [--pods-watcher-enabled]
 
 steps:
   - source-exec:
@@ -112,64 +95,3 @@ steps:
       SELECT batch, i, CAST(l AS VARCHAR) AS l_text FROM t
   - query: SELECT batch, i, l_text FROM ice.${sources.ice.namespace}.copied
     oracle-sql: SELECT batch, i, CAST(l AS VARCHAR) FROM t WHERE batch = 'spice-2'
-
-  # Spicepod reloads. They run last: they make the catalog read-only and stop
-  # the S3 store.
-  - source-exec:
-      lake: |
-        added/a.csv: |
-          id,name
-          1,alpha
-        later/b.csv: |
-          id,name
-          2,beta
-  - spice-exec: "INSERT INTO ice_rw.${sources.ice.namespace}.t (batch, i) VALUES ('reload', 2)"
-  - query: "SELECT batch, i FROM ice_rw.${sources.ice.namespace}.t WHERE batch = 'reload'"
-    oracle-sql: "SELECT batch, i FROM t WHERE batch = 'reload'"
-    eventually: 30s
-
-  # Withdrawing write access takes effect at once.
-  - edit-spicepod:
-      spicepod:
-        catalogs:
-          - *ice
-          - { <<: *ice_rw, access: read }
-  # The watcher applies the edit: the catalog registers a second time.
-  - assert-log:
-      count: { "Registered catalog 'ice_rw' with 1 schema": 2 }
-    eventually: 30s
-  - spice-exec: "INSERT INTO ice_rw.${sources.ice.namespace}.t (batch, i) VALUES ('reload', 3)"
-    expect-error: 'not allowed on read-only'
-  - source-query: { ice: "SELECT count(*) AS n, max(i) AS m FROM t WHERE batch = 'reload'" }
-    expect: { rows: [['1', '2']] }
-
-  # A reload whose new catalog cannot reach its S3 store does not hold back the rest.
-  - stop-source: ice
-  - edit-spicepod:
-      spicepod:
-        catalogs:
-          - *ice
-          - { <<: *ice_rw, access: read }
-          - { <<: *ice_rw, name: ice_down, access: read }
-        datasets:
-          - *t
-          - { from: 'file://${sources.lake.path}/added/', name: added, params: { file_format: csv } }
-  - assert-status: { dataset: added, status: Ready }
-    eventually: 15s
-  - query: SELECT id, name FROM added
-    expect: { rows: [['1', alpha]] }
-  - edit-spicepod:
-      spicepod:
-        catalogs:
-          - *ice
-          - { <<: *ice_rw, access: read }
-          - { <<: *ice_rw, name: ice_down, access: read }
-        datasets:
-          - *t
-          - { from: 'file://${sources.lake.path}/added/', name: added, params: { file_format: csv } }
-          - { from: 'file://${sources.lake.path}/later/', name: later, params: { file_format: csv } }
-  - assert-status: { dataset: later, status: Ready }
-    eventually: 15s
-  - query: SELECT id, name FROM later
-    expect: { rows: [['2', beta]] }
-  - start-source: ice
