@@ -568,7 +568,7 @@ impl RefreshTaskBuilder {
             federated_source: self.federated_source,
             accelerator: self.accelerator,
             sink,
-            synchronized_write: AtomicBool::new(false),
+            synchronized_write: Arc::new(AtomicBool::new(false)),
             disable_federation: self.disable_federation,
             semaphore,
             enabled_metrics: self
@@ -658,9 +658,9 @@ pub struct RefreshTask {
     federated_source: Option<String>,
     accelerator: Arc<dyn TableProvider>,
     sink: Arc<RwLock<AccelerationSink>>,
-    /// Once dispatched, the parent can commit on another runtime before the
+    /// Once its input ends, the parent can commit on another runtime before the
     /// runner sees the result. Finish the copies before accepting a replacement.
-    pub(super) synchronized_write: AtomicBool,
+    pub(super) synchronized_write: Arc<AtomicBool>,
     disable_federation: bool,
     // Used to control how many parallel refreshes the runtime performs.
     semaphore: Arc<Semaphore>,
@@ -1441,8 +1441,20 @@ impl RefreshTask {
             ),
         );
 
-        let record_batch_stream = Box::pin(observed_record_batch_stream);
         let sink_lock = Arc::clone(&self.sink).read_owned().await;
+        // Until its input ends the write stores nothing, so a new request may replace it.
+        let copying = (!sink_lock.synchronized_tables().is_empty())
+            .then(|| Arc::clone(&self.synchronized_write));
+        let input_ended = stream::once(async move {
+            if let Some(copying) = copying {
+                copying.store(true, std::sync::atomic::Ordering::Release);
+            }
+            None
+        });
+        let record_batch_stream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            observed_record_batch_stream.chain(input_ended.filter_map(std::future::ready)),
+        ));
 
         let _lock_guard = self.accelerator_write_mutex.lock().await;
         // Ordering versions by time, the refresh may have counted the rows it did not
@@ -1459,10 +1471,6 @@ impl RefreshTask {
             row_versions,
             as_one_write: true,
         };
-        self.synchronized_write.store(
-            !sink_lock.synchronized_tables().is_empty(),
-            std::sync::atomic::Ordering::Release,
-        );
         let insert = async move {
             sink_lock
                 .insert_into(record_batch_stream, overwrite, &write)
@@ -1492,7 +1500,12 @@ impl RefreshTask {
             ) {
                 self.publish_written_append(commit_guard, published_append, schema)
                     .await;
-            } else {
+            }
+            // A new request may replace a refresh that is about to read again.
+            if !matches!(
+                &e,
+                RetryError::Permanent(super::Error::RefreshFailedAfterCommit { .. })
+            ) {
                 self.synchronized_write
                     .store(false, std::sync::atomic::Ordering::Release);
             }
@@ -4661,7 +4674,7 @@ fn error_chain_matches(error: &dyn std::error::Error, predicate: fn(&str) -> boo
     false
 }
 
-fn inner_err_from_retry_ref(error: &RetryError<super::Error>) -> &super::Error {
+pub(crate) fn inner_err_from_retry_ref(error: &RetryError<super::Error>) -> &super::Error {
     match error {
         RetryError::Permanent(inner_err) | RetryError::Transient { err: inner_err, .. } => {
             inner_err

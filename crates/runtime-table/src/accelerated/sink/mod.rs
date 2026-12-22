@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use datafusion::error::DataFusionError;
+use datafusion::{error::DataFusionError, logical_expr::dml::InsertOp};
 pub(crate) use multi::MultiSink as AccelerationSink;
 use runtime_table_partition::provider::PartitionTableProvider;
 use spice_table::{Index, WriteWindow};
@@ -61,16 +61,29 @@ impl RefreshWrite {
     }
 }
 
-// The write is visible. Retrying the refresh could append the same rows twice.
-fn after_commit(error: util::RetryError<super::Error>) -> util::RetryError<super::Error> {
-    let (util::RetryError::Permanent(source) | util::RetryError::Transient { err: source, .. }) =
-        error;
-    util::RetryError::permanent(match source {
+/// Marks `error` as raised after the write became visible. Retrying an overwrite
+/// replaces the same rows; retrying an append could store them twice, so it is refused.
+fn after_commit(
+    error: util::RetryError<super::Error>,
+    op: InsertOp,
+) -> util::RetryError<super::Error> {
+    let wrap = |source| match source {
         committed @ super::Error::RefreshFailedAfterCommit { .. } => committed,
         source => super::Error::RefreshFailedAfterCommit {
             source: Box::new(source),
         },
-    })
+    };
+    match error {
+        util::RetryError::Transient { err, retry_after } if op == InsertOp::Overwrite => {
+            util::RetryError::Transient {
+                err: wrap(err),
+                retry_after,
+            }
+        }
+        util::RetryError::Permanent(err) | util::RetryError::Transient { err, .. } => {
+            util::RetryError::permanent(wrap(err))
+        }
+    }
 }
 
 /// Runs [`Index::on_write_start`] for every index before a write begins, and stops at the

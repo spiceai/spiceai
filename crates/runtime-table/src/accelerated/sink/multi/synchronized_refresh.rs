@@ -593,3 +593,113 @@ async fn a_panicking_copy_cannot_retry_the_append_or_skip_its_sibling() {
     assert_rows(&[&parent, &sibling], 1..3).await;
     assert_rows(&[&failed], 0..0).await;
 }
+
+#[test]
+fn only_an_overwrite_is_retried_after_its_commit() {
+    use crate::accelerated::Error;
+    use util::RetryError;
+
+    let failed = |op| {
+        let source = DataFusionError::Execution("database is locked".into());
+        super::super::after_commit(
+            RetryError::transient(Error::FailedToWriteData { source }),
+            op,
+        )
+    };
+    assert!(matches!(
+        failed(InsertOp::Overwrite),
+        RetryError::Transient {
+            err: Error::RefreshFailedAfterCommit { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        failed(InsertOp::Append),
+        RetryError::Permanent(Error::RefreshFailedAfterCommit { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_new_request_replaces_a_refresh_whose_source_stalls() {
+    use crate::accelerated::{RefreshMode, RefreshTaskRunner, refresh::Refresh};
+    use crate::federated::FederatedTable;
+    use datafusion::{
+        catalog::streaming::StreamingTable, execution::TaskContext,
+        physical_plan::streaming::PartitionStream,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::RwLock;
+
+    /// Sends one batch and then nothing on its first read; answers later reads whole.
+    #[derive(Debug)]
+    struct StallsOnce {
+        schema: arrow::datatypes::SchemaRef,
+        read: AtomicBool,
+        stalled: Arc<Notify>,
+    }
+    impl PartitionStream for StallsOnce {
+        fn schema(&self) -> &arrow::datatypes::SchemaRef {
+            &self.schema
+        }
+        fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+            if self.read.swap(true, Ordering::AcqRel) {
+                return rows(4..6);
+            }
+            let stalled = Arc::clone(&self.stalled);
+            let stall = stream::once(async move {
+                stalled.notify_one();
+                std::future::pending().await
+            });
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                rows(1..2).chain(stall),
+            ))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let parent = table(&dir, "events", memory(i64::MAX)).await;
+    let copy = table(&dir, "copy", memory(i64::MAX)).await;
+    let stalled = Arc::new(Notify::new());
+    let source = StreamingTable::try_new(
+        parent.schema(),
+        vec![Arc::new(StallsOnce {
+            schema: parent.schema(),
+            read: AtomicBool::new(false),
+            stalled: Arc::clone(&stalled),
+        })],
+    )
+    .expect("source");
+    let mut runner = RefreshTaskRunner::builder(
+        runtime_status::RuntimeStatus::new(),
+        TableReference::bare("events"),
+        Arc::new(FederatedTable::new_unchecked(Arc::new(source))),
+        None,
+        Arc::new(RwLock::new(Refresh::new(RefreshMode::Full))),
+        Arc::clone(&parent),
+        tokio::runtime::Handle::current(),
+        Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
+    )
+    .build();
+    let (owner, _, _) = drain_tests::table().await;
+    runner
+        .add_synchronized_table(SynchronizedTable::from(
+            &owner,
+            Arc::clone(&copy),
+            TableReference::bare("copy"),
+        ))
+        .await;
+    let (start, mut completed) = runner.start().expect("start");
+    start.send((1, None)).await.expect("first refresh");
+    timeout(WAIT, stalled.notified())
+        .await
+        .expect("source read");
+    start.send((2, None)).await.expect("second refresh");
+    let (id, outcome) = timeout(WAIT, completed.recv())
+        .await
+        .expect("the stalled refresh was not replaced")
+        .expect("completion");
+    assert_eq!(id, 2);
+    outcome.expect("refresh");
+    assert_rows(&[&parent, &copy], 4..6).await;
+}
