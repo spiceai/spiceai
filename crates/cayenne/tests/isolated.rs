@@ -29,6 +29,7 @@ mod common;
 
 mod footer_cache_hit_counter_test;
 mod inline_cache_gauge_test;
+mod inline_refresh_copy_test;
 mod lookup_index_memory_test;
 mod mem_tier_limit_accounting_test;
 
