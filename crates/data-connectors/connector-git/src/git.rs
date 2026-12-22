@@ -822,7 +822,7 @@ impl GitClient {
                 tracing::debug!("Opening existing repository at {}", cache_path.display());
                 let repo = Repository::open(&cache_path)
                     .map_err(|source| classify_remote_error(source, &repo_url))?;
-                ensure_clone_of(&repo, &cache_path, &repo_url)?;
+                adopt_clone(&repo, &cache_path, &repo_url)?;
 
                 // Fetch latest changes
                 {
@@ -1298,29 +1298,23 @@ impl GitClient {
     }
 }
 
-/// The repository a Git URL names, as one spelling: without HTTP(S) credentials, which can change
-/// while the repository does not, a trailing slash, or a hosted repository's `.git` suffix.
+/// The repository a Git URL names: the URL without HTTP(S) credentials, which can change while the
+/// repository does not, or trailing slashes.
 ///
 /// Everything else can name a different repository or connection, so it is kept: an SSH user, whose
-/// home directory relative paths start from; the scheme, so that a clone made over `http` does not
-/// serve an `https` dataset; and `.git` on a local path, where both directories can exist.
+/// home directory relative paths start from; the scheme; and a `.git` suffix, because a server or a
+/// directory can hold both `repo` and `repo.git`.
 fn repository_identity(repo_url: &str) -> String {
-    let trim = |path: &str, hosted: bool| {
-        let path = path.trim_end_matches('/');
-        let stem = path.strip_suffix(".git").filter(|_| hosted);
-        stem.unwrap_or(path).to_string()
-    };
     let Ok(mut url) = Url::parse(repo_url) else {
         // `git@host:org/repo`, which is not a URL.
-        return trim(repo_url, repo_url.contains('@'));
+        return repo_url.trim_end_matches('/').to_string();
     };
     // These fail only for a URL without a host, which has no user or password.
     let _ = url.set_password(None);
     if matches!(url.scheme(), "http" | "https") {
         let _ = url.set_username("");
     }
-    let hosted = url.host_str().is_some_and(|host| !host.is_empty());
-    let path = trim(url.path(), hosted);
+    let path = url.path().trim_end_matches('/').to_string();
     url.set_path(&path);
     url.to_string()
 }
@@ -1342,9 +1336,12 @@ fn default_cache_dir_name(repo_url: &str) -> String {
     format!("{readable}-{suffix}")
 }
 
-/// Refuse a cache directory that holds a clone of another repository. Its rows would otherwise be
-/// returned as this dataset's, since every later step reads whatever `origin` the clone has.
-fn ensure_clone_of(repo: &Repository, cache_path: &Path, repo_url: &str) -> Result<()> {
+/// Prepares an existing clone to be fetched for `repo_url`, or refuses it when it is a clone of
+/// another repository, whose rows would otherwise be returned as this dataset's.
+///
+/// Fetches, `git lfs` included, connect to the clone's `origin`. It is set to this dataset's URL so
+/// that they never use credentials that another dataset, or an earlier configuration, put in it.
+fn adopt_clone(repo: &Repository, cache_path: &Path, repo_url: &str) -> Result<()> {
     // Read from the configuration, because `Remote::url` applies `url.<base>.insteadOf` rewrites.
     let config = repo.config().context(GitSnafu)?;
     let cached_url = config.get_string("remote.origin.url").context(GitSnafu)?;
@@ -1356,6 +1353,9 @@ fn ensure_clone_of(repo: &Repository, cache_path: &Path, repo_url: &str) -> Resu
             repo_url: sanitize_repo_url(repo_url),
         }
     );
+    if cached_url != repo_url {
+        repo.remote_set_url("origin", repo_url).context(GitSnafu)?;
+    }
     Ok(())
 }
 
@@ -2299,8 +2299,12 @@ mod tests {
 
     /// Loads a dataset over `remote` with one attempt, and returns the paths a scan reads.
     async fn load_paths(remote: &LocalRemote, cache_path: &Path) -> Result<Vec<String>> {
+        load_url_paths(&remote.url(), cache_path).await
+    }
+
+    async fn load_url_paths(repo_url: &str, cache_path: &Path) -> Result<Vec<String>> {
         let provider = GitTableProvider::new(
-            &remote.url(),
+            repo_url,
             None,
             None,
             GitTableConfig {
@@ -2429,16 +2433,41 @@ mod tests {
         );
     }
 
+    /// Fetches use the clone's `origin`, credentials in it included, so it must be the URL of the
+    /// dataset that fetches, not of the one that cloned.
+    #[tokio::test]
+    async fn a_reused_clone_fetches_from_the_dataset_s_own_url() {
+        let remote = LocalRemote::missing();
+        remote.create();
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let cache_path = cache.path().join("clone");
+        for url in [remote.url(), format!("{}/", remote.url()), remote.url()] {
+            assert_eq!(
+                load_url_paths(&url, &cache_path)
+                    .await
+                    .expect("both spellings name the cloned repository"),
+                vec!["README.md".to_string(), "src/lib.rs".to_string()]
+            );
+            let origin = Repository::open(&cache_path)
+                .and_then(|clone| clone.config())
+                .and_then(|config| config.get_string("remote.origin.url"))
+                .expect("read the clone's origin");
+            assert_eq!(origin, url);
+        }
+    }
+
     #[test]
     fn different_repositories_never_share_a_default_cache_directory() {
         let urls = [
             "https://example.com/a/b_c",
+            "https://example.com/a/b_c.git",
             "https://example.com/a_b/c",
             "https://example.com/a:b/c",
             "https://example.com/A/b_c",
             "https://example.com:8443/a/b_c",
             "http://example.com/a/b_c",
             "git@example.com:a/b_c",
+            "git@example.com:a/b_c.git",
             "alice@example.com:a/b_c",
             "ssh://git@example.com/a/b_c",
             "ssh://alice@example.com/~/repo",
@@ -2458,11 +2487,10 @@ mod tests {
     fn one_repository_has_one_identity_however_its_url_is_spelled() {
         for url in [
             "https://example.com/a/b_c",
-            "https://example.com/a/b_c.git",
             "https://example.com/a/b_c/",
             "https://Example.com:443/a/b_c",
             "https://user:s3cret@example.com/a/b_c",
-            "https://rotated@example.com/a/b_c.git",
+            "https://rotated@example.com/a/b_c",
         ] {
             assert_eq!(repository_identity(url), "https://example.com/a/b_c");
             // The digest is `printf %s https://example.com/a/b_c | shasum -a 256`.
@@ -2472,10 +2500,10 @@ mod tests {
             );
         }
         for (url, identity) in [
-            ("git@example.com:a/b.git", "git@example.com:a/b"),
+            ("git@example.com:a/b.git/", "git@example.com:a/b.git"),
             (
                 "ssh://git:s3cret@example.com/a/b.git",
-                "ssh://git@example.com/a/b",
+                "ssh://git@example.com/a/b.git",
             ),
             ("file:///srv/repo/", "file:///srv/repo"),
         ] {
