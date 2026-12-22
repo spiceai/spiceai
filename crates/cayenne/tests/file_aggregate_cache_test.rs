@@ -44,7 +44,10 @@ use crate::common;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray, TimestampNanosecondArray};
+use arrow::array::{
+    Array, ArrayRef, AsArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
+    TimestampNanosecondArray,
+};
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit};
 use arrow::util::display::array_value_to_string;
 use cayenne::json_shred::CayenneJsonKeyRewrite;
@@ -511,6 +514,7 @@ impl Fixture {
                 fifteen.inserts += after.inserts - before.inserts;
                 fifteen.unproven_files += after.unproven_files - before.unproven_files;
                 fifteen.fresh_files += after.fresh_files - before.fresh_files;
+                fifteen.proofs += after.proofs - before.proofs;
                 fifteen.statements.push(format!(
                     "{name}: hits {} fills {} fresh {} unproven {}",
                     after.hits - before.hits,
@@ -533,6 +537,8 @@ struct Phase {
     inserts: u64,
     unproven_files: u64,
     fresh_files: u64,
+    /// Files opened to prove the window's bound on them.
+    proofs: u64,
     statements: Vec<String>,
 }
 
@@ -702,6 +708,11 @@ async fn sliding_window_aggregates_match_the_oracle(fixture: TestFixture) -> Tes
         edge_hit.unproven_files >= FIFTEEN_MINUTE_STATEMENTS,
         "file 5, cut by the window's edge, is read by every run: {edge_hit:?}"
     );
+    assert_eq!(
+        [&second, &third, &compacted, &edge_fill, &edge_hit].map(|phase| phase.proofs),
+        [0; 5],
+        "the statistics each file was listed with decide the window's bound, so no file is opened to prove it"
+    );
 
     // Position deletes in files 5 and 6: file 6's entry no longer matches its
     // deleted rows, so it is filled again under its new deletions.
@@ -715,6 +726,11 @@ async fn sliding_window_aggregates_match_the_oracle(fixture: TestFixture) -> Tes
     assert_eq!(
         deleted_hit.hits, FIFTEEN_MINUTE_STATEMENTS,
         "file 6 is answered from its entry under the new deletions: {deleted_hit:?}"
+    );
+    // Deletes leave a listed null count an estimate, which proves nothing.
+    assert!(
+        deleted_hit.proofs >= FIFTEEN_MINUTE_STATEMENTS,
+        "file 6's own footer proves the window's bound on it: {deleted_hit:?}"
     );
     Ok(())
 }
@@ -849,12 +865,24 @@ fn an_oversized_shape_stops_consulting_the_cache_sqlite() -> Result<(), String> 
 type RunCounts = (u64, u64, u64, u64, u64);
 
 /// A range no file's statistics prove is proven once per file: the shape's
-/// first consulting run opens every file to prove it, later runs execute the
-/// aggregate directly without opening any, a run after an insert opens only
-/// the new file, and a range of the same shape that every file proves is still
-/// answered from the cache. Every answer is the oracle's.
-async fn a_range_no_file_proves_is_proven_once_per_file(fixture: TestFixture) -> TestResult {
+/// first consulting run finds every file unproven, later runs execute the
+/// aggregate directly, a run after an insert proves only the new file, and a
+/// range of the same shape that every file proves is still answered from the
+/// cache. With files listed without statistics, each of those proofs opens its
+/// file; with statistics, none does. Every answer is the oracle's.
+async fn a_range_no_file_proves_is_proven_once_per_file(
+    fixture: TestFixture,
+    listed_statistics: bool,
+) -> TestResult {
     let mut table = Fixture::new(&fixture).await?;
+    table
+        .ctx
+        .sql(&format!(
+            "SET datafusion.execution.collect_statistics = {listed_statistics}"
+        ))
+        .await?
+        .collect()
+        .await?;
     for k in 0..3 {
         table.insert(file_rows(k)?).await?;
     }
@@ -885,7 +913,8 @@ async fn a_range_no_file_proves_is_proven_once_per_file(fixture: TestFixture) ->
         }
     }
 
-    // (statement, files inserted before it, what the run did)
+    // (statement, files inserted before it, what the run did when each proof
+    // opens its file)
     let steps: [(&String, i64, RunCounts); 9] = [
         // The shape's first run executes the aggregate directly.
         (&unproven, 0, (0, 0, 0, 0, 0)),
@@ -893,7 +922,7 @@ async fn a_range_no_file_proves_is_proven_once_per_file(fixture: TestFixture) ->
         (&unproven, 0, (1, 3, 3, 0, 0)),
         // Every file is known unproven: the aggregate runs directly.
         (&unproven, 0, (0, 0, 0, 0, 0)),
-        // Only the new file is opened.
+        // Only the new file is proven.
         (&unproven, 1, (1, 1, 4, 0, 0)),
         (&unproven, 0, (0, 0, 0, 0, 0)),
         // The same shape under another range consults the cache and fills it.
@@ -922,8 +951,11 @@ async fn a_range_no_file_proves_is_proven_once_per_file(fixture: TestFixture) ->
             after.fills - before.fills,
             after.hits - before.hits,
         );
+        let (runs, opened, unproven_files, fills, hits) = expected;
+        let opened = if listed_statistics { 0 } else { opened };
         assert_eq!(
-            observed, expected,
+            observed,
+            (runs, opened, unproven_files, fills, hits),
             "step {step}: (consulted, proofs, unproven files, fills, hits) of {sql}"
         );
     }
@@ -932,9 +964,191 @@ async fn a_range_no_file_proves_is_proven_once_per_file(fixture: TestFixture) ->
 
 #[test]
 fn a_range_no_file_proves_is_proven_once_per_file_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, |fixture| {
+        a_range_no_file_proves_is_proven_once_per_file(fixture, true)
+    })
+}
+
+#[test]
+fn a_range_no_listed_file_proves_is_proven_once_per_footer_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, |fixture| {
+        a_range_no_file_proves_is_proven_once_per_file(fixture, false)
+    })
+}
+
+/// Rows `ids` of a table whose `n` is an `Int32`, or, once `widened`, an
+/// `Int64` beside an added `Float64` column `ratio`, `ratio(id)` in each row.
+fn measured_rows(
+    ids: std::ops::Range<i32>,
+    widened: bool,
+    ratio: impl Fn(i32) -> Option<f64>,
+) -> TestResult<RecordBatch> {
+    let service: StringArray = ids.clone().map(|id| Some(format!("s{}", id % 5))).collect();
+    let columns: Vec<ArrayRef> = if widened {
+        vec![
+            Arc::new(service),
+            Arc::new(Int64Array::from_iter_values(ids.clone().map(i64::from))),
+            Arc::new(ids.map(ratio).collect::<Float64Array>()),
+        ]
+    } else {
+        vec![
+            Arc::new(service),
+            Arc::new(Int32Array::from_iter_values(ids)),
+        ]
+    };
+    Ok(RecordBatch::try_new(measured_schema(widened), columns)?)
+}
+
+fn measured_schema(widened: bool) -> SchemaRef {
+    let mut fields = vec![Field::new("service", DataType::Utf8, true)];
+    if widened {
+        fields.push(Field::new("n", DataType::Int64, true));
+        fields.push(Field::new("ratio", DataType::Float64, true));
+    } else {
+        fields.push(Field::new("n", DataType::Int32, true));
+    }
+    Arc::new(Schema::new(fields))
+}
+
+/// Files listed with statistics that say nothing of the filter's column — it
+/// was added after they were written, or holds a NaN, which leaves its bounds
+/// out — are opened and stay unproven, while a file whose type was widened, one
+/// with a NULL and one the statistics prove are decided without being opened.
+/// Every answer is the oracle's.
+async fn ranges_over_evolved_columns_match_the_oracle(fixture: TestFixture) -> TestResult {
+    let table = Arc::new(
+        fixture
+            .data_store
+            .create(
+                Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+                shared_runtime_env(),
+                CreateTableOptions {
+                    table_name: "measured".to_string(),
+                    schema: measured_schema(false),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: fixture.data_store.base_path("measured"),
+                    partition_column: None,
+                    vortex_config: VortexConfig {
+                        inline_max_rows: 0,
+                        compaction_background_interval_ms: 0,
+                        compaction_trigger_files: 1000,
+                        dynamic_tuning: false,
+                        ..VortexConfig::default()
+                    },
+                },
+            )
+            .await?,
+    );
+    common::insert_batch(table.as_ref(), measured_rows(0..600, false, |_| None)?).await?;
+    let evolution = arrow_tools::schema_evolution::EvolutionContext {
+        constraint_columns: &[],
+    };
+    let arrow_tools::schema_evolution::SchemaEvolution::Widening(plan) =
+        arrow_tools::schema_evolution::classify(
+            &measured_schema(false),
+            &measured_schema(true),
+            &evolution,
+        )
+    else {
+        return Err("widening `n` and adding a nullable column must classify as a widening".into());
+    };
+    table.evolve_schema_live(&plan).await?;
+    let ratio = |id: i32| Some(f64::from(id) / 1000.0);
+    let evolved = [
+        measured_rows(600..1200, true, ratio)?,
+        measured_rows(1200..1800, true, |id| {
+            if id == 1500 {
+                Some(f64::NAN)
+            } else {
+                ratio(id)
+            }
+        })?,
+        measured_rows(1800..2400, true, |id| {
+            (id != 2000).then(|| ratio(id)).flatten()
+        })?,
+    ];
+    for batch in &evolved {
+        common::insert_batch(table.as_ref(), batch.clone()).await?;
+    }
+    let ctx = session(true)?;
+    ctx.register_table("measured", Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    let oracle = session(false)?;
+    let mut oracle_rows = vec![measured_rows(0..600, true, |_| None)?];
+    oracle_rows.extend(evolved);
+    oracle.register_table(
+        "measured",
+        Arc::new(MemTable::try_new(measured_schema(true), vec![oracle_rows])?),
+    )?;
+
+    // A scan learns which columns each file stores as dictionaries, which the
+    // shape of every later plan includes.
+    let services = "SELECT count(DISTINCT service) AS n FROM measured";
+    assert_eq!(
+        rendered(&ctx, services).await?,
+        rendered(&oracle, services).await?
+    );
+
+    // (range, what its second run did): four files, of which the first was
+    // written before the widening, the third holds a NaN and the fourth a NULL.
+    let cases: [(&str, RunCounts); 4] = [
+        // Every file proves it, the first by its widened bounds.
+        ("n >= 0", (1, 0, 0, 4, 0)),
+        // The first file straddles it, the others prove it.
+        ("n > 300", (1, 0, 1, 0, 3)),
+        // The first file has no `ratio` and the third no bounds for it, so both
+        // are opened; neither they nor the fourth, with a NULL, prove it.
+        ("ratio >= 0", (1, 2, 3, 0, 1)),
+        ("ratio < 100", (1, 2, 3, 0, 1)),
+    ];
+    for (range, expected) in cases {
+        let sql = format!(
+            "SELECT service, count(*) AS n FROM measured WHERE {range} \
+             GROUP BY service ORDER BY service"
+        );
+        let answer = rendered(&oracle, &sql).await?;
+        assert!(!answer.is_empty(), "{range}: the oracle has rows");
+        let plan = rendered(&ctx, &format!("EXPLAIN {sql}")).await?;
+        assert!(
+            format!("{plan:?}").contains("CayenneFileAggregateExec"),
+            "{range}: the partial aggregate is not served by the per-file aggregate cache: {plan:#?}"
+        );
+        // `n` and `ratio` ranges alike share one shape, which consults the
+        // cache from its second run.
+        if table.file_aggregate_cache_counters().runs == 0 {
+            assert_eq!(rendered(&ctx, &sql).await?, answer, "{range}, first run");
+        }
+        let before = table.file_aggregate_cache_counters();
+        assert_eq!(rendered(&ctx, &sql).await?, answer, "{range}");
+        let after = table.file_aggregate_cache_counters();
+        assert_eq!(
+            (
+                after.runs - before.runs,
+                after.proofs - before.proofs,
+                after.unproven_files - before.unproven_files,
+                after.fills - before.fills,
+                after.hits - before.hits,
+            ),
+            expected,
+            "(consulted, proofs, unproven files, fills, hits) of {range}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ranges_over_evolved_columns_match_the_oracle_sqlite() -> Result<(), String> {
     common::run_with_backend_blocking(
         BackendType::Sqlite,
-        a_range_no_file_proves_is_proven_once_per_file,
+        ranges_over_evolved_columns_match_the_oracle,
+    )
+}
+
+#[test]
+fn ranges_over_evolved_columns_match_the_oracle_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::ObjectNative,
+        ranges_over_evolved_columns_match_the_oracle,
     )
 }
 
