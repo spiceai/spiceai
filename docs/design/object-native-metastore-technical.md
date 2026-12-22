@@ -1332,7 +1332,12 @@ write, the object-native placement did not show the file. The same test counted
   held back in the statement's held change (`with_one_change_commits` in
   `crates/cayenne/src/catalog.rs`) and handed to the log as one record,
   conditional on the table not having changed since the UPDATE read it. A
-  change in between refuses the UPDATE. Readers see the table before or after
+  change in between refuses the attempt, which committed nothing, and the
+  UPDATE re-runs on the new head, up to three attempts, as decision C7's
+  re-run does (any change to the table is a conflict until read validation
+  lands). Then it reports the write conflict. A refused attempt that kept an
+  in-memory hold stops the statement instead, since its outcome is unknown
+  until the table reloads. Readers see the table before or after
   the UPDATE, never between. Rows a change stream holds only in memory are made
   durable in their own record before the held change opens, so the UPDATE never
   carries them and no source position is acknowledged for rows only the
@@ -2271,7 +2276,10 @@ equals running the accepted writes one at a time in commit order.**
   rows).
 - **Retry and re-plan.** No conflict: keep snapshot, actions and footprint and
   retry under the `seq` rule. A conflict: discard the actions and re-run the
-  statement on the new head, up to a bounded number of attempts.
+  statement on the new head, up to a bounded number of attempts. Implemented
+  so far for an UPDATE of a dataset without an upsert key, which treats any
+  change to its table as a conflict (`apply_update` in
+  `crates/cayenne/src/provider/update_exec.rs`; see *An UPDATE commits once*).
 - **A transaction validates as one unit.** `BEGIN` fixes one snapshot, each
   statement reads it plus the transaction's earlier writes, and `COMMIT`
   publishes one record whose footprint is the union over every statement,

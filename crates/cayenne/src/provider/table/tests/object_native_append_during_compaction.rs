@@ -2913,3 +2913,158 @@ async fn an_update_outside_a_held_change_has_no_written_check() {
         "the unmatched rows"
     );
 }
+
+/// Work for an attempt of a held UPDATE of `placed` ([`BEFORE_HELD_COMMIT`]):
+/// a subset rewrite of the first two files of the current snapshot, run as
+/// its own task, as the background compaction of a key-delete table runs
+/// beside a writer. It commits, so the attempt's held change is refused.
+fn rewrite_two_files_beside(placed: &Placed) -> futures::future::BoxFuture<'static, ()> {
+    let table = placed.provider.clone_for_write();
+    Box::pin(async move {
+        let rewrite = tokio::spawn(async move {
+            let source = table.get_current_snapshot_id();
+            let generation = table.current_dir_generation.load(Ordering::Relaxed);
+            let files = table
+                .list_snapshot_files_with_sizes(&source)
+                .await
+                .expect("list the current files");
+            let candidate = CompactionCandidate {
+                tier: crate::provider::compaction::Tier::Small,
+                paths: files
+                    .iter()
+                    .take(2)
+                    .map(|(path, _)| path.as_str())
+                    .collect(),
+                total_bytes: files.iter().take(2).map(|(_, size)| *size).sum(),
+            };
+            table
+                .rewrite_current_snapshot_small_file_subset(&candidate, &files, &source, generation)
+                .await
+        });
+        let committed = tokio::time::timeout(Duration::from_secs(60), rewrite)
+            .await
+            .expect("the rewrite does not wait for the UPDATE")
+            .expect("the rewrite task")
+            .expect("the rewrite");
+        assert!(committed, "the rewrite beside the UPDATE commits");
+    })
+}
+
+/// Work for an attempt of a held UPDATE that only records that the attempt ran.
+fn note_attempt(ran: &Arc<AtomicBool>) -> futures::future::BoxFuture<'static, ()> {
+    let ran = Arc::clone(ran);
+    Box::pin(async move { ran.store(true, Ordering::SeqCst) })
+}
+
+/// The counts an UPDATE returned.
+fn reported_counts(batches: &[RecordBatch]) -> Vec<u64> {
+    batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt64Array>()
+                .expect("a UInt64 count")
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
+/// A held UPDATE whose first attempt is refused because a compaction committed
+/// while its legs ran runs again on the table the compaction left, and
+/// applies once: ids 0 through 9 take the new value, every other row is as
+/// seeded, now and after the table is reopened from the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_update_refused_once_applies_on_its_second_attempt() {
+    use crate::provider::update_exec::BEFORE_HELD_COMMIT;
+    let placed = Placed::seeded("held_update_retried").await;
+    let second_attempt = Arc::new(AtomicBool::new(false));
+    BEFORE_HELD_COMMIT.lock().insert(
+        placed.name.to_string(),
+        vec![
+            rewrite_two_files_beside(&placed),
+            note_attempt(&second_attempt),
+        ],
+    );
+    let update = update_first_ten(&placed).await;
+    let left = BEFORE_HELD_COMMIT.lock().remove(placed.name);
+    let counts = update.expect("the UPDATE applies on its second attempt");
+    assert!(
+        second_attempt.load(Ordering::SeqCst) && left.is_some_and(|left| left.is_empty()),
+        "the first attempt was refused and a second one ran"
+    );
+    assert_eq!(reported_counts(&counts), vec![10], "the rows it matched");
+    let mut expected: Vec<(i64, i64)> = (0..10).map(|id| (id, -1)).collect();
+    expected.extend(rows_in(10..SEEDED_WRITES * ROWS_PER_WRITE));
+    expected.sort_unstable();
+    assert_eq!(
+        sorted_rows(&placed.provider).await,
+        expected,
+        "the UPDATE applied once"
+    );
+    assert_eq!(
+        sorted_rows(&placed.reopen().await).await,
+        expected,
+        "and so it is in the store"
+    );
+}
+
+/// A held UPDATE refused on each of its three attempts reports the write
+/// conflict and changes nothing: no fourth attempt runs, and the table keeps
+/// every row as it was, serving without a reload and after a reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_update_refused_three_times_reports_a_write_conflict() {
+    use crate::provider::update_exec::BEFORE_HELD_COMMIT;
+    let placed = Placed::seeded("held_update_exhausted").await;
+    // Three rewrites of two files each need five files.
+    for k in SEEDED_WRITES..SEEDED_WRITES + 2 {
+        insert_batch(&placed.provider, rows(k * ROWS_PER_WRITE, ROWS_PER_WRITE)).await;
+    }
+    let seeded = rows_in(0..(SEEDED_WRITES + 2) * ROWS_PER_WRITE);
+    assert_eq!(
+        sorted_rows(&placed.provider).await,
+        seeded,
+        "precondition: the seed"
+    );
+    let fourth_attempt = Arc::new(AtomicBool::new(false));
+    BEFORE_HELD_COMMIT.lock().insert(
+        placed.name.to_string(),
+        vec![
+            rewrite_two_files_beside(&placed),
+            rewrite_two_files_beside(&placed),
+            rewrite_two_files_beside(&placed),
+            note_attempt(&fourth_attempt),
+        ],
+    );
+    let update = update_first_ten(&placed).await;
+    let left = BEFORE_HELD_COMMIT.lock().remove(placed.name);
+    let error = update
+        .expect_err("the UPDATE refused three times fails")
+        .to_string();
+    assert!(
+        error.contains(
+            "Transaction write conflict on table 'held_update_exhausted': the table changed since the transaction started; retry"
+        ),
+        "the write conflict: {error}"
+    );
+    assert!(
+        !fourth_attempt.load(Ordering::SeqCst) && left.is_some_and(|left| left.len() == 1),
+        "three attempts ran, and no fourth"
+    );
+    placed
+        .provider
+        .ensure_publication_outcome_known()
+        .expect("the refused attempts committed nothing, so the table serves without a reload");
+    assert_eq!(
+        sorted_rows(&placed.provider).await,
+        seeded,
+        "the UPDATE changed no row"
+    );
+    assert_eq!(
+        sorted_rows(&placed.reopen().await).await,
+        seeded,
+        "nothing of it is in the store"
+    );
+}

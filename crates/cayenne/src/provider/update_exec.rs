@@ -259,30 +259,85 @@ async fn apply_update(
     // leg, which must commit as one change and become visible together. A
     // catalog that commits every change as it is made (`None`) holds nothing
     // back, so there the legs commit one after the other.
-    let catalog = Arc::clone(table.catalog());
-    let base = if upsert_only {
-        None
-    } else {
-        // Rows a change stream holds in memory are made durable in a record of
-        // their own first, which a checkpoint inside the held change cannot do.
-        // Rows that arrive after this check make the held change refuse.
-        if table.mem_tier_holds_rows() {
-            table.checkpoint_mem_tier_for_delete().await?;
+    if !upsert_only {
+        // Every attempt rematerializes from the table's state when it starts.
+        // A refused attempt committed nothing, so running the statement again
+        // applies it once.
+        for attempt in 1..=HELD_UPDATE_ATTEMPTS {
+            match apply_held_update(
+                &logical_plan,
+                &table,
+                &session_state,
+                filters.clone(),
+                validator.as_deref(),
+                Arc::clone(&context),
+            )
+            .await?
+            {
+                HeldAttempt::Committed(matched) => return affected_rows(matched),
+                HeldAttempt::NotHeld => break,
+                HeldAttempt::Refused => {
+                    // An attempt that kept an in-memory hold leaves the
+                    // table's view unknown until it reloads: the statement
+                    // stops there.
+                    if attempt == HELD_UPDATE_ATTEMPTS
+                        || table.ensure_publication_outcome_known().is_err()
+                    {
+                        return Err(DataFusionError::from(super::Error::WriteConflict {
+                            table: table.table_name().to_string(),
+                        }));
+                    }
+                }
+            }
         }
-        catalog.table_change_revision(table.table_id()).await
-    };
-    let Some(base) = base else {
-        let matched = apply_legs(
-            &logical_plan,
-            &table,
-            &session_state,
-            filters,
-            validator.as_deref(),
-            upsert_only,
-            context,
-        )
-        .await?;
-        return affected_rows(matched);
+    }
+    let matched = apply_legs(
+        &logical_plan,
+        &table,
+        &session_state,
+        filters,
+        validator.as_deref(),
+        upsert_only,
+        context,
+    )
+    .await?;
+    affected_rows(matched)
+}
+
+/// What one attempt of a held UPDATE did.
+enum HeldAttempt {
+    /// The table's catalog commits every change as it is made, so nothing ran.
+    NotHeld,
+    /// Something else changed the table while the legs ran; nothing committed.
+    Refused,
+    /// The change committed and its rows are visible; the rows matched.
+    Committed(u64),
+}
+
+/// How many times a held UPDATE runs before it reports a write conflict:
+/// maintenance that does not wait for the write lock (a compaction of a
+/// key-delete table, a change stream's in-memory checkpoint) can commit while
+/// an attempt runs.
+const HELD_UPDATE_ATTEMPTS: usize = 3;
+
+/// Run the UPDATE's legs as one held change and commit it.
+async fn apply_held_update(
+    logical_plan: &LogicalPlan,
+    table: &CayenneTableProvider,
+    session_state: &SessionState,
+    filters: Vec<Expr>,
+    validator: Option<&dyn UpdateValidator>,
+    context: Arc<TaskContext>,
+) -> Result<HeldAttempt, DataFusionError> {
+    let catalog = Arc::clone(table.catalog());
+    // Rows a change stream holds in memory are made durable in a record of
+    // their own first, which a checkpoint inside the held change cannot do.
+    // Rows that arrive after this check make the held change refuse.
+    if table.mem_tier_holds_rows() {
+        table.checkpoint_mem_tier_for_delete().await?;
+    }
+    let Some(base) = catalog.table_change_revision(table.table_id()).await else {
+        return Ok(HeldAttempt::NotHeld);
     };
 
     // This statement's turn to publish, taken before its legs take theirs:
@@ -294,16 +349,18 @@ async fn apply_update(
     // dropped before then leaves nothing in the log. The legs leave what
     // makes their rows visible for after that commit.
     let (matched, after_commit, held) = crate::catalog::with_one_change_commits(apply_legs(
-        &logical_plan,
-        &table,
-        &session_state,
+        logical_plan,
+        table,
+        session_state,
         filters,
-        validator.as_deref(),
+        validator,
         false,
         context,
     ))
     .await;
     let matched = matched?;
+    #[cfg(test)]
+    run_test_before_held_commit(table).await;
     turn.wait().await;
     // A scan waits from here until the change has committed and both legs are
     // visible, so it sees the table before the UPDATE or after it.
@@ -315,15 +372,19 @@ async fn apply_update(
     if !committed {
         // Something else changed the table while the legs ran (maintenance
         // that does not wait for the write lock). The held change was built
-        // on the state before it, so it is dropped, unapplied.
-        return Err(DataFusionError::from(super::Error::WriteConflict {
-            table: table.table_name().to_string(),
-        }));
+        // on the state before it, so it is dropped, unapplied, before the
+        // statement's turn ends.
+        drop(fences);
+        drop(held);
+        drop(after_commit);
+        drop(turn);
+        return Ok(HeldAttempt::Refused);
     }
     drop(turn);
     // The change has committed, so its publishes run to the end in their own
     // task even if this UPDATE is cancelled: dropped, they would leave the
     // committed rows hidden from readers.
+    let table = table.clone_for_write();
     let publishing = tokio::spawn(async move {
         table
             .run_under_publish_fences(&fences, after_commit.run())
@@ -333,7 +394,7 @@ async fn apply_update(
     publishing
         .await
         .map_err(|source| DataFusionError::External(Box::new(source)))?;
-    affected_rows(matched)
+    Ok(HeldAttempt::Committed(matched))
 }
 
 /// The UPDATE's result: the number of rows its predicate matched.
@@ -438,6 +499,29 @@ pub(crate) enum ReplacementFault {
     OwnWriter,
     /// Leave the last replacement row out.
     DropLast,
+}
+
+/// Work a test runs in an attempt of a held UPDATE of the named table after
+/// its legs ran and before it commits, one item per attempt, oldest first.
+#[cfg(test)]
+pub(crate) static BEFORE_HELD_COMMIT: std::sync::LazyLock<
+    parking_lot::Mutex<
+        std::collections::HashMap<String, Vec<futures::future::BoxFuture<'static, ()>>>,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+async fn run_test_before_held_commit(table: &CayenneTableProvider) {
+    let work = {
+        let mut pending = BEFORE_HELD_COMMIT.lock();
+        pending
+            .get_mut(table.table_name())
+            .filter(|work| !work.is_empty())
+            .map(|work| work.remove(0))
+    };
+    if let Some(work) = work {
+        work.await;
+    }
 }
 
 #[cfg(test)]
