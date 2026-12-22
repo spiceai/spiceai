@@ -7104,6 +7104,7 @@ async fn readers_never_see_part_of_a_keyless_update_even_when_updates_are_cancel
             .collect();
         let (mut succeeded, mut cancelled, mut refused_updates, mut reloads) = (0_i64, 0_u64, 0_u64, 0_u64);
         let mut failed = Vec::new();
+        let mut reload_times = Vec::new();
         for _ in 0..iterations {
             let update = tokio::spawn({
                 let ctx = serving(&current);
@@ -7139,8 +7140,13 @@ async fn readers_never_see_part_of_a_keyless_update_even_when_updates_are_cancel
                 .await
                 .is_err_and(|error| error.contains(REFUSED))
             {
+                let refused_at = Instant::now();
                 let (_table, reloaded) =
                     open_on(&catalog, &setup.store, &setup.data_url, "ledger").await;
+                try_count_and_sum(&reloaded, "ledger")
+                    .await
+                    .expect("the reloaded dataset serves reads");
+                reload_times.push(refused_at.elapsed());
                 *current.lock().expect("serving context") = reloaded;
                 reloads += 1;
             }
@@ -7155,6 +7161,11 @@ async fn readers_never_see_part_of_a_keyless_update_even_when_updates_are_cancel
             polls += reader_polls;
             refused_reads += reader_refused;
             bad.extend(reader_bad);
+        }
+        reload_times.sort_unstable();
+        if let Some(max) = reload_times.last() {
+            let p99 = reload_times[(reload_times.len() * 99).div_ceil(100) - 1];
+            eprintln!("{label}: {} reloads, refusal to serving again: p99 {p99:?}, max {max:?}", reload_times.len());
         }
         let ctx = serving(&current);
         let last_read = try_count_and_sum(&ctx, "ledger").await;
