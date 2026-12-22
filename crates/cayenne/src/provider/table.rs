@@ -13816,7 +13816,7 @@ impl CayenneTableProvider {
 
     /// Whether the write `write_key` wrote its files at their final keys, so
     /// committing it names them rather than moving them.
-    pub(crate) fn writes_at_final_keys(&self, write_key: &str) -> bool {
+    pub(crate) fn write_is_at_final_keys(&self, write_key: &str) -> bool {
         self.uncommitted_files
             .final_key_directory(write_key)
             .is_some()

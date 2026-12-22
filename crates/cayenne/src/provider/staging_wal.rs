@@ -373,7 +373,7 @@ impl CayenneStagedAppend {
         // Whether the move renames files rather than naming files already at
         // their final keys.
         let renames_files = !self.table.data_in_object_native_location()
-            && !self.table.writes_at_final_keys(&self.staging_snapshot_id);
+            && !self.table.write_is_at_final_keys(&self.staging_snapshot_id);
         let move_start = Instant::now();
         self.move_staged_files_with_lookup_runs(&lookup_runs)
             .await?;
