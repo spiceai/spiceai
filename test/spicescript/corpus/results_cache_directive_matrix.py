@@ -14,7 +14,7 @@ window S, an entry of age a is served
 
 With no stale-while-revalidate window the stale part is empty.
 """
-import itertools, pathlib, textwrap
+import pathlib
 
 T, S = 4, 6
 AGES = [0.5, 2, 3.5, 5.5, 8.5, 11.5]
@@ -113,21 +113,11 @@ final = []
 for line in body.splitlines(keepends=True):
     if line.startswith('SWR:'):
         _, kk, d = line.strip().split(':', 2)
-        age = None
         final.append(('SWR', int(kk), d))
     else:
         final.append(line)
-# Render the probe steps for both window settings: a step is emitted once per
-# variant family with `only:`.
-text = []
-age_index = -1
-for item in final:
-    if isinstance(item, tuple):
-        _, kk, d = item
-        # find this entry's age: ages are consumed in blocks of len(DIRECTIVES)
-        pass
-    text.append(item)
-# second pass: assign ages by order
+# Render each probe once per window setting, scoped with `only:`. Probes come
+# in blocks of len(DIRECTIVES), one block per entry age, in AGES order.
 out = []
 count = 0
 for item in final:
