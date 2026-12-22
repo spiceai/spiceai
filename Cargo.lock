@@ -19054,6 +19054,7 @@ dependencies = [
  "data_components",
  "datafusion",
  "datafusion-datasource",
+ "datafusion-dml",
  "datafusion-expr",
  "datafusion-federation",
  "datafusion-functions-json",
