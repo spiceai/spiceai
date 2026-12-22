@@ -1161,3 +1161,51 @@ async fn required_terms_limit_the_other_listings_across_blocks() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_file_left_out_of_the_snapshot_reads_no_postings() {
+    // A caller leaves out a file whose statistics fail the query's filters. The run still
+    // indexes it, but none of its listings may be read.
+    let root = tempfile::tempdir().expect("create file store directory");
+    let local = LocalFileSystem::new_with_prefix(root.path()).expect("open file store");
+    let bytes = build_run(&[("a", &["red apple", "blue"]), ("b", &["red car", "red"])]);
+    let header = Header::decode(&bytes, bytes.len() as u64).expect("decode fixture header");
+    let red_in_b = header
+        .terms
+        .iter()
+        .find(|entry| entry.term == "red")
+        .expect("red postings")
+        .listings
+        .iter()
+        .find(|list| list.file_id == 1)
+        .expect("red in b")
+        .rows_bytes
+        .clone();
+    let run = upload(&local, "run", bytes).await;
+    let store = read_store::ReadStore::new(local, BTreeMap::from([(Path::from("run"), red_in_b)]));
+    let runs = [run];
+    let visible = |row_count| FileVisibility {
+        row_count,
+        deleted_rows: &[],
+    };
+    let both = BTreeMap::from([("a".to_owned(), visible(2)), ("b".to_owned(), visible(2))]);
+    let only_a = BTreeMap::from([("a".to_owned(), visible(2))]);
+    for (files, expected, reads_b) in [(&both, vec![0, 0, 1], true), (&only_a, vec![0], false)] {
+        let snapshot = Snapshot {
+            files,
+            total_field_bytes: 1,
+        };
+        assert_eq!(
+            match_rows(
+                &store,
+                &runs,
+                &snapshot,
+                "red",
+                &TextSearchConfig::default()
+            )
+            .await,
+            expected
+        );
+        assert_eq!(store.take_length_bytes() > 0, reads_b);
+    }
+}

@@ -111,6 +111,9 @@ pub struct NativeTextSearchConfig {
     pub hydrate_concurrency: NonZeroUsize,
     /// Rows per output batch when no data file is read.
     pub output_batch_rows: NonZeroUsize,
+    /// Data files whose column statistics a `text_match` loads at the same time, to skip
+    /// files whose statistics fail the query's filters.
+    pub file_statistics_concurrency: NonZeroUsize,
     /// When and how a run uploads in parts.
     pub multipart: MultipartUpload,
     /// Data-file rows per run that a publication stages. Bounds the memory one run takes to
@@ -127,6 +130,7 @@ impl Default for NativeTextSearchConfig {
             text_search: TextSearchConfig::default(),
             hydrate_concurrency: nonzero(8),
             output_batch_rows: nonzero(8192),
+            file_statistics_concurrency: nonzero(16),
             multipart: MultipartUpload::default(),
             run_target_rows: nonzero(1_000_000),
             run_max_parallel: nonzero(8),

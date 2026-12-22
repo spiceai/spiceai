@@ -28,12 +28,14 @@ use cayenne_text_search::query::{
     FileVisibility, RunHeaderCache, RunObject, SearchRequest, Snapshot, matches, search,
 };
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::Statistics;
 use datafusion::datasource::TableType;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::Expr;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use vortex::array::VortexSessionExecute;
@@ -180,6 +182,8 @@ struct LiveFile {
     row_count: u64,
     /// Its deleted physical row numbers, ascending.
     deleted: Vec<u64>,
+    /// Its column statistics before any delete, when they could be loaded.
+    statistics: Option<Arc<Statistics>>,
 }
 
 impl NativeTextQuery {
@@ -192,6 +196,7 @@ impl NativeTextQuery {
     /// Also returns the table's index runs, read with the manifests.
     async fn live_files(
         &self,
+        state: &dyn Session,
         view: &super::ScanView,
         catalog: &crate::metastore::object_native::ObjectNativeCatalog,
         store: &Arc<dyn ObjectStore>,
@@ -215,15 +220,20 @@ impl NativeTextQuery {
         } else {
             (InsertRecordHandling::Ignore, None)
         };
-        let mut captured: Vec<(&super::CapturedSnapshotFiles, KeyRule)> =
+        let mut captured: Vec<(&super::CapturedSnapshotFiles, KeyRule, &str)> =
             Vec::with_capacity(raw.protected_map.len() + 1);
-        captured.push((&raw.warm_files, current_rule));
+        captured.push((&raw.warm_files, current_rule, &raw.current_snapshot_id));
         for (snapshot_id, sequence) in raw.protected_map.iter() {
             let files = raw.protected_files.get(snapshot_id).ok_or_else(|| {
                 invalid("Native text search found a protected snapshot without its files")
             })?;
-            captured.push((files, (InsertRecordHandling::Ignore, Some(*sequence))));
+            captured.push((
+                files,
+                (InsertRecordHandling::Ignore, Some(*sequence)),
+                snapshot_id,
+            ));
         }
+        let statistics = self.file_statistics(state, store, &captured).await;
 
         let mut snapshot_ids = Vec::with_capacity(raw.protected_map.len() + 1);
         snapshot_ids.push(raw.current_snapshot_id.as_str());
@@ -239,7 +249,7 @@ impl NativeTextQuery {
             .collect();
 
         let mut live = BTreeMap::new();
-        for (files, rule) in captured {
+        for (files, rule, _) in captured {
             for file in files.files.iter() {
                 let location = file.object_meta.location.clone();
                 let name = relative_name(&root, &location)?;
@@ -256,10 +266,15 @@ impl NativeTextQuery {
                 );
                 deleted.sort_unstable();
                 deleted.dedup();
+                let file_statistics = file
+                    .statistics
+                    .clone()
+                    .or_else(|| statistics.get(&location).cloned());
                 let file = LiveFile {
                     location,
                     row_count,
                     deleted,
+                    statistics: file_statistics,
                 };
                 if live.insert(name, file).is_some() {
                     return Err(invalid(
@@ -269,6 +284,107 @@ impl NativeTextQuery {
             }
         }
         Ok((live, manifest.runs))
+    }
+
+    /// Column statistics for the captured files that carry none, as an ordinary scan gets
+    /// them: from the table's cache, its persisted rows, or the file footers. Only for files
+    /// captured with the table's current position deletes, the deletes the statistics are
+    /// collected under. The statistics are from before any delete, so their bounds can only
+    /// be wider than the live rows' and pruning stays safe. A file whose statistics fail to
+    /// load is left out, which keeps it in every pruning check.
+    async fn file_statistics(
+        &self,
+        state: &dyn Session,
+        store: &Arc<dyn ObjectStore>,
+        captured: &[(&super::CapturedSnapshotFiles, KeyRule, &str)],
+    ) -> HashMap<Path, Arc<Statistics>> {
+        let table = &self.table;
+        let current = table.pk_deletion_strategy.position_cache().load_full();
+        let schema = table.table_schema();
+        let pending: Vec<(&str, &datafusion::datasource::listing::PartitionedFile)> = captured
+            .iter()
+            .filter(|(files, _, _)| Arc::ptr_eq(&files.positions, &current))
+            .flat_map(|(files, _, snapshot_id)| {
+                files
+                    .files
+                    .iter()
+                    .filter(|file| file.statistics.is_none())
+                    .map(move |file| (*snapshot_id, file))
+            })
+            .collect();
+        // Futures boxed up front: a stream whose closure borrows `table` makes the scan's
+        // future fail `Send` inside `async_trait`.
+        let loads: Vec<futures::future::BoxFuture<'_, _>> = pending
+            .into_iter()
+            .map(|(snapshot_id, file)| {
+                let schema = &schema;
+                let current = &current;
+                async move {
+                    match table
+                        .collect_scan_file_statistics(
+                            state,
+                            snapshot_id,
+                            store,
+                            file,
+                            schema,
+                            current,
+                        )
+                        .await
+                    {
+                        Ok(statistics) => Some((file.object_meta.location.clone(), statistics)),
+                        Err(error) => {
+                            tracing::debug!(
+                                target: "cayenne::native_fts",
+                                %error,
+                                "No statistics for a native text search file"
+                            );
+                            None
+                        }
+                    }
+                }
+                .boxed()
+            })
+            .collect();
+        futures::stream::iter(loads)
+            .buffer_unordered(self.config.file_statistics_concurrency.get())
+            .filter_map(std::future::ready)
+            .collect()
+            .await
+    }
+
+    /// `live` without the files whose statistics prove that no row passes `filters`. Such a
+    /// file's rows cannot be in the result, since the filters also apply above this scan,
+    /// so neither its postings nor its rows are read. Keeps files without statistics.
+    fn prune_files(
+        &self,
+        state: &dyn Session,
+        mut live: BTreeMap<String, LiveFile>,
+        filters: &[Expr],
+    ) -> BTreeMap<String, LiveFile> {
+        let Some(predicate) = datafusion::logical_expr::utils::conjunction(
+            datafusion::logical_expr::expr_rewriter::unnormalize_cols(filters.iter().cloned()),
+        ) else {
+            return live;
+        };
+        let schema = self.table.table_schema();
+        let Ok(df_schema) = datafusion::common::DFSchema::try_from(schema.as_ref().clone()) else {
+            return live;
+        };
+        let Ok(predicate) = state.create_physical_expr(predicate, &df_schema) else {
+            return live;
+        };
+        let pruned = files_failing_statistics(&live, &schema, &predicate);
+        tracing::debug!(
+            target: "cayenne::native_fts",
+            files = live.len(),
+            with_statistics = live.values().filter(|file| file.statistics.is_some()).count(),
+            pruned = pruned.len(),
+            "Pruned native text search files by their statistics"
+        );
+        for name in pruned {
+            live.remove(&name);
+        }
+        live
     }
 
     async fn batches(
@@ -288,7 +404,12 @@ impl NativeTextQuery {
         // hits are read back.
         let (reuse, confirm_head) = table.prepare_scan(state, &[]).await?;
         let view = table.scan_view_confirming_head(reuse, confirm_head).await?;
-        let (live, runs) = self.live_files(&view, catalog, store).await?;
+        let (live, runs) = self.live_files(state, &view, catalog, store).await?;
+        let live = match self.query {
+            LocalTextQuery::Match => self.prune_files(state, live, filters),
+            // Every live file feeds the BM25 statistics.
+            LocalTextQuery::Search { .. } => live,
+        };
         let root = table
             .data_files_prefix(&view.raw.current_snapshot_id)
             .map_err(external)?
@@ -736,6 +857,27 @@ impl TableProvider for NativeTextQuery {
     }
 }
 
+/// The names of the files in `live` whose statistics prove that no row passes `predicate`.
+/// A file without statistics can match.
+fn files_failing_statistics(
+    live: &BTreeMap<String, LiveFile>,
+    schema: &SchemaRef,
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> Vec<String> {
+    let with_statistics: Vec<(&String, &Arc<Statistics>)> = live
+        .iter()
+        .filter_map(|(name, file)| file.statistics.as_ref().map(|stats| (name, stats)))
+        .collect();
+    let stats: Vec<&Arc<Statistics>> = with_statistics.iter().map(|(_, stats)| *stats).collect();
+    let may_match = crate::provider::file_pruning::statistics_may_match(&stats, schema, predicate);
+    with_statistics
+        .into_iter()
+        .zip(may_match)
+        .filter(|(_, may_match)| !may_match)
+        .map(|((name, _), _)| name.clone())
+        .collect()
+}
+
 /// Split a query's output batches over partitions. `text_match` rows are unordered, so they
 /// go round-robin over up to `target_partitions` partitions and the plan above the scan (for
 /// example a GROUP BY) runs in parallel. `text_search` keeps its score order in one partition.
@@ -902,7 +1044,7 @@ mod tests {
 
     use arrow::array::{ArrayRef, Int64Array, RecordBatch};
 
-    use super::{LocalTextQuery, partition};
+    use super::{LiveFile, LocalTextQuery, files_failing_statistics, partition};
 
     fn batches(count: i64) -> Vec<RecordBatch> {
         (0..count)
@@ -937,5 +1079,51 @@ mod tests {
             include_score: false,
         };
         assert_eq!(sizes(&partition(batches(5), search, 8)), [5]);
+    }
+
+    #[test]
+    fn statistics_skip_only_files_that_cannot_match() {
+        use std::collections::BTreeMap;
+
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::stats::Precision;
+        use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::PhysicalExpr;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+        use object_store::path::Path;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let ids = |min: i64, max: i64| {
+            let mut column = ColumnStatistics::new_unknown();
+            column.min_value = Precision::Exact(ScalarValue::Int64(Some(min)));
+            column.max_value = Precision::Exact(ScalarValue::Int64(Some(max)));
+            Some(Arc::new(Statistics {
+                num_rows: Precision::Exact(3),
+                total_byte_size: Precision::Absent,
+                column_statistics: vec![column],
+            }))
+        };
+        let file = |statistics| LiveFile {
+            location: Path::from("f"),
+            row_count: 3,
+            deleted: Vec::new(),
+            statistics,
+        };
+        let live = BTreeMap::from([
+            ("excluded".to_owned(), file(ids(1, 3))),
+            ("overlaps".to_owned(), file(ids(3, 6))),
+            ("unknown".to_owned(), file(None)),
+        ]);
+        // id > 3
+        let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("id", 0)),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(3)))),
+        ));
+        assert_eq!(
+            files_failing_statistics(&live, &schema, &predicate),
+            ["excluded"]
+        );
     }
 }
