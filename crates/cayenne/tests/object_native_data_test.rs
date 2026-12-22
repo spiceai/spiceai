@@ -6826,6 +6826,16 @@ async fn a_keyless_update_is_one_head_write_and_readers_never_see_it_in_part() {
         if data_records.len() != usize::from(after != before) {
             failures.push(format!("{label}: the UPDATE's rows and deletes span {} records: {data_records:?}", data_records.len()));
         }
+        // The one record removes the matched rows and adds their replacements.
+        let removes = |kind: &String| {
+            ["AddDeleteFiles", "AddInlineDeleteFiles", "RemoveInlinedData", "UpdateInlinedData"].contains(&kind.as_str())
+        };
+        let adds = |kind: &String| ["AddFiles", "AddInlinedData"].contains(&kind.as_str());
+        if let [record] = data_records.as_slice()
+            && !(record.iter().any(removes) && record.iter().any(adds))
+        {
+            failures.push(format!("{label}: the UPDATE's record does not both remove and add rows: {record:?}"));
+        }
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
@@ -6942,7 +6952,7 @@ async fn keyed_updates_match_duckdb() {
                         Field::new(id, DataType::Int64, false),
                         Field::new(v, DataType::Int64, true),
                     ]));
-                    let (_setup, _catalog, _table, ctx) = create_with_schema(
+                    let (setup, _catalog, _table, ctx) = create_with_schema(
                         "t",
                         schema,
                         &[id],
@@ -6953,6 +6963,7 @@ async fn keyed_updates_match_duckdb() {
                     )
                     .await;
                     run(&ctx, &format!("INSERT INTO t VALUES {values}")).await;
+                    let records_before = log_action_kinds(&setup.store, "t").await.len();
                     let result = match ctx.sql(&update).await {
                         Ok(frame) => frame.collect().await,
                         Err(error) => Err(error),
@@ -6969,6 +6980,19 @@ async fn keyed_updates_match_duckdb() {
                             "{label}: the table does not serve reads after the UPDATE ({result:?}): {error} (seed {seed})"
                         ),
                     };
+                    // Every row change of the UPDATE is in one record of the
+                    // log, and nothing it writes commits outside it.
+                    let data_records: Vec<_> = log_action_kinds(&setup.store, "t").await[records_before..]
+                        .iter()
+                        .filter(|record| record.iter().any(|kind| kind != "SetTableStats" && kind != "AdvanceSeq"))
+                        .cloned()
+                        .collect();
+                    let changes = expected.is_some() && matched > 0;
+                    assert_eq!(
+                        data_records.len(),
+                        usize::from(changes),
+                        "{label}: the UPDATE's records: {data_records:?} (seed {seed})"
+                    );
                     match (&expected, result) {
                         (None, Err(error)) => {
                             eprintln!("{label}: refused: {error}");
