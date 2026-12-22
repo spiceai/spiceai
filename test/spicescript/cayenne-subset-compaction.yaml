@@ -177,12 +177,14 @@ steps:
     oracle-sql: SELECT id, v FROM churn_src
   # An overwrite: the full refresh replaces the table's rows with the source's,
   # then writes, deletes and passes run on the new snapshot.
-  - mark-metrics: churn_overwrite
   - source-exec:
       src: |
         DELETE FROM churn_src;
         INSERT INTO churn_src SELECT g, (g - 1) % 2000 + 1 FROM generate_series(100001, 106000) g;
   - refresh: churn_ev
+  # Marked after the overwrite, so the wait below needs a pass that commits
+  # on the new snapshot.
+  - mark-metrics: churn_overwrite
   - spice-exec: "INSERT INTO churn_ev SELECT CAST(106000 + (${i} - 1) * 2000 + value AS BIGINT) AS id, CAST(value AS BIGINT) AS v FROM generate_series(1, 2000)"
     times: 6
   - spice-exec: "DELETE FROM churn_ev WHERE id % 2000 = ${i} * 41"
@@ -202,7 +204,7 @@ steps:
   # Passes committed in place in the object-native location, those after the
   # overwrite too (none logged a new snapshot), and as a new snapshot in the
   # local one. The waits above see one pass commit before the overwrite and
-  # one after it, so at least two.
+  # one after it (the mark follows the refresh), so at least two.
   - assert-log:
       count: { 'small-file rewrite table="?churn_ev"? .*commit="?in_place': '>=2' }
       lacks: ['small-file rewrite table="?churn_ev"? .*commit="?new_snapshot']
