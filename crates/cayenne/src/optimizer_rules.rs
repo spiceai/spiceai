@@ -115,7 +115,7 @@ limitations under the License.
 
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, IntervalUnit, Schema, SchemaRef};
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{JoinType, NullEquality, extensions_options};
 use datafusion::config::{ConfigExtension, ConfigOptions};
 use datafusion::error::{DataFusionError, Result};
@@ -136,6 +136,9 @@ use datafusion::physical_plan::{
 };
 use datafusion_common::JoinSide;
 use datafusion_common::stats::Precision;
+use datafusion_datasource::file::FileSource;
+use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_datasource::source::DataSourceExec;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_plan::repartition::RepartitionExec;
@@ -146,6 +149,7 @@ use runtime_datafusion::join_accumulator::{
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use vortex_datafusion::VortexSource;
 
 use crate::maintained_aggregate::{
     MaintainedAggregateExec, MaintainedAggregateRegistry, PredicateConjuncts,
@@ -268,6 +272,108 @@ impl std::fmt::Debug for CayenneFileAggregateCacheRewriter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CayenneFileAggregateCacheRewriter").finish()
     }
+}
+
+/// Has a top-K (`ORDER BY ... LIMIT`) read a Cayenne scan's files best first: the
+/// newest first for `ORDER BY ts DESC`. The top-K's dynamic filter then skips the
+/// files whose statistics cannot beat the rows it already holds.
+///
+/// The scan is found by the filter it holds, which names the sort column as the
+/// scan's table does, so projections and unions may stand between the two. See
+/// [`VortexSource::with_file_read_order`].
+#[derive(Default)]
+pub struct CayenneTopKFileOrder;
+
+impl CayenneTopKFileOrder {
+    /// Create a new `CayenneTopKFileOrder` optimizer rule.
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl std::fmt::Debug for CayenneTopKFileOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CayenneTopKFileOrder").finish()
+    }
+}
+
+impl PhysicalOptimizerRule for CayenneTopKFileOrder {
+    fn name(&self) -> &'static str {
+        "CayenneTopKFileOrder"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+        plan.transform_up(|node| {
+            let Some(sort) = node.downcast_ref::<SortExec>() else {
+                return Ok(Transformed::no(node));
+            };
+            let Some(filter) = sort
+                .dynamic_expressions_produced()
+                .first()
+                .and_then(|filter| filter.expression_id())
+            else {
+                return Ok(Transformed::no(node));
+            };
+            let descending = sort.expr().first().options.descending;
+            let input = Arc::clone(sort.input()).transform_up(|scan| {
+                Ok(match with_files_best_first(&scan, filter, descending) {
+                    Some(ordered) => Transformed::yes(ordered),
+                    None => Transformed::no(scan),
+                })
+            })?;
+            if !input.transformed {
+                return Ok(Transformed::no(node));
+            }
+            node.replace_children(
+                vec![input.data],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .map(Transformed::yes)
+        })
+        .data()
+    }
+}
+
+/// `scan` reading its files best first for the top-K whose dynamic filter is
+/// `filter`, or `None` when it is not a Vortex scan holding that filter on a
+/// column of its table.
+fn with_files_best_first(
+    scan: &Arc<dyn ExecutionPlan>,
+    filter: u64,
+    descending: bool,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let exec = scan.downcast_ref::<DataSourceExec>()?;
+    let config = exec.data_source().downcast_ref::<FileScanConfig>()?;
+    let source = config.file_source().downcast_ref::<VortexSource>()?;
+    let mut column = None;
+    source
+        .apply_expressions(&mut |root| {
+            root.apply(|expr| {
+                if expr.expression_id() != Some(filter) {
+                    return Ok(TreeNodeRecursion::Continue);
+                }
+                // The filter's first child is the top-K's first sort column.
+                column = expr
+                    .children()
+                    .first()
+                    .and_then(|child| child.downcast_ref::<Column>())
+                    .map(Column::index);
+                Ok(TreeNodeRecursion::Stop)
+            })
+        })
+        .ok()?;
+    let mut config = config.clone();
+    config.file_source = Arc::new(source.clone().with_file_read_order(column?, descending));
+    Some(Arc::new(exec.clone().with_data_source(Arc::new(config))))
 }
 
 impl PhysicalOptimizerRule for CayenneFileAggregateCacheRewriter {

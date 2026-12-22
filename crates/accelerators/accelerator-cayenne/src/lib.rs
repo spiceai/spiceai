@@ -52,7 +52,7 @@ use planning::{
 use cayenne::optimizer_rules::{
     CayenneAntiJoinSortMergeRewriter, CayenneDynamicFilterSharing,
     CayenneFileAggregateCacheRewriter, CayenneJoinRewriter, CayenneMaintainedAggregateRewriter,
-    CayenneStatsAggregateRewriter,
+    CayenneStatsAggregateRewriter, CayenneTopKFileOrder,
 };
 use datafusion::common::TableReference;
 use runtime_datafusion::join_accumulator::clamp_maximum_shared_inlist_memory_bytes;
@@ -4950,8 +4950,9 @@ impl DataAccelerator for CayenneAccelerator {
         exact_join_filter_memory_limit: usize,
     ) -> SessionStateBuilder {
         if flags.dynamic_filter_sharing() {
-            state =
-                state.with_physical_optimizer_rule(Arc::new(CayenneDynamicFilterSharing::new()));
+            state = state
+                .with_physical_optimizer_rule(Arc::new(CayenneDynamicFilterSharing::new()))
+                .with_physical_optimizer_rule(Arc::new(CayenneTopKFileOrder::new()));
         }
         if flags.maintained_aggregate() {
             state = state

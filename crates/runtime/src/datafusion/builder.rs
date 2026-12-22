@@ -4239,6 +4239,7 @@ mod tests {
             physical_rule_names,
             vec![
                 "CayenneDynamicFilterSharing",
+                "CayenneTopKFileOrder",
                 "CayenneMaintainedAggregateRewriter",
                 "CayenneStatsAggregateRewriter",
                 "CayenneFileAggregateCacheRewriter",
@@ -4411,7 +4412,10 @@ mod tests {
 
         let (_, physical_rule_names) = built_datafusion_cayenne_rule_names(rules);
 
-        assert_eq!(physical_rule_names, vec!["CayenneDynamicFilterSharing"]);
+        assert_eq!(
+            physical_rule_names,
+            vec!["CayenneDynamicFilterSharing", "CayenneTopKFileOrder"]
+        );
     }
 
     #[test]
@@ -4462,7 +4466,7 @@ mod tests {
             (
                 dynamic_filter_sharing,
                 vec![],
-                vec!["CayenneDynamicFilterSharing"],
+                vec!["CayenneDynamicFilterSharing", "CayenneTopKFileOrder"],
             ),
             (
                 maintained_aggregate,
