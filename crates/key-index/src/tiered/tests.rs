@@ -1329,8 +1329,9 @@ fn rows_by_file(run: &IndexRun) -> Vec<u64> {
 }
 
 /// A run knows the rows of each of its files however it was made: built,
-/// read back, merged without a retired file, or rewritten without one. A
-/// merge or a rewrite weighs the run's retired files by them.
+/// read back (counted when first asked), merged without a retired file, or
+/// rewritten without one. A merge or a rewrite weighs the run's retired files
+/// by them.
 #[test]
 fn a_run_counts_the_rows_of_each_file() {
     // Files of 300, 7 and 40 rows; `b`'s keys are all `a`'s too, so their
@@ -1340,10 +1341,17 @@ fn a_run_counts_the_rows_of_each_file() {
         ("b", (0..7).collect()),
         ("c", (1_000..1_040).collect()),
     ]);
-    assert_eq!(&*built.file_rows, [300, 7, 40]);
+    assert_eq!(built.counted_file_rows(), Some(&[300, 7, 40][..]));
     assert_eq!(rows_by_file(&built), [300, 7, 40]);
     let read_back = IndexRun::from_bytes(&built.to_bytes()).expect("reads back");
-    assert_eq!(&*read_back.file_rows, [300, 7, 40]);
+    assert_eq!(
+        read_back.counted_file_rows(),
+        None,
+        "reading a run back does not count it"
+    );
+    assert_eq!(read_back.heap_bytes(), built.heap_bytes());
+    assert_eq!(read_back.file_rows(), [300, 7, 40]);
+    assert_eq!(read_back.counted_file_rows(), Some(&[300, 7, 40][..]));
     assert_eq!(read_back.heap_bytes(), built.heap_bytes());
 
     let index = TieredIndex::new(encoder());
@@ -1355,7 +1363,11 @@ fn a_run_counts_the_rows_of_each_file() {
         panic!("one run");
     };
     assert_eq!(merged.files().len(), 3);
-    assert_eq!(&*merged.file_rows, [7, 40, 20], "b, c and e keep every row");
+    assert_eq!(
+        merged.counted_file_rows(),
+        Some(&[7, 40, 20][..]),
+        "b, c and e keep every row"
+    );
     assert_eq!(rows_by_file(merged), [7, 40, 20]);
 
     // `c` and `e` retire: 60 of the run's 67 rows.
@@ -1368,8 +1380,149 @@ fn a_run_counts_the_rows_of_each_file() {
     let [rewritten] = &index.view().run_list()[..] else {
         panic!("one run");
     };
-    assert_eq!(&*rewritten.file_rows, [7]);
+    assert_eq!(rewritten.counted_file_rows(), Some(&[7][..]));
     assert_eq!(rows_by_file(rewritten), [7]);
+}
+
+/// The bytes of each of `index`'s runs, by the run's first file.
+fn run_bytes(index: &TieredIndex) -> BTreeMap<String, Vec<u8>> {
+    index
+        .view()
+        .run_list()
+        .iter()
+        .map(|run| (run.files()[0].to_string(), run.to_bytes()))
+        .collect()
+}
+
+/// The first file of each of `index`'s runs that has the rows of each of its
+/// files counted.
+fn counted(index: &TieredIndex) -> Vec<String> {
+    let mut counted: Vec<String> = index
+        .view()
+        .run_list()
+        .iter()
+        .filter(|run| run.counted_file_rows().is_some())
+        .map(|run| run.files()[0].to_string())
+        .collect();
+    counted.sort();
+    counted
+}
+
+/// Runs read back are not counted when they are read, published or looked
+/// at: only a merge or a rewrite step counts one, and only one that has lost
+/// a file. The steps then choose exactly as they do for the same runs built
+/// in place, whose rows were counted as they were written.
+#[test]
+fn runs_read_back_are_counted_by_a_step_and_merge_and_rewrite_as_built_ones_do() {
+    // Three runs: of files with 300, 7 and 40 rows; of 11 and 20; of 50.
+    let runs = || {
+        vec![
+            run_of_keys(&[
+                ("a", (0..300).collect()),
+                ("b", (0..7).collect()),
+                ("c", (1_000..1_040).collect()),
+            ]),
+            run_of_keys(&[("d", (0..11).collect()), ("e", (500..520).collect())]),
+            run_of_keys(&[("f", (2_000..2_050).collect())]),
+        ]
+    };
+    let built = TieredIndex::new(encoder());
+    built.publish(runs(), &[]);
+    let read_back = TieredIndex::new(encoder());
+    read_back.publish(
+        runs()
+            .iter()
+            .map(|run| IndexRun::from_bytes(&run.to_bytes()).expect("reads back"))
+            .collect(),
+        &[],
+    );
+    assert_eq!(counted(&built), ["a", "d", "f"]);
+    assert_eq!(counted(&read_back), [""; 0]);
+
+    // With every file live there is nothing to weigh: no step is due, a
+    // step does nothing, and no run is read to be counted.
+    for index in [&built, &read_back] {
+        assert!(!index.rewrite_due());
+        assert!(!index.merge_due(usize::MAX));
+        assert!(
+            !index
+                .rewrite_step_within(&mut Asked::answering(index, true))
+                .expect("rewrite")
+        );
+    }
+    assert_eq!(counted(&read_back), [""; 0]);
+
+    // `b` retires: 7 of the first run's 347 rows, far short of a quarter.
+    // Built, the run is known not to be due. Read back, what it lost is not
+    // known until a step counts it, so a step is due; the step counts that
+    // run alone, rewrites nothing, and no step is due afterwards.
+    for index in [&built, &read_back] {
+        index.publish(vec![], &["b"]);
+    }
+    assert!(!built.rewrite_due());
+    assert!(!built.merge_due(usize::MAX));
+    assert!(read_back.rewrite_due(), "a step has to count the run");
+    assert!(
+        read_back.merge_due(usize::MAX),
+        "a step has to count the run"
+    );
+    for index in [&built, &read_back] {
+        assert!(
+            !index
+                .rewrite_step_within(&mut Asked::answering(index, true))
+                .expect("rewrite")
+        );
+        assert!(!index.rewrite_due());
+        assert!(!index.merge_due(usize::MAX));
+    }
+    assert_eq!(counted(&read_back), ["a"]);
+    assert_eq!(run_bytes(&read_back), run_bytes(&built));
+
+    // `e` retires: 20 of the second run's 31 rows. Both indexes rewrite
+    // that run, to the same bytes, and leave the third as it was read.
+    for index in [&built, &read_back] {
+        index.publish(vec![], &["e"]);
+        assert!(index.rewrite_due());
+        assert!(
+            index
+                .rewrite_step_within(&mut Asked::answering(index, true))
+                .expect("rewrite")
+        );
+        assert!(!index.rewrite_due());
+    }
+    let files = |index: &TieredIndex| -> BTreeSet<Vec<String>> {
+        index
+            .view()
+            .run_list()
+            .iter()
+            .map(|run| run.files().iter().map(ToString::to_string).collect())
+            .collect()
+    };
+    let expected: BTreeSet<Vec<String>> = [vec!["a", "b", "c"], vec!["d"], vec!["f"]]
+        .into_iter()
+        .map(|run| run.into_iter().map(String::from).collect())
+        .collect();
+    assert_eq!(files(&read_back), expected);
+    assert_eq!(files(&built), expected);
+    assert_eq!(run_bytes(&read_back), run_bytes(&built));
+    assert_eq!(counted(&read_back), ["a", "d"], "`f`'s run lost nothing");
+
+    // A merge of every run counts the runs it reads, and the two indexes
+    // end on the same run.
+    for index in [&built, &read_back] {
+        assert!(index.merge_all().expect("merge all"));
+    }
+    assert_eq!(run_bytes(&read_back), run_bytes(&built));
+    let [merged] = &read_back.view().run_list()[..] else {
+        panic!("one run");
+    };
+    assert_eq!(
+        merged.counted_file_rows().map(<[u64]>::to_vec),
+        Some(rows_by_file(merged))
+    );
+    let mut rows = rows_by_file(merged);
+    rows.sort_unstable();
+    assert_eq!(rows, [11, 40, 50, 300], "d, c, f and a keep every row");
 }
 
 /// A run is rewritten for the rows it lost, not the files: with three small
@@ -2054,7 +2207,6 @@ mod persist {
         let files: Vec<Arc<str>> = files.iter().map(|&file| Arc::from(file)).collect();
         // The rows of each file are not stored, and these parts may be
         // damaged, so that nothing could count them.
-        let file_rows = vec![0; files.len()];
         IndexRun::from_parts(
             0,
             files.into(),
@@ -2062,7 +2214,7 @@ mod persist {
             slots.into(),
             postings.into(),
             rows,
-            file_rows.into(),
+            None,
         )
         .to_bytes()
     }
