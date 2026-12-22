@@ -226,7 +226,7 @@ impl Protocol {
         if self.has("two-passes") { 2 } else { 1 }
     }
     fn append_limit(&self) -> u8 {
-        if self.has("no-append") { 0 } else { 1 }
+        u8::from(!self.has("no-append"))
     }
     fn overwrite_limit(&self) -> u8 {
         u8::from(self.has("overwrite"))
@@ -242,8 +242,7 @@ impl Protocol {
             s.replaced
                 .iter()
                 .find(|(snapshot, _)| *snapshot == id)
-                .map(|(_, ids)| ids.clone())
-                .unwrap_or_default()
+                .map_or_else(Vec::new, |(_, ids)| ids.clone())
         }
     }
     /// Whether the head names file `id`: in any manifest, or retired.
@@ -582,14 +581,13 @@ impl Model for Protocol {
                         }
                     }
                 }
-                Compactor::Waiting(_) => {}
                 Compactor::Unknown { resends, .. } => {
                     if *resends > 0 {
                         actions.push(Action::Resend(c));
                     }
                     actions.push(Action::ReadBack(c));
                 }
-                Compactor::Idle { .. } => {}
+                Compactor::Waiting(_) | Compactor::Idle { .. } => {}
             }
         }
         if let Deleter::Idle { plans } = s.deleter

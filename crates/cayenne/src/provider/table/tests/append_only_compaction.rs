@@ -3638,10 +3638,11 @@ async fn a_scan_between_a_compaction_in_place_and_its_publish_reads_every_row_on
         .await
         .expect("delete rows")
         .len();
+    let seen_rows = seen.lock().clone();
     assert_eq!(
         (
             committed,
-            seen.lock().clone(),
+            seen_rows,
             scan_sorted_ids(provider).await,
             deletes_before,
             deletes_after,
@@ -3749,6 +3750,35 @@ async fn a_compaction_in_place_overtaken_by_another_writer_leaves_no_half() {
         "outcome ({outcome:?}), the manifest unchanged, only the inputs' objects, refusing work"
     );
     drop(other);
+
+    // The losing writer retries with the plan it can make: its pass merged
+    // without the other writer's delete, so the delete rows its commit reads
+    // from the catalog are ones its outputs lack. It gives the pass up with an
+    // error that says so, and reads the deletes back, so its own scans then
+    // drop the deleted rows.
+    let listed = list_current(provider).await;
+    let candidate = subset_candidate_of_first_two(&listed.files);
+    let retried = provider
+        .rewrite_current_snapshot_small_file_subset(
+            &candidate,
+            &listed.files,
+            &listed.snapshot_id,
+            listed.generation,
+        )
+        .await;
+    assert_eq!(
+        (
+            retried
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("differed from its catalog")),
+            fixture.named().await == named_before,
+            fixture.data_objects().await == objects_before,
+            provider.refuses_work_until_reload(),
+            scan_sorted_ids(provider).await,
+        ),
+        (true, true, true, false, live.clone()),
+        "the losing writer's retry ({retried:?}): the manifest unchanged, only the inputs' objects, refusing work, its rows"
+    );
     assert_eq!(fixture.reopened_ids().await, live, "rows after a reopen");
 
     // The retry, from a table that reads the delete back.

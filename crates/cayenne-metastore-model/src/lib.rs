@@ -4459,8 +4459,8 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 "remote-maintenance",
                 "writer retries original stamps then commits" | "maintenance retries guards",
             )
-            | ("position-deletes", "compaction remaps winning position delete") => true,
-            (
+            | ("position-deletes", "compaction remaps winning position delete")
+            | (
                 "replace-in-place",
                 "replace lands over an append committed after its capture"
                 | "a refused delete plans again and lands"

@@ -32896,32 +32896,30 @@ impl CayenneTableProvider {
         };
         let rows_listed = rows.clone();
         let no_carried = HashSet::new();
-        let retired = match split_subset_delete_rows(
+        let Ok(split) = split_subset_delete_rows(
             rows,
             picked_names,
             applied_lengths,
             &no_carried,
             &HashMap::new(),
             None,
-        ) {
-            Ok(split) => split.retired,
-            Err(_) => {
-                lost("the catalog holds a delete of a file it picked that it did not read");
-                self.cleanup_failed_compaction_snapshot(new_snapshot_id)
-                    .await;
-                return self
-                    .reload_deletes_unless_sealed(
-                        PositionRewriteGuards {
-                            _write: write,
-                            _visibility: visibility,
-                        },
-                        rows_listed,
-                        picked_names,
-                        &no_carried,
-                    )
-                    .await;
-            }
+        ) else {
+            lost("the catalog holds a delete of a file it picked that it did not read");
+            self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                .await;
+            return self
+                .reload_deletes_unless_sealed(
+                    PositionRewriteGuards {
+                        _write: write,
+                        _visibility: visibility,
+                    },
+                    rows_listed,
+                    picked_names,
+                    &no_carried,
+                )
+                .await;
         };
+        let retired = split.retired;
         let retired_ids: Vec<String> = retired
             .iter()
             .map(|row| row.delete_file_id.clone())
