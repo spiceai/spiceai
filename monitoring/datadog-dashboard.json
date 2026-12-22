@@ -3221,7 +3221,7 @@
                   "formulas": [
                     {
                       "alias": "http",
-                      "formula": "http_wait / http_requests"
+                      "formula": "http_wait / (http_admitted + http_refused)"
                     }
                   ],
                   "queries": [
@@ -3232,8 +3232,13 @@
                     },
                     {
                       "data_source": "metrics",
-                      "name": "http_requests",
+                      "name": "http_admitted",
                       "query": "sum:spiceai.dataset_http_rate_control_acquisitions.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
+                    },
+                    {
+                      "data_source": "metrics",
+                      "name": "http_refused",
+                      "query": "sum:spiceai.dataset_http_rate_control_acquire_errors.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
                     }
                   ],
                   "response_format": "timeseries",
@@ -3248,7 +3253,7 @@
                   "formulas": [
                     {
                       "alias": "graphql",
-                      "formula": "graphql_wait / graphql_requests"
+                      "formula": "graphql_wait / (graphql_admitted + graphql_refused)"
                     }
                   ],
                   "queries": [
@@ -3259,8 +3264,13 @@
                     },
                     {
                       "data_source": "metrics",
-                      "name": "graphql_requests",
+                      "name": "graphql_admitted",
                       "query": "sum:spiceai.dataset_graphql_rate_control_acquisitions.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
+                    },
+                    {
+                      "data_source": "metrics",
+                      "name": "graphql_refused",
+                      "query": "sum:spiceai.dataset_graphql_rate_control_acquire_errors.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
                     }
                   ],
                   "response_format": "timeseries",

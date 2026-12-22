@@ -4899,7 +4899,7 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "sum by (origin) (rate(dataset_http_rate_control_wait_duration_ms{instance=~\"($instances)\"}[$__rate_interval])) / sum by (origin) (rate(dataset_http_rate_control_acquisitions_total{instance=~\"($instances)\"}[$__rate_interval]))",
+              "expr": "sum by (origin) (rate(dataset_http_rate_control_wait_duration_ms{instance=~\"($instances)\"}[$__rate_interval])) / (sum by (origin) (rate(dataset_http_rate_control_acquisitions_total{instance=~\"($instances)\"}[$__rate_interval])) + sum by (origin) (rate(dataset_http_rate_control_acquire_errors_total{instance=~\"($instances)\"}[$__rate_interval])))",
               "legendFormat": "http {{origin}}",
               "range": true,
               "refId": "A"
@@ -4910,7 +4910,7 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "sum by (origin) (rate(dataset_graphql_rate_control_wait_duration_ms{instance=~\"($instances)\"}[$__rate_interval])) / sum by (origin) (rate(dataset_graphql_rate_control_acquisitions_total{instance=~\"($instances)\"}[$__rate_interval]))",
+              "expr": "sum by (origin) (rate(dataset_graphql_rate_control_wait_duration_ms{instance=~\"($instances)\"}[$__rate_interval])) / (sum by (origin) (rate(dataset_graphql_rate_control_acquisitions_total{instance=~\"($instances)\"}[$__rate_interval])) + sum by (origin) (rate(dataset_graphql_rate_control_acquire_errors_total{instance=~\"($instances)\"}[$__rate_interval])))",
               "legendFormat": "graphql {{origin}}",
               "range": true,
               "refId": "B"
@@ -4918,7 +4918,7 @@
           ],
           "title": "Average Rate-Control Wait by Origin",
           "type": "timeseries",
-          "description": "Average time a request waits for a permit, a quota, and jitter before it is sent. Raise the limits when this grows and the upstream has capacity."
+          "description": "Average time a request waits for a permit, a quota, and jitter, including requests that timed out waiting. Raise the limits when this grows and the upstream has capacity."
         },
         {
           "datasource": {
