@@ -140,8 +140,8 @@ pub struct PreparedOverwrite {
 enum Publication {
     /// No commit has been tried, so nothing can name the overwrite's files.
     Unattempted,
-    /// A commit was tried and may have been accepted: its files stay, and the
-    /// handle publishes no more. Once the commit returns, the files are no
+    /// Publication started, so a commit may have been tried and accepted: its
+    /// files stay, and the handle publishes no more. Once the commit returns, the files are no
     /// longer held as in flight, so a retry could name files the orphan sweep
     /// removed after a refused commit.
     Attempted,
@@ -272,9 +272,14 @@ impl PreparedOverwrite {
     /// either commits before this commit, which replaces its record, or runs
     /// after it and finds them dropped.
     ///
+    /// A handle publishes once: a call made after an earlier one started its
+    /// commit, whatever that commit's outcome, is refused, and the caller runs
+    /// the overwrite again.
+    ///
     /// # Errors
     ///
-    /// Returns any error surfaced by the catalog's `commit_overwrite`.
+    /// Returns any error surfaced by the catalog's `commit_overwrite`, and an
+    /// error when this handle already started publishing or was abandoned.
     pub async fn apply_owned_txn(&self) -> CatalogResult<()> {
         let mut publication = self.publication.lock().await;
         // Upload index objects only for a write entering publication. A prepared
@@ -284,7 +289,7 @@ impl PreparedOverwrite {
             Publication::Attempted => {
                 return Err(crate::catalog::CatalogError::InvalidOperationNoSource {
                     message: format!(
-                        "The overwrite of table {} was already committed or failed to commit; run the overwrite again",
+                        "The overwrite of table {} already started publishing, so it cannot publish again (its outcome may be unknown); run the overwrite again",
                         self.table.table_name()
                     ),
                 });

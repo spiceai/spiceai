@@ -3078,6 +3078,52 @@ async fn a_failed_overwrite_index_upload_removes_its_files() {
     );
 }
 
+/// A prepared overwrite publishes once: a second call after its commit is
+/// refused, commits nothing, and leaves the first commit to publish.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prepared_overwrite_publishes_once() {
+    let (_location, process) = Location::create_indexed(
+        "orders",
+        Keys::Upsert,
+        SessionConfig::new(),
+        &parked(),
+        NativeCatalogConfig::default(),
+        InlineDeletionVectors::Never,
+        true,
+    )
+    .await;
+    common::insert_batch(&process.table, batch(0..KEYS, |id| id))
+        .await
+        .expect("load");
+    let prepared = process
+        .table
+        .begin_overwrite(
+            Box::pin(
+                datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                    schema(),
+                    stream::iter([Ok(batch(0..KEYS, |id| -id))]),
+                ),
+            ),
+            1,
+        )
+        .await
+        .expect("prepare");
+    prepared.apply_owned_txn().await.expect("commit");
+    let refused = prepared
+        .apply_owned_txn()
+        .await
+        .expect_err("a second publication of one handle must be refused");
+    assert!(
+        refused.to_string().contains("already started publishing"),
+        "unexpected refusal: {refused}"
+    );
+    prepared.finish().await.expect("publish");
+    assert_eq!(
+        process.rows("orders").await,
+        (0..KEYS).map(|id| (id, -id)).collect::<Vec<_>>()
+    );
+}
+
 /// A prepared overwrite dropped without publishing, as a cancelled caller
 /// does, releases its files to the orphan sweep instead of holding them for
 /// the life of the process.
