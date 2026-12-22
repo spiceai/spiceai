@@ -72,7 +72,11 @@
 //! replays); `readback-ignores-head` resolves an unknown outcome as not
 //! landed without reading the head, and deletes a live output.
 //!
-//! Not modelled: keyed tables' key tombstones and per-file sequence ranges,
+//! Not modelled: protected snapshots. A table that compacts in place has
+//! none, since the pass is picked only when the table has no protected
+//! snapshot and checks again under writers; the action's own refusal of an
+//! input a protected snapshot names is checked by the actions crate's tests.
+//! Also not modelled: keyed tables' key tombstones and per-file sequence ranges,
 //! and the in-memory listing the engine publishes after acceptance (the
 //! sorted-run claim and maintained aggregates are withdrawn before the record
 //! is buffered, which the engine's tests check). An inline deletion vector
