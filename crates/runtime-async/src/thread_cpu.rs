@@ -94,8 +94,8 @@ fn parse_stat(stat: &str) -> Option<(&str, u64, u64)> {
     let mut fields = rest.split_ascii_whitespace();
     let user: u64 = fields.nth(11)?.parse().ok()?; // field 14
     let system = fields.next()?.parse().ok()?;
-    let start = fields.nth(6)?.parse().ok()?; // field 22
-    Some((comm, user.checked_add(system)?, start))
+    let birth_ticks = fields.nth(6)?.parse().ok()?; // field 22
+    Some((comm, user.checked_add(system)?, birth_ticks))
 }
 
 #[derive(Default)]
@@ -169,12 +169,12 @@ impl ThreadCpu {
                 continue;
             };
             let stat = String::from_utf8_lossy(&stat);
-            let Some((comm, ticks, start)) = parse_stat(&stat) else {
+            let Some((comm, ticks, birth_ticks)) = parse_stat(&stat) else {
                 continue;
             };
             sampled = true;
-            if thread.start != start {
-                thread.start = start;
+            if thread.start != birth_ticks {
+                thread.start = birth_ticks;
                 thread.times = Times::default();
             }
             let total = self.totals.entry(Pool::from_comm(comm)).or_default();
@@ -250,8 +250,8 @@ mod tests {
         let mut reader = ThreadCpu::default();
         let before = reader.sample();
         futures::executor::block_on(runtime.handle().spawn(async {
-            let start = thread_time();
-            while thread_time() - start < Duration::from_millis(200) {
+            let deadline = thread_time() + Duration::from_millis(200);
+            while thread_time() < deadline {
                 std::hint::spin_loop();
             }
         }))
