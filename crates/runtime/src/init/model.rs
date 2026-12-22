@@ -76,6 +76,8 @@ pub enum Error {
 struct HostedProvider {
     /// The provider's name in `from`.
     name: &'static str,
+    /// The model a `from` that names none loads, or empty when it must name one.
+    default_model: &'static str,
     /// How to fix a credential the endpoint did not accept.
     credential_fix: &'static str,
     /// The setting of the endpoint, and what it should point to.
@@ -85,6 +87,7 @@ struct HostedProvider {
 
 const OPENAI: HostedProvider = HostedProvider {
     name: "openai",
+    default_model: llms::openai::DEFAULT_LLM_MODEL,
     credential_fix: "Set `openai_api_key` to a key the endpoint accepts",
     endpoint_fix: "Check that `endpoint` is the URL of an OpenAI-compatible API, such as `https://api.openai.com/v1`, and that Spice can reach it",
     docs: "https://spiceai.org/docs/components/models/openai",
@@ -98,6 +101,7 @@ const OPENAI_WORKLOAD_IDENTITY: HostedProvider = HostedProvider {
 
 const SPICEAI: HostedProvider = HostedProvider {
     name: "spiceai",
+    default_model: "",
     credential_fix: "Set `spiceai_api_key` to a key the endpoint accepts",
     endpoint_fix: "Check that `spiceai_endpoint` is the URL of the Spice.ai Cloud Platform, `https://data.spiceai.io`, or of a Spice runtime, such as `http://localhost:8090`, and that Spice can reach it",
     docs: "https://spiceai.org/docs/components/models/spiceai",
@@ -167,11 +171,12 @@ impl HostedProvider {
                     ApiErrorKind::of(api)
                 };
                 match kind {
+                    // A path the endpoint does not serve is refused as a missing model is.
                     Some(ApiErrorKind::NotFound) => (
-                        format!("model '{model_id}' was not found at the endpoint: {detail}"),
+                        format!("model '{model_id}' is not available at the endpoint: {detail}"),
                         format!(
-                            "Set `from` to `{}:<model>`, naming a model the endpoint serves",
-                            self.name
+                            "Set `from` to `{}:<model>`, naming a model the endpoint serves and the account can use. {}",
+                            self.name, self.endpoint_fix
                         ),
                     ),
                     Some(ApiErrorKind::Authentication) => (
@@ -179,9 +184,9 @@ impl HostedProvider {
                         self.credential_fix.to_string(),
                     ),
                     Some(ApiErrorKind::PermissionDenied) => (
-                        format!("the account may not use model '{model_id}': {detail}"),
+                        format!("the endpoint refused access: {detail}"),
                         format!(
-                            "Grant the account access to the model, or set `from` to a model it can use. {}",
+                            "Check that the account may use the endpoint and model '{model_id}'. {}",
                             self.credential_fix
                         ),
                     ),
@@ -203,9 +208,9 @@ impl HostedProvider {
                 format!("Spice could not reach the endpoint: {e}"),
                 format!("{}. {RETRIED}", self.endpoint_fix),
             ),
-            OpenAIError::JSONDeserialize(_, body) => (
+            OpenAIError::JSONDeserialize(e, body) => (
                 format!(
-                    "the endpoint did not answer with a chat completion, but with: {}",
+                    "Spice could not read the endpoint's answer ({e}): {}",
                     excerpt(body)
                 ),
                 format!("{}. {RETRIED}", self.endpoint_fix),
@@ -216,10 +221,12 @@ impl HostedProvider {
     }
 }
 
-/// The start of `body`, on one line.
+/// The start of `body`, on one line. Credentials are removed first: a URL cut short no longer
+/// looks like one that carries them.
 fn excerpt(body: &str) -> String {
     const MAX_CHARS: usize = 200;
-    let line = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = redact::redact_message_credentials(body);
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
     match line.char_indices().nth(MAX_CHARS) {
         Some((end, _)) => format!("{}...", &line[..end]),
         None => line,
@@ -258,7 +265,9 @@ fn with_hosted_cause(
     Error::HostedLoadFailed {
         message: provider.load_failure_message(
             &m.name,
-            &m.get_model_id().unwrap_or_default(),
+            m.get_model_id()
+                .as_deref()
+                .unwrap_or(provider.default_model),
             cause,
         ),
         configuration: cause.is_configuration_error(),
@@ -906,6 +915,14 @@ mod hosted_load_failure_tests {
         }
     }
 
+    /// An answer that does not parse. The type it fails to parse as does not matter here.
+    fn unreadable(body: &str) -> LlmError {
+        let err = serde_json::from_str::<ApiError>(body).expect_err("the body must not parse");
+        LlmError::HealthCheckError {
+            source: Box::new(OpenAIError::JSONDeserialize(err, body.to_string())),
+        }
+    }
+
     /// The `/v1/models` error type is read from the message text, so a reworded message must
     /// keep the type of the message it replaced.
     fn error_type(message: &str) -> String {
@@ -935,7 +952,7 @@ mod hosted_load_failure_tests {
                     Some("model_not_found"),
                 ),
                 "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: invalid_request_error: The model `nope` does not exist or you do not have access to it. (code: model_not_found) Verify the model configuration.",
-                "Failed to load model 'm' (openai): model 'nope' was not found at the endpoint: invalid_request_error: The model `nope` does not exist or you do not have access to it. (code: model_not_found). Set `from` to `openai:<model>`, naming a model the endpoint serves. See: https://spiceai.org/docs/components/models/openai",
+                "Failed to load model 'm' (openai): model 'nope' is not available at the endpoint: invalid_request_error: The model `nope` does not exist or you do not have access to it. (code: model_not_found). Set `from` to `openai:<model>`, naming a model the endpoint serves and the account can use. Check that `endpoint` is the URL of an OpenAI-compatible API, such as `https://api.openai.com/v1`, and that Spice can reach it. See: https://spiceai.org/docs/components/models/openai",
             ),
             (
                 &OPENAI,
@@ -972,13 +989,26 @@ mod hosted_load_failure_tests {
                     None,
                 ),
                 "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: permission_error: Key may not use this model. Verify the model configuration.",
-                "Failed to load model 'm' (spiceai): the account may not use model 'nope': permission_error: Key may not use this model. Grant the account access to the model, or set `from` to a model it can use. Set `spiceai_api_key` to a key the endpoint accepts. See: https://spiceai.org/docs/components/models/spiceai",
+                "Failed to load model 'm' (spiceai): the endpoint refused access: permission_error: Key may not use this model. Check that the account may use the endpoint and model 'nope'. Set `spiceai_api_key` to a key the endpoint accepts. See: https://spiceai.org/docs/components/models/spiceai",
             ),
             (
                 &SPICEAI,
                 refused("Rate limit reached", Some("rate_limit_error"), None),
                 "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: rate_limit_error: Rate limit reached Verify the model configuration.",
                 "Failed to load model 'm' (spiceai): the endpoint is limiting requests: rate_limit_error: Rate limit reached. Spice retries the load until the endpoint accepts it. See: https://spiceai.org/docs/components/models/spiceai",
+            ),
+            (
+                // A path that no Spice runtime serves, which says nothing about the model.
+                &SPICEAI,
+                refused("Route unavailable", Some("not_found_error"), None),
+                "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: not_found_error: Route unavailable Verify the model configuration.",
+                "Failed to load model 'm' (spiceai): model 'nope' is not available at the endpoint: not_found_error: Route unavailable. Set `from` to `spiceai:<model>`, naming a model the endpoint serves and the account can use. Check that `spiceai_endpoint` is the URL of the Spice.ai Cloud Platform, `https://data.spiceai.io`, or of a Spice runtime, such as `http://localhost:8090`, and that Spice can reach it. See: https://spiceai.org/docs/components/models/spiceai",
+            ),
+            (
+                &OPENAI,
+                unreadable("{}"),
+                "Failed to load LLM: m. Failed to initialize LLM model: Failed to check the status of the model. An error occurred: failed to deserialize api response: error:missing field `message` at line 1 column 2 content:{} Verify the model configuration.",
+                "Failed to load model 'm' (openai): Spice could not read the endpoint's answer (missing field `message` at line 1 column 2): {}. Check that `endpoint` is the URL of an OpenAI-compatible API, such as `https://api.openai.com/v1`, and that Spice can reach it. Spice retries the load until the endpoint accepts it. See: https://spiceai.org/docs/components/models/openai",
             ),
             (
                 &SPICEAI,
@@ -1024,6 +1054,19 @@ mod hosted_load_failure_tests {
         let message = OPENAI.load_failure_message("m", "gpt-4o", &err);
         assert!(!message.contains("abc123"), "{message}");
         assert!(message.contains("api_key=***"), "{message}");
+    }
+
+    /// The answer is cut inside the URL's credentials, before the `@` that marks them.
+    #[test]
+    fn a_cut_answer_loses_its_credentials() {
+        let body = format!(
+            "<html>{} https://alice:SECRET{}@gateway.test/</html>",
+            "x".repeat(160),
+            "y".repeat(40)
+        );
+        let message = SPICEAI.load_failure_message("m", "nope", &unreadable(&body));
+        assert!(!message.contains("SECRET"), "{message}");
+        assert!(message.contains("https://gateway"), "{message}");
     }
 
     #[test]

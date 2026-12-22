@@ -852,7 +852,12 @@ fn spiceai(
     // The spec default guarantees `endpoint` is always set (the Spice.ai Cloud
     // Platform when the user leaves it unset).
     let endpoint = params.endpoint.as_str();
-    let api_key = params.api_key.as_ref().map(ExposeSecret::expose_secret);
+    // A blank key is what a reference to an unset variable leaves, so it is a missing one.
+    let api_key = params
+        .api_key
+        .as_ref()
+        .map(ExposeSecret::expose_secret)
+        .filter(|key| !key.trim().is_empty());
 
     // A self-hosted Spice runtime may not require authentication, but the Spice.ai Cloud Platform
     // always does — so an unset key there is a misconfiguration, not a valid anonymous setup.
@@ -1597,6 +1602,18 @@ mod test {
             panic!("the Spice.ai Cloud Platform requires an API key");
         };
         assert!(matches!(err, LlmError::FailedToAuthenticate { .. }));
+    }
+
+    #[tokio::test]
+    async fn spiceai_cloud_platform_refuses_a_blank_api_key() {
+        for blank in ["", "  "] {
+            let params = spiceai_params(&[("spiceai_api_key", blank)]).await;
+
+            let Err(err) = spiceai(Some("openai/gpt-4o".to_string()), &params) else {
+                panic!("a blank API key is a missing one, got a client for {blank:?}");
+            };
+            assert!(matches!(err, LlmError::FailedToAuthenticate { .. }));
+        }
     }
 
     #[tokio::test]
