@@ -1851,6 +1851,45 @@ mod tests {
         Ok(())
     }
 
+    /// Guard for the fork's single view build (`accumulate_stats`): a string column written from
+    /// Arrow offsets leaves the file statistics as views, so no later write stage builds them again.
+    #[tokio::test]
+    async fn a_string_columns_views_are_built_once_per_written_chunk() -> anyhow::Result<()> {
+        use futures::TryStreamExt;
+        use vortex::array::ArrayContext;
+        use vortex::array::arrays::struct_::StructArrayExt;
+        use vortex::array::arrays::{Struct, VarBin, VarBinView};
+        use vortex::dtype::{DType, Nullability};
+        use vortex::layout::LayoutWriterContext;
+        use vortex::layout::layouts::file_stats::accumulate_stats;
+        use vortex::layout::sequence::{SequenceId, SequentialArrayStreamExt};
+
+        let session = VortexSession::default();
+        let strings = VarBinArray::from_iter(
+            [Some("inlined"), None, Some("longer than an inlined view")],
+            DType::Utf8(Nullability::Nullable),
+        )
+        .into_array();
+        assert!(strings.is::<VarBin>());
+        let table = StructArray::try_new(["s"].into(), vec![strings], 3, Validity::NonNullable)?
+            .into_array();
+
+        let (pointer, _eof) = SequenceId::root().split();
+        let (_stats, chunks) = accumulate_stats(
+            table.to_array_stream().sequenced(pointer),
+            None,
+            &session,
+            true,
+            true,
+            &LayoutWriterContext::new(ArrayContext::empty()),
+        )?;
+        let chunks: Vec<_> = chunks.try_collect().await?;
+        assert_eq!(chunks.len(), 1);
+        let column = chunks[0].1.as_::<Struct>().unmasked_field(0).clone();
+        assert!(column.is::<VarBinView>(), "got {}", column.encoding_id());
+        Ok(())
+    }
+
     /// Guard for spiceai/vortex#110 (exact default footer min/max for a string column whose bounds
     /// fit the default byte bound): a short string column reads back `Exact`, a longer max `Inexact`.
     #[tokio::test]

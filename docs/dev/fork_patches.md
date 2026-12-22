@@ -217,6 +217,8 @@ row here. Its behaviour is covered where the code lives, by
 | Exact default footer min/max for `Utf8`/`Binary` columns that fit the default byte bound, bounded (`Inexact`) otherwise (spiceai/vortex#110) | Footer min/max of every string column read back `Inexact`, so `footer_statistics` never reports an exact bound and `MIN`/`MAX` over short strings cannot be answered from file statistics | silent (perf) | `crates/vortex/src/persistent/mod.rs::a_short_string_columns_footer_min_max_are_exact` |
 | Split-scoped `FilterArrayPin` in `vortex-layout` (`scan::tasks::split_exec`, `layouts::FilterArrayPin`; spiceai/vortex#112) | Sequential filter conjuncts on the same column, deferred projections (`DeferredProjectionReader`), and key-block point reads drop decoded filter columns between `filter_evaluation` and `projection_evaluation`, fetching and decoding the filtered column twice per split | build, and silent (perf) | `crates/vortex/src/persistent/opener.rs::filtered_projected_scan_and_point_read_access_each_segment_once` |
 | A completed static file-statistics proof is reused without a per-split future (`vortex-file` `FileStatsLayoutReader::pruning_evaluation`; spiceai/vortex#114). A polled pruning future caches the proof. Later requests reuse a completed static proof, and validate the child's mask length when the file may contain matches | Every pruning request otherwise builds a boxed future and takes the proof cache's write lock again for a filter whose proof cannot change ([#15507](https://github.com/spiceai/spiceai/issues/15507)) | silent (perf) | `crates/vortex/src/persistent/mod.rs::a_cached_file_statistics_proof_prunes_without_polling`, which checks that the second mask for the out-of-range filter is ready before polling and that the in-range filter still receives an all-true mask |
+| A string column's views are built once per written chunk (`vortex-layout` `accumulate_stats`). The column is converted from Arrow offsets before its file statistics are computed, and the views are passed on to the write strategy | Every written chunk of a string column builds a view per row three times: for the file min/max, for the file's uncompressed size, and to repartition the column. Files are the same | silent (perf) | `crates/vortex/src/persistent/mod.rs::a_string_columns_views_are_built_once_per_written_chunk` |
+| A sample's winning scheme compresses it once (`vortex-compressor` `choose_best_scheme`): within a sample, the winner's estimate already compressed the whole sample, and its result is used | Every nested level of a sampled estimate compresses its winner twice, on every write. Files are the same | silent (perf) | **GAP** — counting a scheme's compressions needs a scheme written against `vortex-compressor`'s estimate types, which `vortex-btrblocks` does not re-export |
 
 ## datafusion
 
@@ -1091,7 +1093,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**80 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**81 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1254,7 +1256,8 @@ the scheduled TPC-H/TPC-DS jobs), which already trend these numbers over time an
 will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
-20. `vortex` intra-file decode parallelism; `iceberg-rust` parallel file scanning;
+20. `vortex` intra-file decode parallelism; `vortex` single compression of a sample's
+    winning scheme; `iceberg-rust` parallel file scanning;
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
     `mistral.rs` `deepseek41` and `glm5-next` decode kernels (spiceai/mistral.rs#49), which
     no suite here trends yet — their evidence is the DGX Spark decode A/B in that PR;
