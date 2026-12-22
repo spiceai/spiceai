@@ -27,7 +27,7 @@ use cayenne::{CayenneCatalog, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::{
     catalog::TableProvider, common::TableReference, error::DataFusionError,
     execution::SendableRecordBatchStream, logical_expr::dml::InsertOp,
-    physical_plan::stream::RecordBatchStreamAdapter, prelude::col,
+    physical_plan::stream::RecordBatchStreamAdapter, prelude::ident,
 };
 use futures::{StreamExt, stream};
 use std::{ops::Range, sync::Arc, time::Duration};
@@ -104,7 +104,7 @@ async fn sorted_rows(table: &Table) -> RecordBatch {
     let batches = util::session_state::session_context()
         .read_table(Arc::clone(table))
         .expect("table")
-        .sort(vec![col("\"EventId\"").sort(true, false)])
+        .sort(vec![ident("EventId").sort(true, false)])
         .expect("sort")
         .collect()
         .await
@@ -974,11 +974,9 @@ async fn copy_uses_current_sql_and_partition_filters() {
         RefreshCompletionOutcome::Answered
     );
     assert_rows(&[copy.get_accelerator_ref()], 1..3).await;
-    copy.update_partition_filters(Some(vec![
-        col("\"EventId\"").lt(datafusion::prelude::lit(5)),
-    ]))
-    .await
-    .expect("assign partitions");
+    copy.update_partition_filters(Some(vec![ident("EventId").lt(datafusion::prelude::lit(5))]))
+        .await
+        .expect("assign partitions");
     update_sql(&copy, r#"SELECT * FROM copy WHERE "EventId" > 2"#).await;
     assert_eq!(
         refresh_parent(&parent).await,
