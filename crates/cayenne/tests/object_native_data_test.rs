@@ -6957,14 +6957,18 @@ async fn keyed_updates_match_duckdb() {
                         Ok(frame) => frame.collect().await,
                         Err(error) => Err(error),
                     };
-                    let seen = sorted_pairs(int64_pairs(
-                        &ctx.sql(&quote("SELECT {id}, {v} FROM t"))
-                            .await
-                            .expect("plan the read")
-                            .collect()
-                            .await
-                            .expect("read the table"),
-                    ));
+                    let read = ctx
+                        .sql(&quote("SELECT {id}, {v} FROM t"))
+                        .await
+                        .expect("plan the read")
+                        .collect()
+                        .await;
+                    let seen = match read {
+                        Ok(batches) => sorted_pairs(int64_pairs(&batches)),
+                        Err(error) => panic!(
+                            "{label}: the table does not serve reads after the UPDATE ({result:?}): {error} (seed {seed})"
+                        ),
+                    };
                     match (&expected, result) {
                         (None, Err(error)) => {
                             eprintln!("{label}: refused: {error}");
