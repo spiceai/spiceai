@@ -1631,7 +1631,6 @@ impl CayenneTableProvider {
         let record_started = Instant::now();
         let key = self.staged_batches_key();
         let _visibility = self.visibility_lock_arc().lock_owned().await;
-        let _fence = self.lock_listing_fence_write_owned().await;
         // Drawn before anything is recorded, and outside the deferred scope:
         // a block reserved for the round commits now if it must, so no
         // sequence is handed out that the log has not reserved.
@@ -1654,12 +1653,11 @@ impl CayenneTableProvider {
                 }
             }
         };
-        // Read under the write lock and the listing fence, so the snapshot
-        // named here stays current until this record is published: an
-        // overwrite or a reload replaces it under the write lock, and a
-        // compaction commits its replacement under the fence, only if no
-        // append was published since it began. The batches' files are in this
-        // snapshot's directory as in every other's: the table is flat.
+        // Read under the write lock, so the snapshot named here stays current
+        // until this record is published: only a keyless table stages, and its
+        // overwrites, reloads and compactions all replace the snapshot under
+        // that lock. The batches' files are in this snapshot's directory as in
+        // every other's: the table is flat.
         let current = self.get_current_snapshot_id();
         let mut buffered: Vec<(
             Reply,
@@ -1793,6 +1791,9 @@ impl CayenneTableProvider {
         );
         let published_files = published.iter().any(|(_, batch, _)| batch.rows > 0);
         if published_files {
+            // Not held while the record commits: staging and scans take the
+            // fence too, and scans read only what the catalog has committed.
+            let _fence = self.lock_listing_fence_write_owned().await;
             self.publish_current_snapshot_files_changed_under_held_fence();
             self.mark_maintained_aggregates_stale();
         }

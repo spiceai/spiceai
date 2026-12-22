@@ -2189,6 +2189,154 @@ async fn a_batch_and_its_position_commit_together() {
     );
 }
 
+/// A table named `name` holding row 1, in memory behind the returned fault
+/// store, with batches 1 (rows 10 and 11) and 2 (row 12) of slice `a` staged
+/// and encoded.
+async fn staged_behind_faults(
+    name: &'static str,
+    ctx: &SessionContext,
+) -> (
+    Arc<object_store_sim::fault::FaultStore>,
+    Fixture,
+    [Vec<u8>; 2],
+) {
+    let faults = Arc::new(object_store_sim::fault::FaultStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>,
+    ));
+    let fixture = Fixture::in_bucket(
+        name,
+        ctx,
+        VortexConfig::default(),
+        Arc::clone(&faults) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let sent = [
+        stage_as(provider, &[10, 11], "a", 1).await.encode(),
+        stage_as(provider, &[12], "a", 2).await.encode(),
+    ];
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    (faults, fixture, sent)
+}
+
+fn is_head(path: &ObjectStorePath) -> bool {
+    path.filename() == Some("head")
+}
+
+/// A head write the store never answers delays its round by one resend: the
+/// batch commits once, the round behind it follows, and the stalled write,
+/// arriving after both, changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_head_write_delays_a_round_by_one_resend() {
+    use object_store_sim::{Op, fault::Fault};
+
+    let ctx = SessionContext::new();
+    let (faults, fixture, [a1, a2]) = staged_behind_faults("staged_stalled_head", &ctx).await;
+    let provider = &fixture.provider;
+    faults.arm(Op::Cas, is_head, Fault::Hold);
+    let rounds = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        [
+            commit_encoded(provider, &a1).await.expect("commit a/1"),
+            commit_encoded(provider, &a2).await.expect("commit a/2"),
+        ]
+    })
+    .await
+    .expect("the rounds do not wait for the stalled write's answer");
+    assert_eq!(
+        rounds,
+        [
+            StagedCommit::Committed { rows: 2 },
+            StagedCommit::Committed { rows: 1 }
+        ]
+    );
+    faults
+        .deliver(faults.wait_held(None).await)
+        .await
+        .expect_err("the stalled write's condition no longer holds");
+    let expected = rows_of([1, 10, 11, 12]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        expected
+    );
+    let restart_ctx = SessionContext::new();
+    let restarted = fixture.reopen(&restart_ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&restart_ctx, &restarted, fixture.name).await,
+        expected
+    );
+    assert_eq!(
+        slice_positions(&restarted).await,
+        vec![slice_position("a", 2)]
+    );
+}
+
+/// While a round's head write is in flight, the table stages another batch
+/// and answers queries, which read none of the round's rows until it commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staging_and_queries_do_not_wait_for_a_rounds_head_write() {
+    use object_store_sim::{Op, fault::Fault};
+
+    let ctx = SessionContext::new();
+    let (faults, fixture, [a1, a2]) = staged_behind_faults("staged_head_in_flight", &ctx).await;
+    let provider = &fixture.provider;
+    faults.arm(Op::Cas, is_head, Fault::Stall);
+    let round = {
+        let table = provider.clone_for_write();
+        tokio::spawn(async move { commit_encoded(&table, &a1).await })
+    };
+    let head_write = faults.wait_held(None).await;
+    let (staged, rows) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        tokio::join!(
+            stage_as(provider, &[20], "b", 1),
+            collect_id_value_pairs(&ctx, provider, fixture.name)
+        )
+    })
+    .await
+    .expect("staging and a query finish while the head write is in flight");
+    assert_eq!(rows, rows_of([1]), "a round is read only once it committed");
+    assert!(!round.is_finished(), "the round waits for its head write");
+
+    faults
+        .deliver(head_write)
+        .await
+        .expect("the head write lands");
+    faults
+        .respond(head_write)
+        .expect("the round waits for its answer");
+    assert_eq!(
+        round.await.expect("the round's task").expect("commit a/1"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([1, 10, 11])
+    );
+    for sent in [a2, staged.encode()] {
+        assert_eq!(
+            commit_encoded(provider, &sent)
+                .await
+                .expect("commit the rest"),
+            StagedCommit::Committed { rows: 1 }
+        );
+    }
+    let expected = rows_of([1, 10, 11, 12, 20]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        expected
+    );
+    let restart_ctx = SessionContext::new();
+    let restarted = fixture.reopen(&restart_ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&restart_ctx, &restarted, fixture.name).await,
+        expected
+    );
+}
+
 /// Every object under the table's directory, `<data path>/<table id>/`, by
 /// key.
 async fn table_objects(fixture: &Fixture) -> Vec<String> {

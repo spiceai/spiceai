@@ -336,6 +336,12 @@ a **new attempt** has a fresh id and may carry re-planned bytes.
 - **A resend needs the original bytes and condition** (`PreparedAttempt`). A
   writer that does not hold them treats a head still at commit n as
   unresolved, never as a reason to send a new attempt.
+- **A CAS without an answer is resent beside itself.** A writer waits two
+  seconds for the answer. It then reads the head back and, while the head is
+  still at version V, resends the identical CAS and leaves the first in flight,
+  up to three copies. At most one copy lands, and one that arrives after the
+  head moved fails its condition. A read of the head not answered within five
+  seconds counts as unreadable.
 - **Never send a new attempt until the attempt has resolved as rejected.** A new
   attempt while the head is unreadable, after a failed resend, or while the
   outcome is unresolved can apply an acknowledged write twice: the original may

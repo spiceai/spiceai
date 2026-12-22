@@ -28,7 +28,7 @@ use crate::{Expected, conditional_put, probe_conditional_writes};
 pub use collect::{Collected, Collector, DEFAULT_RETENTION};
 use format::{Batch, Checkpoint, decode_record};
 pub use format::{Group, Head, HeadLogConfig, Page, Record, Spilled, WindowRecord};
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
 pub use reader::{DEFAULT_READ_CONCURRENCY, Opened, Poll, Reader, RecordWithCommit};
 
 /// A protocol, transport, or encoding error. An error never implies rejection.
@@ -55,6 +55,8 @@ pub enum Error {
         "Identical CAS retry budget exhausted; retain the prepared attempt and resolve again"
     ))]
     RetryExhausted,
+    #[snafu(display("The store did not return the head within {} s", wait.as_secs()))]
+    HeadUnanswered { wait: std::time::Duration },
 }
 
 impl From<object_store::Error> for Error {
@@ -187,6 +189,16 @@ pub struct Writer {
 /// writer's resolution window; any value is safe, since evidence past it
 /// resolves as `Unresolved`.
 pub const DEFAULT_ATTEMPT_HORIZON: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// How long [`Writer::commit`] waits for the store to answer a head write
+/// before it reads the head back and sends the same write again beside it.
+const HEAD_WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long resolving an attempt waits for one read of the head.
+const HEAD_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How many times one [`Writer::commit`] sends an attempt.
+const HEAD_WRITES: usize = 3;
 
 /// How many pages of a paged checkpoint upload at once on a store that takes
 /// writes in parallel, as an object store does.
@@ -496,6 +508,11 @@ impl Writer {
 
     /// Send the original bytes and condition. All failures, including 412, are
     /// resolved before retrying. Success advances memory without re-reading the head.
+    ///
+    /// A write the store does not answer within [`HEAD_WRITE_WAIT`] stays in
+    /// flight while the head is read back and the same write is sent again.
+    /// Every copy carries the same bytes under the same condition, so at most
+    /// one lands, and one that arrives after the head moved is refused.
     /// # Errors
     /// On error retain the receipt: acceptance may be unknown.
     pub async fn commit(&mut self, attempt: &PreparedAttempt) -> Result<Outcome> {
@@ -503,14 +520,19 @@ impl Writer {
         // Recovered receipts are pending before any I/O, including a head read
         // that may fail. An undecided logical write cannot be replaced.
         self.pending = Some(attempt.attempt_id.clone());
-        for _ in 0..3 {
-            if let Ok(result) = conditional_put(
-                self.store.as_ref(),
-                &self.prefix.clone().join("head"),
+        let store = Arc::clone(&self.store);
+        let path = self.prefix.clone().join("head");
+        let expected = attempt.expected();
+        let mut in_flight = FuturesUnordered::new();
+        for _ in 0..HEAD_WRITES {
+            in_flight.push(conditional_put(
+                store.as_ref(),
+                &path,
                 attempt.head_bytes.clone().into(),
-                &attempt.expected(),
-            )
-            .await
+                &expected,
+            ));
+            if let Ok(Some(Ok(result))) =
+                tokio::time::timeout(HEAD_WRITE_WAIT, in_flight.next()).await
             {
                 let head = Head::decode(attempt.head_bytes.clone())?;
                 let version = UpdateVersion::from(result);
@@ -526,12 +548,22 @@ impl Writer {
                     commit: attempt.base_commit + 1,
                 });
             }
-            let state = read_head(self.store.as_ref(), &self.prefix).await?;
+            let state = self.read_head_back().await?;
             if let Some(outcome) = self.classify(attempt, state).await? {
                 return Ok(outcome);
             }
         }
         Err(Error::RetryExhausted)
+    }
+
+    /// Read the head to resolve an attempt, for at most [`HEAD_READ_WAIT`]: a
+    /// read the store never answers would hold the attempt undecided.
+    async fn read_head_back(&self) -> Result<HeadState> {
+        tokio::time::timeout(HEAD_READ_WAIT, read_head(self.store.as_ref(), &self.prefix))
+            .await
+            .unwrap_or(Err(Error::HeadUnanswered {
+                wait: HEAD_READ_WAIT,
+            }))
     }
 
     /// Learn `attempt`'s outcome from the head without sending it again: `Some`
@@ -545,7 +577,7 @@ impl Writer {
     pub async fn observe(&mut self, attempt: &PreparedAttempt) -> Result<Option<Outcome>> {
         self.validate_attempt(attempt)?;
         self.pending = Some(attempt.attempt_id.clone());
-        let state = read_head(self.store.as_ref(), &self.prefix).await?;
+        let state = self.read_head_back().await?;
         self.classify(attempt, state).await
     }
 
@@ -558,7 +590,7 @@ impl Writer {
         // Recovered receipts are pending before any I/O, including a head read
         // that may fail. An undecided logical write cannot be replaced.
         self.pending = Some(attempt.attempt_id.clone());
-        let state = read_head(self.store.as_ref(), &self.prefix).await?;
+        let state = self.read_head_back().await?;
         match self.classify(attempt, state).await? {
             Some(outcome) => Ok(outcome),
             None => self.commit(attempt).await,

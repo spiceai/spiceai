@@ -3047,7 +3047,7 @@ async fn scans_do_not_wait_for_a_slow_head_write() {
     // is the apply's.
     table.drain_in_flight_maintenance().await.expect("drain");
     let before = i64::try_from(sorted_rows(&ctx, name).await.len()).expect("row count");
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let rows: Vec<(i64, i64)> = (before + 1..=before + 50).map(|id| (id, id * 10)).collect();
     let apply = tokio::spawn({
         let table = Arc::clone(&table);
@@ -3173,7 +3173,7 @@ async fn a_scan_during_a_held_change_stream_commit_answers_the_prior_rows() {
     table.drain_in_flight_maintenance().await.expect("drain");
     assert_eq!(sorted_rows(&ctx, name).await, prefix_rows(50));
 
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let apply = tokio::spawn({
         let table = Arc::clone(&table);
         async move { cdc_upsert(&table, &prefix_rows(100).split_off(50)).await }
@@ -3231,7 +3231,7 @@ async fn a_scan_during_a_held_append_commit_answers_the_prior_rows() {
         .expect("register");
     assert_eq!(sorted_rows(&ctx, name).await, prefix_rows(50));
 
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let append = tokio::spawn({
         let ctx = ctx.clone();
         async move { run(&ctx, &append_sql(name, &(51..101))).await }
@@ -3337,7 +3337,7 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
     // Every head write of the append goes through; the first one after the
     // append returns is its maintenance's statistics write, and is held.
     let (table, ctx) = open_cold(&fixture, name).await;
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let mut append = tokio::spawn({
         let ctx = ctx.clone();
         async move { run(&ctx, &append_sql(name, &(201..251))).await }
@@ -3350,7 +3350,7 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
         if append.is_finished() {
             break held;
         }
-        faults.arm(Op::Cas, is_head, Fault::Hold);
+        faults.arm(Op::Cas, is_head, Fault::Stall);
         faults
             .deliver(held)
             .await
@@ -5536,7 +5536,7 @@ async fn statistics_after_overwrite_race_then_restart(update_first: bool, overwr
         let head = head.clone();
         setup
             .faults
-            .arm(Op::Cas, move |path| path.as_ref() == head, Fault::Hold);
+            .arm(Op::Cas, move |path| path.as_ref() == head, Fault::Stall);
     };
 
     run(

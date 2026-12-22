@@ -752,7 +752,11 @@ async fn a_writer_opens_a_provider_during_a_commit() {
     writer.insert(1, 1).await.expect("commit first row");
 
     let writer = Arc::new(writer);
-    requests.arm(Op::Cas, |path| path.filename() == Some("head"), Fault::Hold);
+    requests.arm(
+        Op::Cas,
+        |path| path.filename() == Some("head"),
+        Fault::Stall,
+    );
     let commit = tokio::spawn({
         let writer = Arc::clone(&writer);
         async move { writer.insert(2, 2).await }
