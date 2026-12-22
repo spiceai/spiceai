@@ -32,7 +32,7 @@ use datafusion::common::Statistics;
 use datafusion::datasource::TableType;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{FutureExt, StreamExt, TryStreamExt};
@@ -392,6 +392,7 @@ impl NativeTextQuery {
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
+        limit: Option<usize>,
     ) -> Result<Vec<RecordBatch>> {
         let table = &self.table;
         let catalog = table
@@ -491,9 +492,17 @@ impl NativeTextQuery {
             "Executed native Cayenne full-text search"
         );
         let hits = match self.query {
-            // Unordered and unscored: rows that fail a filter can go before any other column is
-            // read. DataFusion applies the filters again above this scan.
-            LocalTextQuery::Match => self.filter_hits(state, store, &live, hits, filters).await?,
+            // Unordered and unscored: rows that fail a filter go before any other column is
+            // read, and once `limit` rows pass, the rest are not read.
+            LocalTextQuery::Match => {
+                let mut hits = self
+                    .filter_hits(state, store, &live, hits, filters, limit)
+                    .await?;
+                if let Some(limit) = limit {
+                    hits.truncate(limit);
+                }
+                hits
+            }
             LocalTextQuery::Search { .. } => hits,
         };
         let batches = self.hydrate(store, &live, &hits, projection).await?;
@@ -502,7 +511,9 @@ impl NativeTextQuery {
     }
 
     /// The hits whose rows pass `filters`, evaluated on only the columns the filters name,
-    /// read for the hit rows. Keeps every hit when the filters cannot be evaluated here.
+    /// read for the hit rows. With a `limit`, stops reading files once at least `limit` hits
+    /// pass. `filters` are the ones [`TableProvider::supports_filters_pushdown`] reported
+    /// `Exact`, so a filter that cannot be evaluated here is an error.
     async fn filter_hits(
         &self,
         state: &dyn Session,
@@ -510,9 +521,11 @@ impl NativeTextQuery {
         live: &BTreeMap<String, LiveFile>,
         hits: Vec<(String, u64, Option<f32>)>,
         filters: &[Expr],
+        limit: Option<usize>,
     ) -> Result<Vec<(String, u64, Option<f32>)>> {
-        let Some(predicate) = datafusion::logical_expr::utils::conjunction(filters.iter().cloned())
-        else {
+        let Some(predicate) = datafusion::logical_expr::utils::conjunction(
+            datafusion::logical_expr::expr_rewriter::unnormalize_cols(filters.iter().cloned()),
+        ) else {
             return Ok(hits);
         };
         if hits.is_empty() {
@@ -521,22 +534,16 @@ impl NativeTextQuery {
         let table_schema = self.table.table_schema();
         let mut fields = Vec::new();
         for column in predicate.column_refs() {
-            match table_schema.field_with_name(&column.name) {
-                Ok(field) => fields.push(Arc::new(field.clone())),
-                Err(_) => return Ok(hits),
-            }
+            fields.push(Arc::new(
+                table_schema.field_with_name(&column.name)?.clone(),
+            ));
         }
         fields.sort_by(|a, b| a.name().cmp(b.name()));
         fields.dedup_by(|a, b| a.name() == b.name());
         let fields = Fields::from(fields);
         let filter_schema = Arc::new(Schema::new(fields.clone()));
-        let Ok(df_schema) = datafusion::common::DFSchema::try_from(filter_schema.as_ref().clone())
-        else {
-            return Ok(hits);
-        };
-        let Ok(physical) = state.create_physical_expr(predicate, &df_schema) else {
-            return Ok(hits);
-        };
+        let df_schema = datafusion::common::DFSchema::try_from(filter_schema.as_ref().clone())?;
+        let physical = state.create_physical_expr(predicate, &df_schema)?;
 
         // Hits are in file and row order: one read per file, of the filter columns only.
         let mut groups: Vec<(String, Vec<u64>)> = Vec::new();
@@ -555,7 +562,7 @@ impl NativeTextQuery {
                 .clone();
             reads.push((name, location, rows));
         }
-        let kept: Vec<Vec<(String, u64, Option<f32>)>> = futures::stream::iter(reads)
+        let mut files = futures::stream::iter(reads)
             .map(|(name, location, rows)| {
                 let table = Arc::clone(&self.table);
                 let store = Arc::clone(store);
@@ -581,10 +588,15 @@ impl NativeTextQuery {
                     )
                 }
             })
-            .buffered(self.config.hydrate_concurrency.get())
-            .try_collect()
-            .await?;
-        Ok(kept.into_iter().flatten().collect())
+            .buffered(self.config.hydrate_concurrency.get());
+        let mut kept = Vec::new();
+        while let Some(file) = files.try_next().await? {
+            kept.extend::<Vec<_>>(file);
+            if limit.is_some_and(|limit| kept.len() >= limit) {
+                break;
+            }
+        }
+        Ok(kept)
     }
 
     /// The output rows for `hits`, in `hits` order, with `projection` of [`Self::schema`].
@@ -837,24 +849,73 @@ impl TableProvider for NativeTextQuery {
         TableType::Base
     }
 
+    /// `text_match` applies a filter exactly when it reads only table columns and can be
+    /// evaluated row by row (no subquery, no volatile function): `filter_hits` evaluates it
+    /// on the hit rows. With every filter exact, DataFusion pushes a `LIMIT` into the scan.
+    /// `text_search` applies none: its hits are ranked first.
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
+        let schema = self.table.table_schema();
+        Ok(filters
+            .iter()
+            .map(|filter| match self.query {
+                LocalTextQuery::Match if row_filter(filter, &schema) => {
+                    TableProviderFilterPushDown::Exact
+                }
+                _ => TableProviderFilterPushDown::Unsupported,
+            })
+            .collect())
+    }
+
     async fn scan(
         &self,
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
-        _limit: Option<usize>,
+        limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let projected = match projection {
             Some(projection) => Arc::new(self.schema.project(projection)?),
             None => self.schema(),
         };
-        let batches = self.batches(state, projection, filters).await?;
+        let batches = self.batches(state, projection, filters, limit).await?;
         Ok(MemorySourceConfig::try_new_exec(
             &partition(batches, self.query, state.config().target_partitions()),
             projected,
             None,
         )?)
     }
+}
+
+/// Whether `filter` reads only columns of `schema` and can be evaluated on each row alone.
+fn row_filter(filter: &Expr, schema: &Schema) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    if filter.is_volatile() {
+        return false;
+    }
+    let mut row_only = true;
+    // The closure never fails.
+    let _ = filter.apply(|expr| {
+        row_only &= match expr {
+            Expr::Column(column) => schema.field_with_name(&column.name).is_ok(),
+            Expr::ScalarSubquery(_)
+            | Expr::InSubquery(_)
+            | Expr::Exists(_)
+            | Expr::OuterReferenceColumn(..)
+            | Expr::Placeholder(_)
+            | Expr::AggregateFunction(_)
+            | Expr::WindowFunction(_) => false,
+            _ => true,
+        };
+        Ok(if row_only {
+            TreeNodeRecursion::Continue
+        } else {
+            TreeNodeRecursion::Stop
+        })
+    });
+    row_only
 }
 
 /// The names of the files in `live` whose statistics prove that no row passes `predicate`.
