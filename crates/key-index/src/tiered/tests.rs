@@ -1520,9 +1520,80 @@ fn runs_read_back_are_counted_by_a_step_and_merge_and_rewrite_as_built_ones_do()
         merged.counted_file_rows().map(<[u64]>::to_vec),
         Some(rows_by_file(merged))
     );
-    let mut rows = rows_by_file(merged);
-    rows.sort_unstable();
-    assert_eq!(rows, [11, 40, 50, 300], "d, c, f and a keep every row");
+    let by_file: BTreeMap<String, u64> = merged
+        .files()
+        .iter()
+        .map(ToString::to_string)
+        .zip(merged.file_rows().iter().copied())
+        .collect();
+    let expected: BTreeMap<String, u64> = [("a", 300), ("c", 40), ("d", 11), ("f", 50)]
+        .into_iter()
+        .map(|(file, rows)| (file.to_string(), rows))
+        .collect();
+    assert_eq!(by_file, expected, "each kept file keeps every row");
+}
+
+/// A merge step counts a run read back that has lost a file, as a rewrite
+/// step does, whether the file retired after the run was published or was
+/// already gone when it was: the step that finds nothing to merge or rewrite
+/// asks its budget for nothing, and no step is due after it.
+#[test]
+fn a_merge_step_counts_a_run_read_back_that_lost_a_file() {
+    let read_back = || {
+        let built = run_of_keys(&[
+            ("a", (0..300).collect()),
+            ("b", (0..7).collect()),
+            ("c", (1_000..1_040).collect()),
+        ]);
+        IndexRun::from_bytes(&built.to_bytes()).expect("reads back")
+    };
+    let live = |names: &[&'static str]| names.iter().copied().collect::<HashSet<&str>>();
+    let retired_later = TieredIndex::new(encoder());
+    retired_later.publish(vec![read_back()], &[]);
+    retired_later.publish(vec![], &["b"]);
+    // `b` was compacted away before the run was published.
+    let gone_at_publish = TieredIndex::new(encoder());
+    gone_at_publish.publish_visible(vec![read_back()], &live(&["a", "c"]));
+
+    for index in [&retired_later, &gone_at_publish] {
+        assert!(!index.view().covers("b"));
+        // Kept out of the step: a filter rebuild is a step's work too.
+        while index.rebuild_overfull_filter() {}
+        assert_eq!(counted(index), [""; 0]);
+        assert!(index.rewrite_due(), "a step has to count the run");
+        assert!(index.merge_due(usize::MAX), "a step has to count the run");
+
+        // 7 of the run's 347 rows are retired: nothing to merge or rewrite.
+        let mut budget = Asked::answering(index, true);
+        assert!(!index.merge_step_within(&mut budget).expect("merge step"));
+        assert_eq!(budget.reserved, [], "nothing was built, so nothing asked");
+        let [run] = &index.view().run_list()[..] else {
+            panic!("one run");
+        };
+        assert_eq!(run.counted_file_rows(), Some(&[300, 7, 40][..]));
+        assert!(!index.rewrite_due());
+        assert!(!index.merge_due(usize::MAX));
+    }
+
+    // `a` leaves the files a reader sees: 307 of the 347 rows are retired
+    // now, and the merge step, with no merge to make, rewrites the run.
+    assert_eq!(gone_at_publish.reconcile(&live(&["c"])), 1);
+    assert!(gone_at_publish.rewrite_due());
+    let mut budget = Asked::answering(&gone_at_publish, true);
+    assert!(
+        gone_at_publish
+            .merge_step_within(&mut budget)
+            .expect("merge step")
+    );
+    assert_eq!(budget.reserved.len(), 1, "the rewritten run was reserved");
+    let [rewritten] = &gone_at_publish.view().run_list()[..] else {
+        panic!("one run");
+    };
+    assert_eq!(rewritten.files().len(), 1);
+    assert_eq!(&*rewritten.files()[0], "c");
+    assert_eq!(rewritten.counted_file_rows(), Some(&[40][..]));
+    assert_eq!(rows_by_file(rewritten), [40]);
+    assert!(!gone_at_publish.rewrite_due());
 }
 
 /// A run is rewritten for the rows it lost, not the files: with three small

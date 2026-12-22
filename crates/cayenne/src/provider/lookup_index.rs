@@ -5931,6 +5931,93 @@ mod tests {
         .expect("state")
     }
 
+    /// A run read back from its persisted bytes, as a reopened table loads
+    /// it, has not had the rows of each of its files counted. When one of its
+    /// files retires, one background pass counts it; with under a quarter of
+    /// its rows retired the pass leaves it as it is, and no other pass is
+    /// started. When more retire, the run is rewritten without them. A
+    /// lookup selects exactly the rows of the live files throughout.
+    #[tokio::test]
+    async fn a_loaded_run_that_loses_a_file_is_counted_by_one_background_pass() {
+        const FILES: usize = 5;
+        let pool = unbounded_pool();
+        let names: Vec<String> = (0..FILES).map(|file| format!("f{file}.vortex")).collect();
+        let tenants = |files: std::ops::Range<usize>| -> Vec<(String, i64)> {
+            files
+                .map(|file| (names[file].clone(), i64::try_from(file).expect("small")))
+                .collect()
+        };
+        // One run of five files, as one write makes it.
+        let (bytes, heap_bytes) = {
+            let built = tenant_state(&pool);
+            let batches: Vec<(&str, u64, RecordBatch)> = tenants(0..FILES)
+                .iter()
+                .zip(&names)
+                .map(|((_, own), name)| (name.as_str(), 0, merge_test_batch(*own)))
+                .collect();
+            write(&built, &batches).await;
+            let runs = built.shapes.load()[0].index.view().run_list();
+            let [run] = &runs[..] else {
+                panic!("one run of five files");
+            };
+            (run.to_bytes(), run.heap_bytes())
+        };
+
+        let state = tenant_state(&pool);
+        let loaded = LoadedRuns {
+            runs: vec![vec![IndexRun::from_bytes(&bytes).expect("reads back")]],
+            bytes: bytes.len() as u64,
+            reservation: state.account.try_reserve_lookup_index(heap_bytes),
+            refused: false,
+        };
+        let live: HashSet<String> = names.iter().cloned().collect();
+        assert!(state.publish_loaded(loaded, &live, false));
+        let shapes = state.shapes.load_full();
+        let index = &shapes[0].index;
+        assert_eq!(state.account.snapshot().lookup_index, state.run_bytes());
+        assert!(
+            !state.maybe_merge(),
+            "no file has retired: nothing to count"
+        );
+        assert_merge_test_rows(&state, &tenants(0..FILES), &[], "as loaded");
+
+        // `f4` retires while the one slot for background work is taken, so
+        // that no pass has run yet.
+        state.merging.store(true, Ordering::Release);
+        reconcile_files(&state, "one retired", &names[..4]);
+        assert!(index.rewrite_due(), "the loaded run has to be counted");
+        assert_merge_test_rows(&state, &tenants(0..4), &[4], "before the count");
+        state.merging.store(false, Ordering::Release);
+        assert!(state.maybe_merge(), "one pass is started to count it");
+        assert_eq!(settled_runs(&state).await, vec![1]);
+        // 5 of its 25 rows are retired, under a quarter: it stays as it is.
+        assert!(!index.rewrite_due());
+        assert!(!state.maybe_merge(), "and no other pass is started");
+        assert_eq!(state.merge_wanted.load(Ordering::Acquire), 0);
+        let runs = index.view().run_list();
+        let [kept] = &runs[..] else {
+            panic!("one run");
+        };
+        assert_eq!(kept.to_bytes(), bytes, "counted, not rewritten");
+        assert_eq!(state.account.snapshot().lookup_index, state.run_bytes());
+        assert_merge_test_rows(&state, &tenants(0..4), &[4], "after the count");
+
+        // `f3` retires too: 10 of the 25 rows, and the run is rewritten.
+        reconcile_files(&state, "two retired", &names[..3]);
+        assert_eq!(settled_runs(&state).await, vec![1]);
+        let runs = index.view().run_list();
+        let [rewritten] = &runs[..] else {
+            panic!("one run");
+        };
+        let mut files: Vec<String> = rewritten.files().iter().map(ToString::to_string).collect();
+        files.sort();
+        assert_eq!(files, names[..3]);
+        assert!(!index.rewrite_due());
+        assert!(!state.maybe_merge(), "nothing is left to do");
+        assert_eq!(state.account.snapshot().lookup_index, state.run_bytes());
+        assert_merge_test_rows(&state, &tenants(0..3), &[3, 4], "after the rewrite");
+    }
+
     /// When the pool has no room for the merge that is due, a run that lost
     /// most of its files is rewritten instead, and the run it replaces is
     /// let go at once, so that what it returns is there for the merge: with
