@@ -908,6 +908,12 @@ pub async fn run(
         if let Some(h) = df.cpu_runtime() {
             tokio_handles.push(("cpu", h.clone()));
         }
+        if let Some(h) = df.dedicated_ingest_runtime() {
+            tokio_handles.push(("otlp_ingest", h.clone()));
+        }
+        if let Some(h) = df.interactive_runtime() {
+            tokio_handles.push(("interactive", h.clone()));
+        }
         if let Some(h) = df.refresh_runtime() {
             tokio_handles.push(("refresh", h.clone()));
         }

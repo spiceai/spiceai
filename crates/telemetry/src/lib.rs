@@ -29,6 +29,8 @@ pub mod meter;
 pub mod metrics_reader;
 pub mod noop;
 pub mod reader;
+#[cfg(target_os = "linux")]
+mod thread_cpu;
 pub mod timing;
 pub mod tracers;
 
@@ -641,6 +643,9 @@ pub fn register_tokio_runtime_metrics(handles: Vec<(&'static str, tokio::runtime
     }
     let handles: std::sync::Arc<[(&'static str, tokio::runtime::Handle)]> = handles.into();
     let meter = global::meter("tokio_runtime");
+
+    #[cfg(target_os = "linux")]
+    thread_cpu::register(&meter);
 
     let h = std::sync::Arc::clone(&handles);
     let _ = meter
