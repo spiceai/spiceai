@@ -190,15 +190,16 @@ impl Protocol {
             !state.reached_log && !state.leaked
         }
     }
-    /// After an attempt that did not apply: run another if the mode allows,
-    /// else end.
-    fn after_failed_attempt(&self, state: &mut State, retry_allowed: bool) {
-        if retry_allowed && state.attempts < ATTEMPTS {
-            state.stage = Stage::Idle;
-            state.retried = true;
-        } else {
-            state.stage = Stage::Done;
-        }
+}
+
+/// After an attempt that did not apply: run another if `retry_allowed` and
+/// attempts are left, else end.
+fn after_failed_attempt(state: &mut State, retry_allowed: bool) {
+    if retry_allowed && state.attempts < ATTEMPTS {
+        state.stage = Stage::Idle;
+        state.retried = true;
+    } else {
+        state.stage = Stage::Done;
     }
 }
 
@@ -354,7 +355,7 @@ impl Model for Protocol {
                     state.marked = true;
                 }
                 let retry = !state.marked || self.mode("retry-after-leaked-hold");
-                self.after_failed_attempt(&mut state, retry);
+                after_failed_attempt(&mut state, retry);
                 if state.stage == Stage::Done {
                     state.conflict = true;
                 }
@@ -381,7 +382,7 @@ impl Model for Protocol {
                 state.hold = false;
                 self.end_unknown(&mut state);
                 if self.mode("retry-after-lost-answer") {
-                    self.after_failed_attempt(&mut state, true);
+                    after_failed_attempt(&mut state, true);
                 }
             }
             Action::LostInFlight => {
@@ -389,7 +390,7 @@ impl Model for Protocol {
                 state.hold = false;
                 self.end_unknown(&mut state);
                 if self.mode("retry-after-lost-answer") {
-                    self.after_failed_attempt(&mut state, true);
+                    after_failed_attempt(&mut state, true);
                 }
             }
             Action::Cancel | Action::CancelLeakingHold => {
