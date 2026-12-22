@@ -94,9 +94,10 @@ use vortex_session::VortexSession;
 /// ctx`). Every compressor below starts from this session, which keeps only the
 /// schemes whose encodings those editions permit.
 ///
-/// Its writes run on whichever Tokio runtime calls them. A default session instead binds the
-/// runtime found on the thread that first touches it, and has none when that thread is outside
-/// Tokio, which fails every later write with `Runtime handle not configured`.
+/// Its writes spawn on the Tokio runtime current where they run, so a write must run inside
+/// one; every Cayenne write does. A default session instead binds the runtime found on the
+/// thread that first touches it, and has none when that thread is outside Tokio, which fails
+/// every later write with `Runtime handle not configured`.
 static WRITE_SESSION: LazyLock<VortexSession> =
     LazyLock::new(|| VortexSession::default().with_tokio());
 
