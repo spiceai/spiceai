@@ -116,7 +116,7 @@ impl MultiSink {
         let parent = &self.parent.table_provider;
         let name = copy.child_dataset_name();
         let accelerator = copy.child_accelerator();
-        let rows = if let Some((sql, io_runtime)) = copy.child_refresh_sql().await {
+        let rows = if let Some((refresh, io_runtime)) = copy.child_refresh().await {
             let mut ctx = RefreshTask::create_refresh_df_context(
                 Arc::clone(parent),
                 &name,
@@ -130,16 +130,18 @@ impl MultiSink {
                 .config_mut()
                 .set_extension(Arc::new(CurrentScanView));
             let mut filters = Vec::new();
-            sql.extend_effective_partition_filters(&mut filters);
-            get_data(
-                &mut ctx,
-                name.clone(),
-                Arc::clone(parent),
-                Some(sql.to_sql()),
-                filters,
-            )
-            .await
-            .map_err(retry_from_df_error)?
+            filters.extend(RefreshTask::refresh_window_filter(
+                &refresh,
+                &parent.schema(),
+                &accelerator.schema(),
+            ));
+            let sql = refresh.sql.map(|sql| {
+                sql.extend_effective_partition_filters(&mut filters);
+                sql.to_sql()
+            });
+            get_data(&mut ctx, name.clone(), Arc::clone(parent), sql, filters)
+                .await
+                .map_err(retry_from_df_error)?
         } else {
             let plan = parent
                 .scan(&state, None, &[], None)

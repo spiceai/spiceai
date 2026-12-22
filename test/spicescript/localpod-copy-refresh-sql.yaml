@@ -1,6 +1,6 @@
 name: localpod-copy-refresh-sql
 duration: 45s
-description: A localpod copy keeps the filter in its refresh_sql after its parent refreshes
+description: Localpod copies keep their refresh_sql and time window after their parent refreshes
 sources:
   src: { kind: postgres }
 spicepod:
@@ -17,26 +17,37 @@ spicepod:
     - from: localpod:events
       name: events_copy
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_sql: 'SELECT * FROM events_copy WHERE id <= 10' }
+    - from: localpod:events
+      name: events_recent
+      time_column: created_at
+      time_format: timestamptz
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_data_window: 1d }
 defaults:
   compare-variants: false
 steps:
   - source-exec:
       src: |
-        CREATE TABLE events (id int NOT NULL, v text NOT NULL);
-        INSERT INTO events SELECT i, 'a' FROM generate_series(1, 100) i;
+        CREATE TABLE events (id int NOT NULL, v text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+        INSERT INTO events (id, v) SELECT i, 'a' FROM generate_series(1, 100) i;
+        UPDATE events SET created_at = '2000-01-01' WHERE id = 1;
   - start: {}
   - query: SELECT count(*) AS n FROM events_copy
     expect: { rows: [['10']] }
     eventually: 15s
-  - source-exec: { src: "INSERT INTO events VALUES (101, 'a')" }
+  - &check_recent
+    query: SELECT id, v FROM events_recent
+    expect: { oracle: src }
+    oracle-sql: SELECT id, v FROM events WHERE created_at > now() - INTERVAL '1 day'
+  - source-exec: { src: "INSERT INTO events (id, v) VALUES (101, 'a')" }
   - refresh: events
   - query: SELECT count(*) AS n FROM events
     expect: { rows: [['101']] }
   - query: SELECT count(*) AS n FROM events_copy
     expect: { rows: [['10']] }
     eventually: 15s
+  - *check_recent
 
-  - source-exec: { src: "INSERT INTO events VALUES (0, 'new')" }
+  - source-exec: { src: "INSERT INTO events (id, v) VALUES (0, 'new')" }
   - refresh: events
   - &check_parent
     query: SELECT count(*) AS n FROM events
@@ -45,7 +56,9 @@ steps:
     query: SELECT id, v FROM events_copy
     expect: { oracle: src }
     oracle-sql: SELECT id, v FROM events WHERE id <= 10
+  - *check_recent
 
   - restart: {}
   - *check_parent
   - *check_copy
+  - *check_recent

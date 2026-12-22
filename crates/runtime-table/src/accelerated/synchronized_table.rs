@@ -28,7 +28,7 @@ use crate::accelerated::AcceleratedTable;
 use crate::accelerated::caching::{
     CacheRefreshHelper, InFlightRevalidations, SynchronizedCacheTarget, SynchronizedChildren,
 };
-use crate::accelerated::refresh::{Refresh, RefreshSQL, Refresher};
+use crate::accelerated::refresh::{Refresh, Refresher};
 
 #[cfg(test)]
 mod tests;
@@ -107,10 +107,11 @@ impl SynchronizedTable {
         self
     }
 
-    pub(super) async fn child_refresh_sql(&self) -> Option<(RefreshSQL, Handle)> {
+    pub(super) async fn child_refresh(&self) -> Option<(Refresh, Handle)> {
         let (refresh, io_runtime) = self.child_refresh.as_ref()?;
-        let sql = refresh.read().await.sql.clone()?;
-        Some((sql, io_runtime.clone()))
+        let refresh = refresh.read().await;
+        (refresh.sql.is_some() || refresh.period.is_some())
+            .then(|| (refresh.clone(), io_runtime.clone()))
     }
 
     /// The type rewrites of the copy's engine, which can differ from its parent's.
