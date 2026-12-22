@@ -2751,6 +2751,23 @@ impl CayenneAccelerator {
         Self::get_vortex_config_with_footer_cache(table_name, source, None, &workload).await
     }
 
+    async fn table_config(
+        &self,
+        table_name: &str,
+        source: &dyn AccelerationSource,
+        workload: &autotune::WorkloadProfile,
+    ) -> Result<cayenne::metadata::VortexConfig> {
+        let mut config = Self::get_vortex_config_with_footer_cache(
+            table_name,
+            source,
+            self.footer_cache_mb,
+            workload,
+        )
+        .await?;
+        config.spill_compression = self.spill_compression;
+        Ok(config)
+    }
+
     async fn get_vortex_config_with_footer_cache(
         table_name: &str,
         source: &dyn AccelerationSource,
@@ -3886,14 +3903,7 @@ impl CayenneAccelerator {
             on_conflict.as_ref(),
         )
         .with_placement(placement);
-        let mut vortex_config = Self::get_vortex_config_with_footer_cache(
-            table_name,
-            source,
-            self.footer_cache_mb,
-            &workload,
-        )
-        .await?;
-        vortex_config.spill_compression = self.spill_compression;
+        let mut vortex_config = self.table_config(table_name, source, &workload).await?;
         if layout == PartitionLayout::FileTags
             && let Some(acceleration) = acceleration
         {
@@ -6237,14 +6247,7 @@ impl DataAccelerator for CayenneAccelerator {
                 &stored_primary_keys,
                 partition_on_conflict.as_ref(),
             );
-            let mut vortex_config = Self::get_vortex_config_with_footer_cache(
-                &table_name,
-                source,
-                self.footer_cache_mb,
-                &workload,
-            )
-            .await?;
-            vortex_config.spill_compression = self.spill_compression;
+            let mut vortex_config = self.table_config(&table_name, source, &workload).await?;
             // Partitioned tables are excluded from v1 schema evolution
             // (per-partition catalog tables would evolve lazily as each
             // partition opens, leaving mixed schemas across partitions); keep
@@ -8556,8 +8559,8 @@ mod tests {
     /// `register_data_accelerator!` ignores its argument, so registering through it would
     /// build the engine with `new()` and drop the operator's setting while every direct
     /// test stayed green. This goes through the constructor the slice actually holds.
-    #[test]
-    fn the_registered_constructor_forwards_the_runtime_config() {
+    #[tokio::test]
+    async fn the_registered_constructor_forwards_the_runtime_config() {
         use data_accelerator_api::{
             AcceleratorRuntimeConfig, CayenneRuntimeConfig, DATA_ACCELERATOR_REGISTRATIONS,
         };
@@ -8579,12 +8582,21 @@ mod tests {
             .downcast_ref::<CayenneAccelerator>()
             .expect("the Cayenne registration builds a CayenneAccelerator");
 
+        let source = TestAccelerationSource::new("orders").with_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            ..Default::default()
+        });
+        let config = cayenne
+            .table_config("orders", &source, &autotune::WorkloadProfile::default())
+            .await
+            .expect("build the table config used for both base tables and partitions");
         assert_eq!(
-            cayenne.spill_compression,
+            config.spill_compression,
             datafusion::config::SpillCompression::Zstd
         );
         assert_eq!(
-            cayenne.footer_cache_mb(),
+            config.footer_cache_mb,
             Some(321),
             "the registered constructor must pass the runtime config to the engine"
         );

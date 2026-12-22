@@ -596,32 +596,32 @@ impl DataFusionBuilder {
     }
 
     /// Resolve the spill filesystem and create the working directory off the async executor.
-    pub(crate) async fn build_async(self) -> DataFusion {
+    pub(crate) async fn build_async(self) -> Result<DataFusion, Box<super::Error>> {
         let directory = self.temp_directory.clone();
-        // During startup the subscriber is scoped to the builder future. Carry
-        // it onto the blocking thread so filesystem errors reach the operator.
+        // Carry the startup subscriber to the blocking thread for the capacity warning.
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let manager = match tokio::task::spawn_blocking(move || {
+        let manager = tokio::task::spawn_blocking(move || {
             tracing::dispatcher::with_default(&dispatch, || {
                 spill_disk_manager(directory.as_deref())
             })
         })
         .await
-        {
-            Ok(manager) => manager,
-            Err(error) => unreachable!("Failed to initialize the spill disk manager: {error}"),
-        };
-        self.build_with_disk_manager(manager)
+        .map_err(|error| super::Error::SpillDirectory {
+            path: spill_path(self.temp_directory.as_deref()),
+            source: datafusion::error::DataFusionError::from_join_error(error),
+        })??;
+        Ok(self.build_with_disk_manager(manager))
     }
 
     /// Builds the `DataFusion` instance.
     ///
     /// # Panics
     ///
-    /// Panics if the `DataFusion` instance cannot be built due to errors in registering functions or schemas.
+    /// Panics if spill storage, functions or schemas cannot be initialized.
     #[must_use]
     pub fn build(self) -> DataFusion {
-        let manager = spill_disk_manager(self.temp_directory.as_deref());
+        let manager = spill_disk_manager(self.temp_directory.as_deref())
+            .unwrap_or_else(|error| panic!("{error}"));
         self.build_with_disk_manager(manager)
     }
 
@@ -1686,36 +1686,32 @@ fn spill_limit(available: u64) -> u64 {
     DEFAULT_MAX_TEMP_DIRECTORY_SIZE.min(available - available.div_ceil(5))
 }
 
-fn spill_disk_manager(directory: Option<&str>) -> Arc<DiskManager> {
-    let path = directory.map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+fn spill_path(directory: Option<&str>) -> std::path::PathBuf {
+    directory.map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+}
+
+fn spill_disk_manager(directory: Option<&str>) -> Result<Arc<DiskManager>, Box<super::Error>> {
+    let path = spill_path(directory);
     let mut builder = DiskManager::builder();
-    if let Some((available, _)) = path
+    let space = path
         .to_str()
-        .and_then(data_accelerator_api::storage::disk_space_bytes)
-    {
+        .and_then(data_accelerator_api::storage::disk_space_bytes);
+    if let Some((available, _)) = space {
         builder.set_max_temp_directory_size(spill_limit(available));
-    } else {
-        tracing::warn!(path = %path.display(), "Could not determine available spill space, keeping the DataFusion default limit");
     }
     if directory.is_some() {
         builder.set_mode(DiskManagerMode::Directories(vec![path.clone()]));
     }
-    match builder.build() {
-        Ok(manager) => Arc::new(manager),
-        Err(error) => {
-            tracing::error!(
-                path = %path.display(),
-                "Cannot create the configured temporary directory, disabling disk spill: {error}"
-            );
-            let Ok(disabled) = DiskManager::builder()
-                .with_mode(DiskManagerMode::Disabled)
-                .build()
-            else {
-                unreachable!("Disabling spill does not access the filesystem");
-            };
-            Arc::new(disabled)
-        }
+    let manager = builder
+        .build()
+        .map_err(|source| super::Error::SpillDirectory {
+            path: path.clone(),
+            source,
+        })?;
+    if space.is_none() {
+        tracing::warn!(path = %path.display(), "Could not determine available spill space, keeping the DataFusion default limit");
     }
+    Ok(Arc::new(manager))
 }
 
 fn build_query_runtime_env(
@@ -2547,33 +2543,31 @@ mod tests {
         );
     }
 
-    #[test]
-    fn spill_directory_error_reaches_the_startup_subscriber() {
+    #[tokio::test]
+    async fn invalid_spill_directory_stops_startup_with_path_and_cause() {
         let file = tempfile::NamedTempFile::new().expect("file in place of a directory");
-        let path = file.path().join("spill").display().to_string();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let lines = crate::tracing_util::warn_lines_emitted_by(|| {
-            runtime.block_on(async {
-                let df = cayenne_datafusion_builder(
-                    status::RuntimeStatus::new(),
-                    Arc::new(AcceleratorEngineRegistry::default()),
-                    tokio::runtime::Handle::current(),
-                )
-                .temp_directory(Some(path.clone()))
-                .build_async()
-                .await;
-                assert!(!df.ctx.runtime_env().disk_manager.tmp_files_enabled());
-            });
-        });
+        let path = file.path().join("spill");
+        let mut app = app::AppBuilder::new("test").build();
+        app.runtime.query.get_or_insert_default().temp_directory = Some(path.display().to_string());
+        let Err(error) = crate::Runtime::builder().with_app(app).try_build().await else {
+            panic!("startup accepted an invalid spill directory");
+        };
+        let message = error.to_string();
+        let crate::datafusion::Error::SpillDirectory {
+            path: failed,
+            source,
+        } = *error
+        else {
+            panic!("unexpected startup error: {message}");
+        };
+        assert_eq!(failed, path);
+        assert!(matches!(
+            source,
+            datafusion::error::DataFusionError::IoError(_)
+        ));
         assert!(
-            lines.iter().any(|line| line.contains("ERROR")
-                && line.contains("disabling disk spill")
-                && line.contains(&path)
-                && line.contains("IO error")),
-            "{lines:?}"
+            message.contains(&path.display().to_string()) && message.contains("IO error"),
+            "{message}"
         );
     }
 
@@ -2600,7 +2594,8 @@ mod tests {
         .temp_directory(Some(dir.path().display().to_string()))
         .compaction_memory_fraction(Some(0.25))
         .build_async()
-        .await;
+        .await
+        .expect("valid spill directory");
         let query_env = df.ctx.runtime_env();
         let compaction_env = df.compaction_runtime_env().expect("compaction environment");
         assert!(Arc::ptr_eq(

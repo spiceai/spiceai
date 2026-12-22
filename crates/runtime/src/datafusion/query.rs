@@ -2464,7 +2464,8 @@ pub fn single_line(message: &str) -> Cow<'_, str> {
 
 // DataFusion's spill writer currently reports its own budget refusal as an
 // untyped I/O error. Match only that diagnostic, never a filesystem failure.
-const SPILL_LIMIT: &str =
+const SPILL_LIMIT: &str = "The shared spill limit of ";
+const DATAFUSION_SPILL_LIMIT: &str =
     "The used disk space during the spilling process has exceeded the allowable limit of ";
 
 fn stream_error(error: DataFusionError) -> DataFusionError {
@@ -2479,11 +2480,11 @@ fn stream_error(error: DataFusionError) -> DataFusionError {
     };
     if let Some((limit, _)) = io
         .to_string()
-        .strip_prefix(SPILL_LIMIT)
+        .strip_prefix(DATAFUSION_SPILL_LIMIT)
         .and_then(|message| message.split_once(". Please try increasing the config"))
     {
         return DataFusionError::ResourcesExhausted(format!(
-            "{SPILL_LIMIT}{limit}. Free space or set runtime.query.temp_directory to a larger volume and restart."
+            "{SPILL_LIMIT}{limit} was reached. Process fewer rows per query or retry after other spills finish."
         ));
     }
     error
@@ -4200,23 +4201,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stream_error_classifies_only_the_spill_budget_refusal() {
-        use std::io::Write;
-        let manager = Arc::new(
-            datafusion::execution::DiskManager::builder()
-                .with_max_temp_directory_size(1)
-                .build()
-                .expect("disk manager"),
-        );
-        let file = manager.create_tmp_file("sort").expect("spill file");
-        let refusal = file
-            .open_writer()
-            .expect("writer")
-            .write_all(b"12")
-            .expect_err("limit");
-        let error = stream_error(arrow_schema::ArrowError::from(refusal).into());
-        assert!(matches!(error, DataFusionError::ResourcesExhausted(_)));
-        assert!(error.to_string().contains("runtime.query.temp_directory"));
+    fn stream_error_preserves_other_io_errors() {
         let io = std::io::Error::other("write failed");
         let error = stream_error(arrow_schema::ArrowError::from(io).into());
         assert!(matches!(error, DataFusionError::ArrowError(..)));

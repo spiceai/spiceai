@@ -351,7 +351,18 @@ impl RuntimeBuilder {
         self
     }
 
+    /// # Panics
+    /// Panics if the query engine cannot start. Use [`Self::try_build`] to
+    /// report spill directory failures to the operator.
     pub async fn build(self) -> Runtime {
+        self.try_build()
+            .await
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// # Errors
+    /// Returns the startup error if the query engine cannot initialize spill storage.
+    pub async fn try_build(self) -> Result<Runtime, Box<crate::datafusion::Error>> {
         // Initialize DataFusion tracer for span context propagation across async boundaries
         if let Err(e) = telemetry::tracers::init_datafusion_tracer() {
             tracing::warn!(
@@ -773,7 +784,7 @@ impl RuntimeBuilder {
             df_builder = df_builder.max_parallel_accelerated_refreshes(dataset_parallelism);
         }
 
-        let mut df = df_builder.build_async().await;
+        let mut df = df_builder.build_async().await?;
         df.state_location_check.clone_from(&state_location_check);
 
         if let Some(callback) = self.datafusion_configuration_fn {
@@ -880,7 +891,7 @@ impl RuntimeBuilder {
 
         register_udfs(&rt).await;
 
-        rt
+        Ok(rt)
     }
 
     async fn load_secrets(app: Option<&Arc<App>>) -> Secrets {
