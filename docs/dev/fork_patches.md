@@ -137,7 +137,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
 | [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
 | [tokio-rusqlite](#rusqlite-and-tokio-rusqlite) | `b10df82e3bbc4f4700562a14a3a00714cbc2f0c7` | `spiceai` |
-| [vortex](#vortex) | `0776d781dad1f38dcccc837db2c3473eee29cef6` | `ben/stateful-compression-0.93` (TEMPORARY: spiceai/vortex#118) |
+| [vortex](#vortex) | `a9c7dc13c70ef8ffcb87927edbbe89490ce11a13` | `spiceai-55` |
 
 `spiceai/spicebench` is also pinned as a git dependency but is not a fork — it is a
 Spice repository with no upstream, so nothing can drop a patch from it. It is excluded
@@ -181,6 +181,16 @@ The fork's `vortex-datafusion` is upstream's unmodified from `0.93.0`, and the
 fork's session-stored `WriteStrategyBuilder` (#6) is dropped:
 `VortexFormat::with_write_strategy` carries Cayenne's strategy explicitly.
 
+The pin's move to spiceai/vortex#115 changes only the OnPair encoding and the fork's own
+ledger, so every row below is still present at the new revision; it adds one row, the
+OnPair `LIKE` kernel backported from upstream `0.94.0`.
+
+The next move, to spiceai/vortex#118's merge, changes only the compressor and the
+write path's per-column state (`vortex-compressor`, `vortex-btrblocks`, `vortex-layout`'s
+`compressed`, `vortex-file`'s write strategy, and one `vortex` re-export) and the fork's
+ledger. It keeps every row below and adds one, per-column plan reuse across a write's chunks;
+with reuse on, the byte-capped blocks row's once-per-row-block grouping no longer runs.
+
 Fork PR #33, which made the sink honour `target_file_size_mb`, is one of those
 vendored patches — it touches `vortex-datafusion` and nothing else — so it has no
 row here. Its behaviour is covered where the code lives, by
@@ -209,7 +219,7 @@ row here. Its behaviour is covered where the code lives, by
 | `ScanBuilder::with_absolute_concurrency` (`SplitConcurrency`), splits admitted lazily (fork PR #87). Re-implemented at 0.93 on upstream's row-limit scan, which builds every split eagerly except for a filtered limit: each admitted split is built inside its one task, off the poller | The scan's split concurrency can no longer be set to the process's own figure, and every split's reads are registered before the first is polled, so a memory reservation sized per in-flight split under-reserves | build, and silent (memory) | compile-guarded by `crates/vortex/src/persistent/opener.rs`, which calls `with_absolute_concurrency`; the lazy admission by the fork's `scan::repeated_scan::tests::absolute_concurrency_bounds_registered_splits`, and one task per split by its `scan::repeated_scan::tests::scan_starts_one_task_per_split`. **GAP** for the admission: no test here counts registered splits |
 | Unsupported pushdown node bubbles `TRUE` rather than erroring; empty `IN` list handled (fork PR #8) | A predicate Vortex cannot convert fails the scan instead of degrading to "keep the row" | silent | vendored: the pushdown conversion now lives in `crates/vortex/src/convert/exprs.rs`, guarded by `test_empty_in_list_conversion_produces_boolean_literal` and the `can_be_pushed_down` unsupported-operand cases |
 | Intra-file decode parallelism — sub-split large chunk spans (fork PR #62) | Scan throughput on large chunk spans drops to single-stream decode | silent (perf) | **GAP** — a perf-only row; see [Open gaps](#open-gaps) for why it is deliberately unguarded |
-| Byte-capped data blocks for string and binary columns, with encodings chosen once per row block (`vortex-file` `WriteStrategyBuilder::with_data_block_max_bytes`, `vortex-layout` `RepartitionStrategy::with_block_size_maximum` and `CompressingStrategy::with_group_rows`, `vortex-compressor` `CompressionPlan`) | Cayenne's string and binary columns are written in 8,192-row blocks whatever their width again, so a one-row lookup reads and copies a whole block — ~12.5 MiB for ~3 KB JSON rows ([#15323](https://github.com/spiceai/spiceai/issues/15323)) — and losing only the encoding reuse makes those writes 3-4x slower. Losing `with_data_block_max_bytes` itself fails the build | silent (perf) | `crates/cayenne/src/provider/delta_encoding.rs::btrblocks_full_tier_splits_wide_string_blocks`; `crates/vortex/src/persistent/opener.rs::a_point_read_of_a_wide_column_reads_one_capped_block` |
+| Byte-capped data blocks for string and binary columns (`vortex-file` `WriteStrategyBuilder::with_data_block_max_bytes`, `vortex-layout` `RepartitionStrategy::with_block_size_maximum`). The same patch chose encodings once per row block (`CompressingStrategy::with_group_rows`, `vortex-compressor` `CompressionPlan`); with per-column plan reuse on, as Cayenne writes, the writer reuses encodings through that instead, and the grouping applies only with reuse off | Cayenne's string and binary columns are written in 8,192-row blocks whatever their width again, so a one-row lookup reads and copies a whole block — ~12.5 MiB for ~3 KB JSON rows ([#15323](https://github.com/spiceai/spiceai/issues/15323)) — and with no encoding reuse across the capped blocks those writes are 3-4x slower. Losing `with_data_block_max_bytes` itself fails the build | silent (perf) | `crates/cayenne/src/provider/delta_encoding.rs::btrblocks_full_tier_splits_wide_string_blocks`; `crates/vortex/src/persistent/opener.rs::a_point_read_of_a_wide_column_reads_one_capped_block` |
 | Per-column plan reuse across a write's chunks (`vortex-compressor` `StatefulCompressor`, `PlanReuseOptions`; `vortex-layout` `CompressingStrategy::with_stateful`; `vortex-file` `WriteStrategyBuilder::with_plan_reuse`). A port of upstream vortex-data/vortex#13439 to 0.93: each column node replays its last winning scheme while the compression ratio stays within 10% of the one it was chosen at, and searches again after 8 replays or on drift. Upstream's per-scheme FSST state and `PlanReuseScope` need encoder APIs 0.93 lacks and are left out. Child plans a scheme records through another scheme it calls directly (frame-of-reference's blocked bit-packing offsets) and Variant core storage are not reused, as upstream | Every Cayenne write searches every column's schemes again for every data block. Upstream's version of the patch measured 16% less writer CPU on a compaction of OTLP logs with bytes within 2%; reuse can choose different encodings, and so different bytes, than a search of every block | silent (perf) | `crates/cayenne/src/provider/delta_encoding.rs::a_maintenance_write_reuses_encoding_choices_across_data_blocks` (40 data blocks of one string column: 43 searches without the patch, at most 20 allowed; the same write with reuse off must search every block, and the reusing file must be compressed and within 5% of it) |
 | Chunked reads skip the chunks a known mask excludes. Upstreamed at 0.93 as `MaskFuture::peek` and `ChunkedReader`'s skip of a completed mask's unselected chunks | A key-block point read asks for every capped block of the 8,192-row range that holds its key, so on a wide column it reads more than with no cap at all (6.05 MB vs 5.72 MB in the guard) | silent (perf) | `crates/vortex/src/persistent/opener.rs::a_point_read_of_a_wide_column_reads_one_capped_block` |
 | File statistics on top of each column's defaults (`VortexWriteOptions::with_additional_file_statistics`). 0.93 records no `Sum` in a file's statistics by default, and replacing the defaults with one list would trade a string column's byte-bounded min/max for unbounded ones | Cayenne's metadata fold stops answering whole-table `SUM` and `AVG` from file statistics for every file written after the loss, and scans them instead | silent (perf) | `crates/vortex/src/persistent/sink.rs::a_written_file_records_its_column_sums` |
@@ -218,6 +228,7 @@ row here. Its behaviour is covered where the code lives, by
 | Exact default footer min/max for `Utf8`/`Binary` columns that fit the default byte bound, bounded (`Inexact`) otherwise (spiceai/vortex#110) | Footer min/max of every string column read back `Inexact`, so `footer_statistics` never reports an exact bound and `MIN`/`MAX` over short strings cannot be answered from file statistics | silent (perf) | `crates/vortex/src/persistent/mod.rs::a_short_string_columns_footer_min_max_are_exact` |
 | Split-scoped `FilterArrayPin` in `vortex-layout` (`scan::tasks::split_exec`, `layouts::FilterArrayPin`; spiceai/vortex#112) | Sequential filter conjuncts on the same column, deferred projections (`DeferredProjectionReader`), and key-block point reads drop decoded filter columns between `filter_evaluation` and `projection_evaluation`, fetching and decoding the filtered column twice per split | build, and silent (perf) | `crates/vortex/src/persistent/opener.rs::filtered_projected_scan_and_point_read_access_each_segment_once` |
 | A completed static file-statistics proof is reused without a per-split future (`vortex-file` `FileStatsLayoutReader::pruning_evaluation`; spiceai/vortex#114). A polled pruning future caches the proof. Later requests reuse a completed static proof, and validate the child's mask length when the file may contain matches | Every pruning request otherwise builds a boxed future and takes the proof cache's write lock again for a filter whose proof cannot change ([#15507](https://github.com/spiceai/spiceai/issues/15507)) | silent (perf) | `crates/vortex/src/persistent/mod.rs::a_cached_file_statistics_proof_prunes_without_polling`, which checks that the second mask for the out-of-range filter is ready before polling and that the in-range filter still receives an all-true mask |
+| `LIKE` on OnPair-compressed strings runs on the codes (`vortex-onpair` `compute/like.rs`; spiceai/vortex#115, backported from upstream vortex-data/vortex#11501, which ships from `0.94.0`, so the row goes at the next upstream merge) | `LIKE '%term%'` on an OnPair string column, such as a log body, decompresses every value again before matching; under ingest load the six `LIKE` queries of a log mix ran at about twice the CPU, and query p99 rose from 6.1 s to 11.2 s | silent (perf) | **GAP** — a perf-only row; the fork's `cargo test -p vortex-onpair --lib compute::like` checks its results against the decompressing path |
 
 ## datafusion
 
@@ -1089,7 +1100,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**80 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**81 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1252,7 +1263,7 @@ the scheduled TPC-H/TPC-DS jobs), which already trend these numbers over time an
 will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
-20. `vortex` intra-file decode parallelism; `iceberg-rust` parallel file scanning;
+20. `vortex` intra-file decode parallelism and OnPair `LIKE` on the codes; `iceberg-rust` parallel file scanning;
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
     `mistral.rs` `deepseek41` and `glm5-next` decode kernels (spiceai/mistral.rs#49), which
     no suite here trends yet — their evidence is the DGX Spark decode A/B in that PR;
