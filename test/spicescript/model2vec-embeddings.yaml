@@ -4,10 +4,10 @@ description: >
   A Model2Vec embedding model answers `/v1/embeddings` with the model's vectors
   as floats and as base64, for one text and for several, reading each text up
   to `embed_max_token_length`. The answer is the same when it comes from the
-  embeddings cache. Requests and failures are
-  counted in the metrics of the model they name, a request is a `text_embed`
-  task, and the one a vector search makes is a child of the search's query. A
-  model whose local path does not exist says so and leaves the others serving.
+  embeddings cache. Requests and failures are counted in the metrics of the
+  model they name, a request is a `text_embed` task, and the one a vector
+  search makes is a child of the search's query. A model whose local path does
+  not exist says so and leaves the others serving.
 
 # The expected vectors were worked out from the model's `tokenizer.json` and
 # `model.safetensors` with a WordPiece and a mean written for the purpose, not
@@ -65,6 +65,7 @@ steps:
         - { pointer: /data/0/embedding/2, matches: '^-0\.27086' }
   - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "potion", "input": "hello world"}' }
     expect: *hello
+  - wait-metric: { name: embeddings_cache_hits, increased-by: 1, since: before, timeout: 30s }
 
   # Base64 of the same little-endian 32-bit floats: 256 bytes, so 344 characters.
   # The pattern is the first three, leaving out each one's lowest byte, where the
