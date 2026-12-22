@@ -292,7 +292,11 @@ where
                     if !state.progress.is_whole() {
                         return Some(state.refuse(EndedEarly));
                     }
-                    return rest.map(|rest| (Ok(rest), state));
+                    // The stream's reader holds an event back until it sees whether an LF follows
+                    // its last CR, so finish that line ending.
+                    let rest = rest
+                        .or_else(|| state.progress.after_cr.then(|| Bytes::from_static(b"\n")))?;
+                    return Some((Ok(rest), state));
                 }
             }
         }
@@ -950,6 +954,27 @@ mod tests {
         let items = read_stream(cut).await;
         assert_eq!(items[0], Ok("a".to_string()));
         assert!(items[1].is_err() && items.len() == 2, "{items:?}");
+    }
+
+    /// The stream's reader waits for the byte after a CR, so an event whose last CR ends the body
+    /// would be dropped with its text.
+    #[rstest]
+    #[case::between_cr_and_lf("\r\n", 1)]
+    #[case::cr_line_endings("\r", 0)]
+    #[tokio::test]
+    async fn an_answer_that_ends_with_a_cr_is_read_whole(
+        #[case] ending: &str,
+        #[case] cut_bytes: usize,
+    ) {
+        let first = event(&chunk("a").to_string(), ending);
+        let last = event(&chunk("b").to_string().replace("null", "\"stop\""), ending);
+        let mut body = first + &last;
+        body.truncate(body.len() - cut_bytes);
+        assert!(body.ends_with('\r'));
+        assert_eq!(
+            read_stream(body).await,
+            [Ok("a".to_string()), Ok("b".to_string())]
+        );
     }
 
     /// A stream without `[DONE]` is whole only once every choice the request asked for finished.
