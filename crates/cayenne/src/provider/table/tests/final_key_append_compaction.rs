@@ -57,9 +57,10 @@ limitations under the License.
 //! refuse queries until it reloads.
 //!
 //! An append staged before such a cancelled compaction must not then commit
-//! into the snapshot the catalog replaced, and an inline flush cancelled after
-//! its commit was accepted, in its commit or before it lists its files, must
-//! not leave scans missing the rows it moved.
+//! against the table's state from before the compaction, whether the catalog
+//! replaced the snapshot or changed its files in place, and an inline flush
+//! cancelled after its commit was accepted, in its commit or before it lists
+//! its files, must not leave scans missing the rows it moved.
 //!
 //! A checkpoint of the in-memory tier stages its record, publishes its snapshot
 //! in memory and clears the tier, and only then commits the record with the
@@ -1610,7 +1611,9 @@ async fn a_subset_rewrite_keeps_a_commit_accepted_after_it_read_the_snapshot() {
     .await;
 }
 
-/// Which pass replaces the current snapshot.
+/// Which pass compacts the current snapshot: a full rewrite replaces it; a
+/// subset pass replaces it, or, on a table in the object-native location with
+/// no primary key, changes its files in place.
 #[derive(Clone, Copy, Debug)]
 enum Rewrite {
     Full,
@@ -2177,9 +2180,11 @@ async fn keyless_table_checkpointing_each_commit(
 }
 
 /// A streamed append staged before a compaction that is cancelled once its
-/// commit is accepted publishes afterwards: it is refused, rather than
-/// committed into the snapshot the catalog replaced, where a reopen would not
-/// serve rows the append reported written.
+/// commit is accepted publishes afterwards: it is refused until the table
+/// reloads. The table no longer knows what its catalog holds: the snapshot the
+/// catalog replaced, where a reopen would not serve rows the append reported
+/// written, or, for a compaction in place, the same snapshot with files and
+/// deletes the table has not loaded.
 async fn assert_an_append_staged_before_a_cancelled_compaction_is_refused(
     name: &str,
     rewrite: Rewrite,
@@ -2195,7 +2200,7 @@ async fn assert_an_append_staged_before_a_cancelled_compaction_is_refused(
             .as_ref()
             .is_err_and(|error| error.to_string().contains(REFUSED_UNTIL_RELOAD)),
         "the append staged before the cancelled {rewrite:?} compaction is refused until the table reloads, \
-         not committed into the snapshot its catalog replaced: {published:?}; a reopen serves {} rows, \
+         not committed against the state its catalog changed: {published:?}; a reopen serves {} rows, \
          {} of them the append's",
         ids.len(),
         ids.iter().filter(|id| **id >= 1_000).count()
