@@ -3469,7 +3469,7 @@ mod tests {
             (&inputs[..], "an output is an input"),
             (&[][..], "no input"),
         ] {
-            let (_, domain, table, snapshot) = compaction_in_place_fixture().await;
+            let (store, domain, table, snapshot) = compaction_in_place_fixture().await;
             let mut output = names_an_input.clone();
             output.table_id.clone_from(&table);
             let refused = domain
@@ -3488,8 +3488,21 @@ mod tests {
                     if message.contains("see the earlier error")),
                 "{case}: the log stops: {next:?}"
             );
+            // A stopped log answers no reads either, so what was saved is read
+            // back from storage.
+            let (_, opened) = Reader::open(Arc::clone(&store), Path::from("catalog"))
+                .await
+                .expect("open the log from storage");
+            let replayed = replay_state(opened).expect("replay the log").state;
+            let saved = &replayed.tables[&table];
+            let files: Vec<String> = saved
+                .snapshot_manifest(&saved.current_snapshot_id)
+                .expect("the current snapshot resolves")
+                .keys()
+                .map(ToString::to_string)
+                .collect();
             assert_eq!(
-                current_files(&domain, &table).await,
+                files,
                 ["data/a.vortex", "data/b.vortex", "data/c.vortex"],
                 "{case}: nothing changed"
             );

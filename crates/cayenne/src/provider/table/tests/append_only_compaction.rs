@@ -3801,13 +3801,14 @@ async fn a_compaction_in_place_overtaken_by_another_writer_leaves_no_half() {
     );
 }
 
-/// A pass whose merged rows were all deleted writes no file, so its read-back
-/// decides by its inputs alone. When the store refuses its record, the snapshot
-/// still names every input: the pass did not land, and the table keeps taking
-/// work. When the record lands and its answer is lost, the snapshot names no
-/// input: the pass landed, and its deletes are retired with its inputs.
+/// A pass whose merged rows were all deleted still writes one file, of no rows.
+/// When the store refuses its record, the snapshot still names every input and
+/// not the output: the pass did not land, deletes its output, and the table
+/// keeps taking work. When the record lands and its answer is lost, the
+/// snapshot names the empty output and no input: the pass landed, and its
+/// deletes are retired with its inputs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_compaction_in_place_that_writes_no_file_reads_back_by_its_inputs() {
+async fn a_compaction_in_place_of_deleted_rows_reads_back() {
     use object_store_sim::Op;
     use object_store_sim::fault::Fault;
     for (name, lost_answer) in [
@@ -3822,6 +3823,7 @@ async fn a_compaction_in_place_that_writes_no_file_reads_back_by_its_inputs() {
         let candidate = subset_candidate_of_first_two(&listed.files);
         let picked: BTreeSet<String> = candidate.paths.iter().map(|p| (*p).to_string()).collect();
         let named_before = fixture.named().await;
+        let objects_before = fixture.data_objects().await;
         if lost_answer {
             fixture.faults.arm(Op::Cas, is_head, Fault::DropResponse);
             fixture.faults.arm(Op::Get, is_head, Fault::Fail);
@@ -3865,6 +3867,31 @@ async fn a_compaction_in_place_that_writes_no_file_reads_back_by_its_inputs() {
                 live.clone(),
             ),
             "{name}: outcome ({outcome:?}), undecided, the manifest unchanged, the picked files named, refusing work, rows"
+        );
+        // The files the pass added to the snapshot, and the objects it left.
+        let current = provider.get_current_snapshot_id();
+        let added: Vec<i64> = provider
+            .catalog()
+            .get_snapshot_files(provider.table_id(), &current)
+            .await
+            .expect("the current snapshot's manifest")
+            .into_iter()
+            .filter(|file| !named_before.contains(&file.file_path))
+            .map(|file| file.row_count)
+            .collect();
+        let objects_added = fixture
+            .data_objects()
+            .await
+            .difference(&objects_before)
+            .count();
+        assert_eq!(
+            (added, objects_added),
+            if lost_answer {
+                (vec![0], 1)
+            } else {
+                (Vec::new(), 0)
+            },
+            "{name}: rows of each file added, objects added"
         );
         assert_eq!(
             fixture.reopened_ids().await,
