@@ -2577,6 +2577,9 @@ async fn attach_member(
     if let (Some(previous), Some(outcome)) = (&params.previous_slot, &setup.previous_slot) {
         super::previous_slot::report(&dataset_name, previous, outcome);
     }
+    if let Some(found) = &setup.other_inactive_slots {
+        super::previous_slot::report_inactive_generated_slots(&dataset_name, found);
+    }
 
     let rejoining = lock(&source.detached).remove(&member_key);
     // Snapshot when this slot epoch has no usable history for the table:
@@ -5034,6 +5037,7 @@ mod tests {
             column_type_oids: HashMap::new(),
             publication_tables: tables.iter().map(|t| key(t)).collect(),
             previous_slot: None,
+            other_inactive_slots: None,
         }
     }
 

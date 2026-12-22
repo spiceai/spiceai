@@ -109,8 +109,7 @@ impl ExecutorProcessOrder {
             .path()
             .as_ref()
             .rsplit_once('/')
-            .map(|(dir, _)| format!("{dir}/"))
-            .unwrap_or_default();
+            .map_or_default(|(dir, _)| format!("{dir}/"));
         Self {
             state: ObjectState::new(Arc::clone(cluster.object_store())).with_prefix(prefix),
             retry: ConflictRetry::default(),

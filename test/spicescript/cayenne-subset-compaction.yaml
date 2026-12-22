@@ -1,5 +1,5 @@
 name: cayenne-subset-compaction
-duration: 33s
+duration: 29s
 description: >
   Small-file compaction of a Cayenne file-mode table with no primary key merges
   only the files it picks, also when the table has `cayenne_sort_columns`: a

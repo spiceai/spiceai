@@ -1,5 +1,5 @@
 name: embeddings-reload
-duration: 3s
+duration: 4s
 description: >
   An embedding model whose provider fails its first load loads once the
   provider answers, without a restart, and the dataset that embeds with it

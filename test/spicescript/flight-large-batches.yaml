@@ -1,5 +1,5 @@
 name: flight-large-batches
-duration: 8s
+duration: 11s
 description: >
   Results whose record batches are far larger than 4 MiB (200 rows of 100 KB
   text, 200 lists of 100 KB, and the same text as a string view) reach a Flight

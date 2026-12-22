@@ -1758,10 +1758,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 /// The file path of a `resolve` or `tree` URL, for an error message.
 fn url_file_path(url: &Url) -> String {
-    let segments: Vec<_> = url
-        .path_segments()
-        .map(Iterator::collect)
-        .unwrap_or_default();
+    let segments: Vec<_> = url.path_segments().map_or_default(Iterator::collect);
     let skip = segments
         .iter()
         .position(|segment| matches!(*segment, "resolve" | "tree" | "paths-info"))

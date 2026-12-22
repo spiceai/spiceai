@@ -191,6 +191,23 @@ impl Source for Iceberg {
         Some(&self.catalog)
     }
 
+    async fn stop_server(&self) -> Result<()> {
+        // Keep the REST catalog and its table state available during an S3 outage.
+        self.store.stop().await
+    }
+
+    async fn start_server(&self) -> Result<()> {
+        self.store.start_stopped().await
+    }
+
+    async fn pause_server(&self) -> Result<()> {
+        self.store.pause().await
+    }
+
+    async fn unpause_server(&self) -> Result<()> {
+        self.store.unpause().await
+    }
+
     fn containers(&self) -> Vec<&Container> {
         vec![&self.catalog, &self.store]
     }

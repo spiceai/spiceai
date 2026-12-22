@@ -1,5 +1,5 @@
 name: anonymous-access
-duration: 9s
+duration: 4s
 description: >
   Without `runtime.auth`, a request without credentials is served by what its
   listener is bound to. On a listener bound only to loopback it is the local
@@ -36,11 +36,10 @@ spicepod:
       params: ${sources.src.params}
       access: read_write
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration, primary_key: id }
-    - from: sink:otel_metrics
+    - from: otlp:metrics
       name: otel_metrics
       access: read_write
-      params: { otlp_metrics: all }
-      acceleration: { enabled: true }
+      acceleration: { enabled: true, engine: cayenne }
 
 defaults:
   compare-variants: false
@@ -126,8 +125,8 @@ steps:
     only: every-interface
 
   # An OTLP metrics export over HTTP: a local collector's is stored; a network caller's is
-  # refused before anything is written. A `sink:` dataset registers its table on its first
-  # write, so on the read-only listener the table never appears.
+  # refused before anything is written. A `from: otlp:metrics` dataset is registered when it
+  # loads, so on the read-only listener its table is there and stays empty.
   - http: { method: POST, path: /v1/metrics, headers: { content-type: application/json }, body: '{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},"scopeMetrics":[{"metrics":[{"name":"checkout_requests","gauge":{"dataPoints":[{"asInt":"7","timeUnixNano":"1763500000000000000"}]}}]}]}]}' }
     expect: { status: 200 }
     only: loopback
@@ -141,7 +140,7 @@ steps:
         - { pointer: /message, equals: "This route changes data, and the request has no credentials, which this runtime serves read-only because it reached Spice over the network or through a proxy and `runtime.auth` is not configured. Configure `runtime.auth` with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`) and send it with the request. See https://spiceai.org/docs/api/auth" }
     only: every-interface
   - query: SELECT count(*) FROM otel_metrics
-    expect-error: "table 'spice.public.otel_metrics' not found"
+    expect: { rows: [['0']] }
     only: every-interface
 
   # What landed: the local operator's writes; nothing from a read-only caller.

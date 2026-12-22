@@ -29,9 +29,9 @@ const COLUMN_NAME_MAX_LENGTH: usize = 5;
 const PARTITION_VALUE_MAX_LENGTH: usize = 5;
 const PARTITION_BY_MAX_LENGTH: usize = 5;
 
-const _NUM_SEPARATORS: usize = 3; // 3 periods '.' separate the 4 parts
+const NUM_SEPARATORS: usize = 3; // 3 periods '.' separate the 4 parts
 /// See [CreateIndex](https://docs.aws.amazon.com/AmazonS3/latest/API/API_S3VectorBuckets_CreateIndex.html#API_S3VectorBuckets_CreateIndex_RequestSyntax)
-const _S3_VECTOR_INDEX_NAME_MAX_LENGTH: usize = 63;
+const S3_VECTOR_INDEX_NAME_MAX_LENGTH: usize = 63;
 
 // Check at compile time that we use the full amount allowed from S3
 const _: () = {
@@ -40,8 +40,8 @@ const _: () = {
             + COLUMN_NAME_MAX_LENGTH
             + PARTITION_VALUE_MAX_LENGTH
             + PARTITION_BY_MAX_LENGTH
-            + _NUM_SEPARATORS
-            == _S3_VECTOR_INDEX_NAME_MAX_LENGTH
+            + NUM_SEPARATORS
+            == S3_VECTOR_INDEX_NAME_MAX_LENGTH
     );
 };
 

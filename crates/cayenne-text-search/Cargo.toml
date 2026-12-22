@@ -1,0 +1,21 @@
+[package]
+name = "cayenne-text-search"
+description = "Immutable full-text index runs over Cayenne physical rows"
+edition.workspace = true
+homepage.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+blake3.workspace = true
+object_store.workspace = true
+snafu.workspace = true
+
+[dev-dependencies]
+tantivy.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

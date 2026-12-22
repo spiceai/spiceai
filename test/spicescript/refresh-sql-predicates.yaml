@@ -1,0 +1,221 @@
+name: refresh-sql-predicates
+duration: 14s
+description: >
+  A Cayenne acceleration whose `refresh_sql` filters the source holds exactly
+  the rows the same predicate selects when the DuckDB CLI runs it on the
+  source, in memory and on disk: NULL three-valued logic (`IS NULL`, `NOT`,
+  `<>`, `IN` and `NOT IN` with NULLs, `IS NOT TRUE`, `coalesce`), mixed-case
+  quoted columns, case-sensitive `LIKE` and `ILIKE` over `%` and `_` in the
+  data, decimal `BETWEEN`, date and timestamp bounds, NaN and infinities,
+  integer modulo of negatives, string functions, and `OR`. Queries over the acceleration (filters,
+  aggregates, a join of two filtered accelerations) match the source too.
+  The source then changes while `spiced` is stopped (rows move into and out
+  of every predicate, rows are deleted and inserted), and after a refresh
+  each acceleration holds the new selection.
+
+sources:
+  src: { kind: duckdb }
+
+variants:
+  file: {}
+  memory: { datasets: { '*': { acceleration: { mode: memory } } } }
+  # The spicepod as written, with the prototype object-native Cayenne metastore.
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: refresh-sql-predicates
+  datasets:
+    - { from: 'duckdb:t', name: r_isnull, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_isnull WHERE "Qty" IS NULL' } }
+    - { from: 'duckdb:t', name: r_not, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_not WHERE NOT ("Qty" > 5)' } }
+    - { from: 'duckdb:t', name: r_neq, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_neq WHERE "Name" <> ''apple''' } }
+    - { from: 'duckdb:t', name: r_like, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_like WHERE "Name" LIKE ''a%''' } }
+    - { from: 'duckdb:t', name: r_like_underscore, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_like_underscore WHERE "Name" LIKE ''_B''' } }
+    - { from: 'duckdb:t', name: r_ilike, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_ilike WHERE "Name" ILIKE ''apple''' } }
+    - { from: 'duckdb:t', name: r_in, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_in WHERE "Qty" IN (3, 7, NULL)' } }
+    - { from: 'duckdb:t', name: r_not_in, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_not_in WHERE "Qty" NOT IN (3, 7)' } }
+    - { from: 'duckdb:t', name: r_between, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_between WHERE price BETWEEN -3.33 AND 2.25' } }
+    - { from: 'duckdb:t', name: r_ts, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_ts WHERE ts >= TIMESTAMP ''2024-02-29 12:30:00''' } }
+    - { from: 'duckdb:t', name: r_date, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_date WHERE d < DATE ''2000-01-01'' OR d >= DATE ''2024-12-31''' } }
+    - { from: 'duckdb:t', name: r_not_true, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_not_true WHERE flag IS NOT TRUE' } }
+    - { from: 'duckdb:t', name: r_coalesce, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_coalesce WHERE coalesce(grp, 0) = 0' } }
+    - { from: 'duckdb:t', name: r_or, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_or WHERE "Qty" < 0 OR "Name" IS NULL' } }
+    - { from: 'duckdb:t', name: r_mod, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_mod WHERE "Qty" % 2 = -1' } }
+    - { from: 'duckdb:t', name: r_lower, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_lower WHERE lower("Name") = ''zeta''' } }
+    - { from: 'duckdb:t', name: r_length, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_length WHERE length("Name") = 6' } }
+    - { from: 'duckdb:t', name: r_nan, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h,
+        refresh_sql: 'SELECT * FROM r_nan WHERE score > 100' } }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  # Each predicate selects some rows and leaves out others, so an acceleration
+  # that ignored its `refresh_sql` (or applied it to nothing) fails.
+  - source-exec:
+      src: |
+        CREATE TABLE t (
+          id INTEGER PRIMARY KEY, grp INTEGER, "Qty" BIGINT, "Name" VARCHAR,
+          price DECIMAL(10, 2), flag BOOLEAN, d DATE, ts TIMESTAMP, score DOUBLE);
+        INSERT INTO t VALUES
+          (1, 1, 10, 'apple', 1.50, true, '2024-01-01', '2024-01-01 00:00:00', 0.5),
+          (2, 1, -5, 'Apple', 2.25, false, '2024-02-29', '2024-02-29 12:30:00.5', -0.0),
+          (3, 2, NULL, 'banana', NULL, NULL, NULL, NULL, NULL),
+          (4, NULL, 0, NULL, 0.00, true, '1999-12-31', '1999-12-31 23:59:59.999999', 0.0),
+          (5, 2, 7, 'a_b', 99.99, false, '2024-03-01', '2024-03-01 08:00:00', 'inf'),
+          (6, 3, -3, 'a%b', -0.01, true, '2023-12-31', '2023-12-31 23:59:59', '-inf'),
+          (7, 3, 7, '', 3.33, NULL, '2024-02-01', '2024-02-01 00:00:00.000001', 'nan'),
+          (8, NULL, NULL, ' padded ', -3.33, false, NULL, '2024-06-15 18:45:00', 1e308),
+          (9, 2, 42, 'ümlaut', 10.00, true, '2024-02-15', NULL, -2.5),
+          (10, 4, 3, 'O''Brien', 0.10, NULL, '2000-01-01', '2000-01-01 00:00:00', 3.0),
+          (11, 4, 3, 'aB', 1.50, true, '2024-01-31', '2024-01-31 23:59:59.5', 3.0),
+          (12, 1, 100, 'apple', 2.25, false, '2024-02-29', '2024-02-29 12:30:00', -1e-300),
+          (13, 0, -1, 'zeta', NULL, true, '1970-01-01', '1970-01-01 00:00:00', 100.25),
+          (14, 5, 2147483648, 'Zeta', 7.77, false, '2038-01-19', '2038-01-19 03:14:08', NULL),
+          (15, NULL, 15, 'xB', 15.15, NULL, '2024-12-31', '2024-12-31 23:59:59', 7.0),
+          (16, 6, -2147483649, 'ZETA', -3.34, false, '2024-07-04', '2024-07-04 12:00:00', -7.0);
+  - start: {}
+
+  # Each acceleration holds exactly its predicate's rows.
+  - &r_isnull
+    query: SELECT * FROM r_isnull
+    oracle-sql: SELECT * FROM t WHERE "Qty" IS NULL
+  - &r_not
+    query: SELECT * FROM r_not
+    oracle-sql: SELECT * FROM t WHERE NOT ("Qty" > 5)
+  - &r_neq
+    query: SELECT * FROM r_neq
+    oracle-sql: SELECT * FROM t WHERE "Name" <> 'apple'
+  - &r_like
+    query: SELECT * FROM r_like
+    oracle-sql: SELECT * FROM t WHERE "Name" LIKE 'a%'
+  - &r_like_underscore
+    query: SELECT * FROM r_like_underscore
+    oracle-sql: SELECT * FROM t WHERE "Name" LIKE '_B'
+  - &r_ilike
+    query: SELECT * FROM r_ilike
+    oracle-sql: SELECT * FROM t WHERE "Name" ILIKE 'apple'
+  - &r_in
+    query: SELECT * FROM r_in
+    oracle-sql: SELECT * FROM t WHERE "Qty" IN (3, 7, NULL)
+  - &r_not_in
+    query: SELECT * FROM r_not_in
+    oracle-sql: SELECT * FROM t WHERE "Qty" NOT IN (3, 7)
+  - &r_between
+    query: SELECT * FROM r_between
+    oracle-sql: SELECT * FROM t WHERE price BETWEEN -3.33 AND 2.25
+  - &r_ts
+    query: SELECT * FROM r_ts
+    oracle-sql: SELECT * FROM t WHERE ts >= TIMESTAMP '2024-02-29 12:30:00'
+  - &r_date
+    query: SELECT * FROM r_date
+    oracle-sql: SELECT * FROM t WHERE d < DATE '2000-01-01' OR d >= DATE '2024-12-31'
+  - &r_not_true
+    query: SELECT * FROM r_not_true
+    oracle-sql: SELECT * FROM t WHERE flag IS NOT TRUE
+  - &r_coalesce
+    query: SELECT * FROM r_coalesce
+    oracle-sql: SELECT * FROM t WHERE coalesce(grp, 0) = 0
+  - &r_or
+    query: SELECT * FROM r_or
+    oracle-sql: SELECT * FROM t WHERE "Qty" < 0 OR "Name" IS NULL
+  - &r_mod
+    query: SELECT * FROM r_mod
+    oracle-sql: SELECT * FROM t WHERE "Qty" % 2 = -1
+  - &r_lower
+    query: SELECT * FROM r_lower
+    oracle-sql: SELECT * FROM t WHERE lower("Name") = 'zeta'
+  - &r_length
+    query: SELECT * FROM r_length
+    oracle-sql: SELECT * FROM t WHERE length("Name") = 6
+  - &r_nan
+    query: SELECT * FROM r_nan
+    oracle-sql: SELECT * FROM t WHERE score > 100
+
+  # Queries over a filtered acceleration answer from its rows only.
+  - &agg
+    query: SELECT grp, count(*) AS n, sum("Qty") AS q, min("Name") AS lo FROM r_not GROUP BY grp
+    oracle-sql: SELECT grp, count(*) AS n, sum("Qty") AS q, min("Name") AS lo FROM t WHERE NOT ("Qty" > 5) GROUP BY grp
+  - &filter
+    query: SELECT id FROM r_like WHERE "Name" LIKE '%b' OR price > 50
+    oracle-sql: SELECT id FROM t WHERE "Name" LIKE 'a%' AND ("Name" LIKE '%b' OR price > 50)
+  - &join
+    query: SELECT a.id, b.id AS other FROM r_or a JOIN r_not_true b ON a.grp = b.grp
+    oracle-sql: >
+      SELECT a.id, b.id AS other
+      FROM (SELECT * FROM t WHERE "Qty" < 0 OR "Name" IS NULL) a
+      JOIN (SELECT * FROM t WHERE flag IS NOT TRUE) b ON a.grp = b.grp
+
+  # The source changes while `spiced` is stopped (DuckDB allows one writer):
+  # rows move into and out of every predicate, one is deleted, two are new.
+  - stop: {}
+  - source-exec:
+      src: |
+        UPDATE t SET "Qty" = NULL, "Name" = 'apple', flag = NULL WHERE id = 1;
+        UPDATE t SET "Qty" = 6, grp = NULL, price = 2.26 WHERE id = 2;
+        UPDATE t SET "Qty" = 3, "Name" = 'AB', score = 'nan', d = '2025-01-01' WHERE id = 3;
+        UPDATE t SET "Name" = 'zetA', flag = false, ts = '2024-02-29 12:30:00' WHERE id = 4;
+        UPDATE t SET "Qty" = -7, price = -3.33, grp = 0 WHERE id = 9;
+        UPDATE t SET "Qty" = NULL, ts = '2024-02-29 12:29:59.999999' WHERE id = 12;
+        DELETE FROM t WHERE id IN (5, 13);
+        INSERT INTO t VALUES
+          (17, NULL, -9, 'a_B', 2.25, NULL, '1999-01-01', '2100-01-01 00:00:00', 'inf'),
+          (18, 7, 9223372036854775807, NULL, -0.00, true, '2024-12-31', '2024-02-29 12:30:00', 101);
+  - start: {}
+  - refresh: r_isnull
+  - refresh: r_not
+  - refresh: r_neq
+  - refresh: r_like
+  - refresh: r_like_underscore
+  - refresh: r_ilike
+  - refresh: r_in
+  - refresh: r_not_in
+  - refresh: r_between
+  - refresh: r_ts
+  - refresh: r_date
+  - refresh: r_not_true
+  - refresh: r_coalesce
+  - refresh: r_or
+  - refresh: r_mod
+  - refresh: r_lower
+  - refresh: r_length
+  - refresh: r_nan
+  - *r_isnull
+  - *r_not
+  - *r_neq
+  - *r_like
+  - *r_like_underscore
+  - *r_ilike
+  - *r_in
+  - *r_not_in
+  - *r_between
+  - *r_ts
+  - *r_date
+  - *r_not_true
+  - *r_coalesce
+  - *r_or
+  - *r_mod
+  - *r_lower
+  - *r_length
+  - *r_nan
+  - *agg
+  - *filter
+  - *join

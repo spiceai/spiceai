@@ -426,8 +426,9 @@ impl S3VectorsTable {
     fn primary_key(schema: &SchemaRef) -> Constraints {
         schema
             .column_with_name(S3_VECTOR_PRIMARY_KEY_NAME)
-            .map(|(i, _)| Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![i])]))
-            .unwrap_or_default()
+            .map_or_default(|(i, _)| {
+                Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![i])])
+            })
     }
 
     /// Writes new data to the s3 vector index.

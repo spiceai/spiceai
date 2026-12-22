@@ -70,9 +70,7 @@ pub struct DatasetBuilder {
 impl TryFrom<spicepod_dataset::Dataset> for DatasetBuilder {
     type Error = crate::Error;
 
-    fn try_from(mut dataset: spicepod_dataset::Dataset) -> std::result::Result<Self, Self::Error> {
-        crate::opentelemetry_logs::apply_dataset_defaults(&mut dataset);
-
+    fn try_from(dataset: spicepod_dataset::Dataset) -> std::result::Result<Self, Self::Error> {
         // Honoured here; the deprecation is reported by the load path
         // (`init::dataset::warn_about_acceleration_block`), not from this conversion, which
         // read-only callers run too.
@@ -166,8 +164,7 @@ impl TryFrom<spicepod_dataset::Dataset> for DatasetBuilder {
             params: dataset
                 .params
                 .as_ref()
-                .map(Params::as_string_map)
-                .unwrap_or_default(),
+                .map_or_default(Params::as_string_map),
             metadata,
             columns: dataset.columns,
             has_metadata_table: dataset

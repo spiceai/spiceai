@@ -720,7 +720,7 @@ async fn openai_bearer() -> Result<String, String> {
     }
     let source = SubjectTokenSource::github_actions_from_env(openai_audience())
         .map_err(|e| e.to_string())?;
-    let provider = WorkloadIdentityTokenProvider::try_new(
+    let provider = WorkloadIdentityTokenProvider::shared(
         "the tests' OpenAI availability check",
         source,
         Exchange::openai(
@@ -834,7 +834,7 @@ async fn anthropic_credential_value() -> Result<(String, bool), String> {
         AnthropicCredential::WorkloadIdentity => {
             let source = SubjectTokenSource::github_actions_from_env(ANTHROPIC_AUDIENCE)
                 .map_err(|e| e.to_string())?;
-            let provider = WorkloadIdentityTokenProvider::try_new(
+            let provider = WorkloadIdentityTokenProvider::shared(
                 "the tests' Anthropic availability check",
                 source,
                 Exchange::anthropic(

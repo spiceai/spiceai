@@ -214,18 +214,19 @@ fn write_deletion_file_fsyncs_inner_fd_not_a_reopened_fd() {
 fn deletion_vector_write_parallelizes_files_and_coalesces_dir_sync() {
     // The companion fsync — the parent directory — must still happen, so the
     // dirents for new deletion-vector files are durable before the catalog
-    // is updated. It now lives in `DeletionVectorWriter::write`, ONCE per
+    // is updated. It lives in `DeletionVectorWriter::write_files` (the object
+    // half of `write`, which carries small sets inline instead), ONCE per
     // batch: the per-spec files are written CONCURRENTLY (a bounded
     // `buffered` stream, overlapping their file fsyncs — on EBS this collapses
     // N serialized ~1 ms barrier round-trips into ~1 per in-flight window),
     // and a single deletions/-dir sync after they all complete flushes every
     // pending dirent at once. Same durability contract, 1/N the directory
     // barriers.
-    let write_body = extract_fn_body(DELETE_VECTOR_IO_SRC, "write")
-        .expect("DeletionVectorWriter::write not found in delete/vector_io.rs");
+    let write_body = extract_fn_body(DELETE_VECTOR_IO_SRC, "write_files")
+        .expect("DeletionVectorWriter::write_files not found in delete/vector_io.rs");
     // Accept any combinator that polls the specs' write futures concurrently
     // (the property this guards): `join_all`/`try_join_all`, or a
-    // `buffered`/`buffer_unordered` stream. `write` uses `StreamExt::buffered`
+    // `buffered`/`buffer_unordered` stream. `write_files` uses `StreamExt::buffered`
     // capped at `DELETION_VECTOR_WRITE_CONCURRENCY`, so a checkpoint carrying
     // thousands of delete sequences cannot occupy the whole blocking pool, and
     // collects every result rather than short-circuiting, so that on error all
@@ -238,19 +239,19 @@ fn deletion_vector_write_parallelizes_files_and_coalesces_dir_sync() {
         ["join_all(", "buffered(", "buffer_unordered("]
             .iter()
             .any(|call| write_body.contains(call)),
-        "DeletionVectorWriter::write must write the batch's deletion-vector \
+        "DeletionVectorWriter::write_files must write the batch's deletion-vector \
          files concurrently (join_all, or a bounded buffered/buffer_unordered \
          stream) — serializing them re-introduces N fsync round-trips per \
          batch on network-attached storage."
     );
-    // Exactly two dir syncs in `write`: the one-time snapshot-parent sync
+    // Exactly two dir syncs in `write_files`: the one-time snapshot-parent sync
     // (first deletion vector for the snapshot) and the per-batch coalesced
     // deletions/-dir sync. A third occurrence means a per-file dir sync
     // crept back in.
     let dir_sync_count = write_body.matches("ordering_sync_dir_std(&dir)").count();
     assert_eq!(
         dir_sync_count, 2,
-        "DeletionVectorWriter::write must contain exactly two directory \
+        "DeletionVectorWriter::write_files must contain exactly two directory \
          syncs (one-time snapshot-parent + per-batch coalesced deletions/ \
          dir). Found {dir_sync_count}."
     );

@@ -1,0 +1,173 @@
+# Regression test for #17510: while PostgreSQL CDC updated rows of an
+# object-native dataset, a query on an instance that does not write the
+# dataset (a replica) sometimes returned two rows for one key: the row before
+# the update and the row after it, a few hundred milliseconds after the source
+# committed. #17121 (fixed by #17296) was the same symptom after a SQL UPDATE
+# on the writer; this is the CDC path.
+name: object-native-replica-cdc-update-duplicate
+duration: 359s
+tags: [long]
+description: >
+  Two instances share one S3 state location and two PostgreSQL CDC
+  datasets; A writes one and B the other, and each serves the other's as a
+  replica. For five minutes the source runs
+  ten transactions a second, each inserting an order with its lines and
+  delivering the oldest open order, which updates that order and its lines.
+  Every read on either instance sees each key once, and afterwards both
+  instances answer as PostgreSQL does.
+
+sources:
+  # One database for both instances: they share its replication slots.
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-replica-cdc-update-duplicate
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    # Defaults only, as a user writes it.
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: o_id
+    - from: postgres:public.order_line
+      name: order_line
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: ol_id
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (o_id bigint PRIMARY KEY, o_c_id int NOT NULL, o_carrier_id int, o_ol_cnt int NOT NULL);
+        CREATE TABLE new_order (no_o_id bigint PRIMARY KEY);
+        CREATE TABLE order_line (ol_id bigint PRIMARY KEY, ol_o_id bigint NOT NULL, ol_number int NOT NULL,
+          ol_amount numeric(12, 2) NOT NULL, ol_delivery_d timestamptz);
+        CREATE INDEX order_line_o ON order_line (ol_o_id);
+        CREATE SEQUENCE o_seq START 30001;
+        INSERT INTO orders SELECT i, 1 + (i * 7919) % 3000, CASE WHEN i <= 21000 THEN 1 + i % 10 END, 5 + i % 11
+          FROM generate_series(1, 30000) AS i;
+        INSERT INTO new_order SELECT i FROM generate_series(21001, 30000) AS i;
+        INSERT INTO order_line SELECT o * 16 + n, o, n, ((o * n) % 10000) / 100.0,
+          CASE WHEN o <= 21000 THEN TIMESTAMPTZ '2026-01-01 00:00:00+00' + o * INTERVAL '1 minute' END
+          FROM generate_series(1, 30000) AS o, generate_series(1, 5 + o % 11) AS n;
+        -- One transaction: a new order with its lines, and the delivery of
+        -- the oldest open order, which updates the order and all its lines.
+        CREATE FUNCTION tick() RETURNS void LANGUAGE plpgsql AS $$
+        DECLARE
+          o bigint := nextval('o_seq');
+          n int := 5 + (o % 11)::int;
+          d bigint;
+        BEGIN
+          INSERT INTO orders VALUES (o, 1 + (o * 7919) % 3000, NULL, n);
+          INSERT INTO new_order VALUES (o);
+          INSERT INTO order_line SELECT o * 16 + i, o, i, ((o * i) % 10000) / 100.0, NULL FROM generate_series(1, n) AS i;
+          DELETE FROM new_order WHERE no_o_id = (SELECT min(no_o_id) FROM new_order) RETURNING no_o_id INTO d;
+          IF d IS NOT NULL THEN
+            UPDATE orders SET o_carrier_id = 1 + d % 10 WHERE o_id = d;
+            UPDATE order_line SET ol_delivery_d = now() WHERE ol_o_id = d;
+          END IF;
+        END $$;
+    only: a
+
+  # A starts first and writes both datasets; B joins and asks for the half
+  # whose names sort first, `order_line`, so A writes `orders` and serves
+  # `order_line`, and B the reverse.
+  - start: {}
+    only: a
+  - query: SELECT count(*) AS n, count(o_carrier_id) AS delivered FROM orders
+    eventually: 90s
+    only: a
+  - start: {}
+    only: b
+  # The handover takes about 40 s.
+  - sleep: 30s
+  - assert-status: { dataset: order_line, fields: { writer: '${instances.b.id}' } }
+    eventually: 120s
+  - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+  - query: SELECT count(*) AS n, count(ol_delivery_d) AS delivered FROM order_line
+    eventually: 90s
+
+  - background: { id: changes, source-exec: { src: SELECT tick() }, every: 100ms }
+    only: a
+  # Each instance reads both datasets ten times a second. A read lists every
+  # key it sees more than once: `pair <key>` when the key has exactly two rows
+  # that differ only in the column the update sets, one before the update and
+  # one after it, with every other column equal and not NULL, and `other <key> ...` for anything else. Reads of the dataset
+  # an instance writes must list nothing. Reads of the dataset it serves as a
+  # replica must list nothing too; a `pair` is #17510.
+  - background:
+      id: orders-written
+      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND carriers = 1 AND carrier >= 1 AND carrier <= 10 AND customers = 1 AND customer_rows = 2 AND line_counts = 1 AND line_count_rows = 2 THEN 'pair ' || CAST(o_id AS VARCHAR) ELSE 'other ' || CAST(o_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' carriers ' || CAST(carriers AS VARCHAR) END, ' ' ORDER BY o_id), 'none') AS keys_seen_twice FROM (SELECT o_id, count(*) AS n, count(o_carrier_id) AS carriers, max(o_carrier_id) AS carrier, count(DISTINCT o_c_id) AS customers, count(o_c_id) AS customer_rows, count(DISTINCT o_ol_cnt) AS line_counts, count(o_ol_cnt) AS line_count_rows FROM orders GROUP BY o_id HAVING count(*) > 1)"
+      every: 100ms
+      expect: { keys_seen_twice: none }
+    only: a
+  - background:
+      id: lines-written
+      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND delivered = 1 AND orders_ = 1 AND order_rows = 2 AND numbers = 1 AND number_rows = 2 AND amounts = 1 AND amount_rows = 2 THEN 'pair ' || CAST(ol_id AS VARCHAR) ELSE 'other ' || CAST(ol_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' delivered ' || CAST(delivered AS VARCHAR) END, ' ' ORDER BY ol_id), 'none') AS keys_seen_twice FROM (SELECT ol_id, count(*) AS n, count(ol_delivery_d) AS delivered, count(DISTINCT ol_o_id) AS orders_, count(ol_o_id) AS order_rows, count(DISTINCT ol_number) AS numbers, count(ol_number) AS number_rows, count(DISTINCT ol_amount) AS amounts, count(ol_amount) AS amount_rows FROM order_line GROUP BY ol_id HAVING count(*) > 1)"
+      every: 100ms
+      expect: { keys_seen_twice: none }
+    only: b
+  - background:
+      id: lines-served
+      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND delivered = 1 AND orders_ = 1 AND order_rows = 2 AND numbers = 1 AND number_rows = 2 AND amounts = 1 AND amount_rows = 2 THEN 'pair ' || CAST(ol_id AS VARCHAR) ELSE 'other ' || CAST(ol_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' delivered ' || CAST(delivered AS VARCHAR) END, ' ' ORDER BY ol_id), 'none') AS keys_seen_twice FROM (SELECT ol_id, count(*) AS n, count(ol_delivery_d) AS delivered, count(DISTINCT ol_o_id) AS orders_, count(ol_o_id) AS order_rows, count(DISTINCT ol_number) AS numbers, count(ol_number) AS number_rows, count(DISTINCT ol_amount) AS amounts, count(ol_amount) AS amount_rows FROM order_line GROUP BY ol_id HAVING count(*) > 1)"
+      every: 100ms
+      expect: { keys_seen_twice: none }
+    only: a
+  - background:
+      id: orders-served
+      query: "SELECT coalesce(string_agg(CASE WHEN n = 2 AND carriers = 1 AND carrier >= 1 AND carrier <= 10 AND customers = 1 AND customer_rows = 2 AND line_counts = 1 AND line_count_rows = 2 THEN 'pair ' || CAST(o_id AS VARCHAR) ELSE 'other ' || CAST(o_id AS VARCHAR) || ' rows ' || CAST(n AS VARCHAR) || ' carriers ' || CAST(carriers AS VARCHAR) END, ' ' ORDER BY o_id), 'none') AS keys_seen_twice FROM (SELECT o_id, count(*) AS n, count(o_carrier_id) AS carriers, max(o_carrier_id) AS carrier, count(DISTINCT o_c_id) AS customers, count(o_c_id) AS customer_rows, count(DISTINCT o_ol_cnt) AS line_counts, count(o_ol_cnt) AS line_count_rows FROM orders GROUP BY o_id HAVING count(*) > 1)"
+      every: 100ms
+      expect: { keys_seen_twice: none }
+    only: b
+  - sleep: 300s
+  - stop-background: { id: changes }
+    only: a
+  - stop-background: { id: orders-written }
+    only: a
+  - stop-background: { id: lines-written }
+    only: b
+  - stop-background: lines-served
+    only: a
+  - stop-background: orders-served
+    only: b
+  # The datasets were written by the same instances throughout.
+  - assert-status: { dataset: order_line, fields: { writer: '${instances.b.id}' } }
+  - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
+
+  # Once the changes stop, both instances hold exactly the source's rows.
+  - query: SELECT * FROM orders
+    eventually: 120s
+  - query: SELECT * FROM order_line
+    eventually: 60s

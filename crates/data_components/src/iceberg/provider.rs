@@ -257,8 +257,7 @@ impl CatalogProvider for IcebergCatalogProvider {
     fn schema_names(&self) -> Vec<String> {
         self.schemas
             .read()
-            .map(|schemas| schemas.keys().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|schemas| schemas.keys().cloned().collect())
     }
 
     fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
@@ -524,8 +523,7 @@ impl SchemaProvider for IcebergSchemaProvider {
     fn table_names(&self) -> Vec<String> {
         self.tables
             .read()
-            .map(|tables| tables.keys().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|tables| tables.keys().cloned().collect())
     }
 
     fn table_exist(&self, name: &str) -> bool {

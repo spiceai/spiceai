@@ -235,6 +235,9 @@ async fn push_writer(app: &RwLock<Option<Arc<App>>>, name: &str) -> Option<PushW
             ))
         }
         runtime_status::WriterKnown::Shared(Some(_)) => Some(PushWriter::This),
+        runtime_status::WriterKnown::ReadReplica(recorded_address) => Some(PushWriter::Other(
+            runtime_status::read_replica_write_message(&dataset.to_string(), &recorded_address),
+        )),
         _ => None,
     }
 }

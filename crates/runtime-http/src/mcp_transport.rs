@@ -687,7 +687,7 @@ mod tests {
             if body.is_some() {
                 request = request.header(header::CONTENT_TYPE, "application/json");
             }
-            let body = body.map(|body| body.to_string()).unwrap_or_default();
+            let body = body.map_or_default(|body| body.to_string());
             let mut request = request
                 .body(Full::new(Bytes::from(body)))
                 .expect("MCP request");

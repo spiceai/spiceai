@@ -186,6 +186,10 @@ impl AccelerationSource for Dataset {
         self.app()
     }
 
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>> {
+        self.runtime.state_location_check()
+    }
+
     fn secrets(&self) -> Arc<tokio::sync::RwLock<crate::secrets::Secrets>> {
         self.runtime.secrets()
     }

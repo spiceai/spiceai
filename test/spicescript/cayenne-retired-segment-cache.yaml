@@ -1,5 +1,5 @@
 name: cayenne-retired-segment-cache
-duration: 5s
+duration: 13s
 description: >
   The decoded Vortex segments the shared segment cache holds for a Cayenne
   data file leave it when compaction retires the file, not when the file is

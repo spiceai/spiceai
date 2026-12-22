@@ -101,7 +101,7 @@ impl ObjectLocation {
             StoreFamily::S3 | StoreFamily::Gcs => host,
             StoreFamily::Azure => {
                 if url.username().is_empty() {
-                    let account = account.map(str::to_ascii_lowercase).unwrap_or_default();
+                    let account = account.map_or_default(str::to_ascii_lowercase);
                     format!("{account}/{host}")
                 } else {
                     let account = host.split('.').next().unwrap_or_default();

@@ -52,8 +52,10 @@ pub struct SearchRequestBaseJson {
     #[cfg_attr(feature = "openapi", schema(minimum = 1, maximum = 10000))]
     pub limit: Option<usize>,
 
-    /// An SQL filter predicate to apply. Format: 'WHERE `where_cond`'.
-    #[serde(rename = "where", default)]
+    /// A SQL predicate, without the `WHERE` keyword, that returned rows must match (e.g. `author = 'ann'`).
+    // `where_cond` is accepted too: earlier releases' `search` tool description named the
+    // argument that, so tool definitions a client cached from them keep filtering.
+    #[serde(rename = "where", alias = "where_cond", default)]
     pub where_cond: Option<String>,
 
     /// Additional columns to return from the dataset. If the column is a primary key, it will be
@@ -367,7 +369,7 @@ impl SearchRequest {
                 let col = Column::from_qualified_name_ignore_case(c);
 
                 // Check equality whilst ignoring quotation.
-                let mut parts = col.relation.as_ref().map(TableReference::to_vec).unwrap_or_default();
+                let mut parts = col.relation.as_ref().map_or_default(TableReference::to_vec);
                 parts.push(col.name.clone());
                 let from_ident: Vec<_> = idents.iter().map(|i| i.value.clone()).collect();
                 if parts != from_ident {

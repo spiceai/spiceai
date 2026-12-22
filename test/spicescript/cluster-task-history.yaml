@@ -1,5 +1,5 @@
 name: cluster-task-history
-duration: 66s
+duration: 53s
 description: >
   On a scheduler with two executors, `runtime.task_history` holds the
   scheduler's own `sql_query` rows, an async query (`POST /v1/queries`) of it

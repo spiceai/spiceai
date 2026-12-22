@@ -1,0 +1,79 @@
+name: plan-cache-parameter-types
+duration: 1s
+description: A cached Int64 parameter must not supply the answer for a Boolean parameter with the same
+  bits.
+sources:
+  files:
+    kind: files
+defaults:
+  compare-variants: false
+  query-timeout: 20s
+  ready-timeout: 60s
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: plan-cache-parameter-types
+  runtime:
+    caching:
+      sql_results:
+        enabled: true
+        item_ttl: 1h
+        max_size: 32MiB
+        cache_key_type: plan
+        hashing_algorithm: ahash
+  datasets:
+  - from: file://${sources.files.path}/anchor.csv
+    name: anchor
+    params:
+      file_format: csv
+steps:
+- source-exec:
+    files: |
+      anchor.csv: |
+        id
+        1
+- start: {}
+- http:
+    method: POST
+    path: /v1/sql
+    headers:
+      content-type: application/json
+    body: '{"sql": "SELECT arrow_typeof($1) AS kind FROM anchor WHERE id=1", "parameters": [0]}'
+  expect:
+    status: 200
+    json:
+    - pointer: /0/kind
+      equals: Int64
+- http:
+    method: POST
+    path: /v1/sql
+    headers:
+      content-type: application/json
+    body: '{"sql": "SELECT arrow_typeof($1) AS kind FROM anchor WHERE id=1", "parameters": [false]}'
+  expect:
+    status: 200
+    json:
+    - pointer: /0/kind
+      equals: Boolean
+- http:
+    method: POST
+    path: /v1/sql
+    headers:
+      content-type: application/json
+    body: '{"sql": "SELECT arrow_typeof($1) AS kind FROM anchor WHERE id=1", "parameters": [0]}'
+  expect:
+    status: 200
+    json:
+    - pointer: /0/kind
+      equals: Int64
+    headers:
+      results-cache-status: HIT
+  only: cached
+variants:
+  uncached:
+    spicepod:
+      runtime:
+        caching:
+          sql_results:
+            enabled: false
+  cached: {}

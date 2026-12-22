@@ -1,0 +1,101 @@
+# Known failing (#17338): a write refused on an instance that does not write the
+# dataset answers HTTP 400 through `/v1/sql`.
+name: object-native-replica-write-status
+duration: 7s
+description: >
+  Two instances share one state location, and A writes the `access:
+  read_write` dataset `w`. An INSERT sent through `/v1/sql` to B, which does
+  not write `w`, is refused with a message naming A, and nothing changes. The
+  refusal depends on which instance the request reached, and the same request
+  to A succeeds, so its HTTP status is 409 Conflict, as
+  `POST /v1/datasets/{name}/cdc` answers for the same refusal, and not 400,
+  which `/v1/sql` documents for invalid SQL or malformed input.
+
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-replica-write-status
+  runtime:
+    params: { cayenne_vnext: enabled }
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.direct_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.w
+      name: w
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration, primary_key: k }
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE w (k bigint PRIMARY KEY, v bigint NOT NULL);
+        INSERT INTO w SELECT i, i * 10 FROM generate_series(1, 100) AS i;
+        CREATE TABLE w_model AS SELECT * FROM w;
+    only: a
+  - start: {}
+    only: a
+  - query: SELECT k, v FROM w
+    oracle-sql: SELECT k, v FROM w_model
+    eventually: 60s
+    only: a
+  - start: {}
+    only: b
+  # One write unit: A keeps it. Both instances must say so.
+  - http: { path: '/v1/datasets?status=true' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /0/name, equals: w }
+        - { pointer: /0/writer, equals: '${instances.a.id}' }
+    eventually: 30s
+
+  # The write on B: refused, naming A, with a status that says "conflict with
+  # this server's state", not "your request is malformed".
+  - http:
+      path: /v1/sql
+      method: POST
+      headers: { content-type: text/plain }
+      body: INSERT INTO w VALUES (101, 1010)
+    expect:
+      status: 409
+      body-contains: "Failed to write dataset 'w' (cayenne): instance '${instances.a.id}' writes it, so this instance accepts no change to it and nothing was changed. Send the write to instance '${instances.a.id}'"
+    only: b
+  # Nothing changed.
+  - query: SELECT k, v FROM w
+    oracle-sql: SELECT k, v FROM w_model
+
+  # The same request on A succeeds, and both serve it.
+  - http:
+      path: /v1/sql
+      method: POST
+      headers: { content-type: text/plain }
+      body: INSERT INTO w VALUES (101, 1010)
+    expect: { status: 200 }
+    only: a
+  - source-exec: { src: 'INSERT INTO w_model VALUES (101, 1010)' }
+    only: a
+  - query: SELECT k, v FROM w
+    oracle-sql: SELECT k, v FROM w_model
+    eventually: 30s

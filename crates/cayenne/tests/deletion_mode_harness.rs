@@ -171,8 +171,7 @@ fn report_compaction_outcomes(mode: &str, reader: &telemetry::metrics_reader::Me
                     point
                         .attributes()
                         .find(|attribute| attribute.key.as_str() == key)
-                        .map(|attribute| attribute.value.as_str().to_string())
-                        .unwrap_or_default()
+                        .map_or_default(|attribute| attribute.value.as_str().to_string())
                 };
                 *totals.entry((label("kind"), label("outcome"))).or_default() += point.value();
             }

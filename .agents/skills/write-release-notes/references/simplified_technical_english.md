@@ -271,7 +271,7 @@ The script reads only the prose sections listed in
 [What the rules govern](#what-the-rules-govern). It reports:
 
 - **errors** — sentence length, semicolons, participle clauses, vague or
-  figurative wording. Fix all of these.
+  figurative wording, and mentions of a Spice fork. Fix all of these.
 - **warnings** — passive voice, noun stacks, paragraph length, inconsistent
   terminology. Read each one and decide. Passive voice with a genuinely unknown
   actor is fine.

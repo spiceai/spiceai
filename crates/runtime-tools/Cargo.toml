@@ -24,6 +24,7 @@ fundu.workspace = true
 futures.workspace = true
 itertools.workspace = true
 globset.workspace = true
+rand.workspace = true
 http.workspace = true
 # `client` gates `rmcp::service`, `serve_client`, `RoleClient` and `ClientServiceExt`,
 # which `mcp::catalog` names; `server` gates `RoleServer`, `ServerHandler` and

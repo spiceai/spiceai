@@ -1,0 +1,40 @@
+name: grouping-result-nullability
+duration: 4s
+description: GROUPING must advertise the same field nullability that it streams, including a real NULL
+  group and a subtotal.
+sources:
+  src:
+    kind: postgres
+variants:
+  file:
+    datasets:
+      '*':
+        acceleration:
+          enabled: true
+          engine: cayenne
+          mode: file
+defaults:
+  expect:
+    oracle: src
+  compare-variants: false
+  query-timeout: 20s
+  ready-timeout: 60s
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: grouping-result-nullability
+  datasets:
+  - from: postgres:public.a
+    name: a
+    params: ${sources.src.params}
+steps:
+- source-exec:
+    src: |-
+      CREATE TABLE a(k bigint);
+      INSERT INTO a VALUES (1),(NULL);
+- start: {}
+- query: SELECT k,grouping(k) AS gid,count(*) AS n FROM a GROUP BY ROLLUP(k)
+  protocols:
+  - flight
+  - flightsql
+  - http

@@ -1,5 +1,5 @@
 name: int64-overflow
-duration: 7s
+duration: 10s
 description: >
   Signed BIGINT arithmetic must reject overflow rather than returning wrapped
   values. Over a 100,000-row PostgreSQL table, federated and accelerated on

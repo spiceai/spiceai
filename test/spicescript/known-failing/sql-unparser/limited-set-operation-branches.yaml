@@ -1,0 +1,43 @@
+name: limited-set-operation-branches
+duration: 3s
+description: Federated INTERSECT and EXCEPT must preserve ordered branch limits and match PostgreSQL.
+sources:
+  src:
+    kind: postgres
+variants:
+  federated: {}
+defaults:
+  expect:
+    oracle: src
+  compare-variants: false
+  query-timeout: 20s
+  ready-timeout: 60s
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: limited-set-operation-branches
+  datasets:
+  - from: postgres:public.a
+    name: a
+    params: ${sources.src.params}
+  - from: postgres:public.b
+    name: b
+    params: ${sources.src.params}
+steps:
+- source-exec:
+    src: |-
+      CREATE TABLE a(id bigint PRIMARY KEY);
+      INSERT INTO a VALUES (1),(2),(3),(4);
+      CREATE TABLE b(id bigint PRIMARY KEY);
+      INSERT INTO b VALUES (1),(2),(3),(4);
+- start: {}
+- query: SELECT id FROM ((SELECT id FROM a ORDER BY id DESC LIMIT 3) INTERSECT (SELECT id FROM b ORDER
+    BY id LIMIT 3)) u
+  protocols:
+  - flight
+  - http
+- query: SELECT id FROM ((SELECT id FROM a ORDER BY id DESC LIMIT 1) EXCEPT (SELECT id FROM b ORDER BY
+    id LIMIT 1)) u
+  protocols:
+  - flight
+  - http

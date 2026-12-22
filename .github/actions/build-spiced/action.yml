@@ -36,6 +36,10 @@ inputs:
     description: 'Days to keep the uploaded artifact. Empty keeps the repository default; set 1 when the artifact only hands binaries to later jobs of the same run.'
     required: false
     default: ''
+  artifact_compression_level:
+    description: 'Zip compression level of the uploaded artifact, 0 (none) to 9. The upload compresses on one thread, so a lower level uploads a large binary sooner, as a larger archive.'
+    required: false
+    default: '6'
   use_makefile:
     description: 'Whether to use the Makefile for building (recommended for most builds). Note: Makefile always produces release builds; rust_profile is ignored when use_makefile is true.'
     required: false
@@ -366,6 +370,7 @@ runs:
         name: ${{ inputs.artifact_name }}
         path: spiced${{ steps.detect-os.outputs.ext }}
         retention-days: ${{ inputs.artifact_retention_days }}
+        compression-level: ${{ inputs.artifact_compression_level }}
 
     - name: Upload spiced and spice CLI artifacts
       if: inputs.upload_artifact == 'true' && inputs.build_cli == 'true'
@@ -376,3 +381,4 @@ runs:
           spiced${{ steps.detect-os.outputs.ext }}
           spice${{ steps.detect-os.outputs.ext }}
         retention-days: ${{ inputs.artifact_retention_days }}
+        compression-level: ${{ inputs.artifact_compression_level }}

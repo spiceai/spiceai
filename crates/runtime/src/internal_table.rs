@@ -118,6 +118,7 @@ pub struct InternalAccelerationSource {
     name: TableReference,
     acceleration: Acceleration,
     secrets: Arc<RwLock<Secrets>>,
+    state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
 }
 
 impl InternalAccelerationSource {
@@ -156,6 +157,7 @@ impl InternalAccelerationSource {
             name,
             acceleration,
             secrets,
+            state_location_check: runtime.state_location_check().cloned(),
         })
     }
 }
@@ -172,6 +174,10 @@ impl AccelerationSource for InternalAccelerationSource {
 
     fn app(&self) -> Arc<app::App> {
         Arc::clone(&self.app)
+    }
+
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>> {
+        self.state_location_check.as_ref()
     }
 
     fn secrets(&self) -> Arc<RwLock<Secrets>> {

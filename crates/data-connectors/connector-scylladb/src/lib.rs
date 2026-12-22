@@ -414,8 +414,7 @@ async fn create_scylladb_connector(params: Parameters) -> Result<(Arc<Session>, 
             .get("pass")
             .expose()
             .ok()
-            .map(ToString::to_string)
-            .unwrap_or_default();
+            .map_or_default(ToString::to_string);
         builder = builder.user(user, &pass);
     }
 

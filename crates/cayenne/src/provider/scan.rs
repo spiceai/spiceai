@@ -85,6 +85,20 @@ pub(crate) struct SnapshotScanRef {
     /// the captured files were known to be current (see
     /// [`Self::files_current_at`]); `0` when never. Only moves forward.
     current_at_boot_ns: AtomicU64,
+    /// The inline rows a scan was planned from ([`Self::for_scan`]). Each
+    /// entry holds its charge in the query memory pool, so the rows a plan or
+    /// its streams copied out of them stay counted until the scan is done, as
+    /// the files stay pinned. `None` for a guard that pins files only.
+    _inline_rows: Option<InlineRows>,
+}
+
+/// The inline view entries a [`SnapshotScanRef`] holds.
+struct InlineRows(Arc<Vec<Arc<super::inlined_cache::InlinedViewEntry>>>);
+
+impl std::fmt::Debug for InlineRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "InlineRows({} entries)", self.0.len())
+    }
 }
 
 /// When a scan of a table that serves another instance's writes must stop
@@ -216,6 +230,24 @@ impl SnapshotScanRef {
     /// Increment the in-flight-scan ref-count for each snapshot id and return
     /// a guard that releases the references on drop.
     pub(crate) fn new(refs: Arc<Mutex<SnapshotScanRefs>>, snapshot_ids: Vec<String>) -> Arc<Self> {
+        Self::pinned(refs, snapshot_ids, None)
+    }
+
+    /// As [`Self::new`], for a scan that also reads `inline_rows`: the guard
+    /// holds them for as long as it pins the files.
+    pub(crate) fn for_scan(
+        refs: Arc<Mutex<SnapshotScanRefs>>,
+        snapshot_ids: Vec<String>,
+        inline_rows: Arc<Vec<Arc<super::inlined_cache::InlinedViewEntry>>>,
+    ) -> Arc<Self> {
+        Self::pinned(refs, snapshot_ids, Some(InlineRows(inline_rows)))
+    }
+
+    fn pinned(
+        refs: Arc<Mutex<SnapshotScanRefs>>,
+        snapshot_ids: Vec<String>,
+        inline_rows: Option<InlineRows>,
+    ) -> Arc<Self> {
         let pin = {
             let mut map = refs.lock();
             for id in &snapshot_ids {
@@ -231,6 +263,7 @@ impl SnapshotScanRef {
             snapshot_ids,
             pin,
             current_at_boot_ns: AtomicU64::new(0),
+            _inline_rows: inline_rows,
         })
     }
 

@@ -338,11 +338,11 @@ impl Model for Protocol {
         if s.now < self.horizon() {
             a.push(Action::Tick);
         }
-        for i in 0..INSTANCES {
-            if self.drifts() && !s.instances[i].drifted {
+        for (i, instance) in s.instances.iter().enumerate() {
+            if self.drifts() && !instance.drifted {
                 a.extend(
                     (0..=RATE)
-                        .filter(|v| *v != s.instances[i].offset)
+                        .filter(|v| *v != instance.offset)
                         .map(|v| Action::Drift(i, v)),
                 );
             }

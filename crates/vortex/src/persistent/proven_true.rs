@@ -29,9 +29,12 @@
 //! selection or a deletion vector reads.
 //!
 //! The footer statistics are the ones the Vortex writer computed from every row
-//! of the file. Statistics a table provider supplies through
-//! `PartitionedFile::statistics` are not used: they may have been restored from
-//! elsewhere or downgraded to estimates.
+//! of the file. A scan reads them from the footer it opens the file with, not
+//! from `PartitionedFile::statistics`, which a table provider may have restored
+//! from elsewhere or downgraded to estimates. A caller that has not opened the
+//! file can ask what the listed statistics prove
+//! ([`proven_true_by_listing`]): they decide a file only where they keep the
+//! null count and row count exact, and otherwise leave it to the footer.
 //!
 //! A footer minimum or maximum marked `Inexact` is a bound: Vortex defines an
 //! `Inexact` min as at most the true min and an `Inexact` max as at least the
@@ -49,9 +52,15 @@ use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::SchemaRef;
 use arrow_schema::TimeUnit;
+use datafusion_common::Column;
 use datafusion_common::ColumnStatistics;
+use datafusion_common::ScalarValue;
 use datafusion_common::Statistics;
+use datafusion_common::arrow::array::ArrayRef;
+use datafusion_common::arrow::array::BooleanArray;
+use datafusion_common::arrow::array::UInt64Array;
 use datafusion_common::pruning::PrunableStatistics;
+use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::stats::Precision;
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExprRef;
@@ -245,14 +254,188 @@ pub(crate) fn proven_true(conjuncts: &[&PhysicalExprRef], file: &FileFacts<'_>) 
     if needed.is_empty() {
         return vec![false; conjuncts.len()];
     }
-    let statistics = Arc::new(exact_statistics(file, &needed));
+    let statistics = PrunableStatistics::new(
+        vec![Arc::new(exact_statistics(file, &needed))],
+        Arc::clone(file.schema),
+    );
     conjuncts
         .iter()
         .zip(&candidates)
         .map(|(conjunct, candidate)| {
-            candidate.is_some() && negation_cannot_hold(conjunct, file.schema, &statistics)
+            candidate.is_some()
+                && negation_cannot_hold(conjunct, file.schema, &statistics) == [true]
         })
         .collect()
+}
+
+/// For each of `files`, whether its listed statistics prove every one of
+/// `conjuncts` TRUE for all its rows, by the rule of the module documentation;
+/// `None` when they lack something the proof reads, so that only the file's
+/// footer can tell.
+///
+/// `conjuncts` are written against `schema`, the table's file schema, whose
+/// columns the statistics describe in order. Each minimum and maximum, exact or
+/// not, must enclose the column's values, as those of a footer do. The
+/// statistics of a file written under a narrower schema are converted to
+/// `schema`'s types: every type a column can widen to keeps the order of its
+/// values, so the converted bounds enclose the converted values.
+pub(crate) fn proven_true_by_listing(
+    conjuncts: &[PhysicalExprRef],
+    schema: &SchemaRef,
+    files: &[Option<&Statistics>],
+) -> Vec<Option<bool>> {
+    let mut proven = vec![Some(true); files.len()];
+    for conjunct in conjuncts {
+        let decided = conjunct_proven_by_listing(conjunct, schema, files);
+        for (proven, decided) in proven.iter_mut().zip(decided) {
+            // One conjunct that is not proven settles the file, whatever the
+            // others would need the footer for.
+            *proven = match (*proven, decided) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+        }
+    }
+    proven
+}
+
+/// [`proven_true_by_listing`] for one conjunct.
+fn conjunct_proven_by_listing(
+    conjunct: &PhysicalExprRef,
+    schema: &SchemaRef,
+    files: &[Option<&Statistics>],
+) -> Vec<Option<bool>> {
+    let mut proven = vec![None; files.len()];
+    let columns: Result<Vec<usize>, _> = collect_columns(conjunct)
+        .iter()
+        .map(|column| schema.index_of(column.name()))
+        .collect();
+    let Ok(columns) = columns else {
+        return proven;
+    };
+    let most_rows = files
+        .iter()
+        .flatten()
+        .filter_map(|statistics| exact_rows(statistics))
+        .max()
+        .unwrap_or(0);
+    // A form refused here may still be provable once the scan's expression
+    // adapter rewrites it over the columns a file stores.
+    if columns.is_empty() || !never_null_over_non_null_columns(conjunct, schema, most_rows) {
+        return proven;
+    }
+
+    let mut bounded = Vec::with_capacity(files.len());
+    for (proven, statistics) in proven.iter_mut().zip(files) {
+        let Some(statistics) = statistics.filter(|statistics| {
+            statistics.column_statistics.len() == schema.fields().len()
+                && exact_rows(statistics).is_some()
+        }) else {
+            continue;
+        };
+        let read = || {
+            columns
+                .iter()
+                .filter_map(|&column| statistics.column_statistics.get(column))
+        };
+        if read().any(|column| matches!(column.null_count, Precision::Exact(1..))) {
+            *proven = Some(false);
+        } else if read().all(|column| {
+            column.null_count == Precision::Exact(0)
+                && bound(&column.min_value).is_some()
+                && bound(&column.max_value).is_some()
+        }) {
+            bounded.push((proven, statistics));
+        }
+    }
+    if bounded.is_empty() {
+        return proven;
+    }
+    let listed = ListedStatistics {
+        schema,
+        files: bounded.iter().map(|&(_, statistics)| statistics).collect(),
+    };
+    let holds = negation_cannot_hold(conjunct, schema, &listed);
+    for ((proven, _), holds) in bounded.into_iter().zip(holds) {
+        *proven = Some(holds);
+    }
+    proven
+}
+
+/// The file's row count, when its statistics keep it exact.
+fn exact_rows(statistics: &Statistics) -> Option<u64> {
+    match statistics.num_rows {
+        Precision::Exact(rows) => u64::try_from(rows).ok(),
+        Precision::Inexact(_) | Precision::Absent => None,
+    }
+}
+
+/// The value of a minimum or maximum, exact or not.
+fn bound(value: &Precision<ScalarValue>) -> Option<&ScalarValue> {
+    value.get_value().filter(|value| !value.is_null())
+}
+
+/// The listed statistics of several files as pruning reads them, one container
+/// per file, with inexact bounds given as they are. Never give it to the
+/// planner: it would answer `MIN`/`MAX` from a bound.
+struct ListedStatistics<'a> {
+    schema: &'a SchemaRef,
+    files: Vec<&'a Statistics>,
+}
+
+impl ListedStatistics<'_> {
+    fn bounds(
+        &self,
+        column: &Column,
+        value: impl Fn(&ColumnStatistics) -> &Precision<ScalarValue>,
+    ) -> Option<ArrayRef> {
+        let index = self.schema.index_of(column.name()).ok()?;
+        ScalarValue::iter_to_array(self.files.iter().map(|file| {
+            file.column_statistics
+                .get(index)
+                .and_then(|column| bound(value(column)))
+                .cloned()
+                .unwrap_or(ScalarValue::Null)
+        }))
+        .ok()
+    }
+}
+
+impl PruningStatistics for ListedStatistics<'_> {
+    fn min_values(&self, column: &Column) -> Option<ArrayRef> {
+        self.bounds(column, |column| &column.min_value)
+    }
+
+    fn max_values(&self, column: &Column) -> Option<ArrayRef> {
+        self.bounds(column, |column| &column.max_value)
+    }
+
+    fn num_containers(&self) -> usize {
+        self.files.len()
+    }
+
+    fn null_counts(&self, column: &Column) -> Option<ArrayRef> {
+        let index = self.schema.index_of(column.name()).ok()?;
+        let counts: UInt64Array = self
+            .files
+            .iter()
+            .map(|file| match file.column_statistics.get(index)?.null_count {
+                Precision::Exact(nulls) => u64::try_from(nulls).ok(),
+                Precision::Inexact(_) | Precision::Absent => None,
+            })
+            .collect();
+        Some(Arc::new(counts))
+    }
+
+    fn row_counts(&self) -> Option<ArrayRef> {
+        let counts: UInt64Array = self.files.iter().map(|file| exact_rows(file)).collect();
+        Some(Arc::new(counts))
+    }
+
+    fn contained(&self, _: &Column, _: &HashSet<ScalarValue>) -> Option<BooleanArray> {
+        None
+    }
 }
 
 /// Whether the footer records an exact null count of 0 for the column `name`.
@@ -266,28 +449,31 @@ fn has_no_nulls(file: &FileFacts<'_>, name: &str) -> bool {
         == Some(0)
 }
 
-/// Whether `DataFusion`'s pruning proves that `NOT conjunct` holds for no row
-/// that `statistics` describe.
+/// For each file `statistics` describe, whether `DataFusion`'s pruning proves
+/// that `NOT conjunct` holds for none of its rows.
 fn negation_cannot_hold(
     conjunct: &PhysicalExprRef,
     schema: &SchemaRef,
-    statistics: &Arc<Statistics>,
-) -> bool {
+    statistics: &impl PruningStatistics,
+) -> Vec<bool> {
+    let unproven = || vec![false; statistics.num_containers()];
     // `PruningPredicate` reads a `NOT` only over a bare column, so the negation
     // is pushed through comparisons, `IN` lists and `AND`/`OR` first.
     let negation: PhysicalExprRef = Arc::new(df_expr::NotExpr::new(Arc::clone(conjunct)));
     let Ok(negation) = PhysicalExprSimplifier::new(schema).simplify(negation) else {
-        return false;
+        return unproven();
     };
     let pruning: PruningPredicate = match PruningPredicateBuilder::new()
         .with_file_schema(Arc::clone(schema))
         .try_build(negation)
     {
         Ok(pruning) if !pruning.always_true() => pruning,
-        _ => return false,
+        _ => return unproven(),
     };
-    let statistics = PrunableStatistics::new(vec![Arc::clone(statistics)], Arc::clone(schema));
-    matches!(pruning.prune(&statistics).as_deref(), Ok([false]))
+    pruning.prune(statistics).map_or_else(
+        |_| unproven(),
+        |may_hold| may_hold.into_iter().map(|may_hold| !may_hold).collect(),
+    )
 }
 
 /// The footer statistics of the `needed` columns as `DataFusion` statistics,
@@ -554,6 +740,9 @@ mod tests {
     use datafusion::logical_expr::lit;
     use datafusion::physical_expr::planner::logical2physical;
     use datafusion::scalar::ScalarValue;
+    use datafusion_common::ColumnStatistics;
+    use datafusion_common::Statistics;
+    use datafusion_common::stats::Precision;
     use datafusion_physical_expr::PhysicalExprRef;
     use vortex::VortexSessionDefault;
     use vortex::array::stats::StatsSet;
@@ -575,6 +764,7 @@ mod tests {
     use super::cast_is_total_and_monotonic;
     use super::never_null_over_non_null_columns;
     use super::proven_true;
+    use super::proven_true_by_listing;
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -691,6 +881,174 @@ mod tests {
             (cast(col("v"), DataType::Float64).gt(lit(10.5_f64)), false),
         ] {
             assert_eq!(proven(&expr, &file), expected, "{expr}");
+        }
+    }
+
+    /// Listed statistics for the two columns: each `(min, max, nulls)`.
+    type Listed = [(Precision<i64>, Precision<i64>, Precision<usize>); 2];
+
+    fn listed(num_rows: Precision<usize>, columns: Listed) -> Statistics {
+        let value = |value: Precision<i64>| value.map(|value| ScalarValue::Int64(Some(value)));
+        Statistics {
+            num_rows,
+            total_byte_size: Precision::Absent,
+            column_statistics: columns
+                .into_iter()
+                .map(|(min, max, nulls)| ColumnStatistics {
+                    min_value: value(min),
+                    max_value: value(max),
+                    null_count: nulls,
+                    ..ColumnStatistics::new_unknown()
+                })
+                .collect(),
+        }
+    }
+
+    /// Listed statistics decide each file on its own: as the footer would where
+    /// they keep what the proof reads, and not at all where they do not.
+    #[test]
+    fn listed_statistics_decide_a_file_only_when_they_are_complete() {
+        use Precision::{Absent, Exact, Inexact};
+        let w = (Exact(-5), Exact(5), Exact(0));
+        let rows = Exact(1_000);
+        let mut short = listed(rows, [(Exact(10), Exact(20), Exact(0)), w]);
+        short.column_statistics.pop();
+        let files = [
+            // (statistics, whether `v > 9` holds for the whole file)
+            (
+                Some(listed(rows, [(Exact(10), Exact(20), Exact(0)), w])),
+                Some(true),
+            ),
+            (
+                Some(listed(rows, [(Exact(9), Exact(20), Exact(0)), w])),
+                Some(false),
+            ),
+            // An inexact bound still encloses the values.
+            (
+                Some(listed(rows, [(Inexact(10), Inexact(20), Exact(0)), w])),
+                Some(true),
+            ),
+            (
+                Some(listed(rows, [(Inexact(9), Inexact(20), Exact(0)), w])),
+                Some(false),
+            ),
+            // One NULL row makes the conjunct NULL there, whatever the bounds.
+            (
+                Some(listed(rows, [(Exact(10), Exact(20), Exact(1)), w])),
+                Some(false),
+            ),
+            (
+                Some(listed(rows, [(Absent, Absent, Exact(1_000)), w])),
+                Some(false),
+            ),
+            // A count that is an estimate, or a missing bound, decides nothing.
+            (
+                Some(listed(rows, [(Exact(10), Exact(20), Inexact(0)), w])),
+                None,
+            ),
+            (
+                Some(listed(rows, [(Exact(10), Exact(20), Absent), w])),
+                None,
+            ),
+            (Some(listed(rows, [(Absent, Exact(20), Exact(0)), w])), None),
+            (Some(listed(rows, [(Exact(10), Absent, Exact(0)), w])), None),
+            (
+                Some(listed(
+                    Inexact(1_000),
+                    [(Exact(10), Exact(20), Exact(0)), w],
+                )),
+                None,
+            ),
+            // Statistics laid out as another schema, and none at all.
+            (Some(short), None),
+            (None, None),
+        ];
+        let schema = schema();
+        let statistics: Vec<Option<&Statistics>> = files
+            .iter()
+            .map(|(statistics, _)| statistics.as_ref())
+            .collect();
+        let decide = |exprs: &[Expr]| {
+            let conjuncts: Vec<PhysicalExprRef> = exprs
+                .iter()
+                .map(|expr| logical2physical(expr, &schema))
+                .collect();
+            proven_true_by_listing(&conjuncts, &schema, &statistics)
+        };
+        let above = col("v").gt(lit(9_i64));
+        let expected: Vec<Option<bool>> = files.iter().map(|&(_, expected)| expected).collect();
+        assert_eq!(decide(std::slice::from_ref(&above)), expected);
+
+        // Beside a conjunct every complete file proves, the same files decide.
+        let within = col("w").lt(lit(6_i64));
+        assert_eq!(decide(&[above.clone(), within]), expected);
+        // Beside one no complete file proves, each complete file is settled.
+        let settled: Vec<Option<bool>> = files
+            .iter()
+            .map(|(statistics, _)| {
+                statistics
+                    .as_ref()
+                    .is_some_and(|s| s.num_rows == rows && s.column_statistics.len() == 2)
+                    .then_some(false)
+            })
+            .collect();
+        assert_eq!(decide(&[above, col("w").lt(lit(5_i64))]), settled);
+
+        // Forms the proof refuses are left to the footer, whose columns the
+        // scan's expression adapter can rewrite them over.
+        for refused in [
+            datafusion::functions::math::expr_fn::abs(col("v")).gt(lit(9_i64)),
+            cast(col("v"), DataType::Int8).gt(lit(9_i8)),
+            col("v").gt(lit(ScalarValue::Int64(None))),
+        ] {
+            assert_eq!(decide(&[refused]), vec![None; files.len()]);
+        }
+    }
+
+    /// The listed proof agrees with the footer's on every form and bound.
+    #[test]
+    fn listed_statistics_decide_as_the_footer_does() {
+        use Precision::{Exact, Inexact};
+        let schema = schema();
+        for exact in [true, false] {
+            for nulls in [0_u64, 3] {
+                let columns = [(10, 20, nulls, exact), (-5, 5, 0, true)];
+                let footer = stats(columns);
+                let listed = listed(
+                    Exact(1_000),
+                    columns.map(|(min, max, nulls, exact)| {
+                        let bound = |value| if exact { Exact(value) } else { Inexact(value) };
+                        (
+                            bound(min),
+                            bound(max),
+                            Exact(usize::try_from(nulls).expect("a small count")),
+                        )
+                    }),
+                );
+                for at in -7_i64..=22 {
+                    for column in ["v", "w"] {
+                        for expr in [
+                            col(column).gt(lit(at)),
+                            col(column).gt_eq(lit(at)),
+                            col(column).lt(lit(at)),
+                            col(column).lt_eq(lit(at)),
+                            col(column).eq(lit(at)),
+                            col(column).not_eq(lit(at)),
+                            col("v").gt(lit(at)).or(col("w").lt(lit(at))),
+                            col("v").gt(lit(at)).and(col("w").lt(lit(at))),
+                            col(column).in_list(vec![lit(at), lit(at + 1)], true),
+                            cast(col(column), DataType::Float64).gt_eq(lit(9.5_f64)),
+                        ] {
+                            let conjunct = logical2physical(&expr, &schema);
+                            assert_eq!(
+                                proven_true_by_listing(&[conjunct], &schema, &[Some(&listed)]),
+                                vec![Some(proven(&expr, &footer))],
+                                "{expr} with {nulls} NULLs, exact bounds: {exact}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 

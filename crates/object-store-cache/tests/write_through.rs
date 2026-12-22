@@ -1259,6 +1259,7 @@ async fn multipart_upload_on_a_volume_bound_cache_evicts_only_what_it_needs() {
             capacity: total,
         }),
         in_container: false,
+        file_bytes: None,
     };
     let tuning = Tuning {
         block_bytes: block,

@@ -341,15 +341,12 @@ impl Translator {
     }
 
     fn tool_call(&mut self, call: ChatCompletionMessageToolCallChunk) -> Result<(), OpenAIError> {
-        let (name, arguments) = call
-            .function
-            .map(|function| {
-                (
-                    function.name.unwrap_or_default(),
-                    function.arguments.unwrap_or_default(),
-                )
-            })
-            .unwrap_or_default();
+        let (name, arguments) = call.function.map_or_default(|function| {
+            (
+                function.name.unwrap_or_default(),
+                function.arguments.unwrap_or_default(),
+            )
+        });
         let started = matches!(&self.open, Some(Open::Call(open)) if open.chat_index == call.index)
             || self.done_calls.contains(&call.index);
         if started && !name.is_empty() {

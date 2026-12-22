@@ -1,0 +1,155 @@
+name: spiceai-chat-tools
+duration: 11s
+description: >
+  A `spiceai:` chat model with `tools: auto`, streamed and not. Spice offers
+  the endpoint its own tools, runs the `sql` call the endpoint asks for, sends
+  the rows back, and returns the endpoint's final answer with the usage of
+  both rounds. Each round adds one to `llm_requests` and adds the endpoint's
+  token counts to `llm_prompt_tokens_total` and `llm_completion_tokens_total`.
+  runtime.task_history links each round and the tool's run to the request's
+  `ai_chat` task. A mock server stands in for the endpoint, answers only
+  requests that carry the model's key, and gives token counts no other
+  request uses, so each number traces back to one answer.
+
+sources:
+  cloud: { kind: mock-http }
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: spiceai-chat-tools
+  datasets:
+    - from: 'file://${sources.lake.path}/orders/'
+      name: orders
+      params: { file_format: parquet }
+  models:
+    - from: spiceai:openai/gpt-4o-mini
+      name: m
+      params: { spiceai_endpoint: '${sources.cloud.url}', spiceai_api_key: test-key, tools: auto }
+
+steps:
+  - generate:
+      lake:
+        table: orders
+        rows: 10
+        seed: 3
+        format: parquet
+        columns:
+          - { name: id, sequence: 1 }
+  # The final answer. The health check at load gets it too, so it is counted before the mark below.
+  - source-exec:
+      cloud:
+        - |
+          path: /v1/chat/completions
+          headers-match: { x-api-key: test-key }
+          headers: { content-type: application/json }
+          body: '{"id":"c-done","object":"chat.completion","created":1,"model":"openai/gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"There are 10 orders."},"finish_reason":"stop"}],"usage":{"prompt_tokens":31,"completion_tokens":6,"total_tokens":37}}'
+  - start: {}
+  - mark-metrics: before-sync
+
+  # Round 1 calls the `sql` tool; round 2 answers.
+  - source-exec:
+      cloud:
+        - |
+          path: /v1/chat/completions
+          headers-match: { x-api-key: test-key }
+          times: 1
+          headers: { content-type: application/json }
+          body: '{"id":"c-tool","object":"chat.completion","created":1,"model":"openai/gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_sync","type":"function","function":{"name":"sql","arguments":"{\"query\": \"SELECT count(*) AS n FROM orders\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":17,"completion_tokens":9,"total_tokens":26}}'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "How many orders are there?"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: There are 10 orders. }
+        - { pointer: /choices/0/finish_reason, equals: stop }
+        - { pointer: /usage/prompt_tokens, equals: 48 }
+        - { pointer: /usage/completion_tokens, equals: 15 }
+        - { pointer: /usage/total_tokens, equals: 63 }
+  # Round 2 carries the tool's rows, so the tool ran.
+  - source-query: { cloud: json /v1/chat/completions /messages/*/role last }
+    expect: { rows: [['["system","user","assistant","tool"]']] }
+  - source-query: { cloud: json /v1/chat/completions /messages/3/tool_call_id last }
+    expect: { rows: [['["call_sync"]']] }
+  - source-query: { cloud: json /v1/chat/completions /messages/3/content last }
+    expect: { rows: [['["{\"columns\":[\"n\"],\"rows\":[[10]]}"]']] }
+  - wait-metric: { name: llm_requests, labels: { model: m }, increased-by: 2, since: before-sync, timeout: 30s }
+  - wait-metric: { name: llm_prompt_tokens_total, labels: { model: m }, increased-by: 48, since: before-sync, timeout: 30s }
+  - wait-metric: { name: llm_completion_tokens_total, labels: { model: m }, increased-by: 15, since: before-sync, timeout: 30s }
+
+  # The same loop streamed, with another query. The route limited to one answer goes first.
+  - source-exec:
+      cloud:
+        - |+
+          path: /v1/chat/completions
+          headers-match: { x-api-key: test-key }
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"id":"c-s","object":"chat.completion.chunk","created":1,"model":"openai/gpt-4o-mini","choices":[{"index":0,"delta":{"role":"assistant","content":"The highest "},"finish_reason":null}]}
+
+            data: {"id":"c-s","object":"chat.completion.chunk","created":1,"model":"openai/gpt-4o-mini","choices":[{"index":0,"delta":{"content":"id is 10."},"finish_reason":"stop"}]}
+
+            data: {"id":"c-s","object":"chat.completion.chunk","created":1,"model":"openai/gpt-4o-mini","choices":[],"usage":{"prompt_tokens":41,"completion_tokens":8,"total_tokens":49}}
+
+            data: [DONE]
+
+        - |+
+          path: /v1/chat/completions
+          headers-match: { x-api-key: test-key }
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"id":"c-t","object":"chat.completion.chunk","created":1,"model":"openai/gpt-4o-mini","choices":[{"index":0,"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_stream","type":"function","function":{"name":"sql","arguments":"{\"query\": \"SELECT max(id) AS top FROM orders\"}"}}]},"finish_reason":null}]}
+
+            data: {"id":"c-t","object":"chat.completion.chunk","created":1,"model":"openai/gpt-4o-mini","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+            data: {"id":"c-t","object":"chat.completion.chunk","created":1,"model":"openai/gpt-4o-mini","choices":[],"usage":{"prompt_tokens":19,"completion_tokens":4,"total_tokens":23}}
+
+            data: [DONE]
+
+  - mark-metrics: before-stream
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "stream_options": {"include_usage": true}, "messages": [{"role": "user", "content": "What is the highest id?"}]}'
+    expect:
+      status: 200
+      body-matches: '(?s)"content":"The highest ".*"content":"id is 10\.".*"finish_reason":"stop".*data: \[DONE\]'
+      body-contains: '"usage":{"prompt_tokens":60,"completion_tokens":12,"total_tokens":72'
+  - source-query: { cloud: json /v1/chat/completions /messages/*/role last }
+    expect: { rows: [['["system","user","assistant","tool"]']] }
+  - source-query: { cloud: json /v1/chat/completions /messages/3/tool_call_id last }
+    expect: { rows: [['["call_stream"]']] }
+  - source-query: { cloud: json /v1/chat/completions /messages/3/content last }
+    expect: { rows: [['["{\"columns\":[\"top\"],\"rows\":[[10]]}"]']] }
+  - wait-metric: { name: llm_requests, labels: { model: m, stream: 'true' }, increased-by: 2, since: before-stream, timeout: 30s }
+  - wait-metric: { name: llm_prompt_tokens_total, labels: { model: m }, increased-by: 60, since: before-stream, timeout: 30s }
+  - wait-metric: { name: llm_completion_tokens_total, labels: { model: m }, increased-by: 12, since: before-stream, timeout: 30s }
+
+  # The health check, then two rounds for each request. Both rounds offer Spice's tools.
+  - source-query: { cloud: json /v1/chat/completions /tools/*/function/name }
+    expect:
+      rows:
+        - ['[]']
+        - ['["get_current_datetime","get_readiness","list_datasets","search","sql","table_schema"]']
+        - ['["get_current_datetime","get_readiness","list_datasets","search","sql","table_schema"]']
+        - ['["get_current_datetime","get_readiness","list_datasets","search","sql","table_schema"]']
+        - ['["get_current_datetime","get_readiness","list_datasets","search","sql","table_schema"]']
+
+  # Each round and each `sql` run is a child of its request's `ai_chat` task, in the same trace.
+  - query: >-
+      SELECT p.task AS parent, c.task, coalesce(c.labels['stream'], '-') AS stream, count(*) AS n,
+        count(DISTINCT p.span_id) AS requests, count(c.error_message) AS errors
+      FROM runtime.task_history c JOIN runtime.task_history p ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id
+      WHERE c.task IN ('ai_completion', 'tool_use::sql') GROUP BY 1, 2, 3 ORDER BY 2, 3
+    eventually: 30s
+    expect:
+      rows:
+        - [ai_chat, ai_completion, 'false', 2, 1, 0]
+        - [ai_chat, ai_completion, 'true', 2, 1, 0]
+        - [ai_chat, 'tool_use::sql', '-', 2, 2, 0]

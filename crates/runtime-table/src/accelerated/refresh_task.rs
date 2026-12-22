@@ -124,6 +124,9 @@ mod latest_by_time;
 mod publication;
 mod published_append;
 mod slow_refresh;
+mod source_schema;
+
+pub use source_schema::SourceSchemaEvolution;
 
 /// The largest UTC offset a time may carry (+14:00), in nanoseconds.
 const MAX_UTC_OFFSET_NANOS: u128 = 14 * 3_600 * 1_000_000_000;
@@ -296,7 +299,7 @@ pub struct RefreshTaskBuilder {
     /// default.
     query_runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
     /// Mutex to protect concurrent access to the accelerator during cache/snapshot operations.
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     on_stream_batch_process_callback: Option<StreamBatchProcessCallback>,
     last_updated_at: Arc<AtomicI64>,
     /// Shared flag that `AcceleratedTable::scan` checks to decide whether the
@@ -330,6 +333,9 @@ pub struct RefreshTaskBuilder {
     data_update_publisher: Option<DataUpdatePublisher>,
     /// The caches a refresh keeps its tables out of while it publishes them.
     caching: Option<Weak<Caching>>,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves; see [`SourceSchemaEvolution`].
+    source_schema_evolution: Option<SourceSchemaEvolution>,
 }
 
 impl RefreshTaskBuilder {
@@ -341,7 +347,7 @@ impl RefreshTaskBuilder {
         federated_source: Option<String>,
         accelerator: Arc<dyn TableProvider>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> Self {
         Self {
             runtime_status,
@@ -373,6 +379,7 @@ impl RefreshTaskBuilder {
             append_cursor_store: None,
             data_update_publisher: None,
             caching: None,
+            source_schema_evolution: None,
         }
     }
 
@@ -381,6 +388,17 @@ impl RefreshTaskBuilder {
     #[must_use]
     pub fn with_caching(mut self, caching: Option<Weak<Caching>>) -> RefreshTaskBuilder {
         self.caching = caching;
+        self
+    }
+
+    /// Lets each full refresh read the source's schema again and take a change the
+    /// dataset's `on_schema_change` policy evolves.
+    #[must_use]
+    pub fn with_source_schema_evolution(
+        mut self,
+        evolution: Option<SourceSchemaEvolution>,
+    ) -> Self {
+        self.source_schema_evolution = evolution;
         self
     }
 
@@ -626,6 +644,7 @@ impl RefreshTaskBuilder {
             caching: self.caching,
             change_publication: parking_lot::Mutex::new(None),
             outside_writes: publication::OutsideWrites::default(),
+            source_schema_evolution: self.source_schema_evolution,
             last_append_fallback: parking_lot::Mutex::new(None),
             session_state,
         }
@@ -697,7 +716,7 @@ pub struct RefreshTask {
     /// default.
     query_runtime_env: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
     /// Mutex to protect concurrent access to the accelerator during cache/snapshot operations.
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     on_stream_batch_process_callback: Option<StreamBatchProcessCallback>,
     last_updated_at: Arc<AtomicI64>,
     /// Shared flag set to `true` just before status transitions to `Ready`.
@@ -734,6 +753,9 @@ pub struct RefreshTask {
     /// The change stream's writes that bypass its change sink, which its
     /// publication also waits for (see `publication`).
     outside_writes: publication::OutsideWrites,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves; see [`SourceSchemaEvolution`].
+    source_schema_evolution: Option<SourceSchemaEvolution>,
     /// The reason the last append refresh read by time instead of following its
     /// source's commits, so the warning repeats only when the reason changes.
     last_append_fallback: parking_lot::Mutex<Option<&'static str>>,
@@ -851,7 +873,7 @@ impl RefreshTask {
         federated_source: Option<String>,
         accelerator: Arc<dyn TableProvider>,
         io_runtime: Handle,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> RefreshTaskBuilder {
         RefreshTaskBuilder::new(
             runtime_status,
@@ -1090,24 +1112,30 @@ impl RefreshTask {
             }
             // A full refresh of a dataset whose append refresh follows its source's
             // commits reads the source pinned to its current commit and saves it, so the
-            // next append refresh reads only what lands after it.
-            RefreshMode::Full => match self.pin_full_refresh(refresh).await {
-                Ok(pinned) => {
-                    let source = pinned.as_ref().map(|read| Arc::clone(&read.provider));
-                    append_cursor_to_save = pinned.map(|read| read.cursor);
-                    match self
-                        .get_full_or_incremental_append_update_from(refresh, None, source)
-                        .await
-                    {
-                        Ok(update) if refresh.versions_by_time.is_some() => {
-                            self.select_latest_by_time(refresh, update, StoredRowsFrom::None)
-                                .await
+            // next append refresh reads only what lands after it. Before reading, a full
+            // refresh takes a source schema change the dataset's `on_schema_change`
+            // evolves, as a restart would.
+            RefreshMode::Full => {
+                self.take_source_schema_change_unless_overridden(refresh)
+                    .await;
+                match self.pin_full_refresh(refresh).await {
+                    Ok(pinned) => {
+                        let source = pinned.as_ref().map(|read| Arc::clone(&read.provider));
+                        append_cursor_to_save = pinned.map(|read| read.cursor);
+                        match self
+                            .get_full_or_incremental_append_update_from(refresh, None, source)
+                            .await
+                        {
+                            Ok(update) if refresh.versions_by_time.is_some() => {
+                                self.select_latest_by_time(refresh, update, StoredRowsFrom::None)
+                                    .await
+                            }
+                            other => other,
                         }
-                        other => other,
                     }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            },
+            }
             RefreshMode::Append => match self.get_incremental_append_update(refresh).await {
                 // The source holds nothing the acceleration lacks, decided from its
                 // metadata alone: no data was scanned.
@@ -1165,7 +1193,7 @@ impl RefreshTask {
                 );
                 with_find_max_timestamp_in_stream(
                     streaming_data_update,
-                    self.federated.schema(),
+                    self.source_schema(),
                     refresh.time_column.clone(),
                     refresh.time_format,
                     source_name,
@@ -1728,7 +1756,7 @@ impl RefreshTask {
         let update_type = Self::update_type_for(refresh.mode);
         let source = match source {
             Some(source) => source,
-            None => self.federated.table_provider().await,
+            None => self.source_provider().await,
         };
         self.get_data_update(filters, &refresh, update_type, source)
             .await
@@ -1753,7 +1781,7 @@ impl RefreshTask {
         // A source that records which rows each commit added has its append refresh
         // follow its commits instead of a time window.
         if let Some(store) = self.commit_cursor_store(refresh) {
-            let federated_provider = self.federated.table_provider().await;
+            let federated_provider = self.source_provider().await;
             if let Some(source) = incremental_append_source(federated_provider.as_ref()) {
                 if refresh.override_sql_raw.is_none() {
                     return self.incremental_append(refresh, source, store).await;
@@ -1951,7 +1979,7 @@ impl RefreshTask {
         let Some(store) = self.commit_cursor_store(refresh) else {
             return Ok(None);
         };
-        let federated_provider = self.federated.table_provider().await;
+        let federated_provider = self.source_provider().await;
         let Some(source) = incremental_append_source(federated_provider.as_ref()) else {
             return Ok(None);
         };
@@ -2166,7 +2194,7 @@ impl RefreshTask {
         if stored_from != StoredRowsFrom::None
             && let Some(filter_converter) = self.get_accelerator_filter_converter(refresh)
         {
-            let federated_provider = self.federated.table_provider().await;
+            let federated_provider = self.source_provider().await;
             let ctx = Self::create_refresh_df_context(
                 federated_provider,
                 &self.dataset_name,
@@ -2558,6 +2586,19 @@ impl RefreshTask {
         {
             Ok(p) => p,
             Err(e) => {
+                // The provider of the loaded snapshot is still swapped in, so it keeps
+                // serving, and the failure counts as a snapshot that could not be
+                // loaded, as a failed download does.
+                if let Some(loaded_id) = current_local_id {
+                    let error = super::Error::SnapshotDownloadFailed {
+                        location: state.manager.snapshot_location().to_string(),
+                        published_id: info.snapshot_id,
+                        cause: format!("the accelerator could not reload from it: {e}"),
+                    };
+                    return Ok(self
+                        .keep_serving_loaded_snapshot(&error, loaded_id, dataset_metrics_label_sets)
+                        .await);
+                }
                 tracing::error!(
                     dataset = %self.dataset_name,
                     snapshot_id = info.snapshot_id,
@@ -2882,7 +2923,7 @@ impl RefreshTask {
     }
 
     fn get_filter_converter(&self, refresh: &Refresh) -> Option<TimestampFilterConvert> {
-        let schema = self.federated.schema();
+        let schema = self.source_schema();
         self.build_high_water_converter(&schema, refresh)
     }
 
@@ -2923,7 +2964,7 @@ impl RefreshTask {
     /// Either side being day-granular is enough. Widening the dedupe side only ever adds
     /// rows to the comparison set, so it cannot cause duplication; leaving it narrow can.
     fn day_granular_high_water_columns(&self, refresh: &Refresh) -> (bool, bool) {
-        let schemas = [self.federated.schema(), self.accelerator.schema()];
+        let schemas = [self.source_schema(), self.accelerator.schema()];
         let any_day_granular = |column: Option<&str>| {
             let Some(column) = column else { return false };
             schemas.iter().any(|schema| {
@@ -3083,7 +3124,7 @@ impl RefreshTask {
 
         // Computed columns, such as embeddings, are not compared: a model can return
         // different vectors for the same text, so a re-read row would not match its stored copy.
-        let computed_columns = computed_columns(&self.federated.table_provider().await.schema());
+        let computed_columns = computed_columns(&self.source_provider().await.schema());
         let mut existing_records = self
             .stored_rows_to_compare(refresh, &filter_converter, stored_from, &computed_columns)
             .await?;
@@ -3189,7 +3230,7 @@ impl RefreshTask {
         stored_from: StoredRowsFrom,
         skipped: &[String],
     ) -> Result<Vec<RecordBatch>, RetryError<super::Error>> {
-        let federated_provider = self.federated.table_provider().await;
+        let federated_provider = self.source_provider().await;
         let skipped: Vec<Column> = skipped.iter().map(Column::new_unqualified).collect();
 
         // The high-water filter below must widen in step with the source-side filter in
@@ -3293,7 +3334,7 @@ impl RefreshTask {
         &self,
         refresh: &Refresh,
     ) -> super::Result<Option<u128>> {
-        let federated = self.federated.table_provider().await;
+        let federated = self.source_provider().await;
         let ctx = Self::create_refresh_df_context(
             federated,
             &self.dataset_name,
@@ -3516,10 +3557,7 @@ impl RefreshTask {
             }
         }
 
-        let refresh_append_value = refresh
-            .append_overlap
-            .map(|f| f.as_nanos())
-            .unwrap_or_default();
+        let refresh_append_value = refresh.append_overlap.map_or_default(|f| f.as_nanos());
 
         if refresh_append_value > value {
             Ok(Some(0))
@@ -4508,9 +4546,11 @@ pub(crate) fn retry_from_df_error(error: DataFusionError) -> RetryError<super::E
     }
     // Data a connector refused as a compression bomb would expand as far again, and a
     // query over the request bound would be refused again, so neither is asked for again,
-    // however the scan marked the failure.
+    // however the scan marked the failure. Nor is an embedding model that returned
+    // vectors of the wrong size, which it would return again.
     if data_components::refusal::is_compression_refusal(&error)
         || data_components::refusal::is_request_bound_refusal(&error)
+        || runtime_search::embeddings::is_wrong_dimensions(&error)
     {
         return RetryError::permanent(super::Error::FailedToRefreshDataset {
             source: find_datafusion_root(error),
@@ -4784,7 +4824,6 @@ mod tests {
     use spice_table::IndexLayer;
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::sync::Mutex;
     use util::fibonacci_backoff::FibonacciBackoffBuilder;
     use util::{RetryError, retry};
 
@@ -5464,7 +5503,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -5563,7 +5602,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -5604,7 +5643,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -5963,7 +6002,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -6027,7 +6066,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_data_update_publisher(Some(DataUpdatePublisher::new(
             broadcaster.clone(),
@@ -6192,7 +6231,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_data_update_publisher(Some(DataUpdatePublisher::new(
             broadcaster.clone(),
@@ -6294,7 +6333,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
         task.run(refresh).await.expect("the refresh runs");
@@ -6930,7 +6969,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -7049,7 +7088,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -7439,7 +7478,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -7520,7 +7559,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build()
     }
@@ -7594,7 +7633,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
         let refresh = Refresh::new(RefreshMode::Append)
@@ -7676,7 +7715,7 @@ mod tests {
             Some("postgres".to_string()),
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_engine_type_rewrites(cayenne::CAYENNE_TYPE_REWRITE_RULES)
         .build();
@@ -7784,7 +7823,7 @@ mod tests {
             Some("postgres".to_string()),
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_engine_type_rewrites(cayenne::CAYENNE_TYPE_REWRITE_RULES)
         .build();
@@ -7870,7 +7909,7 @@ mod tests {
             None,
             Arc::new(accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -7947,7 +7986,7 @@ mod tests {
             None,
             Arc::clone(&accelerator),
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build();
 
@@ -8187,7 +8226,7 @@ mod publication_tests {
                 None,
                 Arc::clone(&accelerator),
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             )
             .with_caching(Some(Arc::downgrade(&caching)))
             .build(),
@@ -8502,7 +8541,7 @@ mod publication_tests {
                 None,
                 accelerator,
                 Handle::current(),
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             )
             .with_caching(Some(Arc::downgrade(&caching)))
             .build(),

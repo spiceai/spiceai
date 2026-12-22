@@ -665,7 +665,10 @@ test('snapshot workflows key each branch, and its evidence, on one workload', ()
   const bench = read('testoperator_run_bench.yml');
   assert.match(bench, /^\s*BASE_BRANCH="testoperator-snapshot-update\/\$\{BRANCH_ID\}-\$\{WORKLOAD_KEY\}"$/m);
   assert.match(bench, /WORKLOAD_KEY="\$\(printf '%s' "\$\{WORKLOAD\}" \| git hash-object --stdin/);
-  assert.equal((bench.match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator run bench \$\{WORKLOAD\}"/g) ?? []).length, 2);
+  // The snapshot job runs the helpers from a copy of this run's commit, since it
+  // checks out the snapshot branch before it calls them.
+  assert.match(bench, /^\s*cp [^\n]*\.github\/scripts\/bot_pr_evidence\.sh [^\n]*\\\n[^\n]*"\$\{scripts\}\/"$/m);
+  assert.equal((bench.match(/bash "\$\{scripts\}\/bot_pr_evidence\.sh" (?:update "\$\{PR_URL\}"|section) "testoperator run bench \$\{WORKLOAD\}"/g) ?? []).length, 2);
   const cluster = read('testoperator_run_cluster_bench.yml');
   assert.match(cluster, /^\s*BRANCH_NAME="testoperator-cluster-snapshot-update\/\$\{BRANCH_ID\}-\$\{slug\}-\$\{WORKLOAD_KEY\}"$/m);
   assert.match(cluster, /WORKLOAD="\$\{WORKLOAD\} queries=\$\{CB_SCENARIO_QUERY_FILE\}"/, 'scenario queries are part of the workload');

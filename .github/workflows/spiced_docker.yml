@@ -2,7 +2,9 @@ name: spiced_docker
 
 # Builds the release Docker images from the binaries of a published GitHub
 # release and pushes them. publish_release calls it after the release is
-# published; it has no trigger of its own. The build jobs hold no credentials.
+# published; it has no trigger of its own. Open source releases publish no
+# CUDA image: CUDA is a Spice Cloud and Enterprise distribution. The build
+# jobs hold no credentials.
 # The push jobs run in `github-publish`, the environment the Docker Hub
 # connection trusts, and each needs its own approval there: an environment
 # without reviewers could be used by any workflow to push images.
@@ -14,7 +16,7 @@ on:
         required: true
         type: string
       tag_latest:
-        description: Also move the 'latest' and 'latest-cuda' tags
+        description: Also move the 'latest' tag
         required: true
         type: boolean
       spiced_sha256_amd64:
@@ -23,10 +25,6 @@ on:
         type: string
       spiced_sha256_arm64:
         description: sha256 of the release's spiced_linux_aarch64.tar.gz
-        required: true
-        type: string
-      spiced_sha256_cuda:
-        description: sha256 of the release's spiced_cuda_80_linux_x86_64.tar.gz
         required: true
         type: string
 
@@ -47,11 +45,10 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
           SHA256_AMD64: ${{ inputs.spiced_sha256_amd64 }}
           SHA256_ARM64: ${{ inputs.spiced_sha256_arm64 }}
-          SHA256_CUDA: ${{ inputs.spiced_sha256_cuda }}
         run: |
           set -euo pipefail
           # The Dockerfiles skip the check when SPICED_SHA256 is empty.
-          for sha in "$SHA256_AMD64" "$SHA256_ARM64" "$SHA256_CUDA"; do
+          for sha in "$SHA256_AMD64" "$SHA256_ARM64"; do
             if ! [[ "$sha" =~ ^[0-9a-f]{64}$ ]]; then
               echo "::error::'${sha}' is not a sha256, so the downloaded binaries could not be checked."
               exit 1
@@ -171,46 +168,6 @@ jobs:
           name: images-arm64
           path: /tmp/image-arm64-default.tar
 
-  build-cuda:
-    environment: secret-free
-    needs: setup
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          driver-opts: image=moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
-
-      - name: Package CUDA image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: Dockerfile-cuda-release
-          platforms: linux/amd64
-          outputs: type=docker,name=localhost:5000/spiceai:cuda-amd64,dest=/tmp/images-amd64-cuda.tar
-          build-args: |
-            REL_VERSION=${{ needs.setup.outputs.rel_version }}
-            SPICED_SHA256=${{ inputs.spiced_sha256_cuda }}
-            CARGO_FEATURES=release,models,cuda
-            CUDA_COMPUTE_CAP=80
-            GITHUB_REPOSITORY=${{ github.repository }}
-            APT_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: Validate CUDA image
-        run: |
-          docker load -i /tmp/images-amd64-cuda.tar
-          docker run --rm localhost:5000/spiceai:cuda-amd64 --version
-
-      - name: Upload CUDA artifacts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: images-amd64-cuda
-          path: /tmp/images-amd64-cuda.tar
-
   # Pushes the multi-arch image under the version tag, and under 'latest' when
   # asked. A version tag that already points to another image fails the job.
   publish:
@@ -273,63 +230,5 @@ jobs:
             ./.github/scripts/push_release_image.sh version localhost:5000/spiceai:release "${repo}:${REL_VERSION}"
             if [ "${TAG_LATEST}" = "true" ]; then
               ./.github/scripts/push_release_image.sh latest localhost:5000/spiceai:release "${repo}:latest"
-            fi
-          done
-
-  publish-cuda:
-    needs: [setup, build-cuda]
-    runs-on: ubuntu-24.04
-    environment: github-publish
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-    env:
-      REL_VERSION: ${{ needs.setup.outputs.rel_version }}
-      TAG_LATEST: ${{ inputs.tag_latest }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download CUDA image
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: images-amd64-cuda
-          path: /tmp
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          driver-opts: image=moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
-
-      - name: Start local registry
-        run: docker run -d -p 5000:5000 --restart=always --name registry registry:2.8.3@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
-
-      - name: Login to GitHub Package Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ github.token }}
-
-      - name: Login to DockerHub
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        env:
-          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
-          DOCKERHUB_OIDC_EXPIREIN: '3600'
-        with:
-          username: ${{ vars.DOCKERHUB_ORGANIZATION }}
-
-      - name: Push CUDA image
-        run: |
-          set -euo pipefail
-          docker load -i /tmp/images-amd64-cuda.tar
-          docker push localhost:5000/spiceai:cuda-amd64
-
-          for repo in ghcr.io/spiceai/spiceai spiceai/spiceai; do
-            ./.github/scripts/push_release_image.sh version localhost:5000/spiceai:cuda-amd64 "${repo}:${REL_VERSION}-cuda"
-            if [ "${TAG_LATEST}" = "true" ]; then
-              ./.github/scripts/push_release_image.sh latest localhost:5000/spiceai:cuda-amd64 "${repo}:latest-cuda"
             fi
           done

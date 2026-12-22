@@ -477,8 +477,7 @@ impl DataConnector for CdcIngest {
         let primary_keys: Vec<String> = acceleration
             .primary_key
             .as_ref()
-            .map(|pk| pk.iter().map(ToString::to_string).collect())
-            .unwrap_or_default();
+            .map_or_default(|pk| pk.iter().map(ToString::to_string).collect());
 
         ensure!(
             !primary_keys.is_empty(),

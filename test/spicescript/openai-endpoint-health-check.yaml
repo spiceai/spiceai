@@ -1,0 +1,73 @@
+name: openai-endpoint-health-check
+duration: 1s
+description: >
+  An `openai:` model behind a custom `endpoint` (a gateway or proxy) loads
+  when the model refuses `max_tokens` (regression test for #15736). The
+  health check a model sends at load limits its reply with
+  `max_completion_tokens` for a reasoning model (gpt-5-mini), whatever the
+  endpoint. For any other model it sends `max_tokens`, and when the server
+  refuses that with `unsupported_parameter`, it asks once more with
+  `max_completion_tokens` instead of failing the load. A mock server stands in
+  for the gateway and records each check.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: openai-endpoint-health-check
+  models:
+    - from: openai:gpt-5-mini
+      name: reasoning
+      params: { endpoint: '${sources.api.url}/reasoning/v1', openai_api_key: test }
+    - from: openai:gpt-6-luna
+      name: refuses
+      params: { endpoint: '${sources.api.url}/refuses/v1', openai_api_key: test }
+
+steps:
+  # The route added last answers first: the gateway in front of `refuses` turns down the
+  # first check for carrying `max_tokens`, then answers.
+  - source-exec:
+      api:
+        - |
+          path: /reasoning/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-5-mini","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /refuses/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"gpt-6-luna","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /refuses/v1/chat/completions
+          times: 1
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Unsupported parameter: ''max_tokens'' is not supported with this model. Use ''max_completion_tokens'' instead.","type":"invalid_request_error","param":"max_tokens","code":"unsupported_parameter"}}'
+  - start: {}
+
+  # Both models load.
+  - http: { method: GET, path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/*/id, matches: '^(reasoning|refuses)$', count: 2 }
+        - { pointer: /data/*/status, equals: Ready }
+
+  # A JSON query answers one row per request, in order: the values the pointer reaches, `[]`
+  # when the field is absent.
+  # The reasoning model's single check carries `max_completion_tokens` and no `max_tokens`.
+  - source-query: { api: count /reasoning/v1/chat/completions }
+    expect: { rows: [['1']] }
+  - source-query: { api: json /reasoning/v1/chat/completions /max_completion_tokens }
+    expect: { rows: [['[300]']] }
+  - source-query: { api: json /reasoning/v1/chat/completions /max_tokens }
+    expect: { rows: [['[]']] }
+  # The other model's first check carries `max_tokens`; after the refusal, the second carries
+  # `max_completion_tokens` instead.
+  - source-query: { api: count /refuses/v1/chat/completions }
+    expect: { rows: [['2']] }
+  - source-query: { api: json /refuses/v1/chat/completions /max_tokens }
+    expect: { rows: [['[300]'], ['[]']] }
+  - source-query: { api: json /refuses/v1/chat/completions /max_completion_tokens }
+    expect: { rows: [['[]'], ['[300]']] }

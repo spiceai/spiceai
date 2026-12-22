@@ -1459,8 +1459,7 @@ mod tests {
                 DataType::Int64,
                 DataType::UInt64,
             ] {
-                let dictionary =
-                    DataType::Dictionary(Box::new(key.clone()), Box::new(values.clone()));
+                let dictionary = DataType::Dictionary(Box::new(key), Box::new(values.clone()));
                 let input_schema = Schema::new(vec![Field::new("c", values.clone(), true)]);
                 let projection = ProjectionExprs::new(vec![ProjectionExpr::new(
                     Arc::new(CastExpr::new(

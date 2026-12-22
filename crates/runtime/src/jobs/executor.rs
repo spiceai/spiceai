@@ -1273,7 +1273,7 @@ mod tests {
         executor.resume(&running).await;
 
         let state = wait_until_finished(&job_store, &job_id).await;
-        let message = state.error.map(|e| e.message).unwrap_or_default();
+        let message = state.error.map_or_default(|e| e.message);
         assert!(
             !message.contains("identity that submitted it"),
             "a public job is re-driven, not refused: {message}"

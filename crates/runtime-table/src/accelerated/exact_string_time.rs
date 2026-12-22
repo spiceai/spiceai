@@ -218,12 +218,21 @@ fn string_column_cast_to_timestamp(expr: &Expr, schema: &SchemaRef) -> Option<Co
         if !matches!(field.data_type(), DataType::Timestamp(_, _)) {
             return Ok(TreeNodeRecursion::Continue);
         }
-        if let Expr::Column(column) = operand.as_ref()
-            && schema
-                .field_with_name(&column.name)
-                .is_ok_and(|field| is_string(field.data_type()))
+        // The operand is the column itself, or the column rewritten from an ISO 8601
+        // basic spelling to the extended one (see `util::timestamp_filter`).
+        let columns = operand.column_refs();
+        if let Some(column) = columns
+            .iter()
+            .copied()
+            .find(|column| {
+                schema
+                    .field_with_name(&column.name)
+                    .is_ok_and(|field| is_string(field.data_type()))
+            })
+            .filter(|_| columns.len() == 1)
+            .cloned()
         {
-            found = Some(column.clone());
+            found = Some(column);
             return Ok(TreeNodeRecursion::Stop);
         }
         Ok(TreeNodeRecursion::Continue)

@@ -164,14 +164,39 @@ jobs:
           done
           test "${built:-no}" = yes
 
+      # Cargo runs `chdb-rust`'s build script again here: every run of this job
+      # shows `Compiling chdb-rust` in both steps, and that build script
+      # downloads libchdb each time it runs. So this step repeats the fetch the
+      # step above retried. It is retried only when that fetch failed before the
+      # test binary started. Once the lane has started comparing answers, its
+      # result stands, as above.
       - name: Run the chDB result-correctness lane
         if: needs.check_changes.outputs.relevant_changes == 'true'
         env:
           CARGO_INCREMENTAL: 0
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
         run: |
-          cargo test --locked -p cayenne --features result-correctness-chdb \
-            --test result_correctness_vs_chdb_test -- --nocapture
+          # Actions runs this with `bash -e`; turn errexit off so a failed
+          # attempt reaches the checks below instead of ending the step.
+          set +e -uo pipefail
+          for attempt in 1 2 3; do
+            log="${RUNNER_TEMP}/chdb-lane-attempt-${attempt}.log"
+            cargo test --locked -p cayenne --features result-correctness-chdb \
+              --test result_correctness_vs_chdb_test -- --nocapture 2>&1 | tee "${log}"
+            status="${PIPESTATUS[0]}"
+            if [[ "${status}" -eq 0 ]]; then
+              exit 0
+            fi
+            if grep -qE 'Running.*tests/result_correctness_vs_chdb_test' "${log}" \
+               || ! grep -q 'Failed to find or download libchdb' "${log}"; then
+              # The lane ran, or the build failed for another reason: report it.
+              exit "${status}"
+            fi
+            echo "::warning::Attempt ${attempt}: chdb-rust could not download libchdb, so the lane did not start; retrying the build"
+            sleep 30
+          done
+          echo "::error::chdb-rust could not download libchdb on 3 attempts, so the chDB result-correctness lane did not run"
+          exit 1
 
       # Not from the merge queue: a cache saved there is scoped to the queue
       # entry's temporary `gh-readonly-queue/...` ref, which later entries and

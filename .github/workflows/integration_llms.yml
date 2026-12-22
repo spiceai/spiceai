@@ -60,8 +60,12 @@ on:
         default: ''
         type: string
 
+# A call runs under its caller's workflow name, ref and commit: trunk_tests.yml's
+# scheduled run and the release-branch run it dispatches both resolve to
+# `Trunk tests`, `trunk` and the same trunk commit. A call therefore keys on its
+# own run, so it never cancels, or is cancelled by, another caller's run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_name }}-${{ github.ref_name == 'trunk' && github.sha || 'any-sha' }}
+  group: ${{ github.workflow }}-${{ github.ref_name }}-${{ github.ref_name == 'trunk' && github.sha || 'any-sha' }}${{ inputs.ref && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 env:
@@ -417,7 +421,7 @@ jobs:
       - name: Set up the C and C++ toolchain
         uses: $/.github/actions/setup-cc
 
-      - name: Run the llama.cpp engine's model, content-part, differential, greedy-pick, Harmony, Inkling, MTP, prefix-reuse, Hugging Face resolution and unsupported-architecture tests
+      - name: Run the llama.cpp engine's model, content-part, control-token, DeepSeek prompt, differential, greedy-pick, Harmony, Inkling, MTP, prefix-reuse, Hugging Face resolution and unsupported-architecture tests
         env:
           # Metal runners do not have `xcrun metal`
           # See `https://github.com/EricLBuehler/mistral.rs/pull/1311`
@@ -427,4 +431,4 @@ jobs:
         # discards every model's queued work, failing tests that did nothing wrong. Four at a
         # time still hangs the M3 Pro runners' GPU.
         run: |
-          cargo test --locked -p llms-llamacpp --features metal --test integration -- --test-threads=1 model:: batching:: content_parts:: differential:: distributed:: greedy:: harmony:: inkling:: mtp:: prefix_reuse:: sequences:: system_messages:: hf_resolution:: unsupported::
+          cargo test --locked -p llms-llamacpp --features metal --test integration -- --test-threads=1 model:: batching:: content_parts:: control_tokens:: deepseek:: differential:: distributed:: exit:: greedy:: harmony:: inkling:: mtp:: prefix_reuse:: sequences:: system_messages:: hf_resolution:: unsupported::

@@ -85,7 +85,7 @@ mod query;
 mod steps;
 mod timing;
 
-use api::{http_step, refresh, source_query, spice_cli};
+use api::{finish_http_background, http_step, refresh, source_query, spice_cli};
 use background::{start_background, stop_background};
 use checks::{assert_files, assert_log, assert_status, mark_files, metric_value, wait_metric};
 use cluster::{
@@ -476,6 +476,20 @@ impl Failure {
         }
     }
 
+    /// A failure found once the steps have run, before the instances stop.
+    fn at_teardown(run: &str, who: &str, message: &str) -> Self {
+        Self {
+            run: run.to_string(),
+            who: who.to_string(),
+            step: 0,
+            key: "teardown".into(),
+            what: "teardown".into(),
+            query: None,
+            labels: Vec::new(),
+            message: message.to_string(),
+        }
+    }
+
     /// Whether this failure is outside any step; steps are numbered from 1.
     pub fn is_outside_steps(&self) -> bool {
         self.step == 0 && self.what == "setup"
@@ -489,10 +503,7 @@ impl std::fmt::Display for Failure {
         } else {
             format!(" {}", self.who)
         };
-        let query = self
-            .query
-            .map(|q| format!(" query {q}"))
-            .unwrap_or_default();
+        let query = self.query.map_or_default(|q| format!(" query {q}"));
         write!(
             f,
             "{}{who} step {} {}{query}\n{}",
@@ -625,6 +636,9 @@ struct Instance {
     cache_dir: PathBuf,
     /// Work running in the background, by id, until a `stop-background`.
     background: BTreeMap<String, Background>,
+    /// Requests of `http` steps with `background`, by id, whose responses a
+    /// `stop-background` waits for and checks.
+    pending_http: BTreeMap<String, api::PendingHttp>,
     /// The iteration latencies of each background stopped so far, by id, for
     /// a `lag` sampler to show beside its lags the writer that stamped them.
     stopped_background: BTreeMap<String, Vec<Duration>>,
@@ -684,6 +698,9 @@ struct Background {
     /// `every:`: each loop runs at most once per this long, so its rate is
     /// set by the script rather than measured.
     every: Option<Duration>,
+    /// `otlp-logs` or `otlp-metrics` exports, whose loops end on their own once all are
+    /// sent, so `stop-background` waits for them instead of stopping them.
+    otlp: Option<Arc<background::OtlpExports>>,
 }
 
 #[derive(Default)]
@@ -827,8 +844,7 @@ pub async fn run_script(script: &Script, options: &Options, slots: &Slots) -> Re
                 let run_label = script.run_label(&combo);
                 let repetition = options
                     .repetition
-                    .map(|index| format!("-repetition-{index}"))
-                    .unwrap_or_default();
+                    .map_or_default(|index| format!("-repetition-{index}"));
                 let run_id = format!(
                     "{}-{combo_index}{repetition}-{}",
                     sanitize(&script.name),
@@ -1147,6 +1163,20 @@ async fn run_combination(
                 compare_instances(&steps, group, None, report, run_label).await?;
             }
         }
+        // A request sent in the background is checked only by its
+        // `stop-background`: one still pending was never checked.
+        for instance in &mut instances {
+            for (id, pending) in std::mem::take(&mut instance.pending_http) {
+                pending.abort();
+                report.failures.push(Failure::at_teardown(
+                    run_label,
+                    &instance.label,
+                    &format!(
+                        "background request '{id}' was never checked: add `stop-background: {id}` after the steps it runs beside"
+                    ),
+                ));
+            }
+        }
         // Every process of every instance at once.
         let stopping_started = Instant::now();
         let mut stopping = Vec::new();
@@ -1216,8 +1246,7 @@ fn combination_capture_dir(script_dir: &Path, script: &Script, run_label: &str) 
     let dir_name = |label: &str| {
         label
             .strip_prefix(script.name.as_str())
-            .map(|combo| sanitize(combo).trim_matches('_').to_string())
-            .unwrap_or_default()
+            .map_or_default(|combo| sanitize(combo).trim_matches('_').to_string())
     };
     let labels = script.run_labels();
     let names: Vec<String> = labels.iter().map(|label| dir_name(label)).collect();
@@ -1687,6 +1716,7 @@ async fn create_instances(
                 context: context_for_steps,
                 spice_cli: options.spice_cli.clone(),
                 background: BTreeMap::new(),
+                pending_http: BTreeMap::new(),
                 stopped_background: BTreeMap::new(),
                 cache_dir: options.work_dir.join("cache"),
                 corpus_started: BTreeMap::new(),
@@ -1915,8 +1945,7 @@ fn upstream_mirror(upstream: &Value, context: &Value, api_key: Option<&str>) -> 
     let datasets = upstream
         .get("datasets")
         .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+        .map_or_default(Vec::as_slice)
         .iter()
         .map(|dataset| {
             let name = dataset

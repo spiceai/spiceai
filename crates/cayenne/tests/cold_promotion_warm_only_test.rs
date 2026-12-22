@@ -1349,6 +1349,7 @@ fn deletion_vector(
         deletion_type: cayenne::metadata::DeletionType::default(),
         sequence_number,
         reinsert_sequence: None,
+        inline: None,
     }
 }
 

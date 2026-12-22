@@ -122,7 +122,12 @@ pub mod update;
 /// `extra_metadata` merged in, and the statistics it can infer from that
 /// metadata. Everything else is the table beneath it.
 pub struct MetadataEnrichedTableProvider {
-    schema: SchemaRef,
+    extra_metadata: HashMap<String, String>,
+    field_metadata: FieldMetadata,
+    /// The schema beneath, and the schema built from it with the metadata merged in.
+    /// Built again when the table beneath changes its schema, as a table that widens
+    /// in place does.
+    schema: parking_lot::Mutex<(SchemaRef, SchemaRef)>,
 }
 
 impl MetadataEnrichedTableProvider {
@@ -153,31 +158,49 @@ impl MetadataEnrichedTableProvider {
     where
         S: BuildHasher,
     {
+        let extra_metadata = extra_metadata.into_iter().collect();
         let base = inner.schema();
-        let mut metadata = base.metadata().clone();
-        metadata.extend(extra_metadata);
-
-        let fields = base
-            .fields()
-            .iter()
-            .map(|field| {
-                if let Some(extra) = field_metadata.get(field.name().as_str()) {
-                    let mut metadata = field.metadata().clone();
-                    metadata.extend(
-                        extra
-                            .iter()
-                            .map(|(key, value)| (key.clone(), value.clone())),
-                    );
-                    Arc::new(field.as_ref().clone().with_metadata(metadata))
-                } else {
-                    Arc::clone(field)
-                }
-            })
-            .collect::<Vec<_>>();
-
-        let schema = Arc::new(Schema::new_with_metadata(fields, metadata));
-        Self { schema }
+        let schema = enriched_schema(&base, &extra_metadata, field_metadata);
+        Self {
+            extra_metadata,
+            field_metadata: field_metadata.clone(),
+            schema: parking_lot::Mutex::new((base, schema)),
+        }
     }
+}
+
+/// `base` with `extra_metadata` merged into its metadata and `field_metadata` into its fields'.
+fn enriched_schema(
+    base: &SchemaRef,
+    extra_metadata: &HashMap<String, String>,
+    field_metadata: &FieldMetadata,
+) -> SchemaRef {
+    let mut metadata = base.metadata().clone();
+    metadata.extend(
+        extra_metadata
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+
+    let fields = base
+        .fields()
+        .iter()
+        .map(|field| {
+            if let Some(extra) = field_metadata.get(field.name().as_str()) {
+                let mut metadata = field.metadata().clone();
+                metadata.extend(
+                    extra
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone())),
+                );
+                Arc::new(field.as_ref().clone().with_metadata(metadata))
+            } else {
+                Arc::clone(field)
+            }
+        })
+        .collect::<Vec<_>>();
+
+    Arc::new(Schema::new_with_metadata(fields, metadata))
 }
 
 /// Wrap `provider` with schema metadata while preserving federation pushdown when possible.
@@ -258,8 +281,16 @@ impl TableLayer for MetadataEnrichedTableProvider {
         }
     }
 
-    fn schema(&self, _below: &Arc<dyn TableProvider>) -> SchemaRef {
-        Arc::clone(&self.schema)
+    fn schema(&self, below: &Arc<dyn TableProvider>) -> SchemaRef {
+        let base = below.schema();
+        let mut schema = self.schema.lock();
+        if !Arc::ptr_eq(&schema.0, &base) {
+            if schema.0 != base {
+                schema.1 = enriched_schema(&base, &self.extra_metadata, &self.field_metadata);
+            }
+            schema.0 = base;
+        }
+        Arc::clone(&schema.1)
     }
 
     fn statistics(&self, below: &Arc<dyn TableProvider>) -> Option<Statistics> {
@@ -268,7 +299,7 @@ impl TableLayer for MetadataEnrichedTableProvider {
         // provider beneath where it has them (they may be exact or cheaper),
         // filling only the row-count / byte-size fields it leaves `Absent` with
         // the inferred estimate.
-        match (inferred_statistics(&self.schema), below.statistics()) {
+        match (inferred_statistics(&self.schema(below)), below.statistics()) {
             (Some(inferred), Some(mut inner)) => {
                 if matches!(inner.num_rows, Precision::Absent) {
                     inner.num_rows = inferred.num_rows;

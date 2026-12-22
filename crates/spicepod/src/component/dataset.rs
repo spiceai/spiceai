@@ -638,8 +638,7 @@ mod tests {
         let ignored = dataset
             .acceleration
             .as_ref()
-            .map(Acceleration::fields_ignored_when_disabled)
-            .unwrap_or_default();
+            .map_or_default(Acceleration::fields_ignored_when_disabled);
         assert_eq!(
             ignored.join(", "),
             "engine, refresh_mode",
@@ -658,8 +657,7 @@ mod tests {
             dataset
                 .acceleration
                 .as_ref()
-                .map(Acceleration::fields_ignored_when_disabled)
-                .unwrap_or_default(),
+                .map_or_default(Acceleration::fields_ignored_when_disabled),
             [] as [String; 0]
         );
     }

@@ -40,6 +40,9 @@ pub enum Error {
     /// `reason` says what the probe found, or why it could not tell.
     #[snafu(display("{reason}"))]
     UnsuitableStore { reason: String },
+    /// A head on a replicated copy lists an object that has not arrived yet.
+    #[snafu(display("Head log object has not arrived: {source}"))]
+    NotArrived { source: object_store::Error },
     #[snafu(display("Head log storage error: {source}"))]
     Storage { source: object_store::Error },
     #[snafu(display("Head log conditional write error: {source}"))]

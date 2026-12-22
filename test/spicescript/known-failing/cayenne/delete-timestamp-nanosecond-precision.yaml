@@ -1,0 +1,69 @@
+name: delete-timestamp-nanosecond-precision
+duration: 1s
+description: An extra nanosecond must not match or delete a microsecond timestamp. Both original IDs must
+  survive the DELETE.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: delete-timestamp-nanosecond-precision
+  datasets:
+  - from: sink:ts
+    name: ts
+    access: read_write
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file
+      primary_key: (id, k)
+      on_conflict:
+        (id, k): upsert
+steps:
+- start: {}
+- flight-put:
+    dataset: ts
+    columns:
+    - id: Int64
+    - k: Timestamp(Microsecond, None)
+    rows:
+    - - 1
+      - '2026-01-01T00:00:00.000000'
+    - - 2
+      - '2026-01-01T00:00:00.000001'
+- query: SELECT id FROM ts
+  protocols:
+  - flight
+  - flightsql
+  - http
+  expect:
+    rows:
+    - - '1'
+    - - '2'
+- query: SELECT CAST(arrow_cast('2026-01-01T00:00:00.000000001','Timestamp(Nanosecond, None)') AS BIGINT)
+    - CAST(arrow_cast('2026-01-01T00:00:00.000000000','Timestamp(Nanosecond, None)') AS BIGINT) AS delta
+  protocols:
+  - flight
+  - flightsql
+  - http
+  expect:
+    rows:
+    - - '1'
+- query: SELECT id FROM ts WHERE k = arrow_cast('2026-01-01T00:00:00.000000001','Timestamp(Nanosecond,
+    None)')
+  protocols:
+  - flight
+  - flightsql
+  - http
+  expect-empty: true
+  expect:
+    rows: []
+- spice-exec: DELETE FROM ts WHERE k = arrow_cast('2026-01-01T00:00:00.000000001','Timestamp(Nanosecond,
+    None)')
+- query: SELECT id FROM ts
+  protocols:
+  - flight
+  - flightsql
+  - http
+  expect:
+    rows:
+    - - '1'
+    - - '2'

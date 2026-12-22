@@ -364,11 +364,7 @@ fn sdk_metrics_to_otlp(rm: &ResourceMetrics) -> ExportMetricsServiceRequest {
     for sm in rm.scope_metrics() {
         let scope = InstrumentationScope {
             name: sm.scope().name().to_string(),
-            version: sm
-                .scope()
-                .version()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
+            version: sm.scope().version().map_or_default(ToString::to_string),
             attributes: sm
                 .scope()
                 .attributes()

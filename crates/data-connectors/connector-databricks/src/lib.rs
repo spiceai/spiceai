@@ -439,13 +439,8 @@ impl Databricks {
                             .await?
                     }
                     AuthCredentials::WorkloadIdentity(identity) => {
-                        Self::get_workload_identity_token_provider(
-                            component,
-                            endpoint,
-                            identity,
-                            &token_provider_registry,
-                        )
-                        .await?
+                        Self::get_workload_identity_token_provider(component, endpoint, identity)
+                            .await?
                     }
                 };
 
@@ -557,13 +552,7 @@ impl Databricks {
                 Self::get_u2m_token_provider(endpoint, client_id, &token_provider_registry).await?
             }
             AuthCredentials::WorkloadIdentity(identity) => {
-                Self::get_workload_identity_token_provider(
-                    component,
-                    endpoint,
-                    identity,
-                    &token_provider_registry,
-                )
-                .await?
+                Self::get_workload_identity_token_provider(component, endpoint, identity).await?
             }
         })
     }
@@ -653,13 +642,9 @@ impl Databricks {
             }
 
             AuthCredentials::WorkloadIdentity(identity) => {
-                let token_provider = Self::get_workload_identity_token_provider(
-                    component,
-                    endpoint,
-                    identity,
-                    &token_provider_registry,
-                )
-                .await?;
+                let token_provider =
+                    Self::get_workload_identity_token_provider(component, endpoint, identity)
+                        .await?;
 
                 Arc::new(
                     DatabricksSparkConnect::from_token_provider_with_rate_controller(
@@ -719,13 +704,14 @@ impl Databricks {
     ///
     /// # Errors
     ///
-    /// Returns an error if token provider registration fails.
+    /// None: building a U2M provider cannot fail. It returns a `Result` like the
+    /// getters for the other authentication modes, so callers handle them alike.
     pub async fn get_u2m_token_provider(
         endpoint: &str,
         client_id: &str,
         token_provider_registry: &Arc<TokenProviderRegistry>,
     ) -> Result<Arc<dyn TokenProvider>> {
-        token_provider_registry
+        let Ok(provider) = token_provider_registry
             .get_or_create_provider::<DatabricksU2MTokenProvider, std::convert::Infallible, _, _>(
                 format!("databricks_u2m_{client_id}"),
                 || async {
@@ -735,10 +721,8 @@ impl Databricks {
                     ))
                 },
             )
-            .await
-            .map_err(|err| Error::UnableToGetToken {
-                source: Box::new(err),
-            })
+            .await;
+        Ok(provider)
     }
 
     /// Gets the refreshing token provider of a service principal that authenticates with workload
@@ -751,13 +735,9 @@ impl Databricks {
         component: &str,
         endpoint: &str,
         identity: WorkloadIdentity<'_>,
-        token_provider_registry: &Arc<TokenProviderRegistry>,
     ) -> Result<Arc<dyn TokenProvider>> {
         runtime::token_providers::databricks::get_workload_identity_token_provider(
-            component,
-            endpoint,
-            identity,
-            token_provider_registry,
+            component, endpoint, identity,
         )
         .await
         .map_err(|error| match error {

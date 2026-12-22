@@ -24,8 +24,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey};
+use object_store::client::HttpConnector;
 use object_store::{ClientOptions, ObjectStore};
+use object_store_occ::unfinished_uploads::{S3UnfinishedUploads, UnfinishedUploads};
 use object_store_spawn::SpawnedReqwestConnector;
 use secrecy::{ExposeSecret, SecretString};
 use snafu::prelude::*;
@@ -385,9 +387,36 @@ impl S3ObjectStoreBuilder {
     /// - Credential loading from the environment fails
     /// - The object store cannot be built
     pub async fn build(self) -> Result<Arc<dyn ObjectStore>> {
+        let (store, _) = self.build_amazon_s3().await?;
+        Ok(Arc::new(store))
+    }
+
+    /// [`Self::build`], with the bucket's unfinished multipart uploads reached
+    /// through the same store: requests signed by its credential provider, sent
+    /// to the bucket URL it addresses, with its client options and on its IO
+    /// runtime.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::build`], and when the uploads' HTTP client cannot be built.
+    pub async fn build_with_unfinished_uploads(
+        self,
+    ) -> Result<(Arc<dyn ObjectStore>, Arc<dyn UnfinishedUploads>)> {
+        let io_runtime = self.io_runtime.clone();
+        let (store, options) = self.build_amazon_s3().await?;
+        let client = SpawnedReqwestConnector::new(io_runtime)
+            .connect(&options.client)
+            .context(ObjectStoreBuildSnafu)?;
+        let store = Arc::new(store);
+        let uploads = S3UnfinishedUploads::new(Arc::clone(&store), client, options.region);
+        Ok((store, Arc::new(uploads)))
+    }
+
+    /// The store, and the client options and region it was built with.
+    async fn build_amazon_s3(self) -> Result<(AmazonS3, BuiltOptions)> {
         let mut s3_builder = self
             .base_s3_builder()
-            .with_http_connector(SpawnedReqwestConnector::new(self.io_runtime));
+            .with_http_connector(SpawnedReqwestConnector::new(self.io_runtime.clone()));
 
         let mut client_options = ClientOptions::default();
 
@@ -423,7 +452,7 @@ impl S3ObjectStoreBuilder {
             client_options = client_options.with_allow_http(allow_http);
         }
 
-        s3_builder = s3_builder.with_client_options(client_options);
+        s3_builder = s3_builder.with_client_options(client_options.clone());
 
         // Handle credentials
         let has_explicit_credentials =
@@ -444,10 +473,30 @@ impl S3ObjectStoreBuilder {
             s3_builder = apply_sdk_credentials(s3_builder, self.region.as_deref()).await?;
         }
 
+        // The region the store signs for: the builder's, from `AWS_REGION` or
+        // `AWS_DEFAULT_REGION`, or `object_store`'s default.
+        let region = s3_builder
+            .get_config_value(&AmazonS3ConfigKey::Region)
+            .unwrap_or_else(|| DEFAULT_REGION.to_string());
         let store = s3_builder.build().context(ObjectStoreBuildSnafu)?;
 
-        Ok(Arc::new(store))
+        Ok((
+            store,
+            BuiltOptions {
+                client: client_options,
+                region,
+            },
+        ))
     }
+}
+
+/// `object_store`'s region when none is configured.
+const DEFAULT_REGION: &str = "us-east-1";
+
+/// What a built store's requests use besides its credentials.
+struct BuiltOptions {
+    client: ClientOptions,
+    region: String,
 }
 
 /// Applies AWS SDK credentials to an S3 builder if available.

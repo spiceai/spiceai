@@ -1,0 +1,7 @@
+---
+source: crates/runtime-search/src/text_match.rs
+expression: plan.display_indent().to_string()
+---
+Projection: logs.id
+  Filter: text_match(logs.service, Utf8("checkout"))
+    TableScan: logs

@@ -57,6 +57,12 @@ limitations under the License.
 //!   them. Anything composing writes that way has to decide whether it needs
 //!   the guard across the pair.
 //!
+//! Where the accelerator orders concurrent writes to one table itself
+//! (`Builder::orders_concurrent_direct_writes`), direct writes take the lock
+//! shared, so they wait for and hold off every exclusive holder but not each
+//! other; elsewhere they take it exclusively. The freshness marker each one stamps only moves
+//! forward, so a write that finishes later never leaves it older.
+//!
 //! Lock ordering: this is taken *before* any lock the wrapped write takes
 //! (a partitioned Cayenne dual write takes that table's write coordinator
 //! inside its own write), which is the order snapshot creation and refresh
@@ -80,7 +86,6 @@ use datafusion::physical_plan::{
     SendableRecordBatchStream,
 };
 use futures::{StreamExt, TryStreamExt};
-use tokio::sync::Mutex;
 use util::session_state::SupersededRows;
 
 /// What a write that completed without an error records.
@@ -108,7 +113,10 @@ impl Finished {
 /// the write, rather than only while the plan was being built.
 pub(crate) struct AcceleratorWriteLockExec {
     input: Arc<dyn ExecutionPlan>,
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    /// Whether the write holds the lock shared with other direct writes
+    /// (`Builder::orders_concurrent_direct_writes`), or exclusively.
+    shared: bool,
     /// Stamped when the write ends without an error, before the guard drops.
     /// `None` for write-back, whose sinks mark the table themselves once the
     /// accelerator accepts the write — stamping here too would move the marker
@@ -127,7 +135,8 @@ impl AcceleratorWriteLockExec {
     /// that fanned out could not leave part of its write outside the lock.
     pub(crate) fn new(
         input: Arc<dyn ExecutionPlan>,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+        shared: bool,
         last_updated_at: Option<Arc<AtomicI64>>,
         superseded: Option<Arc<SupersededRows>>,
         dataset_name: TableReference,
@@ -143,6 +152,7 @@ impl AcceleratorWriteLockExec {
         Self {
             input,
             accelerator_write_mutex,
+            shared,
             last_updated_at,
             superseded,
             dataset_name,
@@ -209,6 +219,7 @@ impl ExecutionPlan for AcceleratorWriteLockExec {
         Ok(Arc::new(Self::new(
             input,
             Arc::clone(&self.accelerator_write_mutex),
+            self.shared,
             self.last_updated_at.clone(),
             self.superseded.clone(),
             self.dataset_name.clone(),
@@ -223,6 +234,7 @@ impl ExecutionPlan for AcceleratorWriteLockExec {
         let schema = self.schema();
         let input = Arc::clone(&self.input);
         let accelerator_write_mutex = Arc::clone(&self.accelerator_write_mutex);
+        let shared = self.shared;
         let last_updated_at = self.last_updated_at.clone();
         let superseded = self.superseded.clone();
         let dataset_name = self.dataset_name.clone();
@@ -232,7 +244,15 @@ impl ExecutionPlan for AcceleratorWriteLockExec {
         // including on an error or an early abort, which is when leaving it
         // held would wedge every later refresh and snapshot of this table.
         let stream = futures::stream::once(async move {
-            let guard = accelerator_write_mutex.lock_owned().await;
+            // Shared, where the accelerator orders concurrent direct writes
+            // itself: they run alongside each other, and every exclusive
+            // holder (snapshot, refresh, CDC, cache writer) waits for all of
+            // them. Exclusive otherwise.
+            let guard: Box<dyn Send> = if shared {
+                Box::new(accelerator_write_mutex.shared_owned().await)
+            } else {
+                Box::new(accelerator_write_mutex.lock_owned().await)
+            };
             tracing::debug!(
                 "Holding the accelerator write lock for a direct write to dataset {dataset_name}"
             );

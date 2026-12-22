@@ -131,6 +131,7 @@ impl LocalCluster {
         state: &StateLocationConfig,
         partition_by: &[String],
         cpu_per_node: Option<usize>,
+        spiced_args: &[String],
     ) -> Result<Self> {
         let work_root = tempfile::Builder::new()
             .prefix("otlp-logs-bench-")
@@ -173,6 +174,8 @@ impl LocalCluster {
                 .env("RUST_LOG", "warn,runtime=info")
                 .stdout(Stdio::from(stdout_file))
                 .stderr(Stdio::from(stderr_file));
+
+            cmd.args(spiced_args);
 
             let child = cmd.spawn().with_context(|| {
                 format!(
@@ -293,14 +296,16 @@ fn render_spicepod(state: &StateLocationConfig, partition_by: &[String]) -> Stri
          \x20 state:\n\
          {state_block}\n\
          datasets:\n\
-         \x20 - from: sink:otel_logs\n\
+         \x20 - from: otlp:logs\n\
          \x20   name: otel_logs\n\
-         \x20   params:\n\
-         \x20     otlp_logs: all\n\
+         \x20   access: read_write\n\
+         \x20   time_column: timestamp\n\
+         \x20   time_format: timestamptz\n\
          \x20   acceleration:\n\
          \x20     enabled: true\n\
          \x20     engine: cayenne\n\
-         \x20     mode: file{partition_block}\n"
+         \x20     mode: file\n\
+         \x20     refresh_mode: append{partition_block}\n"
     )
 }
 

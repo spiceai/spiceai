@@ -422,11 +422,7 @@ fn are_types_compatible(t1: &DataType, t2: &DataType) -> bool {
     let is_string_type =
         |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
 
-    if is_string_type(t1) && is_string_type(t2) {
-        return true;
-    }
-
-    false
+    is_string_type(t1) && is_string_type(t2)
 }
 
 /// Generates the LogicalPlan for the RRF aggregation using LogicalPlanBuilder API.
@@ -450,11 +446,16 @@ async fn reciprocal_rank_fusion_plan(
         let table = ctx.table(table_name.clone()).await?;
         let table_provider = table.into_unoptimized_plan();
 
-        // Build: SELECT *, ROW_NUMBER() OVER (ORDER BY score DESC) AS rank FROM table
-        let window_expr = row_number()
-            .order_by(vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])
-            .build()?
-            .alias("rank");
+        // Build: SELECT *, ROW_NUMBER() OVER (ORDER BY score DESC, pk ASC) AS rank FROM table
+        // Rows tied on score get their rank from the primary key, so the fused score of a row
+        // does not depend on the order its candidates arrived in.
+        let mut rank_order = vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)];
+        rank_order.extend(
+            primary_key.iter().map(|pk| {
+                Expr::Column(pk.clone().with_relation(table_name.clone())).sort(true, true)
+            }),
+        );
+        let window_expr = row_number().order_by(rank_order).build()?.alias("rank");
 
         let ranked = LogicalPlanBuilder::from(table_provider)
             .window(vec![window_expr])?
@@ -472,7 +473,9 @@ async fn reciprocal_rank_fusion_plan(
     let mut builder = LogicalPlanBuilder::from(first_plan.clone());
     let mut joined_table_names = vec![first_table_name.clone()];
 
-    // 3) FULL OUTER JOIN remaining tables on primary key columns
+    // 3) FULL OUTER JOIN remaining tables on primary key columns. A NULL key component is
+    //    part of the key, so the keys compare with IS NOT DISTINCT FROM: with `=`, a row whose
+    //    key has a NULL component would not join to itself and would come out once per search.
     for (table_name, plan) in ranked_plans.iter().skip(1) {
         let on_exprs = primary_key.iter().map(|pk| {
             let mut left_key_parts = joined_table_names
@@ -485,7 +488,11 @@ async fn reciprocal_rank_fusion_plan(
                 coalesce(left_key_parts)
             };
 
-            left_key.eq(Expr::Column(pk.clone().with_relation(table_name.clone())))
+            binary_expr(
+                left_key,
+                Operator::IsNotDistinctFrom,
+                Expr::Column(pk.clone().with_relation(table_name.clone())),
+            )
         });
 
         builder = builder.join_on(plan.clone(), JoinType::Full, on_exprs)?;
@@ -981,5 +988,69 @@ mod tests {
             .map(RecordBatch::num_rows)
             .sum();
         assert_eq!(rows, 10);
+    }
+
+    /// Candidates tied on score are ranked by primary key before fusion, so the fused top-N does
+    /// not depend on the order a generator returned its tied rows in (which, for full-text
+    /// search, changed between index builds of the same data).
+    #[tokio::test]
+    async fn reciprocal_rank_fusion_ranks_tied_candidates_by_primary_key() {
+        use arrow::array::Array;
+
+        let candidates = |ids: &[&str]| {
+            let batch = RecordBatch::try_from_iter(vec![
+                (
+                    SEARCH_SCORE_COLUMN_NAME,
+                    Arc::new(arrow::array::Float64Array::from(vec![1.0; ids.len()])) as _,
+                ),
+                (
+                    SEARCH_VALUE_COLUMN_NAME,
+                    Arc::new(arrow::array::StringArray::from(ids.to_vec())) as _,
+                ),
+                (
+                    "id",
+                    Arc::new(arrow::array::StringArray::from(ids.to_vec())) as _,
+                ),
+            ])
+            .expect("valid record batch");
+            VectorSearchGenerationResult {
+                data: stream_from_batch(batch),
+                derived_from: "body".to_string(),
+            }
+        };
+
+        for arrival in [
+            vec!["h", "g", "f", "e", "d", "c", "b", "a"],
+            vec!["a", "b", "c", "d", "e", "f", "g", "h"],
+            vec!["e", "a", "g", "c", "h", "b", "f", "d"],
+        ] {
+            let result = ReciprocalRankFusion
+                .aggregate(
+                    vec![candidates(&arrival), candidates(&["z"])],
+                    vec![Column::from_name("id")],
+                    3,
+                    Arc::new(RuntimeEnv::default()),
+                )
+                .await
+                .expect("fusion");
+            let ids: Vec<String> = collect_batches(result.data)
+                .await
+                .expect("fused batches")
+                .iter()
+                .flat_map(|b| {
+                    let col = b
+                        .column_by_name("id")
+                        .expect("id column")
+                        .as_any()
+                        .downcast_ref::<arrow::array::StringArray>()
+                        .expect("utf8 id")
+                        .clone();
+                    (0..col.len()).map(move |i| col.value(i).to_string())
+                })
+                .collect();
+            // `a` (by primary key among the tied rows) and `z` each rank first in their candidate
+            // set, so both fuse to 1/(k+1) and are ordered by primary key; `b` ranks second.
+            assert_eq!(ids, vec!["a", "z", "b"], "arrival order {arrival:?}");
+        }
     }
 }

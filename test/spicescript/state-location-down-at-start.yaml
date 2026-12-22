@@ -1,11 +1,12 @@
 name: state-location-down-at-start
-duration: 156s
+duration: 119s
 description: >
   With `runtime.params.cayenne_vnext` enabled, a Cayenne dataset reads its
   metastore from `runtime.state.location` while its accelerator initializes.
-  The location is down while `spiced` starts and back 20 s later: the dataset
-  keeps retrying its initialization and loads and serves once the location is
-  back, without a restart (#16870). A store outage after the dataset is Ready
+  The location is down while `spiced` starts and back once the dataset's
+  initialization has failed on it: the dataset keeps retrying its
+  initialization and loads and serves once the location is back, without a
+  restart (#16870). A store outage after the dataset is Ready
   recovers as soon as the store is back. Spicepod changes made while a serving
   dataset cannot initialize its replacement, and while startup is still
   initializing, take effect once the store is back (#17008). A later change
@@ -129,11 +130,17 @@ steps:
   - start-source: lake
   - query: SELECT * FROM items
     eventually: 60s
-  # Down while spiced starts.
+  # Down while spiced starts: the store comes back once the dataset's
+  # initialization has failed reading it. Only a start with the store down
+  # fails that way; the outages above fail the dataset's creation, or its
+  # initialization for another reason, which the first check confirms. The
+  # store client gives up after up to 180 s of retries.
+  - assert-log: { count: { 'Acceleration initialization failed: Generic S3 error': 0 } }
   - kill-spiced: {}
   - stop-source: lake
   - start: { wait: false }
-  - sleep: 20s
+  - assert-log: { count: { 'Acceleration initialization failed: Generic S3 error': '>=1' } }
+    eventually: 180s
   - start-source: lake
   - query: SELECT * FROM items
     eventually: 180s
@@ -147,9 +154,12 @@ steps:
   - assert-log: { count: { 'Loading datasets: 1 tasks dispatched': '>=3' } }
     eventually: 60s
   - edit-spicepod:
+      spicepod: { name: changed-while-retrying }
       datasets:
         items: { acceleration: { refresh_sql: 'SELECT * FROM items WHERE id <= 10' } }
-  - sleep: 15s
+  - http: { path: /v1/spicepods }
+    expect: { status: 200, body-contains: changed-while-retrying }
+    eventually: 60s
   - start-source: lake
   - query: SELECT count(*) AS n FROM items
     oracle-sql: SELECT count(*) AS n FROM items WHERE id <= 10

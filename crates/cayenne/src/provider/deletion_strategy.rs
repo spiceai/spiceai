@@ -402,6 +402,8 @@ impl PkDeletionStrategyWithCache {
     ///
     /// Atomically swaps each `ArcSwap` cell to the snapshot held by `source`. Concurrent
     /// readers see either the old or the new value but never an in-between state.
+    /// Position deletes equal to the held ones keep their `Arc`: scans and cached
+    /// listings tell by it whether the deletes changed.
     ///
     /// # Errors
     ///
@@ -416,7 +418,7 @@ impl PkDeletionStrategyWithCache {
                     cached_deleted_row_ids: fresh,
                 },
             ) => {
-                existing.store(fresh.load_full());
+                refresh_positions(existing, fresh);
                 Ok(())
             }
             (
@@ -430,7 +432,7 @@ impl PkDeletionStrategyWithCache {
                 },
             ) => {
                 existing.store(fresh.load_full());
-                existing_positions.store(fresh_positions.load_full());
+                refresh_positions(existing_positions, fresh_positions);
                 Ok(())
             }
             (
@@ -444,7 +446,7 @@ impl PkDeletionStrategyWithCache {
                 },
             ) => {
                 existing.store(fresh.load_full());
-                existing_positions.store(fresh_positions.load_full());
+                refresh_positions(existing_positions, fresh_positions);
                 Ok(())
             }
             _ => Err(Error::Internal {
@@ -459,10 +461,79 @@ impl PkDeletionStrategyWithCache {
     }
 }
 
+/// Adopt `fresh`'s position deletes, keeping the held vector of every file whose
+/// deletes are unchanged, and the held map when no file's changed: a cached
+/// listing tells by them which files' statistics it applied the same deletes to.
+fn refresh_positions(existing: &ArcSwap<PositionBitmap>, fresh: &ArcSwap<PositionBitmap>) {
+    let fresh = fresh.load_full();
+    let held = existing.load_full();
+    let kept = |location: &String, vector: &Arc<PositionDeletionVector>| {
+        held.get(location)
+            .filter(|held| Arc::ptr_eq(held, vector) || held.row_ids == vector.row_ids)
+            .cloned()
+    };
+    if held.len() == fresh.len()
+        && fresh
+            .iter()
+            .all(|(location, vector)| kept(location, vector).is_some())
+    {
+        return;
+    }
+    let merged: PositionBitmap = fresh
+        .iter()
+        .map(|(location, vector)| {
+            let vector = kept(location, vector).unwrap_or_else(|| Arc::clone(vector));
+            (location.clone(), vector)
+        })
+        .collect();
+    existing.store(Arc::new(merged));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    fn vector(rows: &[u32]) -> Arc<PositionDeletionVector> {
+        Arc::new(PositionDeletionVector::new(rows.iter().copied().collect()))
+    }
+
+    /// A reload installs freshly loaded vectors; the held ones stay for every
+    /// file whose deletes did not change, and the held map when none did.
+    #[test]
+    fn refresh_keeps_the_held_vectors_of_unchanged_files() {
+        let (a, b) = (vector(&[1]), vector(&[2]));
+        let existing = ArcSwap::from_pointee(PositionBitmap::from([
+            ("a".to_string(), Arc::clone(&a)),
+            ("b".to_string(), Arc::clone(&b)),
+        ]));
+        let held = existing.load_full();
+        let fresh = ArcSwap::from_pointee(PositionBitmap::from([
+            ("a".to_string(), vector(&[1])),
+            ("b".to_string(), vector(&[2])),
+        ]));
+        refresh_positions(&existing, &fresh);
+        assert!(
+            Arc::ptr_eq(&existing.load_full(), &held),
+            "unchanged deletes keep the held map"
+        );
+
+        let fresh = ArcSwap::from_pointee(PositionBitmap::from([
+            ("a".to_string(), vector(&[1])),
+            ("b".to_string(), vector(&[2, 3])),
+        ]));
+        refresh_positions(&existing, &fresh);
+        let refreshed = existing.load_full();
+        assert!(
+            !Arc::ptr_eq(&refreshed, &held),
+            "a changed file installs a new map"
+        );
+        assert!(
+            Arc::ptr_eq(&refreshed["a"], &a),
+            "the unchanged file keeps its held vector"
+        );
+        assert_eq!(refreshed["b"].row_ids, [2_u32, 3].into_iter().collect());
+    }
 
     /// Regression test for the `deletion_snapshot` lost-update race that the
     /// `rcu`-based publishing fixes. The old pattern (`load_full()` + `store()`)

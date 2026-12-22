@@ -68,14 +68,13 @@ pub fn extract_primary_key_columns(
                 None
             }
         })
-        .map(|indices| {
+        .map_or_default(|indices| {
             let fields = arrow_schema.fields();
             indices
                 .iter()
                 .filter_map(|&idx| fields.get(idx).map(|f| f.name().clone()))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Returns `true` if `catalog_name` is present in the DDL-enabled catalog set.

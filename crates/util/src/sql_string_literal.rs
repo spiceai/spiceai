@@ -230,6 +230,16 @@ impl<D: Dialect> Dialect for BackslashEscapedStrings<D> {
         self.inner.timestamp_at_time_zone_to_sql(input, tz)
     }
 
+    fn timestamp_at_time_zone_to_sql_with_input_type(
+        &self,
+        input: ast::Expr,
+        input_type: Option<&arrow_schema::DataType>,
+        tz: &str,
+    ) -> Option<ast::Expr> {
+        self.inner
+            .timestamp_at_time_zone_to_sql_with_input_type(input, input_type, tz)
+    }
+
     fn date32_cast_dtype(&self) -> ast::DataType {
         self.inner.date32_cast_dtype()
     }
@@ -852,6 +862,41 @@ mod tests {
         assert_eq!(
             bigquery_identifiers(&sql),
             ["a\\b", "a`b", "a", "b", "a\nb"]
+        );
+    }
+
+    /// An inner dialect whose typed hook writes the cast input's type, so the
+    /// answer shows whether the wrapper handed `input_type` through.
+    #[derive(Debug)]
+    struct TypedZoneDialect;
+
+    impl Dialect for TypedZoneDialect {
+        fn identifier_quote_style(&self, _: &str) -> Option<char> {
+            None
+        }
+
+        fn timestamp_at_time_zone_to_sql_with_input_type(
+            &self,
+            input: ast::Expr,
+            input_type: Option<&arrow_schema::DataType>,
+            tz: &str,
+        ) -> Option<ast::Expr> {
+            Some(ast::Expr::value(ast::Value::SingleQuotedString(format!(
+                "{input} {input_type:?} {tz}"
+            ))))
+        }
+    }
+
+    #[test]
+    fn the_wrapper_hands_the_cast_input_type_to_its_dialect() {
+        let wrapped = BackslashEscapedStrings::new(TypedZoneDialect, QuoteEscape::Doubled);
+        let input = ast::Expr::Identifier(ast::Ident::new("ts"));
+        let input_type = arrow_schema::DataType::Timestamp(TimeUnit::Microsecond, None);
+        assert_eq!(
+            wrapped
+                .timestamp_at_time_zone_to_sql_with_input_type(input, Some(&input_type), "UTC")
+                .map(|expr| expr.to_string()),
+            Some(format!("'ts {:?} UTC'", Some(&input_type)))
         );
     }
 

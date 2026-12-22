@@ -1,0 +1,327 @@
+[
+ {
+  "case": "an answer, thinking",
+  "thinking": true,
+  "text": "2 plus 2.</think>It is 4.",
+  "reasoning": "2 plus 2.",
+  "content": "It is 4.",
+  "calls": []
+ },
+ {
+  "case": "one call, thinking",
+  "thinking": true,
+  "text": "I need the weather.</think>Let me check.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+  "reasoning": "I need the weather.",
+  "content": "Let me check.",
+  "calls": [
+   {
+    "name": "get_weather",
+    "arguments": {
+     "city": "Paris",
+     "days": 3
+    }
+   }
+  ]
+ },
+ {
+  "case": "a call with no text before it, thinking",
+  "thinking": true,
+  "text": "Just call.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">東京</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+  "reasoning": "Just call.",
+  "content": "",
+  "calls": [
+   {
+    "name": "get_weather",
+    "arguments": {
+     "city": "東京"
+    }
+   }
+  ]
+ },
+ {
+  "case": "calls in parallel, thinking",
+  "thinking": true,
+  "text": "Three cities.</think>Checking.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">0</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Rome</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">São Paulo</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+  "reasoning": "Three cities.",
+  "content": "Checking.",
+  "calls": [
+   {
+    "name": "get_weather",
+    "arguments": {
+     "city": "Paris",
+     "days": 0
+    }
+   },
+   {
+    "name": "get_weather",
+    "arguments": {
+     "city": "Rome",
+     "days": 1
+    }
+   },
+   {
+    "name": "get_weather",
+    "arguments": {
+     "city": "São Paulo",
+     "days": 2
+    }
+   }
+  ]
+ },
+ {
+  "case": "calls to different tools in parallel, thinking",
+  "thinking": true,
+  "text": "Both.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run_sql\">\n<｜DSML｜ parameter name=\"sql\" string=\"true\">SELECT \"a\" FROM t WHERE b < 2 AND c > 1 AND d = '行'</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+  "reasoning": "Both.",
+  "content": "",
+  "calls": [
+   {
+    "name": "run_sql",
+    "arguments": {
+     "sql": "SELECT \"a\" FROM t WHERE b < 2 AND c > 1 AND d = '行'"
+    }
+   },
+   {
+    "name": "get_weather",
+    "arguments": {
+     "city": "Oslo"
+    }
+   }
+  ]
+ },
+ {
+  "case": "arguments of every JSON type, thinking",
+  "thinking": true,
+  "text": "Types.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run_sql\">\n<｜DSML｜ parameter name=\"sql\" string=\"true\">def f(a):\n    return a < 2 and a > 0  # \"q\" 'q' <b>&amp;</b>\n</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"n\" string=\"false\">1.5</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"i\" string=\"false\">-7</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"t\" string=\"false\">true</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"f\" string=\"false\">false</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"z\" string=\"false\">null</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"l\" string=\"false\">[1, \"x\", [2]]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"o\" string=\"false\">{\"k\": \"v\", \"n\": {\"東\": false}}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+  "reasoning": "Types.",
+  "content": "",
+  "calls": [
+   {
+    "name": "run_sql",
+    "arguments": {
+     "sql": "def f(a):\n    return a < 2 and a > 0  # \"q\" 'q' <b>&amp;</b>\n",
+     "n": 1.5,
+     "i": -7,
+     "t": true,
+     "f": false,
+     "z": null,
+     "l": [
+      1,
+      "x",
+      [
+       2
+      ]
+     ],
+     "o": {
+      "k": "v",
+      "n": {
+       "東": false
+      }
+     }
+    }
+   }
+  ]
+ },
+ {
+  "case": "strings that look like other JSON types, thinking",
+  "thinking": true,
+  "text": "Strings.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run_sql\">\n<｜DSML｜ parameter name=\"sql\" string=\"true\">null</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"a\" string=\"true\">true</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"b\" string=\"true\">12</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"c\" string=\"true\">{\"k\": 1}</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"d\" string=\"true\">[1]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"e\" string=\"true\"></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+  "reasoning": "Strings.",
+  "content": "",
+  "calls": [
+   {
+    "name": "run_sql",
+    "arguments": {
+     "sql": "null",
+     "a": "true",
+     "b": "12",
+     "c": "{\"k\": 1}",
+     "d": "[1]",
+     "e": ""
+    }
+   }
+  ]
+ },
+ {
+  "case": "a call with no arguments, thinking",
+  "thinking": true,
+  "text": "Now.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"now\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+  "reasoning": "Now.",
+  "content": "",
+  "calls": [
+   {
+    "name": "now",
+    "arguments": {}
+   }
+  ]
+ },
+ {
+  "case": "reasoning that quotes the markup, thinking",
+  "thinking": true,
+  "text": "I write <｜DSML｜ calls> and then <｜DSML｜ invoke name=\"now\"> to call.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"now\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+  "reasoning": "I write <｜DSML｜ calls> and then <｜DSML｜ invoke name=\"now\"> to call.",
+  "content": "",
+  "calls": [
+   {
+    "name": "now",
+    "arguments": {}
+   }
+  ]
+ },
+ {
+  "case": "an answer, chat",
+  "thinking": false,
+  "text": "It is 4.",
+  "reasoning": "",
+  "content": "It is 4.",
+  "calls": []
+ },
+ {
+  "case": "one call, chat",
+  "thinking": false,
+  "text": "Let me check.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+  "reasoning": "",
+  "content": "Let me check.",
+  "calls": [
+   {
+    "name": "get_weather",
+    "arguments": {
+     "city": "Paris",
+     "days": 3
+    }
+   }
+  ]
+ },
+ {
+  "case": "a call with no text before it, chat",
+  "thinking": false,
+  "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">東京</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+  "reasoning": "",
+  "content": "",
+  "calls": [
+   {
+    "name": "get_weather",
+    "arguments": {
+     "city": "東京"
+    }
+   }
+  ]
+ },
+ {
+  "case": "calls in parallel, chat",
+  "thinking": false,
+  "text": "Checking.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">0</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Rome</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">São Paulo</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+  "reasoning": "",
+  "content": "Checking.",
+  "calls": [
+   {
+    "name": "get_weather",
+    "arguments": {
+     "city": "Paris",
+     "days": 0
+    }
+   },
+   {
+    "name": "get_weather",
+    "arguments": {
+     "city": "Rome",
+     "days": 1
+    }
+   },
+   {
+    "name": "get_weather",
+    "arguments": {
+     "city": "São Paulo",
+     "days": 2
+    }
+   }
+  ]
+ },
+ {
+  "case": "calls to different tools in parallel, chat",
+  "thinking": false,
+  "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run_sql\">\n<｜DSML｜ parameter name=\"sql\" string=\"true\">SELECT \"a\" FROM t WHERE b < 2 AND c > 1 AND d = '行'</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Oslo</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+  "reasoning": "",
+  "content": "",
+  "calls": [
+   {
+    "name": "run_sql",
+    "arguments": {
+     "sql": "SELECT \"a\" FROM t WHERE b < 2 AND c > 1 AND d = '行'"
+    }
+   },
+   {
+    "name": "get_weather",
+    "arguments": {
+     "city": "Oslo"
+    }
+   }
+  ]
+ },
+ {
+  "case": "arguments of every JSON type, chat",
+  "thinking": false,
+  "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run_sql\">\n<｜DSML｜ parameter name=\"sql\" string=\"true\">def f(a):\n    return a < 2 and a > 0  # \"q\" 'q' <b>&amp;</b>\n</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"n\" string=\"false\">1.5</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"i\" string=\"false\">-7</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"t\" string=\"false\">true</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"f\" string=\"false\">false</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"z\" string=\"false\">null</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"l\" string=\"false\">[1, \"x\", [2]]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"o\" string=\"false\">{\"k\": \"v\", \"n\": {\"東\": false}}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+  "reasoning": "",
+  "content": "",
+  "calls": [
+   {
+    "name": "run_sql",
+    "arguments": {
+     "sql": "def f(a):\n    return a < 2 and a > 0  # \"q\" 'q' <b>&amp;</b>\n",
+     "n": 1.5,
+     "i": -7,
+     "t": true,
+     "f": false,
+     "z": null,
+     "l": [
+      1,
+      "x",
+      [
+       2
+      ]
+     ],
+     "o": {
+      "k": "v",
+      "n": {
+       "東": false
+      }
+     }
+    }
+   }
+  ]
+ },
+ {
+  "case": "strings that look like other JSON types, chat",
+  "thinking": false,
+  "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"run_sql\">\n<｜DSML｜ parameter name=\"sql\" string=\"true\">null</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"a\" string=\"true\">true</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"b\" string=\"true\">12</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"c\" string=\"true\">{\"k\": 1}</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"d\" string=\"true\">[1]</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"e\" string=\"true\"></｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+  "reasoning": "",
+  "content": "",
+  "calls": [
+   {
+    "name": "run_sql",
+    "arguments": {
+     "sql": "null",
+     "a": "true",
+     "b": "12",
+     "c": "{\"k\": 1}",
+     "d": "[1]",
+     "e": ""
+    }
+   }
+  ]
+ },
+ {
+  "case": "a call with no arguments, chat",
+  "thinking": false,
+  "text": "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"now\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+  "reasoning": "",
+  "content": "",
+  "calls": [
+   {
+    "name": "now",
+    "arguments": {}
+   }
+  ]
+ }
+]

@@ -303,10 +303,11 @@ async fn resolve_gguf(
         return Ok((gguf, None));
     }
     let names: Vec<&str> = listing.iter().map(|file| file.path.as_str()).collect();
-    let quantizations = gguf_files::quantizations(&listing);
+    let mut quantizations = gguf_files::quantizations(&listing);
     if quantizations.is_empty() || weights(&names).is_some() {
         return Ok((Vec::new(), None));
     }
+    set_drafters_aside(snapshot, &listing, &mut quantizations, budget).await?;
     let chosen = choose_quantization(
         snapshot,
         &listing,
@@ -331,6 +332,56 @@ async fn resolve_gguf(
 /// tells one.
 async fn names_a_drafter(snapshot: &Snapshot, path: &str) -> Result<bool, DownloadError> {
     super::gguf_header::names_a_drafter(|len| snapshot.read_prefix(path, len)).await
+}
+
+/// Takes out of `quantizations` each drafter that [`choose_quantization`] would take by `budget`
+/// for the default, the file to load or the smallest, so that each is the model's weights. A
+/// drafter need not be named as llama.cpp names one ([`gguf_files::is_model_weights`]), and as a
+/// small file of its repository it can be what fits when no weights do. Only the headers of those
+/// files are read, and only the one that loads has to be: another whose header cannot be read is
+/// taken for the model's, so that it does not keep the model from loading.
+async fn set_drafters_aside(
+    snapshot: &Snapshot,
+    listing: &[ListedFile],
+    quantizations: &mut Vec<Quantization>,
+    budget: Budget,
+) -> Result<(), DownloadError> {
+    let first = |q: &Quantization| q.files.first().cloned().unwrap_or_default();
+    let fits = match budget {
+        Budget::Free(memory) => gguf_files::weights_budget(memory),
+        Budget::Unmeasured | Budget::Split => u64::MAX,
+    };
+    let mut read_defaults = BTreeSet::new();
+    while let Some(default) = gguf_files::default_quantization(listing, quantizations) {
+        let too_large = default.bytes > fits;
+        let mut file = first(default);
+        let mut drafter = too_large
+            && read_defaults.insert(file.clone())
+            && names_a_drafter(snapshot, &file).await.unwrap_or(false);
+        if !drafter {
+            let chosen = if too_large {
+                gguf_files::choose(quantizations, fits)
+            } else {
+                Ok(default)
+            };
+            drafter = match chosen {
+                Ok(loads) => {
+                    file = first(loads);
+                    names_a_drafter(snapshot, &file).await?
+                }
+                Err(Some(smallest)) => {
+                    file = first(smallest);
+                    names_a_drafter(snapshot, &file).await.unwrap_or(false)
+                }
+                Err(None) => false,
+            };
+        }
+        if !drafter {
+            break;
+        }
+        quantizations.retain(|q| first(q) != file);
+    }
+    Ok(())
 }
 
 /// The `files` entries that load `quantization` from a listing `from` holds

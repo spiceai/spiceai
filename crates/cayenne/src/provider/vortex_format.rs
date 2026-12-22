@@ -44,11 +44,7 @@ impl PositionDeletionAccessPlanProvider {
     }
 
     fn deletion_vector_for_path(&self, file_path: &str) -> Option<Arc<PositionDeletionVector>> {
-        let snapshot = self.deletion_cache.load();
-        snapshot
-            .get(file_path)
-            .filter(|deletion_vector| !deletion_vector.is_empty())
-            .cloned()
+        file_deletes(&self.deletion_cache.load(), file_path).cloned()
     }
 }
 
@@ -75,22 +71,40 @@ impl VortexAccessPlanProvider for PositionDeletionAccessPlanProvider {
 
     fn adjust_statistics(&self, object: &ObjectMeta, statistics: Statistics) -> Statistics {
         let file_path = object.location.to_string();
-        let Some(deletion_vector) = self.deletion_vector_for_path(&file_path) else {
-            return statistics;
-        };
-
-        Statistics {
-            num_rows: adjust_num_rows_for_deletions(statistics.num_rows, &deletion_vector),
-            // Position deletes only ever remove rows, so the footer byte size is
-            // now an over-estimate. Keep it as an (inexact) upper bound instead of
-            // dropping it, so size-based heuristics still have a signal.
-            total_byte_size: statistics.total_byte_size.to_inexact(),
-            column_statistics: statistics
-                .column_statistics
-                .into_iter()
-                .map(adjust_column_stats_for_deletions)
-                .collect(),
+        match self.deletion_vector_for_path(&file_path) {
+            Some(deletion_vector) => statistics_under_deletes(statistics, &deletion_vector),
+            None => statistics,
         }
+    }
+}
+
+/// The deletion vector `positions` holds for the file at `location`, if it
+/// deletes any row.
+pub(crate) fn file_deletes<'a>(
+    positions: &'a PositionBitmap,
+    location: &str,
+) -> Option<&'a Arc<PositionDeletionVector>> {
+    positions
+        .get(location)
+        .filter(|deletion_vector| !deletion_vector.is_empty())
+}
+
+/// A file's footer `statistics` with `deletion_vector`'s rows deleted.
+pub(crate) fn statistics_under_deletes(
+    statistics: Statistics,
+    deletion_vector: &PositionDeletionVector,
+) -> Statistics {
+    Statistics {
+        num_rows: adjust_num_rows_for_deletions(statistics.num_rows, deletion_vector),
+        // Position deletes only ever remove rows, so the footer byte size is
+        // now an over-estimate. Keep it as an (inexact) upper bound instead of
+        // dropping it, so size-based heuristics still have a signal.
+        total_byte_size: statistics.total_byte_size.to_inexact(),
+        column_statistics: statistics
+            .column_statistics
+            .into_iter()
+            .map(adjust_column_stats_for_deletions)
+            .collect(),
     }
 }
 

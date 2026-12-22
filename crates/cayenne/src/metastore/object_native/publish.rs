@@ -50,6 +50,72 @@ pub(super) fn snapshot_manifest_action(
     Ok(actions::add_files(table_id, snapshot_id, files, upsert))
 }
 
+pub(super) fn full_text_run_action(
+    table: &str,
+    run: &crate::metadata::IndexRunRecord,
+) -> CatalogResult<Action> {
+    if run.table_id != table || !crate::full_text_index::owns_index_key(&run.index_key) {
+        return Err(invalid(format!(
+            "full-text run identity does not match table '{table}'"
+        )));
+    }
+    Ok(Action::new(Kind::AddIndexRun(proto::IndexRun {
+        table_id: run.table_id.clone(),
+        index_key: run.index_key.clone(),
+        run_name: run.run_name.clone(),
+        rows: run.row_count,
+        size: run.size_bytes,
+    })))
+}
+
+pub(super) fn add_lookup_run_actions(
+    batch: &mut Vec<Action>,
+    table: &str,
+    files: &[crate::metadata::SnapshotFile],
+    runs: &[crate::metadata::IndexRunRecord],
+) -> CatalogResult<()> {
+    for run in runs {
+        if files.is_empty()
+            || run.table_id != table
+            || crate::full_text_index::owns_index_key(&run.index_key)
+        {
+            return Err(invalid(format!(
+                "lookup-index run requires data files of table '{table}'"
+            )));
+        }
+        batch.push(Action::new(Kind::AddIndexRun(proto::IndexRun {
+            table_id: run.table_id.clone(),
+            index_key: run.index_key.clone(),
+            run_name: run.run_name.clone(),
+            rows: run.row_count,
+            size: run.size_bytes,
+        })));
+    }
+    Ok(())
+}
+
+pub(super) fn add_manifest_actions(
+    batch: &mut Vec<Action>,
+    table: &str,
+    snapshot: &str,
+    manifest: crate::catalog::SnapshotManifest<'_>,
+    upsert: bool,
+) -> CatalogResult<()> {
+    batch.push(snapshot_manifest_action(
+        table,
+        snapshot,
+        manifest.files,
+        upsert,
+    )?);
+    if let Some(run) = manifest.full_text_run {
+        if manifest.files.is_empty() {
+            return Err(invalid("full-text run requires data files".to_owned()));
+        }
+        batch.push(full_text_run_action(table, run)?);
+    }
+    add_lookup_run_actions(batch, table, manifest.files, manifest.lookup_runs)
+}
+
 impl Inner {
     /// Buffer an applied record with the buffers it shares a table with, or
     /// commit it now outside a deferred scope.
@@ -69,29 +135,37 @@ impl Inner {
                 tables.extend(buffer.tables.iter().cloned());
             }
         }
-        // Merge every buffer this record shares a table with, oldest first.
-        let mut merged = Pending {
-            tables: tables.clone(),
-            actions: Vec::new(),
-            scopes: Vec::new(),
-        };
-        let mut kept = Vec::with_capacity(self.pending.len());
-        for buffer in std::mem::take(&mut self.pending) {
-            if buffer.tables.is_disjoint(&tables) {
-                kept.push(buffer);
-            } else {
-                merged.tables.extend(buffer.tables);
-                merged.actions.extend(buffer.actions);
-                for scope in buffer.scopes {
-                    merged.add_scope(scope);
+        // Keep the oldest matching buffer's storage. Rebuilding the group on
+        // every append would copy all earlier actions and ids each time.
+        let id = self.outcomes.allocate();
+        let prior = self
+            .pending
+            .extract_if(.., |buffer| !buffer.tables.is_disjoint(&tables))
+            .reduce(|mut older, newer| {
+                older.tables.extend(newer.tables);
+                older.actions.extend(newer.actions);
+                older.ids.extend(newer.ids);
+                for scope in newer.scopes {
+                    older.add_scope(scope);
                 }
+                older
+            });
+        let mut merged = if let Some(mut buffer) = prior {
+            buffer.tables.extend(tables);
+            buffer.actions.extend(record.actions);
+            buffer.ids.push(id);
+            buffer
+        } else {
+            Pending {
+                tables,
+                actions: record.actions,
+                ids: vec![id],
+                scopes: Vec::new(),
             }
-        }
-        merged.actions.extend(record.actions);
+        };
         if let Some(scope) = crate::catalog::scope_changes() {
             merged.add_scope(scope);
         }
-        self.pending = kept;
         // Outside a deferred scope a change is durable when its method returns.
         // Inside one it waits for the scope's acknowledgement point however large
         // or old it grows, so the position staged last shares its record; every
@@ -99,6 +173,7 @@ impl Inner {
         if self.immediate || !crate::catalog::commits_deferred() {
             return self.publish_buffers(vec![merged]).await;
         }
+        crate::catalog::note_scope_change(&self.outcomes.changed, id, &merged.tables);
         self.pending.push(merged);
         Ok(())
     }
@@ -127,22 +202,6 @@ impl Inner {
             .collect()
     }
 
-    /// Commit the buffers touching `table_id` as one record, with the changes no
-    /// table owns: a position whose key names no table cannot wait for an
-    /// acknowledgement point of its own.
-    pub(super) async fn flush_table(&mut self, table_id: &str) -> CatalogResult<()> {
-        // Refused before the buffers are taken out: they are applied to the
-        // state already, and must stay buffered until they commit, or the
-        // state would hold changes no later commit carries.
-        self.ensure_accepting()?;
-        Self::ensure_scope_kept()?;
-        let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
-            .into_iter()
-            .partition(|buffer| buffer.tables.contains(table_id) || buffer.tables.contains(""));
-        self.pending = kept;
-        self.publish_buffers(due).await
-    }
-
     /// Commit every buffered change as one record. Nothing that depends on a
     /// buffered change may be acknowledged before this returns `Ok`.
     pub(super) async fn flush(&mut self) -> CatalogResult<()> {
@@ -158,7 +217,7 @@ impl Inner {
 
     /// Refuse the acknowledgement point of a deferred scope whose buffered
     /// changes were dropped: it would acknowledge what depends on them.
-    fn ensure_scope_kept() -> CatalogResult<()> {
+    pub(super) fn ensure_scope_kept() -> CatalogResult<()> {
         match crate::catalog::scope_changes() {
             Some(scope) => scope.ensure_kept(),
             None => Ok(()),
@@ -171,6 +230,10 @@ impl Inner {
         if buffers.is_empty() {
             return Ok(());
         }
+        let ids: Vec<u64> = buffers
+            .iter()
+            .flat_map(|buffer| buffer.ids.iter().copied())
+            .collect();
         let mut scopes = Vec::new();
         for buffer in &buffers {
             for scope in &buffer.scopes {
@@ -190,6 +253,31 @@ impl Inner {
                 .flat_map(|buffer| buffer.actions)
                 .collect(),
         };
+        let result = self.publish_record(record, scopes).await;
+        match &result {
+            Ok(()) => self.outcomes.committed(ids),
+            Err(error) => {
+                let why = error.to_string();
+                let buffered: Vec<u64> = self
+                    .pending
+                    .iter()
+                    .flat_map(|buffer| buffer.ids.iter().copied())
+                    .collect();
+                self.outcomes.failed(ids.into_iter().chain(buffered), &why);
+            }
+        }
+        result
+    }
+
+    /// Commit `record`, and stop the log unless it is accepted.
+    /// `scopes` are the deferred scopes whose buffered changes `record`
+    /// carries: each learns its changes were dropped if the log goes on
+    /// without the record ([`super::Unconfirmed`]).
+    async fn publish_record(
+        &mut self,
+        record: Record,
+        scopes: Vec<Arc<crate::catalog::ScopeChanges>>,
+    ) -> CatalogResult<()> {
         // Buffered changes are already applied on this node. If this record does
         // not commit, they must never be acknowledged: the log refuses all
         // further work until it is reopened from what did commit. Set before the
@@ -281,7 +369,7 @@ impl Inner {
 
     /// Record `error`, the error this commit's caller gets, as the one the
     /// scopes it carried changes for are refused with if it does not land.
-    fn unconfirmed_by(&mut self, error: &CatalogError) {
+    pub(super) fn unconfirmed_by(&mut self, error: &CatalogError) {
         if let Some(unconfirmed) = &mut self.unconfirmed {
             unconfirmed.message = refusal_message(error);
         }
@@ -292,6 +380,7 @@ impl Inner {
     /// leaves the batch index to grow until a later one lands.
     pub(super) async fn accepted(&mut self, commit: u64, record: Record) {
         self.stop = None;
+        self.committed_record(&record);
         // The record landed with every change it carried.
         self.unconfirmed = None;
         self.since_floor.push((commit, vec![record]));
@@ -314,6 +403,7 @@ impl Inner {
         self.publish_buffers(vec![Pending {
             tables: std::collections::BTreeSet::new(),
             actions: record.actions,
+            ids: Vec::new(),
             scopes: Vec::new(),
         }])
         .await
@@ -334,6 +424,18 @@ impl Inner {
                     true,
                 )?);
             }
+            if let Some(run) = publication.full_text_run {
+                if publication.files.is_empty() {
+                    return Err(invalid("full-text run requires data files".to_owned()));
+                }
+                batch.push(full_text_run_action(publication.table_id, run)?);
+            }
+            add_lookup_run_actions(
+                &mut batch,
+                publication.table_id,
+                publication.files,
+                publication.lookup_runs,
+            )?;
             batch.extend(self.conflict_batch(
                 publication.delete_files.to_vec(),
                 publication.table_id,
@@ -477,7 +579,7 @@ impl Inner {
                 .or_else(|| seen.get(&file.path));
             let entry = actions::dv(file);
             if let Some(existing) = existing {
-                let mut compared = entry.clone();
+                let mut compared = entry;
                 compared.id.clone_from(&existing.id);
                 if existing != &compared {
                     return Err(invalid(format!(
@@ -495,7 +597,7 @@ impl Inner {
                     first_id = Some(file.delete_file_id.clone());
                 }
                 seen.insert(file.path.clone(), actions::dv(&file));
-                batch.push(actions::add_delete_files(
+                batch.extend(actions::add_delete_files(
                     &file.table_id,
                     std::slice::from_ref(&file),
                 ));
@@ -550,6 +652,9 @@ impl Inner {
         self.pending
             .iter()
             .any(|buffer| buffer.tables.contains(table_id) || buffer.tables.contains(""))
+            || self.in_flight.as_ref().is_some_and(|flight| {
+                flight.tables.contains(table_id) || flight.tables.contains("")
+            })
     }
     /// Whether an unresolved transaction across datasets reserves `table_id`.
     pub(super) fn reserved(&self, table_id: &str) -> bool {
@@ -561,7 +666,7 @@ impl Inner {
     }
     /// Stop the log for a commit whose outcome is unknown, and the error its
     /// caller gets. The lease's drop starts the background reopen.
-    fn unresolved(&mut self, cause: &str) -> CatalogError {
+    pub(super) fn unresolved(&mut self, cause: &str) -> CatalogError {
         self.stop = Some(Stop::Unresolved);
         tracing::warn!("{}", unresolved_commit_message(&self.dataset, cause));
         CatalogError::InvalidOperationNoSource {

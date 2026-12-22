@@ -1,6 +1,5 @@
-# Known failing (#15547): a column widened at the source (int4 -> int8, with values only
-# int8 holds) is not adopted by sync_all_columns under full refresh until a
-# restart (the refresh fails with a cast error). Under CDC, block and
+# Known failing (#15547): after a column is widened at the source (int4 -> int8,
+# with values only int8 holds), under CDC block and
 # append_new_columns stop applying changes and keep serving with an Error
 # status; after a restart they sometimes serve nothing ("Acceleration not
 # ready"), when the restart decides to rebuild from the source and the rebuild

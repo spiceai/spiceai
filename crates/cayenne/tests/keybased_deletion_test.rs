@@ -889,8 +889,7 @@ async fn test_string_pk_insert_after_delete_same_pk_impl(fixture: TestFixture) -
     let codes: Vec<String> = results
         .first()
         .and_then(|b| b.column(0).as_any().downcast_ref::<StringArray>())
-        .map(|a| a.iter().filter_map(|v| v.map(String::from)).collect())
-        .unwrap_or_default();
+        .map_or_default(|a| a.iter().filter_map(|v| v.map(String::from)).collect());
 
     assert_eq!(
         codes,

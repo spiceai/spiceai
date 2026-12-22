@@ -131,6 +131,63 @@ fn init_tracing(default_level: Option<&str>) -> DefaultGuard {
     tracing::subscriber::set_default(subscriber)
 }
 
+/// Starts the runtime's HTTP and Flight servers on ports the operating system
+/// reports free, waits until the HTTP server answers `/health`, and returns its
+/// port.
+///
+/// A port drawn at random can already be taken: `50000..60000` lies inside
+/// Linux's ephemeral port range, so an outgoing connection may hold it. The
+/// servers then fail to bind inside a spawned task, and a test that drops that
+/// task's result sees only an HTTP server that never answers. This returns the
+/// bind error instead.
+async fn start_servers_on_free_ports(rt: &std::sync::Arc<Runtime>) -> Result<u16, anyhow::Error> {
+    let localhost = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let [http_port, flight_port] = utils::free_ports();
+    tracing::debug!("Ports: http: {http_port}, flight: {flight_port}");
+
+    let api_config = runtime::config::Config::new()
+        .with_http_bind_address(std::net::SocketAddr::new(localhost, http_port))
+        .with_flight_bind_address(std::net::SocketAddr::new(localhost, flight_port));
+
+    let servers_rt = std::sync::Arc::clone(rt);
+    let mut servers = tokio::spawn(async move {
+        Box::pin(servers_rt.start_servers(api_config, None, runtime::auth::EndpointAuth::no_auth()))
+            .await
+    });
+
+    // The deadline covers each request too: a listener that accepts a connection
+    // and never answers would otherwise hold a single `/health` request forever.
+    let health_url = format!("http://{localhost}:{http_port}/health");
+    let serving = async {
+        while reqwest::get(&health_url).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        // A bind error ends the server task at once; report it before any answer
+        // on that port, which would come from another process.
+        biased;
+        outcome = &mut servers => {
+            return match outcome? {
+                Ok(()) => Err(anyhow::anyhow!(
+                    "The runtime's servers stopped before the test could use them"
+                )),
+                Err(e) => Err(anyhow::anyhow!("The runtime's servers failed to start: {e}")),
+            };
+        }
+        answered = tokio::time::timeout(std::time::Duration::from_secs(10), serving) => {
+            if answered.is_err() {
+                servers.abort();
+                anyhow::bail!(
+                    "The HTTP server on port {http_port} did not answer /health within 10 seconds"
+                );
+            }
+        }
+    }
+
+    Ok(http_port)
+}
+
 type ValidateFn = dyn FnOnce(Vec<RecordBatch>);
 
 async fn run_query_and_check_results<F>(

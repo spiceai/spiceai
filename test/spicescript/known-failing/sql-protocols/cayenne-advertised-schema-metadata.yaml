@@ -1,0 +1,42 @@
+name: cayenne-advertised-schema-metadata
+duration: 3s
+description: Flight SQL must advertise the same schema metadata that it streams for a Cayenne scan.
+sources:
+  src:
+    kind: postgres
+defaults:
+  expect:
+    oracle: src
+  compare-variants: false
+  query-timeout: 20s
+  ready-timeout: 60s
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-advertised-schema-metadata
+  datasets:
+  - from: postgres:public.seed
+    name: t
+    params: ${sources.src.params}
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file
+      refresh_check_interval: 1h
+      write_mode: acceleration
+      primary_key: id
+      on_conflict:
+        id: upsert
+    access: read_write
+steps:
+- source-exec:
+    src: |-
+      CREATE TABLE seed(id bigint PRIMARY KEY);
+      INSERT INTO seed VALUES (1);
+- start: {}
+- query: SELECT id FROM t
+  protocols:
+  - flight
+  - flightsql
+  - http
+  oracle-sql: SELECT id FROM seed

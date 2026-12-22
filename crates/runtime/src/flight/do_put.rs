@@ -218,6 +218,9 @@ pub(crate) async fn handle(
         metrics::track_flight_request_value("do_put", Some(Value::from(Arc::clone(&path_label))))
             .await;
 
+    datafusion
+        .refuse_read_replica_write(&path)
+        .map_err(|error| Status::failed_precondition(error.to_string()))?;
     if !datafusion.is_writable(&path) && !datafusion.is_path_catalog_writable(&path) {
         return Err(Status::invalid_argument(format!(
             "Path doesn't exist or is not writable: {path}",

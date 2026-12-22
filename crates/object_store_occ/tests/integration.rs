@@ -31,3 +31,4 @@ mod prefix_listing;
 mod s3_integration;
 mod state_store;
 mod transactional_wal;
+mod unfinished_uploads;

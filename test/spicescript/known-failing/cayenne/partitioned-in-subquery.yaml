@@ -1,0 +1,41 @@
+name: partitioned-in-subquery
+duration: 3s
+description: A partitioned Cayenne IN-subquery against a federated table must match PostgreSQL, including
+  NULLs.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: partitioned-in-subquery
+  datasets:
+  - from: postgres:public.t
+    name: t
+    params: ${sources.src.params}
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file
+      partition_by:
+      - bucket(8, id)
+  - from: postgres:public.keys
+    name: keys
+    params: ${sources.src.params}
+sources:
+  src:
+    kind: postgres
+defaults:
+  expect:
+    oracle: src
+  query-timeout: 20s
+  ready-timeout: 60s
+steps:
+- source-exec:
+    src: |-
+      CREATE TABLE t(id bigint PRIMARY KEY,s text);
+      INSERT INTO t VALUES (1,'a'),(2,'b'),(3,NULL);
+      CREATE TABLE keys(s text);
+      INSERT INTO keys VALUES ('b'),(NULL);
+- start: {}
+- query: SELECT id,s FROM t WHERE s IN (SELECT s FROM keys)
+  protocols:
+  - flight
+  - http

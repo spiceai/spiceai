@@ -1,0 +1,120 @@
+name: http-rate-control-reload
+duration: 4s
+description: >
+  HTTP datasets on one origin share one rate controller. While spiced runs, a
+  dataset reloaded with a new `requests_per_second_limit` replaces its own
+  registration, and a removed dataset releases the origin, so a dataset added
+  there with other settings (also a rename with a new limit in one edit) loads
+  without a restart. Two live datasets on the origin with different limits are
+  still refused.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: http-rate-control-reload
+  datasets:
+    - from: ${sources.api.url}/v1
+      name: a
+      params: &params
+        file_format: json
+        allowed_request_paths: /items
+        requests_per_second_limit: '10'
+    - from: ${sources.api.url}/v1
+      name: b
+      params: *params
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /v1/items
+          headers: { content-type: application/json }
+          body: '{"id":1}'
+  - start: {}
+  - query: SELECT content FROM a WHERE request_path = '/items'
+    expect: { rows: [['{"id":1}']] }
+
+  # A new limit on `a` while `b` holds the origin at 10 is a conflict, by
+  # design: live datasets on one origin must agree. `b` keeps serving.
+  - edit-spicepod:
+      datasets:
+        a: { params: { requests_per_second_limit: '20' } }
+  - assert-status: { dataset: a, status: Error, message-contains: '`requests_per_second_limit` is 20 here and 10 there' }
+    eventually: 30s
+  - query: SELECT content FROM b WHERE request_path = '/items'
+    expect: { rows: [['{"id":1}']] }
+
+  # `b` removed and `a` given another limit in one edit: `b` releases the
+  # origin, and `a` loads with its own limit.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - from: ${sources.api.url}/v1
+            name: a
+            params: { file_format: json, allowed_request_paths: /items, requests_per_second_limit: '30' }
+  - assert-status: { dataset: a, status: Ready }
+    eventually: 30s
+  - query: SELECT content FROM a WHERE request_path = '/items'
+    expect: { rows: [['{"id":1}']] }
+
+  # `a`, the origin's only holder, reloaded with a new limit replaces its own
+  # registration.
+  - edit-spicepod:
+      datasets:
+        a: { params: { requests_per_second_limit: '40' } }
+  - assert-log:
+      count: { 'Dataset a registered': 3 }
+    eventually: 30s
+  - assert-status: { dataset: a, status: Ready }
+  - query: SELECT content FROM a WHERE request_path = '/items'
+    expect: { rows: [['{"id":1}']] }
+
+  # `a` removed and `c` added on the same origin with another limit.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - from: ${sources.api.url}/v1
+            name: c
+            params: { file_format: json, allowed_request_paths: /items, requests_per_second_limit: '5' }
+  - assert-status: { dataset: c, status: Ready }
+    eventually: 30s
+  - query: SELECT content FROM c WHERE request_path = '/items'
+    expect: { rows: [['{"id":1}']] }
+    eventually: 30s
+
+  # A rename with a new limit, in one edit.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - from: ${sources.api.url}/v1
+            name: d
+            params: { file_format: json, allowed_request_paths: /items, requests_per_second_limit: '7' }
+  - assert-status: { dataset: d, status: Ready }
+    eventually: 30s
+  - query: SELECT content FROM d WHERE request_path = '/items'
+    expect: { rows: [['{"id":1}']] }
+    eventually: 30s
+
+  # A second live dataset with another limit is still refused, and `d` still answers.
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - from: ${sources.api.url}/v1
+            name: d
+            params: { file_format: json, allowed_request_paths: /items, requests_per_second_limit: '7' }
+          - from: ${sources.api.url}/v1
+            name: e
+            params: { file_format: json, allowed_request_paths: /items, requests_per_second_limit: '3' }
+  - assert-status: { dataset: e, status: Error, message-contains: '`requests_per_second_limit` is 3 here and 7 there' }
+    eventually: 30s
+  - query: SELECT content FROM d WHERE request_path = '/items'
+    expect: { rows: [['{"id":1}']] }
+  # One request for each query above: every one answered on its first try.
+  - source-query: { api: count /v1/items }
+    expect: { rows: [['7']] }

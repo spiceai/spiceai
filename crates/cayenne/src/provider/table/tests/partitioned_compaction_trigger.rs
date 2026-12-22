@@ -125,6 +125,25 @@ async fn keyed_table() -> CayenneTableProvider {
         .expect("create the table")
 }
 
+/// Insert `ids`, then run small-file passes until one declines.
+async fn settle(provider: &CayenneTableProvider, ids: &[i64]) {
+    insert_batch(provider, rows(ids)).await;
+    provider
+        .drain_in_flight_maintenance()
+        .await
+        .expect("drain the write's maintenance");
+    while provider
+        .compact_current_snapshot_small_files()
+        .await
+        .expect("the pass runs")
+    {
+        provider
+            .drain_in_flight_maintenance()
+            .await
+            .expect("drain the pass's maintenance");
+    }
+}
+
 async fn current_files(provider: &CayenneTableProvider) -> Vec<(String, u64)> {
     provider
         .list_snapshot_files_with_sizes(&provider.get_current_snapshot_id())
@@ -182,32 +201,30 @@ async fn a_keyed_table_with_one_file_per_key_stops_listing_until_a_key_gains_a_f
         "the declined pass retires the credits it listed, so idle triggers stop listing the table"
     );
 
-    // A second file for one key: the write's credit makes the table due a pass,
-    // which merges that key's two files.
-    let second: Vec<i64> = (0..100).map(|i| 10_000_000 + i * KEYS).collect();
-    insert_batch(&provider, rows(&second)).await;
-    provider
-        .drain_in_flight_maintenance()
-        .await
-        .expect("drain the write's maintenance");
-    while provider
-        .compact_current_snapshot_small_files()
-        .await
-        .expect("the pass runs")
-    {
-        provider
-            .drain_in_flight_maintenance()
-            .await
-            .expect("drain the pass's maintenance");
-    }
+    // A second file for one key: two files can merge, fewer than qualify a pass.
+    let second: Vec<i64> = (0..ROWS_PER_KEY).map(|i| 10_000_000 + i * KEYS).collect();
+    settle(&provider, &second).await;
+    assert_eq!(
+        current_files(&provider).await.len(),
+        keys + 1,
+        "the other keys' lone files do not qualify a pass for the key that gained a file"
+    );
+
+    // Enough keys gain a second file that the files that can merge qualify a
+    // pass, which merges every key's two files.
+    let gaining = i64::try_from(trigger / 2).expect("trigger");
+    let third: Vec<i64> = (1..gaining)
+        .flat_map(|key| (0..ROWS_PER_KEY).map(move |i| 10_000_000 + i * KEYS + key))
+        .collect();
+    settle(&provider, &third).await;
     assert_eq!(
         current_files(&provider).await.len(),
         keys,
-        "the key that gained a file merged its two files"
+        "the keys that gained a file merged their two files"
     );
 
     // Expected rows come from the generated ids, never from the table.
-    let mut expected: Vec<i64> = first.into_iter().chain(second).collect();
+    let mut expected: Vec<i64> = first.into_iter().chain(second).chain(third).collect();
     expected.sort_unstable();
     assert_eq!(scan_sorted_ids(&provider).await, expected, "every row once");
 }

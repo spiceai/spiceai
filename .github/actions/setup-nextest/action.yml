@@ -41,14 +41,14 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cargo/bin/cargo-nextest
-        key: nextest-linux-x86_64-0.9.89
+        key: nextest-linux-x86_64-0.9.154
 
     - name: Install Nextest (Linux)
       if: runner.os == 'Linux' && steps.cache-nextest-linux.outputs.cache-hit != 'true'
       shell: bash
       run: |
         mkdir -p ${CARGO_HOME:-~/.cargo}/bin
-        curl -LsSf https://get.nexte.st/0.9.89/linux | tar zxf - -C ${CARGO_HOME:-~/.cargo}/bin
+        curl -LsSf https://get.nexte.st/0.9.154/linux | tar zxf - -C ${CARGO_HOME:-~/.cargo}/bin
 
     - name: Cache Nextest binary (macOS)
       if: runner.os == 'macOS'
@@ -56,14 +56,14 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cargo/bin/cargo-nextest
-        key: nextest-macos-${{ runner.arch }}-0.9.89
+        key: nextest-macos-${{ runner.arch }}-0.9.154
 
     - name: Install Nextest (macOS)
       if: runner.os == 'macOS' && steps.cache-nextest-macos.outputs.cache-hit != 'true'
       shell: bash
       run: |
         mkdir -p ${CARGO_HOME:-~/.cargo}/bin
-        curl -LsSf https://get.nexte.st/0.9.89/mac | tar zxf - -C ${CARGO_HOME:-~/.cargo}/bin
+        curl -LsSf https://get.nexte.st/0.9.154/mac | tar zxf - -C ${CARGO_HOME:-~/.cargo}/bin
 
     - name: Cache Nextest binary (Windows)
       if: runner.os == 'Windows'
@@ -71,7 +71,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cargo/bin/cargo-nextest.exe
-        key: nextest-windows-x86_64-0.9.89
+        key: nextest-windows-x86_64-0.9.154
 
     - name: Install Nextest (Windows)
       if: runner.os == 'Windows' && steps.cache-nextest-windows.outputs.cache-hit != 'true'
@@ -80,6 +80,6 @@ runs:
         $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
         $cargoBin = Join-Path $cargoHome "bin"
         New-Item -ItemType Directory -Force -Path $cargoBin | Out-Null
-        Invoke-WebRequest -Uri "https://get.nexte.st/0.9.89/windows" -OutFile "$cargoBin\nextest.zip"
+        Invoke-WebRequest -Uri "https://get.nexte.st/0.9.154/windows" -OutFile "$cargoBin\nextest.zip"
         Expand-Archive -Path "$cargoBin\nextest.zip" -DestinationPath $cargoBin -Force
         Remove-Item "$cargoBin\nextest.zip"

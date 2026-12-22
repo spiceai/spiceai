@@ -73,7 +73,7 @@ async fn s3_federation() -> Result<(), anyhow::Error> {
         .scope(async {
             let app = AppBuilder::new("s3_federation")
                 .with_dataset(get_s3_dataset(
-                    "s3://spice-datasets-gjezag77s0hu/taxi_trips/",
+                    "s3://spice-datasets-gjezag77s0hu/taxi_trips_2024_partitioned/",
                     "taxi_trips",
                 ))
                 .with_dataset(get_s3_dataset(
@@ -107,8 +107,10 @@ async fn s3_federation() -> Result<(), anyhow::Error> {
                 batches.push(batch?);
             }
 
-            assert_eq!(batches.len(), 1);
-            assert_eq!(batches[0].num_rows(), 10);
+            // `taxi_trips` spans many files, so the limited rows can arrive in as
+            // many batches as the scan has partitions; only their total is fixed.
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, 10, "rows across {} batches", batches.len());
 
             let mut query_result = rt
                 .datafusion()
@@ -544,8 +546,9 @@ async fn s3_url_table_sql_api() -> Result<(), anyhow::Error> {
                 batches.push(batch?);
             }
 
-            assert_eq!(batches.len(), 1, "Should have one batch of results");
-            assert_eq!(batches[0].num_rows(), 10, "Should have 10 rows");
+            // The directory spans many files, so the batch count is not fixed.
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, 10, "Should have 10 rows across {} batches", batches.len());
 
             Ok(())
         })
@@ -605,8 +608,14 @@ async fn s3_url_table_dataframe_api() -> Result<(), anyhow::Error> {
                 .limit(0, Some(10))?;
 
             let batches = df.collect().await?;
-            assert_eq!(batches.len(), 1, "Should have one batch of results");
-            assert_eq!(batches[0].num_rows(), 10, "Should have 10 rows");
+            // The directory spans many files, so the batch count is not fixed.
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(
+                rows,
+                10,
+                "Should have 10 rows across {} batches",
+                batches.len()
+            );
 
             // Test that DataFrame API allows filtering
             let df = rt

@@ -24,7 +24,7 @@ use arrow::array::{Array, Int64Array, RecordBatch, TimestampMicrosecondArray, UI
 
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
-use cayenne::metadata::CreateTableOptions;
+use cayenne::metadata::{CreateTableOptions, InlineDeletesEncoding};
 
 use cayenne::MetadataCatalog;
 
@@ -107,20 +107,37 @@ async fn test_retention_filters_apply_on_insert_impl(
         "Expected two rows to be marked as deleted"
     );
 
-    let file = fixture.data_store.read(&delete_file.path).await?;
-    let reader = arrow::ipc::reader::FileReader::try_new(std::io::Cursor::new(file), None)?;
-    let mut deleted_row_ids = Vec::new();
-    for batch in reader {
-        let batch = batch?;
-        let row_id_array = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .expect("row_id column (UInt64)");
-        for idx in 0..row_id_array.len() {
-            deleted_row_ids.push(row_id_array.value(idx));
+    // A table placed in the object-native location carries a vector this small
+    // in its metastore record; any other keeps it in a file.
+    assert_eq!(
+        delete_file.is_inline(),
+        fixture.data_store.config.is_some(),
+        "the retention vector is inline exactly when the table is in the object-native location"
+    );
+    let deleted_row_ids = if let Some(inline) = &delete_file.inline {
+        assert_eq!(
+            inline.encoding,
+            InlineDeletesEncoding::SortedPositions,
+            "a table without a primary key deletes by position"
+        );
+        sorted_positions(&inline.payload)
+    } else {
+        let file = fixture.data_store.read(&delete_file.path).await?;
+        let reader = arrow::ipc::reader::FileReader::try_new(std::io::Cursor::new(file), None)?;
+        let mut ids = Vec::new();
+        for batch in reader {
+            let batch = batch?;
+            let row_id_array = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .expect("row_id column (UInt64)");
+            for idx in 0..row_id_array.len() {
+                ids.push(row_id_array.value(idx));
+            }
         }
-    }
+        ids
+    };
     assert_eq!(
         deleted_row_ids,
         vec![0u64, 1],
@@ -871,3 +888,39 @@ async fn test_now_retention_sql_deletes_expired_pk_impl(
 
 test_on_data_store!(test_now_retention_sql_deletes_expired_no_pk_impl);
 test_on_data_store!(test_now_retention_sql_deletes_expired_pk_impl);
+
+/// The positions of a `SortedPositions` inline payload, decoded from its
+/// documented format rather than through the crate's decoder: each position is
+/// an unsigned LEB128 varint of its difference from the one before (the first
+/// from 0), and every difference after the first is above 0.
+fn sorted_positions(payload: &[u8]) -> Vec<u64> {
+    let mut positions: Vec<u64> = Vec::new();
+    let mut value = 0_u64;
+    let mut shift = 0_u32;
+    for &byte in payload {
+        let bits = u64::from(byte & 0x7f);
+        assert!(
+            shift < 64 && (bits << shift) >> shift == bits,
+            "a varint overflows 64 bits"
+        );
+        value |= bits << shift;
+        if byte & 0x80 == 0 {
+            let position = match positions.last() {
+                None => value,
+                Some(&previous) => {
+                    assert!(value > 0, "positions are not distinct and ascending");
+                    previous
+                        .checked_add(value)
+                        .expect("a position fits in 64 bits")
+                }
+            };
+            positions.push(position);
+            value = 0;
+            shift = 0;
+        } else {
+            shift += 7;
+        }
+    }
+    assert_eq!(shift, 0, "the payload ends inside a varint");
+    positions
+}

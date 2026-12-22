@@ -256,7 +256,7 @@ pub enum Error {
     /// A Spice Cloud operation failed, carrying a stable code scripts can branch on.
     #[snafu(display(
         "{message}{}",
-        hint.as_deref().map(|hint| format!(" {hint}")).unwrap_or_default()
+        hint.as_deref().map_or_default(|hint| format!(" {hint}"))
     ))]
     Cloud {
         code: CloudErrorCode,

@@ -247,6 +247,7 @@ async fn test_delete_file_roundtrip_impl(fixture: TestFixture) -> TestResult<()>
             sequence_number: i,
             // Position-format file: carries no keys, so no re-insert sequence.
             reinsert_sequence: None,
+            inline: None,
         };
 
         let id = fixture.catalog.add_delete_file(delete_file).await?;

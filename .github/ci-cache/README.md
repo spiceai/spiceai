@@ -84,3 +84,70 @@ curl -fsSL https://static.rust-lang.org/dist/channel-rust-<version>.toml.sha256
 ```
 
 prints. Drop toolchains nothing uses any more.
+
+## Demo datasets (`demo-datasets.json`)
+
+Tests read TPC-H (`tpch/<table>/`) and the January 2024 taxi trips (`taxi_trips_2024_partitioned/`)
+from the public demo datasets bucket named in `demo-datasets.json`. Nothing in this repository controls what that
+bucket serves, so CI checks it against `demo-datasets.json` before any test reads it, and
+fails the job when anything differs. This is separate from the cache above: nothing here
+falls back to a cached or older copy.
+
+`demo-datasets.json` is the one place the pins live, and the one place to change if the
+tests move to another bucket. At the top level:
+
+- **`bucket`** and **`endpoint`**: where the demo datasets live.
+- **`retired_buckets`**: buckets the datasets used to live in and that are now permanently
+  empty. `lint` fails on any mention of one, in any form (`s3://`, `s3a://`, an https host
+  or path, or plain text), outside `docs/release_notes/`, which records what shipped.
+- **`scope`**: the prefixes of `bucket` this manifest is responsible for. `lint` fails a
+  reference under one of them that no pinned dataset covers. References to other prefixes
+  of the bucket are not checked here.
+
+Per dataset:
+
+- **`objects`**: every object under the prefix, with `key`, `size`, `sha256` and the S3
+  `etag`. The verifier lists the prefix and fails on a missing, extra, resized or re-uploaded
+  (different ETag) object. It then downloads the objects the tests read and fails on a size
+  or SHA-256 difference. An extra object matters because a dataset reads the whole prefix.
+  Zero-byte folder placeholders are ignored.
+- **`read_suffix`**: the extension of the files the tests read (`.parquet`). Only those are
+  downloaded and hashed on each run. Other objects under the prefix (the TPC-H `.csv` files)
+  are pinned all the same and checked on size and ETag from the listing. `verify
+  --all-objects` downloads and hashes every object. Without `read_suffix`, every object is
+  downloaded.
+- **`pin_source`**: `authoritative` (taken from `bucket`) or `unpinned` (no pin yet:
+  `verify` fails it, so a dataset cannot be read before it is pinned).
+- **`expected_rows`** and **`expected_rows_source`**: the Parquet row count from a source
+  other than the bucket, when there is one. `pin` refuses to write pins whose files hold a
+  different count.
+- **`pinned_rows`** and **`pin_note`**: what `pin` found, and where the pin came from.
+
+The TPC-H prefixes also serve a `.csv` beside each `.parquet` (about 1.1 GB in all, mostly
+`lineitem.csv`). No test reads them (the datasets use `file_format: parquet`). They are pinned
+with everything else, so an unpinned or changed object still fails, but they are not downloaded
+on each run.
+
+`.github/scripts/verify_demo_datasets.py` has three commands:
+
+```sh
+# CI: list and download the datasets (all by default) and compare them with the pins.
+python3 .github/scripts/verify_demo_datasets.py verify [--dataset tpch/nation] [--spicepod spicepod.yaml]
+# CI (workflow_yaml_check.yml): offline. The manifest is well formed, every reference under a
+# scope prefix is covered by a pinned dataset, and nothing names a retired bucket.
+python3 .github/scripts/verify_demo_datasets.py lint
+# By hand: pin what an endpoint serves now. DEMO_DATASETS_ENDPOINT picks the endpoint
+# (default: the manifest's).
+python3 .github/scripts/verify_demo_datasets.py pin --accept-source \
+  [--dataset tpch/nation] [--suffix .parquet] [--note "where this came from"]
+```
+
+`verify` runs, before the tests read the bucket, in `integration.yml` (all datasets),
+`integration_models.yml` (`taxi_trips_2024_partitioned`), the model jobs of `e2e_test_ci.yml` (what the
+Spicepod reads) and `testoperator_run_texttosql.yml` (what the Spicepod reads). The tests
+read the bucket again afterwards, so the check narrows the window for a changed object rather
+than closing it.
+
+Adding a dataset or a new prefix: add it under a `scope` prefix (or add the prefix to
+`scope`), run `pin`, and check the result. `lint` fails any reference in scope that no pinned
+dataset covers.

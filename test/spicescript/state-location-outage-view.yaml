@@ -1,5 +1,5 @@
 name: state-location-outage-view
-duration: 63s
+duration: 57s
 tags: []
 description: >
   With `runtime.params.cayenne_vnext` enabled, the state location goes down

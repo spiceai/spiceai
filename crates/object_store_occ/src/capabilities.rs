@@ -124,6 +124,15 @@ pub async fn probe_conditional_writes(
     store: &dyn ObjectStore,
     prefix: &Path,
 ) -> ConditionalWriteSupport {
+    probe_conditional_writes_with_error(store, prefix).await.0
+}
+
+/// Like [`probe_conditional_writes`], retaining the store error behind
+/// [`ConditionalWriteSupport::inconclusive_reason`] for callers that classify it.
+pub async fn probe_conditional_writes_with_error(
+    store: &dyn ObjectStore,
+    prefix: &Path,
+) -> (ConditionalWriteSupport, Option<ObjectStoreError>) {
     let location = prefix.clone().join(format!(
         "{PROBE_OBJECT_PREFIX}{}",
         uuid::Uuid::now_v7().simple()
@@ -137,10 +146,19 @@ pub async fn probe_conditional_writes(
     support
 }
 
-async fn run_probe(store: &dyn ObjectStore, location: &Path) -> ConditionalWriteSupport {
-    let unknown = |reason: String| ConditionalWriteSupport {
-        create: Enforcement::Unknown(reason.clone()),
-        update: Enforcement::Unknown(reason),
+async fn run_probe(
+    store: &dyn ObjectStore,
+    location: &Path,
+) -> (ConditionalWriteSupport, Option<ObjectStoreError>) {
+    let failed_create = |err: ObjectStoreError| {
+        let reason = Enforcement::Unknown(format!("could not write a probe object: {err}"));
+        (
+            ConditionalWriteSupport {
+                create: reason.clone(),
+                update: reason,
+            },
+            Some(err),
+        )
     };
 
     // 1. Create the probe object. Only a store that reports it cannot create
@@ -154,10 +172,18 @@ async fn run_probe(store: &dyn ObjectStore, location: &Path) -> ConditionalWrite
             tracing::debug!("Conditional create is unsupported at {location}: {err}");
             match put(store, location, "probe-1", PutMode::Overwrite).await {
                 Ok(version) => (version, false),
-                Err(err) => return unknown(format!("could not write a probe object: {err}")),
+                Err(err) => return failed_create(err),
             }
         }
-        Err(err) => return unknown(format!("could not write a probe object: {err}")),
+        Err(err) => return failed_create(err),
+    };
+
+    // Match inconclusive_reason's order when both requests fail.
+    let mut first_error = None;
+    let mut unknown = |operation: &str, err: ObjectStoreError| {
+        let reason = Enforcement::Unknown(format!("{operation}: {err}"));
+        first_error.get_or_insert(err);
+        reason
     };
 
     // 2. A second create of the same object must be refused. A store that
@@ -171,10 +197,7 @@ async fn run_probe(store: &dyn ObjectStore, location: &Path) -> ConditionalWrite
             Err(
                 ObjectStoreError::NotSupported { .. } | ObjectStoreError::NotImplemented { .. },
             ) => (Enforcement::Unsupported, first),
-            Err(err) => (
-                Enforcement::Unknown(format!("a duplicate create failed with: {err}")),
-                first,
-            ),
+            Err(err) => (unknown("a duplicate create failed with", err), first),
         }
     } else {
         (Enforcement::Unsupported, first)
@@ -186,17 +209,15 @@ async fn run_probe(store: &dyn ObjectStore, location: &Path) -> ConditionalWrite
         Ok(_) => match put(store, location, "probe-4", PutMode::Update(current)).await {
             Err(ObjectStoreError::Precondition { .. }) => Enforcement::Enforced,
             Ok(_) => Enforcement::Ignored,
-            Err(err) => Enforcement::Unknown(format!("a stale update failed with: {err}")),
+            Err(err) => unknown("a stale update failed with", err),
         },
         Err(ObjectStoreError::NotSupported { .. } | ObjectStoreError::NotImplemented { .. }) => {
             Enforcement::Unsupported
         }
-        Err(err) => Enforcement::Unknown(format!(
-            "an update at the current version failed with: {err}"
-        )),
+        Err(err) => unknown("an update at the current version failed with", err),
     };
 
-    ConditionalWriteSupport { create, update }
+    (ConditionalWriteSupport { create, update }, first_error)
 }
 
 async fn put(

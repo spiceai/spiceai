@@ -380,14 +380,13 @@ impl Https {
             .get("allowed_request_paths")
             .expose()
             .ok()
-            .map(|value| {
+            .map_or_default(|value| {
                 value
                     .split(',')
                     .map(|p| p.trim().to_string())
                     .filter(|p| !p.is_empty())
                     .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+            });
 
         let allow_query_filters = self
             .params
@@ -439,14 +438,13 @@ impl Https {
             .get("request_header_allowlist")
             .expose()
             .ok()
-            .map(|value| {
+            .map_or_default(|value| {
                 value
                     .split(',')
                     .map(|header_name| header_name.trim().to_string())
                     .filter(|header_name| !header_name.is_empty())
                     .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+            });
 
         let mut rate_control = http_rate_control::resolve_config(
             &self.params,

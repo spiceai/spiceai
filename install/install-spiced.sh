@@ -37,7 +37,8 @@ SPICED_FILENAME=spiced
 : "${VARIANT:=""}"
 
 # CUDA version: "80", "86", "87", "89", "90"
-# Only used when VARIANT is "cuda"
+# Only used when VARIANT is "cuda". Open source releases no longer publish CUDA
+# builds, so this installs only from an earlier release that has one.
 : "${CUDA_VERSION:=""}"
 
 # Retry configuration
@@ -188,7 +189,17 @@ verifyFetch() {
         if [ -n "${GITHUB_TOKEN:-}" ]; then
             set -- "$@" -H "Authorization: Bearer $GITHUB_TOKEN"
         fi
-        "$@" "$vf_url" -o "$vf_out"
+        vf_status=$("$@" -w '%{http_code}' "$vf_url" -o "$vf_out") || return
+        # Some curl releases, such as 8.14.1, exit 0 after a failure that --retry does not
+        # retry, such as a 404 or a refused connection, so the status of the last response
+        # decides: 000 when there was none.
+        case "$vf_status" in
+            *2[0-9][0-9]) ;;
+            *)
+                rm -f "$vf_out"
+                return 22
+                ;;
+        esac
     else
         # -nv, not -q: on a failure wget then says why, such as a 401 for an invalid GITHUB_TOKEN.
         set -- wget -nv -T 15
@@ -495,6 +506,10 @@ downloadFile() {
 
     if ! downloadWithRetry "$DOWNLOAD_URL" "$ARTIFACT_TMP_FILE"; then
         echo "Failed to download $DOWNLOAD_URL after $MAX_RETRIES attempts"
+        if [ "$VARIANT" == "cuda" ]; then
+            echo "Open source releases no longer publish CUDA builds. Build one from source with" \
+                "'CUDA_COMPUTE_CAP=${CUDA_VERSION} make install-cuda', or use Spice Cloud or Spice.ai Enterprise."
+        fi
         exit 1
     fi
     

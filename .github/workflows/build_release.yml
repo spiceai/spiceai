@@ -1,9 +1,9 @@
 name: build_release
 
 # Builds the binaries. A release build is a dispatch with `release_version`
-# on the release branch: it builds every release binary, CUDA included, on
-# GitHub-hosted runners and keeps them, with the install scripts and a
-# SHA256SUMS manifest of them all, as artifacts of this run. Each of those files
+# on the release branch: it builds every release binary on GitHub-hosted
+# runners and keeps them, with the install scripts and a SHA256SUMS manifest of
+# them all, as artifacts of this run. Each of those files
 # gets a build provenance attestation. It creates no tag and publishes nothing.
 # publish_release publishes them after approval, and creates the release tag at
 # the commit this run built.
@@ -435,21 +435,6 @@ jobs:
           subject-name: spiced_odbc_linux_x86_64.tar.gz
           subject-digest: sha256:${{ needs.build-ci-store.outputs.spiced-odbc-sha256 }}
 
-  # The CUDA binaries of a release are built in this run, so one run holds every
-  # binary publish_release needs. Trunk pushes build CUDA in
-  # build_and_release_cuda's own runs.
-  build-cuda:
-    name: Build CUDA binaries
-    # setup-matrix validates the release dispatch (the version, the filters, and the release/*
-    # branch), so a dispatch it rejects starts no CUDA build either.
-    needs: setup-matrix
-    if: inputs.release_version
-    permissions:
-      contents: read
-    uses: ./.github/workflows/build_and_release_cuda.yml
-    with:
-      release_version: ${{ inputs.release_version }}
-
   # publish_release checks every artifact against this manifest before it
   # publishes, and publishes exactly the files it lists, plus the manifest. It
   # finds this run by the manifest's artifact name, which carries the version,
@@ -463,7 +448,7 @@ jobs:
   checksums:
     environment: secret-free
     name: Record and attest release checksums
-    needs: [build, build-cuda]
+    needs: build
     if: inputs.release_version
     runs-on: ubuntu-24.04
     permissions:
@@ -493,6 +478,8 @@ jobs:
         run: |
           set -euo pipefail
           # The ODBC build is for internal testing and has never been a release asset.
+          # CUDA builds are a Spice Cloud and Enterprise distribution, not an open
+          # source release asset.
           assets=(
             install.sh
             install-spiced.sh
@@ -505,11 +492,6 @@ jobs:
             spiced_linux_aarch64.tar.gz
             spiced_darwin_aarch64.tar.gz
             spiced_metal_darwin_aarch64.tar.gz
-            spiced_cuda_80_linux_x86_64.tar.gz
-            spiced_cuda_86_linux_x86_64.tar.gz
-            spiced_cuda_87_linux_x86_64.tar.gz
-            spiced_cuda_89_linux_x86_64.tar.gz
-            spiced_cuda_90_linux_x86_64.tar.gz
           )
           missing=()
           for asset in "${assets[@]}"; do

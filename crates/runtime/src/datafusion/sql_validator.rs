@@ -67,6 +67,8 @@ pub fn validate_sql_query_operations(
         }
         // Data Manipulation Language (DML): Insert / Update / Delete
         LogicalPlan::Dml(dml) => {
+            df.refuse_read_replica_write(&dml.table_name)
+                .map_err(|error| DataFusionError::Plan(error.to_string()))?;
             if let datafusion::logical_expr::WriteOp::Insert(op) = &dml.op {
                 if op != &datafusion_expr::dml::InsertOp::Append {
                     return plan_err!("Only Append (`INSERT INTO`) operations are permitted: '{op}' is not allowed");

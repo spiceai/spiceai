@@ -187,8 +187,7 @@ WHERE tc.trace_exists = true
     let generated_sql = rb
         .column_by_name("generated_sql")
         .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-        .map(|a| a.value(0).to_string())
-        .unwrap_or_default();
+        .map_or_default(|a| a.value(0).to_string());
 
     // Get all candidate SQL queries (those after first ai_completion)
     let attempted_sql = fetch_attempted_sql(spice_client, trace_id, Duration::from_secs(5)).await;

@@ -2085,8 +2085,7 @@ mod tests {
                 );
                 events
                     .last()
-                    .map(|completed| completed["response"]["output"].clone())
-                    .unwrap_or_default()
+                    .map_or_default(|completed| completed["response"]["output"].clone())
             } else {
                 serde_json::to_value(
                     model(&provider, &tool, None)
@@ -2169,8 +2168,7 @@ mod tests {
             )
             .await
             .last()
-            .map(|completed| completed["response"]["output"].clone())
-            .unwrap_or_default()
+            .map_or_default(|completed| completed["response"]["output"].clone())
         } else {
             serde_json::to_value(
                 model

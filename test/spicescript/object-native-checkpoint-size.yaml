@@ -1,5 +1,5 @@
 name: object-native-checkpoint-size
-duration: 37s
+duration: 31s
 description: >
   An object-native Cayenne table's log checkpoint stays proportional to the
   table's live files while compaction keeps minting snapshots. A table holds

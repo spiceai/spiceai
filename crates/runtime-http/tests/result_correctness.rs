@@ -89,8 +89,9 @@ fn make_fact(rows: usize, groups: usize) -> RecordBatch {
     .expect("fact")
 }
 
+const REGIONS: [&str; 4] = ["NA", "EU", "APAC", "LATAM"];
+
 fn make_dim(rows: usize) -> RecordBatch {
-    const REGIONS: [&str; 4] = ["NA", "EU", "APAC", "LATAM"];
     let ids: Vec<i64> = (0..rows as i64).collect();
     let regions: Vec<&str> = (0..rows).map(|i| REGIONS[i % REGIONS.len()]).collect();
     RecordBatch::try_new(

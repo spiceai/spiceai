@@ -33,6 +33,25 @@ RESET = (
     "read tcp 10.0.0.2:51234->10.0.0.9:443: read: connection reset by peer"
 )
 SLOW_DOWN = "mc: <ERROR> Unable to prepare URL for copying. Please reduce your request rate."
+# mc prints the store's S3 error message, not the HTTP status line, when an
+# upload fails: the InternalError (500) and ServiceUnavailable (503) messages,
+# as the CI object store worded them.
+INTERNAL_ERROR = (
+    "mc: <ERROR> Failed to copy `/home/runner/_work/spiceai/spiceai/integration_tests.tar.zst`. "
+    "We encountered an internal error, please try again."
+)
+SERVICE_UNAVAILABLE = (
+    "mc: <ERROR> Failed to copy `/home/runner/_work/spiceai/spiceai/integration_tests.tar.zst`. "
+    "The service is unavailable. Please retry."
+)
+# The same two errors and SlowDown as Amazon S3 words them.
+AWS_INTERNAL_ERROR = (
+    "mc: <ERROR> Failed to copy `./a.tar.zst`. We encountered an internal error. Please try again."
+)
+AWS_SERVICE_UNAVAILABLE = (
+    "mc: <ERROR> Failed to copy `./a.tar.zst`. Service is unable to handle request."
+)
+AWS_SLOW_DOWN = "mc: <ERROR> Failed to copy `./a.tar.zst`. Reduce your request rate."
 MISSING = "mc: <ERROR> Unable to prepare URL for copying. Object does not exist."
 DENIED = "mc: <ERROR> Unable to prepare URL for copying. Access Denied."
 EXPIRED = (
@@ -74,7 +93,16 @@ class McCpTest(unittest.TestCase):
         return proc, calls
 
     def test_retries_a_store_or_network_error_then_succeeds(self):
-        for message in (UNAVAILABLE, RESET, SLOW_DOWN):
+        for message in (
+            UNAVAILABLE,
+            RESET,
+            SLOW_DOWN,
+            INTERNAL_ERROR,
+            SERVICE_UNAVAILABLE,
+            AWS_INTERNAL_ERROR,
+            AWS_SERVICE_UNAVAILABLE,
+            AWS_SLOW_DOWN,
+        ):
             with self.subTest(message=message):
                 proc, calls = self.run_cp([(1, message), (0, COPIED)])
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

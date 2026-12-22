@@ -1280,6 +1280,13 @@ impl LocalConditionalPut {
         )
     }
 
+    /// The multipart uploads begun in this store and neither completed nor
+    /// aborted: the staging files its listings hide.
+    #[must_use]
+    pub fn unfinished_uploads(&self) -> crate::unfinished_uploads::LocalUnfinishedUploads {
+        crate::unfinished_uploads::LocalUnfinishedUploads::new(Arc::clone(&self.inner))
+    }
+
     fn with_layout(
         inner: LocalFileSystem,
         root: PathBuf,

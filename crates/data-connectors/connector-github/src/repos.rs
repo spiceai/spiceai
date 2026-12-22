@@ -223,14 +223,13 @@ fn flatten_topics(repo: &mut Map<String, Value>) {
     let topics = repo
         .get("topics")
         .and_then(Value::as_array)
-        .map(|topics| {
+        .map_or_default(|topics| {
             topics
                 .iter()
                 .filter_map(|entry| entry.get("topic")?.get("name")?.as_str())
                 .map(|name| Value::String(name.to_string()))
                 .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+        });
 
     let topics_count = repo.get("topics_count").and_then(Value::as_i64);
     let truncated =

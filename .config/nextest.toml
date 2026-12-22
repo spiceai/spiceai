@@ -1,3 +1,9 @@
+# Cargo writes build-script output to a new place in its build directory from
+# Rust 1.100. nextest reads it there from 0.9.131; an older nextest runs tests
+# without the variables build scripts set and cannot create an archive. CI
+# installs the recommended version (.github/actions/setup-nextest).
+nextest-version = { required = "0.9.131", recommended = "0.9.154" }
+
 [profile.default]
 retries = { backoff = "exponential", count = 3, delay = "2s", max-delay = "30s", jitter = true }
 fail-fast = false

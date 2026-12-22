@@ -251,7 +251,7 @@ impl GcpServiceAccountTokenProvider {
                             new_token.expires_in_secs
                         );
                         next_wait = new_token.next_wait();
-                        if tx.send(new_token.token.clone()).is_err() {
+                        if tx.send(new_token.token).is_err() {
                             break;
                         }
                     }

@@ -1,5 +1,5 @@
 name: object-native-fresh-location-race
-duration: 29s
+duration: 9s
 description: >
   Two instances started together on a state location no instance has written
   both find no metastore there and race to create it. The one whose create is

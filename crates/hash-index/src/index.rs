@@ -795,8 +795,7 @@ impl HashIndexBuilder {
             let dimensions: Vec<telemetry::KeyValue> = self
                 .name
                 .as_ref()
-                .map(|n| vec![telemetry::KeyValue::new("dataset", n.clone())])
-                .unwrap_or_default();
+                .map_or_default(|n| vec![telemetry::KeyValue::new("dataset", n.clone())]);
             telemetry::track_hash_index_build(&dimensions);
             telemetry::track_hash_index_build_duration(elapsed, &dimensions);
             // usize to u64 never truncates on 64-bit, and widens safely on 32-bit

@@ -32,7 +32,7 @@ use token_provider::{
 
 async fn databricks_token() -> Result<String, anyhow::Error> {
     let host = std::env::var("NEW_DATABRICKS_HOST")?;
-    let provider = WorkloadIdentityTokenProvider::try_new(
+    let provider = WorkloadIdentityTokenProvider::shared(
         "spark integration test",
         SubjectTokenSource::github_actions_from_env(std::env::var("DATABRICKS_OIDC_AUDIENCE")?)?,
         Exchange::databricks(

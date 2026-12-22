@@ -1,0 +1,26 @@
+name: postgres-timestamp-after-nanosecond-range
+duration: 3s
+description: A valid PostgreSQL timestamp beyond the nanosecond range must remain readable as a timestamp.
+  The text projection controls source availability and the stored value.
+sources:
+  src:
+    kind: postgres
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-timestamp-after-nanosecond-range
+  datasets:
+  - from: postgres:public.t
+    name: t
+    params: ${sources.src.params}
+defaults:
+  expect:
+    oracle: src
+steps:
+- source-exec:
+    src: |
+      CREATE TABLE t(id bigint,ts timestamp);
+      INSERT INTO t VALUES (1, TIMESTAMP '2263-01-01 00:00:00');
+- start: {}
+- query: SELECT id, CAST(ts AS TEXT) AS text_value FROM t
+- query: SELECT id, ts FROM t

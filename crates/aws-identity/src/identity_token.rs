@@ -105,7 +105,10 @@ impl IdentityTokenSource for AwsWebIdentityToken {
     }
 
     fn hash_key(&self) -> String {
-        format!("aws_web_identity_{}", self.audience)
+        format!(
+            "aws_web_identity {:?} {:?}",
+            self.credentials_from, self.audience
+        )
     }
 }
 

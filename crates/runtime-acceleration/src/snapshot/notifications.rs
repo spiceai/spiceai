@@ -212,8 +212,7 @@ impl NotificationConfig {
             .get(QUEUE_URL_PARAM)
             .expose()
             .ok()
-            .map(str::trim)
-            .unwrap_or_default();
+            .map_or_default(str::trim);
         ensure!(!queue_url.is_empty(), EmptyQueueUrlSnafu);
         ensure!(!queue_url.starts_with("arn:"), QueueUrlIsArnSnafu);
         let region = region_from_queue_url(queue_url)

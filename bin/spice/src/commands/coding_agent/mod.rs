@@ -78,8 +78,7 @@ pub fn long_about(agent: Agent) -> String {
     let model = agent.model_example();
     let build = agent
         .unsupported_build()
-        .map(|(_, explanation)| format!("\n{explanation}\n"))
-        .unwrap_or_default();
+        .map_or_default(|(_, explanation)| format!("\n{explanation}\n"));
     format!(
         "Run {name} with the Spice runtime as its model backend.
 

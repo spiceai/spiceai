@@ -1,5 +1,5 @@
 name: object-native-replicas-fts
-duration: 60s
+duration: 10s
 description: >
   Two instances run the same Spicepod against one state location and one
   Postgres source. The first to start writes a full-refresh dataset with

@@ -1,0 +1,469 @@
+name: object-native-replicated-copy
+duration: 145s
+tags: [long]
+description: >
+  A writer refreshes object-native Cayenne datasets from PostgreSQL. Two
+  replicas serve a second prefix with the same Spicepod, including when files
+  and metadata arrive at different times and PostgreSQL is offline.
+
+sources:
+  src: { kind: postgres, shared: true }
+  lake: { kind: rustfs, shared: true }
+
+variants:
+  writer:
+    env: &retention { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '45' }
+  replica-a: &replica
+    env: *retention
+    spicepod:
+      runtime: { state: { location: 's3://${sources.lake.shared_bucket}/copy' } }
+  replica-b: *replica
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-replicated-copy
+  runtime:
+    # A query must read the object store after the copier removes a live file.
+    params:
+      cayenne_vnext: enabled
+      cayenne_footer_cache_mb: '0'
+      cayenne_segment_cache_mb: '0'
+      cayenne_warm_tier_mb: '0'
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.shared_bucket}/writer
+      params:
+        s3_endpoint: ${sources.lake.direct_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.full_rows
+      name: full_rows
+      params: ${sources.src.params}
+      acceleration: &full
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        # Even this small fixture must produce files that can arrive late.
+        params: { cayenne_inline_max_rows: '0' }
+    - from: postgres:public.change_rows
+      name: change_rows
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+        params:
+          cayenne_cdc_mem_tier_min_flush_bytes: '0'
+          cayenne_inline_max_rows: '0'
+    - from: postgres:public.append_rows
+      name: append_rows
+      params: ${sources.src.params}
+      time_column: stamp
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: append
+        params: { cayenne_compaction_trigger_files: '100000' }
+    - from: postgres:public.empty_rows
+      name: empty_rows
+      params: ${sources.src.params}
+      acceleration: *full
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+  query-timeout: 5s
+
+steps:
+  # 1. Compare the writer's rows with PostgreSQL, including the mixed-case
+  # column, adjacent NULL, the append time column, and the empty table.
+  - source-exec:
+      src: |
+        CREATE TABLE full_rows (id bigint PRIMARY KEY, "Label" text);
+        CREATE TABLE change_rows (id bigint PRIMARY KEY, label text);
+        CREATE TABLE append_rows (id bigint PRIMARY KEY, label text, stamp timestamptz NOT NULL);
+        CREATE TABLE empty_rows (id bigint PRIMARY KEY);
+        CREATE FUNCTION observe_connections() RETURNS TABLE (opened bigint, active bigint)
+        LANGUAGE plpgsql AS $$
+        DECLARE initial_sessions bigint;
+        BEGIN
+          PERFORM pg_stat_clear_snapshot();
+          SELECT sessions INTO initial_sessions FROM pg_stat_database WHERE datname = current_database();
+          PERFORM pg_sleep(10);
+          PERFORM pg_stat_clear_snapshot();
+          RETURN QUERY
+            SELECT sessions - initial_sessions,
+              (SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid())
+            FROM pg_stat_database WHERE datname = current_database();
+        END;
+        $$;
+        INSERT INTO full_rows VALUES (1, NULL), (2, 'seed');
+        INSERT INTO change_rows VALUES (1, 'seed');
+        INSERT INTO append_rows VALUES (1, 'seed', TIMESTAMPTZ '2100-01-01 00:00:01Z');
+    only: writer
+  - start: { ready: false }
+    only: writer
+  - wait-ready: { timeout: 45s }
+    only: writer
+  - query: &all_rows |
+      SELECT 'full' AS dataset, id, "Label" AS label, NULL::BIGINT AS epoch FROM full_rows
+      UNION ALL SELECT 'changes', id, label, NULL::BIGINT FROM change_rows
+      UNION ALL SELECT 'append', id, label, CAST(EXTRACT(EPOCH FROM stamp) AS BIGINT) FROM append_rows
+      UNION ALL SELECT 'empty', count(*), NULL::TEXT, NULL::BIGINT FROM empty_rows
+      ORDER BY dataset, id
+    only: writer
+  - query: &counts SELECT (SELECT count(*) FROM full_rows) AS full_n, (SELECT count(*) FROM change_rows) AS changes_n, (SELECT count(*) FROM append_rows) AS append_n
+    only: writer
+  # Capture the oracle values as literal rows for the offline comparison.
+  - source-query: { src: *all_rows }
+    expect: &initial_rows { rows: [['append', '1', 'seed', '4102444801'], ['changes', '1', 'seed', null], ['empty', '0', null, null], ['full', '1', null, null], ['full', '2', 'seed', null]] }
+    only: writer
+
+  # 2. Both replicas start and serve every dataset with PostgreSQL stopped.
+  - source-exec: &replicate { lake: 'replicate writer copy' }
+    only: writer
+  - stop-source: src
+    only: writer
+  - start: { ready: false }
+    except: writer
+  - assert-log:
+      count:
+        ' INFO .*State location ''s3://shared/copy'' is a copy of ''s3://shared/writer'', so this instance is a read replica: it serves the accelerated datasets stored there as they arrive, and does not write to the location\.$': 1
+    eventually: 5s
+    except: writer
+  - http: &ready { path: /v1/ready, method: GET }
+    expect: { status: 200 }
+    eventually: 12s
+    except: writer
+  - query: *all_rows
+    expect: *initial_rows
+    except: writer
+
+  # 3. Give both readers time to serve another set of queries before comparing keys.
+  - query: *all_rows
+    expect: *initial_rows
+    consistently: 3s
+    except: writer
+  - source-query: &copy_only { lake: 'keys-only-in copy writer' }
+    expect: &no_keys { rows: [] }
+    only: writer
+  - start-source: src
+    only: writer
+
+  # 4. The writer commits all three datasets. Only the metadata arrives.
+  - source-exec:
+      src: |
+        INSERT INTO full_rows VALUES (3, 'metadata first');
+        INSERT INTO change_rows VALUES (2, 'metadata first');
+        INSERT INTO append_rows VALUES (2, 'metadata first', TIMESTAMPTZ '2100-01-01 00:00:02Z');
+    only: writer
+  - refresh: append_rows
+    only: writer
+  - query: &changes SELECT id, label FROM change_rows
+    eventually: 15s
+    only: writer
+  - refresh: full_rows
+    only: writer
+  - query: *all_rows
+    only: writer
+  - source-exec: &metadata_only { lake: 'replicate writer copy exclude=/data/' }
+    only: writer
+  - source-query: &writer_data_only { lake: 'keys-only-in writer copy contains=.vortex' }
+    expect: { count: '>=3' }
+    only: writer
+  - background:
+      id: metadata-first
+      query: *counts
+      expect: { full_n: '2', changes_n: '1', append_n: '1' }
+      every: 200ms
+    except: writer
+  - wait-metric:
+      { name: dataset_acceleration_replica_lag_ms, labels: &lag_labels { dataset: full_rows }, above: 0, timeout: 3s }
+    except: writer
+  - mark-metrics: pending
+    except: writer
+  # Replication is deliberately held for 10 seconds while both loops run.
+  - sleep: 10s
+    only: writer
+  - wait-metric:
+      { name: dataset_acceleration_replica_lag_ms, labels: *lag_labels, increases: true, since: pending, timeout: 3s }
+    except: writer
+  - wait-metric: &lag_lower
+      { name: dataset_acceleration_replica_lag_ms, labels: *lag_labels, above: 9999, timeout: 3s }
+    except: writer
+  - stop-background: metadata-first
+    except: writer
+
+  # 5. Both replicas serve the new rows. Lag records the 10-second hold
+  # plus at most 35 seconds for the staged pass, publication, and polling.
+  - source-exec: *replicate
+    only: writer
+  - query: *all_rows
+    eventually: 15s
+    except: writer
+  - wait-metric: *lag_lower
+    except: writer
+  - wait-metric: &lag_upper
+      { name: dataset_acceleration_replica_lag_ms, labels: *lag_labels, below: 45000, timeout: 3s }
+    except: writer
+  - mark-metrics: served-metadata-first
+    except: writer
+  - sleep: 1s
+    only: writer
+  - wait-metric:
+      { name: dataset_acceleration_replica_lag_ms, labels: *lag_labels, increased-by: 0, since: served-metadata-first, timeout: 1s }
+    except: writer
+  - sleep: 1s
+    only: writer
+  - wait-metric:
+      { name: dataset_acceleration_replica_lag_ms, labels: *lag_labels, increased-by: 0, since: served-metadata-first, timeout: 1s }
+    except: writer
+
+  # 6. Deliver data before any commit metadata. The preceding versions and
+  # lag remain visible until the metadata arrives.
+  - source-exec:
+      src: |
+        INSERT INTO full_rows VALUES (4, 'data first');
+        INSERT INTO change_rows VALUES (3, 'data first');
+        INSERT INTO append_rows VALUES (3, 'data first', TIMESTAMPTZ '2100-01-01 00:00:03Z');
+    only: writer
+  - refresh: append_rows
+    only: writer
+  - query: *changes
+    eventually: 15s
+    only: writer
+  - refresh: full_rows
+    only: writer
+  - query: *all_rows
+    only: writer
+  # Deliver the writer's state as it is now. A commit the writer makes while
+  # the metadata is held (it deletes replaced files 45 seconds after a refresh,
+  # in a commit of its own) would otherwise be the version the replicas switch
+  # to, and their lag counts from the commit of the version they switch to.
+  - source-exec: { lake: 'replicate writer held' }
+    only: writer
+  - source-exec: { lake: 'replicate held copy exclude=/head exclude=/wal/ exclude=/checkpoints/ exclude=/pages/' }
+    only: writer
+  # Check that every data file arrived. The writer can publish statistics blobs in the background.
+  - source-query: { lake: 'keys-only-in held copy contains=.vortex' }
+    expect: *no_keys
+    only: writer
+  - background:
+      id: data-first
+      query: *counts
+      expect: { full_n: '3', changes_n: '2', append_n: '2' }
+      every: 200ms
+    except: writer
+  - sleep: 10s
+    only: writer
+  - wait-metric:
+      { name: dataset_acceleration_replica_lag_ms, labels: *lag_labels, increased-by: 0, since: served-metadata-first, timeout: 1s }
+    except: writer
+  - stop-background: data-first
+    except: writer
+  - source-exec: { lake: 'replicate held copy' }
+    only: writer
+  - query: SELECT id, "Label" FROM full_rows ORDER BY id
+    eventually: 15s
+    except: writer
+  - wait-metric: *lag_lower
+    except: writer
+  - wait-metric: *lag_upper
+    except: writer
+  - mark-metrics: served-data-first
+    except: writer
+  - sleep: 1s
+    only: writer
+  - wait-metric:
+      { name: dataset_acceleration_replica_lag_ms, labels: *lag_labels, increased-by: 0, since: served-data-first, timeout: 1s }
+    except: writer
+  - sleep: 1s
+    only: writer
+  - wait-metric:
+      { name: dataset_acceleration_replica_lag_ms, labels: *lag_labels, increased-by: 0, since: served-data-first, timeout: 1s }
+    except: writer
+  # The other datasets' commits can reach the writer's location after the held copy was taken.
+  - source-exec: *replicate
+    only: writer
+  - query: *all_rows
+    eventually: 15s
+    except: writer
+
+  # 7. A cold instance waits for the newest full refresh before serving full_rows.
+  - source-query: { src: "SELECT id, COALESCE(\"Label\", '<null>') AS label FROM full_rows ORDER BY id" }
+    expect: { rows: [['1', '<null>'], ['2', 'seed'], ['3', 'metadata first'], ['4', 'data first']] }
+    only: writer
+  - stop: {}
+    only: replica-a
+  - wipe-instance-dir: {}
+    only: replica-a
+  - source-exec: { src: "INSERT INTO full_rows VALUES (5, 'cold start')" }
+    only: writer
+  - refresh: full_rows
+    only: writer
+  - query: *all_rows
+    only: writer
+  - source-exec: *metadata_only
+    only: writer
+  - source-query: *writer_data_only
+    expect: { count: '>=1' }
+    only: writer
+  - stop-source: src
+    only: writer
+  - start: { ready: false }
+    only: replica-a
+  - assert-status:
+      dataset: full_rows
+      status: Initializing
+      message-contains: "Dataset 'full_rows' (cayenne) has not arrived in"
+    eventually: 12s
+    only: replica-a
+  - http:
+      path: /v1/sql
+      headers: { content-type: text/plain }
+      body: SELECT id, "Label" FROM full_rows ORDER BY id
+    expect:
+      status: 400
+      body-matches: "table '(?:spice\\.public\\.)?full_rows' not found"
+      body-lacks: '(?i)missing files?|not found in object store|\.vortex'
+    consistently: 6s
+    only: replica-a
+  - source-exec: *replicate
+    only: writer
+  - http: *ready
+    expect: { status: 200 }
+    eventually: 12s
+    only: replica-a
+  - query: SELECT id, "Label" FROM full_rows ORDER BY id
+    expect: &cold_rows { rows: [['1', null], ['2', 'seed'], ['3', 'metadata first'], ['4', 'data first'], ['5', 'cold start']] }
+    eventually: 12s
+    except: writer
+  # A replica names no writer: the field holds an instance ID, and no
+  # instance in the copy writes the dataset.
+  - assert-status: { dataset: full_rows, lacks: [writer] }
+    except: writer
+  - start-source: src
+    only: writer
+  - source-query: { src: 'SELECT id, "Label" FROM full_rows ORDER BY id' }
+    expect: *cold_rows
+    only: writer
+  - query: *all_rows
+    except: writer
+
+  # 8. A refresh is refused on both replicas and the writer still has the same rows.
+  - http:
+      path: /v1/datasets/full_rows/acceleration/refresh
+      method: POST
+    expect:
+      json:
+        - pointer: /message
+          equals: "Failed to refresh dataset 'full_rows' (cayenne): this instance is a read replica of 's3://${sources.lake.shared_bucket}/writer' and does not refresh datasets. Refresh it on the deployment that writes that location."
+    except: writer
+  - query: *all_rows
+    only: writer
+
+  # 9. Append files are still part of the served version (no compaction).
+  # Selecting rows forces a scan that cannot use count statistics.
+  - source-exec: { lake: 'delete-first copy/cayenne/v1/datasets/append_rows- .vortex shared' }
+    only: writer
+  - http:
+      path: /v1/sql
+      headers: { content-type: text/plain, accept: text/plain }
+      body: SELECT id, label, stamp FROM append_rows
+    expect:
+      body-matches: >-
+        ^(?:Execution error: |External error: )*Failed to open Vortex file Object at location [^\r\n]+\.vortex not found:
+        Failed to query dataset 'append_rows' \(cayenne\): data file '[^'\r\n]+\.vortex' is missing from 's3://shared/copy/[^'\r\n]+',
+        so the query fails rather than return partial results\. To reload the dataset from its source, start it once with `acceleration\.mode: file_create`\.
+        See: https://spiceai\.org/docs/components/data-accelerators/cayenne$
+    except: writer
+  - source-exec: *replicate
+    only: writer
+  - query: *all_rows
+    eventually: 15s
+    except: writer
+
+  # 10. Replicate a replacement, wait for the writer to reclaim old files,
+  # then prove the copy drops the retired keys and still serves the new rows.
+  - source-exec: { src: "UPDATE full_rows SET \"Label\" = 'replaced' WHERE id = 5" }
+    only: writer
+  - refresh: full_rows
+    only: writer
+  - query: *all_rows
+    only: writer
+  - source-exec: *replicate
+    only: writer
+  - query: *all_rows
+    eventually: 15s
+    except: writer
+  - source-query: &copy_data_only { lake: 'keys-only-in copy writer contains=/data/' }
+    expect: { count: '>=1' }
+    eventually: 100s
+    only: writer
+  - source-exec: *replicate
+    only: writer
+  - source-query: *copy_data_only
+    expect: *no_keys
+    only: writer
+  - query: *all_rows
+    except: writer
+
+  # 11. With the writer stopped, the only PostgreSQL connection should be
+  # this observer. PostgreSQL counts sessions that open and close between
+  # observations as well as any that are still open.
+  - stop: {}
+    only: writer
+  - background:
+      id: source-audit
+      query: *counts
+      expect: { full_n: '5', changes_n: '3', append_n: '3' }
+      every: 200ms
+    except: writer
+  - source-query: { src: SELECT * FROM observe_connections() }
+    expect: { rows: [['0', '0']] }
+    only: writer
+  - stop-background: source-audit
+    except: writer
+  - source-query:
+      src: SELECT count(*) FROM pg_replication_slots WHERE database = current_database()
+    expect: { rows: [['1']] }
+    only: writer
+  - assert-log:
+      lacks:
+        - 'Cannot connect to the dataset .* \(postgres\)'
+        - 'Connection to source re-established'
+        - 'initial snapshot bootstrap complete'
+    except: writer
+
+  # 12. The original deployment can still refresh and serve the new rows.
+  # The lag gauge is absent there and neither replica left extra objects.
+  - start: { ready: false }
+    only: writer
+  - wait-ready: { timeout: 20s }
+    only: writer
+  - assert-status: { dataset: full_rows, fields: { writer: '${instances.writer.id}' } }
+    eventually: 15s
+    only: writer
+  - source-exec: { src: "INSERT INTO full_rows VALUES (6, 'writer still refreshing')" }
+    only: writer
+  - refresh: full_rows
+    only: writer
+  - query: *all_rows
+    only: writer
+  - wait-metric:
+      { name: dataset_acceleration_replica_lag_ms, absent: true, timeout: 2s }
+    only: writer
+  - source-query: *copy_only
+    expect: *no_keys
+    only: writer

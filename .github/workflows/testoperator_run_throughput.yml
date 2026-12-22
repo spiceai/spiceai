@@ -303,6 +303,11 @@ jobs:
           workload-identity-provider: ${{ secrets.BIGQUERY_WIF_PROVIDER }}
           service-account: ${{ secrets.BIGQUERY_SERVICE_ACCOUNT }}
 
+      # duckdb: and ducklake: datasets load the installed DuckDB through ADBC.
+      - name: Install libduckdb
+        if: ${{ contains(github.event.inputs.spicepod_path, 'duckdb') || contains(github.event.inputs.spicepod_path, 'ducklake') }}
+        uses: $/.github/actions/setup-libduckdb
+
       - name: Set up Python
         if: ${{ contains(github.event.inputs.spicepod_path, 'scylladb') }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

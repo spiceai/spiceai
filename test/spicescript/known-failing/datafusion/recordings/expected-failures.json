@@ -1,4 +1,30 @@
 {
+  "null-safe-correlated-aggregates": [
+    {
+      "run": "null-safe-correlated-aggregates",
+      "who": "cayenne",
+      "key": "query: SELECT o.id,(SELECT count(*) AS z FROM u i WHERE i.k IS NOT DISTINCT FROM o.k) AS z FROM t o",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight rejected the query: Query execution failed. Unsupported Query. Physical plan does not support logical expression ScalarSubquery(<subquery>): Unsupported Query. Physical plan does not support logical expression ScalarSubquery(<subquery>)",
+      "group": "datafusion"
+    },
+    {
+      "run": "null-safe-correlated-aggregates",
+      "who": "cayenne",
+      "key": "query: SELECT count(*) AS n FROM t o WHERE EXISTS (SELECT count(*) AS z FROM u i WHERE i.k IS NOT DISTINCT FROM o.k)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight rejected the query: Query execution failed. Unsupported Query. Physical plan does not support logical expression Exists(Exists { subquery: <subquery>, negated: false }): Unsupported Query. Physical plan does not support logical expression Exists(Exists { subquery: <s",
+      "group": "datafusion"
+    },
+    {
+      "run": "null-safe-correlated-aggregates",
+      "who": "cayenne",
+      "key": "query: SELECT count(*) AS n FROM t o WHERE NOT EXISTS (SELECT count(*) AS z FROM u i WHERE i.k IS NOT DISTINCT FROM o.k)",
+      "kind": "error",
+      "signature": "Spice rejected the query: Flight rejected the query: Query execution failed. Unsupported Query. Physical plan does not support logical expression Exists(Exists { subquery: <subquery>, negated: true }): Unsupported Query. Physical plan does not support logical expression Exists(Exists { subquery: <su",
+      "group": "datafusion"
+    }
+  ],
   "flight-prepared-coalesce": [
     {
       "run": "flight-prepared-coalesce",

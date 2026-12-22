@@ -42,6 +42,7 @@ use runtime_search::full_text_udtf::TextSearchTableFunc;
 use runtime_search::rerank::{RERANK_UDTF_NAME, RerankModelStores, RerankTableFunc};
 use runtime_search::rrf;
 use runtime_search::rrf::RRF_UDF_NAME;
+use runtime_search::text_match::TextMatchUdf;
 use runtime_search::udtf::{TEXT_SEARCH_UDTF_NAME, VECTOR_SEARCH_UDTF_NAME};
 use runtime_secrets::{ExposeSecret, get_params_with_secrets};
 #[cfg(not(feature = "models"))]
@@ -80,6 +81,9 @@ pub async fn register_udfs(runtime: &crate::Runtime) {
             crate::search::util::RuntimeTableProviderExplorer,
         )),
     );
+    // `text_match(column, 'query')` — a marker the `text_match_to_index_scan` optimizer rule
+    // replaces with a scan of the column's full-text index.
+    ctx.register_udf(ScalarUDF::from(TextMatchUdf::new()));
 
     // `executor_table('endpoint','table')` — fetch a peer executor's partition
     // of a table over Flight SQL (the distributed broadcast-join primitive).
@@ -768,6 +772,7 @@ mod deny_list_registration_tests {
         json_tree::JSON_TREE_UDTF_NAME,
     };
     use runtime_search::rerank::RERANK_UDTF_NAME;
+    use runtime_search::text_match::TEXT_MATCH_UDF_NAME;
     // `EMBED_UDF_NAME` / `AI_UDF_NAME` resolve from the parent module, which
     // defines or imports them depending on the `models` feature.
     #[cfg(feature = "models")]
@@ -803,6 +808,7 @@ mod deny_list_registration_tests {
             FLATTEN_JSON_UDTF_NAME,
             JSON_TREE_UDTF_NAME,
             RERANK_UDTF_NAME,
+            TEXT_MATCH_UDF_NAME,
             runtime_decide::AI_IF_NAME,
             runtime_decide::AI_PROBABILITY_NAME,
             runtime_decide::AI_CLASSIFY_NAME,

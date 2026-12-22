@@ -142,8 +142,7 @@ async fn load_with_access(
         params: Some(Params::from_string_map(params)),
         primary_key: Some(key.to_string()),
         on_conflict: behavior
-            .map(|behavior| HashMap::from([(key.to_string(), behavior)]))
-            .unwrap_or_default(),
+            .map_or_default(|behavior| HashMap::from([(key.to_string(), behavior)])),
         write_mode,
         partition_by: if case.partitioned {
             vec![PartitionedBy {
@@ -673,8 +672,7 @@ async fn a_localpod_parents_refresh_resolves_repeated_keys() {
                     params: Some(Params::from_string_map(params)),
                     primary_key: Some("id".to_string()),
                     on_conflict: behavior
-                        .map(|behavior| HashMap::from([("id".to_string(), behavior)]))
-                        .unwrap_or_default(),
+                        .map_or_default(|behavior| HashMap::from([("id".to_string(), behavior)])),
                     ..Acceleration::default()
                 });
                 let mut child = Dataset::new("localpod:t", "t_child");

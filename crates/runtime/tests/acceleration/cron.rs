@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use crate::{
     configure_test_datafusion, init_tracing,
-    utils::{runtime_ready_check, test_request_context},
+    utils::{runtime_ready_check, test_request_context, wait_until_true},
 };
 
 fn get_dataset(from: &str, name: &str, cron: &str) -> Dataset {
@@ -41,6 +41,28 @@ fn get_dataset(from: &str, name: &str, cron: &str) -> Dataset {
 }
 
 const NAMES_CSV: &str = include_str!("data/names.csv");
+
+/// Waits until the refresh scheduler holds `expected` schedules.
+///
+/// The runtime creates a dataset's or an accelerated view's refresh schedule in a
+/// background task once its initial load completes, so it can report ready before the
+/// schedule exists.
+async fn wait_for_refresh_schedules(rt: &Arc<Runtime>, expected: usize) {
+    let created = wait_until_true(std::time::Duration::from_secs(30), || async {
+        let schedulers_lock = rt.schedulers();
+        let schedulers = schedulers_lock.read().await;
+        if let Some(scheduler) = schedulers.get("refresh_scheduler") {
+            scheduler.schedules().await.len() == expected
+        } else {
+            false
+        }
+    })
+    .await;
+    assert!(
+        created,
+        "Expected {expected} refresh schedule(s) within 30 seconds of the runtime becoming ready"
+    );
+}
 
 #[expect(clippy::expect_used)]
 async fn snapshot_names_from_runtime(name: &str, rt: &Arc<Runtime>, dataset_name: Option<&str>) {
@@ -95,6 +117,7 @@ async fn test_cron_schedule_creates() -> Result<(), anyhow::Error> {
             }
 
             runtime_ready_check(&rt).await;
+            wait_for_refresh_schedules(&rt, 1).await;
 
             // validate that a scheduler exists in the runtime
             let schedulers_lock = Arc::clone(&rt).schedulers();
@@ -187,6 +210,7 @@ async fn test_multiple_cron_schedule_creates() -> Result<(), anyhow::Error> {
             }
 
             runtime_ready_check(&rt).await;
+            wait_for_refresh_schedules(&rt, DATASET_COUNT).await;
 
             // validate that a scheduler exists in the runtime
             let schedulers_lock = Arc::clone(&rt).schedulers();
@@ -285,6 +309,7 @@ async fn test_append_cron_schedule() -> Result<(), anyhow::Error> {
             }
 
             runtime_ready_check(&rt).await;
+            wait_for_refresh_schedules(&rt, 1).await;
 
             // validate that a scheduler exists in the runtime
             let schedulers_lock = Arc::clone(&rt).schedulers();
@@ -383,6 +408,7 @@ async fn test_cron_view() -> Result<(), anyhow::Error> {
             }
 
             runtime_ready_check(&rt).await;
+            wait_for_refresh_schedules(&rt, 1).await;
 
             // validate that a scheduler exists in the runtime
             let schedulers_lock = Arc::clone(&rt).schedulers();

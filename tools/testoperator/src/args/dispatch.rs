@@ -670,8 +670,7 @@ impl HtapDispatchArgs {
         let file_name = self
             .spicepod_path
             .file_name()
-            .map(|name| name.to_string_lossy())
-            .unwrap_or_default();
+            .map_or_default(|name| name.to_string_lossy());
         if file_name.starts_with("mysql") {
             Source::MySql
         } else {

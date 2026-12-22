@@ -103,8 +103,7 @@ region = us-east-1
 output = json
 ";
     let session_token_line = crate::utils::nonempty_env("AWS_DATABRICKS_DELTA_SESSION_TOKEN")
-        .map(|token| format!("aws_session_token = {token}\n"))
-        .unwrap_or_default();
+        .map_or_default(|token| format!("aws_session_token = {token}\n"));
     let credentials_content = format!(
         "[default]
 aws_access_key_id = {access_key_id}

@@ -191,8 +191,7 @@ fn parse_tsv(text: &str) -> TextResult {
     let mut lines = text.lines();
     let columns = lines
         .next()
-        .map(|h| h.split('\t').map(unescape).collect())
-        .unwrap_or_default();
+        .map_or_default(|h| h.split('\t').map(unescape).collect());
     let rows = lines
         .map(|line| {
             line.split('\t')

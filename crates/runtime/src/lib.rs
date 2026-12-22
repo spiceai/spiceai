@@ -128,6 +128,9 @@ pub mod model;
 pub mod opentelemetry;
 pub mod opentelemetry_logs;
 pub mod opentelemetry_store;
+pub mod opentelemetry_traces;
+pub mod otlp_datasets;
+mod otlp_staging;
 // Moved to `runtime-otel-push`; re-exported so `runtime::otel_push_exporter` still resolves.
 pub use runtime_otel_push as otel_push_exporter;
 // Host/container resource introspection lives in `runtime-resources`; it names
@@ -155,6 +158,8 @@ pub(crate) mod secrets {
 pub mod cluster;
 pub mod server_timing;
 pub mod spice_metrics;
+#[doc(hidden)]
+pub mod staged_ingest;
 // The status tracker lives in `runtime-status`. Aliased so `runtime::status::…`
 // (used by tests, `spiced` and grouped `crate::{status, …}` imports) still resolves.
 pub use runtime_status as status;
@@ -194,6 +199,11 @@ pub enum Error {
 
     #[snafu(display("Unable to start internal cluster server: {source}"))]
     UnableToStartClusterServer { source: flight::Error },
+
+    #[snafu(display(
+        "Failed to start the internal publisher server, so other instances cannot send this instance staged batches: {source}"
+    ))]
+    UnableToStartPublisherServer { source: flight::Error },
 
     #[snafu(display("Failed to start cluster scheduler: executor registry missing"))]
     MissingSchedulerExecutorRegistry,
@@ -250,7 +260,7 @@ pub enum Error {
 
     #[snafu(display(
         "Unknown data connector '{data_connector}'.{}{} For details, visit: https://spiceai.org/docs/components/data-connectors",
-        suggestion.as_ref().map(|s| format!(" Did you mean '{s}'?")).unwrap_or_default(),
+        suggestion.as_ref().map_or_default(|s| format!(" Did you mean '{s}'?")),
         if available.is_empty() { String::new() } else { format!(" Available: {}.", available.join(", ")) },
     ))]
     UnknownDataConnector {
@@ -261,7 +271,7 @@ pub enum Error {
 
     #[snafu(display(
         "Unknown catalog connector '{catalog_connector}'.{}{} For details, visit: https://spiceai.org/docs/components/catalogs",
-        suggestion.as_ref().map(|s| format!(" Did you mean '{s}'?")).unwrap_or_default(),
+        suggestion.as_ref().map_or_default(|s| format!(" Did you mean '{s}'?")),
         if available.is_empty() { String::new() } else { format!(" Available: {}.", available.join(", ")) },
     ))]
     UnknownCatalogConnector {
@@ -502,10 +512,7 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Dataset names should not include a catalog. Unexpected '{}' in '{}'. Remove '{}' from the dataset name and try again.",
-        catalog,
-        name,
-        catalog,
+        "Dataset names should not include a catalog. Unexpected '{catalog}' in '{name}'. Remove '{catalog}' from the dataset name and try again."
     ))]
     DatasetNameIncludesCatalog { catalog: Arc<str>, name: Arc<str> },
 
@@ -516,6 +523,18 @@ pub enum Error {
     PermanentDatasetFailure {
         dataset: TableReference,
         reason: String,
+    },
+
+    #[snafu(display("{}", status::dataset_waiting_for_arrival_message(&dataset.to_string(), configured_address)))]
+    ReplicaTableNotArrived {
+        dataset: TableReference,
+        configured_address: String,
+    },
+
+    #[snafu(display("Failed to load dataset '{dataset}' (cayenne): {source}"))]
+    StoredReplicaTable {
+        dataset: TableReference,
+        source: data_accelerator_api::StoredReplicaTableError,
     },
 
     #[snafu(display(
@@ -705,6 +724,7 @@ pub enum Error {
 
 const CLUSTER_EXECUTOR: &str = "cluster_executor";
 const CLUSTER_INTERNAL_SERVER: &str = "cluster_internal_server";
+const PUBLISHER_SERVER: &str = "publisher_server";
 const CLUSTER_SCHEDULER_REGISTRY: &str = "cluster_scheduler_registry";
 const CLUSTER_PARTITION_ASSIGNMENT_TASK: &str = "cluster_partition_assignment_task";
 const HTTP_SERVER: &str = "http_server";
@@ -857,6 +877,12 @@ pub struct Runtime {
 
     /// The startup check of `runtime.state.location`, when it is set.
     state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
+
+    /// Whether `runtime.params.cayenne_vnext` is `enabled`: shared
+    /// accelerations then keep their state in `runtime.state.location`, and
+    /// an instance that does not write such a dataset stages its writes for
+    /// the instance that does.
+    cayenne_vnext: bool,
 }
 
 impl Debug for Runtime {
@@ -1076,6 +1102,33 @@ impl Runtime {
         Arc::clone(&self.accelerator_engine_registry)
     }
 
+    /// Whether this instance serves `PublisherService` on its internal port,
+    /// so other instances can send it staged batches of the datasets it
+    /// writes. Only with `runtime.params.cayenne_vnext: enabled`, then see
+    /// [`staged_ingest::serves_publisher`]: only an instance that shares
+    /// state through `runtime.state.location` is sent batches. Staging and
+    /// committing its own batches does not depend on it.
+    pub(crate) fn serves_publisher(&self) -> bool {
+        self.cayenne_vnext
+            && staged_ingest::serves_publisher(
+                &self.df.cluster_config,
+                self.state_location_check.is_some(),
+            )
+    }
+
+    /// The internal address other instances send this one staged batches at,
+    /// when it serves `PublisherService` ([`Self::serves_publisher`]).
+    #[must_use]
+    pub fn publisher_endpoint(&self) -> Option<String> {
+        if !self.cayenne_vnext {
+            return None;
+        }
+        staged_ingest::internal_endpoint(
+            &self.df.cluster_config,
+            self.state_location_check.is_some(),
+        )
+    }
+
     /// The startup check of `runtime.state.location`, when it is set.
     pub(crate) fn state_location_check(
         &self,
@@ -1253,7 +1306,7 @@ impl Runtime {
         for (table_name, partitions) in &new_partitions {
             let table_ref = TableReference::parse_str(table_name)
                 .resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA);
-            let current_partitions = prospective.entry(table_ref.clone()).or_default();
+            let current_partitions = prospective.entry(table_ref).or_default();
             for partition_bytes in partitions {
                 let partition_expr = ::datafusion_expr::Expr::from_bytes_with_ctx(
                     partition_bytes,
@@ -1332,8 +1385,7 @@ impl Runtime {
         };
         let assigned: HashSet<Vec<u8>> = assignments
             .get(&table)
-            .map(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name))
-            .unwrap_or_default()
+            .map_or_default(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name))
             .into_iter()
             .collect();
         if loaded.into_iter().collect::<HashSet<_>>() == assigned {
@@ -1365,8 +1417,7 @@ impl Runtime {
         let loaded: HashSet<&Expr> = loaded.iter().collect();
         let assigned: HashSet<&Expr> = current
             .get(&table)
-            .map(|exprs| exprs.iter().collect())
-            .unwrap_or_default();
+            .map_or_default(|exprs| exprs.iter().collect());
         if loaded == assigned {
             return Ok(());
         }
@@ -1454,8 +1505,7 @@ impl Runtime {
         // key so the encoding is deterministic across re-serialization.
         let partition_expr_bytes: Vec<Vec<u8>> = assignments
             .get(&table)
-            .map(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name))
-            .unwrap_or_default();
+            .map_or_default(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name));
 
         if let (Some(broadcaster), Some(load)) = (broadcaster, load) {
             // Send the ack even when `partition_expr_bytes` is empty — a
@@ -1883,8 +1933,7 @@ impl Runtime {
                     Arc::new(move || {
                         metrics_reader_for_collector
                             .as_ref()
-                            .map(telemetry::metrics_reader::MetricsReader::collect_otlp)
-                            .unwrap_or_default()
+                            .map_or_default(telemetry::metrics_reader::MetricsReader::collect_otlp)
                     });
                 (
                     fut,
@@ -2019,6 +2068,28 @@ impl Runtime {
             .map(|_| ());
         }
 
+        // Serve the staged batches other instances send the datasets this
+        // instance publishes, on the internal port, when allowed.
+        let publisher_future: std::pin::Pin<Box<dyn Future<Output = Result<(), Error>> + Send>> =
+            if self.serves_publisher() {
+                let publisher_shutdown = CancellationToken::new();
+                let self_ref = Arc::clone(&self);
+                Box::pin(
+                    self.start_runtime_task(
+                        PUBLISHER_SERVER,
+                        Some(publisher_shutdown.clone()),
+                        async move {
+                            cluster::start_internal_publisher_server(self_ref, publisher_shutdown)
+                                .await
+                                .context(UnableToStartPublisherServerSnafu)
+                        },
+                    )
+                    .await,
+                )
+            } else {
+                Box::pin(std::future::ready(Ok(())))
+            };
+
         // Start Http server
         let http_api = self.http_api.clone().context(HttpApiNotConfiguredSnafu)?;
         let http_shutdown = CancellationToken::new();
@@ -2103,6 +2174,7 @@ impl Runtime {
                 pods_watcher_future,
                 cache_maintenance_future,
                 cluster_future,
+                publisher_future,
                 shutdown_signal_future,
                 self.state_location_refusal()
             ) {
@@ -2117,6 +2189,7 @@ impl Runtime {
             metrics_future,
             pods_watcher_future,
             cache_maintenance_future,
+            publisher_future,
             shutdown_signal_future,
             self.state_location_refusal()
         ) {

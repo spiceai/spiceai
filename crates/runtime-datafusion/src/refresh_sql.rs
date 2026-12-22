@@ -377,8 +377,7 @@ pub fn parse_refresh_sql(
                         let user_filters = select
                             .selection
                             .as_ref()
-                            .map(|expr| split_conjunction(expr.clone()))
-                            .unwrap_or_default();
+                            .map_or_default(|expr| split_conjunction(expr.clone()));
 
                         let refresh_sql =
                             RefreshSQL::new(expected_table, columns, user_filters, limit_value);
@@ -510,13 +509,12 @@ fn validate_and_extract_columns(
     let metadata = source_schema
         .metadata()
         .get(INFERRED_INDEXES_METADATA_KEY)
-        .map(|indexes| {
+        .map_or_default(|indexes| {
             std::collections::HashMap::from([(
                 INFERRED_INDEXES_METADATA_KEY.to_string(),
                 indexes.clone(),
             )])
-        })
-        .unwrap_or_default();
+        });
 
     Ok((
         RefreshSQLColumns::Named(column_idents),

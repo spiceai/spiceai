@@ -88,21 +88,19 @@ fn rerun_when_head_moves() {
 /// The cargo profile the binary is being built with.
 ///
 /// Cargo's `PROFILE` reports `release` for every profile inheriting it, so it cannot
-/// separate `release` from `release-lto`. `OUT_DIR` can: it is
-/// `<target>/<profile>/build/<pkg>-<hash>/out`.
+/// separate `release` from `release-lto`. `OUT_DIR` can: the profile is the directory
+/// holding its nearest `build` ancestor, in cargo's layout from 1.100,
+/// `<target>/<profile>/build/spiced/<hash>/out`, as in the one before it,
+/// `<target>/<profile>/build/spiced-<hash>/out`. A layout with no `build` ancestor
+/// reports `unknown` rather than a directory that is not the profile.
 fn build_profile() -> String {
-    std::env::var("OUT_DIR")
-        .ok()
+    std::env::var_os("OUT_DIR")
         .and_then(|dir| {
-            let path = std::path::Path::new(&dir);
-            Some(
-                path.parent()?
-                    .parent()?
-                    .parent()?
-                    .file_name()?
-                    .to_str()?
-                    .to_owned(),
-            )
+            let build = std::path::Path::new(&dir)
+                .ancestors()
+                .skip(1)
+                .find(|ancestor| ancestor.file_name() == Some(std::ffi::OsStr::new("build")))?;
+            Some(build.parent()?.file_name()?.to_str()?.to_owned())
         })
         .unwrap_or_else(|| "unknown".to_owned())
 }

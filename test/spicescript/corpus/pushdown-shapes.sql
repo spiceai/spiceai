@@ -70,3 +70,10 @@ SELECT id FROM t WHERE i BETWEEN -5 AND 5 AND s IS NOT NULL;
 -- sends federated: row_number() OVER (PARTITION BY
 -- sends adbc: row_number() OVER (PARTITION BY
 SELECT id, row_number() OVER (PARTITION BY s ORDER BY id) AS rn FROM t;
+-- round of a cast to a decimal rounds the cast value: PostgreSQL is sent the
+-- cast as written, so 1.45 rounds to one place (1.5) and then to 2, not to 1.
+-- sends federated: round(
+-- sends adbc: round(
+-- sends federated: DECIMAL(10,1)
+-- sends adbc: DECIMAL(10,1)
+SELECT id, round(CAST(f AS DECIMAL(10,1)), 0) AS r FROM t;

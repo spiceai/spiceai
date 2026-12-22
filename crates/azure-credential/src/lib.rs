@@ -377,11 +377,11 @@ pub async fn resolve_with(
     candidates: Vec<Candidate>,
 ) -> Result<Resolved, ResolveError> {
     if let Some((source, exchange, origin)) = workload_identity(target, env)? {
-        let provider = WorkloadIdentityTokenProvider::try_new(component, source, exchange)
+        let provider = WorkloadIdentityTokenProvider::shared(component, source, exchange)
             .await
             .context(AccessTokenSnafu)?;
         return Ok(Resolved {
-            identity: AzureIdentity::Workload(Arc::new(provider)),
+            identity: AzureIdentity::Workload(provider),
             first_token: None,
             description: format!(
                 "the Microsoft Entra workload identity in `AZURE_TENANT_ID` and `AZURE_CLIENT_ID`, with the identity token from {origin}"
@@ -532,8 +532,9 @@ impl TokenProvider for CredentialTokenProvider {
 /// the tenant (`audience`, such as `api://<app ID>`), whose `sub` is the identity's object ID.
 pub struct AzureIdentityToken {
     identity: AzureIdentity,
-    scope: String,
     description: String,
+    /// The [`IdentityTokenSource::hash_key`]: which identity, for which scope.
+    key: String,
 }
 
 impl AzureIdentityToken {
@@ -555,12 +556,12 @@ impl AzureIdentityToken {
                 .authority_host
                 .clone()
                 .unwrap_or_else(|| PUBLIC_AUTHORITY.to_string()),
-            scope: scope.clone(),
+            scope,
         };
         match resolve(component, &target, env).await {
             Ok(resolved) => Ok(Self {
+                key: identity_key(&resolved, env, &target.scope),
                 identity: resolved.identity,
-                scope,
                 description: resolved.description,
             }),
             Err(error) => {
@@ -591,7 +592,22 @@ impl IdentityTokenSource for AzureIdentityToken {
     }
 
     fn hash_key(&self) -> String {
-        format!("azure_identity_{}", self.scope)
+        self.key.clone()
+    }
+}
+
+/// What tells the identity `resolved` found apart from another, for tokens of `scope`: a
+/// workload identity's own provider key (its tenant, client, authority and identity token
+/// source), or which credential answered and the user-assigned managed identity it was asked for.
+fn identity_key(resolved: &Resolved, env: &AzureIdentityEnvironment, scope: &str) -> String {
+    match &resolved.identity {
+        AzureIdentity::Workload(provider) => {
+            format!("azure_workload_identity {} {scope:?}", provider.dyn_hash())
+        }
+        AzureIdentity::Credential { .. } => format!(
+            "azure_credential {:?} {:?} {scope:?}",
+            resolved.description, env.client_id
+        ),
     }
 }
 
@@ -653,6 +669,75 @@ mod tests {
                     reason,
                 )),
             }
+        }
+    }
+
+    /// Two Azure identities, for tokens of one audience, are told apart: components that use them
+    /// must not share one provider.
+    #[tokio::test]
+    async fn identity_tokens_of_different_identities_have_different_keys() {
+        let scope = "api://provider/.default";
+        let credential = |description: &str| Resolved {
+            identity: AzureIdentity::Credential {
+                credential: FakeCredential::new(Ok("entra-token"), Duration::ZERO),
+                scope: scope.to_string(),
+            },
+            first_token: None,
+            description: description.to_string(),
+        };
+        let workload = |client_id: &str| Resolved {
+            identity: AzureIdentity::Workload(Arc::new(Keyed(format!("workload {client_id}")))),
+            first_token: None,
+            description: "the Microsoft Entra workload identity".to_string(),
+        };
+        let env = |client_id: Option<&str>| AzureIdentityEnvironment {
+            client_id: client_id.map(str::to_string),
+            ..AzureIdentityEnvironment::default()
+        };
+        let keys = [
+            identity_key(
+                &credential("the workload's managed identity"),
+                &env(None),
+                scope,
+            ),
+            identity_key(
+                &credential("the workload's managed identity"),
+                &env(Some("mi-1")),
+                scope,
+            ),
+            identity_key(
+                &credential("the workload's managed identity"),
+                &env(Some("mi-2")),
+                scope,
+            ),
+            identity_key(
+                &credential("the Azure CLI's signed-in account"),
+                &env(None),
+                scope,
+            ),
+            identity_key(&workload("client-1"), &env(None), scope),
+            identity_key(&workload("client-2"), &env(None), scope),
+            identity_key(&workload("client-1"), &env(None), "api://other/.default"),
+        ];
+        let distinct: std::collections::HashSet<&String> = keys.iter().collect();
+        assert_eq!(distinct.len(), keys.len(), "{keys:#?}");
+        assert_eq!(
+            identity_key(&workload("client-1"), &env(None), scope),
+            keys[4]
+        );
+    }
+
+    /// A token provider whose [`TokenProvider::dyn_hash`] is its `0`.
+    #[derive(Debug)]
+    struct Keyed(String);
+
+    impl TokenProvider for Keyed {
+        fn get_token(&self) -> String {
+            String::new()
+        }
+
+        fn dyn_hash(&self) -> String {
+            self.0.clone()
         }
     }
 

@@ -1,5 +1,5 @@
 name: embeddings-filter-limit
-duration: 4s
+duration: 5s
 description: >
   A dataset with column embeddings sends the embedding model only the rows it
   keeps: a `refresh_sql` filter that Parquet applies only in part, a

@@ -950,6 +950,69 @@ async fn removing_every_index_cleans_up_its_persisted_runs() {
     assert!(reopened.lookup_index_counters().is_none());
 }
 
+#[tokio::test]
+async fn lookup_index_retries_queued_sync_after_a_failed_flush() {
+    const NAME: &str = "failed_index_flush";
+    let fixture = common::TestFixture::new(common::BackendType::Sqlite)
+        .await
+        .expect("fixture");
+    let table = open_table(
+        &fixture,
+        Arc::new(RuntimeEnv::default()),
+        TableSpec::new(NAME, schema(), &[&KEY])
+            .config(VortexConfig {
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                ..common::lookup_index::file_mode_config()
+            })
+            .persistence(IndexPersistence::Enabled),
+    )
+    .await;
+    let metastore = rusqlite::Connection::open(fixture.db_path()).expect("open SQLite metastore");
+    metastore
+        .execute_batch(
+            "CREATE TABLE refuse_next_registration (once INTEGER);
+         INSERT INTO refuse_next_registration VALUES (1);
+         CREATE TRIGGER refuse_one_run BEFORE INSERT ON cayenne_index_run
+         WHEN EXISTS (SELECT 1 FROM refuse_next_registration)
+         BEGIN
+             DELETE FROM refuse_next_registration;
+             SELECT RAISE(FAIL, 'injected one-time registration failure');
+         END;",
+        )
+        .expect("install a one-time registration failure");
+
+    let hold = table.persist_lookup_index_for_snapshot().await;
+    let mut flush = std::pin::pin!(table.persist_lookup_index_for_snapshot());
+    assert!(
+        futures::poll!(&mut flush).is_pending(),
+        "the first hold was acquired"
+    );
+    overwrite(&table, vec![rows(0, 100)]).await;
+    drop(hold);
+    drop(flush.await);
+    assert_eq!(
+        metastore
+            .query_row("SELECT count(*) FROM refuse_next_registration", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("read the injection marker"),
+        0,
+        "the flush hit the registration failure"
+    );
+    poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(25),
+        async || {
+            let count = registered_runs(&fixture, NAME).await.len();
+            (count == 1).then_some(()).ok_or(count)
+        },
+        |count| format!("expected one registered run without another write, found {count}"),
+    )
+    .await;
+    lookup(&table, NAME, 37).await;
+}
+
 /// Failed unregistering must retain the file while the metastore still owns it;
 /// the orphan sweep can remove unrelated files and a later open retries cleanup.
 async fn failed_unregistration_retains_run_file(corrupt: bool) {

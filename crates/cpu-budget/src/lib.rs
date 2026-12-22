@@ -946,6 +946,10 @@ impl CpuBudget {
                 "interactive_query_worker_threads",
                 self.interactive_query_worker_threads(),
             ),
+            (
+                "ingest_runtime_worker_threads",
+                self.ingest_runtime_worker_threads(),
+            ),
             ("target_partitions", self.default_target_partitions()),
             ("scan_split_concurrency", self.scan_split_concurrency()),
             ("vortex_parallelism", self.vortex_parallelism()),
@@ -1405,6 +1409,13 @@ impl CpuBudget {
     pub const fn interactive_query_worker_threads(&self) -> usize {
         let threads = self.dedicated_runtime_worker_threads();
         if threads < 2 { 2 } else { threads }
+    }
+
+    /// Staged OTLP lanes, Vortex encoders and commits share up to ten workers
+    /// across all datasets. No workers are reserved for commits.
+    #[must_use]
+    pub fn ingest_runtime_worker_threads(&self) -> usize {
+        self.dedicated_runtime_worker_threads().min(10)
     }
 
     /// PostgreSQL initial-snapshot connections: one per `pages_per_reader`
@@ -2772,7 +2783,7 @@ mod tests {
 
     /// The claim in `configured_above_ceiling_warning` is that lowering changes
     /// no pool size — not that every pool equals the core budget, which is false
-    /// and was what the message said. Four of the sixteen derived quantities
+    /// and was what the message said. Several derived quantities
     /// diverge from `cores` at `cores = 3`, and a reword checked only against
     /// `derived_sizing()` being *unchanged* cannot see that, because unchanged
     /// and equal are different properties. This pins the divergence itself, so
@@ -2797,6 +2808,7 @@ mod tests {
             vec![
                 ("dedicated_runtime_worker_threads", 2),
                 ("interactive_query_worker_threads", 2),
+                ("ingest_runtime_worker_threads", 2),
                 ("max_concurrent_queries", 12),
                 ("cayenne_encode_permits", 1),
             ],
@@ -3224,6 +3236,7 @@ mod tests {
                     b.main_runtime_worker_threads(),
                     b.dedicated_runtime_worker_threads(),
                     b.interactive_query_worker_threads(),
+                    b.ingest_runtime_worker_threads(),
                     b.target_partitions(),
                     b.cayenne_encode_permits(),
                     b.cayenne_write_concurrency_ceiling(),
@@ -3237,13 +3250,13 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                //  cores main dedicated interactive partitions encode wc pool embed duckdb
-                vec![1, 1, 1, 2, 1, 1, 1, 2, 1, 1],
-                vec![2, 2, 1, 2, 2, 1, 2, 2, 2, 2],
-                vec![4, 4, 3, 3, 4, 2, 4, 4, 4, 4],
-                vec![16, 16, 15, 15, 16, 12, 16, 16, 16, 16],
-                vec![64, 64, 63, 63, 64, 48, 64, 32, 64, 64],
-                vec![384, 384, 383, 383, 384, 288, 384, 32, 384, 384],
+                //  cores main dedicated interactive ingest partitions encode wc pool embed duckdb
+                vec![1, 1, 1, 2, 1, 1, 1, 1, 2, 1, 1],
+                vec![2, 2, 1, 2, 1, 2, 1, 2, 2, 2, 2],
+                vec![4, 4, 3, 3, 3, 4, 2, 4, 4, 4, 4],
+                vec![16, 16, 15, 15, 10, 16, 12, 16, 16, 16, 16],
+                vec![64, 64, 63, 63, 10, 64, 48, 64, 32, 64, 64],
+                vec![384, 384, 383, 383, 10, 384, 288, 384, 32, 384, 384],
             ]
         );
     }
@@ -3463,6 +3476,7 @@ mod tests {
             "main_runtime_worker_threads",
             "dedicated_runtime_worker_threads",
             "interactive_query_worker_threads",
+            "ingest_runtime_worker_threads",
             "target_partitions",
             "max_concurrent_queries",
             "cayenne_encode_permits",

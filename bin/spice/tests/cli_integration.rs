@@ -3745,18 +3745,16 @@ Server((host, int(port)), Handler).serve_forever()
 
         /// The runtimes the sessions have recorded as theirs to stop.
         fn records(&self) -> Vec<String> {
-            fs::read_dir(self.home.join(".spice/run"))
-                .map(|entries| {
-                    entries
-                        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-                        .filter(|name| {
-                            Path::new(name)
-                                .extension()
-                                .is_some_and(|extension| extension == "json")
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+            fs::read_dir(self.home.join(".spice/run")).map_or_default(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                    .filter(|name| {
+                        Path::new(name)
+                            .extension()
+                            .is_some_and(|extension| extension == "json")
+                    })
+                    .collect()
+            })
         }
     }
 

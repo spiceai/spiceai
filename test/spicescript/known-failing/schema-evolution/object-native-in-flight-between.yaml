@@ -1,0 +1,88 @@
+# Known failing (#17494): while a change-capture dataset's schema changes, a
+# query in flight on the instance that writes it can fail with HTTP 400 "Table
+# 't' changed schema while planning the query, so no result rows were
+# returned." Spice plans such a query again only when every expression in it is
+# on a short list, and `BETWEEN` is not; the same query with `>=` and `<=` is
+# planned again and succeeds. Once this is fixed, use `BETWEEN` in the
+# in-flight query of `object-native-schema-changes.yaml`, which found the
+# failure, and delete this script and its ledger entry.
+name: object-native-in-flight-between
+duration: 12s
+description: >
+  A query running while the schema of the object-native Cayenne dataset it
+  reads changes (a column added, a column widened) answers with the rows from
+  before or after each change and never fails, whatever its expressions: here
+  a `count(DISTINCT id) FILTER (WHERE id BETWEEN 1 AND 200)` query every 50 ms
+  on the instance that writes the dataset, across four schema changes.
+
+sources:
+  src: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-in-flight-between
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${instance.dir}/state/' }
+  datasets:
+    - from: postgres:public.t
+      name: t
+      params: ${sources.src.params}
+      on_schema_change: sync_all_columns
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+        params: { cayenne_cdc_mem_tier_min_flush_bytes: '0' }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id integer PRIMARY KEY, v integer, s text);
+        INSERT INTO t SELECT i, i, 's' || i FROM generate_series(1, 200) i;
+  - start: {}
+  - query: SELECT id, v, s FROM t
+    eventually: 60s
+
+  - background:
+      id: in-flight
+      query: SELECT count(DISTINCT id) FILTER (WHERE id BETWEEN 1 AND 200) = 200 AS all_rows, count(*) = count(DISTINCT id) AS unique_ids FROM t
+      expect: { all_rows: 'true', unique_ids: 'true' }
+      every: 50ms
+
+  - source-exec: { src: "ALTER TABLE t ADD COLUMN a1 text; UPDATE t SET a1 = 'x' || id WHERE id <= 10" }
+  - query: SELECT id, v, s, a1 FROM t
+    eventually: 60s
+  - source-exec: { src: "ALTER TABLE t ALTER COLUMN v TYPE bigint; UPDATE t SET v = v + 3000000000 WHERE id <= 5" }
+  - query: SELECT id, v, s, a1 FROM t
+    eventually: 60s
+  - source-exec: { src: "ALTER TABLE t ADD COLUMN a2 integer; UPDATE t SET a2 = id WHERE id <= 20" }
+  - query: SELECT id, v, s, a1, a2 FROM t
+    eventually: 60s
+  - source-exec: { src: "ALTER TABLE t ADD COLUMN a3 text; UPDATE t SET a3 = 'y' || id WHERE id <= 30" }
+  - query: SELECT id, v, s, a1, a2, a3 FROM t
+    eventually: 60s
+
+  # Every answer is right and the only error is the known one, so a wrong
+  # answer or any other error fails here rather than hiding behind it.
+  - stop-background:
+      id: in-flight
+      allow: ["Table 't' changed schema while planning the query, so no result rows were returned"]
+
+  # The known failure: a query failed because the schema changed while it was
+  # planned. The marker query runs after every in-flight query has returned,
+  # and the history records queries in the order they finish, so once the
+  # marker is there, so are they.
+  - query: SELECT 'in-flight-between-marker' AS marker
+    expect: { rows: [[in-flight-between-marker]] }
+  - query: SELECT count(*) AS n FROM runtime.task_history WHERE task = 'sql_query' AND input = 'SELECT ''in-flight-between-marker'' AS marker'
+    expect: { rows: [['1']] }
+    eventually: 30s
+  - query: SELECT count(*) > 0 AS planning_errors FROM runtime.task_history WHERE task = 'sql_query' AND error_message LIKE '%changed schema while planning the query%'
+    expect: { rows: [['false']] }

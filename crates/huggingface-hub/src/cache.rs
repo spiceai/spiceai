@@ -447,8 +447,7 @@ async fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
 fn temporary_sibling(path: &Path) -> PathBuf {
     let file_name = path
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     let unique = TEMPORARY_FILES.fetch_add(1, Ordering::Relaxed);
     path.with_file_name(format!(".{file_name}.{}.{unique}.tmp", std::process::id()))
 }

@@ -467,8 +467,8 @@ fn configure_comm(cfg: &DistributedConfig) {
     set("GGML_RPC_SET_ASYNC", "1".to_string());
     let mut hosts = Vec::new();
     for i in 1..cfg.world_size() {
-        for j in 0..i {
-            hosts.push(format!("{i}:{j}={}", host(&cfg.nodes[j])));
+        for (j, node) in cfg.nodes[..i].iter().enumerate() {
+            hosts.push(format!("{i}:{j}={}", host(node)));
         }
     }
     set("GGML_RPC_COMM_HOSTS", hosts.join(","));

@@ -572,8 +572,7 @@ fn unsupported_file_format_message(params: &Parameters) -> String {
             .get("file_format")
             .expose()
             .ok()
-            .map(|format| format!(" '{}'", format.to_ascii_lowercase()))
-            .unwrap_or_default(),
+            .map_or_default(|format| format!(" '{}'", format.to_ascii_lowercase())),
         None => String::new(),
     };
     format!(

@@ -478,8 +478,7 @@ async fn caching_accelerator_hides_namespace_column_from_user_schema() -> Result
                 .run()
                 .await
                 .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default();
+                .map_or_default(|e| e.to_string());
             assert!(
                 err.contains("__spice_cache_namespace")
                     && (err.contains("No field") || err.contains("Schema error")),

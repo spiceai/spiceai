@@ -77,6 +77,7 @@ experiment is not a checked-in test, so it is not re-run:
 | mem-tier-no-one-call.jsonl | mem-tier-no-one-call | split-commit control witnesses |
 | mem-tier-no-capture-reservation.jsonl | mem-tier-no-capture-reservation | late seal reservation control witnesses |
 | mem-tier-no-pruned-floor.jsonl | mem-tier-no-pruned-floor | bake tag without the pruned-delete floor control witnesses |
+| mem-tier-cancel-no-flush.jsonl | mem-tier-cancel-no-flush | reload after a cancelled seal or checkpoint without committing its buffered changes control witnesses |
 
 Generated serially from the repository root, starting with absent output files
 (`TRACE_JSON` appends). One model thread keeps the minimized witnesses the same
@@ -93,6 +94,7 @@ EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-current-3-exhaust.json
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-no-one-call.jsonl target/release/cayenne-metastore-model run mem-tier-no-one-call
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-no-capture-reservation.jsonl target/release/cayenne-metastore-model run mem-tier-no-capture-reservation
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-no-pruned-floor.jsonl target/release/cayenne-metastore-model run mem-tier-no-pruned-floor
+EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/mem-tier-cancel-no-flush.jsonl target/release/cayenne-metastore-model run mem-tier-cancel-no-flush
 ```
 
 `provider/table/tests/mem_tier_model_replay.rs` drives the real CDC apply, seal,
@@ -100,6 +102,12 @@ checkpoint, seq-prefix bake and full rewrite paths. Test-only rendezvous hooks
 park maintenance tasks at each modeled boundary. Every prefix checks live row
 multiplicity, source acknowledgement and recovery from a copied durable catalog
 and data directory with the unacknowledged source suffix redelivered.
+
+`Cancel` aborts the parked seal or checkpoint while the process runs on, waits
+for the reopen its unknown outcome asks for (which commits what the table
+buffered), requires that the engine asked for it, and opens a new table on the
+same catalog, as the runtime's reload does. `Crash` stops that reopen from
+running, as a crash stops every task.
 
 The control tests take the FAIL witness's schedule but require the candidate
 model's rows. Split-model `*StageRest` actions are omitted only for those control

@@ -1924,10 +1924,7 @@ mod tests {
             let (_dir, manifest_path) = write_manifest(TWO_DATASETS);
             let error = configure_dataset_set(&manifest_path, &[set])
                 .expect_err("a wrong-typed value should be refused");
-            let field = set
-                .split_once('=')
-                .map(|(path, _)| path)
-                .unwrap_or_default();
+            let field = set.split_once('=').map_or_default(|(path, _)| path);
             assert!(
                 error
                     .to_string()

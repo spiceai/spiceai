@@ -1,5 +1,5 @@
 name: reload-edit-while-file-missing
-duration: 5s
+duration: 2s
 description: >
   An edit to a watched spicepod that points an accelerated dataset at a file
   that does not exist yet leaves the dataset in Error, and once the file

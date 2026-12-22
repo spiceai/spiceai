@@ -118,7 +118,7 @@ impl Translator {
             return;
         }
         self.started = true;
-        let id = message_id(chunk.map(|chunk| chunk.id.as_str()).unwrap_or_default());
+        let id = message_id(chunk.map_or_default(|chunk| chunk.id.as_str()));
         let model = chunk
             .map(|chunk| chunk.model.clone())
             .filter(|model| !model.is_empty())
@@ -305,8 +305,7 @@ impl Translator {
         for call in delta.tool_calls.into_iter().flatten() {
             let (name, arguments) = call
                 .function
-                .map(|function| (function.name, function.arguments))
-                .unwrap_or_default();
+                .map_or_default(|function| (function.name, function.arguments));
             let arguments = arguments.unwrap_or_default();
             if let Some(OpenBlock::ToolUse { index, tool_call }) = self.open
                 && tool_call == call.index

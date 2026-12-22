@@ -1,5 +1,5 @@
 name: snapshots-disabled
-duration: 25s
+duration: 28s
 description: >
   Acceleration snapshots are disabled. A dataset with `snapshots: enabled`
   loads its rows from its source, creates no snapshot after a refresh, and Spice

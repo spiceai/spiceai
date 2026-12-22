@@ -71,8 +71,7 @@ async fn write_parquet(
     max_row_group_size: Option<usize>,
 ) -> TestResult<()> {
     let options = max_row_group_size
-        .map(|rows| format!(" OPTIONS ('format.max_row_group_size' '{rows}')"))
-        .unwrap_or_default();
+        .map_or_default(|rows| format!(" OPTIONS ('format.max_row_group_size' '{rows}')"));
     ctx.sql(&format!(
         "COPY ({select}) TO '{}' STORED AS PARQUET{options}",
         path.display()

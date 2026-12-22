@@ -1001,15 +1001,14 @@ fn dictionary_answer_columns(plan: &LogicalPlan) -> Vec<JsonKeyColumn> {
             .source
             .downcast_ref::<DefaultTableSource>()
             .and_then(|source| source.table_provider.downcast_ref::<JsonKeyScanTable>())
-            .map(|table| {
+            .map_or_default(|table| {
                 table
                     .keys
                     .iter()
                     .filter(|key| key.is_dictionary())
                     .cloned()
                     .collect()
-            })
-            .unwrap_or_default(),
+            }),
         _ => Vec::new(),
     }
 }

@@ -218,8 +218,7 @@ fn dataset(
     let mut all: HashMap<String, String> = dataset
         .params
         .as_ref()
-        .map(DatasetParams::as_string_map)
-        .unwrap_or_default();
+        .map_or_default(DatasetParams::as_string_map);
     for (key, value) in params {
         all.insert((*key).to_string(), (*value).to_string());
     }

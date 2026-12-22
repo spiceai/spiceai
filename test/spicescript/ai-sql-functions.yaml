@@ -1,5 +1,5 @@
 name: ai-sql-functions
-duration: 7s
+duration: 5s
 description: >
   The ai() SQL function works in GROUP BY, ORDER BY and window functions, and
   two aggregates over calls to different models each get their own model's

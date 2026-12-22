@@ -33,6 +33,7 @@ use crate::common;
 use arrow::array::{Int64Array, RecordBatch, TimestampMicrosecondArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use cayenne::metadata::CreateTableOptions;
+use cayenne::provider::InlineDeletionVectors;
 use cayenne::{CayenneTableProvider, MetadataCatalog, TimeRetentionFilterBuilder};
 use common::TestFixture;
 use datafusion::datasource::TableProvider;
@@ -660,6 +661,27 @@ async fn create_pk_retention_table(
     with_upsert: bool,
     runtime_env: Arc<RuntimeEnv>,
 ) -> Result<Arc<CayenneTableProvider>, Box<dyn std::error::Error>> {
+    create_pk_retention_table_with(
+        fixture,
+        table_name,
+        retention_seconds,
+        with_upsert,
+        runtime_env,
+        InlineDeletionVectors::default(),
+    )
+    .await
+}
+
+/// [`create_pk_retention_table`] whose deletion vectors are written as
+/// `deletion_vectors` says.
+async fn create_pk_retention_table_with(
+    fixture: &TestFixture,
+    table_name: &str,
+    retention_seconds: u64,
+    with_upsert: bool,
+    runtime_env: Arc<RuntimeEnv>,
+    deletion_vectors: InlineDeletionVectors,
+) -> Result<Arc<CayenneTableProvider>, Box<dyn std::error::Error>> {
     let schema = retention_schema();
 
     let on_conflict = if with_upsert {
@@ -699,7 +721,9 @@ async fn create_pk_retention_table(
         fixture
             .data_store
             .create_with(catalog_arc, runtime_env, table_options, |builder| {
-                builder.with_time_retention_filter_builder(retention_builder)
+                builder
+                    .with_time_retention_filter_builder(retention_builder)
+                    .with_inline_deletion_vectors(deletion_vectors)
             })
             .await?,
     ))
@@ -1235,17 +1259,20 @@ async fn test_loader_self_heals_orphaned_missing_dv_impl(fixture: TestFixture) -
 
 /// Test: on reopen, a missing key DV whose delete sequence is still ABOVE the
 /// surviving floor (it could still shadow live data) is genuine data loss — the
-/// loader errors rather than silently dropping it.
+/// loader errors rather than silently dropping it. The vector is written as an
+/// object so that the test can lose it; a vector carried inline in the
+/// metastore record has no object to lose.
 async fn test_loader_errors_on_missing_needed_dv_impl(fixture: TestFixture) -> TestResult {
     let retention_seconds = 60;
     let table_name = "loader_needed_missing";
     let ctx = SessionContext::new();
-    let table = create_pk_retention_table(
+    let table = create_pk_retention_table_with(
         &fixture,
         table_name,
         retention_seconds,
         true,
         ctx.runtime_env(),
+        InlineDeletionVectors::Never,
     )
     .await?;
     let table_id = table.metadata().table_id.clone();

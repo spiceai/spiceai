@@ -216,7 +216,6 @@ pub struct Args {
 /// The process exit code for a run's outcome: 0 when every check passed (or
 /// the run only recorded failures), 1 when a check failed, and 2, after
 /// printing the error, when the run could not finish.
-#[must_use]
 pub fn exit_code(outcome: &Result<bool>) -> ExitCode {
     match outcome {
         Ok(true) => ExitCode::SUCCESS,

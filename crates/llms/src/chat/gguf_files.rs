@@ -468,7 +468,7 @@ fn quantizations_of(listing: &[ListedFile], sidecars: bool) -> Vec<Quantization>
             .map(|f| size.get(f).copied().unwrap_or(0))
             .sum();
         claims.push(
-            [leaf, dir.clone(), own, stem.clone(), files[0].to_string()]
+            [leaf, dir, own, stem.clone(), files[0].to_string()]
                 .into_iter()
                 .filter(|claim| !claim.is_empty())
                 .map(|claim| claim.to_ascii_lowercase())

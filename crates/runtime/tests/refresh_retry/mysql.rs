@@ -124,7 +124,7 @@ async fn create_refresh_task(
             None,
             accelerated_table.get_accelerator(),
             Handle::current(),
-            Arc::new(tokio::sync::Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_cpu_runtime(rt.datafusion().refresh_runtime().cloned())
         .build(),

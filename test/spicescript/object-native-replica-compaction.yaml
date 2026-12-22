@@ -1,5 +1,5 @@
 name: object-native-replica-compaction
-duration: 121s
+duration: 86s
 description: >
   Two instances share one local-directory state location and one Postgres
   source. While A writes orders and compacts it, B serves it as a replica and
