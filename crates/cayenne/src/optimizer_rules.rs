@@ -329,9 +329,17 @@ impl PhysicalOptimizerRule for CayenneTopKFileOrder {
                     }
                     _ => None,
                 };
+                // The merge may also sort by a column that is constant in each
+                // partition, which one heap over all of them does not order by.
                 return match input {
-                    Some(input) => with_child(node, input).map(Transformed::yes),
-                    None => Ok(Transformed::no(node)),
+                    Some(input)
+                        if input
+                            .equivalence_properties()
+                            .ordering_satisfy(merge.expr().clone())? =>
+                    {
+                        with_child(node, input).map(Transformed::yes)
+                    }
+                    _ => Ok(Transformed::no(node)),
                 };
             }
             let Some(sort) = node.downcast_ref::<SortExec>() else {

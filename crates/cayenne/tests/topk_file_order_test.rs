@@ -47,6 +47,9 @@ use crate::common;
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// A `WHERE` clause and the ids it keeps.
+type Filter = (&'static str, fn(i64) -> bool);
+
 const TABLE: &str = "topk";
 const PARTITIONS: usize = 4;
 
@@ -268,6 +271,42 @@ async fn only_a_small_top_k_under_a_merge_keeps_one_heap(
         assert_eq!(heaps(&alone), [true], "LIMIT {limit}, without a merge");
         assert_eq!(alone.output_partitioning().partition_count(), partitions);
     }
+    Ok(())
+}
+
+test_on_data_store!(a_merge_that_also_sorts_by_the_branch_keeps_a_heap_in_each_partition);
+/// Each branch of a union holds one value of `tag`, so the top-K in each partition
+/// sorts by `ts` alone and leaves `tag` to the merge. One heap would mix the branches
+/// before the merge could tell them apart.
+async fn a_merge_that_also_sorts_by_the_branch_keeps_a_heap_in_each_partition(
+    fixture: common::TestFixture,
+) -> TestResult<()> {
+    let ctx = session(true);
+    let table = create_table(&fixture, &ctx, vec![], 0).await?;
+    for file in 0..12_i64 {
+        let rows = (0..5).map(|row| (Some(file * 100 + row), None, file * 5 + row));
+        common::insert_batch(&table, batch(rows)).await?;
+    }
+    let sql = format!(
+        "SELECT x, ROW_NUMBER() OVER (ORDER BY tag, ts DESC \
+             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS place \
+         FROM (SELECT tag, ts, id + 1 AS x FROM ( \
+             SELECT 'a' AS tag, ts, id FROM {TABLE} WHERE id < 30 \
+             UNION ALL SELECT 'b' AS tag, ts, id FROM {TABLE} WHERE id >= 30)) \
+         LIMIT 50"
+    );
+    let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+    let shown = displayable(plan.as_ref()).indent(true).to_string();
+    let rows = collect(plan, ctx.task_ctx()).await?;
+    let ids: Vec<i64> = rows
+        .iter()
+        .flat_map(|rows| {
+            let ids = rows.column(0).as_any().downcast_ref::<Int64Array>();
+            ids.expect("x").values().to_vec()
+        })
+        .collect();
+    let expected: Vec<i64> = (1..=30).rev().chain((41..=60).rev()).collect();
+    assert_eq!(ids, expected, "{shown}");
     Ok(())
 }
 
@@ -512,7 +551,7 @@ async fn a_top_k_returns_the_rows_a_full_sort_would(
 
     let ids = live.column(2).as_any().downcast_ref::<Int64Array>();
     let ids = ids.expect("id");
-    let filters: [(&str, fn(i64) -> bool); 4] = [
+    let filters: [Filter; 4] = [
         ("true", |_| true),
         ("id % 12 = 1", |id| id % 12 == 1),
         ("id IN (7, 251, 402, 581, 583)", |id| {
