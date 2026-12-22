@@ -14,23 +14,18 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-};
+use std::sync::Arc;
 
 use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 use datafusion::{
     catalog::TableProvider,
     error::DataFusionError,
-    execution::{RecordBatchStream, SessionState},
+    execution::SessionState,
     logical_expr::dml::InsertOp,
-    physical_plan::collect,
+    physical_plan::{SendableRecordBatchStream, collect, stream::RecordBatchStreamAdapter},
 };
-use futures::{Stream, StreamExt};
-use tokio::sync::{Barrier, BarrierWaitResult, broadcast, watch};
+use futures::{StreamExt, TryStreamExt};
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::BroadcastStream;
 use util::RetryError;
@@ -78,16 +73,16 @@ impl MultiSink {
         &self.synchronized_tables
     }
 
-    async fn spawn_base_task(
+    async fn write_table(
         provider: Arc<dyn TableProvider>,
         ctx_state: SessionState,
-        stream: RecordBatchBroadcastStream,
+        stream: SendableRecordBatchStream,
         overwrite: InsertOp,
     ) -> Result<(), RetryError<crate::accelerated::Error>> {
         let insertion_plan = provider
             .insert_into(
                 &ctx_state,
-                Arc::new(StreamingDataUpdateExecutionPlan::new(Box::pin(stream))),
+                Arc::new(StreamingDataUpdateExecutionPlan::new(stream)),
                 overwrite,
             )
             .await
@@ -103,42 +98,9 @@ impl MultiSink {
         Ok(())
     }
 
-    async fn spawn_parent_task(
-        provider: Arc<dyn TableProvider>,
-        ctx_state: SessionState,
-        rx: broadcast::Receiver<RecordBatch>,
-        schema: SchemaRef,
-        parent_complete_tx: watch::Sender<bool>,
-        overwrite: InsertOp,
-    ) -> Result<(), RetryError<crate::accelerated::Error>> {
-        let stream = RecordBatchBroadcastStream::new(rx, schema, StreamType::parent());
-
-        let result = Self::spawn_base_task(provider, ctx_state, stream, overwrite).await;
-        let _ = parent_complete_tx.send(true);
-        result
-    }
-
-    async fn spawn_child_task(
-        provider: Arc<dyn TableProvider>,
-        ctx_state: SessionState,
-        rx: broadcast::Receiver<RecordBatch>,
-        schema: SchemaRef,
-        barrier: Arc<Barrier>,
-        parent_complete_rx: watch::Receiver<bool>,
-        overwrite: InsertOp,
-    ) -> Result<(), RetryError<crate::accelerated::Error>> {
-        let stream = RecordBatchBroadcastStream::new(
-            rx,
-            schema,
-            StreamType::child(barrier, parent_complete_rx),
-        );
-
-        Self::spawn_base_task(provider, ctx_state, stream, overwrite).await
-    }
-
     pub async fn insert_into(
         &self,
-        record_batch_stream: Pin<Box<dyn RecordBatchStream + Send>>,
+        mut stream: SendableRecordBatchStream,
         overwrite: InsertOp,
         write: &super::RefreshWrite,
     ) -> Result<(), RetryError<crate::accelerated::Error>> {
@@ -155,14 +117,13 @@ impl MultiSink {
                 },
             ));
         }
-        let schema = record_batch_stream.schema();
+        let schema = stream.schema();
         let (tx, _) = broadcast::channel::<RecordBatch>(32);
         let mut join_set = JoinSet::new();
 
         let ctx = util::session_state::session_context();
 
-        let (parent_complete_tx, parent_complete_rx) = watch::channel(false);
-        let child_barrier = Arc::new(Barrier::new(self.synchronized_tables.len()));
+        let (barrier, _) = watch::channel(WriteBarrier::Reading);
 
         // Run on_write_start for all sink_indexes before any write begins. A fatal start
         // failure returns here, before any task is spawned, so no data is written.
@@ -178,60 +139,72 @@ impl MultiSink {
         .await
         .map_err(retry_from_df_error)?;
 
-        // Spawn primary task
-        let primary_provider = Arc::clone(&self.original_table_provider);
-        join_set.spawn(Self::spawn_parent_task(
-            primary_provider,
-            write.state(&ctx.state()),
-            tx.subscribe(),
-            Arc::clone(&schema),
-            parent_complete_tx,
-            overwrite,
-        ));
+        let input =
+            |writer| broadcast_stream(tx.subscribe(), Arc::clone(&schema), barrier.clone(), writer);
+        let parent = join_set
+            .spawn(Self::write_table(
+                Arc::clone(&self.original_table_provider),
+                write.state(&ctx.state()),
+                input(Writer::Parent),
+                overwrite,
+            ))
+            .id();
 
-        // Spawn child tasks
         let child_state = write.shared_state(&ctx.state());
         for provider in self
             .synchronized_tables
             .iter()
             .map(SynchronizedTable::child_accelerator)
         {
-            join_set.spawn(Self::spawn_child_task(
+            join_set.spawn(Self::write_table(
                 provider,
                 child_state.clone(),
-                tx.subscribe(),
-                Arc::clone(&schema),
-                Arc::clone(&child_barrier),
-                parent_complete_rx.clone(),
+                input(Writer::Child),
                 overwrite,
             ));
         }
 
-        // Process input stream
-        let mut stream = record_batch_stream;
-        while let Some(batch_result) = stream.next().await {
-            let batch = batch_result.map_err(retry_from_df_error)?;
-            if tx.send(batch).is_err() {
+        loop {
+            let Some(batch) = stream.next().await else {
+                // A sender dropped on cancellation or a source error must not commit a prefix.
+                barrier.send_replace(WriteBarrier::Waiting(self.synchronized_tables.len() + 1));
+                break;
+            };
+            if tx.send(batch.map_err(retry_from_df_error)?).is_err() {
                 break;
             }
         }
+        drop(stream);
         drop(tx);
 
-        // Handle task results
-        let mut errors = Vec::new();
-        while let Some(result) = join_set.join_next().await {
-            match result {
-                Ok(Ok(())) => (),
-                Ok(Err(e)) => errors.push(e),
-                Err(e) => errors.push(RetryError::Permanent(
-                    crate::accelerated::Error::FailedToWriteData {
-                        source: DataFusionError::External(Box::new(e)),
-                    },
+        let mut first_error = None;
+        while let Some(result) = join_set.join_next_with_id().await {
+            let error = match result {
+                Ok((id, Ok(()))) if id == parent => {
+                    barrier.send_modify(WriteBarrier::arrive);
+                    continue;
+                }
+                Ok((_, Ok(()))) if matches!(*barrier.borrow(), WriteBarrier::Waiting(0)) => {
+                    continue;
+                }
+                Ok((_, Ok(()))) => retry_from_df_error(DataFusionError::Execution(
+                    "synchronized write ended before consuming its input".into(),
                 )),
-            }
+                Ok((_, Err(e))) => e,
+                Err(e) => RetryError::Permanent(crate::accelerated::Error::FailedToWriteData {
+                    source: DataFusionError::External(Box::new(e)),
+                }),
+            };
+            first_error.get_or_insert(error);
+            // Children already released are committing. Leave them and the parent alone.
+            barrier.send_modify(|state| {
+                if !matches!(state, WriteBarrier::Waiting(0)) {
+                    *state = WriteBarrier::Failed;
+                }
+            });
         }
 
-        if let Some(first_error) = errors.into_iter().next() {
+        if let Some(first_error) = first_error {
             // Run on_write_failed for all sink_indexes.
             rollback_indexes("MultiSink", self.sink_indexes.iter()).await;
             return Err(first_error);
@@ -271,130 +244,58 @@ impl MultiSink {
     }
 }
 
-// Stream implementation that wraps a broadcast::Receiver
-struct RecordBatchBroadcastStream {
-    inner: BroadcastStream<RecordBatch>,
-    schema: SchemaRef,
-    stream_type: StreamType,
-    reached_end: bool,
-}
-
-enum StreamType {
+enum Writer {
     Parent,
-    Child {
-        barrier: Arc<Barrier>,
-        parent_complete_rx: watch::Receiver<bool>,
-        barrier_wait: Option<Pin<Box<dyn Future<Output = BarrierWaitResult> + Send>>>,
-        parent_complete_rx_changed: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    },
+    Child,
 }
 
-impl StreamType {
-    fn parent() -> Self {
-        Self::Parent
-    }
+enum WriteBarrier {
+    Reading,
+    // Each child arrives at the end of its input, the parent only after committing.
+    Waiting(usize),
+    Failed,
+}
 
-    fn child(barrier: Arc<Barrier>, parent_complete_rx: watch::Receiver<bool>) -> Self {
-        Self::Child {
-            barrier,
-            parent_complete_rx,
-            barrier_wait: None,
-            parent_complete_rx_changed: None,
+impl WriteBarrier {
+    fn arrive(&mut self) {
+        if let Self::Waiting(remaining) = self {
+            *remaining -= 1;
         }
     }
 }
 
-impl RecordBatchBroadcastStream {
-    fn new(
-        rx: broadcast::Receiver<RecordBatch>,
-        schema: SchemaRef,
-        stream_type: StreamType,
-    ) -> Self {
-        Self {
-            inner: BroadcastStream::new(rx),
-            schema,
-            stream_type,
-            reached_end: false,
-        }
-    }
-}
-
-impl Stream for RecordBatchBroadcastStream {
-    type Item = Result<RecordBatch, DataFusionError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.inner.poll_next_unpin(cx) {
-            Poll::Ready(Some(result)) => Poll::Ready(Some(
-                result.map_err(|e| DataFusionError::External(Box::new(e))),
-            )),
-            Poll::Ready(None) => {
-                if self.reached_end {
-                    match &mut self.stream_type {
-                        StreamType::Parent => Poll::Ready(None),
-                        StreamType::Child {
-                            barrier,
-                            parent_complete_rx,
-                            barrier_wait,
-                            parent_complete_rx_changed,
-                        } => {
-                            // Check if parent is complete
-                            if !*parent_complete_rx.borrow() {
-                                if parent_complete_rx_changed.is_none() {
-                                    let mut rx = parent_complete_rx.clone();
-                                    *parent_complete_rx_changed = Some(Box::pin(async move {
-                                        let _ = rx.changed().await;
-                                    }));
-                                }
-
-                                // Safe to use as_mut() here since we just checked it's Some
-                                if let Some(changed) = parent_complete_rx_changed.as_mut() {
-                                    match changed.as_mut().poll(cx) {
-                                        Poll::Ready(()) => {
-                                            *parent_complete_rx_changed = None;
-                                            if !*parent_complete_rx.borrow() {
-                                                return Poll::Pending;
-                                            }
-                                        }
-                                        Poll::Pending => return Poll::Pending,
-                                    }
-                                } else {
-                                    // This shouldn't happen due to the check above, but handle it safely
-                                    return Poll::Pending;
-                                }
-                            }
-
-                            // Parent is complete, wait on barrier
-                            if barrier_wait.is_none() {
-                                let barrier = Arc::clone(barrier);
-                                *barrier_wait = Some(Box::pin(async move { barrier.wait().await }));
-                            }
-
-                            // Safe to use as_mut() here since we just ensured it's Some
-                            if let Some(wait) = barrier_wait.as_mut() {
-                                match wait.as_mut().poll(cx) {
-                                    Poll::Ready(_) => Poll::Ready(None),
-                                    Poll::Pending => Poll::Pending,
-                                }
-                            } else {
-                                // This shouldn't happen due to the check above, but handle it safely
-                                Poll::Pending
-                            }
-                        }
-                    }
-                } else {
-                    self.reached_end = true;
-                    self.poll_next(cx)
-                }
+fn broadcast_stream(
+    rx: broadcast::Receiver<RecordBatch>,
+    schema: SchemaRef,
+    barrier: watch::Sender<WriteBarrier>,
+    writer: Writer,
+) -> SendableRecordBatchStream {
+    let batches = BroadcastStream::new(rx).map_err(|e| DataFusionError::External(Box::new(e)));
+    let end = futures::stream::once(async move {
+        let commit = match writer {
+            Writer::Parent => !matches!(*barrier.borrow(), WriteBarrier::Reading),
+            Writer::Child => {
+                barrier.send_modify(WriteBarrier::arrive);
+                let mut state = barrier.subscribe();
+                matches!(
+                    state
+                        .wait_for(|s| !matches!(s, WriteBarrier::Waiting(1..)))
+                        .await
+                        .as_deref(),
+                    Ok(WriteBarrier::Waiting(0))
+                )
             }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl RecordBatchStream for RecordBatchBroadcastStream {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
+        };
+        (!commit).then(|| {
+            Err(DataFusionError::Execution(
+                "synchronized write interrupted".into(),
+            ))
+        })
+    });
+    Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        batches.chain(end.filter_map(futures::future::ready)),
+    ))
 }
 
 #[cfg(test)]
@@ -423,6 +324,145 @@ mod tests {
         .expect("valid record batch")
     }
 
+    #[derive(Debug)]
+    enum FailedWriter {
+        ParentPanic,
+        ParentError,
+        ChildError,
+    }
+
+    #[async_trait::async_trait]
+    impl TableProvider for FailedWriter {
+        fn schema(&self) -> SchemaRef {
+            create_test_schema()
+        }
+
+        fn table_type(&self) -> datafusion::datasource::TableType {
+            datafusion::datasource::TableType::Base
+        }
+
+        async fn scan(
+            &self,
+            _: &dyn datafusion::catalog::Session,
+            _: Option<&Vec<usize>>,
+            _: &[datafusion::prelude::Expr],
+            _: Option<usize>,
+        ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+            panic!("the sink only inserts")
+        }
+
+        async fn insert_into(
+            &self,
+            _: &dyn datafusion::catalog::Session,
+            _: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+            _: InsertOp,
+        ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+            assert!(
+                !matches!(self, Self::ParentPanic),
+                "parent stopped before completing its write"
+            );
+            Err(DataFusionError::Execution("rejected write".into()))
+        }
+    }
+
+    async fn assert_synchronized_failure(failure: FailedWriter) {
+        use datafusion::{common::TableReference, datasource::MemTable};
+
+        let (parent, _, _) = crate::accelerated::drain_tests::table().await;
+        let table =
+            || Arc::new(MemTable::try_new(create_test_schema(), vec![vec![]]).expect("table"));
+        let child = table();
+        let mut children = vec![SynchronizedTable::from(
+            &parent,
+            Arc::clone(&child) as Arc<dyn TableProvider>,
+            TableReference::bare("copy"),
+        )];
+        let primary = table();
+        let parent_panicked = matches!(failure, FailedWriter::ParentPanic);
+        let child_failed = matches!(failure, FailedWriter::ChildError);
+        let provider: Arc<dyn TableProvider> = if child_failed {
+            children.push(SynchronizedTable::from(
+                &parent,
+                Arc::new(failure),
+                TableReference::bare("failed_copy"),
+            ));
+            Arc::clone(&primary) as Arc<dyn TableProvider>
+        } else {
+            Arc::new(failure)
+        };
+        let sink = MultiSink::new(provider, children);
+        let batch = create_test_record_batch(&[1, 2, 3]);
+        let input = RecordBatchStreamAdapter::new(
+            create_test_schema(),
+            futures::stream::iter([Ok(batch.clone())]),
+        );
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            sink.insert_into(
+                Box::pin(input),
+                InsertOp::Append,
+                &super::super::RefreshWrite::default(),
+            ),
+        )
+        .await
+        .expect("a failed writer must release every waiting child")
+        .expect_err("a synchronized write failed");
+        let RetryError::Permanent(crate::accelerated::Error::FailedToWriteData { source }) = error
+        else {
+            panic!("expected the original write failure, got {error:?}");
+        };
+        if parent_panicked {
+            assert!(
+                matches!(source, DataFusionError::External(e) if e.downcast_ref::<tokio::task::JoinError>().is_some_and(tokio::task::JoinError::is_panic))
+            );
+        } else {
+            assert!(
+                matches!(source, DataFusionError::Execution(message) if message == "rejected write")
+            );
+        }
+        assert_eq!(*child.batches[0].read().await, Vec::<RecordBatch>::new());
+        if child_failed {
+            assert_eq!(*primary.batches[0].read().await, vec![batch]);
+        }
+    }
+
+    #[tokio::test]
+    async fn synchronized_parent_failure_releases_children() {
+        assert_synchronized_failure(FailedWriter::ParentPanic).await;
+    }
+
+    #[tokio::test]
+    async fn synchronized_parent_error_stops_children() {
+        assert_synchronized_failure(FailedWriter::ParentError).await;
+    }
+
+    #[tokio::test]
+    async fn synchronized_child_failure_releases_siblings() {
+        assert_synchronized_failure(FailedWriter::ChildError).await;
+    }
+
+    #[tokio::test]
+    async fn synchronized_parent_rejects_a_dropped_input() {
+        let (tx, rx) = broadcast::channel(1);
+        let (barrier, _) = watch::channel(WriteBarrier::Reading);
+        let mut stream = broadcast_stream(rx, create_test_schema(), barrier, Writer::Parent);
+        let batch = create_test_record_batch(&[1, 2, 3]);
+        tx.send(batch.clone()).expect("send batch");
+        drop(tx);
+        assert_eq!(
+            stream.next().await.expect("batch").expect("read batch"),
+            batch
+        );
+        let error = stream
+            .next()
+            .await
+            .expect("dropping the sender must not commit a prefix")
+            .expect_err("interrupted write");
+        assert!(
+            matches!(error, DataFusionError::Execution(message) if message == "synchronized write interrupted")
+        );
+    }
+
     #[tokio::test]
     async fn test_data_transmission() {
         let (tx, rx) = broadcast::channel(32);
@@ -439,7 +479,8 @@ mod tests {
         }
         drop(tx);
 
-        let mut stream = RecordBatchBroadcastStream::new(rx, schema, StreamType::parent());
+        let (barrier, _) = watch::channel(WriteBarrier::Waiting(1));
+        let mut stream = broadcast_stream(rx, schema, barrier, Writer::Parent);
 
         let mut received_values: Vec<i32> = Vec::new();
         while let Some(result) = stream.next().await {
@@ -459,23 +500,13 @@ mod tests {
     #[expect(clippy::similar_names)]
     #[tokio::test]
     async fn test_barrier_synchronization() {
-        let barrier = Arc::new(Barrier::new(2));
+        let (barrier, _) = watch::channel(WriteBarrier::Waiting(3));
         let (tx, rx1) = broadcast::channel(32);
         let rx2 = tx.subscribe();
-        let (parent_complete_tx, parent_complete_rx1) = watch::channel(false);
-        let parent_complete_rx2 = parent_complete_rx1.clone();
         let schema = create_test_schema();
 
-        let stream1 = RecordBatchBroadcastStream::new(
-            rx1,
-            Arc::clone(&schema),
-            StreamType::child(Arc::clone(&barrier), parent_complete_rx1),
-        );
-        let stream2 = RecordBatchBroadcastStream::new(
-            rx2,
-            schema,
-            StreamType::child(barrier, parent_complete_rx2),
-        );
+        let stream1 = broadcast_stream(rx1, Arc::clone(&schema), barrier.clone(), Writer::Child);
+        let stream2 = broadcast_stream(rx2, schema, barrier.clone(), Writer::Child);
 
         let now = std::time::Instant::now();
 
@@ -510,9 +541,7 @@ mod tests {
 
         // Wait a bit before signaling parent completion
         sleep(Duration::from_millis(50)).await;
-        parent_complete_tx
-            .send(true)
-            .expect("send completion signal");
+        barrier.send_modify(WriteBarrier::arrive);
 
         let (result1, result2) = tokio::join!(task1, task2);
         let (results1, time1) = result1.expect("task 1 completed");
@@ -533,16 +562,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_error_handling() {
-        let barrier = Arc::new(Barrier::new(1));
+        let (barrier, _) = watch::channel(WriteBarrier::Waiting(2));
         let (tx, rx) = broadcast::channel::<RecordBatch>(1); // Small buffer to force lagging error
-        let (_parent_complete_tx, parent_complete_rx) = watch::channel(false);
         let schema = create_test_schema();
 
-        let mut stream = RecordBatchBroadcastStream::new(
-            rx,
-            schema,
-            StreamType::child(barrier, parent_complete_rx),
-        );
+        let mut stream = broadcast_stream(rx, schema, barrier, Writer::Child);
 
         // Fill the channel and cause a lagging error
         for i in 0..10 {
@@ -561,17 +585,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_child_waits_for_parent() {
-        let barrier = Arc::new(Barrier::new(1));
+        let (barrier, _) = watch::channel(WriteBarrier::Waiting(2));
         let (tx, rx) = broadcast::channel(32);
-        let (parent_complete_tx, parent_complete_rx) = watch::channel(false);
         let schema = create_test_schema();
 
         // Create child stream
-        let mut child_stream = RecordBatchBroadcastStream::new(
-            rx,
-            Arc::clone(&schema),
-            StreamType::child(barrier, parent_complete_rx),
-        );
+        let mut child_stream =
+            broadcast_stream(rx, Arc::clone(&schema), barrier.clone(), Writer::Child);
 
         let now = std::time::Instant::now();
 
@@ -591,7 +611,7 @@ mod tests {
 
         // Delay parent completion signal
         sleep(Duration::from_millis(100)).await;
-        let _ = parent_complete_tx.send(true);
+        barrier.send_modify(WriteBarrier::arrive);
 
         let (results, time) = child_task.await.expect("child task completed");
 
@@ -606,16 +626,20 @@ mod tests {
         let (tx, rx_parent) = broadcast::channel(32);
         let rx_child = tx.subscribe();
         let schema = create_test_schema();
-        let barrier = Arc::new(Barrier::new(1));
-        let (parent_complete_tx, parent_complete_rx) = watch::channel(false);
+        let (barrier, _) = watch::channel(WriteBarrier::Waiting(2));
 
         // Create parent and child streams
-        let mut parent_stream =
-            RecordBatchBroadcastStream::new(rx_parent, Arc::clone(&schema), StreamType::parent());
-        let mut child_stream = RecordBatchBroadcastStream::new(
+        let mut parent_stream = broadcast_stream(
+            rx_parent,
+            Arc::clone(&schema),
+            barrier.clone(),
+            Writer::Parent,
+        );
+        let mut child_stream = broadcast_stream(
             rx_child,
             Arc::clone(&schema),
-            StreamType::child(barrier, parent_complete_rx),
+            barrier.clone(),
+            Writer::Child,
         );
 
         let now = std::time::Instant::now();
@@ -645,7 +669,7 @@ mod tests {
 
         // Add delay before signaling parent completion
         sleep(Duration::from_millis(100)).await;
-        let _ = parent_complete_tx.send(true);
+        barrier.send_modify(WriteBarrier::arrive);
 
         // Wait for both tasks and handle their results properly
         let (parent_result, child_result) = tokio::join!(parent_task, child_task);
@@ -674,31 +698,16 @@ mod tests {
     /// elapsed time is the slowest child's 150 ms, not its own.
     #[tokio::test(start_paused = true)]
     async fn test_multiple_children_synchronization() {
-        let barrier = Arc::new(Barrier::new(3)); // 3 children
+        let (barrier, _) = watch::channel(WriteBarrier::Waiting(4)); // 3 children
         let (tx, rx1) = broadcast::channel(32);
         let rx2 = tx.subscribe();
         let rx3 = tx.subscribe();
-        let (parent_complete_tx, parent_complete_rx1) = watch::channel(false);
-        let parent_complete_rx2 = parent_complete_rx1.clone();
-        let parent_complete_rx3 = parent_complete_rx1.clone();
         let schema = create_test_schema();
 
         // Create three child streams
-        let stream1 = RecordBatchBroadcastStream::new(
-            rx1,
-            Arc::clone(&schema),
-            StreamType::child(Arc::clone(&barrier), parent_complete_rx1),
-        );
-        let stream2 = RecordBatchBroadcastStream::new(
-            rx2,
-            Arc::clone(&schema),
-            StreamType::child(Arc::clone(&barrier), parent_complete_rx2),
-        );
-        let stream3 = RecordBatchBroadcastStream::new(
-            rx3,
-            schema,
-            StreamType::child(barrier, parent_complete_rx3),
-        );
+        let stream1 = broadcast_stream(rx1, Arc::clone(&schema), barrier.clone(), Writer::Child);
+        let stream2 = broadcast_stream(rx2, Arc::clone(&schema), barrier.clone(), Writer::Child);
+        let stream3 = broadcast_stream(rx3, schema, barrier.clone(), Writer::Child);
 
         // Start all tasks with different processing delays
         let tasks = vec![
@@ -713,7 +722,7 @@ mod tests {
         drop(tx);
 
         sleep(Duration::from_millis(50)).await;
-        parent_complete_tx.send(true).expect("signal sent");
+        barrier.send_modify(WriteBarrier::arrive);
 
         // Wait for all tasks
         let results = futures::future::join_all(tasks).await;
@@ -734,7 +743,7 @@ mod tests {
     /// Reads `stream` to its end, spending `delay` on each batch, and reports
     /// how long that took on the (possibly paused) tokio clock.
     async fn process_stream(
-        mut stream: RecordBatchBroadcastStream,
+        mut stream: SendableRecordBatchStream,
         delay: Duration,
     ) -> (Vec<RecordBatch>, Duration) {
         let start = tokio::time::Instant::now();

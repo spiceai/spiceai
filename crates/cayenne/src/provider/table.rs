@@ -34141,23 +34141,6 @@ impl CayenneTableProvider {
         !self.maintenance_closed.load(Ordering::SeqCst)
     }
 
-    /// Waits for a dropped refresh's writes to settle before the next refresh
-    /// reads where to resume. Callers must not hold `write_lock` or `visibility_lock`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if publication times out or the catalog cannot settle its changes.
-    pub async fn wait_for_writes(&self) -> Result<()> {
-        // A grouped inline append registers its publish under the write lock
-        // but releases the lock before publishing. Check for it after taking our turn.
-        drop(self.write_lock.lock().await);
-        self.wait_for_held_publishes().await?;
-        self.catalog
-            .settle_changes()
-            .await
-            .map_err(|source| Error::Catalog { source })
-    }
-
     /// Take this instance out of maintenance for good, then wait for the
     /// maintenance it already started to finish.
     ///
