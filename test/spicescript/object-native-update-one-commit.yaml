@@ -1,12 +1,12 @@
 name: object-native-update-one-commit
+duration: 141s
 description: >
   An UPDATE of an object-native Cayenne dataset without a primary key is one
   statement, so it changes every row it matches or none of them, and a reader
-  never sees it in part. Readers poll the dataset while the UPDATE runs and
-  while the state location stops answering partway through it; every answer
-  holds every row, updated or not, never a mix. Once the location answers
-  again, the dataset serves every row, with all of the matched rows updated or
-  none of them.
+  never sees it in part. Readers poll the dataset while an UPDATE runs, and
+  while three more run as the state location stops answering for 10 s at a
+  different point of each; every answer holds every row, each UPDATE applied
+  whole or not at all.
 
 sources:
   src: { kind: postgres }
@@ -48,7 +48,8 @@ steps:
     eventually: 120s
 
   # sum(v) is 10 * (1 + ... + 2,000,000) = 20,000,010,000,000 before the
-  # UPDATE, and 1,000,000 more once each of the 1,000,000 matched rows gains 1.
+  # UPDATEs, and 1,000,000 more after each, which adds 1 to each of the
+  # 1,000,000 rows it matches.
   - background:
       id: reader
       every: 100ms
@@ -64,24 +65,67 @@ steps:
       headers: { content-type: text/plain }
       body: UPDATE items SET v = v + 1 WHERE id <= 1000000
       background: update
-  # The location stops answering while the UPDATE writes.
-  - sleep: 3s
-  - source-exec: { lake: proxy-disable }
+    expect: { status: 200 }
   - stop-background: update
-  - source-exec: { lake: proxy-enable }
-  # A query is refused while the dataset reloads an UPDATE whose outcome it
-  # could not learn; an answer is never a mix.
-  - stop-background:
-      id: reader
-      allow: ['is unknown', 'reload', 'unavailable', 'timed out', 'connection']
+  - stop-background: reader
+  - query: SELECT count(*) AS n, sum(v) AS total FROM items
+    expect: { rows: [['2000000', '20000011000000']] }
 
-  # Every row, updated or not; the source still holds all of them.
-  - query: >
-      SELECT count(*) AS n,
-             sum(v) IN (20000010000000, 20000011000000) AS whole
-      FROM items
-    expect: { rows: [['2000000', 'true']] }
-    eventually: 60s
-  - query: SELECT count(*) AS n FROM items WHERE id <= 1000000
-    expect: { rows: [['1000000']] }
+  # The location stops answering for 10 s at a different point of each of
+  # three more UPDATEs, from early in writing their new versions to near their
+  # commit. Any of them may fail. Every answer
+  # holds every row; the matched rows all carry one increment, however many
+  # UPDATEs applied, and the other rows none.
+  - background:
+      id: reader-outage
+      every: 100ms
+      query: &whole >
+        SELECT count(*) AS n,
+               count(DISTINCT CASE WHEN id <= 1000000 THEN v - id * 10 END) AS increments,
+               max(CASE WHEN id > 1000000 THEN v - id * 10 END) AS untouched
+        FROM items
+      expect: { n: '2000000', increments: '1', untouched: '0' }
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: text/plain }
+      body: UPDATE items SET v = v + 1 WHERE id <= 1000000
+      background: update-outage-1
+  - sleep: 600ms
+  - source-exec: { lake: proxy-disable }
+  - sleep: 10s
+  - source-exec: { lake: proxy-enable }
+  - stop-background: update-outage-1
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: text/plain }
+      body: UPDATE items SET v = v + 1 WHERE id <= 1000000
+      background: update-outage-2
+  - sleep: 1200ms
+  - source-exec: { lake: proxy-disable }
+  - sleep: 10s
+  - source-exec: { lake: proxy-enable }
+  - stop-background: update-outage-2
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: text/plain }
+      body: UPDATE items SET v = v + 1 WHERE id <= 1000000
+      background: update-outage-3
+  - sleep: 1800ms
+  - source-exec: { lake: proxy-disable }
+  - sleep: 10s
+  - source-exec: { lake: proxy-enable }
+  - stop-background: update-outage-3
+  # A query is refused while the dataset reloads an UPDATE whose outcome it
+  # could not learn.
+  - stop-background:
+      id: reader-outage
+      allow: ['is unknown', 'reload']
+
+  # Every row, each UPDATE applied whole or not at all; the source still
+  # holds all of them.
+  - query: *whole
+    expect: { rows: [['2000000', '1', '0']] }
     eventually: 60s

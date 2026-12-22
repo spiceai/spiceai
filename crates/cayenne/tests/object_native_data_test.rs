@@ -7902,6 +7902,10 @@ async fn an_update_whose_where_clause_is_volatile_is_refused() {
                     rows.as_ref().map(Vec::len)
                 );
             };
+            assert!(
+                error.to_string().contains("Failed to update dataset 'ledger': its WHERE clause calls random(), which returns a different value on each call"),
+                "{label}: {statement} is refused for its volatile WHERE clause: {error}"
+            );
             assert_eq!(
                 rows,
                 Ok(seeded.clone()),
