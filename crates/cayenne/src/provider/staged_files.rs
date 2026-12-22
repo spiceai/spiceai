@@ -148,7 +148,11 @@ limitations under the License.
 //! commit takes the lock next records every batch queued by then in one record
 //! of the dataset's log, one conditional write of its head, so batches sent
 //! while a commit is in flight share the next commit instead of each taking
-//! one. Each batch of a group is checked against the log and against the
+//! one. A group that holds batches of data files and batches that carry their
+//! rows takes one record for each run of one kind, so that no record makes
+//! files and inline rows visible at different times
+//! ([`CayenneTableProvider::record_staged_round`]). Each batch of a group is
+//! checked against the log and against the
 //! batches recorded ahead of it in the same record (a slice's next batch
 //! commits behind its predecessor; a resent batch is already committed by its
 //! first copy), as the `cayenne-metastore-model` `publisher-conflicts` family
@@ -1137,6 +1141,84 @@ struct RecordedRound {
     head_written: Option<Instant>,
 }
 
+impl RecordedRound {
+    /// Add what a later record of the same round did: the answer phase and
+    /// the store time are those of the last record that has them.
+    fn absorb(&mut self, later: Self) {
+        self.committed.extend(later.committed);
+        self.answers.extend(later.answers);
+        if self.failed.is_none() {
+            self.failed = later.failed;
+        }
+        self.answer_started = later.answer_started.or(self.answer_started);
+        self.head_written = later.head_written.or(self.head_written);
+    }
+}
+
+/// What a batch with rows adds to a record of its round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordKind {
+    /// Data files, named in the manifest of the current snapshot.
+    Files,
+    /// Its rows, as an inline entry.
+    Rows,
+}
+
+impl AcceptedBatch {
+    /// What the batch adds to a record; `None` for a batch of no rows, which
+    /// only moves its slice's position.
+    fn record_kind(&self) -> Option<RecordKind> {
+        if self.rows == 0 {
+            None
+        } else if self.inline.is_some() {
+            Some(RecordKind::Rows)
+        } else {
+            Some(RecordKind::Files)
+        }
+    }
+}
+
+/// Split a round's batches, in the order they are recorded, into the runs
+/// that each commit as one record: the batches with rows of a run are all of
+/// one [`RecordKind`], and a slice's batches keep their order across the runs.
+///
+/// A run takes the kind of the first batch with rows that is left, and of
+/// every slice the batches ahead of its first batch of the other kind: that
+/// batch and the slice's later ones wait for a later run. A round of one
+/// kind, the usual one, is one run.
+fn split_by_record_kind<T>(
+    batches: Vec<T>,
+    slice_of: impl Fn(&T) -> &str,
+    kind_of: impl Fn(&T) -> Option<RecordKind>,
+) -> Vec<Vec<T>> {
+    let mut runs = Vec::new();
+    let mut left = batches;
+    while !left.is_empty() {
+        let mut kinds = left.iter().filter_map(&kind_of);
+        let kind = kinds.next();
+        if kinds.all(|other| Some(other) == kind) {
+            runs.push(left);
+            break;
+        }
+        let mut waiting = std::collections::BTreeSet::new();
+        let (mut run, mut later) = (Vec::new(), Vec::new());
+        for batch in left {
+            let slice = slice_of(&batch);
+            if waiting.contains(slice) {
+                later.push(batch);
+            } else if kind_of(&batch).is_some_and(|other| Some(other) != kind) {
+                waiting.insert(slice.to_string());
+                later.push(batch);
+            } else {
+                run.push(batch);
+            }
+        }
+        runs.push(run);
+        left = later;
+    }
+    runs
+}
+
 /// Why a batch is not staged as its rows when this process holds no time of
 /// the store read less than [`STAMP_REFRESH`] ago: nothing would date it.
 const NO_FRESH_STORE_TIME: &str = "this instance read no time of the dataset's store in the last 15 seconds to date the rows by; staging a batch as data files reads one, and so does a commit this instance writes";
@@ -1984,7 +2066,8 @@ impl CayenneTableProvider {
     ///
     /// Batches sent while another commit holds the write lock wait for it
     /// together, and the next commit records all of them in one record of
-    /// the dataset's log, each checked against the batches ahead of it in that
+    /// the dataset's log (one for each run of data files or of rows, when it
+    /// holds both), each checked against the batches ahead of it in that
     /// record as well as the log: a slice's next batch queued behind its
     /// predecessor commits in the same record. Each answer is sent only once
     /// the record's outcome is known; when it does not commit, every batch in
@@ -2165,13 +2248,16 @@ impl CayenneTableProvider {
     /// Commit `round`, batches queued for the write lock this task holds, in
     /// one record, and answer each batch: its checks run one batch at a time,
     /// in slice and number order, against the positions the log has committed
-    /// and the batches accepted ahead of it in the round, which commit in the
-    /// same record; every accepted batch is then recorded in that one record,
-    /// and each answer is sent only once its outcome is known. An answer that
-    /// rests on a batch ahead of it in the round (already committed by it, or
-    /// refused for naming its files) becomes the record's error when the
-    /// record does not commit; a second copy of a batch is answered as already
-    /// committed only when its first copy committed.
+    /// and the batches accepted ahead of it in the round, which commit with
+    /// it or before it; every accepted batch is then recorded in that one
+    /// record, or, when the round holds batches of data files and batches
+    /// that carry their rows, in one record for each run of one kind
+    /// ([`Self::record_staged_round`]), and each answer is sent only once its
+    /// outcome is known. An answer that rests on a batch ahead of it in the
+    /// round (already committed by it, or refused for naming its files)
+    /// becomes the record's error when the record does not commit; a second
+    /// copy of a batch is answered as already committed only when its first
+    /// copy committed.
     async fn commit_admitted_round(&self, mut round: Vec<QueuedBatch>) {
         let round_started = Instant::now();
         let batches = round.len();
@@ -2716,7 +2802,56 @@ impl CayenneTableProvider {
         })
     }
 
-    /// Record every batch of `accepted`, in order, in one record of the
+    /// Record every batch of `accepted`, in order, and make the rows of the
+    /// batches that commit visible. Runs under the write lock.
+    ///
+    /// A round whose batches with rows are all of one kind, data files or
+    /// rows, commits in one record ([`Self::record_staged_run`]). A round
+    /// that holds both commits one record for each run of one kind
+    /// ([`split_by_record_kind`]), one after the other. A record's files are
+    /// listed by scans once its commit is accepted, and its inline rows are
+    /// read only once they are published: one record holding both would
+    /// either show a scan its files without its rows, a state the log never
+    /// held, or have to keep the listing fence through its commit, and with
+    /// it every query that starts meanwhile waiting for the store. A run's
+    /// rows are visible before the next run records anything, so a scan reads
+    /// the log's state after one of the round's records, and a slice's
+    /// batches become visible in number order.
+    ///
+    /// A slice stopped in one run stays stopped in the later ones. When a
+    /// run's record does not commit, no later run is recorded: its batches
+    /// are answered with that record's error, as the batches left out of one
+    /// record are.
+    async fn record_staged_round(&self, accepted: Vec<(Reply, AcceptedBatch)>) -> RecordedRound {
+        let mut round = RecordedRound::default();
+        let mut stopped: BTreeMap<String, bool> = BTreeMap::new();
+        let runs = split_by_record_kind(
+            accepted,
+            |(_, batch)| batch.id.slice.as_str(),
+            |(_, batch)| batch.record_kind(),
+        );
+        for run in runs {
+            if let Some(failed) = round.failed.clone() {
+                let skipped = run
+                    .into_iter()
+                    .map(|(reply, batch)| (reply, batch, false))
+                    .collect();
+                self.answer_skipped(skipped, &[], Some(&failed), &mut round);
+                continue;
+            }
+            let landed: Vec<StagedBatchId> = round
+                .committed
+                .iter()
+                .map(|(_, id, _)| id.clone())
+                .collect();
+            let recorded = self.record_staged_run(run, &mut stopped, &landed).await;
+            round.absorb(recorded);
+        }
+        round
+    }
+
+    /// Record every batch of `accepted`, one run of a round
+    /// ([`Self::record_staged_round`]), in order, in one record of the
     /// dataset's log: each batch's files in the manifest of the snapshot
     /// current now, or the rows it carries as an inline entry, at a sequence
     /// of its own, drawn now, with its slice's position advanced in the same
@@ -2726,26 +2861,28 @@ impl CayenneTableProvider {
     /// Each batch is checked against the state with the batches ahead of it
     /// recorded, so a batch naming a file one of them names is refused. A
     /// batch that is not recorded stops its slice: the slice's later batches
-    /// are left out of the record ([`Self::answer_skipped`]). When
+    /// are left out of the record ([`Self::answer_skipped`]), and of the
+    /// round's later records, through `stopped`. `landed_before` are the
+    /// batches the round's earlier records committed. When
     /// the record's commit fails, each batch with rows reads back whether its
     /// files or its inline entry committed ([`Self::staged_batch_landed`]);
     /// one that did is published as committed, so the table's rows never miss
     /// a commit its catalog holds.
     ///
-    /// A round with a batch that carries its rows publishes inline entries,
+    /// A run of batches that carry their rows publishes inline entries,
     /// so it takes its turn among the table's inline writes
     /// ([`CayenneTableProvider::inline_publish_turn_under_write_lock`])
     /// first: an inline write that drew a lower sequence and has not
-    /// published yet publishes before the round records anything. The round
+    /// published yet publishes before the run records anything. The run
     /// waits here, under the write lock, only for writes that publish
     /// without that lock. When one that may still need it has not published
     /// (its scope writes the table again before its record commits), the
-    /// round takes no turn and records none of its batches that carry rows:
+    /// run takes no turn and records none of its batches that carry rows:
     /// each is answered as not committed, to be sent again, and stops its
-    /// slice in the record. A round that is not under its caller's hold of
+    /// slice. A round that is not under its caller's hold of
     /// the lock gives the lock up for such a write before it starts
     /// ([`Self::commit_staged_files`]), so it comes to this only past
-    /// [`EARLIER_WRITES_WAIT`]. The round takes the visibility lock and
+    /// [`EARLIER_WRITES_WAIT`]. The run takes the visibility lock and
     /// the listing fence only after that wait, as that write's publish takes
     /// both, and publishes its own entries under them without taking them
     /// again ([`CayenneTableProvider::publish_inline_appends_under_held_fence`]).
@@ -2753,35 +2890,34 @@ impl CayenneTableProvider {
     /// commits, and the rows are fed to the maintained aggregates once both
     /// are released.
     ///
-    /// A scan takes the fence to capture what it reads, so a round that held
-    /// it across its commit would keep every query that starts meanwhile
-    /// waiting for the store. What a round holds while it records and commits
-    /// follows from what it records:
+    /// A scan takes the fence to capture what it reads, so no run holds it
+    /// across its commit: only to make the committed rows visible. What else
+    /// a run holds follows from the kind of its batches:
     ///
-    /// - Rows only: neither the visibility lock nor the fence, until its
-    ///   record committed; then both, for the in-memory publish, as an inline
-    ///   append does. No scan sees its rows before that publish: until the
-    ///   record commits, the catalog serves readers the state without it, and
-    ///   from then on a scan leaves out every inline entry above the sequence
-    ///   published last. The write lock and the round's turn, both held
-    ///   throughout, exclude what reads or replaces the inline tier meanwhile:
-    ///   an inline flush, a delete, an overwrite, a reload, and a compaction,
-    ///   which commits the snapshot of a table with no primary key under the
-    ///   write lock too.
-    /// - Files only: the visibility lock for the whole round, which with the
-    ///   write lock excludes every other change to the table's snapshot or
-    ///   files, and the fence only to make the committed rows visible. A scan
-    ///   that lists the snapshot reads the catalog's manifest, which holds the
-    ///   round's files once its commit is accepted, before that publish:
-    ///   those rows are committed, and the round withdraws the sorted-order
-    ///   claim and the maintained aggregates' currency before it records
-    ///   anything, so no such scan reads them as part of a sorted run or
-    ///   answers from an aggregate that lacks them.
-    /// - Files and rows: both, from before it records anything until the rows
-    ///   are published. A scan that listed the committed manifest between the
-    ///   commit and the publish would read the record's files without the
-    ///   inline rows of the same record, a state the log never held.
-    async fn record_staged_round(&self, accepted: Vec<(Reply, AcceptedBatch)>) -> RecordedRound {
+    /// - Rows: no lock but the write lock until its record committed; then
+    ///   the visibility lock and the fence, for the in-memory publish, as an
+    ///   inline append does. No scan sees its rows before that publish: until
+    ///   the record commits, the catalog serves readers the state without it,
+    ///   and from then on a scan leaves out every inline entry above the
+    ///   sequence published last. The write lock and the run's turn, both
+    ///   held throughout, exclude what reads or replaces the inline tier
+    ///   meanwhile: an inline flush, a delete, an overwrite, a reload, and a
+    ///   compaction, which commits the snapshot of a table with no primary
+    ///   key under the write lock too.
+    /// - Files: the visibility lock from before it records anything, which
+    ///   with the write lock excludes every other change to the table's
+    ///   snapshot or files. A scan that lists the snapshot reads the
+    ///   catalog's manifest, which holds the run's files once its commit is
+    ///   accepted, before that publish: those rows are committed, and the run
+    ///   withdraws the sorted-order claim and the maintained aggregates'
+    ///   currency before it records anything, so no such scan reads them as
+    ///   part of a sorted run or answers from an aggregate that lacks them.
+    async fn record_staged_run(
+        &self,
+        accepted: Vec<(Reply, AcceptedBatch)>,
+        stopped: &mut BTreeMap<String, bool>,
+        landed_before: &[StagedBatchId],
+    ) -> RecordedRound {
         let mut recorded = RecordedRound::default();
         if accepted.is_empty() {
             return recorded;
@@ -2804,16 +2940,16 @@ impl CayenneTableProvider {
         let _turn = turn;
         let records_files = accepted
             .iter()
-            .any(|(_, batch)| batch.rows > 0 && batch.inline.is_none());
-        // Declared in the order they are taken, so they are released in the
-        // reverse order: the visibility lock, then the listing fence.
-        let mut visibility = if records_files {
+            .any(|(_, batch)| batch.record_kind() == Some(RecordKind::Files));
+        debug_assert!(
+            !records_files
+                || accepted
+                    .iter()
+                    .all(|(_, batch)| batch.record_kind() != Some(RecordKind::Rows)),
+            "a run of a staged round records files or rows, not both"
+        );
+        let visibility = if records_files {
             Some(self.visibility_lock_arc().lock_owned().await)
-        } else {
-            None
-        };
-        let mut fence = if records_files && carries_rows && !rows_wait {
-            Some(self.lock_listing_fence_write_owned().await)
         } else {
             None
         };
@@ -2836,6 +2972,7 @@ impl CayenneTableProvider {
                         if batch.discard_on_failure && batch.rows > 0 {
                             self.discard_staged_files(&batch.write_key).await;
                         }
+                        stopped.entry(batch.id.slice).or_insert(false);
                         recorded.answers.push((reply, Err(catalog_error(&message))));
                     }
                     return recorded;
@@ -2868,11 +3005,11 @@ impl CayenneTableProvider {
         )> = Vec::new();
         // Answers that rest on a batch buffered ahead of them in the record.
         let mut behind_buffered: Vec<(Reply, Error)> = Vec::new();
-        // The slices one of whose batches was not buffered, and whether it
-        // was refused, which adds nothing to the record: a slice's later
-        // batches follow it in number order, so none of them is recorded, or
-        // the slice's position would pass a batch that did not commit.
-        let mut stopped: BTreeMap<String, bool> = BTreeMap::new();
+        // `stopped`: the slices one of whose batches was not buffered, and
+        // whether it was refused, which adds nothing to the record: a slice's
+        // later batches follow it in number order, so none of them is
+        // recorded, or the slice's position would pass a batch that did not
+        // commit.
         // Those later batches, answered once the record's outcome is known.
         let mut skipped: Vec<(Reply, AcceptedBatch, bool)> = Vec::new();
         // The round's commit, below, answers for every change its deferred
@@ -2982,7 +3119,8 @@ impl CayenneTableProvider {
             for (reply, error) in behind_buffered {
                 recorded.answers.push((reply, Err(error)));
             }
-            self.answer_skipped(skipped, &[], None, &mut recorded);
+            let landed: Vec<&StagedBatchId> = landed_before.iter().collect();
+            self.answer_skipped(skipped, &landed, None, &mut recorded);
             return recorded;
         }
         record_cayenne_write_phase(self.table_name(), "staged_round_record", record_started);
@@ -3003,8 +3141,7 @@ impl CayenneTableProvider {
             recorded.head_written = Some(record_began);
         }
         // Each batch's outcome, read back from the catalog when the commit
-        // failed, before the fence where the round does not hold it yet:
-        // scans need not wait for those reads.
+        // failed, before the fence: scans need not wait for those reads.
         let mut outcomes = Vec::with_capacity(buffered.len());
         for (reply, batch, reserved_delta) in buffered {
             let landed = match &flushed {
@@ -3013,22 +3150,17 @@ impl CayenneTableProvider {
             };
             outcomes.push((reply, batch, reserved_delta, landed));
         }
-        // A test scans here, after the commit and before the publish. Not in
-        // a round that holds the fence across its commit, where a scan would
-        // wait for the round.
+        // A test scans here, after the commit and before the publish.
         #[cfg(test)]
-        if fence.is_none() {
-            self.run_test_staged_round_committed_hook().await;
-        }
+        self.run_test_staged_round_committed_hook().await;
         // From here the committed batches become visible, as one step for
         // scans: under the visibility lock, then the listing fence, as every
         // write's rows do.
-        if visibility.is_none() {
-            visibility = Some(self.visibility_lock_arc().lock_owned().await);
-        }
-        if fence.is_none() {
-            fence = Some(self.lock_listing_fence_write_owned().await);
-        }
+        let visibility = match visibility {
+            Some(held) => held,
+            None => self.visibility_lock_arc().lock_owned().await,
+        };
+        let fence = self.lock_listing_fence_write_owned().await;
         let mut published = Vec::new();
         for (reply, batch, reserved_delta, landed) in outcomes {
             match landed {
@@ -3059,7 +3191,10 @@ impl CayenneTableProvider {
                 recorded.failed = Some(message);
             }
         }
-        let landed: Vec<&StagedBatchId> = published.iter().map(|(_, batch, _)| &batch.id).collect();
+        let landed: Vec<&StagedBatchId> = landed_before
+            .iter()
+            .chain(published.iter().map(|(_, batch, _)| &batch.id))
+            .collect();
         let failed = recorded.failed.clone();
         self.answer_skipped(skipped, &landed, failed.as_deref(), &mut recorded);
         self.staged_commits.retirement.committed(
@@ -4253,4 +4388,107 @@ fn is_data_file_name(name: &str) -> bool {
     ) && std::path::Path::new(name)
         .extension()
         .is_some_and(|extension| extension == "vortex")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RecordKind, split_by_record_kind};
+
+    type Batch = (&'static str, u64, Option<RecordKind>);
+
+    fn split(batches: Vec<Batch>) -> Vec<Vec<Batch>> {
+        split_by_record_kind(batches, |batch| batch.0, |batch| batch.2)
+    }
+
+    /// A slice that alternates between files and rows takes a record for each
+    /// run, and another slice's batches join the first run of their kind that
+    /// their own slice's order allows.
+    #[test]
+    fn a_round_splits_into_runs_of_one_kind_in_each_slices_order() {
+        const F: Option<RecordKind> = Some(RecordKind::Files);
+        const R: Option<RecordKind> = Some(RecordKind::Rows);
+        assert_eq!(
+            split(vec![
+                ("a", 1, F),
+                ("a", 2, R),
+                ("a", 3, None),
+                ("a", 4, F),
+                ("b", 1, R),
+                ("b", 2, R),
+                ("c", 1, None),
+                ("c", 2, F),
+            ]),
+            vec![
+                vec![("a", 1, F), ("c", 1, None), ("c", 2, F)],
+                vec![("a", 2, R), ("a", 3, None), ("b", 1, R), ("b", 2, R)],
+                vec![("a", 4, F)],
+            ]
+        );
+        assert_eq!(
+            split(vec![("a", 1, R), ("a", 2, R), ("b", 1, None), ("b", 2, R)]),
+            vec![vec![("a", 1, R), ("a", 2, R), ("b", 1, None), ("b", 2, R)]],
+            "a round of one kind is one run"
+        );
+        assert_eq!(
+            split(vec![("a", 1, None), ("b", 1, None)]),
+            vec![vec![("a", 1, None), ("b", 1, None)]],
+            "a round of batches with no rows is one run"
+        );
+        assert_eq!(split(Vec::new()), Vec::<Vec<Batch>>::new());
+    }
+
+    /// Every round of up to six batches over two slices: the runs hold each
+    /// batch once, no run is empty or holds both kinds, and a slice's batches
+    /// keep their order from run to run.
+    #[test]
+    fn every_split_keeps_each_batch_once_one_kind_a_run_and_each_slices_order() {
+        const KINDS: [Option<RecordKind>; 3] =
+            [None, Some(RecordKind::Files), Some(RecordKind::Rows)];
+        const SLICES: [&str; 2] = ["a", "b"];
+        let mut rounds = 0_u32;
+        for len in 0..=6_u32 {
+            for code in 0..6_u32.pow(len) {
+                let mut numbers = [0_u64; 2];
+                let round: Vec<Batch> = (0..len)
+                    .map(|at| {
+                        let digit = (code / 6_u32.pow(at)) % 6;
+                        let slice = usize::try_from(digit % 2).expect("0 or 1");
+                        numbers[slice] += 1;
+                        (
+                            SLICES[slice],
+                            numbers[slice],
+                            KINDS[usize::try_from(digit / 2).expect("0 to 2")],
+                        )
+                    })
+                    .collect();
+                let runs = split(round.clone());
+                for run in &runs {
+                    let mut kinds = run.iter().filter_map(|batch| batch.2);
+                    let first = kinds.next();
+                    assert!(
+                        !run.is_empty() && kinds.all(|kind| Some(kind) == first),
+                        "{round:?} gave the run {run:?}"
+                    );
+                }
+                let recorded: Vec<Batch> = runs.into_iter().flatten().collect();
+                for slice in SLICES {
+                    let of_slice = |batches: &[Batch]| -> Vec<Batch> {
+                        batches
+                            .iter()
+                            .filter(|batch| batch.0 == slice)
+                            .copied()
+                            .collect()
+                    };
+                    assert_eq!(
+                        of_slice(&recorded),
+                        of_slice(&round),
+                        "slice {slice} of {round:?} was recorded as {recorded:?}"
+                    );
+                }
+                assert_eq!(recorded.len(), round.len(), "{round:?} gave {recorded:?}");
+                rounds += 1;
+            }
+        }
+        assert_eq!(rounds, 55_987, "every round of up to six batches was split");
+    }
 }

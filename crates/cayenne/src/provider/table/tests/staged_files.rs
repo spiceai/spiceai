@@ -6481,12 +6481,12 @@ async fn a_rows_batch_commits_once_and_is_read_back() {
 }
 
 /// Batches of one slice that carry rows and batches of it that declare files,
-/// sent together in any order with another slice's, commit in one record of
-/// the dataset's log, in the slice's number order: each at a sequence above
-/// its predecessor's, whatever its form. Each row reads back once, and a
-/// restart reads the same.
+/// sent together in any order with another slice's, commit in one round, in
+/// the slice's number order: each at a sequence above its predecessor's,
+/// whatever its form, in one record of the dataset's log for each run of one
+/// form. Each row reads back once, and a restart reads the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rows_and_files_batches_of_a_slice_commit_in_number_order_in_one_record() {
+async fn rows_and_files_batches_of_a_slice_commit_in_number_order_a_record_for_each_run() {
     let ctx = SessionContext::new();
     let store = Arc::new(PanicStore::new(
         Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
@@ -6526,11 +6526,13 @@ async fn rows_and_files_batches_of_a_slice_commit_in_number_order_in_one_record(
         answers,
         [1, 2, 1, 2, 2].map(|rows| StagedCommit::Committed { rows })
     );
+    // Slice a's files, then its rows with slice b's, then its files, then
+    // its rows.
     let records = head_writes(&store);
     assert_eq!(
         records.len(),
-        1,
-        "the five batches commit in one record: {records:#?}"
+        4,
+        "the five batches commit in a record for each run of one form: {records:#?}"
     );
     assert_eq!(
         slice_positions(provider).await,
@@ -6568,7 +6570,7 @@ async fn rows_and_files_batches_of_a_slice_commit_in_number_order_in_one_record(
     assert_eq!(
         collect_id_value_pairs(&ctx, &reopened, fixture.name).await,
         expected,
-        "a restart reads the batches the one record committed"
+        "a restart reads the batches the round committed"
     );
 }
 
@@ -8570,6 +8572,26 @@ impl StalledStore {
         HeldCommit { request, answer }
     }
 
+    /// Commit the batches encoded in `sent` in one round, from a task of its
+    /// own, and return once the store holds the round's first request `at`.
+    async fn commit_together_held_at(&self, at: HeldAt, sent: &[Vec<u8>]) -> HeldRound {
+        let (op, is_it) = Self::request(at);
+        let last = self.faults.held_ids().into_iter().max();
+        self.faults
+            .arm(op, is_it, object_store_sim::fault::Fault::Hold);
+        let answers = tokio::spawn({
+            let provider = self.provider().clone_for_write();
+            let sent = sent.to_vec();
+            async move { commit_together(&provider, &sent).await }
+        });
+        let request = soon(
+            "the store holds a request of the round",
+            self.faults.wait_held(last),
+        )
+        .await;
+        HeldRound { request, answers }
+    }
+
     /// Let `held` go on, and return its answer.
     async fn release(&self, held: HeldCommit) -> Result<StagedCommit> {
         self.faults
@@ -8649,6 +8671,13 @@ impl StalledStore {
 struct HeldCommit {
     request: u64,
     answer: tokio::task::JoinHandle<Result<StagedCommit>>,
+}
+
+/// A round of several batches the store holds a request of, and the task that
+/// waits for the batches' answers.
+struct HeldRound {
+    request: u64,
+    answers: tokio::task::JoinHandle<Vec<Result<StagedCommit>>>,
 }
 
 /// `work`, which is expected not to wait for a held request.
@@ -8776,6 +8805,177 @@ async fn a_rows_commit_whose_head_write_fails_adds_no_rows() {
 async fn a_rows_commit_whose_record_upload_fails_adds_no_rows() {
     a_held_rows_commit_that_fails_adds_no_rows("staged_rows_failed_record", HeldAt::RecordUpload)
         .await;
+}
+
+/// Queries that start while a round of files and rows commits answer wherever
+/// the store holds one of the round's head writes, from the log's state after
+/// one of the round's records: first without the round, then with its record
+/// of files, published before the record of rows is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queries_answer_through_every_head_write_of_a_round_of_files_and_rows() {
+    let store = StalledStore::new("staged_mixed_held", VortexConfig::default()).await;
+    let provider = store.provider();
+    let a1 = rows_batch(provider, &[1, 2], "a", 1, Some(STAGED_AT)).await;
+    assert_eq!(
+        provider.commit_staged_files(a1).await.expect("commit a1"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    let files = stage_as(provider, &[10, 11], "a", 2).await;
+    assert!(
+        files.inline.is_none() && !files.files.is_empty(),
+        "precondition: the batch declares files"
+    );
+    let rows = rows_batch(provider, &[20], "b", 1, Some(STAGED_AT)).await;
+    let sent = [files, rows].map(StagedBatch::encode);
+
+    let (op, is_it) = StalledStore::request(HeldAt::HeadWrite);
+    let mut held = store
+        .commit_together_held_at(HeldAt::HeadWrite, &sent)
+        .await;
+    // What a query read at each head write the store held, without repeats.
+    let mut read_while_held: Vec<Vec<(i64, i64)>> = Vec::new();
+    let answers = loop {
+        let read = soon(
+            "a query answers while the store holds a head write of the round",
+            collect_id_value_pairs(&store.ctx, provider, store.fixture.name),
+        )
+        .await;
+        if read_while_held.last() != Some(&read) {
+            read_while_held.push(read);
+        }
+        // The next head write is held too, before this one goes on.
+        store
+            .faults
+            .arm(op, is_it, object_store_sim::fault::Fault::Hold);
+        store
+            .faults
+            .deliver(held.request)
+            .await
+            .expect("the held request lands");
+        store
+            .faults
+            .respond(held.request)
+            .expect("answer the held request");
+        let next = soon("the round writes its head again or ends", async {
+            tokio::select! {
+                request = store.faults.wait_held(Some(held.request)) => Ok(request),
+                answers = &mut held.answers => Err(answers.expect("the round's task")),
+            }
+        })
+        .await;
+        match next {
+            Ok(request) => held.request = request,
+            Err(answers) => break answers,
+        }
+    };
+    // Nothing after the round is held: neither a write armed above that the
+    // round did not send, nor one sent as the round ended.
+    store.faults.clear_rules();
+    for request in store.faults.held_ids() {
+        if request > held.request {
+            let _ = store.faults.deliver(request).await;
+            let _ = store.faults.respond(request);
+        }
+    }
+
+    let answers: Vec<StagedCommit> = answers
+        .into_iter()
+        .map(|answer| answer.expect("each batch commits"))
+        .collect();
+    assert_eq!(answers, [2, 1].map(|rows| StagedCommit::Committed { rows }));
+    let before = rows_of([1, 2]);
+    let with_files = rows_of([1, 2, 10, 11]);
+    let with_rows = rows_of([1, 2, 10, 11, 20]);
+    assert!(
+        read_while_held == [before.clone(), with_files.clone()]
+            || read_while_held == [before, with_files, with_rows],
+        "queries read the table without the round, then with its record of files, and after \
+         the round's last record with its rows too: {read_while_held:?}"
+    );
+    let expected = [1, 2, 10, 11, 20];
+    store.expect_rows(&expected, "after the round").await;
+    store.expect_rows_after_restart(&expected).await;
+}
+
+/// When a record of a round of files and rows does not commit, the round
+/// records nothing after it: the batches of its later record are answered
+/// with that record's error, none of the round's rows appear, no slice's
+/// position moves, and each batch commits once when it is sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_records_nothing_after_a_record_that_does_not_commit() {
+    let store = StalledStore::new("staged_mixed_failed", VortexConfig::default()).await;
+    let provider = store.provider();
+    let a1 = rows_batch(provider, &[1, 2], "a", 1, Some(STAGED_AT)).await;
+    assert_eq!(
+        provider.commit_staged_files(a1).await.expect("commit a1"),
+        StagedCommit::Committed { rows: 2 }
+    );
+    let files = stage_as(provider, &[10, 11], "a", 2).await;
+    assert!(
+        files.inline.is_none() && !files.files.is_empty(),
+        "precondition: the batch declares files"
+    );
+    let rows = rows_batch(provider, &[20], "b", 1, Some(STAGED_AT)).await;
+    let sent = [files, rows].map(StagedBatch::encode);
+
+    // The head write of the round's first record, slice a's files, and every
+    // retry of it fail; a head write after those would land.
+    let held = store
+        .commit_together_held_at(HeldAt::HeadWrite, &sent)
+        .await;
+    let (op, is_it) = StalledStore::request(HeldAt::HeadWrite);
+    let retries = 8;
+    let refused_before = store.faults.blocked().len();
+    for _ in 0..retries {
+        store
+            .faults
+            .arm(op, is_it, object_store_sim::fault::Fault::Fail);
+    }
+    store
+        .faults
+        .drop_response(held.request)
+        .expect("fail the held request");
+    let errors: Vec<String> = soon("the failed round answers", held.answers)
+        .await
+        .expect("the round's task")
+        .into_iter()
+        .map(|answer| match answer {
+            Ok(committed) => format!("committed: {committed:?}"),
+            Err(error) => error.to_string(),
+        })
+        .collect();
+    assert_eq!(
+        store.faults.blocked().len() - refused_before,
+        retries,
+        "precondition: every retry of the first record was refused, and the store refused \
+         nothing else: {errors:?}"
+    );
+    assert_eq!(
+        errors[1], errors[0],
+        "the batch of the later record is answered with the first record's error"
+    );
+    assert!(
+        !errors[0].starts_with("committed"),
+        "the first record's batch did not commit: {errors:?}"
+    );
+    store
+        .expect_rows(&[1, 2], "after the round's first record failed")
+        .await;
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("a", 1)],
+        "no slice's position moved"
+    );
+
+    let answers: Vec<StagedCommit> = commit_together(provider, &sent)
+        .await
+        .into_iter()
+        .map(|answer| answer.expect("each batch commits when it is sent again"))
+        .collect();
+    assert_eq!(answers, [2, 1].map(|rows| StagedCommit::Committed { rows }));
+    let expected = [1, 2, 10, 11, 20];
+    store.expect_rows(&expected, "after the resend").await;
+    store.expect_rows_after_restart(&expected).await;
 }
 
 /// Between the commit of a round and the step that publishes its rows, the
@@ -9578,6 +9778,12 @@ async fn a_rows_batch_checked_before_a_takeover_and_a_take_back_commits_its_rows
         .expect("the round ends")
         .expect("the commit task ran");
 
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        rows_of([1, 20, 21]),
+        "the table that took the dataset back reads each of the batch's rows once (the round \
+         answered {answer:?})"
+    );
     let restart_ctx = SessionContext::new();
     let restarted = fixture.reopen(&restart_ctx).await;
     assert_eq!(
@@ -9604,33 +9810,76 @@ async fn a_rows_batch_checked_before_a_takeover_and_a_take_back_commits_its_rows
     );
 }
 
-/// Arms the hook a staged round runs between its reservation and its record,
-/// to read which of the table's locks are free there: `(the visibility lock,
-/// the listing fence)`, `true` for one a scan or another write could take.
-fn locks_free_while_a_round_records(
-    provider: &CayenneTableProvider,
-) -> Arc<std::sync::Mutex<Option<(bool, bool)>>> {
-    let seen = Arc::new(std::sync::Mutex::new(None));
+/// What a staged round's hooks read of the table's locks each time they fire:
+/// `(the visibility lock, the listing fence)`, `true` for one a scan or
+/// another write could take.
+type LocksFree = Arc<std::sync::Mutex<Vec<(bool, bool)>>>;
+
+/// Arms the hook a staged round runs between a record's reservation and the
+/// first change it buffers, every time it fires, to read which of the table's
+/// locks are free there.
+fn locks_free_while_a_round_records(provider: &CayenneTableProvider) -> LocksFree {
+    let seen = LocksFree::default();
+    arm_locks_free_while_a_round_records(provider, Arc::clone(&seen));
+    seen
+}
+
+fn arm_locks_free_while_a_round_records(provider: &CayenneTableProvider, seen: LocksFree) {
     let probe = provider.clone_for_write();
-    let out = Arc::clone(&seen);
     *provider.test_staged_round_checked_hook.lock() = Some(Box::new(move || {
         Box::pin(async move {
             let visibility = probe.visibility_lock_arc().try_lock().is_ok();
             let fence = probe.listing_fence.try_read().is_ok();
-            *out.lock().expect("the probe's result") = Some((visibility, fence));
+            seen.lock()
+                .expect("the probe's results")
+                .push((visibility, fence));
+            arm_locks_free_while_a_round_records(&probe, seen);
         })
     }));
+}
+
+/// What an ordered scan on a cold listing read, and which of the table's
+/// locks were free, each time a staged round reached the point between a
+/// record's commit and its publish: `(ids, the visibility lock, the listing
+/// fence)`.
+type ScansBeforePublish = Arc<std::sync::Mutex<Vec<(Vec<i64>, bool, bool)>>>;
+
+/// Arms the hook a staged round runs after a record's commit returned and
+/// before it publishes that record's rows, every time it fires.
+fn scans_between_commit_and_publish(
+    provider: &CayenneTableProvider,
+    name: &'static str,
+) -> ScansBeforePublish {
+    let seen = ScansBeforePublish::default();
+    arm_scan_between_commit_and_publish(provider, name, Arc::clone(&seen));
     seen
 }
 
-/// What a staged round holds while it records and commits follows from what
-/// it records. A round of files holds the visibility lock and leaves the
-/// listing fence free, so scans do not wait for its commit. A round of rows
-/// holds neither. A round that records files and rows holds both: a scan that
-/// listed the committed manifest before the publish would read the record's
-/// files without the inline rows of the same record.
+fn arm_scan_between_commit_and_publish(
+    provider: &CayenneTableProvider,
+    name: &'static str,
+    seen: ScansBeforePublish,
+) {
+    let scanner = provider.clone_for_write();
+    *provider.test_staged_round_committed_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let visibility = scanner.visibility_lock_arc().try_lock().is_ok();
+            let fence = scanner.listing_fence.try_read().is_ok();
+            let ids = ordered_ids_on_a_cold_listing(&scanner, name).await;
+            seen.lock()
+                .expect("the scans' results")
+                .push((ids, visibility, fence));
+            arm_scan_between_commit_and_publish(&scanner, name, seen);
+        })
+    }));
+}
+
+/// No staged round holds the listing fence while it records, so scans do not
+/// wait for its commit. A round of files holds the visibility lock. A round
+/// of rows holds neither. A round of files and rows records one after the
+/// other, each as a round of its own kind does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_round_holds_the_listing_fence_across_its_commit_only_for_files_with_rows() {
+async fn a_round_leaves_the_listing_fence_free_while_it_records() {
     let ctx = SessionContext::new();
     let fixture = Fixture::keeping_rows_inline(
         "staged_round_locks",
@@ -9641,9 +9890,7 @@ async fn a_round_holds_the_listing_fence_across_its_commit_only_for_files_with_r
     .await;
     let provider = &fixture.provider;
     insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
-    let seen = |probe: Arc<std::sync::Mutex<Option<(bool, bool)>>>| {
-        probe.lock().expect("the probe's result").take()
-    };
+    let seen = |probe: LocksFree| std::mem::take(&mut *probe.lock().expect("the probe's results"));
 
     let files = stage_as(provider, &[10, 11], "a", 1).await;
     assert!(
@@ -9659,7 +9906,7 @@ async fn a_round_holds_the_listing_fence_across_its_commit_only_for_files_with_r
     );
     assert_eq!(
         seen(probe),
-        Some((false, true)),
+        vec![(false, true)],
         "a round of files holds the visibility lock and leaves the fence free"
     );
 
@@ -9673,7 +9920,7 @@ async fn a_round_holds_the_listing_fence_across_its_commit_only_for_files_with_r
     );
     assert_eq!(
         seen(probe),
-        Some((true, true)),
+        vec![(true, true)],
         "a round of rows holds neither lock while it records"
     );
 
@@ -9694,12 +9941,99 @@ async fn a_round_holds_the_listing_fence_across_its_commit_only_for_files_with_r
     );
     assert_eq!(
         seen(probe),
-        Some((false, false)),
-        "a round of files and rows holds the visibility lock and the fence"
+        vec![(false, true), (true, true)],
+        "the round records its files, then its rows, each as a round of that kind does"
     );
     assert_eq!(
         collect_id_value_pairs(&ctx, provider, fixture.name).await,
         rows_of([1, 10, 11, 12, 13, 14, 15])
+    );
+}
+
+/// A round that holds batches of files and batches that carry their rows
+/// commits a record for each run of one kind and publishes it before it
+/// records the next. A scan between a record's commit and its publish reads
+/// the log's state after one of the round's records: never a record's files
+/// without the rows the slice committed ahead of them. No record's commit is
+/// under the listing fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_of_files_and_rows_commits_a_record_for_each_kind() {
+    const NAME: &str = "staged_round_kinds";
+    let ctx = SessionContext::new();
+    let store = Arc::new(PanicStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
+    ));
+    let fixture = Fixture::keeping_rows_inline(
+        NAME,
+        &ctx,
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+
+    // Slice a sends rows, then files; slice b sends files. The round's first
+    // record holds a's rows, its second the files of both.
+    let a1 = rows_batch(provider, &[10], "a", 1, Some(STAGED_AT)).await;
+    let a2 = stage_as(provider, &[11, 12], "a", 2).await;
+    let b1 = stage_as(provider, &[20], "b", 1).await;
+    assert!(
+        [&a2, &b1]
+            .iter()
+            .all(|batch| batch.inline.is_none() && !batch.files.is_empty()),
+        "precondition: the batches numbered a2 and b1 declare files"
+    );
+    let [a1, a2, b1] = [a1, a2, b1].map(StagedBatch::encode);
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+
+    let scans = scans_between_commit_and_publish(provider, NAME);
+    store.arm(None);
+    // Each scan takes the listing fence, so a round holding it at a record's
+    // commit never ends.
+    let answers: Vec<StagedCommit> = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        commit_together(provider, &[b1, a2, a1]),
+    )
+    .await
+    .expect("the round ends: it does not hold the listing fence when a record's commit returns")
+    .into_iter()
+    .map(|answer| answer.expect("each batch commits"))
+    .collect();
+    assert_eq!(
+        answers,
+        [1, 2, 1].map(|rows| StagedCommit::Committed { rows })
+    );
+    assert_eq!(
+        std::mem::take(&mut *scans.lock().expect("the scans' results")),
+        vec![
+            (vec![1], true, true),
+            (vec![1, 10, 11, 12, 20], false, true)
+        ],
+        "(what a scan read, the visibility lock free, the fence free) after each record's \
+         commit and before its publish: the rows are not read before their publish, and the \
+         files are read with the rows committed ahead of them"
+    );
+    let records = head_writes(&store);
+    assert_eq!(
+        records.len(),
+        2,
+        "the round commits a record of rows and a record of files: {records:#?}"
+    );
+    assert_eq!(
+        slice_positions(provider).await,
+        vec![slice_position("a", 2), slice_position("b", 1)]
+    );
+    let expected = rows_of([1, 10, 11, 12, 20]);
+    assert_eq!(collect_id_value_pairs(&ctx, provider, NAME).await, expected);
+    let reopened = fixture.reopen(&ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, NAME).await,
+        expected,
+        "a restart reads the batches the round committed"
     );
 }
 

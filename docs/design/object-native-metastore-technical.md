@@ -1371,9 +1371,11 @@ write, the object-native placement did not show the file. The same test counted
   A round whose batches all carry their rows adds no file: it holds neither
   the visibility lock nor the fence until its record committed, and takes
   both to publish its inline entries, which no scan reads before that. A
-  round that records files and rows holds both from before it records
-  anything until the publish, so no scan reads the record's files without the
-  inline rows of the same record.
+  round that holds batches of files and batches that carry their rows commits
+  one record for each run of one kind, in the slices' number order, and
+  publishes each before it records the next: one record holding both would
+  show a scan its files without its inline rows, or keep the fence, and every
+  query that starts meanwhile, through its commit.
 - **Recovery has nothing to finish.** After a crash, a keyed write is either in
   a committed record or not at all. Files it uploaded with no record are
   orphans. At open, an inactive tombstone stays inactive, because no record
