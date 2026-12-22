@@ -1298,50 +1298,48 @@ impl GitClient {
     }
 }
 
-/// The directory name of a repository's default cache: the readable form of its URL, then a digest
-/// of the URL without its credentials. The readable form alone is not unique, because `/`, `:` and
-/// `_` all read as `_`, so `host/a/b_c` and `host/a_b/c` would share one clone.
+/// The repository a Git URL names, as one spelling: without HTTP(S) credentials, which can change
+/// while the repository does not, a trailing slash, or a hosted repository's `.git` suffix.
+///
+/// Everything else can name a different repository or connection, so it is kept: an SSH user, whose
+/// home directory relative paths start from; the scheme, so that a clone made over `http` does not
+/// serve an `https` dataset; and `.git` on a local path, where both directories can exist.
+fn repository_identity(repo_url: &str) -> String {
+    let trim = |path: &str, hosted: bool| {
+        let path = path.trim_end_matches('/');
+        let stem = path.strip_suffix(".git").filter(|_| hosted);
+        stem.unwrap_or(path).to_string()
+    };
+    let Ok(mut url) = Url::parse(repo_url) else {
+        // `git@host:org/repo`, which is not a URL.
+        return trim(repo_url, repo_url.contains('@'));
+    };
+    // These fail only for a URL without a host, which has no user or password.
+    let _ = url.set_password(None);
+    if matches!(url.scheme(), "http" | "https") {
+        let _ = url.set_username("");
+    }
+    let hosted = url.host_str().is_some_and(|host| !host.is_empty());
+    let path = trim(url.path(), hosted);
+    url.set_path(&path);
+    url.to_string()
+}
+
+/// The directory name of a repository's default cache: a readable form of its identity, then a
+/// digest of it. The readable form alone is not unique, because `/`, `:` and `_` all read as `_`,
+/// so `host/a/b_c` and `host/a_b/c` would share one clone.
 fn default_cache_dir_name(repo_url: &str) -> String {
-    let url = sanitize_repo_url(repo_url);
-    let readable = url
+    let identity = repository_identity(repo_url);
+    let readable = identity
         .replace("https://", "")
         .replace("git@", "")
         .replace([':', '/'], "_");
-    let digest = Sha256::digest(url.as_bytes());
+    let digest = Sha256::digest(identity.as_bytes());
     let suffix = digest[..8].iter().fold(String::new(), |mut hex, byte| {
         let _ = write!(hex, "{byte:02x}");
         hex
     });
     format!("{readable}-{suffix}")
-}
-
-/// What a Git URL locates, however it is spelled: the host, an explicit port, and the path without
-/// surrounding slashes. The scheme and user are left out, so the HTTPS and SSH URLs of one
-/// repository are the same location. A `.git` suffix is left out only with a host: servers answer
-/// for either form, but two local directories can differ in it alone.
-fn repository_location(url: &str) -> (String, Option<u16>, String) {
-    let trim = |host: &str, path: &str| {
-        let path = path.trim_matches('/');
-        let path = match path.strip_suffix(".git") {
-            Some(stem) if !host.is_empty() => stem,
-            _ => path,
-        };
-        path.to_string()
-    };
-    if let Ok(parsed) = Url::parse(url) {
-        let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-        let path = trim(&host, parsed.path());
-        return (host, parsed.port(), path);
-    }
-    // `git@host:org/repo`, which is not a URL.
-    let (authority, path) = url.split_once(':').unwrap_or(("", url));
-    let host = authority
-        .rsplit('@')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let path = trim(&host, path);
-    (host, None, path)
 }
 
 /// Refuse a cache directory that holds a clone of another repository. Its rows would otherwise be
@@ -1351,7 +1349,7 @@ fn ensure_clone_of(repo: &Repository, cache_path: &Path, repo_url: &str) -> Resu
     let config = repo.config().context(GitSnafu)?;
     let cached_url = config.get_string("remote.origin.url").context(GitSnafu)?;
     ensure!(
-        repository_location(&cached_url) == repository_location(repo_url),
+        repository_identity(&cached_url) == repository_identity(repo_url),
         CacheHoldsAnotherRepositorySnafu {
             cache_path: cache_path.display().to_string(),
             cached_url: sanitize_repo_url(&cached_url),
@@ -2432,13 +2430,21 @@ mod tests {
     }
 
     #[test]
-    fn repositories_do_not_share_a_default_cache_directory() {
+    fn different_repositories_never_share_a_default_cache_directory() {
         let urls = [
             "https://example.com/a/b_c",
             "https://example.com/a_b/c",
             "https://example.com/a:b/c",
-            "git@example.com:a/b_c",
+            "https://example.com/A/b_c",
+            "https://example.com:8443/a/b_c",
             "http://example.com/a/b_c",
+            "git@example.com:a/b_c",
+            "alice@example.com:a/b_c",
+            "ssh://git@example.com/a/b_c",
+            "ssh://alice@example.com/~/repo",
+            "ssh://bob@example.com/~/repo",
+            "file:///srv/repo",
+            "file:///srv/repo.git",
         ];
         let names: std::collections::HashSet<_> =
             urls.iter().map(|url| default_cache_dir_name(url)).collect();
@@ -2446,56 +2452,34 @@ mod tests {
         for name in &names {
             assert!(!name.contains(['/', ':']), "one path component: {name}");
         }
-        // The digest is `printf %s https://example.com/a/b_c | shasum -a 256`, and credentials
-        // reach neither it nor the readable part.
-        for url in [urls[0], "https://user:s3cret@example.com/a/b_c"] {
+    }
+
+    #[test]
+    fn one_repository_has_one_identity_however_its_url_is_spelled() {
+        for url in [
+            "https://example.com/a/b_c",
+            "https://example.com/a/b_c.git",
+            "https://example.com/a/b_c/",
+            "https://Example.com:443/a/b_c",
+            "https://user:s3cret@example.com/a/b_c",
+            "https://rotated@example.com/a/b_c.git",
+        ] {
+            assert_eq!(repository_identity(url), "https://example.com/a/b_c");
+            // The digest is `printf %s https://example.com/a/b_c | shasum -a 256`.
             assert_eq!(
                 default_cache_dir_name(url),
                 "example.com_a_b_c-b1d957e520b4dae6"
             );
         }
-    }
-
-    #[test]
-    fn a_repository_location_ignores_only_how_the_url_is_spelled() {
-        let same = [
-            "https://example.com/org/repo",
-            "https://example.com/org/repo.git",
-            "https://example.com/org/repo/",
-            "https://user:token@Example.com/org/repo",
-            "git@example.com:org/repo.git",
-            "ssh://git@example.com/org/repo",
-        ];
-        for url in same {
-            assert_eq!(
-                repository_location(url),
-                ("example.com".to_string(), None, "org/repo".to_string()),
-                "{url}"
-            );
-        }
-        for url in [
-            "https://example.com/org/repo2",
-            "https://example.com/Org/repo",
-            "https://example.org/org/repo",
-            "https://example.com:8443/org/repo",
-            "git@example.org:org/repo",
-            "file:///org/repo",
+        for (url, identity) in [
+            ("git@example.com:a/b.git", "git@example.com:a/b"),
+            (
+                "ssh://git:s3cret@example.com/a/b.git",
+                "ssh://git@example.com/a/b",
+            ),
+            ("file:///srv/repo/", "file:///srv/repo"),
         ] {
-            assert_ne!(
-                repository_location(url),
-                repository_location(same[0]),
-                "{url}"
-            );
+            assert_eq!(repository_identity(url), identity);
         }
-        assert_ne!(
-            repository_location("file:///srv/repo"),
-            repository_location("file:///srv/repo.git"),
-            "two local directories"
-        );
-        assert_eq!(
-            repository_location("file:///srv/repo/"),
-            repository_location("/srv/repo"),
-            "a clone made from a path"
-        );
     }
 }
