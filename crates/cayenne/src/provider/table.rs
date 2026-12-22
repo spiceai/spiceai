@@ -6974,11 +6974,18 @@ struct SubsetRewriteCarry {
 }
 
 /// The type a column of `data_type` holds its values in: through any
-/// dictionary or run-end encoding, the type of the values encoded.
+/// dictionary or run-end encoding, the type of the values encoded, with a
+/// string or binary type in its plain form whatever the layout of its offsets
+/// or views (`Utf8View` and `LargeUtf8` as `Utf8`, `BinaryView` and
+/// `LargeBinary` as `Binary`).
 fn value_type(data_type: &DataType) -> &DataType {
+    static STRING: DataType = DataType::Utf8;
+    static BINARY: DataType = DataType::Binary;
     match data_type {
         DataType::Dictionary(_, values) => value_type(values),
         DataType::RunEndEncoded(_, values) => value_type(values.data_type()),
+        DataType::Utf8View | DataType::LargeUtf8 => &STRING,
+        DataType::BinaryView | DataType::LargeBinary => &BINARY,
         other => other,
     }
 }
@@ -11522,8 +11529,9 @@ impl CayenneTableProvider {
 
     /// Refuse, with [`Error::PlannedAtReplacedSchema`], rows a caller built in
     /// `rows` when a column's type there (an encoded column's, the type of the
-    /// values it encodes) is one a retyping overwrite replaced and that the
-    /// column's type now does not read as it is: rows built from a plan made
+    /// values it encodes; a string or binary view's, the plain type) is one a
+    /// retyping overwrite replaced and that the column's type now does not read
+    /// as it is: rows built from a plan made
     /// before the table changed the column
     /// ([`Self::overwrite_with_schema`]). Any other difference from the
     /// table's schema stays the write's to resolve, as it was. Called by an
@@ -11562,7 +11570,8 @@ impl CayenneTableProvider {
             let Ok(now) = live.schema.field_with_name(field.name()) else {
                 continue;
             };
-            // An encoded column holds its values in the type it encodes.
+            // An encoded column holds its values in the type it encodes, and a
+            // view its strings or bytes in the plain type.
             let held = value_type(field.data_type());
             let reads_as = |to: &DataType| {
                 let to = value_type(to);

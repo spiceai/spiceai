@@ -6577,14 +6577,18 @@ fn timestamp_rows(schema: &SchemaRef, ids: &[i64]) -> SendableRecordBatchStream 
 /// `at` naive, private to this instance so that it can be retyped, and taking
 /// staged batches.
 async fn retypable_table(ctx: &SessionContext, name: &str) -> CayenneTableProvider {
-    retypable_table_in(ctx, name, timestamp_schema(false)).await
+    let provider = retypable_table_in(ctx, name, timestamp_schema(false), Vec::new()).await;
+    assert!(provider.stages_files(), "the table takes staged batches");
+    provider
 }
 
-/// [`retypable_table`], in `schema`.
+/// [`retypable_table`], in `schema`, keyed by `primary_key`; a keyed table
+/// takes no staged batches.
 async fn retypable_table_in(
     ctx: &SessionContext,
     name: &str,
     schema: SchemaRef,
+    primary_key: Vec<String>,
 ) -> CayenneTableProvider {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let catalog = open_catalog(&bucket).await;
@@ -6593,13 +6597,13 @@ async fn retypable_table_in(
         catalog.datasets_prefix(),
         new_dataset_folder(name)
     );
-    let provider = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
+    CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
         .with_object_store(Fixture::store_config(&bucket, &data_url))
         .private_to_this_instance()
         .create(CreateTableOptions {
             table_name: name.to_string(),
             schema,
-            primary_key: Vec::new(),
+            primary_key,
             on_conflict: None,
             base_path: data_url.clone(),
             partition_column: None,
@@ -6611,9 +6615,7 @@ async fn retypable_table_in(
             },
         })
         .await
-        .expect("create the object-native table");
-    assert!(provider.stages_files(), "the table takes staged batches");
-    provider
+        .expect("create the object-native table")
 }
 
 /// The rows `name` holds, `(id, at)` sorted by id, after checking each batch
@@ -6909,14 +6911,17 @@ async fn reals_held(
 /// from `Float64` to `Float32`, which holds `1 + 2^-52` as `1`. A retyping back
 /// to `Float64` before the commit leaves the rows in the table's types again,
 /// so the commit refuses, as a write conflict, an upsert whose table changed
-/// its schema after its rows were checked. The table then holds the last
-/// retyping's rows alone, at its schema.
+/// its schema after its rows were checked. An append after the last retyping
+/// rebuilds the table's keys, so the commit's check of the keys it read and
+/// writes finds no conflict of its own: the refusal is the schema's. The table
+/// then holds the last retyping's rows and the append's, at its schema.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upsert_written_across_two_retypings_is_refused() {
     let ctx = SessionContext::new();
     let name = "upsert_across_retypings";
     let doubles = real_schema(DataType::Float64);
-    let provider = retypable_table_in(&ctx, name, Arc::clone(&doubles)).await;
+    let provider =
+        retypable_table_in(&ctx, name, Arc::clone(&doubles), vec!["id".to_string()]).await;
     let table = provider.clone_for_write();
     let (to_singles_tx, to_singles_rx) = tokio::sync::oneshot::channel();
     *provider.test_staged_upsert_checked_hook.lock() = Some(Box::new(move || {
@@ -6947,6 +6952,27 @@ async fn an_upsert_written_across_two_retypings_is_refused() {
         .overwrite_with_schema(real_rows(&doubles, &[(8, 8.25)]), 1, &doubles)
         .await
         .expect("the retyping back to Float64");
+    let append = provider
+        .insert_into(
+            &ctx.state(),
+            MemorySourceConfig::try_new_exec(
+                &[vec![
+                    datafusion::physical_plan::common::collect(real_rows(&doubles, &[(9, 9.25)]))
+                        .await
+                        .expect("the append's rows")
+                        .remove(0),
+                ]],
+                Arc::clone(&doubles),
+                None,
+            )
+            .expect("the append's source"),
+            InsertOp::Append,
+        )
+        .await
+        .expect("the append's plan");
+    collect(append, ctx.task_ctx())
+        .await
+        .expect("an append at the last retyping's schema");
     match staged.commit(std::collections::HashSet::new(), true).await {
         Err(Error::WriteConflict { table }) => {
             assert_eq!(table, name, "the refusal names the dataset");
@@ -6966,7 +6992,7 @@ async fn an_upsert_written_across_two_retypings_is_refused() {
     );
     assert_eq!(
         reals_held(&ctx, &provider, name).await,
-        vec![(8, Some(8.25))],
-        "the table holds the last retyping's rows alone"
+        vec![(8, Some(8.25)), (9, Some(9.25))],
+        "the table holds the last retyping's rows and the append's"
     );
 }

@@ -1615,7 +1615,7 @@ fn numbers(schema: &SchemaRef, ids: std::ops::Range<i64>) -> RecordBatch {
 /// dictionary, or runs: its rows are in the column's type, not in the one it
 /// replaced, which `Int32` widens to. The table then holds exactly those rows,
 /// NULLs included, at its schema. The inline tier refuses a dictionary of
-/// dictionaries ([`stores`]).
+/// dictionaries ([`stores`]) and keeps the rows it held.
 async fn encoded_in_the_narrowed_type(
     fixture: TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1641,6 +1641,7 @@ async fn encoded_in_the_narrowed_type(
                 &narrow,
             )
             .await?;
+        let mut held = 10..20;
         for (round, encoding) in (0_i64..).zip(ENCODINGS) {
             let context = format!("{narrowed}, {encoding:?}");
             let ids = 20 + round * 10..30 + round * 10;
@@ -1648,18 +1649,18 @@ async fn encoded_in_the_narrowed_type(
             let written = table
                 .begin_overwrite(common::single_batch_stream(rows), 4)
                 .await;
-            if !stores(layout, encoding) {
-                assert_not_stored(written, &context);
-                continue;
-            }
-            let prepared = written
-                .map_err(|refusal| {
+            if stores(layout, encoding) {
+                let prepared = written.map_err(|refusal| {
                     format!(
                         "{context}: an overwrite of encoded Int32 into an Int32 column was refused: {refusal}"
                     )
                 })?;
-            prepared.apply_owned_txn().await?;
-            prepared.finish().await?;
+                prepared.apply_owned_txn().await?;
+                prepared.finish().await?;
+                held = ids;
+            } else {
+                assert_not_stored(written, &context);
+            }
             assert_eq!(table.table_schema(), narrow, "{context}: the live schema");
             let answered = ctx
                 .sql(&format!("SELECT id, n FROM {narrowed} ORDER BY id"))
@@ -1688,7 +1689,8 @@ async fn encoded_in_the_narrowed_type(
                         .map(|row| (ids.value(row), n.is_valid(row).then(|| n.value(row)))),
                 );
             }
-            let expected: Vec<(i64, Option<i32>)> = ids
+            let expected: Vec<(i64, Option<i32>)> = held
+                .clone()
                 .map(|id| {
                     (
                         id,
@@ -1703,6 +1705,207 @@ async fn encoded_in_the_narrowed_type(
                 "{context}: the stored schema"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_string_view_follows_the_type_it_views_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, string_views)
+}
+
+#[test]
+fn a_string_view_follows_the_type_it_views_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::ObjectNative, string_views)
+}
+
+/// `id`, and `s` in `s_type`.
+fn strings_schema(s_type: DataType) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", s_type, true),
+    ]))
+}
+
+/// `rows` with `s` in `s_type`: `Utf8`, a `Utf8View`, a dictionary of a
+/// `Utf8View`, or `Int64`, which takes the string's number.
+fn strings(s_type: &DataType, rows: &[(i64, &str)]) -> RecordBatch {
+    let ids: arrow::array::ArrayRef = Arc::new(Int64Array::from(
+        rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+    ));
+    let values = rows.iter().map(|(_, s)| *s);
+    let column: arrow::array::ArrayRef = match s_type {
+        DataType::Utf8 => Arc::new(arrow::array::StringArray::from_iter_values(values)),
+        DataType::Utf8View => Arc::new(arrow::array::StringViewArray::from_iter_values(values)),
+        DataType::Int64 => Arc::new(Int64Array::from(
+            values
+                .map(|s| s.parse::<i64>().expect("a number"))
+                .collect::<Vec<_>>(),
+        )),
+        DataType::Dictionary(_, _) => encode(
+            &(Arc::new(arrow::array::StringViewArray::from_iter_values(values))
+                as arrow::array::ArrayRef),
+            Encoding::Dictionary,
+        ),
+        other => panic!("no strings in {other}"),
+    };
+    let schema = strings_schema(column.data_type().clone());
+    RecordBatch::try_new(schema, vec![ids, column]).expect("rows in their schema")
+}
+
+/// The rows a fresh query of `name` returns, `(id, s)` by id, `s` cast to
+/// `Utf8`, after checking the query answers `s` in a string type or, when
+/// `integers`, in `Int64`.
+async fn strings_held(
+    ctx: &SessionContext,
+    name: &str,
+    integers: bool,
+) -> Result<Vec<(i64, Option<String>)>, Box<dyn std::error::Error>> {
+    let answered = ctx
+        .sql(&format!("SELECT id, s FROM {name} ORDER BY id"))
+        .await?
+        .collect()
+        .await?;
+    let mut rows = Vec::new();
+    for batch in &answered {
+        let answered_in = batch.schema().field(1).data_type().clone();
+        assert_eq!(
+            answered_in == DataType::Int64,
+            integers,
+            "{name}: the type a fresh query answers `s` in, {answered_in}"
+        );
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("id is Int64")?;
+        let s = arrow::compute::cast(batch.column(1), &DataType::Utf8)?;
+        let s = s
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .ok_or("`s` cast to Utf8")?;
+        rows.extend((0..batch.num_rows()).map(|row| {
+            (
+                ids.value(row),
+                s.is_valid(row).then(|| s.value(row).to_string()),
+            )
+        }));
+    }
+    Ok(rows)
+}
+
+/// The type rows hold a string view column in is the string type it views.
+/// After a retyping took `s` from `Utf8` to `Int64`, an overwrite whose `s`
+/// is a `Utf8View`, plain or dictionary-encoded, is refused naming the column,
+/// and the table holds exactly the retyping's rows. After a retyping back to
+/// `Utf8`, an overwrite whose `s` is a `Utf8View` is taken, exactly.
+async fn string_views(fixture: TestFixture) -> Result<(), Box<dyn std::error::Error>> {
+    let views = [
+        DataType::Utf8View,
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8View)),
+    ];
+    for (layout, config) in layouts() {
+        let name = format!("{TABLE}_strings_{layout}");
+        let ctx = SessionContext::new();
+        let table = create(
+            &fixture,
+            &ctx,
+            &name,
+            strings_schema(DataType::Utf8),
+            Vec::new(),
+            config,
+        )
+        .await?;
+        common::insert_batch(&table, strings(&DataType::Utf8, &[(1, "1"), (2, "2")])).await?;
+        let integers = strings_schema(DataType::Int64);
+        let retyped = [(3, "3"), (4, "4")];
+        table
+            .overwrite_with_schema(
+                common::single_batch_stream(strings(&DataType::Int64, &retyped)),
+                4,
+                &integers,
+            )
+            .await?;
+        let as_held = |rows: &[(i64, &str)]| -> Vec<(i64, Option<String>)> {
+            rows.iter()
+                .map(|(id, s)| (*id, Some((*s).to_string())))
+                .collect()
+        };
+        for view in &views {
+            let context = format!("{name}, {view}");
+            let stale = strings(view, &[(10, "42")]);
+            let planned = stale.schema().field(1).data_type().clone();
+            match table
+                .begin_overwrite(common::single_batch_stream(stale), 4)
+                .await
+            {
+                Ok(prepared) => {
+                    let committed = prepared.apply_owned_txn().await;
+                    let finished = prepared.finish().await;
+                    let now = strings_held(&ctx, &name, true).await;
+                    panic!(
+                        "{context}: an overwrite of string views began after the retyping to Int64; its commit gave {committed:?}, its publish {finished:?}, and the table now answers {now:?}"
+                    );
+                }
+                Err(cayenne::provider::Error::PlannedAtReplacedSchema {
+                    table: refused,
+                    column,
+                    planned: refused_planned,
+                    current,
+                }) => assert_eq!(
+                    (
+                        refused.as_str(),
+                        column.as_str(),
+                        &refused_planned,
+                        &current
+                    ),
+                    (name.as_str(), "s", &planned, &DataType::Int64),
+                    "{context}: the refusal"
+                ),
+                Err(other) => panic!(
+                    "{context}: expected the planned-at-replaced-schema refusal, got {other}"
+                ),
+            }
+            assert_eq!(table.table_schema(), integers, "{context}: the live schema");
+            assert_eq!(
+                strings_held(&ctx, &name, true).await?,
+                as_held(&retyped),
+                "{context}: the rows a fresh query returns"
+            );
+        }
+        let back = strings_schema(DataType::Utf8);
+        table
+            .overwrite_with_schema(
+                common::single_batch_stream(strings(&DataType::Utf8, &[(5, "5")])),
+                4,
+                &back,
+            )
+            .await?;
+        let fresh = [(6, "six"), (7, "seven")];
+        let prepared = table
+            .begin_overwrite(
+                common::single_batch_stream(strings(&DataType::Utf8View, &fresh)),
+                4,
+            )
+            .await
+            .map_err(|refusal| {
+                format!(
+                    "{name}: an overwrite of string views into a Utf8 column was refused: {refusal}"
+                )
+            })?;
+        prepared.apply_owned_txn().await?;
+        prepared.finish().await?;
+        assert_eq!(table.table_schema(), back, "{name}: the live schema");
+        assert_eq!(
+            strings_held(&ctx, &name, false).await?,
+            as_held(&fresh),
+            "{name}: the rows a fresh query returns"
+        );
+        assert_eq!(
+            fixture.catalog.get_table(&name).await?.schema,
+            back,
+            "{name}: the stored schema"
+        );
     }
     Ok(())
 }
