@@ -488,10 +488,83 @@ fn written_rows(table_name: &str, batches: &[RecordBatch]) -> Result<u64, DataFu
     Ok(written)
 }
 
+/// The first volatile function `filters` call, by name: one whose value
+/// changes on each call, such as `random()`.
+pub(crate) fn first_volatile_function(filters: &[Expr]) -> Option<String> {
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    let mut found = None;
+    for filter in filters {
+        // The closure never fails.
+        let _ = filter.apply(|expr| {
+            if let Expr::ScalarFunction(function) = expr
+                && function.func.signature().volatility == datafusion_expr::Volatility::Volatile
+            {
+                found = Some(function.func.name().to_string());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        if found.is_some() {
+            break;
+        }
+    }
+    found
+}
+
+/// What an UPDATE whose WHERE clause calls `function`, a volatile function,
+/// is refused with.
+pub(crate) fn volatile_where_message(table_name: &str, function: &str) -> String {
+    format!(
+        "Failed to update dataset '{table_name}': its WHERE clause calls {function}(), which returns a different value on each call, so the rows to update can't be chosen once. Nothing was changed. Use a condition that doesn't call a volatile function."
+    )
+}
+
 fn unreported_rows_message(table_name: &str) -> String {
     format!(
         "Failed to update dataset '{table_name}': the write did not report how many rows it wrote. Report this at https://github.com/spiceai/spiceai/issues"
     )
+}
+
+async fn materialize_from_logical(
+    logical_plan: &LogicalPlan,
+    session_state: &SessionState,
+    table: &CayenneTableProvider,
+    validator: Option<&dyn UpdateValidator>,
+    context: Arc<TaskContext>,
+) -> Result<Vec<RecordBatch>, DataFusionError> {
+    let source_plan = session_state.create_physical_plan(logical_plan).await?;
+    let source_plan: Arc<dyn ExecutionPlan> = if source_plan
+        .properties()
+        .output_partitioning()
+        .partition_count()
+        > 1
+    {
+        Arc::new(CoalescePartitionsExec::new(source_plan))
+    } else {
+        source_plan
+    };
+    let provider: Arc<dyn TableProvider> = Arc::new(table.clone_for_write());
+    materialize(&source_plan, &provider, validator, context).await
+}
+
+async fn materialize(
+    source_plan: &Arc<dyn ExecutionPlan>,
+    table_provider: &Arc<dyn TableProvider>,
+    validator: Option<&dyn UpdateValidator>,
+    context: Arc<TaskContext>,
+) -> Result<Vec<RecordBatch>, DataFusionError> {
+    let source_stream = execute_stream(Arc::clone(source_plan), Arc::clone(&context))?;
+    let updated_batches: Vec<RecordBatch> = source_stream.try_collect().await?;
+    let target_schema = table_provider.schema();
+    let rows = updated_batches
+        .into_iter()
+        .map(|batch| arrow_tools::record_batch::try_cast_to(batch, Arc::clone(&target_schema)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(DataFusionError::from)?;
+    if let Some(validator) = validator {
+        validator.validate(&rows, context).await?;
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -503,6 +576,25 @@ mod written_rows_tests {
     }
 
     const UNREPORTED: &str = "Failed to update dataset 't': the write did not report how many rows it wrote. Report this at https://github.com/spiceai/spiceai/issues";
+
+    #[test]
+    fn a_volatile_where_clause_is_named_by_its_first_volatile_function() {
+        use datafusion_expr::{col, lit};
+        let random = || datafusion::functions::math::expr_fn::random();
+        let filters = vec![
+            col("id").gt(lit(5_i64)),
+            col("v").lt(lit(3_i64)).and(random().lt(lit(0.5))),
+        ];
+        assert_eq!(first_volatile_function(&filters).as_deref(), Some("random"));
+        // `now()` is the same value throughout a statement.
+        let stable = vec![col("ts").lt(datafusion::functions::datetime::expr_fn::now())];
+        assert_eq!(first_volatile_function(&stable), None);
+        assert_eq!(first_volatile_function(&[]), None);
+        assert_eq!(
+            volatile_where_message("t", "random"),
+            "Failed to update dataset 't': its WHERE clause calls random(), which returns a different value on each call, so the rows to update can't be chosen once. Nothing was changed. Use a condition that doesn't call a volatile function."
+        );
+    }
 
     #[test]
     fn counts_sum_across_batches() {
@@ -549,46 +641,4 @@ mod written_rows_tests {
             );
         }
     }
-}
-
-async fn materialize_from_logical(
-    logical_plan: &LogicalPlan,
-    session_state: &SessionState,
-    table: &CayenneTableProvider,
-    validator: Option<&dyn UpdateValidator>,
-    context: Arc<TaskContext>,
-) -> Result<Vec<RecordBatch>, DataFusionError> {
-    let source_plan = session_state.create_physical_plan(logical_plan).await?;
-    let source_plan: Arc<dyn ExecutionPlan> = if source_plan
-        .properties()
-        .output_partitioning()
-        .partition_count()
-        > 1
-    {
-        Arc::new(CoalescePartitionsExec::new(source_plan))
-    } else {
-        source_plan
-    };
-    let provider: Arc<dyn TableProvider> = Arc::new(table.clone_for_write());
-    materialize(&source_plan, &provider, validator, context).await
-}
-
-async fn materialize(
-    source_plan: &Arc<dyn ExecutionPlan>,
-    table_provider: &Arc<dyn TableProvider>,
-    validator: Option<&dyn UpdateValidator>,
-    context: Arc<TaskContext>,
-) -> Result<Vec<RecordBatch>, DataFusionError> {
-    let source_stream = execute_stream(Arc::clone(source_plan), Arc::clone(&context))?;
-    let updated_batches: Vec<RecordBatch> = source_stream.try_collect().await?;
-    let target_schema = table_provider.schema();
-    let rows = updated_batches
-        .into_iter()
-        .map(|batch| arrow_tools::record_batch::try_cast_to(batch, Arc::clone(&target_schema)))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(DataFusionError::from)?;
-    if let Some(validator) = validator {
-        validator.validate(&rows, context).await?;
-    }
-    Ok(rows)
 }

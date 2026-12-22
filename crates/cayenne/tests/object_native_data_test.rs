@@ -7806,3 +7806,102 @@ async fn sorted_rows_or_error(ctx: &SessionContext, name: &str) -> Result<Vec<(i
         })
         .collect())
 }
+
+/// An UPDATE whose WHERE clause calls a volatile function is refused before it
+/// writes anything: the rows it updates are chosen once for their new values
+/// and again to remove them, and `random()` would choose different rows each
+/// time, losing some and duplicating the keys of others. A volatile function
+/// in SET is computed once, so that UPDATE applies with every row and key kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_whose_where_clause_is_volatile_is_refused() {
+    let seeded: Vec<(i64, i64)> = (1..=100).map(|id| (id, id * 10)).collect();
+    for (label, config) in [
+        ("files", vortex_config()),
+        ("inline", VortexConfig::default()),
+    ] {
+        let (_setup, _catalog, _table, ctx) =
+            create_keyed_with_config("ledger", &["id"], None, config).await;
+        run(
+            &ctx,
+            "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+        )
+        .await;
+        for round in 0..20 {
+            let refused = ctx
+                .sql("UPDATE ledger SET v = v + 1 WHERE random() < 0.5")
+                .await
+                .expect("plan the statement");
+            let error = match refused.collect().await {
+                Err(error) => error.to_string(),
+                Ok(_) => {
+                    let rows = sorted_rows_or_error(&ctx, "ledger").await;
+                    let distinct = rows.as_ref().map(|rows| {
+                        rows.iter()
+                            .map(|(id, _)| *id)
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .len()
+                    });
+                    panic!(
+                        "{label} round {round}: the UPDATE was applied; the table now has {:?} rows and {distinct:?} distinct ids (seeded 100)",
+                        rows.as_ref().map(Vec::len)
+                    );
+                }
+            };
+            assert!(
+                error.contains("Failed to update dataset 'ledger': its WHERE clause calls random(), which returns a different value on each call, so the rows to update can't be chosen once. Nothing was changed. Use a condition that doesn't call a volatile function."),
+                "{label} round {round}: {error}"
+            );
+            assert_eq!(
+                sorted_rows_or_error(&ctx, "ledger").await,
+                Ok(seeded.clone()),
+                "{label} round {round}: the refused UPDATE changed no row"
+            );
+        }
+        let batches = ctx
+            .sql("UPDATE ledger SET v = CAST(random() * 1000 AS BIGINT) + 100000 WHERE id <= 50")
+            .await
+            .expect("plan the volatile SET")
+            .collect()
+            .await
+            .expect("a volatile SET applies");
+        assert_eq!(
+            update_row_count(&batches),
+            50,
+            "{label}: the volatile SET reports 50 rows"
+        );
+        let rows = sorted_rows_or_error(&ctx, "ledger").await.expect("read");
+        assert_eq!(
+            rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            (1..=100).collect::<Vec<_>>(),
+            "{label}: every key once after the volatile SET"
+        );
+        assert!(
+            rows[..50]
+                .iter()
+                .all(|(_, v)| (100_000..101_000).contains(v)),
+            "{label}: the 50 matched rows take new values: {:?}",
+            &rows[..50]
+        );
+        assert_eq!(
+            rows[50..],
+            seeded[50..],
+            "{label}: the other rows are unchanged"
+        );
+    }
+}
+
+/// The row count an UPDATE reports.
+fn update_row_count(batches: &[arrow::record_batch::RecordBatch]) -> u64 {
+    batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt64Array>()
+                .expect("a UInt64 count")
+                .values()
+                .to_vec()
+        })
+        .sum()
+}

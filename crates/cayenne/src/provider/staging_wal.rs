@@ -3347,6 +3347,25 @@ impl CayenneTableProvider {
     }
 }
 
+/// Record an append's data-file digests once its rows are visible. A failure
+/// does not fail the append: post-write maintenance records the files,
+/// hashing them then.
+async fn record_staged_append_digests(
+    table: &CayenneTableProvider,
+    moved_into: &str,
+    staged_digests: Vec<(String, u64, String)>,
+) {
+    if let Err(error) = table
+        .record_staged_plain_append_digests(moved_into, staged_digests)
+        .await
+    {
+        tracing::warn!(
+            "Failed to record the digests of an append's data files for table {}; post-write maintenance records them: {error}",
+            table.table_name(),
+        );
+    }
+}
+
 #[cfg(test)]
 mod record_tests {
     use super::{StagingWal, StagingWalTargetKind};
@@ -3447,25 +3466,6 @@ mod record_tests {
                 .to_string()
                 .contains("an inline flush's staging WAL names no staged file"),
             "{refused}"
-        );
-    }
-}
-
-/// Record an append's data-file digests once its rows are visible. A failure
-/// does not fail the append: post-write maintenance records the files,
-/// hashing them then.
-async fn record_staged_append_digests(
-    table: &CayenneTableProvider,
-    moved_into: &str,
-    staged_digests: Vec<(String, u64, String)>,
-) {
-    if let Err(error) = table
-        .record_staged_plain_append_digests(moved_into, staged_digests)
-        .await
-    {
-        tracing::warn!(
-            "Failed to record the digests of an append's data files for table {}; post-write maintenance records them: {error}",
-            table.table_name(),
         );
     }
 }

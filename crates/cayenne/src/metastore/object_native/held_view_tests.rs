@@ -146,7 +146,7 @@ async fn no_task_outside_a_scope_is_served_its_held_change() {
             let stop = Arc::clone(&stop);
             let observed = Arc::clone(&observed);
             tokio::spawn(async move {
-                let mut seen = Vec::new();
+                let mut held_rows = Vec::new();
                 while !stop.load(Ordering::Acquire) {
                     let leased = leased_inline_rows(&catalog, &table_id).await;
                     let buffered =
@@ -172,11 +172,11 @@ async fn no_task_outside_a_scope_is_served_its_held_change() {
                         });
                     observed.fetch_add(1, Ordering::Relaxed);
                     if (leased, buffered, committed, published) != (1, 1, 1, 1) {
-                        seen.push((leased, buffered, committed, published));
+                        held_rows.push((leased, buffered, committed, published));
                     }
                     tokio::task::yield_now().await;
                 }
-                seen
+                held_rows
             })
         })
         .collect();
@@ -242,20 +242,20 @@ async fn no_task_outside_a_scope_is_served_its_held_change() {
         holding.store(false, Ordering::Release);
     }
     stop.store(true, Ordering::Release);
-    let mut seen = Vec::new();
+    let mut held_rows = Vec::new();
     for observer in observers {
-        seen.extend(observer.await.expect("observer task"));
+        held_rows.extend(observer.await.expect("observer task"));
     }
     let observed = observed.load(Ordering::Relaxed);
     let served = served_to_scope.load(Ordering::Relaxed);
     eprintln!(
         "seed {seed}: {iterations} scopes, {cancelled_holding} cancelled while holding the lease, {served} scope reads of the held row, {observed} observer reads, {} saw a held row: {:?}",
-        seen.len(),
-        seen.iter().take(10).collect::<Vec<_>>()
+        held_rows.len(),
+        held_rows.iter().take(10).collect::<Vec<_>>()
     );
     assert!(
-        seen.is_empty(),
-        "observers saw a held row (leased, buffered, committed, published): {seen:?} (seed {seed})"
+        held_rows.is_empty(),
+        "observers saw a held row (leased, buffered, committed, published): {held_rows:?} (seed {seed})"
     );
     assert!(
         served > 0 && observed > 0 && cancelled_holding > 0,

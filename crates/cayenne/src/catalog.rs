@@ -1653,8 +1653,11 @@ struct Abandoning {
     current: Option<Arc<HeldChanges>>,
     /// Marks of an unknown outcome the abandons asked for, each with the held
     /// change it is about, settled once every abandon has run.
-    deferred: Vec<(Arc<HeldChanges>, Box<dyn FnOnce() + Send>)>,
+    deferred: Vec<DeferredMark>,
 }
+
+/// A mark of an unknown outcome, with the held change it is about.
+type DeferredMark = (Arc<HeldChanges>, Box<dyn FnOnce() + Send>);
 
 tokio::task_local! {
     static ABANDONING: std::cell::RefCell<Abandoning>;

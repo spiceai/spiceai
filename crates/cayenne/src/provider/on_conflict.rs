@@ -838,8 +838,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                     if let Some(prepared) = &mut prepared_file_delete {
                         prepared.catalog_commit_returned_error();
                     }
-                    self.table
-                        .release_replaced_inlined_entries(&awaiting_publish);
+                    awaiting_publish.release();
                     return Err(error);
                 }
             };
@@ -891,8 +890,7 @@ impl DeletionSink for InlineAwareDeletionSink {
                         self.table.hide_inline_rows_of_key_delete(removal);
                     }
                 }
-                self.table
-                    .release_replaced_inlined_entries(&awaiting_publish);
+                awaiting_publish.release();
                 if !inline_rewrite.is_empty() {
                     self.table.publish_inlined_rewrite(&inline_rewrite);
                 }

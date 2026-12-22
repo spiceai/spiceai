@@ -27038,7 +27038,7 @@ impl CayenneTableProvider {
         } else if let Some(removal) = inline_removal {
             self.hide_inline_rows_of_key_delete(removal);
         }
-        self.release_replaced_inlined_entries(awaiting_publish);
+        awaiting_publish.release();
         if !inline_rewrite.is_empty() {
             self.publish_inlined_rewrite(inline_rewrite);
         }
@@ -49399,7 +49399,7 @@ impl CayenneTableProvider {
     }
 
     /// Serve `replaced` to inline-view rebuilds in place of the catalog's
-    /// versions until [`Self::release_replaced_inlined_entries`]. An entry an
+    /// versions until [`HeldInlinedEntries::release`]. An entry an
     /// earlier unpublished write already replaced keeps that write's version
     /// first.
     pub(crate) fn hold_replaced_inlined_entries(
@@ -49427,10 +49427,6 @@ impl CayenneTableProvider {
             awaiting: Some(Arc::clone(&self.inlined_entries_awaiting_publish)),
             _counted: crate::catalog::HeldChanges::count_hold(),
         }
-    }
-
-    pub(crate) fn release_replaced_inlined_entries(&self, held: &HeldInlinedEntries) {
-        held.release();
     }
 
     /// `entries`, read from the catalog, as readers see them: an entry an
@@ -49803,7 +49799,7 @@ impl CayenneTableProvider {
         let inlined_commit = match durable {
             Ok(commit) => commit,
             Err(error) => {
-                self.release_replaced_inlined_entries(&awaiting_publish);
+                awaiting_publish.release();
                 return Err(error);
             }
         };
@@ -64536,6 +64532,14 @@ impl TableProvider for CayenneTableProvider {
         // confirms the dataset head under `write_lock`, which the update's
         // execution already holds.
         self.ensure_writes_allowed()?;
+        // The rows to update are chosen once to compute their new values and
+        // again to delete them; a condition whose value changes on each call
+        // could choose different rows each time.
+        if let Some(function) = super::update_exec::first_volatile_function(&filters) {
+            return Err(datafusion_common::DataFusionError::Plan(
+                super::update_exec::volatile_where_message(self.table_name(), &function),
+            ));
+        }
         let schema = self.schema();
         let table_source = Arc::new(datafusion::datasource::DefaultTableSource::new(Arc::new(
             self.clone_for_write(),
@@ -65016,7 +65020,7 @@ impl InlinedWritePublish {
             let _fence = table.listing_fence_for_publish().await;
             let _view_guard = table.scan_state_for_publish().await;
             statistics_epoch = table.statistics_epoch();
-            table.release_replaced_inlined_entries(&self.awaiting_publish);
+            self.awaiting_publish.release();
             if let Some(commit) = self.commit {
                 // `inlined_row_count` must reflect the actual number of rows
                 // living in the inline memtable — scan paths use it as a
@@ -65359,7 +65363,8 @@ pub(crate) struct HeldInlinedEntries {
 }
 
 impl HeldInlinedEntries {
-    fn release(&self) {
+    /// Stop serving the held entries to readers: the write published them.
+    pub(crate) fn release(&self) {
         let Some(awaiting) = &self.awaiting else {
             return;
         };

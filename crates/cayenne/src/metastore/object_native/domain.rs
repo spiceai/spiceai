@@ -1440,12 +1440,11 @@ impl Inner {
             self.held_base = Some(std::mem::replace(&mut self.reader, overlay));
             return;
         }
-        match self.held_overlay(actions).await {
-            Ok(overlay) => self.serve_held_view(&held, overlay),
-            Err(_) => {
-                held.set_view(None);
-                held.mark_stale();
-            }
+        if let Ok(overlay) = self.held_overlay(actions).await {
+            self.serve_held_view(&held, overlay);
+        } else {
+            held.set_view(None);
+            held.mark_stale();
         }
     }
 
@@ -3388,6 +3387,32 @@ fn snapshot_file_actions_with(files: &[SnapshotFile], upsert: bool) -> Vec<Actio
         .collect()
 }
 
+/// The inline rows and data files' deletes `actions` rewrite: what a later
+/// write of the same one-change scope must not rewrite again.
+fn held_targets(actions: &[Action]) -> std::collections::BTreeSet<String> {
+    let mut targets = std::collections::BTreeSet::new();
+    for action in actions {
+        match action.kind.as_ref() {
+            Some(Kind::UpdateInlinedData(update)) => {
+                targets.insert(format!("inline row {}", update.id));
+            }
+            Some(Kind::RemoveInlinedData(remove)) => {
+                targets.extend(remove.ids.iter().map(|id| format!("inline row {id}")));
+            }
+            Some(Kind::AddDeleteFiles(add) | Kind::AddInlineDeleteFiles(add)) => {
+                targets.extend(
+                    add.files
+                        .iter()
+                        .filter_map(|file| file.source.as_ref())
+                        .map(|source| format!("the deletes of data file {source}")),
+                );
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
 #[cfg(test)]
 mod tests {
     /// Column statistics carried in a record take at most half the head
@@ -4492,30 +4517,4 @@ mod tests {
              folder under the table's directory, and keeps the other's by digest"
         );
     }
-}
-
-/// The inline rows and data files' deletes `actions` rewrite: what a later
-/// write of the same one-change scope must not rewrite again.
-fn held_targets(actions: &[Action]) -> std::collections::BTreeSet<String> {
-    let mut targets = std::collections::BTreeSet::new();
-    for action in actions {
-        match action.kind.as_ref() {
-            Some(Kind::UpdateInlinedData(update)) => {
-                targets.insert(format!("inline row {}", update.id));
-            }
-            Some(Kind::RemoveInlinedData(remove)) => {
-                targets.extend(remove.ids.iter().map(|id| format!("inline row {id}")));
-            }
-            Some(Kind::AddDeleteFiles(add) | Kind::AddInlineDeleteFiles(add)) => {
-                targets.extend(
-                    add.files
-                        .iter()
-                        .filter_map(|file| file.source.as_ref())
-                        .map(|source| format!("the deletes of data file {source}")),
-                );
-            }
-            _ => {}
-        }
-    }
-    targets
 }
