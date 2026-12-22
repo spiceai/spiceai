@@ -178,6 +178,12 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
 
     async fn prepare_scan_view_for_reads(&self);
 
+    /// The table's publication slot. A write attaches the state it fills outside the
+    /// table there (a full-text index), and the table publishes that state inside its
+    /// visibility flip, so a reader that sees the write's rows also sees the state.
+    /// Every handle on one table answers the same slot.
+    fn publication_slot(&self) -> Arc<data_publication_api::PublicationSlot>;
+
     /// Confirms the table's committed head and returns the catalog revision the
     /// table now holds. A replica calls it to learn when the writer committed, so
     /// it can rebuild search indexes kept outside the table.

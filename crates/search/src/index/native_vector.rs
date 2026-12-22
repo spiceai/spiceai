@@ -98,6 +98,13 @@ impl NativeVectorIndex {
 
 #[async_trait]
 impl Index for NativeVectorIndex {
+    // Entries live in the accelerated table row, so the table's own flip publishes them.
+    async fn prepare_publish(
+        &self,
+    ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+        Ok(None)
+    }
+
     fn publication(&self, window: spice_table::WriteWindow) -> spice_table::IndexPublication {
         // Entries live in the accelerated table row, so they show when the table publishes the
         // write: an overwrite only after its input ends, an append possibly before.

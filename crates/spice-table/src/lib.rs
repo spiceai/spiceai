@@ -29,6 +29,7 @@ use datafusion::catalog::{Session, TableProvider};
 use datafusion::error::Result;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::prelude::Expr;
+pub use data_publication_api::{self, PreparedPublication};
 
 mod delete;
 mod layer;
@@ -441,6 +442,31 @@ pub trait Index: Debug + Send + Sync + 'static {
     /// it wraps (`AfterInputEnds` only when all of them do).
     fn publication(&self, window: WriteWindow) -> IndexPublication;
 
+    /// Prepares the entries the open write gave this index to become searchable with the
+    /// table's rows, without making them searchable yet.
+    ///
+    /// The table asks once the write's input has ended and before it commits the write, then
+    /// publishes the answer inside its visibility flip (see [`data_publication_api`]), so a
+    /// query that sees the write's rows through SQL finds them through search. Only asked of
+    /// an index whose [`Self::publication`] for the write's window is
+    /// [`IndexPublication::AfterInputEnds`].
+    ///
+    /// Answers `None` when the index holds nothing back: its entries live in the accelerated
+    /// table row, its store serves what it is sent, or no write window is open. An index that
+    /// composes others combines their answers with [`data_publication_api::combine`].
+    ///
+    /// Dropping the answer abandons it; the write then fails, and [`Self::on_write_failed`]
+    /// runs. After a successful publish, [`Self::on_write_complete`] still runs, and commits
+    /// whatever the window staged after the prepare.
+    ///
+    /// Deliberately has no default: a wrapper that inherited one would leave the indexes it
+    /// composes publishing after the table's rows, the gap this method closes.
+    ///
+    /// # Errors
+    ///
+    /// A failure fails the write before the table commits it.
+    async fn prepare_publish(&self) -> Result<Option<Box<dyn PreparedPublication>>>;
+
     /// A replica never starts this dataset's change stream. Indexes that skip a replacing
     /// window while a stream is attached (so they would not drop the stream's documents) must
     /// clear that attachment here, so a replay of the committed acceleration can wipe and
@@ -468,7 +494,14 @@ mod tests {
     #[derive(Debug)]
     struct UnknownIndex;
 
+    #[async_trait::async_trait]
     impl Index for UnknownIndex {
+        async fn prepare_publish(
+            &self,
+        ) -> datafusion::error::Result<Option<Box<dyn crate::PreparedPublication>>> {
+            Ok(None)
+        }
+
         fn publication(&self, _window: crate::WriteWindow) -> crate::IndexPublication {
             crate::IndexPublication::AsItWrites
         }

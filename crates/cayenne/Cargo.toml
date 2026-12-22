@@ -15,6 +15,7 @@ prost.workspace = true
 cayenne-metastore-actions = { path = "../cayenne-metastore-actions" }
 cayenne-text-search = { path = "../cayenne-text-search" }
 cpu-budget = { path = "../cpu-budget" }
+data-publication-api = { path = "../data-publication-api" }
 arc-swap = { workspace = true }
 arrow = { workspace = true }
 arrow_tools = { path = "../arrow_tools" }

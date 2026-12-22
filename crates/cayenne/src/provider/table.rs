@@ -3555,6 +3555,10 @@ pub struct CayenneTableProvider {
     /// do *not* take the fence — they read a snapshot of the listing table
     /// atomically via [`Self::listing_table`] and never observe partial state.
     listing_fence: Arc<tokio::sync::RwLock<()>>,
+    /// The state a write fills outside this table (a full-text index), attached
+    /// for the write's duration. A write's flip publishes it with the write's rows
+    /// (see [`super::publication`]). Shared by every handle on the table.
+    publication_slot: Arc<data_publication_api::PublicationSlot>,
     /// File statistics cache used by the direct snapshot scan planner. This
     /// replaces the per-scan `ListingTable` cache while preserving repeated
     /// scan behavior when `collect_statistics` asks us to read Vortex footers.
@@ -10963,6 +10967,21 @@ impl CayenneTableProvider {
         &self.publication_outcome_unknown
     }
 
+    /// Where a write attaches the state it fills outside this table (a full-text
+    /// index), so the write's flip publishes that state with its rows. Every
+    /// handle on the table answers the same slot.
+    #[must_use]
+    pub fn publication_slot(&self) -> &Arc<data_publication_api::PublicationSlot> {
+        &self.publication_slot
+    }
+
+    /// Whether a writer holds (or waits for) the listing fence, so a scan
+    /// started now would wait for it.
+    #[cfg(test)]
+    pub(crate) fn listing_fence_held_by_writer(&self) -> bool {
+        self.listing_fence.try_read().is_err()
+    }
+
     /// The gate that admits this table's writes: whether this instance writes
     /// the table now, and whether its writes are suspended for a late lease
     /// renewal.
@@ -11528,6 +11547,7 @@ impl CayenneTableProvider {
         new_snapshot_id: &str,
         inlined_rows: Option<InlinedOverwritePublish>,
         position_deletions: &HashMap<String, Vec<u32>>,
+        publication: Option<data_publication_api::PreparedSet>,
     ) -> Result<Option<u64>> {
         // Build the new listing table BEFORE acquiring the fence (synchronous, no
         // I/O), then flip every visibility-affecting pointer atomically below.
@@ -11576,6 +11596,11 @@ impl CayenneTableProvider {
                 inlined_rows,
                 position_deletions,
             );
+            // Still under the fence: no scan sees the new snapshot before the state
+            // the write filled outside the table is published with it.
+            if let Some(prepared) = publication {
+                super::publication::publish(self.table_name(), prepared).await;
+            }
             discarded_epoch
         };
         Ok(discarded_epoch)
@@ -17992,6 +18017,7 @@ impl CayenneTableProvider {
             catalog,
             listing_table: Arc::new(ArcSwap::new(listing_table)),
             listing_fence: Arc::new(tokio::sync::RwLock::new(())),
+            publication_slot: Arc::default(),
             scan_file_statistics: Arc::new(
                 DefaultCache::<TableScopedPath, CachedFileMetadata>::new(
                     DEFAULT_FILE_STATISTICS_MEMORY_LIMIT,
@@ -20975,6 +21001,7 @@ impl CayenneTableProvider {
             catalog: Arc::clone(&self.catalog),
             listing_table: Arc::clone(&self.listing_table),
             listing_fence: Arc::clone(&self.listing_fence),
+            publication_slot: Arc::clone(&self.publication_slot),
             scan_file_statistics: Arc::clone(&self.scan_file_statistics),
             scan_file_statistics_flights: Arc::clone(&self.scan_file_statistics_flights),
             json_key_stored_reads: Arc::clone(&self.json_key_stored_reads),
@@ -52994,6 +53021,9 @@ impl CayenneTableProvider {
         let mut tombstones = self.prepare_segment_tombstones(
             &crate::provider::on_conflict::OnConflictDeletions::default(),
         );
+        // Prepared before the publish lock: the slow part of the index's commit
+        // must not hold back this table's other writers.
+        let publication = super::publication::prepare(&self.publication_slot).await?;
 
         {
             let _publish = self.mem_tier_publish_locks[0].lock().await;
@@ -53018,6 +53048,12 @@ impl CayenneTableProvider {
                     None,
                     segment_index,
                 );
+            // A memory-mode scan reads the tier without a lock, so nothing holds a
+            // reader back while the index publishes. Publish it first: search may
+            // find the new rows a moment before SQL does, never after. Every step
+            // that can fail is behind us, so the rows the index now shows are
+            // stored next.
+            super::publication::publish(self.table_name(), publication).await;
             self.mem_tier.shard(0).store(Arc::new(next));
             // Memory-mode overwrite swaps the entire tier without a structural-epoch
             // bump, so advance the scan-input version (the next capture re-keys over the new tier).
@@ -73558,7 +73594,7 @@ mod tests {
             *provider.test_pre_publish_hook.lock() = Some(Box::new(move || {
                 Box::pin(async move {
                     provider_in_hook
-                        .publish_overwrite_snapshot(&overwrite_id, None, &HashMap::new())
+                        .publish_overwrite_snapshot(&overwrite_id, None, &HashMap::new(), None)
                         .await
                         .expect("mid-pass overwrite publish");
                     fired.store(true, Ordering::SeqCst);
@@ -88306,7 +88342,7 @@ mod tests {
             *provider.test_pre_publish_hook.lock() = Some(Box::new(move || {
                 Box::pin(async move {
                     provider_in_hook
-                        .publish_overwrite_snapshot(&overwrite_id, None, &HashMap::new())
+                        .publish_overwrite_snapshot(&overwrite_id, None, &HashMap::new(), None)
                         .await
                         .expect("mid-pass overwrite publish");
                     fired.store(true, Ordering::SeqCst);
@@ -88421,7 +88457,7 @@ mod tests {
         std::fs::create_dir_all(reopened.snapshot_dir_path_for(&overwrite_snapshot_id))
             .expect("create empty overwrite snapshot dir");
         reopened
-            .publish_overwrite_snapshot(&overwrite_snapshot_id, None, &HashMap::new())
+            .publish_overwrite_snapshot(&overwrite_snapshot_id, None, &HashMap::new(), None)
             .await
             .expect("publish the overwrite");
         assert_eq!(
@@ -89014,7 +89050,7 @@ mod tests {
             *provider.test_pre_publish_hook.lock() = Some(Box::new(move || {
                 Box::pin(async move {
                     provider_in_hook
-                        .publish_overwrite_snapshot(&overwrite_id, None, &HashMap::new())
+                        .publish_overwrite_snapshot(&overwrite_id, None, &HashMap::new(), None)
                         .await
                         .expect("mid-pass overwrite publish");
                     fired.store(true, Ordering::SeqCst);

@@ -664,6 +664,10 @@ impl CayenneDataSink {
             target.clamp(MIN_SEGMENT_BYTES, MAX_SEGMENT_BYTES)
         };
 
+        // Each segment commits on its own, so no single flip may publish the
+        // write's index entries: a later segment that failed would leave entries
+        // visible for rows that never committed. They publish after the write.
+        let _one_commit_per_write = self.table.publication_slot().suspend();
         let mut total_rows: u64 = 0;
         let mut segments: u64 = 0;
         let mut stream_ended = false;
@@ -850,7 +854,9 @@ impl CayenneDataSink {
         context: &Arc<TaskContext>,
     ) -> super::Result<u64> {
         let target_partitions = context.session_config().target_partitions();
-        let prepared = self.table.begin_overwrite(data, target_partitions).await?;
+        let mut prepared = self.table.begin_overwrite(data, target_partitions).await?;
+        // The whole input is written, so every index entry it produced is staged.
+        prepared.publish_with(super::publication::prepare(self.table.publication_slot()).await?);
         // The durable commit and the publish run on one task that owns the
         // prepared overwrite. A caller dropped while `COMMIT` is in flight drops
         // only this handle: the metastore may still commit, and the task still
@@ -2156,5 +2162,243 @@ mod tests {
         .expect("subsequent write");
         assert_eq!(appended, 1);
         assert_eq!(visible_rows(&ctx, &provider).await, 1);
+    }
+
+    /// What a write's participant observed while the table published it.
+    #[derive(Debug, Default)]
+    struct Seen {
+        rows_at_prepare: Option<usize>,
+        fence_held_at_publish: Option<bool>,
+        rows_at_publish: Option<usize>,
+    }
+
+    /// A participant that records what the table shows at each step of its publication.
+    #[derive(Debug)]
+    struct Watching {
+        table: CayenneTableProvider,
+        memory_mode: bool,
+        cannot_prepare: bool,
+        seen: Arc<parking_lot::Mutex<Seen>>,
+    }
+
+    #[async_trait::async_trait]
+    impl data_publication_api::PublicationParticipant for Watching {
+        fn name(&self) -> &'static str {
+            "watching"
+        }
+
+        async fn prepare(
+            &self,
+        ) -> Result<
+            Option<Box<dyn data_publication_api::PreparedPublication>>,
+            data_publication_api::BoxError,
+        > {
+            if self.cannot_prepare {
+                return Err("the index cannot flush".into());
+            }
+            let rows = visible_rows(&SessionContext::new(), &self.table).await;
+            self.seen.lock().rows_at_prepare = Some(rows);
+            Ok(Some(Box::new(WatchingPublish {
+                table: self.table.clone_for_write(),
+                memory_mode: self.memory_mode,
+                seen: Arc::clone(&self.seen),
+            })))
+        }
+    }
+
+    struct WatchingPublish {
+        table: CayenneTableProvider,
+        memory_mode: bool,
+        seen: Arc<parking_lot::Mutex<Seen>>,
+    }
+
+    #[async_trait::async_trait]
+    impl data_publication_api::PreparedPublication for WatchingPublish {
+        fn name(&self) -> &'static str {
+            "watching"
+        }
+
+        async fn publish(self: Box<Self>) -> Result<(), data_publication_api::BoxError> {
+            let fence_held = self.table.listing_fence_held_by_writer();
+            // A file-mode scan waits for the fence the flip holds, so only a memory-mode
+            // table, whose scans take no lock, can be read from inside its publication.
+            let rows = if self.memory_mode {
+                Some(visible_rows(&SessionContext::new(), &self.table).await)
+            } else {
+                None
+            };
+            let mut seen = self.seen.lock();
+            seen.fence_held_at_publish = Some(fence_held);
+            seen.rows_at_publish = rows;
+            Ok(())
+        }
+    }
+
+    /// A keyless table seeded with two rows.
+    async fn seeded_publication_table(
+        memory_mode: bool,
+        temp: &tempfile::TempDir,
+        ctx: &SessionContext,
+    ) -> (CayenneTableProvider, Arc<CayenneContext>, Arc<Schema>) {
+        let metadata_dir = temp.path().join("metadata");
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!("sqlite://{}/cayenne.db", metadata_dir.display()))
+                .expect("catalog"),
+        ) as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog init");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let config = VortexConfig {
+            memory_mode,
+            ..VortexConfig::default()
+        };
+        let context = CayenneContext::new(&config, ctx.runtime_env(), "published_with_rows");
+        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .with_context(Arc::clone(&context))
+            .create(CreateTableOptions {
+                table_name: "published_with_rows".to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: temp.path().join("data").display().to_string(),
+                partition_column: None,
+                vortex_config: config,
+            })
+            .await
+            .expect("create table");
+        append_rows(
+            &provider,
+            &context,
+            &schema,
+            ctx,
+            vec![keyed_batch(&schema, &[(1, 10), (2, 20)])],
+        )
+        .await
+        .expect("seed rows");
+        assert_eq!(visible_rows(ctx, &provider).await, 2, "seeded");
+        (provider, context, schema)
+    }
+
+    /// The writes whose flip publishes what the write filled outside the table. A
+    /// memory-mode append still publishes it after the write.
+    const PUBLISHING_WRITES: [(bool, InsertOp); 3] = [
+        (false, InsertOp::Overwrite),
+        (false, InsertOp::Append),
+        (true, InsertOp::Overwrite),
+    ];
+
+    /// A participant attached for a write is prepared while the table still shows the old
+    /// rows, and published before any reader can see the new ones: under the listing fence
+    /// in file mode, before the tier swap in memory mode.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_publishes_its_participants_inside_the_flip_that_shows_its_rows() {
+        for (memory_mode, op) in PUBLISHING_WRITES {
+            let case = format!("memory_mode={memory_mode} op={op:?}");
+            let temp = tempfile::tempdir().expect("temp dir");
+            let ctx = SessionContext::new();
+            let (provider, context, schema) =
+                seeded_publication_table(memory_mode, &temp, &ctx).await;
+            let seen = Arc::new(parking_lot::Mutex::new(Seen::default()));
+            let _attached = provider
+                .publication_slot()
+                .attach(vec![Arc::new(Watching {
+                    table: provider.clone_for_write(),
+                    memory_mode,
+                    cannot_prepare: false,
+                    seen: Arc::clone(&seen),
+                })
+                    as Arc<dyn data_publication_api::PublicationParticipant>])
+                .expect("an idle slot accepts the write's participants");
+
+            let sink = CayenneDataSink::new(
+                provider.clone_for_write(),
+                op,
+                Arc::clone(&schema),
+                Arc::clone(&context),
+            );
+            let stream = Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                futures::stream::iter([Ok(keyed_batch(&schema, &[(3, 30), (4, 40), (5, 50)]))]),
+            ));
+            sink.write_all(stream, &ctx.task_ctx())
+                .await
+                .expect("the write commits");
+
+            let expected_rows = if op == InsertOp::Overwrite { 3 } else { 5 };
+            assert_eq!(visible_rows(&ctx, &provider).await, expected_rows, "{case}");
+            let seen = seen.lock();
+            assert_eq!(
+                seen.rows_at_prepare,
+                Some(2),
+                "{case}: prepared once, while the table still showed the old rows"
+            );
+            if memory_mode {
+                assert_eq!(
+                    seen.rows_at_publish,
+                    Some(2),
+                    "{case}: published before the tier swap shows the new rows"
+                );
+            } else {
+                assert_eq!(
+                    seen.fence_held_at_publish,
+                    Some(true),
+                    "{case}: published while the listing fence holds scans back"
+                );
+            }
+        }
+    }
+
+    /// A participant that cannot prepare fails the write before it commits: the table keeps
+    /// its old rows, so no reader ever sees rows the participant does not cover.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_participant_that_cannot_prepare_keeps_the_write_from_committing() {
+        for (memory_mode, op) in PUBLISHING_WRITES {
+            let case = format!("memory_mode={memory_mode} op={op:?}");
+            let temp = tempfile::tempdir().expect("temp dir");
+            let ctx = SessionContext::new();
+            let (provider, context, schema) =
+                seeded_publication_table(memory_mode, &temp, &ctx).await;
+            let seen = Arc::new(parking_lot::Mutex::new(Seen::default()));
+            let _attached = provider
+                .publication_slot()
+                .attach(vec![Arc::new(Watching {
+                    table: provider.clone_for_write(),
+                    memory_mode,
+                    cannot_prepare: true,
+                    seen,
+                })
+                    as Arc<dyn data_publication_api::PublicationParticipant>])
+                .expect("an idle slot accepts the write's participants");
+
+            let sink = CayenneDataSink::new(
+                provider.clone_for_write(),
+                op,
+                Arc::clone(&schema),
+                Arc::clone(&context),
+            );
+            let stream = Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                futures::stream::iter([Ok(keyed_batch(&schema, &[(3, 30), (4, 40), (5, 50)]))]),
+            ));
+            let error = sink
+                .write_all(stream, &ctx.task_ctx())
+                .await
+                .expect_err("the participant fails the write");
+
+            assert!(
+                error.to_string().contains(
+                    "Failed to finalize index 'watching' after writing: the index cannot flush."
+                ),
+                "{case}: {error}"
+            );
+            assert_eq!(
+                keyed_rows(&ctx, &provider).await,
+                [(1, 10), (2, 20)],
+                "{case}: the write did not commit"
+            );
+        }
     }
 }

@@ -127,6 +127,10 @@ pub struct PreparedOverwrite {
     /// [`Self::finish`] to publish. Unset when the caller committed through
     /// [`Self::apply_in_txn`], which records no statistics.
     committed_statistics: OnceLock<Option<TableStatistics>>,
+    /// What the write prepared outside the table (a full-text index), for the
+    /// flip in [`Self::finish`] to publish with the new snapshot. Dropped with the
+    /// overwrite, which abandons it, when the overwrite does not commit.
+    publication: Option<data_publication_api::PreparedSet>,
     /// The overwrite's admission as a write of its table, held until it is
     /// published or rolled back (see [`super::hand_over`]).
     _permit: super::hand_over::WritePermit,
@@ -239,6 +243,13 @@ impl PreparedOverwrite {
     /// # Errors
     ///
     /// Returns any error surfaced by the catalog's `commit_overwrite`.
+    /// Publishes `prepared` inside this overwrite's flip, so a reader that sees
+    /// the new snapshot also sees the state the write filled outside the table.
+    /// Call it once the input is written and before the overwrite commits.
+    pub(crate) fn publish_with(&mut self, prepared: data_publication_api::PreparedSet) {
+        self.publication = Some(prepared);
+    }
+
     pub async fn apply_owned_txn(&self) -> CatalogResult<()> {
         let _stats_persistence_guard = self.table.lock_table_statistics_persistence().await;
         let table_statistics = self
@@ -392,6 +403,7 @@ impl PreparedOverwrite {
         // catalog clear and insert already committed together, so the in-memory
         // inline counters must go from "old corpus" to "these rows" without a
         // window in which the new snapshot is paired with an empty inline view.
+        let publication = self.publication.take();
         let discarded_epoch = self
             .table
             .publish_overwrite_snapshot(
@@ -403,6 +415,7 @@ impl PreparedOverwrite {
                         sequence_number: inlined.sequence_number,
                     }),
                 &self.position_deletions,
+                publication,
             )
             .await?;
 
@@ -768,6 +781,7 @@ impl CayenneTableProvider {
                     full_text_run: None,
                     lookup_runs: Vec::new(),
                     committed_statistics: OnceLock::new(),
+            publication: None,
                     _permit: permit,
                 });
             }
@@ -1076,6 +1090,7 @@ impl CayenneTableProvider {
             full_text_run,
             lookup_runs,
             committed_statistics: OnceLock::new(),
+            publication: None,
             _permit: permit,
         })
     }

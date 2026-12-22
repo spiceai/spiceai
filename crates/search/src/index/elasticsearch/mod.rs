@@ -814,6 +814,13 @@ impl VectorIndex for ElasticsearchIndex {
 
 #[async_trait]
 impl Index for ElasticsearchIndex {
+    // Elasticsearch shows what it has been sent on its own refresh interval: nothing is held back.
+    async fn prepare_publish(
+        &self,
+    ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+        Ok(None)
+    }
+
     fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
         // Elasticsearch shows what it has been sent on its own refresh interval.
         spice_table::IndexPublication::AsItWrites
@@ -1123,6 +1130,13 @@ impl SearchIndex for ElasticsearchTextIndex {
 
 #[async_trait]
 impl Index for ElasticsearchTextIndex {
+    // Elasticsearch shows what it has been sent on its own refresh interval: nothing is held back.
+    async fn prepare_publish(
+        &self,
+    ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+        Ok(None)
+    }
+
     fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
         // Elasticsearch shows what it has been sent on its own refresh interval.
         spice_table::IndexPublication::AsItWrites

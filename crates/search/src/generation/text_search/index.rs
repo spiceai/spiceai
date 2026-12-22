@@ -384,6 +384,110 @@ fn last_row_per_key(
         .collect()
 }
 
+/// Prepares the open window's commit and holds it until the table decides.
+///
+/// Answers on `prepared` once the commit is prepared, then waits: a message on `decision`
+/// commits it and reloads the reader, answering on `published`; a dropped sender means the
+/// table did not commit the write, so the window is rolled back. Runs on a blocking thread
+/// for the whole wait, because the prepared commit borrows the writer.
+fn hold_window_commit(
+    writer: &Mutex<tantivy::IndexWriter>,
+    pending_null_key_doc: &parking_lot::Mutex<PendingNullKeyDoc>,
+    reader: &tantivy::IndexReader,
+    prepared: tokio::sync::oneshot::Sender<Result<(), super::Error>>,
+    decision: tokio::sync::oneshot::Receiver<()>,
+    published: tokio::sync::oneshot::Sender<Result<(), super::Error>>,
+) {
+    let mut index_writer = writer.blocking_lock();
+
+    // The window's last document for a NULL key replaces the one committed before.
+    let pending = pending_null_key_doc.lock().take();
+    let staged = (|| {
+        if let Some((key_field, doc)) = pending {
+            index_writer.delete_query(Box::new(DocumentsWithoutKey { key_field }))?;
+            index_writer.add_document(doc)?;
+        }
+        Ok::<(), TantivyError>(())
+    })();
+    if let Err(error) = staged.context(FailedToInsertDataIntoIndexSnafu) {
+        // The write fails before the table commits it, and `on_write_failed` rolls the window
+        // back.
+        let _ = prepared.send(Err(error));
+        return;
+    }
+
+    let commit = match index_writer.prepare_commit() {
+        Ok(commit) => commit,
+        Err(source) => {
+            let _ = prepared.send(Err(source).context(FailedToInsertDataIntoIndexSnafu));
+            return;
+        }
+    };
+    // A failed send or a dropped decision both mean nobody will publish this commit: the
+    // caller stopped waiting, or the table did not commit the write.
+    if prepared.send(Ok(())).is_err() || decision.blocking_recv().is_err() {
+        drop(commit);
+        if let Err(rb_err) = rollback_writer(&mut index_writer) {
+            tracing::error!("Failed to rollback full-text index writer: {rb_err}");
+        }
+        return;
+    }
+
+    let outcome = match commit.commit().context(FailedToInsertDataIntoIndexSnafu) {
+        Ok(_) => reader.reload().boxed().context(InvalidIndexingSnafu {
+            context: "Full-text index committed, but failed to reload the reader to the latest revision. Queries will be served from the previous revision until the next update.".to_string(),
+        }),
+        Err(error) => {
+            tracing::warn!("Rolling back full-text index writer after failed commit: {error}");
+            if let Err(rb_err) = rollback_writer(&mut index_writer) {
+                tracing::error!("Failed to rollback full-text index writer: {rb_err}");
+            }
+            Err(error)
+        }
+    };
+    let _ = published.send(outcome);
+}
+
+/// A write window's commit, prepared and held by [`hold_window_commit`] until the table
+/// publishes it. Dropping it rolls the window back.
+struct PreparedWindowCommit {
+    decision: tokio::sync::oneshot::Sender<()>,
+    published: tokio::sync::oneshot::Receiver<Result<(), super::Error>>,
+    failure: Arc<parking_lot::Mutex<Option<String>>>,
+}
+
+#[async_trait]
+impl spice_table::PreparedPublication for PreparedWindowCommit {
+    fn name(&self) -> &'static str {
+        "full_text"
+    }
+
+    async fn publish(
+        self: Box<Self>,
+    ) -> Result<(), spice_table::data_publication_api::BoxError> {
+        let Self {
+            decision,
+            published,
+            failure,
+        } = *self;
+        let outcome = if decision.send(()).is_err() {
+            Err("the full-text index stopped holding the entries before the table published them".to_string())
+        } else {
+            match published.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err(
+                    "the full-text index stopped before it published the entries".to_string(),
+                ),
+            }
+        };
+        outcome.map_err(|cause| {
+            failure.lock().get_or_insert_with(|| cause.clone());
+            cause.into()
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct FullTextDatabaseIndex {
     pub search_fields: Vec<String>,
@@ -419,6 +523,12 @@ pub struct FullTextDatabaseIndex {
     /// written only while holding [`Self::writer`]'s lock (lock order: `writer`, then this), and
     /// shared with every handle `with_new_base` derives.
     pending_null_key_doc: Arc<parking_lot::Mutex<PendingNullKeyDoc>>,
+
+    /// Why the open window's entries could not be published with the table's rows, when the
+    /// table's flip asked ([`Index::prepare_publish`]) and the commit failed there. The table
+    /// cannot fail a write it has committed, so `on_write_complete` reports it. Shared with
+    /// every handle `with_new_base` derives.
+    window_publish_failure: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for FullTextDatabaseIndex {
@@ -433,6 +543,46 @@ impl std::fmt::Debug for FullTextDatabaseIndex {
 
 #[async_trait]
 impl Index for FullTextDatabaseIndex {
+    async fn prepare_publish(
+        &self,
+    ) -> Result<Option<Box<dyn spice_table::PreparedPublication>>, DataFusionError> {
+        // Outside a window every entry commits as it is written, and a stream-attached index's
+        // `Append` window never defers: either way nothing is held back for the table.
+        if !self.defer_commit.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let (prepared_tx, prepared_rx) = tokio::sync::oneshot::channel();
+        let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
+        let (published_tx, published_rx) = tokio::sync::oneshot::channel();
+        let writer = Arc::clone(&self.writer);
+        let pending_null_key_doc = Arc::clone(&self.pending_null_key_doc);
+        let reader = self.reader.clone();
+        // The prepared commit borrows the writer, so it stays on this blocking thread, holding
+        // the writer's lock, until the table commits the write or abandons it. That wait is the
+        // table's commit, which follows straight after this prepare.
+        tokio::task::spawn_blocking(move || {
+            hold_window_commit(
+                &writer,
+                &pending_null_key_doc,
+                &reader,
+                prepared_tx,
+                decision_rx,
+                published_tx,
+            );
+        });
+        match prepared_rx.await {
+            Ok(Ok(())) => Ok(Some(Box::new(PreparedWindowCommit {
+                decision: decision_tx,
+                published: published_rx,
+                failure: Arc::clone(&self.window_publish_failure),
+            }))),
+            Ok(Err(error)) => Err(DataFusionError::External(Box::new(error))),
+            Err(_) => Err(DataFusionError::Execution(
+                "The full-text index stopped before it prepared the write's entries".to_string(),
+            )),
+        }
+    }
+
     fn publication(&self, window: spice_table::WriteWindow) -> spice_table::IndexPublication {
         // A write window stages every document until `on_write_complete` commits it
         // (`test_deferred_commit_defers_visibility_until_write_complete`), except an `Append`
@@ -580,6 +730,8 @@ impl Index for FullTextDatabaseIndex {
         let defer_commit = Arc::clone(&self.defer_commit);
         let pending_null_key_doc = Arc::clone(&self.pending_null_key_doc);
         let is_replace_all = window == WriteWindow::ReplaceAll;
+        // A failure reported by an earlier window belongs to that window.
+        self.window_publish_failure.lock().take();
         tokio::task::spawn_blocking(move || -> Result<(), super::Error> {
             let mut index_writer = writer.blocking_lock();
             rollback_writer(&mut index_writer).context(TextSearchIndexingSnafu)?;
@@ -656,7 +808,16 @@ impl Index for FullTextDatabaseIndex {
         })
         .await
         .map_err(|e| DataFusionError::External(Box::new(e)))?
-        .map_err(|e| DataFusionError::External(Box::new(e)))
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        // The table published the write's rows, but the entries it asked this index to publish
+        // with them did not commit and were rolled back: the write must not report success.
+        match self.window_publish_failure.lock().take() {
+            Some(cause) => Err(DataFusionError::Execution(format!(
+                "the write's entries could not be made searchable with its rows: {cause}"
+            ))),
+            None => Ok(()),
+        }
     }
 
     async fn on_write_failed(&self) -> Result<(), DataFusionError> {
@@ -671,6 +832,8 @@ impl Index for FullTextDatabaseIndex {
         let writer = Arc::clone(&self.writer);
         let defer_commit = Arc::clone(&self.defer_commit);
         let pending_null_key_doc = Arc::clone(&self.pending_null_key_doc);
+        // The write failed, so what its window could not publish goes with it.
+        self.window_publish_failure.lock().take();
         tokio::task::spawn_blocking(move || -> Result<(), super::Error> {
             let mut index_writer = writer.blocking_lock();
             defer_commit.store(false, Ordering::Release);
@@ -733,6 +896,7 @@ impl FullTextDatabaseIndex {
             defer_commit: Arc::new(AtomicBool::new(false)),
             stream_attached: Arc::new(AtomicBool::new(stream_attached)),
             pending_null_key_doc: Arc::new(parking_lot::Mutex::new(None)),
+            window_publish_failure: Arc::new(parking_lot::Mutex::new(None)),
         })
     }
 
@@ -1156,6 +1320,8 @@ impl FullTextDatabaseIndex {
             stream_attached: Arc::clone(&self.stream_attached),
             // Shared for the same reason: it holds what this writer's open window staged.
             pending_null_key_doc: Arc::clone(&self.pending_null_key_doc),
+            // Shared for the same reason: it reports what this writer's open window failed.
+            window_publish_failure: Arc::clone(&self.window_publish_failure),
         }
     }
 
@@ -2603,6 +2769,123 @@ mod tests {
                 "documents must be visible after on_write_complete, got:\n{results}"
             );
         }
+    }
+
+    /// An index with one open `Append` window holding three staged documents.
+    async fn index_with_a_staged_window() -> FullTextDatabaseIndex {
+        let index = FullTextDatabaseIndex::try_new(
+            create_test_table(),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &["content".to_string()],
+            false,
+        )
+        .expect("Failed to create FullTextDatabaseIndex");
+        index
+            .on_write_start(WriteWindow::Append)
+            .await
+            .expect("on_write_start failed");
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [1, 2, 3]),
+                    (
+                        "content",
+                        Utf8,
+                        ["apple banana", "dog elephant", "guitar harmonica"]
+                    )
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("compute_index failed");
+        index
+    }
+
+    async fn finds_apple(index: &FullTextDatabaseIndex) -> bool {
+        let search_index = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex");
+        search_and_format(&search_index, "apple")
+            .await
+            .contains("apple banana")
+    }
+
+    /// The table's flip publishes a window's entries: hidden while the table commits, searchable
+    /// once the flip publishes them, before the sink's `on_write_complete` runs.
+    #[tokio::test]
+    async fn test_prepared_window_is_searchable_once_published() {
+        let index = index_with_a_staged_window().await;
+
+        let prepared = index
+            .prepare_publish()
+            .await
+            .expect("prepare_publish failed")
+            .expect("an open window holds its entries back for the table");
+        assert!(
+            !finds_apple(&index).await,
+            "a prepared window must stay hidden until the table publishes it"
+        );
+
+        prepared.publish().await.expect("publish failed");
+        assert!(
+            finds_apple(&index).await,
+            "a published window must be searchable before on_write_complete"
+        );
+
+        index
+            .on_write_complete()
+            .await
+            .expect("on_write_complete after a publish must succeed");
+        assert!(finds_apple(&index).await);
+    }
+
+    /// A table that does not commit the write drops what it prepared. The window must be rolled
+    /// back then: a later commit must not publish entries for rows that never committed.
+    #[tokio::test]
+    async fn test_abandoned_prepared_window_is_rolled_back() {
+        let index = index_with_a_staged_window().await;
+
+        let prepared = index
+            .prepare_publish()
+            .await
+            .expect("prepare_publish failed")
+            .expect("an open window holds its entries back for the table");
+        drop(prepared);
+
+        // `on_write_complete` waits for the writer the abandoned commit held, then commits
+        // whatever is still staged: nothing, once the abandon has rolled the window back.
+        index
+            .on_write_complete()
+            .await
+            .expect("on_write_complete failed");
+        assert!(
+            !finds_apple(&index).await,
+            "an abandoned window's entries must never become searchable"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_publish_outside_a_window_holds_nothing_back() {
+        let index = FullTextDatabaseIndex::try_new(
+            create_test_table(),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &["content".to_string()],
+            false,
+        )
+        .expect("Failed to create FullTextDatabaseIndex");
+
+        let prepared = index
+            .prepare_publish()
+            .await
+            .expect("prepare_publish failed");
+        assert!(
+            prepared.is_none(),
+            "with no window open, entries commit as they are written"
+        );
     }
 
     /// Run one sink-driven write window end to end: `on_write_start(window)`, one batch,

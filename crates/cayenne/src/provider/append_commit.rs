@@ -137,6 +137,12 @@ impl PreparedResolvedAppend {
             )
             .await
             .map_err(Failure::discard)?;
+        // Before the locks: the slow part of the index's commit must not hold
+        // readers or this table's other writers back. Dropped, and so abandoned,
+        // on every return below that does not publish the write.
+        let publication = super::publication::prepare(self.table.publication_slot())
+            .await
+            .map_err(Failure::discard)?;
         let lock_start = Instant::now();
         let _visibility = self.table.visibility_lock_arc().lock_owned().await;
         let _fence = self.table.lock_listing_fence_write_owned().await;
@@ -211,6 +217,9 @@ impl PreparedResolvedAppend {
         let cas_start = Instant::now();
         self.table.publish_prepared_on_conflict_deletions(prepared);
         self.table.feed_staged_ivm_under_fence(None);
+        // Still under the fence: no scan sees the new snapshot before the state
+        // the write filled outside the table is published with it.
+        super::publication::publish(self.table.table_name(), publication).await;
         let published_delta = reserved_delta.published(self.table.statistics_epoch());
         let retention = self.table.has_retention_delete_filters();
         let delta = i64::try_from(self.rows)

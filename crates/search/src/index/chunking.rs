@@ -97,6 +97,12 @@ pub struct ChunkedSearchIndex {
 
 #[async_trait]
 impl Index for ChunkedSearchIndex {
+    async fn prepare_publish(
+        &self,
+    ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+        self.inner.prepare_publish().await
+    }
+
     fn publication(&self, window: spice_table::WriteWindow) -> spice_table::IndexPublication {
         self.inner.publication(window)
     }
@@ -1283,6 +1289,12 @@ impl VectorIndex for ChunkedVectorIndex {
 
 #[async_trait]
 impl Index for ChunkedVectorIndex {
+    async fn prepare_publish(
+        &self,
+    ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+        self.delegate.prepare_publish().await
+    }
+
     fn publication(&self, window: spice_table::WriteWindow) -> spice_table::IndexPublication {
         self.inner.publication(window)
     }
@@ -1761,6 +1773,12 @@ mod tests {
 
     #[async_trait]
     impl Index for RecordingInner {
+        async fn prepare_publish(
+            &self,
+        ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+            Ok(None)
+        }
+
         fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
             spice_table::IndexPublication::AsItWrites
         }
@@ -2687,6 +2705,12 @@ mod tests {
 
     #[async_trait]
     impl Index for StatefulChunkInner {
+        async fn prepare_publish(
+            &self,
+        ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+            Ok(None)
+        }
+
         fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
             spice_table::IndexPublication::AsItWrites
         }

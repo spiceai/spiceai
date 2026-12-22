@@ -4832,6 +4832,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl spice_table::Index for TestRefreshIndex {
+        async fn prepare_publish(
+            &self,
+        ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+            Ok(None)
+        }
+
         fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
             spice_table::IndexPublication::AsItWrites
         }
@@ -8474,7 +8480,14 @@ mod publication_tests {
     #[derive(Debug)]
     struct AnyIndex;
 
+    #[async_trait::async_trait]
     impl spice_table::Index for AnyIndex {
+        async fn prepare_publish(
+            &self,
+        ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+            Ok(None)
+        }
+
         fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
             spice_table::IndexPublication::AsItWrites
         }
@@ -8494,7 +8507,14 @@ mod publication_tests {
     #[derive(Debug)]
     struct AtCompletionIndex;
 
+    #[async_trait::async_trait]
     impl spice_table::Index for AtCompletionIndex {
+        async fn prepare_publish(
+            &self,
+        ) -> datafusion::error::Result<Option<Box<dyn spice_table::PreparedPublication>>> {
+            Ok(None)
+        }
+
         fn publication(&self, _window: spice_table::WriteWindow) -> spice_table::IndexPublication {
             spice_table::IndexPublication::AfterInputEnds
         }

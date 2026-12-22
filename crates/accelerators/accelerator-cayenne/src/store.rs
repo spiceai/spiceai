@@ -144,6 +144,10 @@ impl AcceleratedStore for CayenneStore {
         self.0.prepare_scan_view_for_reads().await;
     }
 
+    fn publication_slot(&self) -> Arc<data_publication_api::PublicationSlot> {
+        Arc::clone(self.0.publication_slot())
+    }
+
     async fn follow_committed_revision(&self) -> Result<u64, BoxError> {
         Ok(self.0.follow_committed_revision().await?)
     }

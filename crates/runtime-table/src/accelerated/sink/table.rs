@@ -324,8 +324,19 @@ impl TableSink {
         .await
         .map_err(retry_from_df_error)?;
 
+        // The indexes that hold this write's entries until its input ends are published inside
+        // the table's flip, not after the write, so search never trails what SQL returns.
+        let publication = super::attach_publication(
+            &self.table_provider,
+            provider_indexes_before
+                .iter()
+                .chain(self.sink_indexes.iter()),
+            WriteWindow::from(overwrite),
+        );
         let collect_start = std::time::Instant::now();
-        if let Err(e) = collect(insertion_plan, state.task_ctx()).await {
+        let collected = collect(insertion_plan, state.task_ctx()).await;
+        drop(publication);
+        if let Err(e) = collected {
             tracing::debug!(
                 "TableSink: collect() failed after {:.2}s: {e}",
                 collect_start.elapsed().as_secs_f64()
