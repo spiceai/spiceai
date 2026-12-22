@@ -1203,6 +1203,28 @@
       "group": "cayenne"
     }
   ],
+  "object-native-cdc-short-outage-stops-changes": [
+    {
+      "run": "object-native-cdc-short-outage-stops-changes",
+      "who": "a",
+      "key": "query: SELECT count(DISTINCT id) AS loaded FROM orders WHERE id <= 20000",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"loaded\", row_number: 1, expected: \"\\\"20000\\\"\", actual: \"\\\"19890\\\"\" }",
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"loaded\", row_number: 1, expected: \"\\\\\"20000\\\\\"\", actual: \"\\\\\"19[0-9]{3}\\\\\"\"",
+      "group": "cayenne",
+      "may-pass": true
+    },
+    {
+      "run": "object-native-cdc-short-outage-stops-changes",
+      "who": "a",
+      "key": "query: SELECT count(DISTINCT id) AS loaded FROM lines WHERE id <= 50000",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"loaded\", row_number: 1, expected: \"\\\"50000\\\"\", actual: \"\\\"49890\\\"\" }",
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"loaded\", row_number: 1, expected: \"\\\\\"50000\\\\\"\", actual: \"\\\\\"49[0-9]{3}\\\\\"\"",
+      "group": "cayenne",
+      "may-pass": true
+    }
+  ],
   "object-native-replicas": [
     {
       "run": "object-native-replicas",

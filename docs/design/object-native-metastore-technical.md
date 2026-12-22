@@ -597,7 +597,10 @@ same way; see
   own acknowledged writes. A confirmation is a conditional GET
   (`If-None-Match`); a 304 means nothing changed, and a 200 carries the window. A
   node further behind fetches the listed batches it needs, in parallel. The
-  writer never polls its own datasets.
+  writer never polls its own datasets. On a replicated copy, only the
+  follower reads the dataset head. Queries use the version it last published.
+  Freshness on the copy depends on the follow period. Lag behind the writer
+  can be longer while objects replicate ([Future: multi-region](#future-multi-region)).
 - **Freshness counts from when the GET was sent,** not when the response arrived,
   so a stalled response cannot make an old head look fresh. A query whose
   confirming read has not returned within G of its send fails rather than answer
@@ -616,13 +619,20 @@ same way; see
 - **Cold open: two dependent steps,** whatever the tail length: GET the head;
   then, in parallel with bounded concurrency, the checkpoint the floor names and
   the batches above it (Diagram 3). Then apply the window. The checkpoint
-  cadence keeps the batch count small.
+  cadence keeps the batch count small. On a replicated copy, the dataset
+  remains unready until cold open finds a read commit whose whole state is
+  present. It serves the newest such commit.
 - **The state lives in memory.** Queries never fetch from the metastore's
   storage; they read data files.
 - **A referenced object that is missing is an error, never an empty result**
   (I4). A listed batch missing above the floor is an error, never an empty
   range. A cold open that finds a listed object gone while the floor has moved
   starts over from the newer head; it returns that head's state, never a mix.
+  A replica on a replicated copy treats a missing listed batch, spilled
+  record or checkpoint page as pending replication. It retries at the gap,
+  leaving the read position at the last commit it has read. It ignores a
+  head with a lower commit or floor in the same
+  incarnation, and handles incarnation changes as in the shared location.
 - **A data file the committed state names and the store cannot serve fails the
   query** with a typed error: `DataFileError::Missing` for a data file or
   deletion vector that is not in the store, `DataFileError::Unreadable` for one
@@ -634,7 +644,8 @@ same way; see
   folder. Spice does not reload on its own: a reload re-reads the whole source
   and replaces the copy, which the user decides. The scenario
   `object-native-data.yaml` truncates a data file, then deletes it, and checks
-  the error each time.
+  the error each time. A replicated copy reports missing files with the same
+  error as any instance.
 - **Readers consult only the head and what it lists,** so a late write elsewhere,
   such as a stale batch create, cannot change what they read.
 - **A record whose guards fail on apply** is a corruption error that refuses the
@@ -1293,6 +1304,49 @@ write, the object-native placement did not show the file. The same test counted
 - **The pipeline stays.** Stage A of burst N+1 runs while burst N's Stage B
   commits. A scan reads committed state only through the snapshot set it
   captured, so the listing fence is held only for the in-memory publish.
+- **Staging a keyless batch takes no table lock**, the listing fence
+  included. Its record names the snapshot current at its commit, not the one
+  current when the batch was staged. The stager's write begins before its
+  first upload, so the orphan sweep keeps each file the write closes by name
+  and each upload still open as open. So neither a compaction's flip nor the
+  orphan sweep needs to order against it.
+- **A staged batch is checked by the table that commits it.** A batch staged
+  on another instance arrives with a stamp, a store time no later than its
+  files'. The publisher holds the files from arrival, so its own sweeps keep
+  them, and refuses the batch when the stamp trails the newest head time its
+  sweeps measured ages against in the current writer generation by more than
+  the age floor's margin. Another instance's sweep does not know the hold: if
+  another instance takes the dataset over, sweeps, and this instance takes it
+  back, the files may be gone while the check still passes. The check is
+  therefore bound to the table that made it. The round reserves the batch's
+  sequence through that table's write gate, which allows a write only while
+  the instance writes at the generation the table opened at, and records the
+  files only if the gate still allows the write, checked under the log. A
+  takeover by this instance holds the log while it closes the gate and drops
+  every change buffered before it, so a recorded batch saw no takeover since
+  its check. Model: `staged-stamps-gate-2-exhaust`, and its controls
+  `staged-stamps-reservation-gate-only-2-exhaust` (the gate checked only at
+  the reservation), `staged-stamps-gate-unbound-2-exhaust` (the record checks
+  only that the instance writes, not its generation),
+  `staged-stamps-gate-ignores-generation-2-exhaust` (the swept time kept
+  across generations) and `staged-stamps-takeover-keeps-buffer-2-exhaust`
+  (a takeover keeping the changes buffered before it), each of which names a
+  deleted file.
+- **A keyless commit round holds the listing fence only to publish.** The
+  round holds the write lock and the visibility lock throughout. On a keyless
+  table every change to the current snapshot or its files takes one of them,
+  so nothing else changes them during the round. The round records and
+  commits without the fence, so scans do not wait on its storage requests.
+  Once the head accepts the record, the catalog's manifest names the round's
+  files, so a scan that lists the snapshot then (a cold listing) reads those
+  committed rows before the round's in-memory publish. Every fact a scan
+  derives from the file set must therefore change before the record is
+  buffered, because any commit of the log may carry a buffered change. Two
+  such facts name the snapshot or an epoch rather than the files: the claim
+  that the snapshot is one sorted run, and the maintained aggregates'
+  currency. The round withdraws both before it records anything. A failed
+  commit costs only the claim, until the next sorted rewrite, and an
+  aggregate rebuild.
 - **Recovery has nothing to finish.** After a crash, a keyed write is either in
   a committed record or not at all. Files it uploaded with no record are
   orphans. At open, an inactive tombstone stays inactive, because no record
@@ -1968,7 +2022,8 @@ Model: `retention-remote-gc`, `retention-readers-remote-gc`, `retention-remote-g
   bucket, so a merge drops acknowledged commits, a replica's head may name
   objects that never arrived, and a lease cannot fence across buckets.
 - **On a versioned bucket, GC deletes without a version id,** so the delete
-  marker replicates and removes the replica's copy. That leaves noncurrent
+  marker removes the replica's copy when it replicates. A copy that serves
+  read replicas requires delete-marker replication. That leaves noncurrent
   versions and delete markers in the bucket; removing them is not built, and
   how is an [open decision](#open-decisions).
 
@@ -2339,32 +2394,102 @@ Model: `seq-order*`, `seq-order-no-shift`, `seq-order-non-uniform`, `read-rule2-
 
 ## Future: multi-region
 
-Not planned. Regional read-only replicas are a separate Enhancement,
-and these rules change code when it is built. Replicating data, and the state one
-way, is already supported
+Replicating data, and the state one way, works with a single writer
 ([Versioned buckets and replication](#versioned-buckets-and-replication)).
 
 - **Regional readers of replicated data** confirm the source head and read files
   from the nearest replica. Retention is unchanged. A file missing from both is
   an error.
-- **Regional readers of one-way replicated state** expose a **readable
-  frontier**, adopting a head only once its newly referenced objects are present,
-  and never a lower commit number than they hold; they read the highest head
-  version that has arrived, because replication can deliver head versions out of
-  order. The replica cannot show its lag, so a reader confirms its head with a
-  conditional GET on the source head, timed from the request; only a confirmed
-  head serves queries, and every object a confirmed head references is present.
-  Lag does not shorten a query's protection (T − S from its start); it delays
-  confirmation. A missing object is an error.
-- **Reclaiming the replica:** one replica instance, under a lease, deletes a copy
-  T after the replicated records show it removed, or once the source returns 404
-  for it (names are never reused, so a 404 is permanent). An unreferenced copy
-  is never deleted by the replica's age alone: on an idle head the writer may
-  still commit that upload. No delete-marker replication or lifecycle rule is
-  needed (model: `replicas`, `replicas-readers` and their controls).
+- **Regional readers of one-way replicated state.** The writer records the
+  state location's address in `_spice/format.json`. At startup, an instance
+  whose configured address differs from the recorded one opens the location
+  as a read replica. A location without a recorded address opens normally,
+  and the writer fills in the address. Replication must deliver the format
+  file with its recorded address before the replica starts. The replica uses only
+  the copy and does not connect to the datasets' sources. It creates or
+  deletes nothing, takes no lease, and runs no recovery or collector.
+  A replica opens a dataset's log on its first lookup. A dataset whose head
+  has not arrived stays unready while other datasets open. A copy holds no
+  cold-tier files because the writer refuses `cayenne_datalake_location` with
+  a state location.
+- **Read and served positions.** The read position is the newest commit whose
+  log records the replica has read. The served position is the state queries
+  use. On each poll the follower reads up to the newest available commit,
+  stops at a missing log object and retries it, and ignores lower heads.
+  When it has no target, it selects the newest read commit ahead of the served
+  position. Queries keep using the served state while the target waits.
+  The follower checks the target's whole state because it can skip commits.
+  The check includes data files, deletion vectors, index runs, and metadata
+  blobs stored by digest or under the table's directory. Inline payloads
+  arrive with their records. The follower serves the target when its objects
+  are present and selects the newest read commit if one is still ahead.
+  A target is never given up: the follower waits for it however long its
+  objects take, and a long wait only logs the warning described under lag.
+  It checks presence on every poll during the first minute of a wait and at
+  most once every 10 seconds after that, and can serve the target on any poll
+  once its objects are confirmed.
+  On cold open or after the log floor passes the served position, the follower
+  loads the checkpoint and the records after it, and retries while a listed
+  log object is missing. A later record can retire a checkpoint file that the
+  writer has already deleted.
+  A target chosen before the floor moved is kept. Otherwise the newest read
+  commit in that window becomes the target and is served as soon as its whole
+  state is present. Until then the dataset stays unready at cold open, and
+  queries keep the old state after the floor passes the served position.
+  A dataset that commits more often than the copy's delay can trail by up to
+  about twice that delay. A replica that starts while the newest version is
+  still arriving stays unready until it can serve its target, and a complete
+  commit behind an incomplete target waits until that target is served.
+  A target with an object that never arrives, because the writer deleted it
+  before it was copied, is never served: the replica keeps its served state,
+  warns, and reports growing lag until it restarts and selects the newest
+  commit.
+- **Replica lag.** For every replica, `dataset_acceleration_replica_lag_ms`
+  reports the time since the writer committed the oldest read commit that is
+  waiting to be served. When a commit becomes served, the gauge holds its
+  commit-to-serve delay until another version starts waiting. A switch that
+  serves several commits holds the delay of the newest, the version it
+  serves. The gauge starts
+  at zero. For legacy records without a commit time, waiting lag uses the head's
+  publication time. Only recorded commit times contribute to the settled delay.
+  A newer head that arrives before its log record counts as a waiting version,
+  so lag grows from its publication time if no newer commit has been read and
+  the same 15-minute warning applies. Lag keeps growing if following fails
+  while a version is waiting. On a replicated copy, when the head cannot be
+  read and no version is waiting, lag grows from the first failed read until a
+  read succeeds. The follower logs one warning per error streak.
+  It also warns once when the target's commit is 15 minutes old and objects
+  are still missing, and can warn again after the served position advances.
+- **Retention.** The writer can delete a replaced file after T, and replicated
+  deletes can reach a copy that still serves a state using that file. The
+  follower checks each object once and remembers it, so an adopted state can
+  hold a file that a replicated delete hid after the check: one carried
+  forward from the served state, or one of the target found present while
+  the target waited for the rest. A query that finds a missing
+  file fails with the same error as any instance, without returning partial rows.
+  From query start, protection lasts for the writer's retention minus the
+  copy's lag, if positive. A query that pins an old state can outlive its
+  files even if the follower catches up within T. An older head version
+  shown last can hide unread final commits until the writer commits again.
+- **Reclaiming the replica.** The source collector deletes from the source.
+  Delete-marker replication removes the corresponding object from the copy,
+  without a replica collector or a source check by the reader.
 - **Writers in several regions** over disjoint keys use one bucket and pay
   cross-region latency; overlapping keys need key ownership; one atomic commit
   across regions is out of scope.
+
+Model: `replicated-copy` checks the background follower, read-only access,
+rows or an error, and catch-up when the final head remains visible or was read.
+The `replicated-copy-retired-tail` run checks the same rule when the checkpoint
+contains a deleted file and a later record leaves a complete state. Both runs
+reach a target that waits for an object a replicated delete has hidden, the
+one case catch-up excludes.
+The controls test the object checks, monotonic serving, and missing reads
+(model: `replicated-copy-no-frontier`, `replicated-copy-adopt-lower`,
+`replicated-copy-missing-as-empty`, `replicated-copy-unchecked-checkpoint`).
+The limits on all-object presence at adoption and catch-up after mere delivery
+have counterexamples (model: `replicated-copy-adoption-all-present`,
+`replicated-copy-every-final-head`).
 
 ## Open decisions
 
@@ -2386,8 +2511,7 @@ The direction document links here; this is the one list.
 | Clusters under shared state: the cluster acceleration flow, which keeps SQLite today | Mapping the current flow |
 | Source-version ordering (deferred, decision C4) | A use case: backfill alongside CDC, unpartitioned latest-state ingest, active-active upstreams |
 | Atomic CDC transactions across datasets: two-phase commit per checkpoint, an exclusive-writer roll-forward fast path (two head writes, no decision object), or one log for the datasets a CDC stream feeds (atomic reads too, at the cost of sharing one head's throughput) | Needed only once CDC transactions across tables are supported; the fast path, single-writer and per-partition, is verified in the model under its preconditions (model: `intent-roll-forward*`, `intent-roll-forward-partitioned*`) |
-| Multi-region: how an instance is declared a regional reader (for example `runtime.state.replica_of`); readers wait for replication by default, and reading from the source is out of scope | The regional read-only replicas Enhancement |
-| Multi-region: whether replicated objects keep their ETags under every encryption mode, or the head carries its commit number for the source check | Measurement per mode |
+| Multi-region readers of replicated data: whether replicated objects keep their ETags under every encryption mode, or the head carries its commit number for the source check | Measurement per mode |
 | Storage tiers (decision D4): when data moves between tiers, the sweep of files outside the location, whether footprint digests count as data for residency, and the surface | A design for storage tiers, with its protocol model |
 | Model coverage gaps | The model README's Limits |
 

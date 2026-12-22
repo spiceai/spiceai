@@ -32,7 +32,7 @@ use crate::{
         VortexConfig,
     },
 };
-use cayenne_metastore_actions::{DatasetState, ObjRef, TableState, proto};
+use cayenne_metastore_actions::{DatasetState, ObjRef, TableState, proto, state::Inlined};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::{collections::HashMap, sync::Arc};
 
@@ -184,17 +184,6 @@ impl DatasetStateReader {
         self.state.tables.get(id).unwrap_or(&self.empty)
     }
 
-    /// The key of table `table_id`'s directory in the store ([`table_dir`]).
-    pub(crate) fn table_dir(&self, table_id: &str) -> Option<Path> {
-        let table = self.state.tables.get(table_id)?;
-        table_dir(
-            self.anchor.as_deref(),
-            &table.path,
-            table.path_is_relative,
-            table_id,
-        )
-    }
-
     /// The key of the directory a new blob of table `table_id` is stored under
     /// ([`blob_dir`]).
     pub(crate) fn blob_dir(&self, table_id: &str) -> Option<Path> {
@@ -208,38 +197,55 @@ impl DatasetStateReader {
         )
     }
 
+    /// The object key for a blob of this table state, if it needs a store read.
+    pub(crate) fn blob_path(
+        &self,
+        table_id: &str,
+        table: &TableState,
+        reference: &ObjRef,
+    ) -> CatalogResult<Option<Path>> {
+        // Clearing cold statistics records the digest of the empty byte string.
+        if reference.inline.is_some() || (reference.key().is_none() && reference.holds(&[])) {
+            return Ok(None);
+        }
+        if let Some(key) = reference.key() {
+            let dir = table_dir(
+                self.anchor.as_deref(),
+                &table.path,
+                table.path_is_relative,
+                table_id,
+            )
+            .ok_or_else(|| {
+                invalid(format!(
+                    "metastore blob {key} of table {table_id} has no table directory in the store"
+                ))
+            })?;
+            return Ok(Some(crate::object_child(&dir, key)));
+        }
+        let digest =
+            blake3::Hash::from_bytes(reference.digest.as_slice().try_into().map_err(invalid)?)
+                .to_hex();
+        Ok(Some(
+            self.prefix
+                .clone()
+                .join("objects")
+                .join("blobs")
+                .join(digest.as_str()),
+        ))
+    }
+
     /// The bytes of table `table_id`'s blob `reference`: the ones it carries,
     /// under the table's directory when the reference is named, by its digest
     /// under the log's `objects/blobs/` otherwise.
     async fn blob(&self, table_id: &str, reference: &ObjRef) -> CatalogResult<Vec<u8>> {
-        if let Some(bytes) = &reference.inline {
+        let Some(path) = self.blob_path(table_id, self.rows(table_id), reference)? else {
+            let bytes = reference.inline.as_deref().unwrap_or_default();
             if !reference.holds(bytes) {
                 return Err(invalid(format!(
                     "metastore blob carried in the record of table {table_id} failed integrity validation"
                 )));
             }
-            return Ok(bytes.clone());
-        }
-        // Clearing cold statistics records the digest of the empty byte string.
-        if reference.key().is_none() && reference.holds(&[]) {
-            return Ok(Vec::new());
-        }
-        let path = if let Some(key) = reference.key() {
-            let dir = self.table_dir(table_id).ok_or_else(|| {
-                invalid(format!(
-                    "metastore blob {key} of table {table_id} has no table directory in the store"
-                ))
-            })?;
-            crate::object_child(&dir, key)
-        } else {
-            let digest =
-                blake3::Hash::from_bytes(reference.digest.as_slice().try_into().map_err(invalid)?)
-                    .to_hex();
-            self.prefix
-                .clone()
-                .join("objects")
-                .join("blobs")
-                .join(digest.as_str())
+            return Ok(bytes.to_vec());
         };
         let bytes = self
             .store
@@ -564,16 +570,7 @@ impl DatasetStateReader {
             .rows(table_id)
             .inlined_data
             .iter()
-            .map(|(id, r)| InlinedData {
-                inlined_id: id.clone(),
-                table_id: table_id.to_string(),
-                partition_key: r.partition_key.clone(),
-                data_ipc: r.raw_payload.to_vec(),
-                encoding: crate::inline_payload::Encoding::from_recorded(r.encoding),
-                record_count: r.count,
-                sequence_number: r.seq,
-                created_at: r.created_at.clone(),
-            })
+            .map(|(id, r)| inlined_entry(table_id, id, r))
             .collect();
         rows.sort_by_key(|r| r.sequence_number);
         rows
@@ -600,16 +597,7 @@ impl DatasetStateReader {
         );
         page.into_iter()
             .filter(|(_, r)| end.is_some_and(|end| r.seq <= end))
-            .map(|(id, r)| InlinedData {
-                inlined_id: id.clone(),
-                table_id: table_id.to_string(),
-                partition_key: r.partition_key.clone(),
-                data_ipc: r.raw_payload.to_vec(),
-                encoding: crate::inline_payload::Encoding::from_recorded(r.encoding),
-                record_count: r.count,
-                sequence_number: r.seq,
-                created_at: r.created_at.clone(),
-            })
+            .map(|(id, r)| inlined_entry(table_id, id, r))
             .collect()
     }
     pub(crate) fn get_inlined_data_for_partition(
@@ -718,14 +706,22 @@ impl DatasetStateReader {
         s.reachable_manifest_rows = add(s.current_files, s.protected_files)?;
         Ok(s)
     }
+    /// [`crate::catalog::MetadataCatalog::get_inlined_data_above_sequence`]:
+    /// copies the payloads of the entries above `after_sequence` only.
     pub(crate) fn get_inlined_data_above_sequence(
         &self,
         table_id: &str,
         after_sequence: i64,
     ) -> Vec<InlinedData> {
-        self.get_inlined_data(table_id)
-            .into_iter()
-            .filter(|r| r.sequence_number > after_sequence)
+        let mut rows: Vec<_> = self
+            .rows(table_id)
+            .inlined_data
+            .iter()
+            .filter(|(_, r)| r.seq > after_sequence)
+            .collect();
+        rows.sort_by_key(|(_, r)| r.seq);
+        rows.into_iter()
+            .map(|(id, r)| inlined_entry(table_id, id, r))
             .collect()
     }
 }
@@ -739,6 +735,20 @@ fn add(a: i64, b: i64) -> CatalogResult<i64> {
 }
 fn sum(values: impl IntoIterator<Item = i64>) -> CatalogResult<i64> {
     values.into_iter().try_fold(0, add)
+}
+
+/// One inline entry as the catalog trait returns it, with a copy of its payload.
+fn inlined_entry(table_id: &str, id: &str, r: &Inlined) -> InlinedData {
+    InlinedData {
+        inlined_id: id.to_string(),
+        table_id: table_id.to_string(),
+        partition_key: r.partition_key.clone(),
+        data_ipc: r.raw_payload.to_vec(),
+        encoding: crate::inline_payload::Encoding::from_recorded(r.encoding),
+        record_count: r.count,
+        sequence_number: r.seq,
+        created_at: r.created_at.clone(),
+    }
 }
 
 /// One manifest row as the catalog trait returns it.
