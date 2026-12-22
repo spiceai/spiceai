@@ -807,7 +807,7 @@ impl GitClient {
                 callbacks
             };
 
-            let repo = if cache_path.exists() {
+            let repo = if holds_files(&cache_path).context(IoSnafu)? {
                 tracing::debug!("Opening existing repository at {}", cache_path.display());
                 let repo = Repository::open(&cache_path)
                     .map_err(|source| classify_remote_error(source, &repo_url))?;
@@ -1283,6 +1283,20 @@ impl GitClient {
             RecordBatch::try_new(schema, columns).context(UnableToConstructRecordBatchSnafu)?;
 
         Ok(vec![batch])
+    }
+}
+
+/// Whether something is at `cache_path` that a clone must not be written over.
+///
+/// A missing or empty directory is cloned into. libgit2 empties the directory it was cloning
+/// into when the clone fails but leaves the directory itself, so an empty one must not be taken
+/// for a repository: opening it would fail on every later attempt.
+fn holds_files(cache_path: &Path) -> std::io::Result<bool> {
+    match std::fs::read_dir(cache_path) {
+        Ok(mut entries) => Ok(entries.next().transpose()?.is_some()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => Ok(true),
+        Err(err) => Err(err),
     }
 }
 
@@ -2161,5 +2175,143 @@ mod tests {
         let cred = GitClient::resolve_credentials(&enabled, Some("git"), CredentialType::SSH_KEY)
             .expect("`ssh_use_agent` must produce an ssh-agent credential");
         assert_eq!(credtype_of(&cred), credtype_bits(CredentialType::SSH_KEY));
+    }
+
+    /// A repository on disk that a test's `file://` remote URL names.
+    struct LocalRemote {
+        dir: tempfile::TempDir,
+    }
+
+    impl LocalRemote {
+        /// The parent directory only: the repository does not exist yet, so a clone fails.
+        fn missing() -> Self {
+            Self {
+                dir: tempfile::tempdir().expect("create the remote's parent directory"),
+            }
+        }
+
+        fn path(&self) -> PathBuf {
+            self.dir.path().join("remote")
+        }
+
+        fn url(&self) -> String {
+            Url::from_file_path(self.path())
+                .expect("a temporary directory is an absolute path")
+                .to_string()
+        }
+
+        /// Creates the repository with one commit holding `README.md` and `src/lib.rs`.
+        fn create(&self) {
+            let repo = Repository::init(self.path()).expect("create the remote repository");
+            std::fs::create_dir_all(self.path().join("src")).expect("create src/");
+            std::fs::write(self.path().join("README.md"), "# Readme\n").expect("write README.md");
+            std::fs::write(self.path().join("src/lib.rs"), "").expect("write src/lib.rs");
+            let mut index = repo.index().expect("open the index");
+            index
+                .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+                .expect("stage the files");
+            let tree = index.write_tree().expect("write the tree");
+            let tree = repo.find_tree(tree).expect("find the tree");
+            let author = git2::Signature::now("Spice Test", "test@example.com")
+                .expect("build the commit signature");
+            repo.commit(Some("HEAD"), &author, &author, "Add files", &tree, &[])
+                .expect("commit the files");
+        }
+    }
+
+    /// Loads a dataset over `remote` with one attempt, and returns the paths a scan reads.
+    async fn load_paths(remote: &LocalRemote, cache_path: &Path) -> Result<Vec<String>> {
+        let provider = GitTableProvider::new(
+            &remote.url(),
+            None,
+            None,
+            GitTableConfig {
+                fetch_content: false,
+                rate_limiter: Arc::new(TestRateLimiter),
+                cache_path: Some(cache_path.to_path_buf()),
+                max_files: DEFAULT_MAX_FILES,
+                max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+                credentials: GitCredentials::default(),
+                enable_lfs: false,
+                resilience: GitResilienceConfig {
+                    max_retries: 0,
+                    ..GitResilienceConfig::default()
+                },
+            },
+        )
+        .await?;
+        let batches = provider
+            .client
+            .fetch_files(None, None, false, Arc::clone(&provider.schema))
+            .await?;
+        let mut paths = Vec::new();
+        for batch in &batches {
+            let column = batch
+                .column_by_name("path")
+                .and_then(|c| c.as_any().downcast_ref::<arrow::array::StringArray>())
+                .expect("path is a Utf8 column");
+            paths.extend(column.iter().flatten().map(ToString::to_string));
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    // regression test for #17769
+    #[tokio::test]
+    async fn a_dataset_loads_once_the_remote_exists_after_a_failed_first_clone() {
+        let remote = LocalRemote::missing();
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let cache_path = cache.path().join("clone");
+
+        load_paths(&remote, &cache_path)
+            .await
+            .expect_err("the remote does not exist yet");
+        // The same cause is reported again, not the state the first attempt left behind.
+        let second = load_paths(&remote, &cache_path)
+            .await
+            .expect_err("the remote still does not exist")
+            .to_string();
+        assert!(
+            !second.contains(&*cache_path.to_string_lossy()),
+            "the error must name the remote's failure, not the cache directory: {second}"
+        );
+
+        remote.create();
+        // Two datasets on one repository share the cache directory.
+        let (first, second) = tokio::join!(
+            load_paths(&remote, &cache_path),
+            load_paths(&remote, &cache_path)
+        );
+        let expected = vec!["README.md".to_string(), "src/lib.rs".to_string()];
+        assert_eq!(first.expect("the first dataset loads"), expected);
+        assert_eq!(second.expect("the second dataset loads"), expected);
+    }
+
+    #[tokio::test]
+    async fn a_cache_path_holding_other_files_is_refused_and_left_unchanged() {
+        let remote = LocalRemote::missing();
+        remote.create();
+        let cache = tempfile::tempdir().expect("create the cache directory");
+        let kept = cache.path().join("notes.txt");
+        std::fs::write(&kept, "keep me").expect("write a file that is not a clone's");
+
+        let error = load_paths(&remote, cache.path())
+            .await
+            .expect_err("a directory holding other files is not a clone");
+        assert!(
+            matches!(&error, Error::GitError { source } if source.code() == git2::ErrorCode::NotFound),
+            "expected a missing repository, got {error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&kept).expect("the file is still there"),
+            "keep me"
+        );
+        assert_eq!(
+            std::fs::read_dir(cache.path())
+                .expect("list the cache directory")
+                .count(),
+            1,
+            "nothing was cloned beside the existing file"
+        );
     }
 }
