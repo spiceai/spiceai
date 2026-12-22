@@ -2448,6 +2448,22 @@ pub fn runs() -> Vec<Run> {
             seed: None,
             failure: "a query served after the UPDATE answers the head",
         },
+        Run {
+            name: "held-update-retry-after-lost-answer-exhaust",
+            family: "held-update",
+            mode: "retry-after-lost-answer",
+            bound: 0,
+            seed: None,
+            failure: "an UPDATE that reports success applied once",
+        },
+        Run {
+            name: "held-update-retry-after-leaked-hold-exhaust",
+            family: "held-update",
+            mode: "retry-after-leaked-hold",
+            bound: 0,
+            seed: None,
+            failure: "an UPDATE that reports success applied once",
+        },
         // A replaced snapshot kept as a delta from its successor (#17333).
         Run {
             name: "snapshot-deltas",

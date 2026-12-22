@@ -1355,7 +1355,7 @@ write, the object-native placement did not show the file. The same test counted
     A volatile function in `SET` is computed once and is allowed.
   - Not covered: an UPDATE of a partitioned table, and memory mode.
 
-  Model: `held-update-held-exhaust`, and the controls `held-update-two-commits-exhaust` (two records tear the head), `held-update-no-mark-after-hand-over-exhaust` and `held-update-no-mark-for-holds-exhaust` (skipping the mark serves rows the head does not hold).
+  Model: `held-update-held-exhaust`, and the controls `held-update-two-commits-exhaust` (two records tear the head), `held-update-no-mark-after-hand-over-exhaust` and `held-update-no-mark-for-holds-exhaust` (skipping the mark serves rows the head does not hold), `held-update-retry-after-lost-answer-exhaust` (running again after a lost answer applies the UPDATE twice) and `held-update-retry-after-leaked-hold-exhaust` (running again after a refusal that leaked a hold reads a table missing the matched row and reports success without applying it). The held run includes maintenance commits beside the UPDATE, refusals and the retries.
 - **S3 Express One Zone `RenameObject`** is not used. It renames an object
   atomically and moves no data, but only in directory buckets, and the
   `object_store` client does not expose it. With every write at its final key,

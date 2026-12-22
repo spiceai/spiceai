@@ -20,13 +20,24 @@
 //! for a copy still in flight; the `unknown-outcome` runs model the fence that
 //! makes a late copy fail its condition.)
 //!
+//! Maintenance beside the UPDATE (a compaction, a change stream's checkpoint)
+//! commits records that keep the rows and move the table's revision. The
+//! UPDATE reads the revision when it stages, and its record is refused, with
+//! nothing applied, if the revision moved: the refused attempt's holds
+//! release (or one leaks, which marks the outcome unknown) and, unless the
+//! outcome is unknown, the UPDATE runs again from the table as this instance
+//! sees it, up to three attempts. An attempt that matches no row commits a
+//! record that changes nothing.
+//!
 //! Modes: `held` is the design. `two-commits` commits the removal and the
 //! addition as two records, as a keyless UPDATE did before; it must tear the
 //! head. `no-mark-after-hand-over` skips the mark whenever every hold was
 //! released, even after the record reached the log; `no-mark-for-holds` skips
 //! it whenever the record never reached the log, even with a hold that was not
 //! released (a hold the cancellation leaked). Each must serve a query an
-//! answer the head does not hold.
+//! answer the head does not hold. `retry-after-lost-answer` runs the UPDATE
+//! again after its answer was lost, and `retry-after-leaked-hold` after a
+//! refusal that leaked a hold; each must apply the UPDATE other than once.
 
 use stateright::{Model, Property};
 
@@ -44,7 +55,16 @@ pub enum Record {
     Add,
     /// Removes `a` and adds `b`.
     Update,
+    /// An UPDATE that matched no row: changes nothing.
+    Unmatched,
+    /// Maintenance: keeps the rows and moves the revision.
+    Maintain,
 }
+
+/// Attempts an UPDATE makes before it reports the conflict.
+const ATTEMPTS: u8 = 3;
+/// Maintenance records that can commit in one run.
+const MAINTENANCE: u8 = 3;
 
 /// Where the UPDATE is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -77,9 +97,20 @@ pub struct State {
     stage: Stage,
     /// The UPDATE's record reached the log (it was handed over).
     reached_log: bool,
-    /// A hold is taken and not released: queries outside the UPDATE are not
-    /// served from it, but once the UPDATE ends it hides `a`.
+    /// A hold of the current attempt is taken: queries outside the UPDATE are
+    /// not served from it.
     hold: bool,
+    /// A hold was never released: it hides `a` from every read of this
+    /// instance, the UPDATE's own included, until the table reloads.
+    leaked: bool,
+    /// The log's length (the table's revision) when the attempt staged.
+    base: usize,
+    /// The record the current attempt commits.
+    pending: Record,
+    /// Attempts started.
+    attempts: u8,
+    /// Maintenance records committed.
+    maintained: u8,
     /// The UPDATE's request is still on its way to the store.
     in_flight: bool,
     /// What the table published to queries on this instance.
@@ -90,6 +121,8 @@ pub struct State {
     cancelled_without_reload: bool,
     reloaded: bool,
     applied: bool,
+    retried: bool,
+    conflict: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +150,13 @@ pub enum Action {
     CancelLeakingHold,
     /// The table reloads from the head.
     Reload,
+    /// Maintenance commits a record that keeps the rows.
+    Maintain,
+    /// The record is refused, unapplied, because the revision moved; the
+    /// attempt's holds release.
+    Refuse,
+    /// As `Refuse`, and a hold leaks.
+    RefuseLeakingHold,
 }
 
 impl Protocol {
@@ -134,17 +174,30 @@ impl Protocol {
     /// rule says nothing it did is visible.
     fn end_unknown(&self, state: &mut State) {
         state.stage = Stage::Done;
-        let skip = if self.mode("no-mark-after-hand-over") {
-            !state.hold
-        } else if self.mode("no-mark-for-holds") {
-            !state.reached_log
-        } else {
-            !state.reached_log && !state.hold
-        };
-        if skip {
+        if self.skips_mark(state) {
             state.cancelled_without_reload = true;
         } else {
             state.marked = true;
+        }
+    }
+    /// Whether the mode's rule leaves the outcome unmarked.
+    fn skips_mark(&self, state: &State) -> bool {
+        if self.mode("no-mark-after-hand-over") {
+            !state.leaked
+        } else if self.mode("no-mark-for-holds") {
+            !state.reached_log
+        } else {
+            !state.reached_log && !state.leaked
+        }
+    }
+    /// After an attempt that did not apply: run another if the mode allows,
+    /// else end.
+    fn after_failed_attempt(&self, state: &mut State, retry_allowed: bool) {
+        if retry_allowed && state.attempts < ATTEMPTS {
+            state.stage = Stage::Idle;
+            state.retried = true;
+        } else {
+            state.stage = Stage::Done;
         }
     }
 }
@@ -155,7 +208,15 @@ fn head(log: &[Record]) -> Rows {
         Record::Remove => (false, b),
         Record::Add => (a, true),
         Record::Update => AFTER,
+        Record::Unmatched | Record::Maintain => (a, b),
     })
+}
+
+/// How many records of the log applied the UPDATE.
+fn updates(log: &[Record]) -> usize {
+    log.iter()
+        .filter(|record| **record == Record::Update)
+        .count()
 }
 
 /// What a query of the table on this instance answers outside the UPDATE:
@@ -165,17 +226,22 @@ fn served(state: &State) -> Option<Rows> {
         return None;
     }
     let (a, b) = state.published;
-    // A hold still taken once the UPDATE ended hides `a`.
-    let leaked = state.hold && state.stage == Stage::Done;
-    Some((a && !leaked, b))
+    Some((a && !state.leaked, b))
 }
 
 const NEVER_TORN: &str = "the head holds the rows before or after the UPDATE";
 const SERVES_THE_HEAD: &str = "a query served after the UPDATE answers the head";
+const APPLIED_ONCE: &str = "an UPDATE that reports success applied once";
 
 fn never_torn(state: &State) -> bool {
     let rows = head(&state.log);
     rows == BEFORE || rows == AFTER
+}
+
+fn applied_once(state: &State) -> bool {
+    let applied = updates(&state.log);
+    // `two-commits` applies by its removal and addition, not by `Update`.
+    applied <= 1 && (!state.applied || state.pending == Record::Add || applied == 1)
 }
 
 fn serves_the_head(state: &State) -> bool {
@@ -198,12 +264,19 @@ impl Model for Protocol {
             stage: Stage::Idle,
             reached_log: false,
             hold: false,
+            leaked: false,
+            base: 0,
+            pending: Record::Update,
+            attempts: 0,
+            maintained: 0,
             in_flight: false,
             published: BEFORE,
             marked: false,
             cancelled_without_reload: false,
             reloaded: false,
             applied: false,
+            retried: false,
+            conflict: false,
         }]
     }
 
@@ -211,11 +284,13 @@ impl Model for Protocol {
         match state.stage {
             Stage::Idle => actions.push(Action::Stage),
             Stage::Staged => {
-                actions.push(if self.two_commits() {
-                    Action::CommitRemoval
+                if self.two_commits() {
+                    actions.push(Action::CommitRemoval);
+                } else if state.log.len() == state.base {
+                    actions.push(Action::HandOver);
                 } else {
-                    Action::HandOver
-                });
+                    actions.extend([Action::Refuse, Action::RefuseLeakingHold]);
+                }
                 actions.extend([Action::Cancel, Action::CancelLeakingHold]);
             }
             Stage::Removed => {
@@ -238,19 +313,51 @@ impl Model for Protocol {
         if state.marked && !state.in_flight {
             actions.push(Action::Reload);
         }
+        if state.maintained < MAINTENANCE && state.stage != Stage::Done {
+            actions.push(Action::Maintain);
+        }
     }
 
     fn next_state(&self, last: &State, action: Action) -> Option<State> {
         let mut state = last.clone();
-        let record = if self.two_commits() {
-            Record::Add
-        } else {
-            Record::Update
-        };
+        let record = state.pending;
         match action {
             Action::Stage => {
                 state.stage = Stage::Staged;
                 state.hold = true;
+                state.attempts += 1;
+                state.base = state.log.len();
+                // The attempt reads the table as this instance sees it.
+                let sees_a = state.published.0 && !state.leaked;
+                state.pending = if self.two_commits() {
+                    Record::Add
+                } else if sees_a {
+                    Record::Update
+                } else {
+                    Record::Unmatched
+                };
+            }
+            Action::Maintain => {
+                state.log.push(Record::Maintain);
+                state.maintained += 1;
+            }
+            Action::Refuse | Action::RefuseLeakingHold => {
+                // Nothing applied; the attempt's holds release, or one leaks.
+                state.reached_log = false;
+                state.hold = false;
+                if action == Action::RefuseLeakingHold {
+                    state.leaked = true;
+                }
+                // A dropped attempt that leaked a hold marks the outcome
+                // unknown, and the UPDATE stops.
+                if !self.skips_mark(&state) {
+                    state.marked = true;
+                }
+                let retry = !state.marked || self.mode("retry-after-leaked-hold");
+                self.after_failed_attempt(&mut state, retry);
+                if state.stage == Stage::Done {
+                    state.conflict = true;
+                }
             }
             Action::CommitRemoval => {
                 // Its own record, acknowledged; the removal is published.
@@ -273,11 +380,17 @@ impl Model for Protocol {
                 state.log.push(record);
                 state.hold = false;
                 self.end_unknown(&mut state);
+                if self.mode("retry-after-lost-answer") {
+                    self.after_failed_attempt(&mut state, true);
+                }
             }
             Action::LostInFlight => {
                 state.in_flight = true;
                 state.hold = false;
                 self.end_unknown(&mut state);
+                if self.mode("retry-after-lost-answer") {
+                    self.after_failed_attempt(&mut state, true);
+                }
             }
             Action::Cancel | Action::CancelLeakingHold => {
                 // A cancellation after the hand-over may leave the request in
@@ -285,7 +398,10 @@ impl Model for Protocol {
                 if state.stage == Stage::HandedOver {
                     state.in_flight = true;
                 }
-                state.hold = action == Action::CancelLeakingHold;
+                state.hold = false;
+                if action == Action::CancelLeakingHold {
+                    state.leaked = true;
+                }
                 self.end_unknown(&mut state);
             }
             Action::Deliver => {
@@ -297,7 +413,7 @@ impl Model for Protocol {
             }
             Action::Reload => {
                 state.published = head(&state.log);
-                state.hold = false;
+                state.leaked = false;
                 state.marked = false;
                 state.reloaded = true;
             }
@@ -309,6 +425,7 @@ impl Model for Protocol {
         vec![
             Property::always(NEVER_TORN, |_, s: &State| never_torn(s)),
             Property::always(SERVES_THE_HEAD, |_, s: &State| serves_the_head(s)),
+            Property::always(APPLIED_ONCE, |_, s: &State| applied_once(s)),
             Property::sometimes("the UPDATE applies", |_, s: &State| s.applied),
             Property::sometimes(
                 "a cancelled UPDATE that reached nothing ends without a reload",
@@ -319,6 +436,16 @@ impl Model for Protocol {
             Property::sometimes("an unknown outcome reloads the head", |_, s: &State| {
                 s.reloaded && !s.marked
             }),
+            Property::sometimes(
+                "a refused UPDATE applies on a later attempt",
+                |_, s: &State| s.retried && s.applied,
+            ),
+            Property::sometimes(
+                "an UPDATE refused on every attempt ends with the table unchanged",
+                |_, s: &State| {
+                    s.conflict && s.attempts == ATTEMPTS && !s.marked && head(&s.log) == BEFORE
+                },
+            ),
         ]
     }
 }
