@@ -102,6 +102,24 @@ pub(crate) fn should_prune_partitioned_file(
     pruner.should_prune()
 }
 
+/// For each file, whether its statistics leave the predicate able to match:
+/// `false` only where [`should_prune_partitioned_file`] would prune it.
+///
+/// Builds the pruning predicate once and evaluates every file in one pass, so a
+/// scan of many files does not pay for building it per file.
+pub(crate) fn files_may_match(
+    files: &[&PartitionedFile],
+    schema: &SchemaRef,
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> Vec<bool> {
+    let known = files
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| file.has_statistics())
+        .filter_map(|(i, file)| Some((i, Arc::clone(file.statistics.as_ref()?))));
+    containers_may_match(files.len(), known, schema, predicate, true)
+}
+
 /// Fast path for `col = i64` listing prune: compare against Exact/Inexact
 /// footer min/max without building a `FilePruner`. Returns `true` when the
 /// file cannot contain `value`. Conservative: missing stats keep the file.
@@ -198,11 +216,27 @@ pub fn statistics_may_match(
     schema: &SchemaRef,
     predicate: &Arc<dyn PhysicalExpr>,
 ) -> Vec<bool> {
-    let mut may_match = vec![true; stats.len()];
-    let known: Vec<usize> = (0..stats.len())
-        .filter(|&i| !stats[i].column_statistics.is_empty())
-        .collect();
-    if known.is_empty() {
+    let known = stats
+        .iter()
+        .enumerate()
+        .filter(|(_, stats)| !stats.column_statistics.is_empty())
+        .map(|(i, stats)| (i, Arc::clone(stats)));
+    containers_may_match(stats.len(), known, schema, predicate, false)
+}
+
+/// Whether each of `count` containers may hold a row the predicate matches.
+/// `known` holds the containers with statistics, by position; the others may
+/// match.
+fn containers_may_match(
+    count: usize,
+    known: impl Iterator<Item = (usize, Arc<Statistics>)>,
+    schema: &SchemaRef,
+    predicate: &Arc<dyn PhysicalExpr>,
+    footer_bounds: bool,
+) -> Vec<bool> {
+    let mut may_match = vec![true; count];
+    let (positions, statistics): (Vec<usize>, Vec<Arc<Statistics>>) = known.unzip();
+    if positions.is_empty() {
         return may_match;
     }
     let Some(pruning_predicate) =
@@ -210,78 +244,96 @@ pub fn statistics_may_match(
     else {
         return may_match;
     };
-    let prunable = TypedPrunableStatistics::new(
-        known.iter().map(|&i| Arc::clone(stats[i])).collect(),
-        schema,
-    );
-    match pruning_predicate.prune(&prunable) {
+    let prune = |statistics: &[Arc<Statistics>]| {
+        pruning_predicate.prune(&TypedPrunableStatistics {
+            inner: PrunableStatistics::new(statistics.to_vec(), Arc::clone(schema)),
+            statistics,
+            schema,
+            footer_bounds,
+        })
+    };
+    match prune(&statistics) {
         Ok(values) => {
-            for (&i, matched) in known.iter().zip(values) {
-                may_match[i] = matched;
+            for (position, matched) in positions.into_iter().zip(values) {
+                may_match[position] = matched;
             }
         }
+        // One container's bounds can fail an expression, such as a cast, that the
+        // others' pass: only the containers that fail alone stay unproven.
         Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "Ignoring error building pruning predicate for in-memory segments"
-            );
+            tracing::debug!(%error, "Pruning containers one at a time: their statistics failed together");
+            for (position, statistics) in positions.into_iter().zip(&statistics) {
+                may_match[position] = prune(std::slice::from_ref(statistics))
+                    .map_or(true, |values| values.into_iter().any(|matched| matched));
+            }
         }
     }
     may_match
 }
 
-/// [`PrunableStatistics`] with each min/max array built at the schema's column
-/// type. `PrunableStatistics` infers the array type from the first container's
-/// value, so a first container without an exact bound makes the array fail to
-/// build and no container is pruned by that column; a typed null keeps the others
-/// prunable.
-struct TypedPrunableStatistics {
+/// [`PrunableStatistics`] with each min/max array built at one type, with a typed
+/// null for a container that has no usable bound. `PrunableStatistics` infers the
+/// type from the first container's value, so one without a bound there makes the
+/// array fail to build and no container is pruned by that column.
+struct TypedPrunableStatistics<'a> {
     inner: PrunableStatistics,
-    statistics: Vec<Arc<Statistics>>,
-    schema: SchemaRef,
+    statistics: &'a [Arc<Statistics>],
+    schema: &'a SchemaRef,
+    /// Whether an `Inexact` bound prunes as an `Exact` one does, as a Vortex
+    /// footer's may (see [`vortex_datafusion::file_with_footer_bounds_for_pruning`]).
+    footer_bounds: bool,
 }
 
-impl TypedPrunableStatistics {
-    fn new(statistics: Vec<Arc<Statistics>>, schema: &SchemaRef) -> Self {
-        Self {
-            inner: PrunableStatistics::new(statistics.clone(), Arc::clone(schema)),
-            statistics,
-            schema: Arc::clone(schema),
-        }
-    }
-
-    fn exact_bounds(
+impl TypedPrunableStatistics<'_> {
+    fn bounds(
         &self,
         column: &datafusion_common::Column,
         bound: impl Fn(
             &datafusion_common::ColumnStatistics,
         ) -> &datafusion_common::stats::Precision<ScalarValue>,
     ) -> Option<arrow::array::ArrayRef> {
-        let (statistics, schema) = (&self.statistics, &self.schema);
-        let index = schema.index_of(column.name()).ok()?;
-        let null = ScalarValue::try_from(schema.field(index).data_type()).ok()?;
-        let mut has_value = false;
-        let values = statistics.iter().map(|container| {
-            match container.column_statistics.get(index).map(&bound) {
-                Some(datafusion_common::stats::Precision::Exact(value)) => {
-                    has_value = true;
-                    value.clone()
-                }
-                _ => null.clone(),
-            }
-        });
-        let array = ScalarValue::iter_to_array(values).ok()?;
-        has_value.then_some(array)
+        let index = self.schema.index_of(column.name()).ok()?;
+        let values: Vec<Option<&ScalarValue>> = self
+            .statistics
+            .iter()
+            .map(|container| {
+                let value = match bound(container.column_statistics.get(index)?) {
+                    datafusion_common::stats::Precision::Exact(value) => value,
+                    datafusion_common::stats::Precision::Inexact(value) if self.footer_bounds => {
+                        value
+                    }
+                    _ => return None,
+                };
+                (!value.is_null()).then_some(value)
+            })
+            .collect();
+        // A file's bounds are typed as the table stores the column, which can
+        // differ from `schema`, the type a scan reads it as. They keep their own
+        // type when they share one, and the pruning predicate casts the array.
+        let mut types = values.iter().flatten().map(|value| value.data_type());
+        let first = types.next()?;
+        let data_type = if types.all(|data_type| data_type == first) {
+            first
+        } else {
+            self.schema.field(index).data_type().clone()
+        };
+        let null = ScalarValue::try_from(&data_type).ok()?;
+        ScalarValue::iter_to_array(values.into_iter().map(|value| match value {
+            Some(value) if value.data_type() == data_type => value.clone(),
+            Some(value) => value.cast_to(&data_type).unwrap_or_else(|_| null.clone()),
+            None => null.clone(),
+        }))
+        .ok()
     }
 }
 
-impl datafusion_common::pruning::PruningStatistics for TypedPrunableStatistics {
+impl datafusion_common::pruning::PruningStatistics for TypedPrunableStatistics<'_> {
     fn min_values(&self, column: &datafusion_common::Column) -> Option<arrow::array::ArrayRef> {
-        self.exact_bounds(column, |stat| &stat.min_value)
+        self.bounds(column, |stat| &stat.min_value)
     }
 
     fn max_values(&self, column: &datafusion_common::Column) -> Option<arrow::array::ArrayRef> {
-        self.exact_bounds(column, |stat| &stat.max_value)
+        self.bounds(column, |stat| &stat.max_value)
     }
 
     fn num_containers(&self) -> usize {
@@ -558,6 +610,124 @@ mod tests {
             pruned > 0,
             "the predicates must prune some containers, or nothing was compared"
         );
+    }
+
+    /// Whatever a file's statistics hold, one pass over every file keeps exactly
+    /// the files that pruning each alone keeps.
+    #[test]
+    fn batched_file_pruning_matches_per_file_pruning() {
+        use datafusion_common::stats::Precision;
+
+        // As a scan reads the table; the files' string bounds are `Utf8`.
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("scope", DataType::Utf8View, true),
+            Field::new("body", DataType::Utf8View, true),
+        ]));
+        let mut seed: u64 = 0x5eed_1234_abcd_0002;
+        let mut next = move |bound: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            usize::try_from(seed >> 33).expect("31 bits") % bound
+        };
+        let mut files = Vec::new();
+        for i in 0..400 {
+            let file = PartitionedFile::new(format!("{i}.vortex"), 100);
+            // The first file has statistics but no bound to infer a type from.
+            let kind = if i == 0 { 1 } else { next(12) };
+            if kind == 0 {
+                files.push(file);
+                continue;
+            }
+            let mut statistics = Statistics::new_unknown(&schema);
+            if kind == 1 {
+                statistics.column_statistics[0].null_count = Precision::Exact(0);
+                files.push(file.with_statistics(Arc::new(statistics)));
+                continue;
+            }
+            let rows = 1 + next(20);
+            statistics.num_rows = match next(4) {
+                0 => Precision::Absent,
+                1 => Precision::Inexact(rows),
+                _ => Precision::Exact(rows),
+            };
+            for (index, column) in statistics.column_statistics.iter_mut().enumerate() {
+                let (low, width) = (next(900), next(60));
+                let value = |v: usize| match index {
+                    // Past `i32` in some files, so a cast to it fails on them.
+                    0 => ScalarValue::Int64(Some(
+                        i64::try_from(v).expect("small") * if i % 7 == 0 { 1 << 32 } else { 1 },
+                    )),
+                    _ => ScalarValue::Utf8(Some(format!("v{v:04}"))),
+                };
+                let mut bound = |v: usize| match next(8) {
+                    0 => Precision::Absent,
+                    1 => Precision::Exact(
+                        ScalarValue::try_from(value(v).data_type()).expect("typed null"),
+                    ),
+                    2..=4 => Precision::Inexact(value(v)),
+                    _ => Precision::Exact(value(v)),
+                };
+                (column.min_value, column.max_value) = (bound(low), bound(low + width));
+                column.null_count = match next(5) {
+                    0 => Precision::Absent,
+                    1 => Precision::Inexact(rows),
+                    2 => Precision::Exact(rows),
+                    3 => Precision::Exact(next(rows)),
+                    _ => Precision::Exact(0),
+                };
+            }
+            files.push(file.with_statistics(Arc::new(statistics)));
+        }
+        let refs: Vec<&PartitionedFile> = files.iter().collect();
+
+        // Typed as the column is read, as the planner hands them to a scan.
+        let text = |value: &str| lit(ScalarValue::Utf8View(Some(value.to_string())));
+        let recent = col("id").gt_eq(lit(600_i64));
+        let filters = [
+            col("scope").eq(text("v0100")).and(recent.clone()),
+            recent.clone().and(col("body").like(text("%timeout%"))),
+            recent.and(
+                col("body")
+                    .like(text("%a%"))
+                    .or(col("body").like(text("v03%"))),
+            ),
+            col("body").like(text("v02%")),
+            col("scope").in_list(vec![text("v0003"), text("v0450")], false),
+            col("scope").in_list(vec![text("v0003")], true),
+            col("scope").not_eq(text("v0100")),
+            col("scope").is_null(),
+            col("scope").is_not_null(),
+            // The planner unwraps a cast compared at its own type, so only a
+            // comparison at another type evaluates it and can fail.
+            datafusion_expr::cast(col("id"), DataType::Int32).lt(lit(100.5_f64)),
+            lit(false),
+            lit(true),
+        ];
+        for filter in filters {
+            let predicate = build_listing_pruning_predicate(&schema, std::slice::from_ref(&filter))
+                .expect("predicate")
+                .expect("some");
+            let alone: Vec<bool> = files
+                .iter()
+                .map(|file| {
+                    !should_prune_partitioned_file(file, &schema, &predicate).expect("prune")
+                })
+                .collect();
+            let batched = files_may_match(&refs, &schema, &predicate);
+            for (i, file) in files.iter().enumerate() {
+                assert_eq!(
+                    batched[i], alone[i],
+                    "file {i} decided differently for {filter}: {:?}",
+                    file.statistics
+                );
+            }
+            // Every filter but the last must have something to compare.
+            assert_eq!(
+                alone.iter().any(|kept| !kept),
+                filter != lit(true),
+                "files pruned for {filter}"
+            );
+        }
     }
 
     fn string_schema() -> SchemaRef {

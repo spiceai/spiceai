@@ -60861,43 +60861,41 @@ impl CayenneTableProvider {
             }
             candidates
         });
-        let visited: Box<dyn Iterator<Item = &PartitionedFile>> = match &candidates {
-            Some(candidates) => Box::new(candidates.iter().map(|&position| &unpruned[position])),
-            None => Box::new(unpruned.iter()),
+        let visited: Vec<&PartitionedFile> = match &candidates {
+            Some(candidates) => candidates
+                .iter()
+                .map(|&position| &unpruned[position])
+                .collect(),
+            None => unpruned.iter().collect(),
         };
-        let mut kept = Vec::new();
-        for part_file in visited {
-            let prune = if let Some((col_idx, value)) = pk_eq {
-                super::file_pruning::should_prune_i64_eq(part_file, col_idx, value)
-            } else if let Some(ref predicate) = listing_pruning_predicate {
-                super::file_pruning::should_prune_partitioned_file(
-                    part_file,
-                    &request.scan_schema,
-                    predicate,
-                )?
+        let may_match = if let Some((col_idx, value)) = pk_eq {
+            visited
+                .iter()
+                .map(|file| !super::file_pruning::should_prune_i64_eq(file, col_idx, value))
+                .collect()
+        } else if let Some(predicate) = &listing_pruning_predicate {
+            super::file_pruning::files_may_match(&visited, &request.scan_schema, predicate)
+        } else {
+            vec![true; visited.len()]
+        };
+        let listed = visited.len();
+        let mut kept = Vec::with_capacity(listed);
+        for (part_file, may_match) in visited.into_iter().zip(may_match) {
+            if may_match {
+                kept.push(part_file.clone());
             } else {
-                false
-            };
-            if prune {
                 tracing::debug!(
                     table = %table_name,
                     file = %part_file.object_meta.location,
                     "Pruned Vortex file at listing time via footer statistics"
                 );
-                telemetry::cayenne::track_scan_files(
-                    1,
-                    1,
-                    &[telemetry::KeyValue::new("table", table_name.to_string())],
-                );
-                continue;
             }
-            telemetry::cayenne::track_scan_files(
-                1,
-                0,
-                &[telemetry::KeyValue::new("table", table_name.to_string())],
-            );
-            kept.push(part_file.clone());
         }
+        telemetry::cayenne::track_scan_files(
+            u64::try_from(listed).unwrap_or(u64::MAX),
+            u64::try_from(listed - kept.len()).unwrap_or(u64::MAX),
+            &[telemetry::KeyValue::new("table", table_name.to_string())],
+        );
 
         let (file_group, truncated_file_set) =
             Self::file_group_with_limit(kept, request.limit, use_stats_for_limit);
