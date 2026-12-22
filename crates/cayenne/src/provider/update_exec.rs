@@ -408,7 +408,7 @@ async fn apply_legs(
             // change and nothing commits; elsewhere the insert has committed
             // by now, and an error would invite a retry that applies the
             // UPDATE twice.
-            let written = written_rows(table, &insert_batches)?;
+            let written = written_rows(table.table_name(), &insert_batches)?;
             if written != matched {
                 return Err(DataFusionError::Execution(format!(
                     "Failed to update dataset '{}': the UPDATE matched {matched} rows but wrote {written} of them back. Report this at https://github.com/spiceai/spiceai/issues",
@@ -461,29 +461,91 @@ fn test_replacement_fault(
 
 /// The rows an insert reports it wrote: one `UInt64` count column, which every
 /// insert sink returns. Any other shape is an error, never read as 0 rows.
-fn written_rows(
-    table: &CayenneTableProvider,
-    batches: &[RecordBatch],
-) -> Result<u64, DataFusionError> {
+fn written_rows(table_name: &str, batches: &[RecordBatch]) -> Result<u64, DataFusionError> {
     let mut written: u64 = 0;
     for batch in batches {
         let counts = (batch.num_columns() == 1)
             .then(|| batch.column(0).as_any().downcast_ref::<UInt64Array>())
             .flatten()
-            .filter(|counts| arrow::array::Array::null_count(*counts) == 0)
-            .ok_or_else(|| {
-                DataFusionError::Execution(format!(
-                    "Failed to update dataset '{}': the write reported its row count as {:?}, not one UInt64 column. Report this at https://github.com/spiceai/spiceai/issues",
-                    table.table_name(),
-                    batch.schema().fields().iter().map(|field| field.data_type()).collect::<Vec<_>>()
-                ))
-            })?;
+            .filter(|counts| arrow::array::Array::null_count(*counts) == 0);
+        let Some(counts) = counts else {
+            tracing::debug!(
+                "The insert of an UPDATE of dataset '{table_name}' reported its row count in columns {:?}",
+                batch.schema().fields()
+            );
+            return Err(DataFusionError::Execution(unreported_rows_message(
+                table_name,
+            )));
+        };
         written = counts
             .values()
             .iter()
             .fold(written, |sum, count| sum.saturating_add(*count));
     }
     Ok(written)
+}
+
+fn unreported_rows_message(table_name: &str) -> String {
+    format!(
+        "Failed to update dataset '{table_name}': the write did not report how many rows it wrote. Report this at https://github.com/spiceai/spiceai/issues"
+    )
+}
+
+#[cfg(test)]
+mod written_rows_tests {
+    use super::*;
+
+    fn batch(column: ArrayRef) -> RecordBatch {
+        RecordBatch::try_from_iter([("count", column)]).expect("a count batch")
+    }
+
+    const UNREPORTED: &str = "Failed to update dataset 't': the write did not report how many rows it wrote. Report this at https://github.com/spiceai/spiceai/issues";
+
+    #[test]
+    fn counts_sum_across_batches() {
+        let batches = [
+            batch(Arc::new(UInt64Array::from(vec![3_u64, 4]))),
+            batch(Arc::new(UInt64Array::from(vec![5_u64]))),
+        ];
+        assert_eq!(written_rows("t", &batches).expect("a UInt64 count"), 12);
+        assert_eq!(written_rows("t", &[]).expect("no batches"), 0);
+    }
+
+    #[test]
+    fn a_count_of_another_shape_is_an_error_not_zero() {
+        let shapes = [
+            (
+                "an Int64 count",
+                batch(Arc::new(arrow::array::Int64Array::from(vec![10_i64]))),
+            ),
+            (
+                "a null count",
+                batch(Arc::new(UInt64Array::from(vec![Some(10_u64), None]))),
+            ),
+            (
+                "two columns",
+                RecordBatch::try_from_iter([
+                    (
+                        "count",
+                        Arc::new(UInt64Array::from(vec![10_u64])) as ArrayRef,
+                    ),
+                    (
+                        "other",
+                        Arc::new(UInt64Array::from(vec![1_u64])) as ArrayRef,
+                    ),
+                ])
+                .expect("a two-column batch"),
+            ),
+        ];
+        for (shape, batch) in shapes {
+            let error = written_rows("t", &[batch]).expect_err(shape);
+            assert_eq!(
+                error.strip_backtrace(),
+                format!("Execution error: {UNREPORTED}"),
+                "{shape}"
+            );
+        }
+    }
 }
 
 async fn materialize_from_logical(
