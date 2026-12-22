@@ -52,12 +52,16 @@ impl UdtfTextSearchCandidate {
 #[async_trait]
 impl CandidateGeneration for UdtfTextSearchCandidate {
     #[expect(deprecated)] // DF54: TableFunctionImpl::call deferred (needs Session); see follow-up
-    fn search(&self, query: String) -> Result<Arc<dyn TableProvider>, DataFusionError> {
+    fn search(
+        &self,
+        query: String,
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn TableProvider>, DataFusionError> {
         let udtf_args = TextSearchTableFuncArgs {
             tbl: self.tbl.clone(),
             query,
             column: Some(self.field.clone()),
-            limit: None,
+            limit: crate::candidate::udtf_candidate_limit(limit),
             include_score: Some(true),
         }
         .to_expr();

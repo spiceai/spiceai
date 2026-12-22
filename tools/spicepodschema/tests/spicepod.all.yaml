@@ -1347,6 +1347,7 @@ tools:
     description: MCP-based tool
     params:
       mcp_args: '["--config", "/path/to/config"]'
+      mcp_call_timeout: 30m
 
 # =============================================================================
 # WORKERS

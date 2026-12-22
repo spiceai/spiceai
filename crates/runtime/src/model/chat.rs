@@ -1325,10 +1325,11 @@ fn spiceai(
         });
     }
 
-    Ok(Arc::new(
-        llms::spiceai::new_spiceai_client(model_id, Some(endpoint), api_key)
-            .map_err(client_error)?,
-    ) as Arc<dyn Chat>)
+    Ok(Arc::new(llms::spiceai::new_spiceai_chat_client(
+        model_id,
+        Some(endpoint),
+        api_key,
+    )) as Arc<dyn Chat>)
 }
 
 async fn openai(

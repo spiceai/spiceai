@@ -515,9 +515,9 @@ pub struct FileAggregateCacheCounters {
     /// Files a run read with its ordinary scan rather than from or into the
     /// cache, including `unproven_files`.
     pub fresh_files: u64,
-    /// Files a run opened to prove the filter's range conjuncts on; a file an
-    /// earlier run found them unproven on under the same conjuncts is not
-    /// opened again.
+    /// Files a run opened to prove the filter's range conjuncts on, because the
+    /// statistics they were listed with do not decide them; a file an earlier
+    /// run found them unproven on under the same conjuncts is not opened again.
     pub proofs: u64,
     /// Entries of this table the store holds now (eviction removes them;
     /// retirement only puts them first in line for it).
