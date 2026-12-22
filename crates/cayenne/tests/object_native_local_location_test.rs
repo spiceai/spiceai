@@ -885,7 +885,10 @@ async fn full_text_runs_follow_file_publication_on_local_object_storage() {
     let listing = usize::try_from(posting.bytes.start).expect("test offset")
         ..usize::try_from(posting.bytes.end).expect("test offset");
     // Varints: row 0, frequency 2, position 0, then a delta of 2.
-    assert_eq!((posting.file_id, &bytes[listing]), (0, &[0_u8, 2, 0, 2][..]));
+    assert_eq!(
+        (posting.file_id, &bytes[listing]),
+        (0, &[0_u8, 2, 0, 2][..])
+    );
 
     store.fail_while(Op::Create, |path: &Path| {
         path.as_ref().contains("/_fts_index/")
@@ -1214,7 +1217,12 @@ async fn native_text_match_applies_exact_filters_and_limits() {
         "INSERT INTO notes VALUES (4, 'red sun'), (5, 'green leaf'), (6, 'red rose')",
         "INSERT INTO notes VALUES (7, 'red wine'), (8, NULL), (9, 'red brick')",
     ] {
-        ctx.sql(sql).await.expect("plan insert").collect().await.expect("insert");
+        ctx.sql(sql)
+            .await
+            .expect("plan insert")
+            .collect()
+            .await
+            .expect("insert");
     }
 
     let matches = table.local_text_match("red").expect("native text match");
@@ -1254,15 +1262,24 @@ async fn native_text_match_applies_exact_filters_and_limits() {
             ids
         }
     };
-    assert_eq!(ids("SELECT id FROM red_notes").await, vec![1, 3, 4, 6, 7, 9]);
-    assert_eq!(ids("SELECT id FROM red_notes WHERE id > 3").await, vec![4, 6, 7, 9]);
+    assert_eq!(
+        ids("SELECT id FROM red_notes").await,
+        vec![1, 3, 4, 6, 7, 9]
+    );
+    assert_eq!(
+        ids("SELECT id FROM red_notes WHERE id > 3").await,
+        vec![4, 6, 7, 9]
+    );
     assert_eq!(
         ids("SELECT id FROM red_notes WHERE id > 3 AND random() < 2.0").await,
         vec![4, 6, 7, 9]
     );
     let limited = ids("SELECT id FROM red_notes WHERE id > 3 LIMIT 2").await;
     assert_eq!(limited.len(), 2);
-    assert!(limited.iter().all(|id| [4, 6, 7, 9].contains(id)), "{limited:?}");
+    assert!(
+        limited.iter().all(|id| [4, 6, 7, 9].contains(id)),
+        "{limited:?}"
+    );
     let count = ctx
         .sql("SELECT count(*) FROM red_notes WHERE id > 3")
         .await
@@ -1271,7 +1288,10 @@ async fn native_text_match_applies_exact_filters_and_limits() {
         .await
         .expect("run count");
     assert_eq!(
-        count[0].column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0),
+        count[0]
+            .column(0)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0),
         4
     );
     let count = ctx
@@ -1282,7 +1302,10 @@ async fn native_text_match_applies_exact_filters_and_limits() {
         .await
         .expect("run count");
     assert_eq!(
-        count[0].column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0),
+        count[0]
+            .column(0)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0),
         6
     );
     // A TopK above the match: its dynamic filter may skip rows early, never the top ones.
@@ -1306,7 +1329,10 @@ async fn native_text_match_applies_exact_filters_and_limits() {
                 .collect::<Vec<i64>>()
         }
     };
-    assert_eq!(top("SELECT id FROM red_notes ORDER BY id DESC LIMIT 2").await, vec![9, 7]);
+    assert_eq!(
+        top("SELECT id FROM red_notes ORDER BY id DESC LIMIT 2").await,
+        vec![9, 7]
+    );
     assert_eq!(
         top("SELECT id FROM red_notes WHERE id < 7 ORDER BY id LIMIT 3").await,
         vec![1, 3, 4]
@@ -1322,7 +1348,10 @@ async fn native_text_match_applies_exact_filters_and_limits() {
         .expect("format plan")
         .to_string();
     // The TopK's dynamic filter reaches the match.
-    assert!(plan.contains("NativeMatchExec") && plan.contains("pushed=1"), "{plan}");
+    assert!(
+        plan.contains("NativeMatchExec") && plan.contains("pushed=1"),
+        "{plan}"
+    );
     // Every file has column statistics, for file pruning and the sort order.
     assert!(plan.contains("with_statistics=3"), "{plan}");
     // One partition reads all three files in sort order, so the dynamic filter can rule out
@@ -1333,8 +1362,14 @@ async fn native_text_match_applies_exact_filters_and_limits() {
         .collect()
         .await
         .expect("set partitions");
-    assert_eq!(top("SELECT id FROM red_notes ORDER BY id DESC LIMIT 2").await, vec![9, 7]);
-    assert_eq!(top("SELECT id FROM red_notes ORDER BY id LIMIT 2").await, vec![1, 3]);
+    assert_eq!(
+        top("SELECT id FROM red_notes ORDER BY id DESC LIMIT 2").await,
+        vec![9, 7]
+    );
+    assert_eq!(
+        top("SELECT id FROM red_notes ORDER BY id LIMIT 2").await,
+        vec![1, 3]
+    );
     assert_eq!(
         top("SELECT id FROM red_notes WHERE id > 3 ORDER BY id LIMIT 3").await,
         vec![4, 6, 7]

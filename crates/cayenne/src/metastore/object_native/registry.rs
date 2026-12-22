@@ -1185,13 +1185,8 @@ impl ObjectNativeCatalog {
         key: &str,
         counters: &[(String, i64)],
     ) -> CatalogResult<Option<String>> {
-        self.add_new_snapshot_files_and_advance_counters_under(
-            files,
-            &[],
-            &[(key, counters)],
-            None,
-        )
-        .await
+        self.add_new_snapshot_files_and_advance_counters_under(files, &[], &[(key, counters)], None)
+            .await
     }
 
     /// [`Self::add_new_snapshot_files_and_advance_counters`] with counters

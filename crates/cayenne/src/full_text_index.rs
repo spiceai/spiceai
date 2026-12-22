@@ -432,9 +432,9 @@ impl EarlyRuns {
                 drop(memory);
                 let _ = send.send(result);
             });
-            let (run, run_memory) = receive
-                .await
-                .map_err(|error| format!("Full-text index encoding task did not finish: {error}"))??;
+            let (run, run_memory) = receive.await.map_err(|error| {
+                format!("Full-text index encoding task did not finish: {error}")
+            })??;
             let record = index_run_record(&early.table_id, &config.column(), &run);
             let path = object_path(&early.prefix, &record);
             upload(&early.store, &path, run.bytes)
@@ -509,8 +509,10 @@ pub(crate) async fn upload(
         // A run's name is the hash of its bytes, so writing over an existing object writes
         // the same bytes: a large run needs no create-only condition, which multipart
         // uploads do not support.
-        let mut upload =
-            WriteMultipart::new_with_chunk_size(store.put_multipart(path).await?, MULTIPART_PART_BYTES);
+        let mut upload = WriteMultipart::new_with_chunk_size(
+            store.put_multipart(path).await?,
+            MULTIPART_PART_BYTES,
+        );
         upload.put(bytes);
         upload.finish().await?;
         return Ok(());
@@ -628,7 +630,12 @@ mod tests {
             runtime: tokio::runtime::Handle::current(),
         };
         let record = early
-            .spawn(&config, "w_1.vortex", analyzed(&config, &pool, &rows), &pool)
+            .spawn(
+                &config,
+                "w_1.vortex",
+                analyzed(&config, &pool, &rows),
+                &pool,
+            )
             .await
             .expect("early run task finishes")
             .expect("early run uploads");

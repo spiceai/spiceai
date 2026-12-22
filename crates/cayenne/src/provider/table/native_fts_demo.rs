@@ -29,16 +29,16 @@ use cayenne_text_search::query::{
 };
 use cayenne_text_search::{Header, RunHeader, object_path};
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::datasource::TableType;
-use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::error::{DataFusionError, Result};
-use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::config::ConfigOptions;
+use datafusion::datasource::TableType;
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
+use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr,
@@ -472,7 +472,8 @@ impl NativeTextQuery {
             .collect::<BTreeMap<_, _>>();
         let batches = match self.query {
             LocalTextQuery::Search { .. } => {
-                let total_field_bytes = live_field_bytes(store.as_ref(), &runs, &visibility).await?;
+                let total_field_bytes =
+                    live_field_bytes(store.as_ref(), &runs, &visibility).await?;
                 let mut request = self.query.request(&self.text, &self.column);
                 request.with_header_cache(&RUN_HEADERS);
                 // (file, physical row, score) per hit, in output order.
@@ -949,7 +950,11 @@ impl TableProvider for NativeTextQuery {
             return self.match_exec(state, projection, filters, limit).await;
         }
         let batches = self.search_batches(state, projection).await?;
-        Ok(MemorySourceConfig::try_new_exec(&[batches], projected, None)?)
+        Ok(MemorySourceConfig::try_new_exec(
+            &[batches],
+            projected,
+            None,
+        )?)
     }
 }
 
@@ -1240,7 +1245,11 @@ impl NativeMatchExec {
             (Some(_), None) => std::cmp::Ordering::Greater,
             (Some(a), Some(b)) => {
                 let ordering = a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
-                if descending { ordering.reverse() } else { ordering }
+                if descending {
+                    ordering.reverse()
+                } else {
+                    ordering
+                }
             }
         });
         Some(keyed.into_iter().map(|(_, file)| file).collect())
@@ -1395,7 +1404,11 @@ impl ExecutionPlan for NativeMatchExec {
     ) -> Result<SendableRecordBatchStream> {
         let inputs = Arc::clone(&self.inputs);
         let schema = Arc::clone(&self.schema);
-        let check = RowCheck::new(&inputs.table_schema, inputs.predicate.as_ref(), &self.pushed)?;
+        let check = RowCheck::new(
+            &inputs.table_schema,
+            inputs.predicate.as_ref(),
+            &self.pushed,
+        )?;
         let files: Vec<String> = self
             .files
             .iter()
@@ -1406,9 +1419,7 @@ impl ExecutionPlan for NativeMatchExec {
         let keep = self.keep_check();
         let mut builder = RecordBatchReceiverStream::builder(Arc::clone(&schema), 2);
         let tx = builder.tx();
-        builder.spawn(async move {
-            match_partition(inputs, files, keep, schema, check, tx).await
-        });
+        builder.spawn(async move { match_partition(inputs, files, keep, schema, check, tx).await });
         Ok(builder.build())
     }
 }
@@ -1543,7 +1554,10 @@ async fn read_matched(
             if batch.num_rows() != file.rows.len() {
                 return Err(invalid("Native text hit points outside its Vortex file"));
             }
-            let mask = check.predicate.evaluate(&batch)?.into_array(batch.num_rows())?;
+            let mask = check
+                .predicate
+                .evaluate(&batch)?
+                .into_array(batch.num_rows())?;
             let mask = mask
                 .as_boolean_opt()
                 .ok_or_else(|| invalid("Native text filter is not a boolean"))?;
