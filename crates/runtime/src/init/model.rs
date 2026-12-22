@@ -158,6 +158,9 @@ impl HostedProvider {
         use llms::chat::ApiErrorKind;
 
         const RETRIED: &str = "Spice retries the load until the endpoint accepts it";
+
+        // A user can put a URL where the model's name belongs.
+        let model_id = redact::redact_source_credentials(model_id);
         let persists = format!(
             "{RETRIED}. If the error persists, check the endpoint and the model's `params`"
         );
@@ -1078,6 +1081,24 @@ mod hosted_load_failure_tests {
         let message = SPICEAI.load_failure_message("m", "nope", &unreadable(&body));
         assert!(!message.contains("SECRET"), "{message}");
         assert!(message.contains("https://gateway"), "{message}");
+    }
+
+    /// `from: openai:<url>` makes the URL the model's name.
+    #[test]
+    fn a_url_as_the_model_name_loses_its_credentials() {
+        for (type_, reason) in [
+            ("not_found_error", "is not available at the endpoint"),
+            ("permission_error", "may use the endpoint and model"),
+        ] {
+            let message = OPENAI.load_failure_message(
+                "m",
+                "https://alice:SECRET-1@models.example.invalid/v1?api_key=SECRET-2",
+                &refused("no", Some(type_), None),
+            );
+            assert!(message.contains(reason), "{message}");
+            assert!(message.contains("models.example.invalid"), "{message}");
+            assert!(!message.contains("SECRET"), "{message}");
+        }
     }
 
     /// The JSON error quotes the value it could not read, which can be a URL with credentials.
