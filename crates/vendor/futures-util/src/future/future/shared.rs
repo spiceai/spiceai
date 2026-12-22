@@ -345,7 +345,7 @@ where
                         // Spice change: the wake-up during this poll took only the wakers
                         // registered before it. A clone that registered after it left the polling
                         // to this one, which may be dropped or not polled again, so wake that
-                        // clone too. A clone that registers after this lock is released sees `IDLE`.
+                        // clone too. A clone that registers later does not see this poll.
                         drop(reset);
                         inner.notifier.wake_all(|state| state.store(IDLE, SeqCst));
                         this.inner = Some(inner);
@@ -434,9 +434,12 @@ impl Notifier {
 
 impl ArcWake for Notifier {
     fn wake_by_ref(arc_self: &Arc<Self>) {
-        // Spice change: tell the clone that is polling, if any, about this wake-up.
+        // Spice change: tell the clone that is polling, if any, about this wake-up. This writes the
+        // state in every case, so that a clone that starts to poll after it sees what caused it.
         arc_self.wake_all(|state| {
-            let _ = state.compare_exchange(POLLING, POLLING_WOKEN, SeqCst, SeqCst);
+            let _ = state.fetch_update(SeqCst, SeqCst, |state| {
+                Some(if state == POLLING { POLLING_WOKEN } else { state })
+            });
         });
     }
 }

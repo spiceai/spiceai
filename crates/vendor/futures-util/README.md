@@ -27,8 +27,9 @@ Cayenne table share the build of its scan view the same way.
 `src/future/future/shared.rs`, at the places marked `Spice change`: a wake-up that arrives while a
 clone polls the inner future sets the state to `POLLING_WOKEN`. If that poll returns `Pending`, the
 polling clone wakes the clones that registered meanwhile, and one of them polls the inner future.
-It does so under the `wakers` lock, together with the return to `IDLE`: after that return another
-clone can be polling, and taking its waker would make the clones wake each other without end.
+It does so under the `wakers` lock, together with the return to `IDLE`, so every clone either
+registers in time to be woken or no longer sees that poll. Only a wake-up of the inner future sets
+`POLLING_WOKEN`, so the clones cannot keep waking each other.
 
 A clone that waits while the inner future panics is still not woken, as upstream.
 
