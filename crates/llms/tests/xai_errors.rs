@@ -173,6 +173,10 @@ async fn error_kind_keeps_xai_status() {
             "Too many requests.",
             Some(ApiErrorKind::RateLimited),
         ),
+        // Clients retry these, so they must not become an invalid request.
+        (408, "deadline-exceeded", "Request timed out.", None),
+        (409, "aborted", "Conflict.", None),
+        (425, "unavailable", "Too early.", None),
         (500, "internal", "Internal error.", None),
         (503, "unavailable", "Service unavailable.", None),
     ] {

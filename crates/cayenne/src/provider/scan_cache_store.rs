@@ -76,6 +76,14 @@ impl<K: StoreKey, V: Clone> Store<K, V> {
         self.clock
     }
 
+    /// Inspect an entry without changing its recency. A late fill must not
+    /// promote a file demoted since its scan opened it.
+    pub(crate) fn peek(&self, key: &K) -> Option<(&V, bool)> {
+        self.entries
+            .get(key)
+            .map(|entry| (&entry.value, entry.last_used < CLOCK_START))
+    }
+
     /// The value under `key`, which becomes the most recently used entry.
     pub(crate) fn get(&mut self, key: &K) -> Option<V> {
         let now = self.tick();
