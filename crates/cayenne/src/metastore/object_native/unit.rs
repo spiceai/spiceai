@@ -676,8 +676,8 @@ fn request_path(lease: &Path) -> Path {
 
 /// The handoff requests one wait writes ([`UnitLease::request_handoff`]):
 /// dropping it withdraws every one of them that may still be stored, also when
-/// the wait is cancelled, even mid-write, so no later holder hands the lease to
-/// an instance that no longer asks for it. A graceful shutdown withdraws them
+/// the wait is cancelled, even mid-write, so the holder asked does not hand the
+/// lease to an instance that no longer asks for it. A graceful shutdown withdraws them
 /// too, and retries a withdrawal that failed ([`Units::release_all`]).
 pub(super) struct HandoffRequested {
     unit: Arc<UnitLease>,
@@ -1855,7 +1855,6 @@ impl UnitLease {
                         .step_down(holder.as_deref().filter(|_| observed))
                         .await;
                 }
-                let generation = held.generation;
                 drop(held);
                 if !self.member_held_elsewhere.swap(true, Ordering::AcqRel) {
                     tracing::warn!(
@@ -1863,7 +1862,7 @@ impl UnitLease {
                         self.subject()
                     );
                 }
-                self.answer_handoff_request(generation).await;
+                self.answer_handoff_request().await;
                 next
             }
             Renewal::Holder {
@@ -1918,7 +1917,7 @@ impl UnitLease {
                         }
                     }
                     drop(held);
-                    self.answer_handoff_request(generation).await;
+                    self.answer_handoff_request().await;
                     return next;
                 }
                 // Some member is not written at this generation (a failed
@@ -2009,7 +2008,7 @@ impl UnitLease {
     /// Hand the unit to the instance whose request is waiting beside the
     /// lease, when it asks this instance at this generation, at most once
     /// per lease duration.
-    async fn answer_handoff_request(&self, generation: u64) {
+    async fn answer_handoff_request(&self) {
         let request = match self.store.get(&self.request).await {
             Ok(request) => request,
             Err(object_store::Error::NotFound { .. }) => return,
@@ -2039,15 +2038,13 @@ impl UnitLease {
         let Ok(request) = serde_json::from_slice::<HandoffRequest>(&bytes) else {
             return;
         };
-        if request.requester == self.identity()
-            || request.holder != self.identity()
-            || request.generation != generation
-        {
+        if request.requester == self.identity() || request.holder != self.identity() {
             return;
         }
-        // An open can advance the generation while the request is being read.
+        // Compared under the lock: an open can advance the generation while the
+        // request is being read.
         let mut held = self.held.lock().await;
-        if held.generation == generation {
+        if request.generation == held.generation {
             self.hand_over_held(&mut held, Handoff::Transfer(Some(&request.requester)))
                 .await;
         }

@@ -693,7 +693,6 @@ impl Lease {
         let role = retry_on_conflict(policy, || async {
             let read_at = Instant::now();
             let observed = self.read(io, path).await?;
-            let unchanged_for = self.unchanged_for(observed.as_ref(), read_at);
             if let Some(observed) = &observed {
                 // A refused write can still have landed: a retry after a lost
                 // response is refused by the write it repeats.
@@ -714,6 +713,7 @@ impl Lease {
                 }
             }
 
+            let unchanged_for = self.unchanged_for(observed.as_ref(), read_at);
             let sight = self.sight(path);
             let now_ms = self.next_renew_time_ms();
             let (expected, record, acquired) = match plan_as(
@@ -1020,8 +1020,9 @@ impl Lease {
             .and_then(|seen| seen.version.clone())
     }
 
-    /// The generation in the last read, or `None` before a read or for an
-    /// absent or unreadable lease.
+    /// The generation in the last read that did not find this holder's own
+    /// refused write landed, or `None` before one or for an absent or
+    /// unreadable lease.
     #[must_use]
     pub fn last_seen_generation(&self) -> Option<u64> {
         self.state.lock().seen_generation
