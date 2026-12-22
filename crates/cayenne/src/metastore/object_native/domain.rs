@@ -3430,6 +3430,7 @@ mod tests {
                     max_seq: 1,
                     ..proto::FileEntry::default()
                 }],
+                upsert: false,
             }))
         };
         let output = [compaction_output(&table, "m")];
