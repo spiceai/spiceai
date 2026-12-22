@@ -1363,15 +1363,13 @@ impl Inner {
             Err(cayenne_metastore_actions::state::ApplyError::Lost {
                 table_id, guard, ..
             }) if crate::catalog::scope_changes_due(&self.outcomes.changed, None).is_empty() => {
-                let table_name = self
-                    .reader
-                    .state
-                    .tables
-                    .get(&table_id)
-                    .map_or_else(|| table_id.clone(), |table| table.name.clone());
+                let table = self.reader.state.tables.get(&table_id).map_or_else(
+                    || format!("the table with id `{table_id}`"),
+                    |table| format!("table '{}'", table.name),
+                );
                 return Err(CatalogError::ChangeOvertaken {
                     table_id,
-                    table_name,
+                    table,
                     guard,
                 });
             }
