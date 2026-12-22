@@ -885,6 +885,8 @@ impl Domain {
                 after_writer_gate_open: Mutex::new(None),
                 #[cfg(test)]
                 in_commit_return: Mutex::new(None),
+                #[cfg(test)]
+                after_commit_return: Mutex::new(None),
             }),
         }
     }
@@ -3477,6 +3479,82 @@ mod tests {
             .published()
             .expect("the log publishes its state");
         assert_eq!(value(&reader), Some(b"2".to_vec()));
+    }
+
+    /// A commit whose task has returned the state, but has not ended yet,
+    /// does not end the lending of the commit that starts next: a write that
+    /// needs the head writer waits for that commit instead of being refused.
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_commit_does_not_end_the_next_commits_lending() {
+        use crate::catalog::MetadataCatalog;
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        // On the paused clock a commit stays in flight until every task waits.
+        let store = ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig {
+                wait_put_per_call: std::time::Duration::from_secs(1),
+                ..ThrottleConfig::default()
+            },
+        );
+        let domain = Arc::new(
+            Domain::create_with_config(
+                Arc::new(store),
+                Path::from("catalog"),
+                NativeCatalogConfig::default(),
+                false,
+                None,
+                "orders",
+                None,
+            )
+            .await
+            .expect("create the log"),
+        );
+        let returned = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        *domain.inner.after_commit_return.lock() = Some({
+            let (returned, resume) = (Arc::clone(&returned), Arc::clone(&resume));
+            Box::pin(async move {
+                returned.notify_one();
+                resume.notified().await;
+            })
+        });
+        let grouped = |key: &'static str| {
+            let domain = Arc::clone(&domain);
+            tokio::spawn(crate::catalog::with_deferred_commits(async move {
+                domain.set_sidecar_value(key, Some(b"1".to_vec())).await?;
+                domain.commit_pending().await
+            }))
+        };
+        let in_flight = || {
+            domain
+                .inner
+                .inner
+                .lock()
+                .as_ref()
+                .is_some_and(|inner| inner.in_flight.is_some())
+        };
+
+        let first = grouped("first");
+        returned.notified().await;
+        let second = grouped("second");
+        while !in_flight() {
+            tokio::task::yield_now().await;
+        }
+        resume.notify_one();
+        first
+            .await
+            .expect("the first write runs")
+            .expect("the first write commits");
+        assert!(in_flight(), "the second commit is still in flight");
+
+        domain
+            .set_sidecar_value(KEY, Some(b"1".to_vec()))
+            .await
+            .expect("a write that needs the head writer waits for the commit in flight");
+        second
+            .await
+            .expect("the second write runs")
+            .expect("the second write commits");
     }
 
     /// The two instances' write units, kept alive while the test runs: a unit
