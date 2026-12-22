@@ -5,7 +5,7 @@
 # the row. Without that dataset, the same INSERT is refused with "not allowed
 # on read-only" (catalog-reload.yaml checks that).
 # Move this script to test/spicescript/ once it passes.
-name: iceberg-read-catalog-read-write-dataset
+name: iceberg-catalog-access
 duration: 17s
 description: >
   An INSERT through an Iceberg catalog with `access: read` is refused, and the
@@ -19,7 +19,7 @@ sources:
 spicepod:
   version: v1
   kind: Spicepod
-  name: iceberg-read-catalog-read-write-dataset
+  name: iceberg-catalog-access
   datasets:
     - from: 'iceberg:${sources.ice.catalog}/v1/namespaces/${sources.ice.namespace}/tables/t'
       name: t

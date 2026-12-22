@@ -1,17 +1,7 @@
 {
-  "iceberg-equality-delete-nulls": [
+  "iceberg-catalog-access": [
     {
-      "run": "iceberg-equality-delete-nulls",
-      "who": "default",
-      "key": "query: SELECT batch, b, i FROM t #2",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 1, actual: 2 }",
-      "group": "files-and-lakes"
-    }
-  ],
-  "iceberg-read-catalog-read-write-dataset": [
-    {
-      "run": "iceberg-read-catalog-read-write-dataset",
+      "run": "iceberg-catalog-access",
       "who": "default",
       "key": "spice-exec: INSERT INTO ice.${sources.ice.namespace}.t (id, v) VALUES (2, 'into read catalog')",
       "kind": "error",
@@ -19,11 +9,21 @@
       "group": "files-and-lakes"
     },
     {
-      "run": "iceberg-read-catalog-read-write-dataset",
+      "run": "iceberg-catalog-access",
       "who": "default",
       "key": "source-query: {\"ice\":\"SELECT count(*) AS n, max(id) AS m FROM t\"}",
       "kind": "other",
       "signature": "the source answered [[Some(\"2\"), Some(\"2\")]], expected [[Some(\"1\"), Some(\"1\")]]",
+      "group": "files-and-lakes"
+    }
+  ],
+  "iceberg-equality-delete-nulls": [
+    {
+      "run": "iceberg-equality-delete-nulls",
+      "who": "default",
+      "key": "query: SELECT batch, b, i FROM t #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 1, actual: 2 }",
       "group": "files-and-lakes"
     }
   ]
