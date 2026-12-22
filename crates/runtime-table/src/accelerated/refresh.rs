@@ -1030,6 +1030,11 @@ impl std::fmt::Debug for Refresher {
 }
 
 impl Refresher {
+    /// The runtime's status, which tells whether it is shutting down.
+    pub(crate) fn runtime_status(&self) -> &Arc<status::RuntimeStatus> {
+        &self.runtime_status
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub fn new(
         runtime_status: Arc<status::RuntimeStatus>,

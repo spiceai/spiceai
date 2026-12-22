@@ -3728,7 +3728,7 @@ pub struct CayenneTableProvider {
     /// opened. Closed on a replica, and on a table whose instance stopped
     /// writing the dataset since; such a table's queries confirm the dataset
     /// head when they build a scan view (see [`Self::serves_from_writer`]).
-    table_writes: crate::catalog::DataWriteGate,
+    pub(super) table_writes: crate::catalog::DataWriteGate,
     /// When a query last planned a scan of this table, as nanoseconds since
     /// [`scan_view_clock_epoch`]; `u64::MAX` until one does (a query in the
     /// epoch's first nanosecond stores 0). A replica's background refresh runs only
@@ -4048,6 +4048,16 @@ pub struct CayenneTableProvider {
     /// compaction in between. Consumed on first fire.
     #[cfg(test)]
     test_append_target_chosen_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after a staged round has checked its batches and
+    /// reserved their sequences, and before it records any of them, so a test
+    /// can move the dataset's writer in between. Consumed on first fire.
+    #[cfg(test)]
+    test_staged_round_checked_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired after a staged round's commit returned and before
+    /// the round takes the listing fence to make its rows visible, so a test
+    /// can scan in between. Consumed on first fire.
+    #[cfg(test)]
+    test_staged_round_committed_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after the small-file subset rewrite has captured the
     /// files it picked and before its scan opens them, so a test can unlink one of
     /// them in that window. Consumed on first fire.
@@ -4749,6 +4759,10 @@ pub struct CayenneTableProvider {
     /// For a table in the object-native location whose outcome is unknown:
     /// it has asked for its dataset to be reopened. Shared by every clone.
     reopen_requested: Arc<AtomicBool>,
+    /// Set by a request for a reopen that must not wait for suspended writes
+    /// to resume (a write whose outcome is unknown), so a request already
+    /// waiting stops waiting. Shared by every clone.
+    reopen_without_waiting: Arc<AtomicBool>,
     /// Test-only: the task [`Self::request_reopen`] spawned, so a test that
     /// simulates a crash can let it finish first, as a crash would stop it.
     #[cfg(test)]
@@ -4945,8 +4959,9 @@ pub struct CayenneTableProvider {
     /// ([`Self::whole_table_reclaim_permit`]), a position-delete merge's wait for
     /// the visibility lock, the deletion-vector count's catalog read
     /// ([`Self::refresh_key_deletion_vector_count`]), a manifest-rebuild retry's
-    /// backoff ([`Self::schedule_manifest_rebuild_retry`]), and the write-driven
-    /// task's merge-selection read ([`Self::protected_merge_would_select`]) and
+    /// backoff ([`Self::schedule_manifest_rebuild_retry`]), a file read to
+    /// rebuild missing sketches ([`Self::sketch_unsketched_files_except`]), and
+    /// the write-driven task's read ([`Self::protected_merge_would_select`]) and
     /// its wait for `write_lock` ([`Self::write_lock_unless_maintenance_closes`]).
     /// `maintenance_closed` stays the flag every path checks; this only ends a
     /// wait early.
@@ -6069,6 +6084,11 @@ const MEM_TIER_INDEX_INLINE_ROWS: usize = 1_024;
 /// dataset's state cannot be read after a write whose outcome it could not
 /// learn.
 const UNKNOWN_OUTCOME_REOPEN_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often a table that asks to be reopened after a change it could not
+/// store checks whether its instance's writes are still suspended for a late
+/// lease renewal.
+const SUSPENDED_REOPEN_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// A table's compaction lock, with a record of the guards holding it and of
 /// whether it turned a pass away.
@@ -10652,7 +10672,9 @@ impl CayenneTableProvider {
     /// flips the current snapshot inside one `listing_fence.write()`
     /// ([`Self::pinned_final_key_append_open_into`]), so a pinned append that
     /// begins here either begins before that check, which then sees it, or
-    /// after the flip, and writes into the new snapshot.
+    /// after the flip, and writes into the new snapshot. A staged batch, whose
+    /// commit names the snapshot current at its commit, begins without the
+    /// fence instead ([`Self::begin_staged_batch_write`]).
     pub(crate) async fn begin_append_into_current_snapshot(
         &self,
         staging_snapshot_id: &str,
@@ -10681,6 +10703,57 @@ impl CayenneTableProvider {
             follows_rewrites.then_some(lineage),
         );
         (target_snapshot_id, Some(write))
+    }
+
+    /// The snapshot a staged batch's write at final keys begins in, and the
+    /// table's snapshot lineage read with it, for [`Self::begin_staged_batch_write`];
+    /// `None` on a table whose appends do not follow rewrites
+    /// ([`Self::appends_follow_rewrites`]), which cannot stage a batch. Both are
+    /// read under the snapshot id's lock, which every replacement of the current
+    /// snapshot holds while it moves them, so they are read together.
+    pub(crate) fn staged_batch_write_target(
+        &self,
+    ) -> Option<(String, super::uncommitted_files::SnapshotLineageStamp)> {
+        if !self.appends_follow_rewrites() {
+            return None;
+        }
+        let current = self.current_snapshot_id.read();
+        Some((
+            current.clone(),
+            super::uncommitted_files::SnapshotLineageStamp::read(&self.snapshot_lineage),
+        ))
+    }
+
+    /// Begins the write of a staged batch ([`Self::stage_append_files`]) at its
+    /// final keys in the table's directory, following rewrites
+    /// ([`super::uncommitted_files::FinalKeyTarget::FollowsRewrites`]) from
+    /// `target`, read by [`Self::staged_batch_write_target`].
+    ///
+    /// Unlike [`Self::begin_append_into_current_snapshot`] it takes no
+    /// `listing_fence`, so staging never queues behind a commit that holds the
+    /// fence. The fence orders a write's choice of snapshot and its begin
+    /// against a compaction's check for pinned writes and its flip; a staged
+    /// batch needs neither. Its commit names the snapshot current when it
+    /// commits, never the one in `target`, so the directory recorded here only
+    /// names the table's one directory. Its stamp was read with the snapshot id,
+    /// so it counts as pinned only once a replacement other than a rewrite moved
+    /// the current snapshot off that id, and a compaction replaces only the
+    /// current snapshot. The write begins before its first upload, as with the
+    /// fence: from then on the orphan sweep keeps each file it closes by name (a
+    /// flat table's holds are by name), and an upload still open by the
+    /// open-upload record
+    /// ([`super::uncommitted_files::UncommittedFiles::holds_open_upload`]).
+    pub(crate) fn begin_staged_batch_write(
+        &self,
+        write_key: &str,
+        (directory, lineage): (String, super::uncommitted_files::SnapshotLineageStamp),
+    ) -> super::uncommitted_files::FinalKeyWriteGuard {
+        super::uncommitted_files::FinalKeyWriteGuard::begin(
+            Arc::clone(&self.uncommitted_files),
+            write_key,
+            &directory,
+            Some(lineage),
+        )
     }
 
     /// Begins the staged append `staging_snapshot_id` as a write at final keys
@@ -11160,7 +11233,7 @@ impl CayenneTableProvider {
     pub fn mark_publication_outcome_unknown(&self) {
         self.publication_outcome_unknown
             .store(true, Ordering::Release);
-        self.request_reopen();
+        self.request_reopen(false);
     }
 
     /// The mark [`Self::mark_publication_outcome_unknown`] sets, for a write
@@ -11168,6 +11241,14 @@ impl CayenneTableProvider {
     /// while its catalog commit is in flight.
     pub(crate) fn publication_outcome_flag(&self) -> &Arc<AtomicBool> {
         &self.publication_outcome_unknown
+    }
+
+    /// The gate that admits this table's writes: whether this instance writes
+    /// the table now, and whether its writes are suspended for a late lease
+    /// renewal.
+    #[must_use]
+    pub fn write_gate(&self) -> &crate::catalog::DataWriteGate {
+        &self.table_writes
     }
 
     /// Whether this table refuses every write and query until it is reloaded
@@ -11183,15 +11264,28 @@ impl CayenneTableProvider {
     /// object-native location whose outcome is unknown. Recorded outside a
     /// Tokio runtime, as a write dropped there records it, the request waits
     /// for the next call refused ([`Self::ensure_publication_outcome_known`]),
-    /// which runs in one.
-    fn request_reopen(&self) {
+    /// which runs in one. With `wait_while_suspended`, the request also
+    /// waits while this instance's writes are suspended for a late lease
+    /// renewal, so the reopened table can write once it opens rather than be
+    /// refused again; it ends without asking once the table's writes end
+    /// ([`crate::catalog::DataWriteGate::after_suspension`]), and, like every
+    /// request, once the table closes (replaced, removed, or at shutdown). A
+    /// request without `wait_while_suspended` ends the wait of one already
+    /// made.
+    fn request_reopen(&self, wait_while_suspended: bool) {
         if !self.data_in_object_native_location() {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        if self.reopen_requested.swap(true, Ordering::AcqRel) {
+        // Sequentially consistent with the ended wait below, so either this
+        // request sees that wait gone and starts its own task, or the ending
+        // task sees this request and makes it.
+        if !wait_while_suspended {
+            self.reopen_without_waiting.store(true, Ordering::SeqCst);
+        }
+        if self.reopen_requested.swap(true, Ordering::SeqCst) {
             return;
         }
         let catalog = Arc::clone(&self.catalog);
@@ -11204,6 +11298,29 @@ impl CayenneTableProvider {
             // Until the request is made or this table is replaced, which ends
             // its need: a reopened table is a new one.
             while !table.is_maintenance_closed() {
+                if wait_while_suspended && !table.reopen_without_waiting.load(Ordering::Acquire) {
+                    match table.table_writes.after_suspension() {
+                        crate::catalog::AfterSuspension::Suspended => {
+                            tokio::time::sleep(SUSPENDED_REOPEN_POLL).await;
+                            continue;
+                        }
+                        // Another instance took the dataset over, or this one
+                        // lost its lease: the change of writer reloads the
+                        // dataset, so this wait asks for nothing. A request
+                        // that does not wait, such as for a commit whose
+                        // outcome is unknown, is still made.
+                        crate::catalog::AfterSuspension::Ended => {
+                            table.reopen_requested.store(false, Ordering::SeqCst);
+                            if !table.reopen_without_waiting.load(Ordering::SeqCst)
+                                || table.reopen_requested.swap(true, Ordering::SeqCst)
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                        crate::catalog::AfterSuspension::Resumed => {}
+                    }
+                }
                 let Some(native) = catalog
                     .as_any()
                     .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>(
@@ -11216,7 +11333,7 @@ impl CayenneTableProvider {
                         tracing::debug!(
                             table = table_name.as_str(),
                             %error,
-                            "Dataset '{table_name}' cannot reopen yet after a write whose outcome it could not learn, because its state cannot be read; it tries again"
+                            "Dataset '{table_name}' cannot reopen yet from what its location committed, because its state cannot be read; it tries again"
                         );
                         tokio::time::sleep(UNKNOWN_OUTCOME_REOPEN_RETRY).await;
                     }
@@ -11229,6 +11346,84 @@ impl CayenneTableProvider {
         #[cfg(test)]
         {
             *test_reopen_task.lock() = Some(task);
+        }
+    }
+
+    /// Ask for this table's dataset to be reopened from what its location
+    /// committed, once its state can be read, after a change it could not
+    /// store stopped the dataset's change stream; the reopened table resumes
+    /// the stream from the last change it committed. Unlike
+    /// [`Self::mark_publication_outcome_unknown`] the table keeps serving
+    /// until then: a change is published into its in-memory view only once
+    /// it commits, and a change whose outcome it could not learn marks the
+    /// table itself. Returns whether a reopen was asked for: `false` for a
+    /// table outside the object-native location, which no reopen reaches,
+    /// and for a change that failed while this instance's lease stayed
+    /// confirmed (its writes were never suspended since the table opened),
+    /// which would fail the same way again from the reopened table.
+    #[must_use]
+    pub fn reload_after_failed_change(&self) -> bool {
+        if !self.data_in_object_native_location() || !self.table_writes.suspended_since_bound() {
+            return false;
+        }
+        self.request_reopen(true);
+        true
+    }
+
+    /// Settle every change of this table that is buffered or in flight, and
+    /// read back what its location committed, retrying while its state
+    /// cannot be read
+    /// ([`crate::metastore::object_native::ObjectNativeCatalog::settle_table_once_readable`]):
+    /// afterwards nothing of this table can still land, and a table that
+    /// replaces it holds every change that committed. Returns whether it did:
+    /// `false` for a table outside the object-native location, for one whose
+    /// writes were never suspended for a late lease renewal since it opened
+    /// (its failures are not the location's), and once its state stays
+    /// unreadable for a writer lease's duration: no table can replace this
+    /// one safely until then, so it stays fenced.
+    pub async fn settle_before_replacement(&self) -> bool {
+        if !self.data_in_object_native_location() || !self.table_writes.suspended_since_bound() {
+            return false;
+        }
+        let deadline =
+            tokio::time::Instant::now() + crate::metastore::object_native::writer_lease_duration();
+        let Some(native) = self
+            .catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        else {
+            return false;
+        };
+        let table_id = &self.table_metadata.table_id;
+        let table_name = &self.table_metadata.table_name;
+        loop {
+            // An attempt can wait on a commit in flight or on the log's
+            // recovery, so the deadline bounds the attempt too. A commit it
+            // joined runs on in its own task, so giving up leaves it to end
+            // and the log to learn its outcome.
+            match tokio::time::timeout_at(deadline, native.settle_table_once_readable(table_id))
+                .await
+            {
+                Ok(Ok(())) => return true,
+                Ok(Err(error)) => {
+                    tracing::debug!(
+                        table = table_name.as_str(),
+                        %error,
+                        "Dataset '{table_name}' cannot settle its changes before it is replaced, because its state cannot be read; it tries again"
+                    );
+                    if tokio::time::Instant::now() + UNKNOWN_OUTCOME_REOPEN_RETRY > deadline {
+                        return false;
+                    }
+                    tokio::time::sleep(UNKNOWN_OUTCOME_REOPEN_RETRY).await;
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        table = table_name.as_str(),
+                        "Dataset '{table_name}' could not settle its changes within a writer lease before it is replaced"
+                    );
+                    return false;
+                }
+            }
         }
     }
 
@@ -11374,7 +11569,7 @@ impl CayenneTableProvider {
             self.data_in_object_native_location(),
         );
         if known.is_err() {
-            self.request_reopen();
+            self.request_reopen(false);
         }
         known
     }
@@ -18170,6 +18365,10 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_append_target_chosen_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_staged_round_checked_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_staged_round_committed_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_subset_rewrite_pre_scan_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_after_small_file_list_hook: Arc::new(ParkingMutex::new(None)),
@@ -18373,6 +18572,7 @@ impl CayenneTableProvider {
             staging_may_have_files: Arc::new(AtomicBool::new(force_staging_probe_on_startup)),
             publication_outcome_unknown: Arc::new(AtomicBool::new(false)),
             reopen_requested: Arc::new(AtomicBool::new(false)),
+            reopen_without_waiting: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test_reopen_task: Arc::new(ParkingMutex::new(None)),
             merge_held_back_by_pending_delete: Arc::new(HeldBackNote::default()),
@@ -21342,6 +21542,10 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_append_target_chosen_hook: Arc::clone(&self.test_append_target_chosen_hook),
             #[cfg(test)]
+            test_staged_round_checked_hook: Arc::clone(&self.test_staged_round_checked_hook),
+            #[cfg(test)]
+            test_staged_round_committed_hook: Arc::clone(&self.test_staged_round_committed_hook),
+            #[cfg(test)]
             test_subset_rewrite_pre_scan_hook: Arc::clone(&self.test_subset_rewrite_pre_scan_hook),
             #[cfg(test)]
             test_after_small_file_list_hook: Arc::clone(&self.test_after_small_file_list_hook),
@@ -21436,6 +21640,7 @@ impl CayenneTableProvider {
             staging_may_have_files: Arc::clone(&self.staging_may_have_files),
             publication_outcome_unknown: Arc::clone(&self.publication_outcome_unknown),
             reopen_requested: Arc::clone(&self.reopen_requested),
+            reopen_without_waiting: Arc::clone(&self.reopen_without_waiting),
             #[cfg(test)]
             test_reopen_task: Arc::clone(&self.test_reopen_task),
             merge_held_back_by_pending_delete: Arc::clone(&self.merge_held_back_by_pending_delete),
@@ -34177,15 +34382,17 @@ impl CayenneTableProvider {
         // File by file, so one that cannot be read leaves only itself
         // unsketched, for the next open to try again.
         let mut sketched = Vec::with_capacity(keys.len());
+        let mut closed = self.maintenance_close.subscribe();
         for key in keys {
-            // A quiesce waits for this pass; the files left stay unsketched.
-            if pass == ResketchPass::Background && self.is_maintenance_closed() {
-                return Ok(0);
-            }
-            match self
-                .sketch_file(&ctx, &format!("{snapshot_dir_url}{key}"), &accumulator)
-                .await
-            {
+            // Quiesce waits for both passes. Drop the whole accumulator on
+            // close so a partial file is never published as sketched.
+            let url = format!("{snapshot_dir_url}{key}");
+            let result = tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => return Ok(0),
+                result = self.sketch_file(&ctx, &url, &accumulator) => result,
+            };
+            match result {
                 Ok(()) => sketched.push(key),
                 Err(error) => tracing::debug!(
                     table = self.table_name(),
@@ -34394,11 +34601,12 @@ impl CayenneTableProvider {
     /// Closing maintenance ends these waits at once: a bake's wait for the bake
     /// slot, a whole-table reclaim's wait for its permit, a position-delete
     /// merge's wait for the visibility lock, the deletion-vector count's catalog
-    /// read, a manifest-rebuild retry's backoff, and the write-driven task's
-    /// merge-selection read and its wait for `write_lock`. A cold-tier GC reads
-    /// no further and issues no further delete. The rest of the maintenance this
-    /// waits for runs to its end, even where it waits for a writer, a publish or
-    /// a catalog read: a step holding `compaction_lock` (a position-delete
+    /// read, a file read to rebuild missing sketches, a manifest-rebuild
+    /// retry's backoff, and the write-driven task's merge-selection read and
+    /// its wait for `write_lock`. A cold-tier GC reads no further and issues no
+    /// further delete. The rest of the maintenance this waits for runs to its
+    /// end, even where it waits for a writer, a publish or a catalog read:
+    /// a step holding `compaction_lock` (a position-delete
     /// rewrite's waits for writers and publishes included), a scheduled inline
     /// checkpoint, which takes `write_lock`, a cold-tier tick's promotion and
     /// datalake merge, a GC delete already issued, an orphaned-DV sweep, a
@@ -46969,8 +47177,28 @@ impl CayenneTableProvider {
     /// Fire (and consume) the test-only append-target hook, if one is
     /// installed. See [`Self::test_append_target_chosen_hook`].
     #[cfg(test)]
-    async fn run_test_append_target_chosen_hook(&self) {
+    pub(super) async fn run_test_append_target_chosen_hook(&self) {
         let hook = self.test_append_target_chosen_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only checked-round hook, if one is
+    /// installed. See [`Self::test_staged_round_checked_hook`].
+    #[cfg(test)]
+    pub(super) async fn run_test_staged_round_checked_hook(&self) {
+        let hook = self.test_staged_round_checked_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only staged-round hook, if one is
+    /// installed. See [`Self::test_staged_round_committed_hook`].
+    #[cfg(test)]
+    pub(super) async fn run_test_staged_round_committed_hook(&self) {
+        let hook = self.test_staged_round_committed_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }
@@ -47877,6 +48105,22 @@ impl CayenneTableProvider {
         let sorted = self.current_sorted_snapshot.load_full();
         self.publish_current_snapshot_files_changed_under_held_fence();
         self.current_sorted_snapshot.store(sorted);
+    }
+
+    /// Withdraw what scans assume of the current snapshot's file set, before a
+    /// write that adds files to it without the listing fence records them: the
+    /// claim that the files form one sorted run, and the maintained aggregates'
+    /// currency. A scan lists the snapshot from the catalog's manifest, which
+    /// holds the added files once their commit is accepted, before the write's
+    /// fenced publish; both name the snapshot or an epoch, not the files, so
+    /// they must be withdrawn by then. The caller holds the write lock, under
+    /// which alone a sorted rewrite sets the claim. A commit that fails leaves
+    /// the claim withdrawn until the next sorted rewrite and the aggregates
+    /// stale until they are rebuilt: plans lose the order or the shortcut,
+    /// never rows.
+    pub(crate) fn withdraw_file_set_claims_before_files_added(&self) {
+        self.current_sorted_snapshot.store(Arc::new(None));
+        self.mark_maintained_aggregates_stale();
     }
 
     /// Publish file additions/removals in the current snapshot without
