@@ -23,7 +23,7 @@ spicepod:
   name: model2vec-embeddings
   runtime:
     caching:
-      embeddings: { enabled: true }
+      embeddings: { enabled: true, item_ttl: 300s }
   embeddings:
     - from: model2vec:minishlab/potion-base-2M
       name: potion
