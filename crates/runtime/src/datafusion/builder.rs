@@ -598,13 +598,19 @@ impl DataFusionBuilder {
     /// Resolve the spill filesystem and create the working directory off the async executor.
     pub(crate) async fn build_async(self) -> DataFusion {
         let directory = self.temp_directory.clone();
-        let manager =
-            match tokio::task::spawn_blocking(move || spill_disk_manager(directory.as_deref()))
-                .await
-            {
-                Ok(manager) => manager,
-                Err(error) => unreachable!("Failed to initialize the spill disk manager: {error}"),
-            };
+        // During startup the subscriber is scoped to the builder future. Carry
+        // it onto the blocking thread so filesystem errors reach the operator.
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let manager = match tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                spill_disk_manager(directory.as_deref())
+            })
+        })
+        .await
+        {
+            Ok(manager) => manager,
+            Err(error) => unreachable!("Failed to initialize the spill disk manager: {error}"),
+        };
         self.build_with_disk_manager(manager)
     }
 
@@ -1692,12 +1698,13 @@ fn spill_disk_manager(directory: Option<&str>) -> Arc<DiskManager> {
         tracing::warn!(path = %path.display(), "Could not determine available spill space, keeping the DataFusion default limit");
     }
     if directory.is_some() {
-        builder.set_mode(DiskManagerMode::Directories(vec![path]));
+        builder.set_mode(DiskManagerMode::Directories(vec![path.clone()]));
     }
     match builder.build() {
         Ok(manager) => Arc::new(manager),
         Err(error) => {
             tracing::error!(
+                path = %path.display(),
                 "Cannot create the configured temporary directory, disabling disk spill: {error}"
             );
             let Ok(disabled) = DiskManager::builder()
@@ -2537,6 +2544,36 @@ mod tests {
         assert_eq!(
             runtime_env.cache_manager.get_metadata_cache_limit(),
             8 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn spill_directory_error_reaches_the_startup_subscriber() {
+        let file = tempfile::NamedTempFile::new().expect("file in place of a directory");
+        let path = file.path().join("spill").display().to_string();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let lines = crate::tracing_util::warn_lines_emitted_by(|| {
+            runtime.block_on(async {
+                let df = cayenne_datafusion_builder(
+                    status::RuntimeStatus::new(),
+                    Arc::new(AcceleratorEngineRegistry::default()),
+                    tokio::runtime::Handle::current(),
+                )
+                .temp_directory(Some(path.clone()))
+                .build_async()
+                .await;
+                assert!(!df.ctx.runtime_env().disk_manager.tmp_files_enabled());
+            });
+        });
+        assert!(
+            lines.iter().any(|line| line.contains("ERROR")
+                && line.contains("disabling disk spill")
+                && line.contains(&path)
+                && line.contains("IO error")),
+            "{lines:?}"
         );
     }
 
