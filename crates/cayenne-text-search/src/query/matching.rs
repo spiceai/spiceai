@@ -20,20 +20,23 @@ limitations under the License.
 use std::num::NonZeroUsize;
 
 use object_store::ObjectStore;
+use roaring::RoaringBitmap;
 use tantivy::tokenizer::TextAnalyzer;
 
 use super::candidates::find_candidates;
 use super::postings::{Scoring, read_postings};
 use super::row_sets::{Matched, evaluate};
-use super::{Result, RunHeaderCache, RunObject, SearchRequest, Snapshot, count_live_rows, plan};
+use super::{
+    Error, Result, RunHeaderCache, RunObject, SearchRequest, Snapshot, count_live_rows, plan,
+};
 
-/// A row that matches a query: its table-relative file and physical row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MatchedRow {
+/// The rows of one data file that match a query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileMatches {
     /// Table-relative data file path.
     pub file: String,
-    /// Physical row number in the file.
-    pub row: u64,
+    /// Physical row numbers in the file. Never empty.
+    pub rows: RoaringBitmap,
 }
 
 const DEFAULT_MATCH_BATCH_SIZE: NonZeroUsize = match NonZeroUsize::new(16_384) {
@@ -75,10 +78,10 @@ impl Default for TextSearchConfig {
     }
 }
 
-/// The rows that match `request.query`, unscored, in file and row order, up to
-/// `request.limit`. It accepts the same query syntax as [`search`](super::search) and returns the same
-/// rows, but reads no row lengths and computes no scores, so a query of terms only reads
-/// nothing after the postings.
+/// The rows that match `request.query`, unscored, per file in file path order, up to
+/// `request.limit` rows in all. It accepts the same query syntax as [`search`](super::search)
+/// and returns the same rows, but reads no row lengths and computes no scores, so a query of
+/// terms only reads nothing after the postings.
 ///
 /// # Errors
 /// As for [`search`](super::search).
@@ -90,7 +93,7 @@ pub async fn matches(
     analyzer: &mut TextAnalyzer,
     request: &SearchRequest<'_>,
     config: &TextSearchConfig,
-) -> Result<Vec<MatchedRow>> {
+) -> Result<Vec<FileMatches>> {
     let Some(mut plan) = plan::plan(
         request.query,
         request.column,
@@ -114,68 +117,81 @@ pub async fn matches(
         Scoring::Unscored,
     )
     .await?;
-    let mut matched = Vec::new();
+    let mut matched = Matches {
+        files: Vec::new(),
+        remaining: request.limit,
+    };
     for (name, file) in &files {
         tokio::task::consume_budget().await;
         let universe = file.universe();
-        match evaluate(&plan.expr, &plan, file, &universe) {
+        let rows = match evaluate(&plan.expr, &plan, file, &universe) {
             // The posting lists decide every row.
-            Matched::Sure(rows) => {
-                for row in rows.into_rows(&universe).iter() {
-                    if push(&mut matched, name, u64::from(row), request.limit) {
-                        return Ok(matched);
-                    }
-                }
-            }
+            Matched::Sure(rows) => rows.into_rows(&universe).into_owned(),
             // Rows in `yes` match whatever the positions. Only the other possible rows read
-            // positions, a batch at a time, merged with `yes` in row order.
+            // positions, a batch at a time.
             Matched::Unsure { yes, possible } => {
-                let yes = yes.into_rows(&universe);
+                let mut rows = yes.into_rows(&universe).into_owned();
                 let mut unsure = possible.into_rows(&universe).into_owned();
-                unsure -= &*yes;
-                let mut yes = yes.iter().map(u64::from).peekable();
+                unsure -= &rows;
                 let mut unsure = unsure.iter().map(u64::from);
                 loop {
                     let batch = unsure
                         .by_ref()
                         .take(config.match_batch_size.get())
                         .collect::<Vec<_>>();
-                    let Some(&batch_end) = batch.last() else {
+                    if batch.is_empty() {
                         break;
-                    };
+                    }
                     let path = &runs[file.run_id].path;
                     for hit in find_candidates(store, path, file, &plan, &batch, None).await? {
-                        while let Some(row) = yes.next_if(|&row| row < hit.row) {
-                            if push(&mut matched, name, row, request.limit) {
-                                return Ok(matched);
-                            }
-                        }
-                        if push(&mut matched, name, hit.row, request.limit) {
-                            return Ok(matched);
-                        }
+                        rows.insert(u32::try_from(hit.row).map_err(|_| Error::Overflow)?);
                     }
-                    while let Some(row) = yes.next_if(|&row| row <= batch_end) {
-                        if push(&mut matched, name, row, request.limit) {
-                            return Ok(matched);
-                        }
+                    // With a limit, stop once enough rows below the next batch are known.
+                    let below = batch.last().map_or(0, |&last| {
+                        rows.range_cardinality(..=u32::try_from(last).unwrap_or(u32::MAX))
+                    });
+                    if below >= matched.remaining as u64 {
+                        break;
                     }
                 }
-                for row in yes {
-                    if push(&mut matched, name, row, request.limit) {
-                        return Ok(matched);
-                    }
-                }
+                rows
             }
+        };
+        if matched.add(name, rows) {
+            break;
         }
     }
-    Ok(matched)
+    Ok(matched.files)
 }
 
-/// Add a matched row; whether the result has reached `limit` rows.
-fn push(matched: &mut Vec<MatchedRow>, file: &str, row: u64, limit: usize) -> bool {
-    matched.push(MatchedRow {
-        file: file.to_owned(),
-        row,
-    });
-    matched.len() == limit
+/// Matched rows per file, up to a limit in all.
+struct Matches {
+    files: Vec<FileMatches>,
+    /// Rows the limit still allows.
+    remaining: usize,
+}
+
+impl Matches {
+    /// Add a file's matched rows, cut to the limit; whether the limit is reached.
+    fn add(&mut self, file: &str, mut rows: RoaringBitmap) -> bool {
+        let remaining = u64::try_from(self.remaining).unwrap_or(u64::MAX);
+        if rows.len() > remaining {
+            // `select(n)` is the row of rank `n`: the first row past the limit.
+            if let Some(first_cut) = u32::try_from(remaining)
+                .ok()
+                .and_then(|rank| rows.select(rank))
+            {
+                rows.remove_range(first_cut..);
+            }
+        }
+        let added = usize::try_from(rows.len()).unwrap_or(usize::MAX);
+        self.remaining = self.remaining.saturating_sub(added);
+        if !rows.is_empty() {
+            self.files.push(FileMatches {
+                file: file.to_owned(),
+                rows,
+            });
+        }
+        self.remaining == 0
+    }
 }

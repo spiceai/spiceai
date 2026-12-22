@@ -56,7 +56,7 @@ use scoring::Weights;
 use top_hits::TopHits;
 
 pub use headers::{RunFile, RunHeaderCache, RunIndex};
-pub use matching::{MatchedRow, TextSearchConfig, matches};
+pub use matching::{FileMatches, TextSearchConfig, matches};
 
 /// One immutable run object named by the index metastore.
 pub struct RunObject {

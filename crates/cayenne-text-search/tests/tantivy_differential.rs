@@ -336,7 +336,7 @@ async fn compare(regexes_allowed: bool) -> String {
             .await
             .expect("matches runs where search runs")
             .into_iter()
-            .map(|row| row.row)
+            .flat_map(|file| file.rows.into_iter().map(u64::from))
             .collect();
             if &matched != want {
                 writeln!(

@@ -368,7 +368,7 @@ async fn match_rows(
     .await
     .expect("match query")
     .into_iter()
-    .map(|row| row.row)
+    .flat_map(|file| file.rows.into_iter().map(u64::from))
     .collect()
 }
 
@@ -1152,8 +1152,8 @@ async fn required_terms_limit_the_other_listings_across_blocks() {
             let rows_in = |file: &str| {
                 matched
                     .iter()
-                    .filter(|row| row.file == file)
-                    .map(|row| row.row)
+                    .filter(|matches| matches.file == file)
+                    .flat_map(|matches| matches.rows.iter().map(u64::from))
                     .collect::<Vec<_>>()
             };
             assert_eq!(rows_in("a"), expected, "{query}");
@@ -1207,5 +1207,67 @@ async fn a_file_left_out_of_the_snapshot_reads_no_postings() {
             expected
         );
         assert_eq!(store.take_length_bytes() > 0, reads_b);
+    }
+}
+
+#[tokio::test]
+async fn match_limits_cut_across_files_in_path_order() {
+    let store = InMemory::new();
+    let run = upload(
+        &store,
+        "run",
+        build_run(&[
+            ("a", &["red", "blue", "red"]),
+            ("b", &["red red", "red blue", "blue"]),
+        ]),
+    )
+    .await;
+    let runs = [run];
+    let visible = |row_count| FileVisibility {
+        row_count,
+        deleted_rows: &[],
+    };
+    let files = BTreeMap::from([("a".to_owned(), visible(3)), ("b".to_owned(), visible(3))]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 1,
+    };
+    for (query, limit, expected) in [
+        (
+            "red",
+            usize::MAX,
+            vec![("a", vec![0, 2]), ("b", vec![0, 1])],
+        ),
+        ("red", 3, vec![("a", vec![0, 2]), ("b", vec![0])]),
+        ("red", 2, vec![("a", vec![0, 2])]),
+        ("\"red blue\"", 1, vec![("b", vec![1])]),
+        (
+            "+red -\"red blue\"",
+            3,
+            vec![("a", vec![0, 2]), ("b", vec![0])],
+        ),
+    ] {
+        let request = SearchRequest::new(query, "body", limit);
+        let matched = matches(
+            &store,
+            &headers(),
+            &runs,
+            &snapshot,
+            &mut analyzer(),
+            &request,
+            &TextSearchConfig::default(),
+        )
+        .await
+        .expect("match query");
+        let got = matched
+            .iter()
+            .map(|file| {
+                (
+                    file.file.as_str(),
+                    file.rows.iter().map(u64::from).collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(got, expected, "{query} limit {limit}");
     }
 }
