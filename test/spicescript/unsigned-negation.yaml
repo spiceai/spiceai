@@ -1,5 +1,5 @@
 name: unsigned-negation
-duration: 5s
+duration: 6s
 description: >
   Ranking results remain unsigned. Unary negation produces a checked signed
   result, including Int64's minimum, without wrapping or decimal results.

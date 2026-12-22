@@ -494,8 +494,9 @@ const SMALL_MERGE_MAX_SIZE_RATIO: u64 = 2;
 /// leaves out: fewer than one Small file's worth of bytes, in files that each
 /// hold more than twice the bytes of the smaller ones, so a few files per key.
 ///
-/// A prefix of the files one merge takes can break the rule, so every cut of
-/// them to a pick's files or bytes keeps only the prefix this allows again.
+/// A prefix can break the rule, so the picker checks it again after applying
+/// the file and byte limits. A narrow pick can fall back to the smallest files
+/// when no window passes the check (see [`small_merge_window`]).
 fn small_merge_len<P>(files: &[FileEntry<P>], tiers: &CompactionTiers) -> usize {
     let mut before = files
         .iter()
@@ -531,20 +532,25 @@ fn key_merge_files<P>(files: &mut Vec<FileEntry<P>>, tier: Tier, tiers: &Compact
 /// window of at most `max_files` consecutive files, smallest first, whose files
 /// one merge takes ([`small_merge_len`]) number two or more. A window starts
 /// past the smallest file only when the files from it hold no such merge.
+///
+/// A window of five or more Small files always keeps two: the fifth of five
+/// files that each hold more than twice the bytes of the smaller ones would be
+/// past the Small bound. So only a pick of four files or fewer can find no
+/// window, and then its smallest files merge as they are: a tier that
+/// qualifies always merges. `None` when `files` holds fewer than two.
 fn small_merge_window<'a, P>(
     files: &'a mut [FileEntry<P>],
     max_files: usize,
     tiers: &CompactionTiers,
 ) -> Option<&'a [FileEntry<P>]> {
     files.sort_unstable_by_key(|entry| entry.size_bytes);
-    for start in 0..files.len().saturating_sub(1) {
+    let window = (0..files.len().saturating_sub(1)).find_map(|start| {
         let end = start.saturating_add(max_files).min(files.len());
         let len = small_merge_len(&files[start..end], tiers);
-        if len >= 2 {
-            return Some(&files[start..start + len]);
-        }
-    }
-    None
+        (len >= 2).then_some(start..start + len)
+    });
+    let window = window.unwrap_or(0..max_files.min(files.len()));
+    (window.len() >= 2).then(|| &files[window])
 }
 
 /// The files of one key a small-file pass can merge into fewer: in each tier,
@@ -610,11 +616,26 @@ pub(crate) struct CompactionPickerConfig {
     /// hard-links the rest; otherwise the runner falls back to a full-snapshot
     /// rewrite.
     pub max_files_per_pick: usize,
+    /// Most files one pass merges, whatever else would add files to it: the
+    /// picker's window, a partitioned table's keys and an append-only table's
+    /// extension each stop here. Unlike `max_files_per_pick` it never decides
+    /// whether a tier qualifies, only how many of its files a pass takes, so
+    /// lowering it never makes a pass run sooner. Unbounded unless a pass sets
+    /// it (a table written in sorted runs, to keep its pass one merge); a
+    /// value under two counts as two, so a pick still merges.
+    pub max_merge_files: usize,
     /// Tier thresholds derived from `target_vortex_file_size_mb`.
     pub tiers: CompactionTiers,
 }
 
 impl CompactionPickerConfig {
+    /// How many files a pick takes at most: `max_files_per_pick`, cut to
+    /// `max_merge_files` (at least two).
+    #[must_use]
+    pub(crate) fn pick_files(&self) -> usize {
+        self.max_files_per_pick.min(self.max_merge_files.max(2))
+    }
+
     /// Convenience constructor matching the config fields surfaced on
     /// `VortexConfig`.
     #[must_use]
@@ -626,7 +647,150 @@ impl CompactionPickerConfig {
         Self {
             trigger_files: trigger_files.max(2),
             max_files_per_pick: max_files_per_pick.max(2),
+            max_merge_files: usize::MAX,
             tiers: CompactionTiers::from_target_file_size_bytes(target_file_size_bytes),
+        }
+    }
+}
+
+/// The shortest pause [`CompactionBackoff`] holds the small-file pass for after
+/// it runs out of memory, before the spread.
+pub(crate) const COMPACTION_FAILURE_BACKOFF_MIN: Duration = Duration::from_secs(1);
+/// The longest pause [`CompactionBackoff`] holds the small-file pass for.
+pub(crate) const COMPACTION_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(600);
+
+/// Pauses a table's small-file pass after it runs out of memory (its caller records
+/// only those failures and commits; any `Err` it is given pauses). A pass that fails
+/// again each time it runs (a rewrite the memory pool cannot hold) would otherwise
+/// run after every write. A paused pass spends no file credit, so the first trigger
+/// after the pause runs it. A pass that commits ends the pause and the run of
+/// failures; one that declines (a write in flight, the compaction lock held) keeps
+/// them.
+///
+/// The first failure in a row pauses the pass for as long as it ran, and at least
+/// [`COMPACTION_FAILURE_BACKOFF_MIN`]: a failure the pass would not meet again a
+/// moment later, such as a sort that lost memory to queries, retries soon. Each
+/// failure in a row doubles the pause, up to [`COMPACTION_FAILURE_BACKOFF_MAX`], and
+/// a pass is never paused for less than it ran, so a pass that holds writers off
+/// while it fails leaves them as long to catch up. A failure in a pass that started
+/// more than [`COMPACTION_FAILURE_BACKOFF_MAX`] after the last pause ended starts a
+/// new run. Each pause is spread by up to a fifth either way
+/// ([`failure_pause_spread_permille`]), so tables that fail together do not retry
+/// together.
+#[derive(Debug, Default)]
+pub(crate) struct CompactionBackoff {
+    pause: Mutex<Option<FailurePause>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FailurePause {
+    /// When the pause ends.
+    until: Instant,
+    /// How long it is, spread.
+    length: Duration,
+    /// How long it is before the spread, which the next failure in a row doubles.
+    base: Duration,
+}
+
+/// A spread for one failure pause, in thousandths of the pause: from 800 to 1200.
+/// Drawn from the standard library's per-process random hash keys, which each
+/// new hasher state advances, so it needs no random number crate.
+fn failure_pause_spread_permille() -> u32 {
+    use std::hash::{BuildHasher, Hasher};
+    let [low, high, ..] = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+        .to_le_bytes();
+    800 + u32::from(u16::from_le_bytes([low, high]) % 401)
+}
+
+impl CompactionBackoff {
+    /// While paused: how long the pause lasts, and how much of it is left.
+    pub(crate) fn current_pause(&self) -> Option<(Duration, Duration)> {
+        let now = Instant::now();
+        self.pause
+            .lock()
+            .and_then(|pause| (now < pause.until).then(|| (pause.length, pause.until - now)))
+    }
+
+    /// [`Self::current_pause`], if a failure recorded at or after `since`
+    /// started it.
+    pub(crate) fn pause_started_since(&self, since: Instant) -> Option<(Duration, Duration)> {
+        let now = Instant::now();
+        self.pause.lock().and_then(|pause| {
+            let started = pause.until.checked_sub(pause.length)?;
+            (now < pause.until && started >= since).then(|| (pause.length, pause.until - now))
+        })
+    }
+
+    /// Record the outcome of a pass that ran from `started` until now: `Ok(true)`
+    /// when it committed.
+    pub(crate) fn record<E>(&self, outcome: &Result<bool, E>, started: Instant) {
+        self.record_at(
+            outcome,
+            started,
+            Instant::now(),
+            failure_pause_spread_permille(),
+        );
+    }
+
+    /// [`Self::record`] for a pass that ended at `now`, spreading a pause by
+    /// `spread_permille` thousandths. Its quiet spell is measured from when it
+    /// started, so a pass that ran past the longest pause still counts as the next
+    /// failure in a row.
+    fn record_at<E>(
+        &self,
+        outcome: &Result<bool, E>,
+        started: Instant,
+        now: Instant,
+        spread_permille: u32,
+    ) {
+        let mut pause = self.pause.lock();
+        match outcome {
+            Ok(true) => *pause = None,
+            Ok(false) => {}
+            Err(_) => {
+                let ran = now.saturating_duration_since(started);
+                let base = match *pause {
+                    Some(last) if started <= last.until + COMPACTION_FAILURE_BACKOFF_MAX => {
+                        last.base.saturating_mul(2)
+                    }
+                    _ => COMPACTION_FAILURE_BACKOFF_MIN,
+                }
+                .max(ran)
+                .min(COMPACTION_FAILURE_BACKOFF_MAX);
+                let length = (base.saturating_mul(spread_permille) / 1000)
+                    .max(ran)
+                    .min(COMPACTION_FAILURE_BACKOFF_MAX);
+                *pause = Some(FailurePause {
+                    until: now + length,
+                    length,
+                    base,
+                });
+            }
+        }
+    }
+
+    /// How long the current or last pause was before its spread.
+    #[cfg(test)]
+    pub(crate) fn last_pause(&self) -> Option<Duration> {
+        self.pause.lock().map(|pause| pause.base)
+    }
+
+    /// End the current pause now, keeping its length for the next failure.
+    #[cfg(test)]
+    pub(crate) fn end_pause(&self) {
+        if let Some(pause) = self.pause.lock().as_mut() {
+            pause.until = Instant::now();
+        }
+    }
+
+    /// Hold the current pause for an hour from now, so a test's later steps meet
+    /// it however long they take.
+    #[cfg(test)]
+    pub(crate) fn hold_pause(&self) {
+        if let Some(pause) = self.pause.lock().as_mut() {
+            pause.until = Instant::now() + Duration::from_secs(3_600);
         }
     }
 }
@@ -719,14 +883,14 @@ fn pick_from_bucket<P: Clone>(
     }
 
     let picked: &[FileEntry<P>] = match tier {
-        Tier::Small => small_merge_window(bucket, cfg.max_files_per_pick, &cfg.tiers)?,
+        Tier::Small => small_merge_window(bucket, cfg.pick_files(), &cfg.tiers)?,
         Tier::Mid => {
             // We only need the K smallest entries — `select_nth_unstable_by_key`
             // runs in O(N) expected time vs O(N log N) for a full sort, and the
             // candidate downstream consumers (path collection + byte sum) don't
             // depend on ordering within the picked set. See `compaction_picker`
             // bench.
-            let max_pick = cfg.max_files_per_pick.min(bucket.len());
+            let max_pick = cfg.pick_files().min(bucket.len());
             if max_pick < bucket.len() {
                 let _ = bucket.select_nth_unstable_by_key(max_pick, |entry| entry.size_bytes);
             }
@@ -754,12 +918,15 @@ fn pick_from_bucket<P: Clone>(
 /// first, each its smallest files first, taking at most `max_files` files and
 /// at most `max_bytes` (the pass an unpartitioned table with these files would
 /// run); a key's Small files so cut are cut again to what one merge takes
-/// ([`small_merge_len`]). As in [`pick_candidates`], the pass's first
-/// `max_files_per_pick` files are taken whatever their bytes, so a key whose
-/// files are larger than the unpartitioned pass's (which merged files that no
-/// key holds two of) still merges; a pass never merges more than the
-/// unpartitioned picker merges at most, `max_files_per_pick` files of the tier,
-/// plus files within `max_bytes`.
+/// ([`small_merge_len`]). When that leaves fewer than two, the key's window
+/// starts past its smallest file instead, as [`small_merge_window`]'s does, so
+/// a cut that breaks the size rule does not skip a key that holds a merge.
+/// If no key has such a window, the pass takes the first eligible key's
+/// smallest files within the same budget.
+///
+/// The first [`CompactionPickerConfig::pick_files`] files are exempt from
+/// the byte limit. This lets a key merge even when its files are larger than
+/// the unpartitioned pick's. Additional files must fit within `max_bytes`.
 /// A key that would add fewer than two files is skipped. `None` when no key has
 /// two files of `tier`. Pure function — no IO.
 #[must_use]
@@ -785,41 +952,62 @@ pub(crate) fn pick_keyed_candidates<P>(
         })
         .collect();
     groups.sort_by_key(|(bytes, files)| (std::cmp::Reverse(files.len()), *bytes));
-    let max_files = max_files.max(2);
-    // `max_files_per_pick` is at least two, so the first key always merges.
-    let unbounded_files = cfg.max_files_per_pick.min(max_files);
+    let max_files = max_files.max(2).min(cfg.max_merge_files.max(2));
+    // At least two files of the first eligible key fit regardless of their bytes.
+    let unbounded_files = cfg.pick_files().min(max_files);
+    let mut fallback = None;
     let mut paths = Vec::new();
     let mut total_bytes = 0_u64;
-    for (_, files) in groups {
+    for (_, mut files) in groups {
         if max_files.saturating_sub(paths.len()) < 2 {
             break;
         }
-        let mut picked = Vec::new();
-        let mut picked_bytes = 0_u64;
-        for entry in files {
-            let count = paths.len() + picked.len();
-            let bytes = total_bytes
-                .saturating_add(picked_bytes)
-                .saturating_add(entry.size_bytes);
-            if count >= max_files || (count >= unbounded_files && bytes > max_bytes) {
-                break;
+        // How many of `window`'s files, smallest first, fit the pass's file
+        // and byte budget after the files already taken.
+        let fits = |window: &[FileEntry<P>]| {
+            let mut picked_bytes = 0_u64;
+            let mut len = 0;
+            for entry in window {
+                let count = paths.len() + len;
+                let bytes = total_bytes
+                    .saturating_add(picked_bytes)
+                    .saturating_add(entry.size_bytes);
+                if count >= max_files || (count >= unbounded_files && bytes > max_bytes) {
+                    break;
+                }
+                picked_bytes = picked_bytes.saturating_add(entry.size_bytes);
+                len += 1;
             }
-            picked_bytes = picked_bytes.saturating_add(entry.size_bytes);
-            picked.push(entry);
-        }
-        if tier == Tier::Small {
-            picked.truncate(small_merge_len(&picked, &cfg.tiers));
-        }
+            len
+        };
+        let window = if tier == Tier::Small {
+            (0..files.len().saturating_sub(1)).find_map(|start| {
+                let len = small_merge_len(&files[start..start + fits(&files[start..])], &cfg.tiers);
+                (len >= 2).then_some(start..start + len)
+            })
+        } else {
+            Some(0..fits(&files))
+        };
         // One file of a key merges with nothing: its rows come back unchanged.
-        if picked.len() < 2 {
+        let Some(window) = window.filter(|window| window.len() >= 2) else {
+            if paths.is_empty() && fallback.is_none() {
+                let len = fits(&files);
+                fallback = Some(files.into_iter().take(len));
+            }
             continue;
-        }
-        for entry in picked {
+        };
+        for entry in files.drain(window) {
             total_bytes = total_bytes.saturating_add(entry.size_bytes);
             paths.push(entry.path);
         }
     }
-    (!paths.is_empty()).then_some(CompactionCandidate {
+    if paths.is_empty() {
+        for entry in fallback? {
+            total_bytes = total_bytes.saturating_add(entry.size_bytes);
+            paths.push(entry.path);
+        }
+    }
+    Some(CompactionCandidate {
         tier,
         paths,
         total_bytes,
@@ -846,12 +1034,13 @@ pub(crate) fn pick_append_only_candidates<P: Clone>(
             .filter(|entry| Tier::classify(entry.size_bytes, &cfg.tiers) == Some(Tier::Small))
             .cloned()
             .collect();
-        // Qualifies at a full pick, or at the trigger when that is larger, and keeps at
-        // most a pick of paths, as `pick_from_bucket` does.
-        if small.len() < cfg.max_files_per_pick.max(cfg.trigger_files) {
+        // Qualifies at a full pick (the most files a pass takes, `pick_files`, so a pass
+        // limited to one merge qualifies at that many), or at the trigger when that is
+        // larger, and keeps at most a pick of paths, as `pick_from_bucket` does.
+        if small.len() < cfg.pick_files().max(cfg.trigger_files) {
             return None;
         }
-        let picked = small_merge_window(&mut small, cfg.max_files_per_pick, &cfg.tiers)?;
+        let picked = small_merge_window(&mut small, cfg.pick_files(), &cfg.tiers)?;
         Some(CompactionCandidate {
             tier: Tier::Small,
             paths: picked.iter().map(|entry| entry.path.clone()).collect(),
@@ -1619,6 +1808,24 @@ mod tests {
                 10 * MIB,
             ),
         );
+        // A pass limited to six files stops at six, as `max_files` does.
+        let six = CompactionPickerConfig {
+            max_merge_files: 6,
+            ..cfg
+        };
+        assert_eq!(
+            paths(pick_keyed_candidates(
+                groups(),
+                Tier::Small,
+                32,
+                u64::MAX,
+                &six
+            ))
+            .1,
+            ["five4", "five3", "five2", "five1", "five0"]
+                .map(String::from)
+                .to_vec(),
+        );
         // Thousands of keys with one tiny file each (which the unpartitioned pass
         // would merge, 16 MiB of them) and one key with 256 files just under the
         // small bound: the pass merges a full pick of that key's files, not all
@@ -1874,6 +2081,109 @@ mod tests {
         assert_eq!(candidate.total_bytes, 4 * 1024);
     }
 
+    /// A pass limited to fewer files than a pick (`max_merge_files`) takes a
+    /// window of that many files that the size-ratio rule allows, not the
+    /// first files of a pick: past the tiny bound, no file holds more than
+    /// twice the bytes of the smaller files merged with it. Qualifying is not
+    /// changed by the limit.
+    #[test]
+    fn a_pass_limited_to_fewer_files_keeps_the_size_ratio_rule() {
+        const MIB: u64 = 1024 * 1024;
+        // Target 256 MiB: tiny below 4 MiB, small below 64 MiB.
+        let cfg = CompactionPickerConfig::new(3, 3, 256 * MIB);
+        let files: Vec<FileEntry<String>> = [5 * MIB, 15 * MIB, 20 * MIB]
+            .into_iter()
+            .enumerate()
+            .map(|(index, size)| FileEntry {
+                path: format!("file{index}"),
+                size_bytes: size,
+            })
+            .collect();
+        // Unlimited: 20 MiB is at most twice the 20 MiB before it, so all three.
+        let all = pick_append_only_candidates(&files, &cfg).expect("three files qualify");
+        assert_eq!(all.paths, ["file0", "file1", "file2"].map(String::from));
+        // Two files: 15 MiB holds more than twice 5 MiB, so the first two
+        // break the rule; 20 MiB is at most twice 15 MiB.
+        let two = CompactionPickerConfig {
+            max_merge_files: 2,
+            ..cfg
+        };
+        let limited = pick_append_only_candidates(&files, &two).expect("still qualifies");
+        assert_eq!(limited.tier, Tier::Small);
+        assert_eq!(limited.paths, ["file1", "file2"].map(String::from));
+        assert_eq!(limited.total_bytes, 35 * MIB);
+    }
+
+    /// A key whose smallest files, cut to the pass's file budget, break the
+    /// size-ratio rule merges a later window of its files that keeps it, as
+    /// the unpartitioned picker does, rather than being skipped.
+    #[test]
+    fn a_keyed_pass_cut_to_fewer_files_slides_to_a_window_the_size_rule_allows() {
+        const MIB: u64 = 1024 * 1024;
+        // Target 256 MiB: tiny below 4 MiB, small below 64 MiB.
+        let cfg = CompactionPickerConfig::new(3, 3, 256 * MIB);
+        let key = || {
+            vec![
+                [5 * MIB, 15 * MIB, 20 * MIB]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, size)| FileEntry {
+                        path: format!("file{index}"),
+                        size_bytes: size,
+                    })
+                    .collect::<Vec<_>>(),
+            ]
+        };
+        let all = pick_keyed_candidates(key(), Tier::Small, 3, u64::MAX, &cfg)
+            .expect("the key's three files merge");
+        assert_eq!(all.paths, ["file0", "file1", "file2"].map(String::from));
+        // Two files: 15 MiB holds more than twice 5 MiB; 20 MiB at most twice 15.
+        for (max_files, limited_cfg) in [
+            (2, cfg.clone()),
+            (
+                3,
+                CompactionPickerConfig {
+                    max_merge_files: 2,
+                    ..cfg
+                },
+            ),
+        ] {
+            let limited =
+                pick_keyed_candidates(key(), Tier::Small, max_files, u64::MAX, &limited_cfg)
+                    .expect("a later window of the key merges");
+            assert_eq!(limited.paths, ["file1", "file2"].map(String::from));
+            assert_eq!(limited.total_bytes, 35 * MIB);
+        }
+    }
+
+    #[test]
+    fn a_two_file_keyed_pick_falls_back_only_when_no_key_has_a_window() {
+        const MIB: u64 = 1024 * 1024;
+        let cfg = CompactionPickerConfig::new(2, 2, 256 * MIB);
+        let key = |sizes: &[u64]| {
+            sizes
+                .iter()
+                .map(|&size| FileEntry {
+                    path: size,
+                    size_bytes: size * MIB,
+                })
+                .collect::<Vec<_>>()
+        };
+        // All three files together reach 64 MiB, but neither adjacent pair
+        // leaves Small or meets the size ratio. A later key's valid pair wins.
+        let first = || key(&[45, 5, 15]);
+        let picked = pick_keyed_candidates([first(), key(&[8, 9])], Tier::Small, 2, u64::MAX, &cfg)
+            .expect("the second key holds a pair");
+        assert_eq!(picked.paths, [8, 9]);
+
+        // Neither key has a valid pair. The key with fewer total bytes goes first.
+        let picked =
+            pick_keyed_candidates([key(&[6, 16, 46]), first()], Tier::Small, 2, u64::MAX, &cfg)
+                .expect("the first key's two smallest files merge");
+        assert_eq!(picked.paths, [5, 15]);
+        assert_eq!(picked.total_bytes, 20 * MIB);
+    }
+
     #[test]
     fn tiers_derived_from_target_size() {
         let tiers = CompactionTiers::from_target_file_size_bytes(128 * 1024 * 1024);
@@ -2042,6 +2352,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_two_file_pick_still_merges_a_qualifying_small_tier() {
+        const MIB: u64 = 1024 * 1024;
+        let two = CompactionPickerConfig::new(2, 2, 256 * MIB);
+        let picked = pick_candidates(entries(&[5 * MIB, 15 * MIB, 45 * MIB]), &two)
+            .expect("a qualifying Small tier merges something");
+        assert_eq!(picked.paths, ["file_0000.vortex", "file_0001.vortex"]);
+        assert_eq!(picked.total_bytes, 20 * MIB);
+    }
+
     /// Under sustained writes the Small tier can qualify again by the end of
     /// every pass. Mid goes first once it holds more files than Small, so its
     /// backlog stays bounded.
@@ -2119,11 +2439,11 @@ mod tests {
 
     #[test]
     fn picker_picks_smallest_files_first_within_tier() {
-        // Cap max_files_per_pick = 8 so the picker MUST choose, and pick
-        // sizes that make the smallest 8 exceed small_max — otherwise the picker
-        // correctly skips. Target = 128 MiB → small_max = 32 MiB.
-        // Sizes 17..28 MiB are all in Small (< 32 MiB); smallest 8 sum to
-        // 17+18+19+20+21+22+23+24 = 164 MiB > 32 MiB.
+        // Cap max_files_per_pick = 8 so the picker must choose 8 of 12 files.
+        // Target = 128 MiB → small_max = 32 MiB. Sizes 17..28 MiB are all in
+        // Small (< 32 MiB); the tier qualifies on all 12 files' bytes, and no
+        // file holds more than twice the bytes of the smaller ones, so the pick
+        // is the 8 smallest: 17..24 MiB.
         let cfg = CompactionPickerConfig::new(8, 8, 128 * 1024 * 1024);
         let sizes_mib: [u64; 12] = [25, 17, 27, 19, 28, 21, 23, 18, 26, 20, 22, 24];
         let sizes: Vec<u64> = sizes_mib.iter().map(|m| m * 1024 * 1024).collect();
@@ -2145,6 +2465,198 @@ mod tests {
         let files = entries(&[64 * 1024 * 1024; 8]);
         let candidate = pick_candidates(files.iter().cloned(), &cfg).expect("expected a candidate");
         assert_eq!(candidate.tier, Tier::Mid);
+    }
+
+    /// Failures in a row double the pause, and a pass that declines between them
+    /// keeps it. A pass that commits ends it, and so does a quiet spell: a failure
+    /// long after the last pause ended starts at the shortest pause again.
+    #[test]
+    fn the_failure_pause_doubles_until_a_pass_commits_or_failures_stop() {
+        let backoff = CompactionBackoff::default();
+        backoff.record(&Err::<bool, ()>(()), Instant::now());
+        backoff.end_pause();
+        backoff.record(&Ok::<bool, ()>(false), Instant::now());
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN),
+            "a pass that declines keeps the pause"
+        );
+        backoff.record(&Err::<bool, ()>(()), Instant::now());
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN * 2),
+            "a failure in a row doubles it"
+        );
+        backoff.record(&Ok::<bool, ()>(true), Instant::now());
+        assert_eq!(backoff.last_pause(), None, "a pass that commits ends it");
+        assert_eq!(backoff.current_pause(), None);
+
+        // The window runs for the longest pause from when the last pause ended,
+        // to when the next failing pass started.
+        let second = Duration::from_secs(1);
+        let minute = Duration::from_secs(60);
+        let start = Instant::now();
+        backoff.record_at(&Err::<bool, ()>(()), start, start, 1000);
+        let ended = start + COMPACTION_FAILURE_BACKOFF_MIN;
+        let inside = ended + COMPACTION_FAILURE_BACKOFF_MAX.saturating_sub(second);
+        backoff.record_at(&Err::<bool, ()>(()), inside, inside, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN * 2),
+            "a failure just inside the window doubles the pause"
+        );
+        let ended = inside + COMPACTION_FAILURE_BACKOFF_MIN * 2;
+        let late = ended + COMPACTION_FAILURE_BACKOFF_MAX + second;
+        backoff.record_at(&Err::<bool, ()>(()), late, late, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN),
+            "a failure past the window starts over"
+        );
+
+        // A pass that starts as the pause ends and fails long after is the next
+        // failure in a row, and pauses for as long as it ran.
+        let ended = late + COMPACTION_FAILURE_BACKOFF_MIN;
+        let failed = ended + COMPACTION_FAILURE_BACKOFF_MAX + minute;
+        backoff.record_at(&Err::<bool, ()>(()), ended, failed, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MAX),
+            "a pass that ran past the longest pause pauses for the longest"
+        );
+        backoff.record_at(&Ok::<bool, ()>(true), failed, failed, 1000);
+        let started = failed + minute;
+        let failed = started + 3 * minute;
+        backoff.record_at(&Err::<bool, ()>(()), started, failed, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(3 * minute),
+            "a first failure that ran three minutes pauses three minutes"
+        );
+        // A pass that starts just inside the window and fails just past it, sooner
+        // than the doubled pause, is the next failure in a row: the window runs to
+        // when it started.
+        backoff.record_at(&Ok::<bool, ()>(true), failed, failed, 1000);
+        let start = failed + minute;
+        backoff.record_at(&Err::<bool, ()>(()), start, start, 1000);
+        let ended = start + COMPACTION_FAILURE_BACKOFF_MIN;
+        let half_second = Duration::from_millis(500);
+        let started = ended + COMPACTION_FAILURE_BACKOFF_MAX.saturating_sub(half_second);
+        let failed = started + second;
+        backoff.record_at(&Err::<bool, ()>(()), started, failed, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(2 * second),
+            "a pass that started inside the window doubles the pause, though it failed past it"
+        );
+
+        // A first failure pauses for as long as its pass ran, and each failure in a
+        // row doubles that, as a commit ends the run.
+        backoff.record_at(&Ok::<bool, ()>(true), failed, failed, 1000);
+        let started = failed + minute;
+        let ran = Duration::from_millis(1_800);
+        backoff.record_at(&Err::<bool, ()>(()), started, started + ran, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(ran),
+            "a first failure pauses as long as it ran"
+        );
+        let started = started + 2 * ran;
+        backoff.record_at(&Err::<bool, ()>(()), started, started + ran, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(2 * ran),
+            "the next failure in a row doubles it"
+        );
+        backoff.record_at(&Ok::<bool, ()>(true), started + ran, started + ran, 1000);
+        let started = started + 2 * ran;
+        backoff.record_at(&Err::<bool, ()>(()), started, started + ran, 1000);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(ran),
+            "a commit ends the run, so the next failure starts it again"
+        );
+    }
+
+    /// Each pause is spread by up to a fifth either way, so tables that fail together
+    /// retry apart, and never past the longest pause. The next failure in a row
+    /// doubles the pause before its spread.
+    #[test]
+    fn a_failure_pause_is_spread_by_up_to_a_fifth() {
+        let lengths: Vec<Duration> = (0..64)
+            .map(|_| {
+                let backoff = CompactionBackoff::default();
+                backoff.record(&Err::<bool, ()>(()), Instant::now());
+                assert_eq!(backoff.last_pause(), Some(COMPACTION_FAILURE_BACKOFF_MIN));
+                backoff
+                    .current_pause()
+                    .map(|(length, _)| length)
+                    .expect("the failure pauses the pass")
+            })
+            .collect();
+        let shortest = COMPACTION_FAILURE_BACKOFF_MIN * 4 / 5;
+        let longest = COMPACTION_FAILURE_BACKOFF_MIN * 6 / 5;
+        assert!(
+            lengths
+                .iter()
+                .all(|length| (shortest..=longest).contains(length)),
+            "{lengths:?}"
+        );
+        assert!(
+            lengths.iter().any(|length| *length != lengths[0]),
+            "the pauses differ: {lengths:?}"
+        );
+
+        let backoff = CompactionBackoff::default();
+        let now = Instant::now();
+        backoff.record_at(&Err::<bool, ()>(()), now, now, 1200);
+        assert_eq!(
+            backoff.current_pause().map(|(length, _)| length),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN * 6 / 5)
+        );
+        let started = now + COMPACTION_FAILURE_BACKOFF_MIN * 2;
+        backoff.record_at(&Err::<bool, ()>(()), started, started, 1200);
+        assert_eq!(
+            backoff.last_pause(),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN * 2),
+            "the next failure doubles the length before the spread"
+        );
+        let started = started + COMPACTION_FAILURE_BACKOFF_MAX;
+        backoff.record_at(
+            &Err::<bool, ()>(()),
+            started,
+            started + COMPACTION_FAILURE_BACKOFF_MAX,
+            1200,
+        );
+        assert_eq!(
+            backoff.pause.lock().map(|pause| pause.length),
+            Some(COMPACTION_FAILURE_BACKOFF_MAX),
+            "the spread never takes a pause past the longest"
+        );
+    }
+
+    /// A pause is attributed to a pass only when a failure since that pass began
+    /// started it.
+    #[test]
+    fn a_pause_belongs_to_the_failure_that_started_it() {
+        let backoff = CompactionBackoff::default();
+        let started = Instant::now();
+        backoff.record_at(&Err::<bool, ()>(()), started, started, 1000);
+        let before = started
+            .checked_sub(Duration::from_secs(1))
+            .expect("an earlier instant");
+        assert_eq!(
+            backoff
+                .pause_started_since(before)
+                .map(|(length, _)| length),
+            Some(COMPACTION_FAILURE_BACKOFF_MIN),
+            "a pass that began before the failure started the pause"
+        );
+        assert_eq!(
+            backoff.pause_started_since(started + Duration::from_millis(1)),
+            None,
+            "a pass that began after the failure did not"
+        );
     }
 
     #[test]

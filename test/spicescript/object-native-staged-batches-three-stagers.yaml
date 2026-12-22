@@ -1,5 +1,5 @@
 name: object-native-staged-batches-three-stagers
-duration: 8s
+duration: 13s
 tags: []
 description: >
   Four instances share one state location in a RustFS bucket, as in

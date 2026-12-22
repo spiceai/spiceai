@@ -1110,6 +1110,15 @@ impl CayenneTableProvider {
         // it, so a stage cancelled before then leaves no write behind (its
         // files are the orphan sweep's). A failure or an empty batch also
         // deletes its files (`discard_staged_files`).
+        // A staged batch is rows its caller already holds in memory, so
+        // measuring it reads ahead nothing new, and its sort reserves room for
+        // all of it instead of spilling it to disk. The sort reserves twice
+        // what it buffers, so a batch past half the cap goes unmeasured.
+        let (data, sort_input_bytes) = super::table::measure_small_input(
+            data,
+            util::stream_utils::MAX_MEASURED_WRITE_SORT_BYTES / 2,
+        )
+        .await;
         let written = self
             .write_to_snapshot(
                 data,
@@ -1119,6 +1128,8 @@ impl CayenneTableProvider {
                 None,
                 WritePolicy {
                     fan_out: EncodeFanOut::PerCaller,
+                    lookup_runs: super::delta_encoding::LookupRunCommit::AfterData,
+                    sort_input_bytes,
                     ..WritePolicy::DELTA
                 },
             )
@@ -1156,9 +1167,8 @@ impl CayenneTableProvider {
             .into_iter()
             .map(|(name, size)| {
                 let record = self.uncommitted_files().written_record(&name);
-                let (statistics, partition_values) = record
-                    .map(|record| (record.statistics, record.partition_values))
-                    .unwrap_or_default();
+                let (statistics, partition_values) =
+                    record.map_or_default(|record| (record.statistics, record.partition_values));
                 StagedFile {
                     name,
                     size,
@@ -1183,8 +1193,7 @@ impl CayenneTableProvider {
             ndv_sketches,
             partition_spec: self
                 .partition_key()
-                .map(super::partition_key::PartitionKey::spec)
-                .unwrap_or_default(),
+                .map_or_default(super::partition_key::PartitionKey::spec),
             written_not_before_ms,
         })
     }
@@ -1782,7 +1791,8 @@ impl CayenneTableProvider {
                 .iter()
                 .map(|(_, batch, _)| batch.id.slice.as_str()),
         );
-        if published.iter().any(|(_, batch, _)| batch.rows > 0) {
+        let published_files = published.iter().any(|(_, batch, _)| batch.rows > 0);
+        if published_files {
             self.publish_current_snapshot_files_changed_under_held_fence();
             self.mark_maintained_aggregates_stale();
         }
@@ -1799,6 +1809,10 @@ impl CayenneTableProvider {
                 );
             }
             recorded.committed.push((reply, batch.id, batch.rows));
+        }
+        if published_files {
+            // A sync that finished while these files were held passed over their runs.
+            self.schedule_lookup_index_persistence();
         }
         if retention {
             self.clear_cached_pk_keyset();

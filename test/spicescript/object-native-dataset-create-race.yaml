@@ -3,7 +3,7 @@
 # than refusing the minted folder it proposed as a changed data location. The
 # metastore model's `dataset-create` runs check the rule.
 name: object-native-dataset-create-race
-duration: 20s
+duration: 9s
 description: >
   Two instances started together on a new state location both load a dataset
   no instance has created yet. Neither reports that it failed to load the

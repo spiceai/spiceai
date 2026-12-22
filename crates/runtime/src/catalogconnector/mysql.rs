@@ -193,12 +193,10 @@ impl MySQLCatalog {
 
         let user = secret_map
             .get("user")
-            .map(|s| s.expose_secret().to_string())
-            .unwrap_or_default();
+            .map_or_default(|s| s.expose_secret().to_string());
         let pass = secret_map
             .get("pass")
-            .map(|s| s.expose_secret().to_string())
-            .unwrap_or_default();
+            .map_or_default(|s| s.expose_secret().to_string());
         let host = secret_map.get("host").map_or_else(
             || "localhost".to_string(),
             |s| s.expose_secret().to_string(),
@@ -213,8 +211,7 @@ impl MySQLCatalog {
         })?;
         let db = secret_map
             .get("db")
-            .map(|s| s.expose_secret().to_string())
-            .unwrap_or_default();
+            .map_or_default(|s| s.expose_secret().to_string());
 
         let ssl_mode = secret_map.get("sslmode").map_or_else(
             || "required".to_string(),

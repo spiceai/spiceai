@@ -4,7 +4,7 @@ The Spice open source project provides multiple distribution variants to support
 
 > **Note:** The Spice runtime is **64-bit only**. 32-bit platforms are not supported.
 
-> **Note:** Variant distributions (data, allocators, CUDA) are only available in **nightly images** for the open source project. All features and distributions are available in the [Spice Cloud Platform](https://spice.ai/pricing) and [Spice.ai Enterprise](https://docs.spice.ai/docs/enterprise).
+> **Note:** Variant distributions (data, allocators) are only available in **nightly images** for the open source project. The open source project publishes no CUDA builds: build CUDA locally. All features and distributions are available in the [Spice Cloud Platform](https://spice.ai/pricing) and [Spice.ai Enterprise](https://docs.spice.ai/docs/enterprise).
 
 ## Supported Platforms & Hardware Requirements
 
@@ -25,7 +25,7 @@ The Spice open source project provides multiple distribution variants to support
 | Data-only               | Nightly only     | ✅           | ✅          |
 | NAS (SMB + NFS)         | Nightly only     | ❌           | ✅          |
 | Metal (macOS)           | ✅                | ✅           | ✅          |
-| CUDA (Linux)            | Nightly only     | ✅           | ✅          |
+| CUDA (Linux)            | Local build only | ✅           | ✅          |
 | Allocator variants      | Nightly only     | ✅           | ✅          |
 | ODBC connector          | Local build only | ✅           | ✅          |
 | ScyllaDB connector      | Local build only | ✅           | ✅          |
@@ -120,7 +120,7 @@ make install-metal
 
 For Linux systems with NVIDIA GPUs, CUDA distributions enable GPU-accelerated AI/ML inference. Multiple CUDA compute capability versions are available.
 
-> **Open Source:** Available in nightly builds only. **[Cloud Platform](https://spice.ai/pricing) & [Enterprise](https://docs.spice.ai/docs/enterprise):** Production-ready CUDA distribution available.
+> **Open Source:** Local build only. Open source releases and nightly builds publish no CUDA binaries or images. **[Cloud Platform](https://spice.ai/pricing) & [Enterprise](https://docs.spice.ai/docs/enterprise):** Production-ready CUDA distribution available.
 
 **Included Features:**
 
@@ -136,12 +136,6 @@ For Linux systems with NVIDIA GPUs, CUDA distributions enable GPU-accelerated AI
 - 90 (H100, H200)
 
 When `spice install` automatically detects CUDA, it reads the compute capability reported by `nvidia-smi`. The command reports one value per GPU. When every GPU reports the same capability, it selects the matching CUDA runtime distribution. When the GPUs report different capabilities, it installs the CPU runtime.
-
-**Docker (Nightly):**
-
-```bash
-docker pull ghcr.io/spiceai/spiceai-nightly:latest-cuda
-```
 
 **Local Build:**
 
@@ -218,10 +212,10 @@ docker pull ghcr.io/spiceai/spiceai-nightly:latest-sysalloc
 
 | Platform                      | Default | Data            | NAS             | Metal | CUDA            |
 | ----------------------------- | ------- | --------------- | --------------- | ----- | --------------- |
-| Linux x86_64                  | ✅       | Nightly         | Nightly         | ❌     | Nightly         |
+| Linux x86_64                  | ✅       | Nightly         | Nightly         | ❌     | Local build     |
 | Linux aarch64                 | ✅       | Nightly         | Nightly         | ❌     | ❌               |
 | macOS aarch64 (Apple Silicon) | ✅       | Nightly         | Nightly         | ✅     | ❌               |
-| Windows (WSL)                 | ✅       | Nightly         | Nightly         | ❌     | Nightly         |
+| Windows (WSL)                 | ✅       | Nightly         | Nightly         | ❌     | Local build     |
 | Windows (Native)              | ❌       | ❌               | ❌               | ❌     | ❌               |
 
 > **Note:** The Spice runtime does not run natively on Windows in any distribution. On Windows, run it under Windows Subsystem for Linux (WSL) or in Docker, and use the Windows `spice` CLI against it.
@@ -253,7 +247,7 @@ Releases built before `SHA256SUMS` was introduced have neither file. For those, 
 | Data federation only, minimal footprint | Data (nightly)               |
 | Network attached storage (SMB/NFS)      | NAS                          |
 | macOS with GPU acceleration             | Metal                        |
-| Linux with NVIDIA GPU                   | CUDA (nightly)               |
+| Linux with NVIDIA GPU                   | CUDA (local build)           |
 | Memory allocation benchmarking          | Allocator variants (nightly) |
 
 ## Additional Connectors

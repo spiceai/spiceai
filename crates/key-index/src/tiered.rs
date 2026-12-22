@@ -50,8 +50,8 @@ limitations under the License.
 //! lock-free.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwap;
 use arrow_array::ArrayRef;
@@ -257,6 +257,30 @@ impl IndexRun {
     #[must_use]
     pub fn files(&self) -> &[Arc<str>] {
         &self.files
+    }
+
+    /// Rewrite this run over the files present in the final manifest.
+    /// This preserves file-local row positions and drops postings for discarded files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selected files and postings cannot be encoded in a run.
+    pub fn restrict_to_files(self: &Arc<Self>, files: &HashSet<&str>) -> Result<Self> {
+        let entry = RunEntry {
+            run: Arc::clone(self),
+            files: self
+                .files
+                .iter()
+                .map(|file| {
+                    if files.contains(file.as_ref()) {
+                        FileState::Seen
+                    } else {
+                        FileState::Retired
+                    }
+                })
+                .collect(),
+        };
+        merge_runs(self.encoding, &[&entry])
     }
 
     /// Number of `(key, row)` entries.
@@ -1023,6 +1047,11 @@ struct TableFilter {
     distinct: AtomicUsize,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TABLE_FILTER_KEYS_PROCESSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl TableFilter {
     /// A filter over no keys, for an index with no run.
     fn empty() -> Self {
@@ -1037,6 +1066,8 @@ impl TableFilter {
     /// reader can see it.
     fn of_runs<'a>(runs: impl Iterator<Item = &'a IndexRun> + Clone) -> Self {
         let keys = runs.clone().map(IndexRun::keys).sum();
+        #[cfg(test)]
+        TABLE_FILTER_KEYS_PROCESSED.with(|count| count.set(count.get() + keys));
         let mut filter = SplitBlockBloomFilter::new(keys);
         let distinct =
             filter.extend(runs.flat_map(|run| run.words.iter().map(|&word| word_hash(word))));
@@ -1054,6 +1085,8 @@ impl TableFilter {
     }
 
     fn insert_run(&self, run: &IndexRun) {
+        #[cfg(test)]
+        TABLE_FILTER_KEYS_PROCESSED.with(|count| count.set(count.get() + run.keys()));
         for &word in &run.words {
             self.insert(word_hash(word));
         }
@@ -1111,9 +1144,9 @@ impl Layers {
     }
 
     /// The filter after publishing `add` into `current`, whose other live runs
-    /// are `kept`. The new runs' words go into the current filter (unless
-    /// `prefilled` shows [`TieredIndex::prefill`] put them there), except that
-    /// an index with no other run gets a filter sized for the new runs. An
+    /// are `kept`. Reuse a filter prepared before publication when possible.
+    /// Otherwise insert the new runs' words into the current filter, or size
+    /// a new filter if no other run remains. An
     /// overfull filter is otherwise left for
     /// [`TieredIndex::rebuild_overfull_filter`]: rebuilding it reads every
     /// run, and only its false-positive rate depends on it, so it is never
@@ -1121,14 +1154,30 @@ impl Layers {
     fn filter_after_publish(
         current: &Arc<TableFilter>,
         kept: &[RunEntry],
-        add: &[IndexRun],
+        add: &[Arc<IndexRun>],
         prefilled: Option<&Prefilled>,
     ) -> Arc<TableFilter> {
-        if kept.is_empty() {
-            return Arc::new(TableFilter::of_runs(add.iter()));
+        if let Some(Prefilled {
+            filter: PreparedFilter::New(filter),
+        }) = prefilled
+            && !add.is_empty()
+        {
+            // No run was expected to survive. Add the keys of any runs
+            // published during the load that are still live.
+            for entry in kept {
+                filter.insert_run(&entry.run);
+            }
+            return Arc::clone(filter);
         }
-        // `TieredIndex::prefill` already put the keys into this very filter.
-        if prefilled.is_some_and(|prefilled| Arc::ptr_eq(&prefilled.filter, current)) {
+        if kept.is_empty() {
+            return Arc::new(TableFilter::of_runs(add.iter().map(Arc::as_ref)));
+        }
+        // The preparation already put the keys into this very filter.
+        if let Some(Prefilled {
+            filter: PreparedFilter::Existing(filter),
+        }) = prefilled
+            && std::ptr::eq(filter.as_ptr(), Arc::as_ptr(current))
+        {
             return Arc::clone(current);
         }
         for run in add {
@@ -1160,7 +1209,9 @@ fn pick_merge(runs: &[RunEntry]) -> Option<Vec<usize>> {
         .into_values()
         .find(|runs| runs.len() >= MERGE_FANOUT)
         .map(|mut picked| {
-            picked.sort_by_key(|&i| runs[i].run.len());
+            // Use the same input order on the writer and on replicas, which
+            // can receive equally sized runs in different orders.
+            picked.sort_by_cached_key(|&i| (runs[i].run.len(), runs[i].run.file_name()));
             picked.truncate(MERGE_FANOUT);
             picked
         })
@@ -1387,7 +1438,21 @@ impl IndexView {
 /// again when that filter is still the one the index uses.
 #[derive(Debug)]
 pub struct Prefilled {
-    filter: Arc<TableFilter>,
+    filter: PreparedFilter,
+}
+
+#[derive(Debug)]
+enum PreparedFilter {
+    // Identity survives without retaining the filter's allocation after a swap.
+    Existing(Weak<TableFilter>),
+    New(Arc<TableFilter>),
+}
+
+/// Loaded runs and the filter prepared for their publication.
+#[derive(Debug)]
+pub struct PreparedFollowed {
+    runs: Vec<IndexRun>,
+    prefilled: Prefilled,
 }
 
 /// An index over one key of one table, layered by its storage tiers. See the
@@ -1456,24 +1521,72 @@ impl TieredIndex {
         for run in add.iter().filter(|run| run.encoding == encoding) {
             filter.insert_run(run);
         }
-        Prefilled { filter }
+        Prefilled {
+            filter: PreparedFilter::Existing(Arc::downgrade(&filter)),
+        }
+    }
+
+    /// Prepare the table filter for a replica's loaded runs. If a current run
+    /// has a file in the target listing, extend the current filter off-lock.
+    /// Otherwise size a fresh filter for the loaded runs, whose publication
+    /// reservation already accounts for it.
+    #[must_use]
+    pub fn prepare_followed(
+        &self,
+        mut runs: Vec<IndexRun>,
+        live: &HashSet<&str>,
+    ) -> PreparedFollowed {
+        let encoding = self.encoder.word_identity();
+        runs.retain(|run| run.encoding == encoding);
+        let current = self.layers.load_full();
+        let filter = if current.runs.iter().any(|entry| {
+            entry
+                .run
+                .files
+                .iter()
+                .any(|file| live.contains(file.as_ref()))
+        }) {
+            let filter = Arc::clone(&current.filter);
+            drop(current);
+            for run in &runs {
+                filter.insert_run(run);
+            }
+            PreparedFilter::Existing(Arc::downgrade(&filter))
+        } else {
+            drop(current);
+            PreparedFilter::New(Arc::new(TableFilter::of_runs(runs.iter())))
+        };
+        PreparedFollowed {
+            runs,
+            prefilled: Prefilled { filter },
+        }
     }
 
     /// Make a write visible to the index: add the runs it produced and retire
     /// the files in `retired`, dropping each run once all its files are. One
     /// atomic swap: call it where the write becomes visible.
     pub fn publish(&self, add: Vec<IndexRun>, retired: &[&str]) {
-        self.publish_retiring(add, retired, None);
+        self.publish_retiring(add.into_iter().map(Arc::new).collect(), retired, None);
     }
 
     /// [`Self::publish`] of runs whose keys [`Self::prefill`] inserted.
     pub fn publish_prefilled(&self, add: Vec<IndexRun>, retired: &[&str], prefilled: &Prefilled) {
+        self.publish_shared_prefilled(add.into_iter().map(Arc::new).collect(), retired, prefilled);
+    }
+
+    /// Publish shared runs, which a pending data commit may also hold.
+    pub fn publish_shared_prefilled(
+        &self,
+        add: Vec<Arc<IndexRun>>,
+        retired: &[&str],
+        prefilled: &Prefilled,
+    ) {
         self.publish_retiring(add, retired, Some(prefilled));
     }
 
     fn publish_retiring(
         &self,
-        add: Vec<IndexRun>,
+        add: Vec<Arc<IndexRun>>,
         retired: &[&str],
         prefilled: Option<&Prefilled>,
     ) {
@@ -1489,6 +1602,7 @@ impl TieredIndex {
             },
             |_| FileState::Pending(0),
             |_| true,
+            false,
             prefilled,
         );
     }
@@ -1500,7 +1614,7 @@ impl TieredIndex {
     /// between its write and this call) is retired at once instead of being
     /// covered forever. A run none of whose files is live is dropped.
     pub fn publish_visible(&self, add: Vec<IndexRun>, live: &HashSet<&str>) {
-        self.publish_visible_runs(add, live, None);
+        self.publish_visible_runs(add, live, false, None);
     }
 
     /// [`Self::publish_visible`] of runs whose keys [`Self::prefill`] inserted.
@@ -1510,17 +1624,30 @@ impl TieredIndex {
         live: &HashSet<&str>,
         prefilled: &Prefilled,
     ) {
-        self.publish_visible_runs(add, live, Some(prefilled));
+        self.publish_visible_runs(add, live, false, Some(prefilled));
+    }
+
+    /// Keep an existing owner's postings for each already-covered file, and
+    /// admit the new run only for its remaining live files.
+    pub fn publish_followed(&self, add: Vec<IndexRun>, live: &HashSet<&str>) {
+        self.publish_visible_runs(add, live, true, None);
+    }
+
+    /// Publish the prepared runs after reconciling the target listing. A
+    /// concurrently replaced filter may need the ordinary insertion path.
+    pub fn publish_prepared_followed(&self, prepared: PreparedFollowed, live: &HashSet<&str>) {
+        self.publish_visible_runs(prepared.runs, live, true, Some(&prepared.prefilled));
     }
 
     fn publish_visible_runs(
         &self,
         add: Vec<IndexRun>,
         live: &HashSet<&str>,
+        keep_existing_coverage: bool,
         prefilled: Option<&Prefilled>,
     ) {
         self.publish_runs(
-            add,
+            add.into_iter().map(Arc::new).collect(),
             |_, state| state,
             |file| {
                 if live.contains(file) {
@@ -1530,6 +1657,7 @@ impl TieredIndex {
                 }
             },
             RunEntry::any_live,
+            keep_existing_coverage,
             prefilled,
         );
     }
@@ -1541,14 +1669,16 @@ impl TieredIndex {
     /// words ([`IndexRun::encoding`]), and none of its files is already
     /// covered by a live run (including one added before it in `add`): each
     /// live file is covered by one run, so a lookup returns each of its rows
-    /// once. A run that fails either is dropped whole, and those of its files
-    /// no other run covers are read in full.
+    /// once. A followed run can contribute only files without an existing
+    /// owner. Other publications reject overlapping runs as a whole, and
+    /// files no other run covers are read in full.
     fn publish_runs(
         &self,
-        add: Vec<IndexRun>,
+        add: Vec<Arc<IndexRun>>,
         retire: impl Fn(&str, FileState) -> FileState,
         initial: impl Fn(&str) -> FileState,
         admit: impl Fn(&[FileState]) -> bool,
+        keep_existing_coverage: bool,
         prefilled: Option<&Prefilled>,
     ) {
         let _swap = self.swap.lock();
@@ -1567,15 +1697,24 @@ impl TieredIndex {
                     .map(|(file, _)| Arc::clone(file))
             })
             .collect();
-        let mut admitted: Vec<(IndexRun, Arc<[FileState]>)> = Vec::with_capacity(add.len());
+        let mut admitted: Vec<(Arc<IndexRun>, Arc<[FileState]>)> = Vec::with_capacity(add.len());
         for run in add.into_iter().filter(|run| run.encoding == encoding) {
-            let states: Arc<[FileState]> = run.files.iter().map(|file| initial(file)).collect();
-            let overlaps = run
+            let mut overlaps = false;
+            let states: Arc<[FileState]> = run
                 .files
                 .iter()
-                .zip(states.iter())
-                .any(|(file, state)| state.is_live() && covered.contains(file));
-            if overlaps || !admit(&states) {
+                .map(|file| {
+                    let state = initial(file);
+                    if state.is_live() && covered.contains(file) {
+                        overlaps = true;
+                        if keep_existing_coverage {
+                            return FileState::Retired;
+                        }
+                    }
+                    state
+                })
+                .collect();
+            if (overlaps && !keep_existing_coverage) || !admit(&states) {
                 continue;
             }
             covered.extend(
@@ -1587,15 +1726,17 @@ impl TieredIndex {
             );
             admitted.push((run, states));
         }
-        let (add, states): (Vec<IndexRun>, Vec<Arc<[FileState]>>) = admitted.into_iter().unzip();
+        let (add, states): (Vec<Arc<IndexRun>>, Vec<Arc<[FileState]>>) =
+            admitted.into_iter().unzip();
         // Into the filter before the runs are visible, so no reader sees a
         // run whose keys the filter rejects.
         let filter = Layers::filter_after_publish(&current.filter, &runs, &add, prefilled);
         runs.reserve(add.len());
-        runs.extend(add.into_iter().zip(states).map(|(run, files)| RunEntry {
-            run: Arc::new(run),
-            files,
-        }));
+        runs.extend(
+            add.into_iter()
+                .zip(states)
+                .map(|(run, files)| RunEntry { run, files }),
+        );
         self.layers.store(Arc::new(Layers::new(runs, filter)));
     }
 
@@ -1727,6 +1868,30 @@ impl TieredIndex {
         self.layers
             .store(Arc::new(Layers::new(runs, Arc::clone(&now.filter))));
         Ok(true)
+    }
+
+    /// Reconcile a committed replica listing. A retained run may already
+    /// contain a file that became visible in this revision. Its postings can
+    /// become active if no other run owns that file.
+    pub fn reconcile_followed(&self, live: &HashSet<&str>) -> bool {
+        let _swap = self.swap.lock();
+        let current = self.layers.load_full();
+        let mut newly_covered = HashSet::new();
+        let (runs, changed) = transition_runs(&current.runs, |file, state| {
+            let Some(&name) = live.get(file) else {
+                return FileState::Retired;
+            };
+            if state.is_live() || (!current.covered.contains(file) && newly_covered.insert(name)) {
+                FileState::Seen
+            } else {
+                FileState::Retired
+            }
+        });
+        if changed {
+            self.layers
+                .store(Arc::new(Layers::new(runs, Arc::clone(&current.filter))));
+        }
+        changed
     }
 
     /// Bring the index in line with `live`, the complete set of files a

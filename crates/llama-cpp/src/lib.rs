@@ -24,6 +24,13 @@ limitations under the License.
     reason = "every fallible call returns this crate's `Error`, whose variants say what failed"
 )]
 
+// No Rust code reads `llama-cpp-src`: build.rs builds llama.cpp from the source
+// directory that package reports through its `links` metadata
+// (`DEP_LLAMA_CPP_SRC_ROOT`), which cargo passes only to a direct dependent's
+// build script. Naming it here keeps `cargo::unused_dependencies` from
+// reporting a dependency the build cannot do without.
+use llama_cpp_src as _;
+
 mod context;
 mod devices;
 mod log;
@@ -32,6 +39,8 @@ mod mtp;
 pub mod rpc;
 mod sampler;
 mod special;
+#[doc(hidden)]
+pub mod testing;
 
 use std::sync::OnceLock;
 

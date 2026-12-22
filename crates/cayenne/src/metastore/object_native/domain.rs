@@ -25,7 +25,7 @@ use super::{
     fenced_message, invalid, not_writer_message, refused_change_message, replica_change_message,
     slot::{StateLease, StateSlot},
     subject,
-    unit::{OpenAs, Units},
+    unit::{Handoff, OpenAs, Units},
 };
 use crate::{
     catalog::{CatalogError, CatalogResult},
@@ -40,10 +40,33 @@ use prost::Message;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
+tokio::task_local! {
+    static REPLICA_CATALOG_VIEW: ReplicaCatalogView;
+}
+
+/// The catalog state a provider has adopted for scans, even when the shared
+/// log has already followed another commit.
+#[derive(Clone)]
+pub(crate) struct ReplicaCatalogView {
+    pub(crate) followed: crate::catalog::FollowedCommits,
+    pub(crate) reader: Arc<DatasetStateReader>,
+    domain: Arc<Domain>,
+}
+
+impl ReplicaCatalogView {
+    pub(crate) async fn scope<F: std::future::Future>(&self, read: F) -> F::Output {
+        REPLICA_CATALOG_VIEW.scope(self.clone(), read).await
+    }
+}
+
 impl Domain {
     /// The dataset this log holds; empty for the name registry.
     pub(super) fn dataset_name(&self) -> &str {
         &self.name
+    }
+
+    pub(super) fn is_registry(&self) -> bool {
+        self.name.is_empty()
     }
 
     /// Where the log is, for what it reports.
@@ -169,29 +192,46 @@ impl Domain {
 
     /// Hand writing over at a commit boundary: stop data writes, commit the
     /// changes accepted so far, then follow the committed state as a replica.
-    /// `to` is the instance taking over, when known.
-    pub(super) async fn hand_over(&self, to: Option<&str>) {
+    /// Returns whether this process was writing the log.
+    pub(super) async fn hand_over(&self, handoff: Handoff<'_>) -> bool {
         let mut inner = self.inner.take().await;
         if !matches!(inner.head, Head::Writer(_)) {
             drop(inner);
             self.forget_own_writer();
-            return;
+            return false;
         }
         self.data_writes.set(false);
-        self.name_writer(to.map(Arc::from));
+        self.name_writer(handoff.recipient().map(Arc::from));
         if let Err(error) = inner.flush().await {
             tracing::warn!(
                 "{} could not save its latest changes before handing writing over, so the next writer resumes its source from the last saved change. Cause: {error}",
                 subject(&self.name)
             );
         }
-        match inner.reload_committed(fenced_message(&self.name)).await {
-            Ok(()) => tracing::info!("{}", super::handed_over_message(&self.name, to)),
-            Err(error) => {
-                inner.stop = Some(Stop::Fenced);
+        let refusal = match handoff {
+            Handoff::Transfer(_) => fenced_message(&self.name),
+            Handoff::Shutdown => super::shutting_down_message(&self.name),
+        };
+        let reloaded = inner.reload_committed(refusal).await;
+        if reloaded.is_err() {
+            inner.stop = Some(Stop::Fenced);
+        }
+        match (handoff, reloaded) {
+            (Handoff::Transfer(to), Ok(())) => {
+                tracing::info!("{}", super::handed_over_message(&self.name, to));
+            }
+            (Handoff::Transfer(to), Err(error)) => {
                 tracing::warn!("{} {error}", super::handed_over_message(&self.name, to));
             }
+            (Handoff::Shutdown, Err(error)) => {
+                tracing::debug!(
+                    "{} failed to read its committed state during shutdown: {error}",
+                    subject(&self.name)
+                );
+            }
+            (Handoff::Shutdown, Ok(())) => {}
         }
+        true
     }
 
     /// Record this log as a member of its unit, whose keeper renews the unit's
@@ -455,6 +495,12 @@ impl Domain {
     /// The state is the committed one, unless the caller reads the buffered
     /// state ([`crate::catalog::read_buffered`]).
     pub(super) async fn read(&self) -> CatalogResult<Arc<DatasetStateReader>> {
+        self.ensure_late_arrival_ready()?;
+        if let Ok(Some(reader)) = REPLICA_CATALOG_VIEW.try_with(|view| {
+            std::ptr::eq(self, Arc::as_ptr(&view.domain)).then(|| Arc::clone(&view.reader))
+        }) {
+            return Ok(reader);
+        }
         let buffered = crate::catalog::reads_buffered();
         let published = if buffered {
             self.inner.published_buffered()
@@ -468,16 +514,40 @@ impl Domain {
         Ok(Arc::clone(self.take_serving().await?.state_for_read()))
     }
 
+    pub(super) async fn follow_replica_view(
+        self: &Arc<Self>,
+        served: u64,
+    ) -> CatalogResult<ReplicaCatalogView> {
+        self.ensure_late_arrival_ready()?;
+        let mut inner = self.inner.take().await;
+        let followed = inner.follow(served).await?;
+        Ok(ReplicaCatalogView {
+            followed,
+            reader: Arc::clone(inner.readers_state()),
+            domain: Arc::clone(self),
+        })
+    }
+
     /// Initialization owns its retry loop, so it must not wait inside a read
     /// while unresolved recovery needs the location to return. Watch lease
     /// returns too: recovery can begin while this read waits for the state.
     pub(super) async fn read_for_initialization(&self) -> CatalogResult<Arc<DatasetStateReader>> {
+        self.ensure_late_arrival_ready()?;
         if let Some(published) = self.inner.published() {
             return Ok(published);
         }
         Ok(Arc::clone(
             &self.take_serving_with_retry(true).await?.reader,
         ))
+    }
+
+    fn ensure_late_arrival_ready(&self) -> CatalogResult<()> {
+        if let Some(follower) = &self.late_arrival_follower
+            && !follower.ready()
+        {
+            return Err(follower.not_ready(self.dataset_name()));
+        }
+        Ok(())
     }
 
     /// The state, once the log serves reads. A log stopped by a commit whose
@@ -583,7 +653,7 @@ impl Domain {
                             },
                         });
                     }
-                    let message = reading_back.map(|(_, message, _)| message).unwrap_or_default();
+                    let message = reading_back.map_or_default(|(_, message, _)| message);
                     return Err(CatalogError::InvalidOperationNoSource { message });
                 }
             }
@@ -607,7 +677,9 @@ impl Domain {
     async fn take_followed(&self) -> CatalogResult<StateLease<'_>> {
         let mut inner = self.take_serving().await?;
         let served = inner.revision;
-        inner.follow(served).await?;
+        if self.late_arrival_follower.is_none() {
+            inner.follow(served).await?;
+        }
         Ok(inner)
     }
 
@@ -707,19 +779,88 @@ impl Domain {
             None,
         )
         .await?;
-        let mut inner = inner;
+        Ok(Self::from_opened(
+            inner,
+            opened,
+            data_writes,
+            unit,
+            writer,
+            None,
+        ))
+    }
+
+    pub(super) async fn open_read_replica(
+        store: Arc<dyn ObjectStore>,
+        prefix: Path,
+        mut config: NativeCatalogConfig,
+        anchor: Option<Arc<str>>,
+        dataset: &str,
+        location: super::ReplicatedLocation,
+    ) -> CatalogResult<Self> {
+        config.access = Access::Replica;
+        let (follower, state, opened) = super::late_arrival::LateArrivalFollower::open(
+            Arc::clone(&store),
+            prefix.clone(),
+            anchor.clone(),
+            dataset,
+            location,
+        )
+        .await?;
+        let (inner, _) = Inner::assemble(
+            store,
+            prefix,
+            config,
+            dataset.is_empty() || config.commit_each_change,
+            anchor,
+            Arc::from(dataset),
+            (
+                Head::ReplicatedCopy,
+                opened.lease,
+                Replayed {
+                    state,
+                    floor_state: DatasetState::default(),
+                    since_floor: Vec::new(),
+                },
+            ),
+        );
+        Ok(Self::from_opened(
+            inner,
+            opened,
+            crate::catalog::DataWriteGate::closed(),
+            None,
+            tokio::sync::watch::Sender::new(None),
+            Some(Box::new(follower)),
+        ))
+    }
+
+    fn from_opened(
+        mut inner: Inner,
+        opened: OpenSummary,
+        data_writes: crate::catalog::DataWriteGate,
+        unit: Option<Arc<super::unit::UnitLease>>,
+        writer: tokio::sync::watch::Sender<Option<Arc<str>>>,
+        late_arrival_follower: Option<Box<super::late_arrival::LateArrivalFollower>>,
+    ) -> Self {
+        let immediate = inner.immediate;
+        let name = Arc::clone(&inner.dataset);
+        let published = if late_arrival_follower.is_some() {
+            Some(Arc::clone(inner.readers_state()))
+        } else {
+            None
+        };
         inner.data_writes = data_writes.clone();
         inner.retake = if unit.is_some() {
             super::Retake::ByLease
         } else {
             super::Retake::Reopen
         };
-        Ok(Self {
+        Self {
             opened,
+            late_arrival_follower,
             folder: String::new(),
             data_writes,
             unit,
-            name: Arc::from(dataset),
+            name,
             writer,
             declined: std::sync::atomic::AtomicBool::new(false),
             reopens: tokio::sync::watch::Sender::new(0),
@@ -730,7 +871,7 @@ impl Domain {
                 reserved: std::sync::atomic::AtomicBool::new(false),
                 writer_generation: std::sync::atomic::AtomicU64::new(inner.writer_generation()),
                 inner: Mutex::new(Some(inner)),
-                published: arc_swap::ArcSwapOption::empty(),
+                published: arc_swap::ArcSwapOption::from(published),
                 published_buffered: arc_swap::ArcSwapOption::empty(),
                 replica: std::sync::atomic::AtomicBool::new(false),
                 serving: Notify::new(),
@@ -745,7 +886,7 @@ impl Domain {
                 #[cfg(test)]
                 in_commit_return: Mutex::new(None),
             }),
-        })
+        }
     }
 }
 pub(super) struct Replayed {
@@ -810,14 +951,9 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
     let floor_state = state.clone();
     let mut since_floor = Vec::with_capacity(opened.records.len());
     for entry in opened.records {
-        let mut records = Vec::new();
-        for payload in Group::decode(entry.record.payload)
-            .map_err(invalid)?
-            .payloads
-        {
-            let record = Record::decode(payload).map_err(invalid)?;
-            state.apply(&record).map_err(invalid)?;
-            records.push(record);
+        let records = commit_records(entry.record.payload)?;
+        for record in &records {
+            state.apply(record).map_err(invalid)?;
         }
         since_floor.push((entry.commit, records));
     }
@@ -829,6 +965,23 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
         floor_state,
         since_floor,
     })
+}
+
+pub(super) fn commit_records(payload: bytes::Bytes) -> CatalogResult<Vec<Record>> {
+    Group::decode(payload)
+        .map_err(invalid)?
+        .payloads
+        .into_iter()
+        .map(|payload| Record::decode(payload).map_err(invalid))
+        .collect()
+}
+
+pub(super) fn commit_time(records: &[Record]) -> Option<u64> {
+    records
+        .iter()
+        .map(|record| record.committed_unix_ms)
+        .filter(|ms| *ms > 0)
+        .min()
 }
 
 /// Most batches the head may list above its floor while a checkpoint uploads
@@ -1137,7 +1290,7 @@ impl Inner {
         // A log that accepts no change could never commit a reference to the
         // blob, so it does not upload one: a replica writes nothing.
         self.ensure_accepting()?;
-        let dir = self.reader.table_dir(table_id);
+        let dir = self.reader.blob_dir(table_id);
         self.blobs().put(dir.as_ref(), bytes).await
     }
 
@@ -1301,14 +1454,7 @@ impl Inner {
         if self.committed.is_none() {
             self.committed = Some(Arc::clone(&self.reader));
         }
-        self.reader = Arc::new(
-            DatasetStateReader::from_state(
-                state,
-                Arc::clone(&self.reader.store),
-                self.reader.prefix.clone(),
-            )
-            .with_anchor(self.reader.anchor.clone()),
-        );
+        self.reader = Arc::new(self.reader.with_state(state));
     }
 
     /// The generation this process writes the log at, while it writes it and
@@ -1358,14 +1504,7 @@ impl Inner {
     /// Replace the state with `state`, read back from the log.
     fn replace_state(&mut self, state: DatasetState) {
         self.committed = None;
-        self.reader = Arc::new(
-            DatasetStateReader::from_state(
-                state,
-                Arc::clone(&self.reader.store),
-                self.reader.prefix.clone(),
-            )
-            .with_anchor(self.reader.anchor.clone()),
-        );
+        self.reader = Arc::new(self.reader.with_state(state));
     }
 
     /// Set the commit time on the actions that keep one.
@@ -1739,12 +1878,15 @@ impl Domain {
         let schema = crate::cayenne_catalog::serialize_schema_ipc_base64(options.schema.as_ref())?;
         // The table is not in the state yet: its directory is the one its
         // record names.
-        let dir = state_reader::table_dir(
-            inner.reader.anchor.as_deref(),
-            &options.base_path,
-            false,
-            &id,
-        );
+        let dir = inner.reader.datasets.as_ref().and_then(|datasets| {
+            state_reader::blob_dir(
+                inner.reader.anchor.as_deref(),
+                datasets,
+                &options.base_path,
+                false,
+                &id,
+            )
+        });
         inner.ensure_accepting()?;
         let schema = Some(inner.blobs().put(dir.as_ref(), schema.as_bytes()).await?);
         let primary_key_json = if options.primary_key.is_empty() {
@@ -2492,8 +2634,10 @@ impl Blobs {
     /// written once and never overwritten, which the table's live keys hold
     /// until a record drops the reference and retires it, and the retirement
     /// sweep deletes after the retention, as it does a data file. A table whose
-    /// data path is not in the store has no directory there; its blob is named
-    /// by its digest under the log's `objects/blobs/`, and is not reclaimed.
+    /// data path is not a dataset folder's data in the location has no directory
+    /// in its store ([`state_reader::blob_dir`]); its blob is named by its digest
+    /// under the log's `objects/blobs/`, is not reclaimed while the dataset
+    /// lives, and goes with the log's folder when the dataset is dropped.
     pub(super) async fn put(&self, dir: Option<&Path>, bytes: &[u8]) -> CatalogResult<ObjRef> {
         let Some(dir) = dir else {
             let path = self
@@ -2578,8 +2722,7 @@ impl BlobHolds {
         self.0
             .lock()
             .get(table_id)
-            .map(|keys| keys.iter().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|keys| keys.iter().cloned().collect())
     }
 }
 
@@ -2665,8 +2808,9 @@ impl Inner {
         };
         let stop = match head {
             Head::Writer(_) | Head::Lent => None,
-            Head::Replica(_) => Some(Stop::Replica),
+            Head::Replica(_) | Head::ReplicatedCopy => Some(Stop::Replica),
         };
+        let datasets = super::registry::datasets_of_log(&prefix, &dataset);
         (
             Self {
                 collector: Arc::new(tokio::sync::Mutex::new(Collector::new(
@@ -2675,11 +2819,14 @@ impl Inner {
                     config.retain_below_floor,
                 ))),
                 reader: Arc::new(
-                    DatasetStateReader::from_state(state, store, prefix).with_anchor(anchor),
+                    DatasetStateReader::from_state(state, store, prefix)
+                        .with_anchor(anchor)
+                        .with_datasets(datasets),
                 ),
                 head,
                 revision: 0,
                 followed_revisions: std::collections::VecDeque::new(),
+                timed_followed_revision: None,
                 reread: false,
                 data_writes: crate::catalog::DataWriteGate::closed(),
                 stop,
@@ -2716,7 +2863,7 @@ impl Inner {
     pub(super) fn writer(&self) -> CatalogResult<&Writer> {
         match &self.head {
             Head::Writer(writer) => Ok(writer),
-            Head::Replica(_) => Err(replica_error(&self.dataset)),
+            Head::Replica(_) | Head::ReplicatedCopy => Err(replica_error(&self.dataset)),
             Head::Lent => Err(lent_error(&self.dataset)),
         }
     }
@@ -2724,7 +2871,7 @@ impl Inner {
     pub(super) fn writer_mut(&mut self) -> CatalogResult<&mut Writer> {
         match &mut self.head {
             Head::Writer(writer) => Ok(writer),
-            Head::Replica(_) => Err(replica_error(&self.dataset)),
+            Head::Replica(_) | Head::ReplicatedCopy => Err(replica_error(&self.dataset)),
             Head::Lent => Err(lent_error(&self.dataset)),
         }
     }
@@ -2743,6 +2890,7 @@ impl Inner {
             return self.confirm_writer_current(served).await;
         }
         let Head::Replica(reader) = &mut self.head else {
+            // Only the copy's follower reads its head.
             return Ok(self.followed(served));
         };
         let poll = if self.reread {
@@ -2751,23 +2899,24 @@ impl Inner {
             reader.poll().await.map_err(super::read_failure)?
         };
         match poll {
-            Poll::Unchanged => {}
+            Poll::Unchanged | Poll::NotArrived => {}
             Poll::Records(entries) => {
                 if entries.is_empty() {
                     return Ok(self.followed(served));
                 }
-                let oldest =
-                    Self::oldest_committed(&entries).unwrap_or_else(|| reader.published_ms());
-                self.revision += 1;
-                self.note_followed_revision(oldest);
-                // Applied to a copy, so the state published for reads holds
-                // either none of the batch or all of it.
+                // A failed replay publishes none of the batch.
+                let published_ms = reader.published_ms();
                 let mut state = self.reader.state.clone();
-                if let Err(error) = Self::apply_followed(&mut state, entries) {
-                    self.reread = true;
-                    return Err(error);
-                }
+                let (oldest, latest) = match Self::apply_followed(&mut state, entries) {
+                    Ok(times) => times,
+                    Err(error) => {
+                        self.reread = true;
+                        return Err(error);
+                    }
+                };
                 Arc::make_mut(&mut self.reader).state = state;
+                self.revision += 1;
+                self.note_followed_revision(oldest.or(Some(published_ms)), latest);
                 // A replica's state is what the writer committed.
                 self.committed = None;
             }
@@ -2811,49 +2960,49 @@ impl Inner {
         Ok(self.followed(served))
     }
 
-    /// When the writer built the oldest of `entries` to commit it, among records
-    /// whose writers recorded that time.
-    fn oldest_committed(entries: &[object_store_occ::headlog::RecordWithCommit]) -> Option<u64> {
-        let mut oldest = None;
-        for entry in entries {
-            for payload in Group::decode(entry.record.payload.clone()).ok()?.payloads {
-                let record = Record::decode(payload).ok()?;
-                if record.committed_unix_ms > 0 {
-                    oldest = Some(oldest.map_or(record.committed_unix_ms, |ms: u64| {
-                        ms.min(record.committed_unix_ms)
-                    }));
-                }
-            }
-        }
-        oldest
-    }
-
     /// Remember when the writer built the current revision's oldest record to
     /// commit it, at `oldest_ms`.
-    fn note_followed_revision(&mut self, oldest_ms: u64) {
-        if self.followed_revisions.len() >= super::FOLLOWED_REVISIONS_KEPT {
-            self.followed_revisions.pop_front();
+    fn note_followed_revision(&mut self, oldest_ms: Option<u64>, latest_ms: Option<u64>) {
+        if let Some(oldest_ms) = oldest_ms {
+            if self.followed_revisions.len() >= super::FOLLOWED_REVISIONS_KEPT {
+                self.followed_revisions.pop_front();
+            }
+            self.followed_revisions
+                .push_back((self.revision, oldest_ms));
         }
-        self.followed_revisions
-            .push_back((self.revision, oldest_ms));
+        if let Some(latest_ms) = latest_ms {
+            self.timed_followed_revision = Some((self.revision, latest_ms));
+        }
     }
 
     /// The revision, and when the writer built the oldest unserved record to
     /// commit it, for a table serving revision `served`.
-    fn followed(&self, served: u64) -> crate::catalog::FollowedCommits {
+    pub(super) fn followed(&self, served: u64) -> crate::catalog::FollowedCommits {
         let oldest_unserved_ms = if served == self.revision {
             None
         } else {
             self.followed_revisions
                 .iter()
                 .find(|(revision, _)| *revision > served)
-                .or_else(|| self.followed_revisions.back())
+                .or_else(|| {
+                    (served == u64::MAX)
+                        .then(|| self.followed_revisions.back())
+                        .flatten()
+                })
                 .map(|(_, ms)| *ms)
         };
         crate::catalog::FollowedCommits {
             revision: self.revision,
             oldest_unserved_ms,
+            timed_revision: self.timed_followed_revision,
         }
+    }
+
+    pub(super) fn adopt_arrived_version(&mut self, state: DatasetState, committed_ms: Option<u64>) {
+        Arc::make_mut(&mut self.reader).state = state;
+        self.committed = None;
+        self.revision += 1;
+        self.note_followed_revision(committed_ms, committed_ms);
     }
 
     /// Read the committed log again from its head and follow it from there as
@@ -2871,12 +3020,19 @@ impl Inner {
         // The records after the floor carry their commit times. Commits folded
         // into the checkpoint are older, so a lag measured from these is a
         // lower bound.
-        let oldest =
-            Self::oldest_committed(&opened.records).unwrap_or_else(|| reader.published_ms());
         let replayed = replay_state(opened)?;
+        let oldest = replayed
+            .since_floor
+            .first()
+            .and_then(|(_, records)| commit_time(records))
+            .or(Some(reader.published_ms()));
+        let latest = replayed
+            .since_floor
+            .last()
+            .and_then(|(_, records)| commit_time(records));
         self.replace_state(replayed.state);
         self.revision += 1;
-        self.note_followed_revision(oldest);
+        self.note_followed_revision(oldest, latest);
         self.floor_state = replayed.floor_state;
         self.since_floor = replayed.since_floor;
         // An upload staged from the replaced floor state is not recorded.
@@ -2886,21 +3042,25 @@ impl Inner {
         Ok(landed)
     }
 
-    /// Apply records followed from the writer, in order.
+    /// Apply records followed from the writer and retain the oldest and
+    /// newest commit times for lag reporting.
     fn apply_followed(
         state: &mut DatasetState,
         entries: Vec<object_store_occ::headlog::RecordWithCommit>,
-    ) -> CatalogResult<()> {
+    ) -> CatalogResult<(Option<u64>, Option<u64>)> {
+        let mut oldest: Option<u64> = None;
+        let mut latest = None;
         for entry in entries {
-            for payload in Group::decode(entry.record.payload)
-                .map_err(invalid)?
-                .payloads
-            {
-                let record = Record::decode(payload).map_err(invalid)?;
-                state.apply(&record).map_err(invalid)?;
+            let records = commit_records(entry.record.payload)?;
+            latest = commit_time(&records);
+            if let Some(time) = latest {
+                oldest = Some(oldest.map_or(time, |prior| prior.min(time)));
+            }
+            for record in &records {
+                state.apply(record).map_err(invalid)?;
             }
         }
-        Ok(())
+        Ok((oldest, latest))
     }
 }
 
@@ -3120,6 +3280,83 @@ mod tests {
     const REPLICA_VALUE: &[u8] = b"replica-state";
     const LATEST_VALUE: &[u8] = b"log-latest";
 
+    #[tokio::test]
+    async fn followed_batch_lag_uses_the_oldest_recorded_commit_time() {
+        use object_store::ObjectStoreExt;
+        use object_store_occ::headlog::{HeadLog, Outcome, Writer};
+        use prost::Message;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = Path::from("catalog");
+        let config = NativeCatalogConfig {
+            access: Access::Replica,
+            ..NativeCatalogConfig::default()
+        };
+        HeadLog::create(Arc::clone(&store), prefix.clone(), config.log)
+            .await
+            .expect("create the writer's log");
+        let mut writer = Writer::take_over(Arc::clone(&store), prefix.clone(), config.log, 1)
+            .await
+            .expect("open the writer's log");
+        let replica = Domain::open_with_config(
+            Arc::clone(&store),
+            prefix.clone(),
+            config,
+            true,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("open the replica before any records have committed");
+
+        for (served, times, oldest, timed_revision) in [
+            (0, [0, 1_000], Some(1_000), (1, 1_000)),
+            (1, [3_000, 2_000], Some(2_000), (2, 2_000)),
+            (2, [0, 0], None, (2, 2_000)),
+        ] {
+            for committed_unix_ms in times {
+                let commit = writer.state().head.commit + 1;
+                let record = super::Record {
+                    committed_unix_ms,
+                    actions: vec![super::super::position(
+                        KEY,
+                        "",
+                        Some(commit.to_be_bytes().to_vec()),
+                    )],
+                };
+                let attempt = writer
+                    .prepare_group(vec![record.encode_to_vec().into()])
+                    .await
+                    .expect("prepare the record with its supplied time");
+                assert_eq!(
+                    writer.commit(&attempt).await.expect("publish the record"),
+                    Outcome::Accepted { commit }
+                );
+            }
+            let published = store
+                .head(&prefix.clone().join("head"))
+                .await
+                .expect("read the head's publication time");
+            let published_ms =
+                u64::try_from(published.last_modified.timestamp_millis()).expect("positive time");
+            let mut inner = replica.inner.take().await;
+            let followed = inner.follow(served).await.expect("follow both records");
+            assert_eq!(
+                followed,
+                crate::catalog::FollowedCommits {
+                    revision: served + 1,
+                    oldest_unserved_ms: oldest.or(Some(published_ms)),
+                    timed_revision: Some(timed_revision),
+                }
+            );
+            assert_eq!(
+                value(inner.readers_state()),
+                Some(writer.state().head.commit.to_be_bytes().to_vec())
+            );
+        }
+    }
+
     fn leased_config(identity: &'static str) -> NativeCatalogConfig {
         NativeCatalogConfig {
             access: Access::Leased(LeaseSettings {
@@ -3137,6 +3374,51 @@ mod tests {
             .positions
             .get(&(KEY.to_string(), String::new()))
             .cloned()
+    }
+
+    #[tokio::test]
+    async fn deferred_updates_reuse_the_buffer_in_order() {
+        use crate::catalog::MetadataCatalog;
+        let domain = Domain::create_with_config(
+            Arc::new(InMemory::new()),
+            Path::from("catalog"),
+            NativeCatalogConfig::default(),
+            false,
+            None,
+            "orders",
+            None,
+        )
+        .await
+        .expect("create the log");
+        crate::catalog::with_deferred_commits(async {
+            domain.set_sidecar_value(KEY, Some(vec![1])).await?;
+            let storage = {
+                let mut inner = domain.inner.take().await;
+                let buffer = &mut inner.pending[0];
+                buffer.actions.reserve(3);
+                buffer.ids.reserve(3);
+                (buffer.actions.as_ptr().addr(), buffer.ids.as_ptr().addr())
+            };
+            for n in 2..=4 {
+                domain.set_sidecar_value(KEY, Some(vec![n])).await?;
+                let inner = domain.inner.take().await;
+                let buffer = &inner.pending[0];
+                assert_eq!(
+                    (buffer.actions.as_ptr().addr(), buffer.ids.as_ptr().addr()),
+                    storage,
+                    "appending within capacity must not copy the group"
+                );
+            }
+            let expected: Vec<_> = (1..=4)
+                .map(|n| super::super::position(KEY, "", Some(vec![n])))
+                .collect();
+            assert_eq!(domain.inner.take().await.pending[0].actions, expected);
+            domain.commit_pending().await
+        })
+        .await
+        .expect("commit the group");
+        let reader = domain.inner.published().expect("committed state");
+        assert_eq!(value(&reader), Some(vec![4]));
     }
 
     /// A panic while a group commit returns the head writer, after its
@@ -3258,7 +3540,7 @@ mod tests {
             .unit
             .as_ref()
             .expect("a leased log has a unit")
-            .hand_over(None)
+            .hand_over(super::Handoff::Transfer(None))
             .await;
         Instances {
             replica,
@@ -3892,5 +4174,102 @@ mod tests {
             fenced,
             crate::CatalogError::InvalidOperationNoSource { .. }
         ));
+    }
+
+    /// A table's new blobs are named under its directory only when its data is a
+    /// dataset folder's data in the catalog's location, whether the catalog's own
+    /// log holds the table or a dataset's log does: the catalog's `datasets/`
+    /// folder is beside its own log, and holds each dataset's log. Any other
+    /// table's blobs go by digest under the log's `objects/blobs/`, never at a key
+    /// derived from a data path the location does not hold (#17674).
+    #[tokio::test]
+    async fn new_blobs_are_named_only_for_data_in_a_dataset_folder() {
+        use crate::MetadataCatalog;
+        use crate::metadata::{CreateTableOptions, VortexConfig};
+        use futures::TryStreamExt;
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
+        ]));
+        let mut placed = Vec::new();
+        for (prefix, dataset) in [
+            ("v1/catalog", ""),
+            (
+                "v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000",
+                "orders",
+            ),
+        ] {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let domain = Domain::create_with_config(
+                Arc::clone(&store),
+                Path::from(prefix),
+                NativeCatalogConfig::default(),
+                false,
+                None,
+                dataset,
+                None,
+            )
+            .await
+            .expect("create the log");
+            for (name, data) in [
+                (
+                    "inside",
+                    "s3://bucket/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data",
+                ),
+                (
+                    "outside",
+                    "s3://bucket/elsewhere/v1/datasets/events-0190c2c4-0000-7000-8000-000000000001/data",
+                ),
+            ] {
+                let id = domain
+                    .create_table(CreateTableOptions {
+                        table_name: name.to_string(),
+                        schema: Arc::clone(&schema),
+                        primary_key: vec!["id".to_string()],
+                        on_conflict: None,
+                        base_path: data.to_string(),
+                        partition_column: None,
+                        vortex_config: VortexConfig::default(),
+                    })
+                    .await
+                    .expect("create the table");
+                let named = domain
+                    .committed_file_keys(&id)
+                    .await
+                    .expect("read the committed keys")
+                    .expect("settled state")
+                    .into_iter()
+                    .filter(|key| key.starts_with("blobs/"))
+                    .count();
+                // Objects at the table's directory, `<data path's key>/<id>`.
+                let data_key = data.strip_prefix("s3://bucket/").expect("a bucket URL");
+                let under_data = store
+                    .list(Some(&Path::from(format!("{data_key}/{id}"))))
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .expect("list the table's directory")
+                    .len();
+                placed.push((dataset, name, named, under_data));
+            }
+            let by_digest = store
+                .list(Some(&Path::from(prefix).join("objects").join("blobs")))
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("list the log's blobs")
+                .len();
+            placed.push((dataset, "by digest", by_digest, 0));
+        }
+        assert_eq!(
+            placed,
+            vec![
+                ("", "inside", 1, 1),
+                ("", "outside", 0, 0),
+                ("", "by digest", 1, 0),
+                ("orders", "inside", 1, 1),
+                ("orders", "outside", 0, 0),
+                ("orders", "by digest", 1, 0),
+            ],
+            "each log names the schema blob of the table whose data is in a dataset \
+             folder under the table's directory, and keeps the other's by digest"
+        );
     }
 }

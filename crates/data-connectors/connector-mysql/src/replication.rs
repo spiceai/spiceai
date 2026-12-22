@@ -158,19 +158,14 @@ pub fn build_changes_stream(
         .acceleration
         .as_ref()
         .and_then(|a| a.primary_key.as_ref())
-        .map(|pk| pk.iter().map(ToString::to_string).collect())
-        .unwrap_or_default();
+        .map_or_default(|pk| pk.iter().map(ToString::to_string).collect());
 
     // UPDATE events must replace the row stored under the dataset's primary
     // key — otherwise the accelerator's write path falls through to append and
     // silently inserts duplicate rows on every UPDATE. Cayenne keeps one row per
     // declared `primary_key`, so the key must be declared on the dataset.
     // (Same contract as the Postgres replication connector.)
-    let engine = dataset
-        .acceleration
-        .as_ref()
-        .map(|a| a.engine)
-        .unwrap_or_default();
+    let engine = dataset.acceleration.as_ref().map_or_default(|a| a.engine);
 
     Box::pin(try_stream! {
         let table_provider = federated_table.table_provider().await;

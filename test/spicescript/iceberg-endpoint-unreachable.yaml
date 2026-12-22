@@ -1,5 +1,5 @@
 name: iceberg-endpoint-unreachable
-duration: 9s
+duration: 16s
 description: >
   With the Iceberg table's S3 endpoint down, Spice serves the existing Cayenne
   data and retries the connection. A federated dataset and a catalog that start

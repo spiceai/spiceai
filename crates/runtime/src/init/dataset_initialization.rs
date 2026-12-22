@@ -512,7 +512,7 @@ fn arrow_schemas_equal(a: &SchemaRef, b: &SchemaRef) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::component::dataset::Dataset;
     use crate::component::dataset::DatasetSpec;
     use crate::component::dataset::acceleration::{Acceleration, Engine};
@@ -523,6 +523,7 @@ mod tests {
 
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use async_trait::async_trait;
+    use data_accelerator_api::{StoredReplicaTable, StoredReplicaTableError};
     use data_components::arrow::write::MemTable;
     use datafusion::datasource::TableProvider;
 
@@ -929,14 +930,14 @@ mod tests {
     /// An accelerator whose `init` fails a configured number of times after
     /// `generation_lock` has already revoked the previous owner, delegating
     /// everything else to the engine it wraps.
-    struct FlakyInitAccelerator {
+    pub(in crate::init) struct FlakyInitAccelerator {
         inner: Arc<dyn DataAccelerator>,
         remaining_init_failures: AtomicUsize,
         init_calls: AtomicUsize,
     }
 
     impl FlakyInitAccelerator {
-        fn new(inner: Arc<dyn DataAccelerator>) -> Self {
+        pub(in crate::init) fn new(inner: Arc<dyn DataAccelerator>) -> Self {
             Self {
                 inner,
                 remaining_init_failures: AtomicUsize::new(0),
@@ -972,6 +973,14 @@ mod tests {
 
     #[async_trait]
     impl DataAccelerator for FlakyInitAccelerator {
+        async fn stored_replica_table(
+            &self,
+            source: &dyn runtime_acceleration::AccelerationSource,
+            declared_from: &str,
+        ) -> std::result::Result<StoredReplicaTable, StoredReplicaTableError> {
+            self.inner.stored_replica_table(source, declared_from).await
+        }
+
         fn supports_scan_replanning(
             &self,
             _provider: &dyn datafusion::catalog::TableProvider,

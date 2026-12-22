@@ -775,10 +775,7 @@ async fn get_metadata_from_kafka(
         }
     };
 
-    let primary_keys = key
-        .as_ref()
-        .map(ChangeEventKey::get_primary_key)
-        .unwrap_or_default();
+    let primary_keys = key.as_ref().map_or_default(ChangeEventKey::get_primary_key);
 
     let Some(schema_fields) = value.get_schema_fields() else {
         return Err(super::DataConnectorError::UnableToGetReadProvider {
@@ -1188,8 +1185,7 @@ fn primary_keys_from_acceleration(dataset: &DatasetSpec) -> Vec<String> {
         .acceleration
         .as_ref()
         .and_then(|a| a.primary_key.as_ref())
-        .map(|pk| pk.iter().map(ToString::to_string).collect())
-        .unwrap_or_default()
+        .map_or_default(|pk| pk.iter().map(ToString::to_string).collect())
 }
 
 /// The configuration error for a topic whose messages carry no Kafka key. Every
