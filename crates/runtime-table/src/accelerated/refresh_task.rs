@@ -6438,7 +6438,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("the refresh runtime builds");
-        let write_lock = Arc::new(Mutex::new(()));
+        let write_lock = Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new());
         let task = RefreshTaskBuilder::new(
             runtime_status::RuntimeStatus::new(),
             TableReference::bare("dropped_run"),

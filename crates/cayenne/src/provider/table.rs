@@ -34141,16 +34141,17 @@ impl CayenneTableProvider {
         !self.maintenance_closed.load(Ordering::SeqCst)
     }
 
-    /// Waits for every write that began before this call to commit or fail (see
-    /// `AcceleratedStore::wait_for_writes`). A detached append or overwrite holds
-    /// `write_lock` until it lands, and the catalog then settles any change
-    /// whose caller went away. Callers must not hold `write_lock`.
+    /// Waits for a dropped refresh's writes to settle before the next refresh
+    /// reads where to resume. Callers must not hold `write_lock` or `visibility_lock`.
     ///
     /// # Errors
     ///
-    /// Returns the catalog's error when it cannot tell whether its changes settled.
+    /// Returns an error if publication times out or the catalog cannot settle its changes.
     pub async fn wait_for_writes(&self) -> Result<()> {
+        // A grouped inline append registers its publish under the write lock
+        // but releases the lock before publishing. Check for it after taking our turn.
         drop(self.write_lock.lock().await);
+        self.wait_for_held_publishes().await?;
         self.catalog
             .settle_changes()
             .await

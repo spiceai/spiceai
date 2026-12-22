@@ -2012,6 +2012,18 @@ async fn wait_for_writes_waits_for_a_cancelled_inserts_publish() {
     cancelled_insert_publication_then_wait_for_writes("wait_plain_publish", Shape::default()).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_for_writes_waits_for_a_cancelled_inline_inserts_publish() {
+    cancelled_insert_publication_then_wait_for_writes(
+        "wait_inline_publish",
+        Shape {
+            inline: true,
+            ..Shape::default()
+        },
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_for_writes_waits_for_a_cancelled_upserts_commit() {
     cancelled_insert_publication_then_wait_for_writes(
@@ -2033,7 +2045,12 @@ async fn cancelled_insert_publication_then_wait_for_writes(name: &'static str, s
     let provider = &placed.provider;
     let (publishing, publishing_rx) = tokio::sync::oneshot::channel::<()>();
     let (resume, resume_rx) = tokio::sync::oneshot::channel::<()>();
-    *provider.test_detached_publish_hook.lock() = Some(Box::new(move || {
+    let hook = if shape.inline {
+        &provider.test_pre_inline_publish_hook
+    } else {
+        &provider.test_detached_publish_hook
+    };
+    *hook.lock() = Some(Box::new(move || {
         Box::pin(async move {
             let _ = publishing.send(());
             let _ = resume_rx.await;
@@ -2047,6 +2064,12 @@ async fn cancelled_insert_publication_then_wait_for_writes(name: &'static str, s
         .await
         .expect("the INSERT's publication starts in a task of its own")
         .expect("the publication's hook ran");
+    if shape.inline {
+        assert!(
+            provider.write_lock.try_lock().is_ok(),
+            "the grouped inline append released the write lock before publishing"
+        );
+    }
     inserting.abort();
     let cancelled = tokio::time::timeout(Duration::from_secs(30), inserting)
         .await
@@ -2065,23 +2088,19 @@ async fn cancelled_insert_publication_then_wait_for_writes(name: &'static str, s
         "precondition: a read before the publication lands misses its rows"
     );
 
-    let mut waiting = {
-        let table = provider.clone_for_write();
-        tokio::spawn(async move { table.wait_for_writes().await })
-    };
+    // Poll the wait here so a task that has not started cannot count as a blocked wait.
+    let mut waiting = std::pin::pin!(provider.wait_for_writes());
     let early = tokio::time::timeout(Duration::from_millis(200), &mut waiting).await;
     let waited_for_the_publication = early.is_err();
     resume.send(()).expect("the publication waits in its hook");
-    // A wait that already returned has its result in `early`; its handle must not be polled again.
+    // A wait that already returned has its result in `early` and must not be polled again.
     let waited = match early {
         Ok(waited) => waited,
         Err(_) => tokio::time::timeout(Duration::from_secs(30), waiting)
             .await
             .expect("the wait ends once the publication has"),
     };
-    waited
-        .expect("the wait task ran")
-        .expect("wait for the table's writes");
+    waited.expect("wait for the table's writes");
     let rows_after_wait = sorted_rows(provider).await;
 
     assert!(
