@@ -972,8 +972,8 @@ async fn get_vectors_with_chunker(
     #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     for chunkz_in_row in chunks_per_row {
         // Get the actual vectors
-        for i in curr..curr + chunkz_in_row {
-            vectors_builder.values().append_slice(&embedded_data[i]);
+        for vector in &embedded_data[curr..curr + chunkz_in_row] {
+            vectors_builder.values().append_slice(vector);
             vectors_builder.append(true);
         }
 
