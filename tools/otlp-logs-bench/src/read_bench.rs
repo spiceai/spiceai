@@ -106,7 +106,8 @@ pub struct PopulateArgs {
     #[arg(long, default_value_t = 1024)]
     ring_mib: u64,
 
-    /// Raw (uncompressed OTLP) MiB to write in all.
+    /// Raw MiB of log data to write in all, at least. A record's raw bytes are its body, severity
+    /// text and attributes, as the scenario counts them; the encoded OTLP requests are smaller.
     #[arg(long, default_value_t = 4096)]
     target_raw_mib: u64,
 
@@ -278,13 +279,12 @@ pub async fn run(cmd: ReadBenchCommand) -> Result<()> {
 }
 
 /// Runs `work` until it ends or the process gets `SIGINT` or `SIGTERM`. A signal drops `work`,
-/// which stops `spiced` and removes the `RustFS` container before the process exits.
+/// which stops `spiced` and removes the `RustFS` container before the process exits; a removal
+/// that fails prints its own warning.
 async fn until_interrupted(work: impl Future<Output = Result<()>>) -> Result<()> {
     tokio::select! {
         result = work => result,
-        () = wait_for_termination_signal() => {
-            bail!("interrupted: stopped `spiced` and removed the `RustFS` container")
-        }
+        () = wait_for_termination_signal() => bail!("interrupted by a signal"),
     }
 }
 
@@ -460,6 +460,37 @@ fn lock_data_dir(data_dir: &Path) -> Result<std::fs::File> {
 
 fn manifest_path(data_dir: &Path) -> PathBuf {
     data_dir.join(MANIFEST_FILE)
+}
+
+/// SHA-256 of `snapshot.json`, which identifies the snapshot in the results measured on it.
+fn manifest_digest(data_dir: &Path) -> Result<String> {
+    let path = manifest_path(data_dir);
+    let bytes =
+        std::fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
+}
+
+/// Whether results are of the snapshot with `digest` and `anchor_expr`. `Ok(true)` when their
+/// digest says so; `Ok(false)` when they carry no digest and only the time anchor matches,
+/// which two snapshots written in the same hour can share.
+fn measured_on_snapshot(
+    result_digest: Option<&str>,
+    result_anchor_expr: &str,
+    digest: &str,
+    anchor_expr: &str,
+) -> Result<bool> {
+    ensure!(
+        result_anchor_expr == anchor_expr,
+        "its queries are anchored at {result_anchor_expr}, the snapshot's at {anchor_expr}"
+    );
+    let Some(result_digest) = result_digest else {
+        return Ok(false);
+    };
+    ensure!(
+        result_digest == digest,
+        "its snapshot's `snapshot.json` has SHA-256 {result_digest}, this one's {digest}"
+    );
+    Ok(true)
 }
 
 fn load_manifest(data_dir: &Path) -> Result<SnapshotManifest> {
@@ -1674,6 +1705,9 @@ struct RunMetadata {
     warm_tier_mb: Option<u64>,
     cpu_cores: usize,
     anchor_expr: String,
+    /// SHA-256 of the `snapshot.json` of the snapshot the arm measured.
+    #[serde(default)]
+    snapshot_digest: Option<String>,
     spicepod: String,
     /// `vm.loadavg` when the arm started and ended: other work on the host skews latency.
     #[serde(default)]
@@ -1923,17 +1957,38 @@ async fn measure(
 
 const ROTATING_TENANT_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
 
+/// Most Zipf draws to spend on one request before giving up on finding a tenant with rows.
+const ROTATING_MAX_DRAWS: u64 = 100_000;
+
 /// The rotating phase's (query name, SQL) sequence. Request `i` takes the next Zipf-picked tenant
-/// and the next query of the mix, and a query's `k`-th turn builds its SQL with vocabulary index
-/// `k`, so its terms and service change from turn to turn.
+/// that has rows in the snapshot and the next query of the mix, and a query's `k`-th turn builds
+/// its SQL with vocabulary index `k`, so its terms and service change from turn to turn.
+///
+/// `tenants` is the size of the pool the snapshot was written with. A draw that lands on a tenant
+/// without rows is discarded, which keeps the Zipf weights among the tenants that have rows.
 fn rotating_schedule(
     vocabulary: &Vocabulary,
     anchor_expr: &str,
     tenants: usize,
+    rows_per_tenant: &BTreeMap<String, u64>,
     total_queries: usize,
     only_queries: &[String],
 ) -> Result<Vec<(String, String)>> {
     let pool = TenantPool::new(tenants.max(1), TenantDistribution::Zipf);
+    let has_rows = |tenant: &str| rows_per_tenant.get(tenant).is_some_and(|rows| *rows > 0);
+    let mut draws = 0u64;
+    let mut next_tenant = || -> Result<&str> {
+        for _ in 0..ROTATING_MAX_DRAWS {
+            let tenant = pool.pick(draws, ROTATING_TENANT_SALT);
+            draws += 1;
+            if has_rows(tenant) {
+                return Ok(tenant);
+            }
+        }
+        bail!(
+            "no tenant with rows in the snapshot among {ROTATING_MAX_DRAWS} picks from its {tenants} tenants"
+        )
+    };
     let queries_for = |turn: u64, tenant: &str| -> Result<Vec<MixQuery>> {
         let mut qs = anchored_queries(vocabulary, anchor_expr, turn, tenant)?;
         if !only_queries.is_empty() {
@@ -1941,11 +1996,11 @@ fn rotating_schedule(
         }
         Ok(qs)
     };
-    let mix_len = queries_for(0, pool.pick(0, ROTATING_TENANT_SALT))?.len() as u64;
+    let mix_len = queries_for(0, &pool.names()[0])?.len() as u64;
     ensure!(mix_len > 0, "no queries matched for rotating run");
     let mut schedule = Vec::with_capacity(total_queries);
     for seq in 0..total_queries as u64 {
-        let tenant = pool.pick(seq, ROTATING_TENANT_SALT);
+        let tenant = next_tenant()?;
         let mut qs = queries_for(seq / mix_len, tenant)?;
         #[expect(clippy::cast_possible_truncation, reason = "modulo fits in usize")]
         let chosen = qs.swap_remove((seq % mix_len) as usize);
@@ -1968,6 +2023,7 @@ async fn measure_rotating(
         &manifest.vocabulary,
         &manifest.anchor.expr,
         manifest.config.tenants,
+        &manifest.inventory.rows_per_tenant,
         total_queries,
         only_queries,
     )?);
@@ -2080,9 +2136,14 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
     let data_dir = args.data_dir.canonicalize()?;
     let _lock = lock_data_dir(&data_dir)?;
     let manifest = load_manifest(&data_dir)?;
+    let snapshot_digest = manifest_digest(&data_dir)?;
     let latency = S3LatencyMode::parse(&args.s3_latency)?;
     // What the flags name is checked before anything starts: a mistake found after the timed
     // phases would lose them.
+    ensure!(
+        args.arm != Arm::WarmNvme || args.warm_tier_mb > 0,
+        "--arm warm-nvme needs a warm tier, and --warm-tier-mb is 0"
+    );
     let tenants = resolve_tenants(&manifest.inventory, &args.tenants)?;
     let explain_tenant = args
         .explain_tenant
@@ -2163,13 +2224,15 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
             }
         }
         let resident = wait_resident_stable(&ctx, node.handle()?).await?;
+        ensure!(
+            resident > 0.0,
+            "the warm tier holds nothing after the pre-warm pass ran every query, so the arm would measure cold reads"
+        );
         node.stop();
         node.start().await?;
         tokio::time::sleep(Duration::from_secs(2)).await;
         let s = scrape(&ctx.metrics_client, node.handle()?).await?;
-        let after = gauge(&s, "cayenne_resident_bytes", "warm").context(
-            "after its restart `spiced` publishes no `cayenne_resident_bytes{tier=\"warm\"}`: the warm tier is not in use",
-        )?;
+        let (after, capacity) = warm_tier_bytes(&s).context("after the restart")?;
         eprintln!(
             "[read-bench] warm tier resident: {} MiB before restart, {} MiB after",
             fmt_mib(Some(resident)),
@@ -2178,7 +2241,7 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
         warm_restart = Some(WarmRestart {
             resident_before: Some(resident),
             resident_after: Some(after),
-            capacity_after: gauge(&s, "cayenne_capacity_bytes", "warm"),
+            capacity_after: Some(capacity),
         });
     }
 
@@ -2300,12 +2363,6 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
     node.stop();
 
     let s3_total = backend.counters.class_snapshot().delta_since(&s3_start);
-    if s3_total.data.delete_ops > 0 {
-        eprintln!(
-            "[read-bench] WARN {} data file(s) were deleted during the arm",
-            s3_total.data.delete_ops
-        );
-    }
     let results = ArmResults {
         metadata: RunMetadata {
             arm: args.arm,
@@ -2324,6 +2381,7 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
             warm_tier_mb: (args.arm == Arm::WarmNvme).then_some(args.warm_tier_mb),
             cpu_cores: args.cpu_cores,
             anchor_expr: manifest.anchor.expr.clone(),
+            snapshot_digest: Some(snapshot_digest),
             spicepod: spicepod.replace(&backend.proxy_endpoint, "<proxy>"),
             load_start,
             load_end: load_average(),
@@ -2344,11 +2402,21 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
     eprintln!("[read-bench] wrote {}", args.out.display());
     drop(node);
     drop(backend);
+    ensure_snapshot_unchanged(&results.s3_total.data).with_context(|| {
+        format!(
+            "the snapshot changed while the arm measured it; {} holds what was measured",
+            args.out.display()
+        )
+    })
+}
+
+/// An arm measures a static snapshot: it must neither write nor delete a data file.
+fn ensure_snapshot_unchanged(data: &ClassSnapshot) -> Result<()> {
     ensure!(
-        results.s3_total.data.put_ops == 0,
-        "the arm wrote {} data file(s), so the snapshot changed while it was measured; {} holds what was measured",
-        results.s3_total.data.put_ops,
-        args.out.display()
+        data.writes() == 0,
+        "the arm wrote {} and deleted {} data file(s)",
+        data.put_ops,
+        data.delete_ops
     );
     Ok(())
 }
@@ -2415,18 +2483,31 @@ fn arm_plan(
     Ok(plan)
 }
 
+/// The warm tier's (resident, capacity) bytes. `spiced` publishes a capacity of 0 when the tier
+/// is off or its directory could not be opened, so only a capacity above 0 is a warm tier in use.
+fn warm_tier_bytes(s: &Scrape) -> Result<(f64, f64)> {
+    let resident = gauge(s, "cayenne_resident_bytes", "warm").context(
+        "`spiced` publishes no `cayenne_resident_bytes{tier=\"warm\"}`: the warm tier is not in use",
+    )?;
+    let capacity = gauge(s, "cayenne_capacity_bytes", "warm").context(
+        "`spiced` publishes no `cayenne_capacity_bytes{tier=\"warm\"}`: the warm tier is not in use",
+    )?;
+    ensure!(
+        capacity > 0.0,
+        "`spiced` reports a warm tier of 0 bytes: it is off, or its directory could not be opened"
+    );
+    Ok((resident, capacity))
+}
+
 /// Waits until the warm tier's resident bytes have not changed for 10 s, and returns them.
-/// Fails when `spiced` publishes no warm-tier gauge, and when the bytes still change after
-/// 300 s.
+/// Fails when `spiced` has no warm tier in use, and when the bytes still change after 300 s.
 async fn wait_resident_stable(ctx: &Ctx<'_>, node: &NodeHandle) -> Result<f64> {
     let start = Instant::now();
     let mut last = None;
     let mut stable_since = Instant::now();
     loop {
         let s = scrape(&ctx.metrics_client, node).await?;
-        let cur = gauge(&s, "cayenne_resident_bytes", "warm").context(
-            "`spiced` publishes no `cayenne_resident_bytes{tier=\"warm\"}`: the warm tier is not in use",
-        )?;
+        let (cur, _) = warm_tier_bytes(&s)?;
         if last != Some(cur) {
             last = Some(cur);
             stable_since = Instant::now();
@@ -2672,20 +2753,31 @@ fn parse_sample_top(text: &str) -> Vec<(String, u64)> {
 // report
 
 fn render_report(args: &ReportArgs) -> Result<String> {
-    let m = load_manifest(&args.data_dir.canonicalize()?)?;
+    let data_dir = args.data_dir.canonicalize()?;
+    let m = load_manifest(&data_dir)?;
+    let digest = manifest_digest(&data_dir)?;
     let mut arms: Vec<ArmResults> = Vec::new();
+    let mut matched_by_anchor_only: Vec<String> = Vec::new();
     for p in &args.results {
         let bytes = std::fs::read(p).with_context(|| format!("Failed to read {}", p.display()))?;
         let arm: ArmResults = serde_json::from_slice(&bytes)
             .with_context(|| format!("Failed to parse {}", p.display()))?;
-        ensure!(
-            arm.metadata.anchor_expr == m.anchor.expr,
-            "{} was measured on another snapshot than the one in {}: its queries are anchored at {}, the snapshot's at {}",
-            p.display(),
-            args.data_dir.display(),
-            arm.metadata.anchor_expr,
-            m.anchor.expr
-        );
+        let identified = measured_on_snapshot(
+            arm.metadata.snapshot_digest.as_deref(),
+            &arm.metadata.anchor_expr,
+            &digest,
+            &m.anchor.expr,
+        )
+        .map_err(|why| {
+            anyhow::anyhow!(
+                "{} was measured on another snapshot than the one in {}: {why}",
+                p.display(),
+                args.data_dir.display()
+            )
+        })?;
+        if !identified {
+            matched_by_anchor_only.push(format!("`{}`", p.display()));
+        }
         arms.push(arm);
     }
     let mut out = String::new();
@@ -2788,6 +2880,13 @@ fn render_report(args: &ReportArgs) -> Result<String> {
             )
         }
     );
+    if !matched_by_anchor_only.is_empty() {
+        let _ = writeln!(
+            out,
+            "- Not shown to be of this snapshot (the results name no snapshot; only the time anchor matches): {}",
+            matched_by_anchor_only.join(", ")
+        );
+    }
 
     for a in &arms {
         let md = &a.metadata;
@@ -2818,6 +2917,12 @@ fn render_report(args: &ReportArgs) -> Result<String> {
             a.s3_total.other.get_ops,
             a.s3_total.other.put_ops
         );
+        if a.s3_total.data.writes() > 0 {
+            let _ = writeln!(
+                out,
+                "- **The arm changed the snapshot's data files, so it did not measure a static snapshot**"
+            );
+        }
         if let Some(w) = &a.warm_restart {
             let _ = writeln!(
                 out,
@@ -3434,8 +3539,13 @@ mod tests {
     #[test]
     fn rotating_schedule_changes_each_query_terms_from_turn_to_turn() {
         // 12 queries and 12 high terms: a query's turns must not all land on one term.
-        let schedule =
-            rotating_schedule(&vocabulary(), ANCHOR, 32, 1200, &[]).expect("the schedule");
+        let every_tenant: BTreeMap<String, u64> = TenantPool::new(32, TenantDistribution::Zipf)
+            .names()
+            .iter()
+            .map(|name| (name.clone(), 1))
+            .collect();
+        let schedule = rotating_schedule(&vocabulary(), ANCHOR, 32, &every_tenant, 1200, &[])
+            .expect("the schedule");
         assert_eq!(schedule.len(), 1200);
         let turns: Vec<&str> = schedule
             .iter()
@@ -3451,6 +3561,138 @@ mod tests {
         let terms: std::collections::BTreeSet<&str> = turns.iter().copied().collect();
         assert_eq!(terms.len(), 12, "{terms:?}");
         assert_eq!(&turns[..3], ["high00", "high01", "high02"]);
+    }
+
+    #[test]
+    fn rotating_schedule_queries_only_tenants_with_rows() {
+        // A small snapshot leaves tenants of the pool without rows; one more is listed with 0.
+        let pool = TenantPool::new(100, TenantDistribution::Zipf);
+        let mut rows: BTreeMap<String, u64> = pool
+            .names()
+            .iter()
+            .step_by(3)
+            .map(|name| (name.clone(), 500))
+            .collect();
+        rows.insert("tenant-002".to_string(), 0);
+        let tenant_of = |sql: &str| -> String {
+            sql.split("scope_name = '")
+                .nth(1)
+                .and_then(|rest| rest.split('\'').next())
+                .unwrap_or_default()
+                .to_string()
+        };
+
+        let schedule =
+            rotating_schedule(&vocabulary(), ANCHOR, 100, &rows, 1200, &[]).expect("the schedule");
+        let queried: std::collections::BTreeSet<String> =
+            schedule.iter().map(|(_, sql)| tenant_of(sql)).collect();
+        let without_rows: Vec<&String> = queried
+            .iter()
+            .filter(|tenant| rows.get(*tenant).is_none_or(|n| *n == 0))
+            .collect();
+        assert!(without_rows.is_empty(), "queried {without_rows:?}");
+        assert!(queried.len() > 10, "only {queried:?}");
+        assert!(queried.contains("tenant-001"), "{queried:?}");
+        // The picks are the pool's own draws with the tenants without rows left out.
+        let expected: Vec<String> = (0u64..)
+            .map(|draw| pool.pick(draw, ROTATING_TENANT_SALT).to_string())
+            .filter(|tenant| rows.get(tenant).is_some_and(|n| *n > 0))
+            .take(5)
+            .collect();
+        let got: Vec<String> = schedule
+            .iter()
+            .take(5)
+            .map(|(_, sql)| tenant_of(sql))
+            .collect();
+        assert_eq!(got, expected);
+
+        let Err(err) = rotating_schedule(&vocabulary(), ANCHOR, 100, &BTreeMap::new(), 12, &[])
+        else {
+            panic!("a snapshot without rows has no tenant to query");
+        };
+        assert_eq!(
+            err.to_string(),
+            "no tenant with rows in the snapshot among 100000 picks from its 100 tenants"
+        );
+    }
+
+    #[test]
+    fn results_are_matched_to_their_snapshot_by_digest() {
+        let on = |digest: Option<&str>, anchor: &str| {
+            measured_on_snapshot(digest, anchor, "aa11", ANCHOR).map_err(|err| err.to_string())
+        };
+        assert_eq!(on(Some("aa11"), ANCHOR), Ok(true));
+        // Two snapshots written in the same hour can share the anchor.
+        assert_eq!(
+            on(Some("bb22"), ANCHOR),
+            Err("its snapshot's `snapshot.json` has SHA-256 bb22, this one's aa11".to_string())
+        );
+        assert_eq!(on(None, ANCHOR), Ok(false));
+        assert_eq!(
+            on(Some("aa11"), "arrow_cast(1, 'Timestamp(ns)')"),
+            Err(format!(
+                "its queries are anchored at arrow_cast(1, 'Timestamp(ns)'), the snapshot's at {ANCHOR}"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_warm_tier_of_no_capacity_is_not_in_use() {
+        let scrape_of = |series: &[(&str, f64)]| {
+            Scrape(
+                series
+                    .iter()
+                    .map(|(name, value)| ((*name).to_string(), *value))
+                    .collect(),
+            )
+        };
+        let resident = "cayenne_resident_bytes{tier=\"warm\"}";
+        let capacity = "cayenne_capacity_bytes{tier=\"warm\"}";
+        let bytes = |s: &Scrape| warm_tier_bytes(s).map_err(|err| err.to_string());
+
+        assert_eq!(
+            bytes(&scrape_of(&[(resident, 6.0), (capacity, 7.0)])),
+            Ok((6.0, 7.0))
+        );
+        // What `spiced` publishes with the tier off, or when its directory cannot be opened.
+        assert_eq!(
+            bytes(&scrape_of(&[(resident, 0.0), (capacity, 0.0)])),
+            Err("`spiced` reports a warm tier of 0 bytes: it is off, or its directory could not be opened".to_string())
+        );
+        assert_eq!(
+            bytes(&scrape_of(&[(capacity, 7.0)])),
+            Err("`spiced` publishes no `cayenne_resident_bytes{tier=\"warm\"}`: the warm tier is not in use".to_string())
+        );
+        // Another tier's gauges are not the warm tier's.
+        assert_eq!(
+            bytes(&scrape_of(&[
+                ("cayenne_resident_bytes{tier=\"hot\"}", 6.0),
+                ("cayenne_capacity_bytes{tier=\"hot\"}", 7.0)
+            ])),
+            Err("`spiced` publishes no `cayenne_resident_bytes{tier=\"warm\"}`: the warm tier is not in use".to_string())
+        );
+    }
+
+    #[test]
+    fn an_arm_that_writes_or_deletes_a_data_file_changed_the_snapshot() {
+        let changed = |put_ops: u64, delete_ops: u64| {
+            ensure_snapshot_unchanged(&ClassSnapshot {
+                get_ops: 40,
+                put_ops,
+                delete_ops,
+                ..ClassSnapshot::default()
+            })
+            .map_err(|err| err.to_string())
+        };
+        assert_eq!(changed(0, 0), Ok(()));
+        assert_eq!(
+            changed(2, 0),
+            Err("the arm wrote 2 and deleted 0 data file(s)".to_string())
+        );
+        assert_eq!(
+            changed(0, 3),
+            Err("the arm wrote 0 and deleted 3 data file(s)".to_string())
+        );
     }
 
     #[test]

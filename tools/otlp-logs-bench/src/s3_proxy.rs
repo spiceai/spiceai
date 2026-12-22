@@ -468,9 +468,28 @@ impl Drop for ContainerGuard {
     }
 }
 
+/// Removes the container `name`, and says how to remove it when `docker` could not.
 fn remove_container(name: &str) {
+    if let Err(err) = remove_container_with("docker".as_ref(), name) {
+        eprintln!(
+            "[otlp-logs-bench] WARN container '{name}' is still there: {err:#}. Remove it with `docker rm -fv {name}`"
+        );
+    }
+}
+
+fn remove_container_with(docker: &std::ffi::OsStr, name: &str) -> Result<()> {
     // -v: removing the container by hand would leave its anonymous /data volume behind.
-    let _ = Command::new("docker").args(["rm", "-fv", name]).output();
+    let out = Command::new(docker)
+        .args(["rm", "-fv", name])
+        .output()
+        .context("Failed to execute `docker rm`")?;
+    if !out.status.success() {
+        bail!(
+            "`docker rm` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 impl Drop for S3Backend {
@@ -767,5 +786,41 @@ mod tests {
                 },
             }
         );
+    }
+
+    /// A `docker` that prints `stderr` and exits with `code`.
+    fn fake_docker(dir: &Path, stderr: &str, code: i32) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("docker");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho '{stderr}' >&2\nexit {code}\n"),
+        )
+        .expect("write the fake docker");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make the fake docker executable");
+        path
+    }
+
+    #[test]
+    fn a_container_removal_that_fails_is_reported() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let failing = fake_docker(dir.path(), "Error response from daemon: no", 1);
+        let Err(err) = remove_container_with(failing.as_os_str(), "some-container") else {
+            panic!("a `docker rm` that exits with 1 must be an error");
+        };
+        assert_eq!(
+            err.to_string(),
+            "`docker rm` failed: Error response from daemon: no"
+        );
+
+        let working = fake_docker(dir.path(), "", 0);
+        remove_container_with(working.as_os_str(), "some-container")
+            .expect("a `docker rm` that exits with 0 removed the container");
+
+        let Err(err) = remove_container_with(dir.path().join("missing").as_os_str(), "c") else {
+            panic!("a `docker` that cannot run must be an error");
+        };
+        assert_eq!(err.to_string(), "Failed to execute `docker rm`");
     }
 }

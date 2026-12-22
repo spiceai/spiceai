@@ -14,10 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -40,8 +40,8 @@ pub struct NodeHandle {
     pub node_id: String,
     pub http_port: u16,
     pub flight_port: u16,
-    /// Prometheus `/metrics` port, when the node was started with one.
-    pub metrics_port: Option<u16>,
+    /// Where to scrape the node's Prometheus `/metrics`, when it was started with one.
+    pub metrics_addr: Option<SocketAddr>,
     pub log_path: PathBuf,
     child: Child,
     pub peak_rss_kib: Arc<AtomicU64>,
@@ -64,8 +64,8 @@ impl NodeHandle {
 
     #[must_use]
     pub fn metrics_url(&self) -> Option<String> {
-        self.metrics_port
-            .map(|port| format!("http://127.0.0.1:{port}/metrics"))
+        self.metrics_addr
+            .map(|addr| format!("http://{addr}/metrics"))
     }
 
     #[must_use]
@@ -150,6 +150,7 @@ impl LocalCluster {
         cpu_per_node: Option<usize>,
         spiced_args: &[String],
     ) -> Result<Self> {
+        ensure_one_metrics_address_per_node(node_count, spiced_args)?;
         let work_root = tempfile::Builder::new()
             .prefix("otlp-logs-bench-")
             .tempdir()
@@ -302,11 +303,11 @@ pub async fn spawn_node(spec: &NodeSpec<'_>) -> Result<NodeHandle> {
     let http_port = free_port()?;
     let flight_port = free_port()?;
     let node_port = free_port()?;
-    // A `--metrics` among the caller's flags is the one `spiced` gets, so that is the port to
-    // scrape.
-    let metrics_port = match metrics_flag_addr(spec.extra_args) {
-        Some(addr) => port_of(addr),
-        None if spec.metrics => Some(free_port()?),
+    // A `--metrics` among the caller's flags is the one `spiced` gets, so that is the address
+    // to scrape.
+    let metrics_addr = match metrics_flag_addr(spec.extra_args) {
+        Some(addr) => Some(scrape_addr(addr)?),
+        None if spec.metrics => Some(SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()?))),
         None => None,
     };
 
@@ -325,7 +326,7 @@ pub async fn spawn_node(spec: &NodeSpec<'_>) -> Result<NodeHandle> {
             flight_port,
             node_port,
             spec.cpu_cores,
-            metrics_port,
+            metrics_addr.map(|addr| addr.port()),
             spec.extra_args,
         ))
         .env("SPICE_INSTANCE_ID", &node_id)
@@ -357,7 +358,7 @@ pub async fn spawn_node(spec: &NodeSpec<'_>) -> Result<NodeHandle> {
         node_id: node_id.clone(),
         http_port,
         flight_port,
-        metrics_port,
+        metrics_addr,
         log_path,
         child,
         peak_rss_kib,
@@ -445,10 +446,28 @@ fn metrics_flag_addr(args: &[String]) -> Option<&str> {
     None
 }
 
-/// The port of a `host:port` bind address.
-fn port_of(addr: &str) -> Option<u16> {
-    addr.rsplit_once(':')
-        .and_then(|(_, port)| port.parse().ok())
+/// Where to scrape a node whose caller bound `/metrics` to `addr`: the same address, or the
+/// loopback address of its family when it binds every interface.
+fn scrape_addr(addr: &str) -> Result<SocketAddr> {
+    let bind: SocketAddr = addr
+        .parse()
+        .with_context(|| format!("`--metrics` takes `<ip>:<port>`, not '{addr}'"))?;
+    let ip = match bind.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    Ok(SocketAddr::new(ip, bind.port()))
+}
+
+/// Every node gets the caller's `spiced` flags, so a `--metrics` among them would bind several
+/// nodes to one address.
+fn ensure_one_metrics_address_per_node(node_count: usize, spiced_args: &[String]) -> Result<()> {
+    ensure!(
+        node_count <= 1 || metrics_flag_addr(spiced_args).is_none(),
+        "`--metrics` among the `spiced` flags binds all {node_count} nodes to one address; omit it: each node gets its own `/metrics` port"
+    );
+    Ok(())
 }
 
 /// The `spiced` command line for one local node, ending with the caller's `extra_args`.
@@ -547,11 +566,40 @@ mod tests {
 
         let joined = ["--metrics=0.0.0.0:9091".to_string()];
         assert_eq!(metrics_flag_addr(&joined), Some("0.0.0.0:9091"));
-        assert_eq!(port_of("0.0.0.0:9091"), Some(9091));
-        assert_eq!(port_of("not-an-address"), None);
         assert_eq!(metrics_of(&joined).as_deref(), Some("0.0.0.0:9091"));
 
         assert_eq!(metrics_flag_addr(&["--http".to_string()]), None);
+    }
+
+    #[test]
+    fn a_callers_metrics_address_is_scraped_where_it_listens() {
+        let scraped = |bind: &str| scrape_addr(bind).map(|addr| addr.to_string()).ok();
+        assert_eq!(scraped("127.0.0.1:9090").as_deref(), Some("127.0.0.1:9090"));
+        assert_eq!(scraped("[::1]:9090").as_deref(), Some("[::1]:9090"));
+        assert_eq!(scraped("0.0.0.0:9091").as_deref(), Some("127.0.0.1:9091"));
+        assert_eq!(scraped("[::]:9091").as_deref(), Some("[::1]:9091"));
+        let Err(err) = scrape_addr("not-an-address") else {
+            panic!("an address that is not `<ip>:<port>` must be rejected");
+        };
+        assert_eq!(
+            err.to_string(),
+            "`--metrics` takes `<ip>:<port>`, not 'not-an-address'"
+        );
+    }
+
+    #[test]
+    fn a_callers_metrics_flag_is_rejected_for_several_nodes() {
+        let flag = ["--metrics".to_string(), "127.0.0.1:9090".to_string()];
+        let other = ["--allow-insecure-connections".to_string()];
+        ensure_one_metrics_address_per_node(1, &flag).expect("one node may use the address");
+        ensure_one_metrics_address_per_node(3, &other).expect("no `--metrics` to share");
+        let Err(err) = ensure_one_metrics_address_per_node(2, &flag) else {
+            panic!("two nodes cannot bind one address");
+        };
+        assert_eq!(
+            err.to_string(),
+            "`--metrics` among the `spiced` flags binds all 2 nodes to one address; omit it: each node gets its own `/metrics` port"
+        );
     }
 
     #[test]

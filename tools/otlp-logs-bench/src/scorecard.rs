@@ -568,6 +568,18 @@ pub fn render_compare(base: &BenchResult, cand: &BenchResult, color: bool) -> St
             .flatten()
             .flat_map(std::collections::BTreeMap::keys)
             .collect();
+    // With no series to list, a side that recorded no compaction metrics still has to differ
+    // from one that recorded none above zero.
+    let not_recorded = match (&base.compaction_metrics, &cand.compaction_metrics) {
+        (None, None) => Some("not recorded in either run"),
+        (None, Some(_)) => Some("not recorded in the baseline"),
+        (Some(_), None) => Some("not recorded in the candidate"),
+        (Some(_), Some(_)) => None,
+    };
+    if let Some(note) = not_recorded.filter(|_| keys.is_empty()) {
+        let _ = writeln!(out, "{}", p.mid("COMPACTION"));
+        let _ = writeln!(out, "{}", p.row(&format!("  {}", p.dim(note))));
+    }
     if !keys.is_empty() {
         let _ = writeln!(out, "{}", p.mid("COMPACTION"));
         // A side that recorded no compaction metrics shows `n/a`, not `0`.
@@ -903,8 +915,26 @@ mod tests {
 
         let compare = render_compare(&not_recorded, &recorded, false);
         assert!(compare.contains("n/a -> 7"), "{compare}");
-        let compare = render_compare(&recorded, &result_with(Some(&[])), false);
+        let no_series = result_with(Some(&[]));
+        let compare = render_compare(&recorded, &no_series, false);
         assert!(compare.contains("7 -> 0"), "{compare}");
+
+        // No series on either side: a run that recorded nothing still differs from one that
+        // recorded no compaction.
+        let compare = render_compare(&no_series, &no_series, false);
+        assert!(!compare.contains("COMPACTION"), "{compare}");
+        let compare = render_compare(&no_series, &not_recorded, false);
+        assert!(
+            compare.contains("not recorded in the candidate"),
+            "{compare}"
+        );
+        let compare = render_compare(&not_recorded, &no_series, false);
+        assert!(
+            compare.contains("not recorded in the baseline"),
+            "{compare}"
+        );
+        let compare = render_compare(&not_recorded, &not_recorded, false);
+        assert!(compare.contains("not recorded in either run"), "{compare}");
 
         let single = render_single(&not_recorded, false);
         assert!(single.contains("COMPACTION"), "{single}");
