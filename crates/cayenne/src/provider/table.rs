@@ -2841,12 +2841,17 @@ type DrainPublishHook = Box<dyn FnOnce(&ScanViewCache) + Send>;
 /// ONE build (dedup / no thundering herd). Errors are carried as `Arc` because
 /// `Shared` requires a `Clone` output; an errored build is dropped (not poisoned)
 /// on drain, and the awaiting scan re-enters to start a fresh build.
-type ScanViewBuild = futures::future::Shared<
-    futures::future::BoxFuture<
-        'static,
-        std::result::Result<Arc<ScanView>, Arc<datafusion_common::DataFusionError>>,
-    >,
+type ScanViewBuild = futures::future::Shared<ScanViewBuildWait>;
+
+/// Waits for one scan-view build.
+type ScanViewBuildWait = futures::future::BoxFuture<
+    'static,
+    std::result::Result<Arc<ScanView>, Arc<datafusion_common::DataFusionError>>,
 >;
+
+/// A test hook that wraps the future the waiters of a scan-view build share.
+#[cfg(test)]
+type TestScanViewBuildWaitHook = Box<dyn FnOnce(ScanViewBuildWait) -> ScanViewBuildWait + Send>;
 
 /// What a rewrite of the current snapshot captured for its commit: its output
 /// stream and scope, the current-dir generation and statistics epoch before it,
@@ -4068,6 +4073,9 @@ pub struct CayenneTableProvider {
     /// One-shot pause inside the blocking scan-view build.
     #[cfg(test)]
     test_scan_view_build_hook: Arc<ParkingMutex<Option<TestScanViewBuildHook>>>,
+    /// One-shot wrapper of the future the waiters of a scan-view build share.
+    #[cfg(test)]
+    test_scan_view_build_wait_hook: Arc<ParkingMutex<Option<TestScanViewBuildWaitHook>>>,
     /// One-shot signal before a scan waits for build admission.
     #[cfg(test)]
     test_pre_scan_view_admission_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
@@ -18067,6 +18075,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_post_scan_input_validation_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_scan_view_build_wait_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_pre_unsketched_persist_hook: Arc::new(ParkingMutex::new(None)),
@@ -21252,6 +21262,8 @@ impl CayenneTableProvider {
             test_post_scan_input_validation_hook: Arc::clone(
                 &self.test_post_scan_input_validation_hook,
             ),
+            #[cfg(test)]
+            test_scan_view_build_wait_hook: Arc::clone(&self.test_scan_view_build_wait_hook),
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::clone(&self.test_pre_rewrite_commit_hook),
             #[cfg(test)]
@@ -52512,8 +52524,13 @@ impl CayenneTableProvider {
                 .map(Arc::new)
                 .map_err(Arc::new)
         }
-        .boxed()
-        .shared();
+        .boxed();
+        #[cfg(test)]
+        let build = match self.test_scan_view_build_wait_hook.lock().take() {
+            Some(wrap) => wrap(build),
+            None => build,
+        };
+        let build = build.shared();
         // Independent driver: drives the shared build to completion and publishes
         // `latest_complete` even if the originating scan is cancelled, so the next
         // hit is wait-free (no drain of `in_flight` required). It owns the build
@@ -116238,4 +116255,106 @@ mod tests {
     mod staged_publish_drain;
     mod update_visibility;
     mod warm_tier_uncommitted_files;
+
+    /// A query is cancelled just after the scan-view build it waits for finished. The
+    /// task that drives the build started waiting during the query's last poll, and it
+    /// holds the table's build admission until it is woken, so later queries, refreshes,
+    /// compactions and, behind a compaction, writes depend on that wake-up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_cancelled_query_does_not_strand_the_scan_view_build_it_shares() {
+        use std::sync::mpsc::channel;
+        use std::task::Poll;
+
+        const LIMIT: Duration = Duration::from_secs(30);
+
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) =
+            create_append_only_table("cancelled_scan_view", ctx.runtime_env()).await;
+        let provider = Arc::new(provider);
+        provider.init_scan_view_cache();
+        let schema = provider.table_schema();
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        provider
+            .flush_pending_maintenance()
+            .await
+            .expect("finish writing seed rows");
+
+        let polled = Arc::new(AtomicBool::new(false));
+        let query_polled = Arc::clone(&polled);
+        *provider.test_scan_view_build_wait_hook.lock() = Some(Box::new(move |build| {
+            let runtime = tokio::runtime::Handle::current();
+            // The runtime's only worker stays busy, so the driver, which is spawned next,
+            // does not run before `release`.
+            let (busy, is_busy) = channel();
+            let (release, released) = channel::<()>();
+            runtime.spawn(async move {
+                let _ = busy.send(());
+                let _ = released.recv();
+            });
+            is_busy.recv().expect("the worker is busy");
+            let mut build = Some(build);
+            let mut result = None;
+            Box::pin(futures::future::poll_fn(move |cx| {
+                let Some(build) = build.take() else {
+                    return Poll::Ready(result.take().expect("polled once after the build"));
+                };
+                // The build finishes and wakes its waiters while the query polls it, and the
+                // driver starts waiting before that poll returns.
+                result = Some(futures::executor::block_on(build));
+                cx.waker().wake_by_ref();
+                let _ = release.send(());
+                let (ran, has_run) = channel();
+                runtime.spawn(async move {
+                    let _ = ran.send(());
+                });
+                has_run.recv().expect("the worker ran the driver");
+                query_polled.store(true, Ordering::SeqCst);
+                Poll::Pending
+            }))
+        }));
+        let state = ctx.state();
+        let mut query = provider.scan(&state, None, &[], None);
+        while !polled.load(Ordering::SeqCst) {
+            assert!(futures::poll!(&mut query).is_pending());
+            tokio::task::yield_now().await;
+        }
+        drop(query);
+
+        let mut stuck = Vec::new();
+        if tokio::time::timeout(LIMIT, provider.scan(&state, None, &[], None))
+            .await
+            .is_err()
+        {
+            stuck.push("query");
+        }
+        if tokio::time::timeout(LIMIT, provider.prepare_scan_view_for_reads())
+            .await
+            .is_err()
+        {
+            stuck.push("refresh");
+        }
+        let write = insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[3], &[30]));
+        if tokio::time::timeout(LIMIT, write).await.is_err() {
+            stuck.push("write");
+        }
+        let compacted = Arc::clone(&provider);
+        let mut compaction = tokio::spawn(async move { compacted.force_full_compaction().await });
+        match tokio::time::timeout(LIMIT, &mut compaction).await {
+            Ok(done) => assert!(
+                done.expect("compaction joins")
+                    .expect("compaction succeeds"),
+                "the compaction commits"
+            ),
+            Err(_) => stuck.push("compaction"),
+        }
+        let write = insert_batch(&provider, id_value_batch(schema, &[4], &[40]));
+        if tokio::time::timeout(LIMIT, write).await.is_err() {
+            stuck.push("write after a compaction");
+        }
+        assert!(stuck.is_empty(), "{stuck:?} wait forever");
+    }
 }
