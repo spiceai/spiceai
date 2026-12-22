@@ -46,3 +46,13 @@ pub use handler::{CatalogDmlHandler, DeleteParams, InsertParams, MergeParams, Up
 pub use helpers::dml_count_output_schema;
 pub use node::{DmlExtensionNode, DmlNodeOp};
 pub use planner::DmlExtensionPlanner;
+
+/// Marks an insert, in its session's configuration, that the table writes as
+/// one write, committed whole or not at all: a refresh's.
+///
+/// Without it a table may publish a long insert stream in parts as its rows
+/// arrive, so they become queryable before it ends, and an error after a part
+/// leaves that part stored. A refresh resumes after the newest row stored, so a
+/// stored part would hide the rows it had not read.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InsertAsOneWrite;

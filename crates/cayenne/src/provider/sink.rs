@@ -90,6 +90,15 @@ fn versioned_append_refused(table: &str) -> datafusion_common::DataFusionError {
     ))
 }
 
+/// Whether the insert running in `context` must be written as one write, all of
+/// its rows committed or none ([`datafusion_dml::InsertAsOneWrite`]).
+fn inserts_as_one_write(context: &TaskContext) -> bool {
+    context
+        .session_config()
+        .get_extension::<datafusion_dml::InsertAsOneWrite>()
+        .is_some()
+}
+
 impl CayenneDataSink {
     /// Creates a new `CayenneDataSink`.
     ///
@@ -348,13 +357,15 @@ impl DataSink for CayenneDataSink {
             Err(versioned_append_refused(self.table.table_name()))
         } else if let Some(interval) = self.context.stream_publish_interval()
             && self.table.key_resolver()?.is_none()
+            && !inserts_as_one_write(context)
             && !self.is_unkeyed_load_into_empty_table().await
         {
             // A keyed conflict-policy write is one statement: validation must
             // finish before any part is visible. An unkeyed load into an empty
             // table is written as one append too (see
-            // `is_unkeyed_load_into_empty_table`). Other streams may publish in
-            // segments to bound latency.
+            // `is_unkeyed_load_into_empty_table`), as are a refresh's rows
+            // (`InsertAsOneWrite`). Other streams may publish in segments to
+            // bound latency.
             // Append path with bounded publish latency: cut the input stream
             // into age/size-bounded segments and run a complete
             // prepare→stage→publish write per segment, so rows on a long-lived
