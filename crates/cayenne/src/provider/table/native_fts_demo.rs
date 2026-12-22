@@ -727,12 +727,32 @@ impl TableProvider for NativeTextQuery {
             Some(projection) => Arc::new(self.schema.project(projection)?),
             None => self.schema(),
         };
+        let batches = self.batches(state, projection, filters).await?;
         Ok(MemorySourceConfig::try_new_exec(
-            &[self.batches(state, projection, filters).await?],
+            &partition(batches, self.query, state.config().target_partitions()),
             projected,
             None,
         )?)
     }
+}
+
+/// Split a query's output batches over partitions. `text_match` rows are unordered, so they
+/// go round-robin over up to `target_partitions` partitions and the plan above the scan (for
+/// example a GROUP BY) runs in parallel. `text_search` keeps its score order in one partition.
+fn partition(
+    batches: Vec<RecordBatch>,
+    query: LocalTextQuery,
+    target_partitions: usize,
+) -> Vec<Vec<RecordBatch>> {
+    let partitions = match query {
+        LocalTextQuery::Match => target_partitions.clamp(1, batches.len().max(1)),
+        LocalTextQuery::Search { .. } => 1,
+    };
+    let mut split = vec![Vec::new(); partitions];
+    for (index, batch) in batches.into_iter().enumerate() {
+        split[index % partitions].push(batch);
+    }
+    split
 }
 
 /// The UTF-8 bytes of the indexed column over the live rows of `files`, from
@@ -874,4 +894,48 @@ async fn read_file(
         batches.push(RecordBatch::from(array.as_struct().clone()));
     }
     Ok(batches)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, Int64Array, RecordBatch};
+
+    use super::{LocalTextQuery, partition};
+
+    fn batches(count: i64) -> Vec<RecordBatch> {
+        (0..count)
+            .map(|value| {
+                RecordBatch::try_from_iter([(
+                    "a",
+                    Arc::new(Int64Array::from(vec![value])) as ArrayRef,
+                )])
+                .expect("batch")
+            })
+            .collect()
+    }
+
+    fn sizes(split: &[Vec<RecordBatch>]) -> Vec<usize> {
+        split.iter().map(Vec::len).collect()
+    }
+
+    #[test]
+    fn text_match_output_spreads_over_partitions_and_text_search_keeps_one() {
+        assert_eq!(
+            sizes(&partition(batches(5), LocalTextQuery::Match, 2)),
+            [3, 2]
+        );
+        // No more partitions than batches, and at least one.
+        assert_eq!(
+            sizes(&partition(batches(2), LocalTextQuery::Match, 8)),
+            [1, 1]
+        );
+        assert_eq!(sizes(&partition(Vec::new(), LocalTextQuery::Match, 8)), [0]);
+        let search = LocalTextQuery::Search {
+            limit: None,
+            include_score: false,
+        };
+        assert_eq!(sizes(&partition(batches(5), search, 8)), [5]);
+    }
 }
