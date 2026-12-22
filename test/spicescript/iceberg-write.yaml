@@ -33,6 +33,14 @@ spicepod:
       access: read_write_create
       include: ['${sources.ice.namespace}.*']
       params: ${sources.ice.params}
+    # A second catalog over the same tables with `access: read_write`, which
+    # the reload steps at the end change to `access: read`.
+    - &ice_rw
+      from: 'iceberg:${sources.ice.catalog}/v1/namespaces'
+      name: ice_rw
+      access: read_write
+      include: ['${sources.ice.namespace}.*']
+      params: ${sources.ice.params}
 
 defaults:
   expect: { oracle: ice }
@@ -115,8 +123,8 @@ steps:
         later/b.csv: |
           id,name
           2,beta
-  - spice-exec: "INSERT INTO ice.${sources.ice.namespace}.t (batch, i) VALUES ('reload', 2)"
-  - query: "SELECT batch, i FROM ice.${sources.ice.namespace}.t WHERE batch = 'reload'"
+  - spice-exec: "INSERT INTO ice_rw.${sources.ice.namespace}.t (batch, i) VALUES ('reload', 2)"
+  - query: "SELECT batch, i FROM ice_rw.${sources.ice.namespace}.t WHERE batch = 'reload'"
     oracle-sql: "SELECT batch, i FROM t WHERE batch = 'reload'"
     eventually: 30s
 
@@ -124,12 +132,13 @@ steps:
   - edit-spicepod:
       spicepod:
         catalogs:
-          - { <<: *ice, access: read }
+          - *ice
+          - { <<: *ice_rw, access: read }
   # The watcher applies the edit: the catalog registers a second time.
   - assert-log:
-      count: { "Registered catalog 'ice' with 1 schema": 2 }
+      count: { "Registered catalog 'ice_rw' with 1 schema": 2 }
     eventually: 30s
-  - spice-exec: "INSERT INTO ice.${sources.ice.namespace}.t (batch, i) VALUES ('reload', 3)"
+  - spice-exec: "INSERT INTO ice_rw.${sources.ice.namespace}.t (batch, i) VALUES ('reload', 3)"
     expect-error: 'not allowed on read-only'
   - source-query: { ice: "SELECT count(*) AS n, max(i) AS m FROM t WHERE batch = 'reload'" }
     expect: { rows: [['1', '2']] }
@@ -139,8 +148,9 @@ steps:
   - edit-spicepod:
       spicepod:
         catalogs:
-          - { <<: *ice, access: read }
-          - { <<: *ice, name: ice_down }
+          - *ice
+          - { <<: *ice_rw, access: read }
+          - { <<: *ice_rw, name: ice_down, access: read }
         datasets:
           - *t
           - { from: 'file://${sources.lake.path}/added/', name: added, params: { file_format: csv } }
@@ -151,8 +161,9 @@ steps:
   - edit-spicepod:
       spicepod:
         catalogs:
-          - { <<: *ice, access: read }
-          - { <<: *ice, name: ice_down }
+          - *ice
+          - { <<: *ice_rw, access: read }
+          - { <<: *ice_rw, name: ice_down, access: read }
         datasets:
           - *t
           - { from: 'file://${sources.lake.path}/added/', name: added, params: { file_format: csv } }

@@ -2,12 +2,10 @@
 # that federates the dataset to PostgreSQL writes that plan back as
 # PostgreSQL SQL. For some plan shapes that SQL is wrong, although the same
 # query sent to the upstream directly answers right:
-# - a column alias under ORDER BY … LIMIT: "missing FROM-clause entry for
-#   table";
-# - an ORDER BY over a grouped count: "column "count(Int64(1))" does not
-#   exist" (https://github.com/spiceai/spiceai/issues/17555).
-# The OFFSET under ORDER BY … LIMIT queries pass now; they stay as regression
-# checks.
+# an ORDER BY over a grouped count fails with "column "count(Int64(1))" does
+# not exist" (https://github.com/spiceai/spiceai/issues/17555).
+# The OFFSET, column-alias and grouped count(column) queries pass now; they
+# stay as regression checks.
 # Random queries through a sidecar find these in about a quarter of their
 # queries, and in every ternary logic partition (the `cluster-sidecar` variant
 # of random-queries.yaml runs them over a Cayenne upstream, where they pass).

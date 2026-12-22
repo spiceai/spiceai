@@ -27,7 +27,8 @@ sources:
   src: { kind: postgres }
 
 matrix:
-  from: [2.3.x, 2.4.x]
+  # v2.4.5 and later answer these Substrait plans, so only 2.3.x still refuses them.
+  from: [2.3.x]
 from: '${matrix.from}'
 
 spicepod:

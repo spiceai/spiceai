@@ -198,8 +198,11 @@ steps:
   # A failed query is not cached: a read that fails while the upstream cannot
   # reach its source answers once the source is back, as a miss.
   - stop-source: src
-  - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM orders WHERE amount < 100' }
-    expect: { status: 400, lacks-headers: [results-cache-status], body-lacks: '"n"' }
+  # The upstream's error or the sidecar's 10s `runtime.query.timeout`, which
+  # comes first depends on how long the upstream waits for PostgreSQL. Either
+  # way the query fails, and the MISS below shows the failure was not cached.
+  - query: SELECT count(*) AS n FROM orders WHERE amount < 100
+    expect-error: true
   - start-source: src
   - http: { path: /v1/sql, headers: { content-type: text/plain }, body: 'SELECT count(*) AS n FROM orders WHERE amount < 100' }
     expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":' }
