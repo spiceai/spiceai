@@ -568,6 +568,7 @@ impl RefreshTaskBuilder {
             federated_source: self.federated_source,
             accelerator: self.accelerator,
             sink,
+            synchronized_write: AtomicBool::new(false),
             disable_federation: self.disable_federation,
             semaphore,
             enabled_metrics: self
@@ -657,6 +658,9 @@ pub struct RefreshTask {
     federated_source: Option<String>,
     accelerator: Arc<dyn TableProvider>,
     sink: Arc<RwLock<AccelerationSink>>,
+    /// Once dispatched, the parent can commit on another runtime before the
+    /// runner sees the result. Finish the copies before accepting a replacement.
+    pub(super) synchronized_write: AtomicBool,
     disable_federation: bool,
     // Used to control how many parallel refreshes the runtime performs.
     semaphore: Arc<Semaphore>,
@@ -1454,6 +1458,10 @@ impl RefreshTask {
             superseded: table_counts.then(|| Arc::clone(&superseded)),
             row_versions,
         };
+        self.synchronized_write.store(
+            !sink_lock.synchronized_tables().is_empty(),
+            std::sync::atomic::Ordering::Release,
+        );
         let insert = async move {
             sink_lock
                 .insert_into(record_batch_stream, overwrite, &write)
@@ -1477,6 +1485,16 @@ impl RefreshTask {
             None => insert.await,
         };
         if let Err(e) = result {
+            if matches!(
+                inner_err_from_retry_ref(&e),
+                super::Error::RefreshFailedAfterCommit { .. }
+            ) {
+                self.publish_written_append(commit_guard, published_append, schema)
+                    .await;
+            } else {
+                self.synchronized_write
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
             let error_message = format_datafusion_error(&e);
             self.set_refresh_status(
                 sql,
@@ -1486,8 +1504,7 @@ impl RefreshTask {
             return Err(e);
         }
 
-        // Rows the table did not keep, counted only once the write succeeded:
-        // a failed refresh changes nothing.
+        // Count superseded rows only after the entire refresh succeeds, including its copies.
         super::superseded::record(&self.dataset_metric_labels, &superseded);
 
         let refresh_stat = on_written_data_stat_available.try_recv().ok();
@@ -2046,8 +2063,7 @@ impl RefreshTask {
         };
         let accelerator_schema = self.accelerator.schema();
         let dedup = refresh.versions_by_time.unwrap_or_default();
-        // A synchronized child writes the same rows but cannot read their versions, so
-        // a dataset with one resolves them here, before the rows reach either table.
+        // Synchronized copies read the rows the accelerator kept.
         // The accelerator orders a key's copies by version only against the copies one
         // write holds: a write that replaces the table, or an append it takes as a first
         // load into an empty table. Only the accelerator can say whether it would take
@@ -2056,7 +2072,6 @@ impl RefreshTask {
         // acceleration it is such a load.
         if dedup.versions_resolved_after_write
             && stored_from == StoredRowsFrom::None
-            && self.sink.read().await.synchronized_tables().is_empty()
             && match update.update_type {
                 UpdateType::Overwrite => true,
                 UpdateType::Append => self.accelerator_takes_versioned_append().await,

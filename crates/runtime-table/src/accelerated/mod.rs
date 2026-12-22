@@ -153,6 +153,10 @@ pub enum Error {
     ))]
     FailedToRefreshDataset { source: DataFusionError },
 
+    /// The parent committed, but an index or synchronized copy failed.
+    #[snafu(display("{source}"))]
+    RefreshFailedAfterCommit { source: Box<Error> },
+
     /// A refresh the dataset's own configuration refused to apply. The message is the
     /// complete cause, with its fix and docs link, so it is shown without the generic
     /// data-connector advice `FailedToRefreshDataset` adds.
