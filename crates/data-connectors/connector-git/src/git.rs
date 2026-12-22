@@ -16,7 +16,9 @@ limitations under the License.
 
 use async_trait::async_trait;
 use globset::GlobSet;
-use snafu::{ResultExt, Snafu};
+use sha2::{Digest, Sha256};
+use snafu::{ResultExt, Snafu, ensure};
+use std::fmt::Write as _;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -63,6 +65,15 @@ pub enum Error {
 
     #[snafu(display("Invalid Git connector configuration: {message}"))]
     InvalidConfiguration { message: String },
+
+    #[snafu(display(
+        "The `cache_path` directory '{cache_path}' holds a clone of {cached_url}, not of {repo_url}. Set `cache_path` to a directory of its own for this repository, or delete '{cache_path}' to clone again. See https://spiceai.org/docs/components/data-connectors/git"
+    ))]
+    CacheHoldsAnotherRepository {
+        cache_path: String,
+        cached_url: String,
+        repo_url: String,
+    },
 
     #[snafu(display("Failed to spawn blocking task: {source}"))]
     SpawnBlockingError { source: tokio::task::JoinError },
@@ -514,12 +525,9 @@ impl GitClient {
         Self::validate_repo_url(repo_url)?;
 
         let cache_path = cache_path.unwrap_or_else(|| {
-            std::env::temp_dir().join("spice_git_cache").join(
-                repo_url
-                    .replace("https://", "")
-                    .replace("git@", "")
-                    .replace([':', '/'], "_"),
-            )
+            std::env::temp_dir()
+                .join("spice_git_cache")
+                .join(default_cache_dir_name(repo_url))
         });
 
         Ok(Self {
@@ -764,7 +772,10 @@ impl GitClient {
                         return Err(err);
                     }
 
-                    if is_permanent || attempt >= self.resilience.max_retries {
+                    // The directory's contents do not change between attempts.
+                    let retryable =
+                        !is_permanent && !matches!(&err, Error::CacheHoldsAnotherRepository { .. });
+                    if !retryable || attempt >= self.resilience.max_retries {
                         return Err(err);
                     }
 
@@ -811,6 +822,7 @@ impl GitClient {
                 tracing::debug!("Opening existing repository at {}", cache_path.display());
                 let repo = Repository::open(&cache_path)
                     .map_err(|source| classify_remote_error(source, &repo_url))?;
+                ensure_clone_of(&repo, &cache_path, &repo_url)?;
 
                 // Fetch latest changes
                 {
@@ -1284,6 +1296,69 @@ impl GitClient {
 
         Ok(vec![batch])
     }
+}
+
+/// The directory name of a repository's default cache: the readable form of its URL, then a digest
+/// of the URL without its credentials. The readable form alone is not unique, because `/`, `:` and
+/// `_` all read as `_`, so `host/a/b_c` and `host/a_b/c` would share one clone.
+fn default_cache_dir_name(repo_url: &str) -> String {
+    let url = sanitize_repo_url(repo_url);
+    let readable = url
+        .replace("https://", "")
+        .replace("git@", "")
+        .replace([':', '/'], "_");
+    let digest = Sha256::digest(url.as_bytes());
+    let suffix = digest[..8].iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    });
+    format!("{readable}-{suffix}")
+}
+
+/// What a Git URL locates, however it is spelled: the host, an explicit port, and the path without
+/// surrounding slashes. The scheme and user are left out, so the HTTPS and SSH URLs of one
+/// repository are the same location. A `.git` suffix is left out only with a host: servers answer
+/// for either form, but two local directories can differ in it alone.
+fn repository_location(url: &str) -> (String, Option<u16>, String) {
+    let trim = |host: &str, path: &str| {
+        let path = path.trim_matches('/');
+        let path = match path.strip_suffix(".git") {
+            Some(stem) if !host.is_empty() => stem,
+            _ => path,
+        };
+        path.to_string()
+    };
+    if let Ok(parsed) = Url::parse(url) {
+        let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+        let path = trim(&host, parsed.path());
+        return (host, parsed.port(), path);
+    }
+    // `git@host:org/repo`, which is not a URL.
+    let (authority, path) = url.split_once(':').unwrap_or(("", url));
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let path = trim(&host, path);
+    (host, None, path)
+}
+
+/// Refuse a cache directory that holds a clone of another repository. Its rows would otherwise be
+/// returned as this dataset's, since every later step reads whatever `origin` the clone has.
+fn ensure_clone_of(repo: &Repository, cache_path: &Path, repo_url: &str) -> Result<()> {
+    // Read from the configuration, because `Remote::url` applies `url.<base>.insteadOf` rewrites.
+    let config = repo.config().context(GitSnafu)?;
+    let cached_url = config.get_string("remote.origin.url").context(GitSnafu)?;
+    ensure!(
+        repository_location(&cached_url) == repository_location(repo_url),
+        CacheHoldsAnotherRepositorySnafu {
+            cache_path: cache_path.display().to_string(),
+            cached_url: sanitize_repo_url(&cached_url),
+            repo_url: sanitize_repo_url(repo_url),
+        }
+    );
+    Ok(())
 }
 
 /// Whether something is at `cache_path` that a clone must not be written over.
@@ -2202,10 +2277,15 @@ mod tests {
 
         /// Creates the repository with one commit holding `README.md` and `src/lib.rs`.
         fn create(&self) {
+            self.create_with("src/lib.rs");
+        }
+
+        /// Creates the repository with one commit holding `README.md` and `file`.
+        fn create_with(&self, file: &str) {
             let repo = Repository::init(self.path()).expect("create the remote repository");
             std::fs::create_dir_all(self.path().join("src")).expect("create src/");
             std::fs::write(self.path().join("README.md"), "# Readme\n").expect("write README.md");
-            std::fs::write(self.path().join("src/lib.rs"), "").expect("write src/lib.rs");
+            std::fs::write(self.path().join(file), "").expect("write the second file");
             let mut index = repo.index().expect("open the index");
             index
                 .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
@@ -2312,6 +2392,110 @@ mod tests {
                 .count(),
             1,
             "nothing was cloned beside the existing file"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cache_path_holding_another_repository_is_refused_and_left_unchanged() {
+        let (cached, other) = (LocalRemote::missing(), LocalRemote::missing());
+        cached.create();
+        other.create_with("src/other.rs");
+        let cache = tempfile::tempdir().expect("create the cache's parent directory");
+        let cache_path = cache.path().join("clone");
+        let expected = vec!["README.md".to_string(), "src/lib.rs".to_string()];
+        assert_eq!(
+            load_paths(&cached, &cache_path)
+                .await
+                .expect("the first repository loads"),
+            expected
+        );
+
+        let error = load_paths(&other, &cache_path)
+            .await
+            .expect_err("the clone's rows are not this repository's");
+        let path = cache_path.display();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "The `cache_path` directory '{path}' holds a clone of {}, not of {}. Set `cache_path` to a directory of its own for this repository, or delete '{path}' to clone again. See https://spiceai.org/docs/components/data-connectors/git",
+                cached.url(),
+                other.url()
+            )
+        );
+
+        assert_eq!(
+            load_paths(&cached, &cache_path)
+                .await
+                .expect("the first repository still loads from its clone"),
+            expected
+        );
+    }
+
+    #[test]
+    fn repositories_do_not_share_a_default_cache_directory() {
+        let urls = [
+            "https://example.com/a/b_c",
+            "https://example.com/a_b/c",
+            "https://example.com/a:b/c",
+            "git@example.com:a/b_c",
+            "http://example.com/a/b_c",
+        ];
+        let names: std::collections::HashSet<_> =
+            urls.iter().map(|url| default_cache_dir_name(url)).collect();
+        assert_eq!(names.len(), urls.len(), "{names:?}");
+        for name in &names {
+            assert!(!name.contains(['/', ':']), "one path component: {name}");
+        }
+        // The digest is `printf %s https://example.com/a/b_c | shasum -a 256`, and credentials
+        // reach neither it nor the readable part.
+        for url in [urls[0], "https://user:s3cret@example.com/a/b_c"] {
+            assert_eq!(
+                default_cache_dir_name(url),
+                "example.com_a_b_c-b1d957e520b4dae6"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repository_location_ignores_only_how_the_url_is_spelled() {
+        let same = [
+            "https://example.com/org/repo",
+            "https://example.com/org/repo.git",
+            "https://example.com/org/repo/",
+            "https://user:token@Example.com/org/repo",
+            "git@example.com:org/repo.git",
+            "ssh://git@example.com/org/repo",
+        ];
+        for url in same {
+            assert_eq!(
+                repository_location(url),
+                ("example.com".to_string(), None, "org/repo".to_string()),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://example.com/org/repo2",
+            "https://example.com/Org/repo",
+            "https://example.org/org/repo",
+            "https://example.com:8443/org/repo",
+            "git@example.org:org/repo",
+            "file:///org/repo",
+        ] {
+            assert_ne!(
+                repository_location(url),
+                repository_location(same[0]),
+                "{url}"
+            );
+        }
+        assert_ne!(
+            repository_location("file:///srv/repo"),
+            repository_location("file:///srv/repo.git"),
+            "two local directories"
+        );
+        assert_eq!(
+            repository_location("file:///srv/repo/"),
+            repository_location("/srv/repo"),
+            "a clone made from a path"
         );
     }
 }
