@@ -1429,22 +1429,29 @@ async fn parallel_scans_read_each_row_once_while_flushes_publish(
             Ok::<u64, String>(scans)
         }));
     }
-    for append in 0..APPENDS {
-        let start = append * ROWS_PER_APPEND;
-        sent.store(start + ROWS_PER_APPEND, Ordering::Release);
-        let batch = logs_batch(&schema, start..start + ROWS_PER_APPEND);
-        tokio::time::timeout(FLUSH_STEP_WITHIN, common::insert_batch(&table, batch))
+    let appends = async {
+        for append in 0..APPENDS {
+            let start = append * ROWS_PER_APPEND;
+            sent.store(start + ROWS_PER_APPEND, Ordering::Release);
+            let batch = logs_batch(&schema, start..start + ROWS_PER_APPEND);
+            tokio::time::timeout(FLUSH_STEP_WITHIN, common::insert_batch(&table, batch))
+                .await
+                .map_err(|_| format!("append {append} did not finish"))??;
+            acknowledged.store(start + ROWS_PER_APPEND, Ordering::Release);
+        }
+        tokio::time::timeout(FLUSH_STEP_WITHIN, table.drain_in_flight_maintenance())
             .await
-            .map_err(|_| format!("append {append} did not finish"))??;
-        acknowledged.store(start + ROWS_PER_APPEND, Ordering::Release);
+            .map_err(|_| "the maintenance did not finish")??;
+        TestResult::Ok(())
     }
-    tokio::time::timeout(FLUSH_STEP_WITHIN, table.drain_in_flight_maintenance())
-        .await
-        .map_err(|_| "the maintenance did not finish")??;
+    .await;
+    // Before any error returns: a scan loop must not outlive the test's directory.
     done.store(true, Ordering::Release);
+    let scanned = futures::future::join_all(scanners).await;
+    appends?;
     let mut scans = 0;
-    for scanner in scanners {
-        scans += scanner.await??;
+    for scanner in scanned {
+        scans += scanner??;
     }
     let total = APPENDS * ROWS_PER_APPEND;
     let inline_rows = fixture.catalog.get_inlined_data_count(&table_id).await?;
