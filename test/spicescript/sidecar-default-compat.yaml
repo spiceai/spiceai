@@ -8,7 +8,7 @@
 # only the spicepod directory, which is what spiced uses when given nothing,
 # so that run starts without `--role`.
 name: sidecar-default-compat
-duration: 21s
+duration: 11s
 description: >
   With no `--role`, with `--role server` and with `--role sidecar`, remote
   Spice datasets read through `spice.ai:` and through `spiceai:` answer as

@@ -14,7 +14,7 @@
 # not retry it on the upstream. Each remote read is a Substrait plan the
 # upstream counts in `flight_requests`.
 name: sidecar-acceleration
-duration: 11s
+duration: 43s
 description: >
   A sidecar accelerating `spice.ai:` datasets into Cayenne (memory and file),
   one in full and one scoped by refresh_sql, loads the rows PostgreSQL has,

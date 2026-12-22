@@ -1,5 +1,5 @@
 name: catalog-reload
-duration: 16s
+duration: 14s
 description: >
   A spicepod reload applies catalog changes while spiced runs. Changing an
   Iceberg catalog from `access: read_write` to `access: read` refuses the

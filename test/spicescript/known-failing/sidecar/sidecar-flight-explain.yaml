@@ -7,7 +7,7 @@
 # plan that is one fragment, and every query answers.
 # Move this script to test/spicescript/ once it passes.
 name: sidecar-flight-explain
-duration: 4s
+duration: 3s
 description: >
   On a sidecar, EXPLAIN over Flight shows the Substrait fragments of IN and
   NOT IN subqueries, of a join with a dataset accelerated in the sidecar, and

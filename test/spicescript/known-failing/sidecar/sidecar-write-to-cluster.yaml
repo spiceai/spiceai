@@ -6,7 +6,7 @@
 # sidecar's write (sidecar-config.yaml).
 # Move this script to test/spicescript/ once it passes.
 name: sidecar-write-to-cluster
-duration: 10s
+duration: 8s
 description: >
   An INSERT into an `access: read_write` Spice dataset of a sidecar whose
   upstream is a cluster scheduler (with one executor) reaches the upstream,

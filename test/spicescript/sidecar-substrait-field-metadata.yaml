@@ -10,7 +10,7 @@
 # functions. The upstream must make them LIKE and ILIKE expressions again,
 # not calls to a scalar function of that name, which a source may not have.
 name: sidecar-substrait-field-metadata
-duration: 5s
+duration: 8s
 description: >
   Through a sidecar, point lookups and filters that also return the column
   they filter on answer as PostgreSQL does, as they do on the upstream. LIKE

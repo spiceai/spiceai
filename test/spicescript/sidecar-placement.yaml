@@ -9,7 +9,7 @@
 # EXPLAIN of such a plan fails over Flight on a sidecar (see
 # known-failing/sidecar/sidecar-flight-explain.yaml).
 name: sidecar-placement
-duration: 5s
+duration: 6s
 description: >
   Through a sidecar, a join, aggregate and limit over two upstream datasets
   goes upstream as one fragment; a join with a dataset accelerated in the

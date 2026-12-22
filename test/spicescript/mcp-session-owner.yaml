@@ -1,5 +1,5 @@
 name: mcp-session-owner
-duration: 10s
+duration: 3s
 description: >
   A legacy MCP session (`Mcp-Session-Id`, protocol 2025-06-18) answers only the
   API key that created it. To any other key, every session request (`POST`,

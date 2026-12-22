@@ -9,7 +9,7 @@
 # index, never past its working set. A `from: spiceai:` embedding model calls
 # the upstream's `/v1/embeddings`.
 name: sidecar-search
-duration: 22s
+duration: 10s
 description: >
   Through a sidecar with no model, vector_search and text_search on an
   upstream dataset return the rows and scores the upstream returns, with

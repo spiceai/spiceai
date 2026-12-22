@@ -1,5 +1,5 @@
 name: huggingface-gguf-default
-duration: 9s
+duration: 77s
 tags: [long]
 description: >
   A Hugging Face GGUF repository named with no `files` loads the quantization

@@ -20,7 +20,7 @@
 # scheduler. Cache MISS and HIT, `no-cache`, `item_ttl` and `Spice-Cache-Key`
 # on a sidecar: results-cache.yaml, `role: sidecar`.)
 name: sidecar-isolation
-duration: 46s
+duration: 99s
 tags: [long]
 description: >
   A sidecar with two application keys and its results cache on never serves

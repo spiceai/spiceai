@@ -11,7 +11,7 @@
 # of random-queries.yaml runs them over a Cayenne upstream, where they pass).
 # Move this script to test/spicescript/ once it passes.
 name: sidecar-substrait-federated-postgres
-duration: 5s
+duration: 3s
 description: >
   Through a sidecar over an upstream that federates to PostgreSQL, OFFSET,
   column aliases under ORDER BY … LIMIT, and ORDER BY over a grouped count

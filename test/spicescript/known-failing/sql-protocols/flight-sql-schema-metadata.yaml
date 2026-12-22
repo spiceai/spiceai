@@ -1,5 +1,5 @@
 name: flight-sql-schema-metadata
-duration: 35s
+duration: 65s
 description: >
   A Flight SQL query, plain or prepared with a bound parameter, advertises in
   GetFlightInfo the schema it then streams in DoGet, metadata included, for a

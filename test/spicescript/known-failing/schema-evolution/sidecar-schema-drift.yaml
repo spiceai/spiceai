@@ -7,7 +7,7 @@
 # serves the new column.
 # Move this script to test/spicescript/ once it passes.
 name: sidecar-schema-drift
-duration: 4s
+duration: 5s
 description: >
   After a column is added upstream, `SELECT *` through a sidecar that is
   still running answers with every column the upstream now has, as the

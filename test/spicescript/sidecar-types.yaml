@@ -8,7 +8,7 @@
 # the integer, decimal, double, text, bytes and time types are checked
 # through a sidecar by the `cluster-sidecar` variant of edge-values.yaml.
 name: sidecar-types
-duration: 13s
+duration: 6s
 description: >
   Through a sidecar, NULLs, empty answers, a decimal with a negative scale,
   intervals, quoted mixed-case names, booleans, and MAP, struct, list and

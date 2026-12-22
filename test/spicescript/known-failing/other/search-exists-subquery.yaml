@@ -3,7 +3,7 @@
 # with message "primitive array"". The searches without the filter answer.
 # Move this script to test/spicescript/ once it passes.
 name: search-exists-subquery
-duration: 4s
+duration: 3s
 description: >
   A text_search or vector_search filtered by an EXISTS subquery over a table
   with rows returns every row the search returns, as PostgreSQL says it

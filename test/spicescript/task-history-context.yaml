@@ -1,5 +1,5 @@
 name: task-history-context
-duration: 21s
+duration: 50s
 tags: [long]
 description: >
   runtime.task_history.captured_context shapes every task that records a

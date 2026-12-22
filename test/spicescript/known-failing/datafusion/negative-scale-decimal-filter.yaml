@@ -6,7 +6,7 @@
 # filter and it answers.
 # Move this script to test/spicescript/ once it passes.
 name: negative-scale-decimal-filter
-duration: 5s
+duration: 4s
 description: >
   A filter on a decimal column with a negative scale returns the rows
   PostgreSQL returns, when the column is accelerated into Cayenne.

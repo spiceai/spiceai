@@ -12,7 +12,7 @@
 # the upgrade, a restarted sidecar asks again and sends lookups as
 # parameterized plans.
 name: sidecar-upstream-version
-duration: 13s
+duration: 8s
 description: >
   With the upstream on an older release, a sidecar on the build under test
   answers aggregates, group-bys and top-k queries without an operator as

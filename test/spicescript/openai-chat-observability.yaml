@@ -1,5 +1,5 @@
 name: openai-chat-observability
-duration: 11s
+duration: 10s
 description: >
   What an `openai:` chat model reports about each completion, streamed or not.
   The reply carries the provider's usage counts: in the body without
