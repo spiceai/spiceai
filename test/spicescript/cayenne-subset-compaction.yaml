@@ -182,8 +182,10 @@ steps:
         DELETE FROM churn_src;
         INSERT INTO churn_src SELECT g, (g - 1) % 2000 + 1 FROM generate_series(100001, 106000) g;
   - refresh: churn_ev
-  # Marked after the overwrite, so the wait below needs a pass that commits
-  # on the new snapshot.
+  # Marked after the overwrite, so the wait below needs a pass reported after
+  # it. A pass that committed on the old snapshot just before the overwrite
+  # can still report just after the mark; no pass can commit on the old
+  # snapshot after the overwrite, since the snapshot guard refuses it.
   - mark-metrics: churn_overwrite
   - spice-exec: "INSERT INTO churn_ev SELECT CAST(106000 + (${i} - 1) * 2000 + value AS BIGINT) AS id, CAST(value AS BIGINT) AS v FROM generate_series(1, 2000)"
     times: 6
@@ -203,8 +205,8 @@ steps:
       timeout: 60s
   # Passes committed in place in the object-native location, those after the
   # overwrite too (none logged a new snapshot), and as a new snapshot in the
-  # local one. The waits above see one pass commit before the overwrite and
-  # one after it (the mark follows the refresh), so at least two.
+  # local one. The waits above see two committed passes, so at least two
+  # lines.
   - assert-log:
       count: { 'small-file rewrite table="?churn_ev"? .*commit="?in_place': '>=2' }
       lacks: ['small-file rewrite table="?churn_ev"? .*commit="?new_snapshot']
