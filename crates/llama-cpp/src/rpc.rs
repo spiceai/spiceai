@@ -181,3 +181,24 @@ pub fn serve(
     }
     .fail()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Backend, CString, sys};
+    use crate::testing;
+
+    #[test]
+    fn rpc_rejects_an_unknown_device_and_keeps_the_served_device() {
+        let cpu = testing::serve_cpu(Backend::get()).expect("serve one CPU over RPC");
+        let endpoint = CString::new(cpu.description()).expect("a host and port");
+        for index in [1, u32::MAX] {
+            // SAFETY: The endpoint outlives the calls. The server offers only device 0.
+            unsafe {
+                assert!(sys::ggml_backend_rpc_init(endpoint.as_ptr(), index).is_null());
+                assert!(sys::ggml_backend_rpc_buffer_type(endpoint.as_ptr(), index).is_null());
+            }
+        }
+        let (_, total) = cpu.memory();
+        assert!(total > 0, "device 0 must still answer memory queries");
+    }
+}
