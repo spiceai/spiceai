@@ -60003,43 +60003,46 @@ impl CayenneTableProvider {
             // partition reads its files in order is sound: one file to a
             // partition always is, and files whose statistics do not overlap
             // may share one.
-            let store = state.runtime_env().object_store(&table_url)?;
-            let attested = self
-                .context
-                .file_format()
-                .files_attest_sorted(
-                    state,
-                    &store,
-                    partitioned_file_lists
-                        .iter()
-                        .flat_map(FileGroup::iter)
-                        .map(|file| file.object_meta.clone())
-                        .collect(),
-                    order,
-                )
-                .await?;
-            if attested {
-                let groups = super::sorted_runs::group_sorted_runs(
-                    &scan_schema,
-                    &partitioned_file_lists,
-                    first_output_ordering,
-                    options.target_partitions,
+            let groups = super::sorted_runs::group_sorted_runs(
+                &scan_schema,
+                &partitioned_file_lists,
+                first_output_ordering,
+                options.target_partitions,
+            );
+            // A merge reads every run at once and cannot spill, so the runs
+            // must also fit the memory the scan's pool has free.
+            let most_runs = (*max_partitions).max(options.target_partitions).min(
+                util::stream_utils::max_merge_runs(state.runtime_env().memory_pool.as_ref()),
+            );
+            if groups.len() > most_runs {
+                tracing::debug!(
+                    table = %self.table_metadata.table_name,
+                    runs = groups.len(),
+                    max_partitions,
+                    "Sorted runs exceed the partitions an ordered scan may use; scanning unordered"
                 );
-                // A merge reads every run at once and cannot spill, so the runs
-                // must also fit the memory the scan's pool has free.
-                let most_runs = (*max_partitions).max(options.target_partitions).min(
-                    util::stream_utils::max_merge_runs(state.runtime_env().memory_pool.as_ref()),
-                );
-                if groups.len() <= most_runs {
+            } else {
+                // Proving the files sorted reads the footer of each one the
+                // metadata cache does not hold, so only a scan that can use the
+                // order asks for the proof.
+                let store = state.runtime_env().object_store(&table_url)?;
+                let attested = self
+                    .context
+                    .file_format()
+                    .files_attest_sorted(
+                        state,
+                        &store,
+                        partitioned_file_lists
+                            .iter()
+                            .flat_map(FileGroup::iter)
+                            .map(|file| file.object_meta.clone())
+                            .collect(),
+                        order,
+                    )
+                    .await?;
+                if attested {
                     partitioned_file_lists = groups;
                     ordering_is_sound = true;
-                } else {
-                    tracing::debug!(
-                        table = %self.table_metadata.table_name,
-                        runs = groups.len(),
-                        max_partitions,
-                        "Sorted runs exceed the partitions an ordered scan may use; scanning unordered"
-                    );
                 }
             }
         } else if matches!(sorted_ordering, SortedScanOrdering::GlobalSnapshot)
@@ -96957,6 +96960,97 @@ mod tests {
             "a curve-ordered rewrite must NOT advertise output_ordering: the files are \
              interleaved across the key columns, not lexicographically sorted by them"
         );
+    }
+
+    /// A scan of more overlapping sorted runs than it may merge advertises no order,
+    /// so it reads no footer to prove one; with one run fewer it reads every file's
+    /// footer and advertises the order. Either way an `ORDER BY` is right.
+    #[tokio::test]
+    async fn a_scan_with_too_many_sorted_runs_reads_no_footers_to_prove_them() {
+        use arrow::array::Int64Array;
+        let most_runs = i64::try_from(super::super::sorted_runs::MIN_QUERY_SORTED_RUNS)
+            .expect("few enough runs");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let ctx = SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(2),
+        );
+        let (provider, _tmp) = create_cayenne_table_with_config(
+            "too_many_runs",
+            Arc::clone(&schema),
+            VortexConfig {
+                sort_columns: vec!["id".to_string()],
+                inline_max_rows: 0,
+                compaction_background_interval_ms: 0,
+                compaction_trigger_files: usize::MAX,
+                compaction_trigger_protected_snapshots: usize::MAX,
+                ..VortexConfig::default()
+            },
+            vec![],
+            ctx.runtime_env(),
+        )
+        .await;
+        let provider = Arc::new(provider);
+        ctx.register_table("too_many_runs", Arc::clone(&provider) as _)
+            .expect("register");
+        let footers = ctx.runtime_env().cache_manager.get_file_metadata_cache();
+        // Every run spans the others' ids, so no two share a partition.
+        let append = |run: i64| {
+            let ids = Int64Array::from(vec![1_000 - run, run]);
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids)]).expect("batch")
+        };
+        for run in 0..most_runs {
+            insert_batch(&provider, append(run)).await;
+        }
+        for (runs, ordered) in [(most_runs, true), (most_runs + 1, false)] {
+            if !ordered {
+                insert_batch(&provider, append(most_runs)).await;
+            }
+            // The first scan records the new file's statistics in the listing.
+            provider
+                .scan(&ctx.state(), None, &[], None)
+                .await
+                .expect("first scan");
+            footers.clear();
+            let plan = provider
+                .scan(&ctx.state(), None, &[], None)
+                .await
+                .expect("scan");
+            assert_eq!(
+                plan.properties().output_ordering().is_some(),
+                ordered,
+                "{runs} runs"
+            );
+            let read = if ordered { runs } else { 0 };
+            assert_eq!(
+                i64::try_from(footers.list_entries().len()).expect("few files"),
+                read,
+                "footers read to plan {runs} runs"
+            );
+
+            let batches = ctx
+                .sql("SELECT id FROM too_many_runs ORDER BY id")
+                .await
+                .expect("plan")
+                .collect()
+                .await
+                .expect("collect");
+            let ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("id column")
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            let expected: Vec<i64> = (0..runs)
+                .chain((0..runs).rev().map(|r| 1_000 - r))
+                .collect();
+            assert_eq!(ids, expected, "{runs} runs");
+        }
     }
 
     /// [sound `output_ordering`] A snapshot freshly produced by the sorted compaction
