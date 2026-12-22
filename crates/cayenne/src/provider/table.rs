@@ -33105,6 +33105,8 @@ impl CayenneTableProvider {
             .filter(|row| named.contains(&row.file_path))
             .count();
         let inputs_named = inputs.iter().filter(|name| named.contains(*name)).count();
+        // A pass that merged live rows writes a file; one that wrote none can be
+        // told only by its inputs.
         let landed = if outputs.is_empty() {
             inputs_named == 0
         } else {
