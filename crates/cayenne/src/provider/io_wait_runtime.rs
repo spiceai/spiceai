@@ -73,7 +73,7 @@ mod tests {
 
     async fn probe(carried: bool) -> (usize, u64) {
         let vcores = Arc::new(Semaphore::new(1));
-        let permit = VcorePermit::new(Arc::clone(&vcores), Duration::from_millis(20), None);
+        let permit = VcorePermit::new(Arc::clone(&vcores), Duration::from_millis(20));
         permit.acquire().await.expect("acquire the test vcore");
         let session = if carried {
             carry_ballista_vcore(VortexSession::default())
