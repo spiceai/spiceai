@@ -1,0 +1,106 @@
+name: embedding-vector-size
+duration: 10s
+description: >
+  An embedding model that returns vectors of another size than its `from`
+  names cannot fill the dataset's embedding column. The dataset reports an
+  error naming the column, the model, both sizes and the fix, spiced does not
+  panic, and the refresh is not retried, since every retry would send the same
+  text to the provider again. The dataset loads once `from` is
+  corrected and spiced restarted. A dataset that embeds with a second, correct model on the
+  same endpoint is unaffected.
+
+sources:
+  # An OpenAI-compatible embeddings API that gives every text a vector of two
+  # values, where OpenAI documents 1536 for text-embedding-3-small.
+  api: { kind: mock-http }
+  lake: { kind: files }
+
+variants:
+  scalar: {}
+  chunked:
+    datasets:
+      docs:
+        columns:
+          - name: body
+            embeddings: [{ from: emb, row_id: [id], chunking: { enabled: true, target_chunk_size: 64 } }]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: embedding-vector-size
+  embeddings:
+    - from: openai:text-embedding-3-small
+      name: emb
+      params: { endpoint: '${sources.api.url}/wrong/v1', openai_api_key: test }
+    - from: openai:mock-embedder
+      name: other
+      params: { endpoint: '${sources.api.url}/right/v1', openai_api_key: test }
+  datasets:
+    - from: 'file://${sources.lake.path}/docs.csv'
+      name: docs
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne, mode: memory }
+      columns:
+        - name: body
+          embeddings: [{ from: emb, row_id: [id] }]
+    - from: 'file://${sources.lake.path}/docs.csv'
+      name: unaffected
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne, mode: memory }
+      columns:
+        - name: body
+          embeddings: [{ from: other, row_id: [id] }]
+
+steps:
+  # One row, so each request embeds one text and the fixed answer fits it.
+  - source-exec:
+      lake: |
+        docs.csv: "id,body\n1,hello world\n"
+  - source-exec:
+      api:
+        - |
+          path: /wrong/v1/embeddings
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [1.0, 0.0]}], "model": "m", "usage": {"prompt_tokens": 1, "total_tokens": 1}}'
+        - |
+          path: /right/v1/embeddings
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [1.0, 0.0]}], "model": "m", "usage": {"prompt_tokens": 1, "total_tokens": 1}}'
+
+  - start: { ready: false }
+  - assert-status:
+      dataset: docs
+      status: Error
+      message-contains: "Embedding model 'emb' returned vectors of 2 dimensions for column 'body', but 1536 were expected"
+    eventually: 30s
+  - assert-log:
+      contains: ['Set the `from` of embedding model .emb. to the model its endpoint serves']
+      lacks: [panicked]
+  - query: SELECT id, array_element(body_embedding, 1) AS e0 FROM unaffected
+    expect: { rows: [['1', '1.0']] }
+    eventually: 30s
+
+  # One request checks the model when it loads and one embeds the row. A retried
+  # refresh would send the row again, first after about a second.
+  - source-query: { api: count /wrong/v1/embeddings }
+    expect: { count: '<=2' }
+    consistently: 6s
+
+  # `from` names a model whose vector size Spice learns from the endpoint.
+  - restart:
+      patch:
+        spicepod:
+          embeddings:
+            - from: openai:mock-embedder
+              name: emb
+              params: { endpoint: '${sources.api.url}/wrong/v1', openai_api_key: test }
+            - from: openai:mock-embedder
+              name: other
+              params: { endpoint: '${sources.api.url}/right/v1', openai_api_key: test }
+  - assert-status: { dataset: docs, status: Ready }
+    eventually: 30s
+  - query: SELECT id FROM vector_search(docs, 'hello', 1)
+    expect: { rows: [['1']] }
+    eventually: 30s
