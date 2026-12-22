@@ -799,6 +799,13 @@ impl CayenneCdcWrite {
         {
             return self.finish_in_one_record().await;
         }
+        if self.prepared_append.is_some()
+            && self.prepared_on_conflict.is_none()
+            && crate::catalog::same_record_scope_id().is_some()
+            && crate::catalog::commit_left_to_scope_owner()
+        {
+            return self.finish_append_in_scope().await;
+        }
         if let Some(prepared_append) = self.prepared_append {
             // Taken before the publish below, because the rows it makes visible
             // are described by a `num_rows` delta that only reaches the
@@ -999,6 +1006,65 @@ impl CayenneCdcWrite {
         } else {
             Ok(self.rows)
         }
+    }
+
+    /// [`Self::finish`] for an append into the current snapshot inside a
+    /// same-record scope, whose files are only buffered until the scope's owner
+    /// commits the record that names them.
+    ///
+    /// What scans assume of the snapshot's files is withdrawn now, since they
+    /// can list the files from that commit on: the sorted run, the exact row
+    /// count and the maintained aggregates. Until the commit they list the
+    /// snapshot without the files, and cache that listing. So once it lands, the
+    /// append expires the listing, and only then hands its row count on.
+    async fn finish_append_in_scope(mut self) -> Result<u64> {
+        let Some(mut prepared_append) = self.prepared_append.take() else {
+            return Ok(self.rows);
+        };
+        let table = self.table.clone_for_write_operations();
+        // Read before the files are buffered: from there until the step is left
+        // for the scope's owner, nothing may suspend, or a cancelled caller
+        // would drop it.
+        let record_seq = table.sequence_high_water().await;
+        let reserved_live_rows_delta = table.reserve_live_rows_delta();
+        let publish_start = Instant::now();
+        // Aggregates fed now would count rows no scan returns yet.
+        prepared_append.set_ivm_feed_batches(None);
+        let published_live_rows_delta =
+            reserved_live_rows_delta.published(prepared_append.apply_under_barrier().await?);
+        let rows = prepared_append.finish().await?;
+        record_cayenne_write_phase(table.table_name(), "publish", publish_start);
+        let retention_requested = table.has_retention_delete_filters();
+        if retention_requested {
+            table.clear_cached_pk_keyset();
+        } else {
+            table.record_file_pk_keys(&self.validated_file_keys, record_seq);
+        }
+        let stats = self.stats.take();
+        let run = {
+            let table = table.clone_for_write_operations();
+            Box::pin(async move {
+                table.expire_listing_after_commit();
+                table.schedule_post_write_maintenance(
+                    stats,
+                    false,
+                    retention_requested,
+                    i64::try_from(rows).unwrap_or(i64::MAX),
+                    published_live_rows_delta,
+                );
+            })
+        };
+        let abandon = Box::new(move || {
+            // The record may still commit, or may have: its fate is unknown
+            // here, so the table refuses work until it is reloaded from its
+            // catalog.
+            table.mark_publication_outcome_unknown();
+            table.clear_cached_pk_keyset();
+        });
+        if let Some(run) = crate::catalog::publish_after_commit(run, abandon) {
+            run.await;
+        }
+        Ok(rows)
     }
 
     /// Commit a keyed write into a new protected snapshot, whose data files and
@@ -21796,6 +21862,19 @@ impl CayenneTableProvider {
     /// [`Self::current_dir_generation`] (that aborts compaction).
     fn expire_cached_snapshot_listing(&self) {
         self.listing_cache_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Stop scans from answering out of what they captured before a commit that
+    /// added files to the current snapshot: the cached listing, the scan views,
+    /// and maintained aggregates rebuilt since the append withdrew them. Needs
+    /// no fence: a scan samples both versions before it lists the snapshot, so
+    /// what it captured without the files is not reused. Leaves
+    /// [`Self::current_dir_generation`] alone, so a rewrite that read the files
+    /// is not aborted.
+    fn expire_listing_after_commit(&self) {
+        self.expire_cached_snapshot_listing();
+        self.notify_scan_input_change();
+        self.mark_maintained_aggregates_stale();
     }
 
     /// The cached snapshot listing unless a refresh expired it: an expired one
