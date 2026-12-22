@@ -15,6 +15,8 @@ assignees: ''
 | Docs           |              |
 | Comms          | @wyattwenzel |
 
+The Primary DRI is the Engineering DRI. The Engineering DRI publishes the OSS release post to [spiceai.org/releases](https://spiceai.org/releases) using the `release-blog-post` skill, and this endgame stays open until that post is live. Comms owns the social and community announcements.
+
 **Note**: Until this endgame is closed, whenever Primary DRI goes offline, he/she should clearly handoff control of the release to the Secondary DRI in the
 release coordination channel. Secondary DRI should positively acknowledge the handoff.
 
@@ -277,6 +279,11 @@ In these steps, `{version}` is the version in `version.txt` on the release branc
       - Branch: `trunk`
       - Build the CLI: `false`
       - Release Version: the version tag released.
+- [ ] **Engineering DRI (Primary):** Publish the OSS release post to [spiceai.org/releases](https://spiceai.org/releases) using the `release-blog-post` skill. Do this after the GitHub Release is published. Do not close this endgame until the post is live.
+  - [ ] Add `website/releases/v{version}.md` in [spiceai/docs](https://github.com/spiceai/docs) under `website/releases/`, and merge that pull request.
+  - [ ] When applicable, update the docs banner version in [docusaurus.config.ts](https://github.com/spiceai/docs/blob/trunk/website/docusaurus.config.ts). The banner names this release only when GitHub marks it Latest. Release candidates and patches on an older line leave the banner unchanged.
+  - [ ] Ensure version numbers and references match the release.
+  - [ ] Confirm the post is live at `https://spiceai.org/releases/v{version}`.
 - [ ] Notify that the OSS release is complete and ready for communications in the release coordination channel.
 
 ## Post-Release Housekeeping
@@ -296,10 +303,9 @@ In these steps, `{version}` is the version in `version.txt` on the release branc
 
 ## Announcement Checklist
 
+Comms owns these social and community announcements.
+
 - [ ] X (Twitter): [@spice_ai](https://x.com/spice_ai)
 - [ ] Reddit: [reddit.com/r/spiceai](https://reddit.com/r/spiceai)
 - [ ] Discord: [#announcements](https://discord.gg/zv8ahzZVpf)
 - [ ] Telegram: [spiceai](https://t.me/spiceai)
-- [ ] Release Notes: [spiceai.org/releases](https://spiceai.org/releases)
-  - [ ] Update docs banner version in [docusaurus.config.ts](https://github.com/spiceai/docs/blob/trunk/website/docusaurus.config.ts#L95).
-  - [ ] Ensure version numbers and references match the release.

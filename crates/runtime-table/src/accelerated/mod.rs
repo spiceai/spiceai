@@ -2182,6 +2182,7 @@ impl AcceleratedTable {
                 let claims = Arc::clone(&self.in_flight_revalidations);
                 let shared_writes = self.shared_writes.clone();
                 let accelerator = Arc::clone(&self.accelerator);
+                let runtime_status = Arc::clone(self.refresher.runtime_status());
                 let (sender, receiver) = tokio::sync::watch::channel(None);
                 self.io_runtime.spawn(async move {
                     let mut producer_failure = None;
@@ -2246,6 +2247,34 @@ impl AcceleratedTable {
                         {
                             tracing::debug!(
                                 "Dataset '{dataset}' is reopened from what its location committed, so the changes it had not saved are dropped: {error}"
+                            );
+                            Ok(())
+                        }
+                        result => result,
+                    };
+                    // A change this table could not store, while its lease
+                    // could not be confirmed, failed its change stream: the
+                    // close returns that failure without saving what the
+                    // table buffered. In the object-native location those
+                    // changes settle, committed or failed, and the
+                    // location's state is read back, so none can land after
+                    // the table that replaces this one opens, and that table
+                    // holds every change that committed. Its source resumes
+                    // from the position committed with them: nothing it had
+                    // not saved was acknowledged. Elsewhere, for a failure
+                    // while the lease stayed confirmed, or while the state
+                    // stays unreadable, the failure keeps the dataset fenced.
+                    // At shutdown nothing replaces it, so it does not wait.
+                    let storage_result = match storage_result {
+                        Err(error)
+                            if !runtime_status.is_shutdown()
+                                && write::dual_write::cayenne_settle_before_replacement(
+                                &accelerator,
+                            )
+                            .await =>
+                        {
+                            tracing::debug!(
+                                "Dataset '{dataset}' is replaced by a table that reads what its location committed, so the changes it could not save are dropped: {error}"
                             );
                             Ok(())
                         }
