@@ -37,9 +37,10 @@ limitations under the License.
 //!   stalled disk left queued do not run once it recovers.
 //! - **Panics.** A job that panics drops its reply, so its caller gets
 //!   [`Stopped`], and its thread goes on with the next job.
-//! - **Lifetime.** Dropping the pool drops the jobs still queued, so their
-//!   callers get [`Stopped`] and their plans are freed, and closes the queue.
-//!   An idle thread ends at once; a thread inside a read ends when the read
+//! - **Lifetime.** A waiting caller borrows the pool, so the pool outlives
+//!   every caller still waiting; jobs still queued when it drops belong to
+//!   callers that gave up. Dropping the pool drops those jobs, which frees
+//!   their plans, and closes the queue. An idle thread ends at once; a thread inside a read ends when the read
 //!   returns, so a stalled disk keeps at most the thread count alive past
 //!   the pool, each holding only its own job.
 
