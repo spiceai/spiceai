@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Tests that measure process-wide live bytes share a counting global allocator.
+//! Tests that measure the process's heap share a counting global allocator.
 //! Each test needs its own process: nextest provides it, and the guard at the
 //! start of each test enforces that requirement.
 
@@ -81,7 +81,8 @@ pub(crate) fn live_bytes() -> usize {
     LIVE_BYTES.load(Ordering::Relaxed)
 }
 
-/// Bytes allocated since the process started, freed ones included.
+/// Bytes requested since the process started, freed ones included. A
+/// reallocation adds only its growth.
 pub(crate) fn allocated_bytes() -> usize {
     ALLOCATED_BYTES.load(Ordering::Relaxed)
 }
