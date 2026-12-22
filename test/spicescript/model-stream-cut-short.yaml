@@ -1,0 +1,178 @@
+name: model-stream-cut-short
+duration: 1s
+description: >
+  A model endpoint that closes a streamed answer before it is whole cannot
+  pass the part it sent off as a complete answer: the client gets an
+  `event: error` and no end-of-answer marker, the log names the endpoint, and
+  the model answers the next request. An answer is whole once the endpoint
+  sends its API's terminator: `data: [DONE]` for Chat Completions,
+  `response.completed` for Responses, and `message_stop` for Messages. A Chat
+  Completions endpoint may leave `[DONE]` out: a `finish_reason` also ends the
+  answer. Two cuts are checked on Chat Completions, one inside an event and
+  one between events. A mock server stands in for the providers.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: model-stream-cut-short
+  models:
+    - from: openai:gpt-4o-mini
+      name: m
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test }
+    - from: openai:gpt-4o-mini
+      name: r
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test, responses_api: enabled }
+    - from: anthropic:claude-sonnet-4-6
+      name: claude
+      params: { endpoint: '${sources.api.url}/v1', anthropic_api_key: test }
+
+steps:
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c-ok","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"healthy answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}'
+        - |
+          path: /v1/responses
+          headers: { content-type: application/json }
+          body: '{"id":"resp_ok","object":"response","created_at":1,"status":"completed","model":"gpt-4o-mini","output":[{"type":"message","id":"msg_ok","status":"completed","role":"assistant","content":[{"type":"output_text","text":"healthy answer","annotations":[]}]}],"usage":{"input_tokens":3,"input_tokens_details":{"cached_tokens":0},"output_tokens":2,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":5}}'
+        - |
+          path: /v1/messages
+          headers: { content-type: application/json }
+          body: '{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"healthy answer"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":2}}'
+  - start: {}
+
+  # Chat Completions, cut in the middle of the second event.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c-mid\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial \"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c-mid\",\"object\":\"chat.co"
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "cut mid-event"}]}'
+    expect:
+      body-contains: '"content":"partial "'
+      body-lacks: 'data: \[DONE\]'
+      body-matches: 'event: error'
+
+  # Chat Completions, cut between events, after a chunk with no finish_reason.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c-gap\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"half an \"},\"finish_reason\":null}]}\n\n"
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "cut between events"}]}'
+    expect:
+      body-contains: '"content":"half an "'
+      body-lacks: 'data: \[DONE\]'
+      body-matches: 'event: error'
+  - assert-log:
+      contains:
+        - "Failed to read a streamed answer from the model endpoint '.*/v1/chat/completions', so the answer was cut short. Cause: the endpoint closed the stream before the answer was complete"
+
+  # Whole, from an endpoint that leaves `[DONE]` out.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          headers: { content-type: text/event-stream }
+          body: "data: {\"id\":\"c-end\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"a whole answer\"},\"finish_reason\":\"stop\"}]}\n\n"
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "stream": true, "messages": [{"role": "user", "content": "no terminator"}]}'
+    expect:
+      body-contains: '"content":"a whole answer"'
+      body-lacks: 'event: error'
+      body-matches: 'data: \[DONE\]'
+
+  # Responses, cut after a text delta: on the Responses API, and on Chat Completions served by it.
+  - source-exec:
+      api:
+        - |
+          path: /v1/responses
+          times: 2
+          headers: { content-type: text/event-stream }
+          body: "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"item_id\":\"msg_cut\",\"output_index\":0,\"content_index\":0,\"delta\":\"half a response\",\"logprobs\":[]}\n\n"
+  - http:
+      method: POST
+      path: /v1/responses
+      headers: { content-type: application/json }
+      body: '{"model": "r", "stream": true, "input": "cut"}'
+    expect:
+      body-contains: 'half a response'
+      body-lacks: 'response.completed'
+      body-matches: 'event: error'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "r", "stream": true, "messages": [{"role": "user", "content": "cut"}]}'
+    expect:
+      body-contains: '"content":"half a response"'
+      body-lacks: 'data: \[DONE\]'
+      body-matches: 'event: error'
+
+  # Messages, cut after a text delta: on the Messages API, and on Chat Completions.
+  - source-exec:
+      api:
+        - |+
+          path: /v1/messages
+          times: 2
+          headers: { content-type: text/event-stream }
+          body: |+
+            event: message_start
+            data: {"type":"message_start","message":{"id":"msg_cut","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":1}}}
+
+            event: content_block_start
+            data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half a message"}}
+
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json, anthropic-version: '2023-06-01' }
+      body: '{"model": "claude", "max_tokens": 64, "stream": true, "messages": [{"role": "user", "content": "cut"}]}'
+    expect:
+      body-contains: 'half a message'
+      body-lacks: 'message_stop'
+      body-matches: 'event: error'
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "claude", "stream": true, "messages": [{"role": "user", "content": "cut"}]}'
+    expect:
+      body-contains: '"content":"half a message"'
+      body-lacks: 'data: \[DONE\]'
+      body-matches: 'event: error'
+
+  # The model still answers.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "m", "messages": [{"role": "user", "content": "after the cuts"}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/content, equals: healthy answer }
