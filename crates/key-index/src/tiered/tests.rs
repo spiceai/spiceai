@@ -1570,7 +1570,7 @@ fn a_merge_whose_counted_run_is_over_the_bound_is_not_made() {
     assert!(
         before
             .iter()
-            .any(|run| run.heap_bytes() * REPEATED % ROWS != 0),
+            .any(|run| !(run.heap_bytes() * REPEATED).is_multiple_of(ROWS)),
         "premise: the share is not a whole number of bytes"
     );
     assert!(
