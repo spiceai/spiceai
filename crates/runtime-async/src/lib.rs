@@ -24,6 +24,8 @@ use tokio::{
 };
 
 pub mod cancellable_task;
+#[cfg(target_os = "linux")]
+pub mod thread_cpu;
 
 #[derive(Debug, Snafu)]
 pub enum Error {
