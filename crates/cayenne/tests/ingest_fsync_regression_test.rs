@@ -214,18 +214,19 @@ fn write_deletion_file_fsyncs_inner_fd_not_a_reopened_fd() {
 fn deletion_vector_write_parallelizes_files_and_coalesces_dir_sync() {
     // The companion fsync — the parent directory — must still happen, so the
     // dirents for new deletion-vector files are durable before the catalog
-    // is updated. It now lives in `DeletionVectorWriter::write`, ONCE per
+    // is updated. It lives in `DeletionVectorWriter::write_files` (the object
+    // half of `write`, which carries small sets inline instead), ONCE per
     // batch: the per-spec files are written CONCURRENTLY (a bounded
     // `buffered` stream, overlapping their file fsyncs — on EBS this collapses
     // N serialized ~1 ms barrier round-trips into ~1 per in-flight window),
     // and a single deletions/-dir sync after they all complete flushes every
     // pending dirent at once. Same durability contract, 1/N the directory
     // barriers.
-    let write_body = extract_fn_body(DELETE_VECTOR_IO_SRC, "write")
-        .expect("DeletionVectorWriter::write not found in delete/vector_io.rs");
+    let write_body = extract_fn_body(DELETE_VECTOR_IO_SRC, "write_files")
+        .expect("DeletionVectorWriter::write_files not found in delete/vector_io.rs");
     // Accept any combinator that polls the specs' write futures concurrently
     // (the property this guards): `join_all`/`try_join_all`, or a
-    // `buffered`/`buffer_unordered` stream. `write` uses `StreamExt::buffered`
+    // `buffered`/`buffer_unordered` stream. `write_files` uses `StreamExt::buffered`
     // capped at `DELETION_VECTOR_WRITE_CONCURRENCY`, so a checkpoint carrying
     // thousands of delete sequences cannot occupy the whole blocking pool, and
     // collects every result rather than short-circuiting, so that on error all
@@ -238,19 +239,19 @@ fn deletion_vector_write_parallelizes_files_and_coalesces_dir_sync() {
         ["join_all(", "buffered(", "buffer_unordered("]
             .iter()
             .any(|call| write_body.contains(call)),
-        "DeletionVectorWriter::write must write the batch's deletion-vector \
+        "DeletionVectorWriter::write_files must write the batch's deletion-vector \
          files concurrently (join_all, or a bounded buffered/buffer_unordered \
          stream) — serializing them re-introduces N fsync round-trips per \
          batch on network-attached storage."
     );
-    // Exactly two dir syncs in `write`: the one-time snapshot-parent sync
+    // Exactly two dir syncs in `write_files`: the one-time snapshot-parent sync
     // (first deletion vector for the snapshot) and the per-batch coalesced
     // deletions/-dir sync. A third occurrence means a per-file dir sync
     // crept back in.
     let dir_sync_count = write_body.matches("ordering_sync_dir_std(&dir)").count();
     assert_eq!(
         dir_sync_count, 2,
-        "DeletionVectorWriter::write must contain exactly two directory \
+        "DeletionVectorWriter::write_files must contain exactly two directory \
          syncs (one-time snapshot-parent + per-batch coalesced deletions/ \
          dir). Found {dir_sync_count}."
     );
@@ -1081,63 +1082,54 @@ fn position_based_sink_rebuilds_only_changed_deletion_vectors() {
 
 #[test]
 fn checkpoint_inlined_pressure_has_cached_fast_path() {
-    let body = extract_fn_body(
-        TABLE_SRC,
+    // The fast path itself: the cached row count against the bound the
+    // configured flush limits (rows, segments, bytes) imply.
+    let fast_path = extract_fn_body(TABLE_SRC, "inline_corpus_provably_under_caps")
+        .expect("inline_corpus_provably_under_caps function not found in table.rs");
+    assert!(
+        fast_path.contains("self.inlined_row_count.load"),
+        "inline_corpus_provably_under_caps must decide from the in-process \
+         `self.inlined_row_count` counter. Without the cached-atomic fast path, \
+         every inline write pays a `get_inlined_data_stats` SQL query — ~ms on \
+         SQLite and 10-50 ms on network catalogs — even though the in-process \
+         atomic counter is accurate within a single Cayenne writer."
+    );
+    assert!(
+        fast_path.contains("inline_checkpoint_safe_skip_rows(")
+            && fast_path.contains("inline_flush_max_rows()")
+            && fast_path.contains("inline_flush_max_segments()")
+            && fast_path.contains("inline_flush_max_bytes()"),
+        "inline_corpus_provably_under_caps must derive its bound from the \
+         configured inline flush row, segment and byte limits via \
+         `inline_checkpoint_safe_skip_rows`. A bare numeric literal decouples \
+         the fast path from the limits and risks silent drift."
+    );
+
+    // Both places that read the corpus stats — the pass's check before it
+    // takes the write lock, and the locked pass itself — must consult the
+    // fast path BEFORE the catalog round trip. The call is identified by the
+    // `.get_inlined_data_stats(` token; comments name the function by its
+    // bare identifier, with no preceding period.
+    for fn_name in [
+        "inline_checkpoint_may_be_due",
         "checkpoint_inlined_data_if_memtable_pressure_exceeded",
-    )
-    .expect("checkpoint_inlined_data_if_memtable_pressure_exceeded function not found in table.rs");
-
-    // The fast path must use the cached atomic before the catalog call.
-    assert!(
-        body.contains("inlined_row_count.load"),
-        "checkpoint_inlined_data_if_memtable_pressure_exceeded must consult \
-         `self.inlined_row_count.load(...)` BEFORE the catalog round trip. \
-         Without the cached-atomic fast path, every inline write pays a \
-         `get_inlined_data_stats` SQL query — ~ms on SQLite and 10-50 ms on \
-         network catalogs — even though the in-process atomic counter is \
-         accurate within a single Cayenne writer."
-    );
-
-    // The early-return must happen BEFORE the catalog call. We check
-    // ordering by string position — but the function body's doc comments
-    // may mention `get_inlined_data_stats` by name (e.g. to explain why
-    // the fast path matters), so we search for the actual CALL prefix
-    // `self.catalog` immediately followed by the method, not the bare
-    // function name (which appears in comments).
-    let load_idx = body
-        .find("self.inlined_row_count.load")
-        .or_else(|| body.find("inlined_row_count.load"))
-        .expect("cached load not found");
-    // Look for the actual catalog call. The lib uses `self.catalog` then
-    // a builder-style chain ending in `.get_inlined_data_stats(...)`. The
-    // call is uniquely identified by the `.get_inlined_data_stats(` token
-    // — the doc comment, by contrast, references the function by its bare
-    // identifier `get_inlined_data_stats` with no preceding period.
-    let catalog_idx = body
-        .find(".get_inlined_data_stats(")
-        .expect("catalog call .get_inlined_data_stats(...) not found");
-    assert!(
-        load_idx < catalog_idx,
-        "checkpoint_inlined_data_if_memtable_pressure_exceeded must check \
-         the cached row count BEFORE the `.get_inlined_data_stats(...)` \
-         SQL call (load_idx={load_idx}, catalog_idx={catalog_idx}). \
-         Loading the atomic AFTER the catalog round trip defeats the \
-         purpose — the SQL query has already happened. Reorder so the \
-         fast path returns before any catalog work."
-    );
-
-    // The fast-path threshold must come from the configured flush limits
-    // (rows, segments, bytes), not a literal.
-    assert!(
-        body.contains("inline_checkpoint_safe_skip_rows(")
-            && body.contains("inline_flush_max_rows()")
-            && body.contains("inline_flush_max_segments()")
-            && body.contains("inline_flush_max_bytes()"),
-        "checkpoint_inlined_data_if_memtable_pressure_exceeded must derive its \
-         fast-path threshold from the configured inline flush row, segment and \
-         byte limits via `inline_checkpoint_safe_skip_rows`. A bare numeric \
-         literal decouples the fast path from the limits and risks silent drift."
-    );
+    ] {
+        let body = extract_fn_body(TABLE_SRC, fn_name)
+            .unwrap_or_else(|| panic!("{fn_name} function not found in table.rs"));
+        let fast_idx = body
+            .find("self.inline_corpus_provably_under_caps()")
+            .unwrap_or_else(|| panic!("{fn_name} must consult the cached fast path"));
+        let catalog_idx = body.find(".get_inlined_data_stats(").unwrap_or_else(|| {
+            panic!("{fn_name}: catalog call .get_inlined_data_stats(...) not found")
+        });
+        assert!(
+            fast_idx < catalog_idx,
+            "{fn_name} must check the cached row count BEFORE the \
+             `.get_inlined_data_stats(...)` SQL call (fast_idx={fast_idx}, \
+             catalog_idx={catalog_idx}). Checking it AFTER the catalog round \
+             trip defeats the purpose — the SQL query has already happened."
+        );
+    }
 }
 
 /// The fused (multi-table transaction) commit takes a directory barrier on the

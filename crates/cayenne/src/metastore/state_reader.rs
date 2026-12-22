@@ -26,9 +26,10 @@ limitations under the License.
 use crate::{
     catalog::{CatalogError, CatalogResult},
     metadata::{
-        ColdTierFile, DeleteFile, DeletionType, IndexRunRecord, InlinedData, InlinedDataStats,
-        InlinedDelete, PartitionMetadata, PartitionSpecField, RecordedFileStatistics, SnapshotFile,
-        SnapshotFileStatistics, TableMetadata, TableStatistics, TableStorageStats, VortexConfig,
+        ColdTierFile, DeleteFile, DeletionType, DictionaryColumn, IndexRunRecord, InlinedData,
+        InlinedDataStats, InlinedDelete, PartitionMetadata, PartitionSpecField,
+        RecordedFileStatistics, SnapshotFile, TableMetadata, TableStatistics, TableStorageStats,
+        VortexConfig,
     },
 };
 use cayenne_metastore_actions::{DatasetState, ObjRef, TableState, proto};
@@ -46,6 +47,11 @@ pub(crate) struct DatasetStateReader {
     /// The URL of the folder the catalog's `datasets/` folder is in: a data path
     /// under it is recorded relative to it, so a copied location keeps working.
     pub(crate) anchor: Option<Arc<str>>,
+    /// The key of the catalog's `datasets/` folder in `store`, for a reader of a
+    /// catalog's log: whether a table's data is in a dataset folder there decides
+    /// where its new blobs go ([`blob_dir`]). `None` for a reader of no catalog's
+    /// log, which names no new blob.
+    pub(crate) datasets: Option<Path>,
 }
 
 /// `path` as the state records it: relative to `anchor` when it is a dataset
@@ -70,6 +76,51 @@ pub(crate) fn resolved_path(anchor: Option<&str>, path: &str, relative: bool) ->
     }
 }
 
+/// The key of table `table_id`'s directory, `<data path>/<table_id>`, for a data
+/// path (as the state records it, relative to `anchor` when `relative`) that is
+/// a URL: the key of that URL's path, where the table's named blobs are in the
+/// log's store. `None` for a plain local path. A new blob is named there only
+/// when the data path is in the location ([`blob_dir`]).
+pub(crate) fn table_dir(
+    anchor: Option<&str>,
+    path: &str,
+    relative: bool,
+    table_id: &str,
+) -> Option<Path> {
+    let (path, relative) = resolved_path(anchor, path, relative);
+    if relative || !crate::is_object_store_path(&path) {
+        return None;
+    }
+    let data = crate::dataset_storage::object_key_of_url(&url::Url::parse(&path).ok()?).ok()?;
+    Some(crate::object_child(&data, table_id))
+}
+
+/// The key of the directory a new blob of table `table_id` is stored under, in
+/// the log's store: [`table_dir`] when the table's data path is a dataset
+/// folder's data in the location whose dataset folders are under `datasets`
+/// ([`ObjectNativeCatalog::holds_data_at`](crate::metastore::object_native::ObjectNativeCatalog::holds_data_at)). The blob
+/// is then one of the table's files there, which a record retires and the
+/// sweeps reclaim as they do its data files, and which goes with the folder
+/// when the dataset is dropped. `None` for any other data path, even a URL: its
+/// key may name a path in another bucket or directory, outside every dataset
+/// folder and, in a local location's store, from the filesystem root. Such a
+/// table's blobs go by digest under its log's `objects/blobs/`.
+pub(crate) fn blob_dir(
+    anchor: Option<&str>,
+    datasets: &Path,
+    path: &str,
+    relative: bool,
+    table_id: &str,
+) -> Option<Path> {
+    let (path, relative) = resolved_path(anchor, path, relative);
+    if relative || !crate::is_object_store_path(&path) {
+        return None;
+    }
+    let url = url::Url::parse(&path).ok()?;
+    let data = crate::metastore::object_native::dataset_data_key(anchor, datasets, &url)?;
+    Some(crate::object_child(&data, table_id))
+}
+
 /// An invalid operation caused by `error`, kept as the error's source, so a store
 /// that could not be reached stays distinguishable from invalid state.
 fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> CatalogError {
@@ -91,6 +142,7 @@ impl DatasetStateReader {
             store,
             prefix,
             anchor: None,
+            datasets: None,
         }
     }
 
@@ -98,6 +150,25 @@ impl DatasetStateReader {
     pub(crate) fn with_anchor(mut self, anchor: Option<Arc<str>>) -> Self {
         self.anchor = anchor;
         self
+    }
+
+    /// This reader of a log of the catalog whose dataset folders are under
+    /// `datasets` in the store.
+    pub(crate) fn with_datasets(mut self, datasets: Path) -> Self {
+        self.datasets = Some(datasets);
+        self
+    }
+
+    /// A reader over `state` of the same log as this one.
+    pub(crate) fn with_state(&self, state: DatasetState) -> Self {
+        Self {
+            state,
+            empty: TableState::default(),
+            store: Arc::clone(&self.store),
+            prefix: self.prefix.clone(),
+            anchor: self.anchor.clone(),
+            datasets: self.datasets.clone(),
+        }
     }
 
     fn table(&self, id: &str) -> CatalogResult<&TableState> {
@@ -113,20 +184,69 @@ impl DatasetStateReader {
         self.state.tables.get(id).unwrap_or(&self.empty)
     }
 
-    async fn blob(&self, reference: &ObjRef) -> CatalogResult<Vec<u8>> {
+    /// The key of the directory a new blob of table `table_id` is stored under
+    /// ([`blob_dir`]).
+    pub(crate) fn blob_dir(&self, table_id: &str) -> Option<Path> {
+        let table = self.state.tables.get(table_id)?;
+        blob_dir(
+            self.anchor.as_deref(),
+            self.datasets.as_ref()?,
+            &table.path,
+            table.path_is_relative,
+            table_id,
+        )
+    }
+
+    /// The object key for a blob of this table state, if it needs a store read.
+    pub(crate) fn blob_path(
+        &self,
+        table_id: &str,
+        table: &TableState,
+        reference: &ObjRef,
+    ) -> CatalogResult<Option<Path>> {
         // Clearing cold statistics records the digest of the empty byte string.
-        if reference == &ObjRef::of(&[]) {
-            return Ok(Vec::new());
+        if reference.inline.is_some() || (reference.key().is_none() && reference.holds(&[])) {
+            return Ok(None);
+        }
+        if let Some(key) = reference.key() {
+            let dir = table_dir(
+                self.anchor.as_deref(),
+                &table.path,
+                table.path_is_relative,
+                table_id,
+            )
+            .ok_or_else(|| {
+                invalid(format!(
+                    "metastore blob {key} of table {table_id} has no table directory in the store"
+                ))
+            })?;
+            return Ok(Some(crate::object_child(&dir, key)));
         }
         let digest =
             blake3::Hash::from_bytes(reference.digest.as_slice().try_into().map_err(invalid)?)
                 .to_hex();
-        let path = self
-            .prefix
-            .clone()
-            .join("objects")
-            .join("blobs")
-            .join(digest.as_str());
+        Ok(Some(
+            self.prefix
+                .clone()
+                .join("objects")
+                .join("blobs")
+                .join(digest.as_str()),
+        ))
+    }
+
+    /// The bytes of table `table_id`'s blob `reference`: the ones it carries,
+    /// under the table's directory when the reference is named, by its digest
+    /// under the log's `objects/blobs/` otherwise.
+    async fn blob(&self, table_id: &str, reference: &ObjRef) -> CatalogResult<Vec<u8>> {
+        let Some(path) = self.blob_path(table_id, self.rows(table_id), reference)? else {
+            let bytes = reference.inline.as_deref().unwrap_or_default();
+            if !reference.holds(bytes) {
+                return Err(invalid(format!(
+                    "metastore blob carried in the record of table {table_id} failed integrity validation"
+                )));
+            }
+            return Ok(bytes.to_vec());
+        };
         let bytes = self
             .store
             .get(&path)
@@ -135,7 +255,7 @@ impl DatasetStateReader {
             .bytes()
             .await
             .map_err(invalid)?;
-        if &ObjRef::of(&bytes) != reference {
+        if !reference.holds(&bytes) {
             return Err(invalid(format!(
                 "metastore blob {path} failed integrity validation"
             )));
@@ -181,6 +301,7 @@ impl DatasetStateReader {
             })?;
         let schema = self
             .blob(
+                id,
                 t.schema
                     .as_ref()
                     .ok_or_else(|| invalid("the stored table has no schema"))?,
@@ -258,6 +379,10 @@ impl DatasetStateReader {
                 deletion_type: DeletionType::default(),
                 sequence_number: d.seq,
                 reinsert_sequence: d.reinsert,
+                inline: d
+                    .inline
+                    .as_ref()
+                    .and_then(super::actions::inline_deletes_from),
             })
             .collect()
     }
@@ -302,6 +427,18 @@ impl DatasetStateReader {
             })
             .collect()
     }
+    /// The reference to the table's stored statistics or NDV sketches that
+    /// holds exactly `bytes` as an object, so a record that sets them again
+    /// uploads nothing. A reference that carries its bytes is not one: reusing
+    /// it would carry bytes the writer chose to store as an object.
+    pub(crate) fn stored_table_stats_blob(&self, table_id: &str, bytes: &[u8]) -> Option<ObjRef> {
+        let stats = self.rows(table_id).stats.as_ref()?;
+        std::iter::once(&stats.blob)
+            .chain(stats.ndv.as_ref())
+            .filter(|stored| stored.inline.is_none())
+            .find(|stored| stored.holds(bytes))
+            .cloned()
+    }
     pub(crate) async fn get_table_statistics(
         &self,
         table_id: &str,
@@ -311,48 +448,38 @@ impl DatasetStateReader {
         };
         Ok(Some(TableStatistics {
             table_id: table_id.to_string(),
-            statistics_blob: self.blob(&s.blob).await?,
+            statistics_blob: self.blob(table_id, &s.blob).await?,
             num_rows: s.num_rows,
             num_rows_exact: s.exact,
             ndv_sketches: match &s.ndv {
-                Some(r) => Some(self.blob(r).await?),
+                Some(r) => Some(self.blob(table_id, r).await?),
                 None => None,
             },
+            sketched_files: Vec::new(),
         }))
-    }
-    pub(crate) async fn get_snapshot_file_statistics(
-        &self,
-        table_id: &str,
-        snapshot_id: &str,
-        file_path: &str,
-    ) -> CatalogResult<Option<SnapshotFileStatistics>> {
-        let Some(s) = self
-            .rows(table_id)
-            .file_stats
-            .get(&(Arc::from(snapshot_id), Arc::from(file_path)))
-        else {
-            return Ok(None);
-        };
-        Ok(Some(SnapshotFileStatistics {
-            table_id: table_id.to_string(),
-            snapshot_id: snapshot_id.to_string(),
-            file_path: file_path.to_string(),
-            file_size_bytes: s.size,
-            num_rows: s.rows,
-            statistics_blob: self
-                .blob(
-                    s.blob
-                        .as_ref()
-                        .ok_or_else(|| invalid("file statistics have no blob"))?,
-                )
-                .await?,
-        }))
-    }
-    /// Whether the state would keep statistics for `snapshot_id`'s files.
-    pub(crate) fn keeps_file_statistics(&self, table_id: &str, snapshot_id: &str) -> bool {
-        self.rows(table_id).keeps_file_stats(snapshot_id)
     }
 
+    /// The live data files whose rows are in no published NDV sketch. A file
+    /// of a snapshot not yet live (a compaction's output before its commit)
+    /// is left out: its rows are another live file's.
+    pub(crate) fn unsketched_files(&self, table_id: &str) -> Vec<String> {
+        let t = self.rows(table_id);
+        if t.unsketched.is_empty() {
+            return Vec::new();
+        }
+        let live = t.live_snapshots();
+        let live_keys: std::collections::BTreeSet<String> = t
+            .files
+            .keys()
+            .filter(|(snapshot, _)| live.contains(snapshot.as_ref()))
+            .map(|(_, path)| TableState::file_key(path))
+            .collect();
+        t.unsketched
+            .iter()
+            .filter(|key| live_keys.contains(*key))
+            .cloned()
+            .collect()
+    }
     /// Every snapshot's files: the rows of live and staged snapshots, and
     /// each replaced snapshot the state keeps, resolved through its delta.
     pub(crate) fn get_all_snapshot_files(&self, table_id: &str) -> Vec<SnapshotFile> {
@@ -380,13 +507,12 @@ impl DatasetStateReader {
     ) -> Vec<SnapshotFile> {
         self.rows(table_id)
             .snapshot_manifest(snapshot_id)
-            .map(|manifest| {
+            .map_or_default(|manifest| {
                 manifest
                     .values()
                     .map(|f| snapshot_file(table_id, snapshot_id, f))
                     .collect()
             })
-            .unwrap_or_default()
     }
     pub(crate) async fn list_cold_tier_files(
         &self,
@@ -403,13 +529,14 @@ impl DatasetStateReader {
                 max_sequence: f.max_seq,
                 statistics_blob: self
                     .blob(
+                        table_id,
                         f.stats
                             .as_ref()
                             .ok_or_else(|| invalid("cold file has no statistics reference"))?,
                     )
                     .await?,
                 pk_bloom: match &f.bloom {
-                    Some(r) => Some(self.blob(r).await?),
+                    Some(r) => Some(self.blob(table_id, r).await?),
                     None => None,
                 },
             });
@@ -421,7 +548,7 @@ impl DatasetStateReader {
         table_id: &str,
     ) -> CatalogResult<Option<(String, Vec<u8>)>> {
         match &self.rows(table_id).pk_index {
-            Some((s, r)) => Ok(Some((s.clone(), self.blob(r).await?))),
+            Some((s, r)) => Ok(Some((s.clone(), self.blob(table_id, r).await?))),
             None => Ok(None),
         }
     }
@@ -448,6 +575,7 @@ impl DatasetStateReader {
                 table_id: table_id.to_string(),
                 partition_key: r.partition_key.clone(),
                 data_ipc: r.raw_payload.to_vec(),
+                encoding: crate::inline_payload::Encoding::from_recorded(r.encoding),
                 record_count: r.count,
                 sequence_number: r.seq,
                 created_at: r.created_at.clone(),
@@ -455,6 +583,40 @@ impl DatasetStateReader {
             .collect();
         rows.sort_by_key(|r| r.sequence_number);
         rows
+    }
+    /// [`crate::catalog::MetadataCatalog::get_inlined_data_range`]: copies the
+    /// payloads of the page's entries only.
+    pub(crate) fn get_inlined_data_range(
+        &self,
+        table_id: &str,
+        after_sequence: i64,
+        through_sequence: i64,
+        max_bytes: usize,
+    ) -> Vec<InlinedData> {
+        let mut page: Vec<_> = self
+            .rows(table_id)
+            .inlined_data
+            .iter()
+            .filter(|(_, r)| r.seq > after_sequence && r.seq <= through_sequence)
+            .collect();
+        page.sort_by_key(|(_, r)| r.seq);
+        let end = crate::catalog::inlined_page_end(
+            page.iter().map(|(_, r)| (r.seq, r.raw_payload.len())),
+            max_bytes,
+        );
+        page.into_iter()
+            .filter(|(_, r)| end.is_some_and(|end| r.seq <= end))
+            .map(|(id, r)| InlinedData {
+                inlined_id: id.clone(),
+                table_id: table_id.to_string(),
+                partition_key: r.partition_key.clone(),
+                data_ipc: r.raw_payload.to_vec(),
+                encoding: crate::inline_payload::Encoding::from_recorded(r.encoding),
+                record_count: r.count,
+                sequence_number: r.seq,
+                created_at: r.created_at.clone(),
+            })
+            .collect()
     }
     pub(crate) fn get_inlined_data_for_partition(
         &self,
@@ -485,6 +647,7 @@ impl DatasetStateReader {
                 .values()
                 .map(|r| count(r.raw_payload.len()))
                 .collect::<CatalogResult<Vec<_>>>()?)?,
+            min_sequence: t.inlined_data.values().map(|r| r.seq).min(),
         })
     }
     pub(crate) fn get_inlined_deletes(&self, table_id: &str) -> Vec<InlinedDelete> {
@@ -530,7 +693,6 @@ impl DatasetStateReader {
             delete_file_bytes: sum(t.delete_files.values().map(|f| f.size))?,
             delete_file_tombstones: sum(t.delete_files.values().map(|f| f.count))?,
             snapshot_sequences: count(t.groups.len())?,
-            file_statistics_rows: count(t.file_stats.len())?,
             insert_records: count(t.insert_records.len())?,
             index_run_rows: count(t.index_runs.len())?,
             inlined_entries: inline.entry_count,
@@ -600,7 +762,18 @@ fn snapshot_file(table_id: &str, snapshot_id: &str, f: &proto::FileEntry) -> Sna
             rows: f.rows,
             blob: recorded.blob.clone(),
             schema: recorded.schema,
+            dictionary_columns: recorded.dictionary_columns.as_ref().map(|columns| {
+                columns
+                    .columns
+                    .iter()
+                    .map(|column| DictionaryColumn {
+                        name: column.name.clone(),
+                        max_values: column.max_values,
+                    })
+                    .collect()
+            }),
         }),
         partition_values: f.partition.as_ref().map(|p| p.values.clone()),
+        sketch_pending: false,
     }
 }

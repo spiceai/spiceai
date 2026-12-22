@@ -309,8 +309,7 @@ fn slice_tables(slice: &DatasetMetastoreSlice) -> (&[Vec<SliceValue>], Option<us
     let tables = slice
         .tables
         .get("cayenne_table")
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+        .map_or_default(Vec::as_slice);
     let name = slice_column("cayenne_table", "table_name");
     let parent = tables
         .iter()
@@ -769,8 +768,9 @@ impl SnapshotEngine for CayenneSnapshotEngine {
         let optional_files = dirs
             .iter()
             .find(|(dir, _)| *dir == self.data_dir_anchor)
-            .map(|(_, prefix)| persisted_run_files(&self.data_dir_anchor, prefix, &slice))
-            .unwrap_or_default();
+            .map_or_default(|(_, prefix)| {
+                persisted_run_files(&self.data_dir_anchor, prefix, &slice)
+            });
 
         Ok(DirectorySnapshotPlan {
             skip_relative_paths: skip,
@@ -3316,6 +3316,7 @@ mod tests {
                     deletion_type: DeletionType::KeyBased,
                     sequence_number: 0,
                     reinsert_sequence: None,
+                    inline: None,
                 })
                 .await
                 .expect("add delete file");
@@ -3545,7 +3546,7 @@ mod tests {
             &checkpointer,
             None,
             &schema(),
-            &Arc::new(tokio::sync::Mutex::new(())),
+            &Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             &TableReference::bare("trips"),
             &Arc::new(std::sync::atomic::AtomicI64::new(0)),
             ForceCreate(false),

@@ -438,6 +438,13 @@ fn declare_vortex_parallelism() {
     }
 }
 
+/// Frees the models the runtime's own engines still hold, for a process about to exit: ggml
+/// aborts one that exits with memory allocated on an Apple GPU.
+pub fn unload_models() {
+    #[cfg(feature = "llamacpp")]
+    llms_llamacpp::unload_all();
+}
+
 /// Run the runtime. `open_file_limit` is what raising the open file limit at
 /// startup did, logged once the runtime's subscriber is installed.
 pub async fn run(
@@ -504,9 +511,7 @@ pub async fn run(
 
     if !is_executor {
         // Resolve immediately from the local spicepod (or use default).
-        let config = runtime_config
-            .map(|rt| rt.telemetry.clone())
-            .unwrap_or_default();
+        let config = runtime_config.map_or_default(|rt| rt.telemetry.clone());
         if let Some(exporter) = &config.otel_exporter {
             runtime::otel_push_exporter::validate_exporter(exporter)
                 .map_err(|message| Error::InvalidOtelExporter { message })?;
@@ -707,15 +712,15 @@ pub async fn run(
         Some("sql_engine") | None => {
             // This needs to be created after tracing is set up, or else task_history events aren't emitted.
             //
-            // A pod that streams CDC changes or ingests OTLP logs runs its analytical
-            // queries at nice 5, so on a saturated host ingest writes, key lookups and
-            // the HTTP/gRPC runtime (nice 0) keep running promptly while analytics take
-            // the CPU they leave, and compaction and refresh (nice 10) still yield to
-            // analytics.
-            let ingests_otlp_logs = runtime::builder::ingests_otlp_logs(app.as_ref());
+            // A pod that streams CDC changes or ingests OTLP logs or traces runs its
+            // analytical queries at nice 5, so on a saturated host ingest writes, key
+            // lookups and the HTTP/gRPC runtime (nice 0) keep running promptly while
+            // analytics take the CPU they leave, and compaction and refresh (nice 10) still
+            // yield to analytics.
+            let ingests_otlp_records = runtime::builder::ingests_otlp_records(app.as_ref());
             let cpu_runtime =
-                if runtime::builder::streams_cdc_changes(app.as_ref()) || ingests_otlp_logs {
-                    if ingests_otlp_logs {
+                if runtime::builder::streams_cdc_changes(app.as_ref()) || ingests_otlp_records {
+                    if ingests_otlp_records {
                         runtime::builder::warm_global_rayon_pool();
                     }
                     ManagedTokioRuntime::builder().with_nice(5).build()
@@ -727,8 +732,18 @@ pub async fn run(
 
             rt.datafusion().set_cpu_runtime(cpu_runtime);
 
+            if ingests_otlp_records {
+                let ingest_runtime = ManagedTokioRuntime::builder()
+                    .with_thread_name("otlp-ingest")
+                    .with_worker_threads(cpu_budget::cpu_budget().ingest_runtime_worker_threads())
+                    .build()
+                    .boxed()
+                    .context(UnableToInitializeDatafusionTokioRuntimeSnafu)?;
+                rt.datafusion().set_ingest_runtime(ingest_runtime);
+            }
+
             // Queries that read a bounded set of rows by primary key run on their own
-            // small runtime, so a lookup does not queue behind the analytical queries
+            // runtime, so a lookup does not queue behind the analytical queries
             // that keep the CPU runtime's workers busy.
             let interactive_runtime = ManagedTokioRuntime::builder()
                 .with_thread_name("query-interactive")
@@ -918,6 +933,7 @@ pub async fn run(
         // apply path when ingest falls behind.
         accelerator_cayenne::register_cayenne_telemetry();
     }
+    accelerator_cayenne::check_test_settings();
 
     // The global meter provider is now final: either `init_metrics` replaced the
     // startup noop provider above, or metrics are not configured and the noop one
@@ -939,6 +955,16 @@ pub async fn run(
     )
     .await
     .context(UnableToInitializeTlsSnafu)?;
+
+    // Where other instances send this one what only the writer of an
+    // acceleration shared through `runtime.state.location` commits: the
+    // internal address it serves `PublisherService` at, when it serves it
+    // (`Runtime::serves_publisher`: `runtime.params.cayenne_vnext: enabled`,
+    // over cluster mTLS or under `--allow-insecure-connections`). Recorded before any
+    // dataset opens, so every writer lease it takes names it.
+    if let Some(endpoint) = rt.publisher_endpoint() {
+        util::instance_id::set_instance_endpoint(endpoint);
+    }
 
     // Wire SIGHUP -> tls_control.reload_all() once. Both public and
     // cluster TLS register on the same `TlsControl`, so a single signal
@@ -1628,14 +1654,12 @@ async fn resolve_otel_headers(
 
 /// `runtime.telemetry.properties` as resource attributes.
 fn telemetry_properties(properties: Option<&HashMap<String, String>>) -> Vec<KeyValue> {
-    properties
-        .map(|properties| {
-            properties
-                .iter()
-                .map(|(k, v)| KeyValue::new(k.clone(), v.clone()))
-                .collect()
-        })
-        .unwrap_or_default()
+    properties.map_or_default(|properties| {
+        properties
+            .iter()
+            .map(|(k, v)| KeyValue::new(k.clone(), v.clone()))
+            .collect()
+    })
 }
 
 /// The resource every exported signal describes this process with.

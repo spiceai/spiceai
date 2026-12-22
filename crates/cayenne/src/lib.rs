@@ -62,12 +62,20 @@ pub mod catalog_provider;
 pub mod cayenne_catalog;
 pub mod ddl;
 pub mod hll;
+/// The stored form of an inline entry's rows. Public for the crate's integration
+/// tests, which read stored entries back; not a stable API.
+#[doc(hidden)]
+pub mod inline_payload;
+pub mod json_shred;
 pub use ddl::CayenneDdlHandler;
 pub(crate) mod bounded_fifo;
 pub mod cte_materialization;
 pub mod dataset_storage;
 pub mod definition;
 pub mod disk_cache;
+/// Metastore placement of Cayenne full-text index runs.
+#[doc(hidden)]
+pub mod full_text_index;
 pub mod logical_optimizer;
 pub mod maintained_aggregate;
 pub mod metadata;
@@ -78,6 +86,15 @@ pub mod metastore_layout;
 #[doc(hidden)]
 pub mod __bench_clustering {
     pub use crate::provider::clustering::cluster_keys;
+}
+
+/// The write strategies Cayenne encodes its files with, re-exported for benchmarks only. Not a
+/// stable API.
+#[doc(hidden)]
+pub mod __bench_write_strategy {
+    pub use crate::provider::delta_encoding::{
+        AUTO_LIGHT_LEVEL, FULL_LEVEL, full_strategy_builder_for, write_strategy_for,
+    };
 }
 
 /// In-memory segment statistics pruning, re-exported for benchmarks only. Not a stable API.
@@ -110,6 +127,20 @@ pub(crate) mod resource_starvation;
 pub mod lookup_index {
     pub use crate::provider::IndexPersistence;
     pub use crate::provider::lookup_index::{LookupIndexCounters, LookupIndexVerification};
+}
+
+/// Predicate cache accounting, so a check can prove a scan answered an
+/// expensive conjunct from the cache. Not a stable API.
+#[doc(hidden)]
+pub mod predicate_cache {
+    pub use crate::provider::predicate_cache::PredicateCacheCounters;
+}
+
+/// Per-file aggregate cache accounting, so a check can prove a query answered
+/// data files from the cache. Not a stable API.
+#[doc(hidden)]
+pub mod file_aggregate_cache {
+    pub use crate::provider::file_aggregate_cache::FileAggregateCacheCounters;
 }
 
 /// Per-file scan statistics accounting, so a check can prove concurrent cold
@@ -158,16 +189,17 @@ pub use provider::{
     SlotAdvancer, SnapshotDirPins, TableStorage, TimeRetentionFilterBuilder, TransactionCommit,
     TransactionWriteToken, TxnTable, WritePermit, auto_keeps_small_tables_compacted,
     auto_key_deletes_reason, begin_compaction_shutdown, cap_global_encode_concurrency,
-    clear_global_mem_tier_pool_account, compaction_budget, compaction_budget_permits,
-    deregister_query_observations, drain_compaction_tasks, encode_budget_snapshot,
-    global_mem_tier_pool_account_bytes, global_mem_tier_total, global_mem_tier_used,
-    global_pk_keyset_total, global_pk_keyset_used, global_qph, in_flight_compaction_tasks,
-    record_global_query, record_query_latency, register_query_observations,
-    release_global_mem_tier_bytes, replica_lags, reset_compaction_shutdown,
-    set_compaction_runtime_env, set_compaction_runtime_handle, set_cpu_burstable,
-    set_global_encode_concurrency, set_global_mem_tier_bytes, set_global_mem_tier_pool_account,
-    set_global_memory_budget, set_global_pk_keyset_bytes, set_query_admission_governor,
-    try_reserve_global_mem_tier_bytes, update_global_mem_tier_total,
+    check_staged_test_settings, clear_global_mem_tier_pool_account, compaction_budget,
+    compaction_budget_permits, deregister_query_observations, drain_compaction_tasks,
+    encode_budget_snapshot, global_mem_tier_pool_account_bytes, global_mem_tier_total,
+    global_mem_tier_used, global_pk_keyset_total, global_pk_keyset_used, global_qph,
+    in_flight_compaction_tasks, record_global_query, record_query_latency,
+    register_query_observations, release_global_mem_tier_bytes, replica_lags,
+    reset_compaction_shutdown, set_compaction_runtime_env, set_compaction_runtime_handle,
+    set_cpu_burstable, set_global_encode_concurrency, set_global_mem_tier_bytes,
+    set_global_mem_tier_pool_account, set_global_memory_budget, set_global_pk_keyset_bytes,
+    set_query_admission_governor, set_scan_cache_budget, try_reserve_global_mem_tier_bytes,
+    update_global_mem_tier_total,
 };
 pub use schema::{CAYENNE_TYPE_REWRITE_RULES, transform_schema_for_vortex};
 

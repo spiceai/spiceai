@@ -31,7 +31,10 @@ use bytes::Bytes;
 use cayenne::metadata::{
     CdcDurability, CreateTableOptions, DeletionMode, ObjectStoreConfig, VortexConfig,
 };
-use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+use cayenne::metastore::object_native::{
+    Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
+};
+use cayenne::provider::InlineDeletionVectors;
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::stats::Precision;
@@ -244,6 +247,9 @@ struct Setup {
     faults: Arc<FaultStore>,
     data_url: String,
     data_prefix: String,
+    /// Whether the tables this setup builds carry small deletion vectors
+    /// inline in the record or always as objects.
+    deletion_vectors: InlineDeletionVectors,
 }
 
 fn schema() -> Arc<Schema> {
@@ -290,6 +296,7 @@ fn builder(
             store: Arc::clone(&setup.store),
         },
     )
+    .with_inline_deletion_vectors(setup.deletion_vectors)
 }
 
 async fn create(
@@ -331,6 +338,27 @@ async fn create_keyed_with_config(
     create_in(name, primary_key, on_conflict, vortex_config, "s3://bucket").await
 }
 
+/// [`create`] whose deletion vectors are always objects, never inline in the
+/// record, for a test of deletion-vector objects.
+async fn create_with_deletion_vector_objects(
+    name: &str,
+) -> (
+    Setup,
+    Arc<dyn MetadataCatalog>,
+    Arc<CayenneTableProvider>,
+    SessionContext,
+) {
+    create_in_with_deletion_vectors(
+        name,
+        &[],
+        None,
+        vortex_config(),
+        "s3://bucket",
+        InlineDeletionVectors::Never,
+    )
+    .await
+}
+
 /// [`create_keyed_with_config`] in the state location under `root`
 /// (`s3://bucket`, or `file://` for a local directory).
 async fn create_in(
@@ -339,6 +367,31 @@ async fn create_in(
     on_conflict: Option<OnConflict>,
     vortex_config: VortexConfig,
     root: &str,
+) -> (
+    Setup,
+    Arc<dyn MetadataCatalog>,
+    Arc<CayenneTableProvider>,
+    SessionContext,
+) {
+    create_in_with_deletion_vectors(
+        name,
+        primary_key,
+        on_conflict,
+        vortex_config,
+        root,
+        InlineDeletionVectors::default(),
+    )
+    .await
+}
+
+/// [`create_in`] with how its tables carry deletion vectors.
+async fn create_in_with_deletion_vectors(
+    name: &str,
+    primary_key: &[&str],
+    on_conflict: Option<OnConflict>,
+    vortex_config: VortexConfig,
+    root: &str,
+    deletion_vectors: InlineDeletionVectors,
 ) -> (
     Setup,
     Arc<dyn MetadataCatalog>,
@@ -359,6 +412,7 @@ async fn create_in(
         faults,
         data_url: format!("{root}/{data_prefix}"),
         data_prefix,
+        deletion_vectors,
     };
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let ctx = SessionContext::new();
@@ -504,6 +558,7 @@ async fn add_dataset_with_retention(
             },
         )
         .with_retention_filters(retention)
+        .with_inline_deletion_vectors(setup.deletion_vectors)
         .create(CreateTableOptions {
             table_name: name.to_string(),
             schema: schema(),
@@ -837,7 +892,7 @@ async fn a_truncated_data_file_is_an_error_not_fewer_rows() {
 /// without it would bring back the rows it deletes.
 #[tokio::test]
 async fn a_missing_deletion_vector_of_a_placed_dataset_is_an_error() {
-    let (setup, catalog, _table, _ctx) = create("unused").await;
+    let (setup, catalog, _table, _ctx) = create_with_deletion_vector_objects("unused").await;
     let (data_url, data_prefix, table, ctx) = add_dataset(&setup, &catalog, "keyed", &["id"]).await;
     run(&ctx, "INSERT INTO keyed VALUES (1, 10), (2, 20)").await;
     run(&ctx, "INSERT INTO keyed VALUES (1, 11)").await;
@@ -1390,6 +1445,7 @@ async fn sweep_with_failing_deletes(
         ctx.runtime_env(),
         config.clone(),
     )
+    .with_inline_deletion_vectors(InlineDeletionVectors::Never)
     .create(CreateTableOptions {
         table_name: name.to_string(),
         schema: schema(),
@@ -1430,6 +1486,7 @@ async fn sweep_with_failing_deletes(
     let table = Arc::new(
         crate::common::table_builder_on_store(Arc::clone(&catalog), ctx.runtime_env(), config)
             .with_context(CayenneContext::new(&merging, ctx.runtime_env(), name))
+            .with_inline_deletion_vectors(InlineDeletionVectors::Never)
             .open(name)
             .await
             .expect("reopen the table"),
@@ -1629,10 +1686,25 @@ struct KeyedSetup {
     bucket: Arc<InMemory>,
     data_url: String,
     data_prefix: String,
+    /// Whether the table carries small deletion vectors inline in the record
+    /// or always as objects.
+    deletion_vectors: InlineDeletionVectors,
 }
 
 impl KeyedSetup {
     async fn new(name: &str) -> (Self, ObjectNativeCatalog) {
+        Self::new_with_deletion_vectors(name, InlineDeletionVectors::default()).await
+    }
+
+    /// [`Self::new`] for a table whose deletion vectors are always objects.
+    async fn new_with_deletion_vector_objects(name: &str) -> (Self, ObjectNativeCatalog) {
+        Self::new_with_deletion_vectors(name, InlineDeletionVectors::Never).await
+    }
+
+    async fn new_with_deletion_vectors(
+        name: &str,
+        deletion_vectors: InlineDeletionVectors,
+    ) -> (Self, ObjectNativeCatalog) {
         let bucket = Arc::new(InMemory::new());
         let store: Arc<dyn ObjectStore> = Arc::clone(&bucket) as Arc<dyn ObjectStore>;
         let catalog = open_catalog(&store).await;
@@ -1643,6 +1715,7 @@ impl KeyedSetup {
                 bucket,
                 data_url: format!("s3://bucket/{data_prefix}"),
                 data_prefix,
+                deletion_vectors,
             },
             catalog,
         )
@@ -1675,6 +1748,7 @@ impl KeyedSetup {
                 store: Arc::clone(store),
             },
         )
+        .with_inline_deletion_vectors(self.deletion_vectors)
     }
 
     async fn create(
@@ -1969,6 +2043,321 @@ async fn a_file_durability_change_stream_reopens_from_the_store_alone() {
     change_stream_reopens_from_the_store_alone(CdcDurability::File).await;
 }
 
+/// The rows held inline, summed over the catalog's inline entries.
+async fn inline_row_count(catalog: &Arc<dyn MetadataCatalog>, table_id: &str) -> i64 {
+    catalog
+        .get_inlined_data(table_id)
+        .await
+        .expect("read the inline entries")
+        .iter()
+        .map(|entry| entry.record_count)
+        .sum()
+}
+
+/// Delete `ids` the way the change sink does for a single-column key: one
+/// `IN` list, whose keys the delete names in its key vectors.
+async fn cdc_delete_key_list(table: &Arc<CayenneTableProvider>, ids: &[i64]) {
+    let filter = col("id").in_list(ids.iter().map(|id| lit(*id)).collect(), false);
+    assert!(
+        table
+            .delete_from_cdc_fast(std::slice::from_ref(&filter))
+            .await
+            .expect("key delete")
+            .is_some(),
+        "the key delete path handles a keyed table"
+    );
+}
+
+/// A change stream's key-list delete leaves the inline entries as they were: its
+/// key vectors hide the deleted keys' inline rows (#17073). The rows stay hidden
+/// in the cached inline view that scans read, after a later append extends that
+/// view, after the orphaned-vector sweep runs with a data file newer than the
+/// vectors, through a reopen from the store alone, and once a flush writes the
+/// inline rows into a data file. Expected rows come from a model of the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_list_delete_hides_inline_rows_without_rewriting_them() {
+    let name = "cdc_inline_key_deletes";
+    let (setup, catalog) = KeyedSetup::new(name).await;
+    let store = setup.store(None);
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
+    let config = VortexConfig {
+        inline_max_rows: 100,
+        inline_max_bytes: 1 << 20,
+        inline_flush_max_rows: i64::MAX,
+        inline_flush_max_segments: i64::MAX,
+        inline_flush_max_bytes: i64::MAX,
+        ..cdc_config(CdcDurability::File)
+    };
+    let (table, ctx) = setup
+        .create(name, &store, Arc::clone(&catalog), config)
+        .await;
+    let table_id = table.table_id().to_string();
+    let mut model: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+    let expected = |model: &std::collections::BTreeMap<i64, i64>| {
+        model.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>()
+    };
+
+    // Four source transactions, each an inline entry.
+    for entry in 0..4_i64 {
+        let rows: Vec<(i64, i64)> = (1..=25).map(|i| (entry * 25 + i, i)).collect();
+        cdc_upsert(&table, &rows).await;
+        model.extend(rows);
+    }
+    assert_eq!(
+        inline_row_count(&catalog, &table_id).await,
+        100,
+        "the rows are inline"
+    );
+    // Read once, so the delete must take its rows out of a cached inline view.
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "seeded rows"
+    );
+
+    // Keys from three of the entries, and one no row holds.
+    let deleted = [3, 30, 31, 77, 100, 5_000];
+    cdc_delete_key_list(&table, &deleted).await;
+    for id in deleted {
+        model.remove(&id);
+    }
+    assert_eq!(
+        inline_row_count(&catalog, &table_id).await,
+        100,
+        "the delete left the inline entries as they were"
+    );
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after the delete"
+    );
+
+    // An append extends the cached view: deleted rows stay hidden, and a deleted
+    // key written again is visible.
+    cdc_upsert(&table, &[(30, -30), (200, 2)]).await;
+    model.insert(30, -30);
+    model.insert(200, 2);
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after an append"
+    );
+
+    // A write too large to inline is a data file newer than the delete's
+    // vectors, so only the inline rows they hide keep them from the sweep.
+    let vortex_before = setup.objects_ending_with(".vortex").await.len();
+    let large: Vec<(i64, i64)> = (10_000..10_500).map(|id| (id, id)).collect();
+    cdc_upsert(&table, &large).await;
+    model.extend(large);
+    assert!(
+        setup.objects_ending_with(".vortex").await.len() > vortex_before,
+        "the large write is a data file"
+    );
+    table.drain_orphan_dv_sweep(0).await;
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after the sweep"
+    );
+
+    table.quiesce().await;
+    drop((table, ctx));
+    let (table, ctx, _) = setup.reopen(name, &store).await;
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after a reopen from the store alone"
+    );
+
+    table
+        .checkpoint_inlined_data()
+        .await
+        .expect("flush the inline rows");
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after the flush"
+    );
+    table.quiesce().await;
+    drop((table, ctx));
+    let (_table, ctx, _) = setup.reopen(name, &store).await;
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after the flush and a reopen"
+    );
+}
+
+/// A seq-prefix bake after a change stream's key-list delete keeps the deleted
+/// keys' inline rows hidden: it prunes no tombstone at or above the oldest
+/// inline row, since the inline entries still hold the rows those tombstones
+/// hide (#17073). Expected rows come from a model of the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bake_keeps_the_key_deletes_that_hide_inline_rows() {
+    let name = "cdc_inline_key_deletes_bake";
+    let (setup, catalog) = KeyedSetup::new(name).await;
+    let store = setup.store(None);
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
+    let config = VortexConfig {
+        inline_max_rows: 100,
+        inline_max_bytes: 1 << 20,
+        inline_flush_max_rows: i64::MAX,
+        inline_flush_max_segments: i64::MAX,
+        inline_flush_max_bytes: i64::MAX,
+        ..cdc_config(CdcDurability::File)
+    };
+    let (table, ctx) = setup
+        .create(name, &store, Arc::clone(&catalog), config)
+        .await;
+    let table_id = table.table_id().to_string();
+    let mut model: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+    let expected = |model: &std::collections::BTreeMap<i64, i64>| {
+        model.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>()
+    };
+
+    for entry in 0..2_i64 {
+        let rows: Vec<(i64, i64)> = (1..=25).map(|i| (entry * 25 + i, i)).collect();
+        cdc_upsert(&table, &rows).await;
+        model.extend(rows);
+    }
+    let deleted = [3, 30, 31];
+    cdc_delete_key_list(&table, &deleted).await;
+    for id in deleted {
+        model.remove(&id);
+    }
+    assert_eq!(
+        inline_row_count(&catalog, &table_id).await,
+        50,
+        "the delete left the inline entries as they were"
+    );
+
+    // Writes too large to inline, each a data file in its own protected
+    // snapshot newer than the delete, so the bake's cutoff passes the delete.
+    for batch in 0..8_i64 {
+        let rows: Vec<(i64, i64)> = (0..500)
+            .map(|i| (10_000 + batch * 1_000 + i, batch))
+            .collect();
+        cdc_upsert(&table, &rows).await;
+        model.extend(rows);
+    }
+
+    // The first read is after the bake, so the inline view is built against
+    // the deletion index the bake pruned.
+    assert!(
+        table
+            .bake_seq_prefix_protected_snapshots()
+            .await
+            .expect("bake"),
+        "the bake commits with this many protected snapshots"
+    );
+    assert_eq!(
+        inline_row_count(&catalog, &table_id).await,
+        50,
+        "the bake leaves the inline rows inline"
+    );
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after the bake"
+    );
+    table.drain_orphan_dv_sweep(0).await;
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after the bake and the sweep"
+    );
+
+    table.quiesce().await;
+    drop((table, ctx));
+    let (_table, ctx, _) = setup.reopen(name, &store).await;
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        expected(&model),
+        "rows after a reopen from the store alone"
+    );
+}
+
+/// The rows a `DELETE FROM {name} WHERE id = {id}` statement reports deleting.
+async fn sql_delete_count(ctx: &SessionContext, name: &str, id: i64) -> u64 {
+    let batches = ctx
+        .sql(&format!("DELETE FROM {name} WHERE id = {id}"))
+        .await
+        .expect("plan the delete")
+        .collect()
+        .await
+        .expect("execute the delete");
+    batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::UInt64Array>()
+        .expect("count")
+        .value(0)
+}
+
+/// In one change-stream burst's same-record scope, a key-list delete that left
+/// the inline entries as they were is seen as applied by the scope's later
+/// writes: a later `DELETE` of a key it removed deletes nothing, while one of a
+/// live key deletes it (#17073). The expected counts are the serial order of the
+/// statements.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_reads_its_key_list_delete_of_inline_rows_as_applied() {
+    let name = "cdc_inline_scope_deletes";
+    let (setup, catalog) = KeyedSetup::new(name).await;
+    let store = setup.store(None);
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
+    let config = VortexConfig {
+        inline_max_rows: 100,
+        inline_max_bytes: 1 << 20,
+        inline_flush_max_rows: i64::MAX,
+        inline_flush_max_segments: i64::MAX,
+        inline_flush_max_bytes: i64::MAX,
+        ..cdc_config(CdcDurability::File)
+    };
+    let (table, ctx) = setup
+        .create(name, &store, Arc::clone(&catalog), config)
+        .await;
+    let table_id = table.table_id().to_string();
+    cdc_upsert(&table, &[(1, 10), (2, 20), (3, 30)]).await;
+
+    let (counts, after_commit) = cayenne::catalog::with_same_record_commits(async {
+        cdc_delete_key_list(&table, &[1]).await;
+        assert_eq!(
+            inline_row_count(&catalog, &table_id).await,
+            3,
+            "the delete left the inline entry as it was"
+        );
+        (
+            sql_delete_count(&ctx, name, 1).await,
+            sql_delete_count(&ctx, name, 2).await,
+        )
+    })
+    .await;
+    catalog
+        .commit_pending_for(&table_id)
+        .await
+        .expect("commit the scope");
+    after_commit.run().await;
+
+    assert_eq!(
+        counts,
+        (0, 1),
+        "rows a later delete of the scope removes: the deleted key, then a live one"
+    );
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        vec![(3, 30)],
+        "rows after the scope"
+    );
+    table.quiesce().await;
+    drop((table, ctx));
+    let (_table, ctx, _) = setup.reopen(name, &store).await;
+    assert_eq!(
+        sorted_rows(&ctx, name).await,
+        vec![(3, 30)],
+        "rows after a reopen from the store alone"
+    );
+}
+
 /// A checkpoint of a RAM tier that holds the deletes of many source transactions
 /// writes one deletion-vector object for its pure deletes and one for its
 /// re-inserted keys, not one per transaction, and the rows stay exact through a
@@ -2041,7 +2430,7 @@ async fn deletion_vectors_are_read_concurrently_at_open() {
     const UPSERTS: i64 = 200;
     const DELAY: Duration = Duration::from_millis(20);
     let name = "dv_open";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     // No compaction, so every vector the upserts write is still there at open.
@@ -2104,7 +2493,7 @@ async fn deletion_vectors_are_read_concurrently_at_open() {
 async fn a_failed_deletion_vector_read_at_open_is_an_error_not_more_rows() {
     const UPSERTS: i64 = 20;
     let name = "dv_fault";
-    let (setup, catalog) = KeyedSetup::new(name).await;
+    let (setup, catalog) = KeyedSetup::new_with_deletion_vector_objects(name).await;
     let store = setup.store(None);
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
     let (table, ctx) = setup
@@ -4492,7 +4881,7 @@ async fn retention_of_a_placed_dataset_lists_nothing() {
 /// table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_placed_table_writes_flat_keys() {
-    let (setup, catalog, table, ctx) = create("flat").await;
+    let (setup, catalog, table, ctx) = create_with_deletion_vector_objects("flat").await;
     for first in [1, 1001] {
         run(
             &ctx,
@@ -4511,6 +4900,7 @@ async fn a_placed_table_writes_flat_keys() {
     let table_prefix = format!("{}/{table_id}/", setup.data_prefix);
     let mut data = std::collections::BTreeSet::new();
     let mut deletions = std::collections::BTreeSet::new();
+    let mut blobs = std::collections::BTreeSet::new();
     let mut other = Vec::new();
     for key in data_objects(&setup).await {
         match key.strip_prefix(&table_prefix) {
@@ -4527,6 +4917,9 @@ async fn a_placed_table_writes_flat_keys() {
                     && name.matches('/').count() == 1 =>
             {
                 deletions.insert(name.to_string());
+            }
+            Some(name) if name.starts_with("blobs/") && name.matches('/').count() == 1 => {
+                blobs.insert(name.to_string());
             }
             _ => other.push(key),
         }
@@ -4551,6 +4944,16 @@ async fn a_placed_table_writes_flat_keys() {
                 .to_string()
         })
         .collect();
+    // The metastore's blobs (schema, statistics, NDV sketches) are stored
+    // under the table too, each named by the state, live or retired.
+    let named_blobs: std::collections::BTreeSet<String> = catalog
+        .committed_file_keys(&table_id)
+        .await
+        .expect("committed keys")
+        .expect("settled state")
+        .into_iter()
+        .filter(|key| key.starts_with("blobs/"))
+        .collect();
     assert_eq!(
         (
             other,
@@ -4558,6 +4961,7 @@ async fn a_placed_table_writes_flat_keys() {
             deletions.len(),
             named == data,
             named_deletions == deletions,
+            !blobs.is_empty() && named_blobs == blobs,
             count_and_sum(&ctx, "flat").await,
         ),
         (
@@ -4566,9 +4970,10 @@ async fn a_placed_table_writes_flat_keys() {
             1,
             true,
             true,
+            true,
             (1900, expected_sum(1, 2000) - expected_sum(100, 199)),
         ),
-        "no object outside the table's flat keys; data {data:?} vs manifest {named:?}, deletion vectors {deletions:?} vs committed {named_deletions:?}"
+        "no object outside the table's flat keys; data {data:?} vs manifest {named:?}, deletion vectors {deletions:?} vs committed {named_deletions:?}, blobs {blobs:?} vs committed {named_blobs:?}"
     );
 }
 
@@ -4595,7 +5000,14 @@ async fn a_subset_compaction_copies_nothing() {
     let table_id = table.metadata().table_id.clone();
     // No pass runs during the appends: the one below is the one measured.
     let held = table.hold_compaction().await;
-    for first in (1..=6000).step_by(500) {
+    // One file of 10,000 rows, too large for the pass to merge beside the files it
+    // picks, so the pass carries it under its key, then twelve files of 500 rows.
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 10000)",
+    )
+    .await;
+    for first in (10_001..=16_000).step_by(500) {
         run(
             &ctx,
             &format!(
@@ -4610,10 +5022,22 @@ async fn a_subset_compaction_copies_nothing() {
         .await
         .expect("stored table")
         .current_snapshot_id;
-    let source_files: std::collections::BTreeSet<String> = catalog
+    let source_manifest = catalog
         .get_snapshot_files(&table_id, &before)
         .await
-        .expect("source manifest")
+        .expect("source manifest");
+    // A pass of a table with no primary key merges, past the files it picks, only
+    // files under a sixteenth of the Small tier's bound (256 KiB at a 1 MiB target).
+    let large: Vec<i64> = source_manifest
+        .iter()
+        .map(|file| file.file_size_bytes)
+        .filter(|size| *size >= 16 * 1024)
+        .collect();
+    assert!(
+        large.len() == 1 && large[0] < 256 * 1024,
+        "precondition: one small file too large to merge past the pick ({large:?})"
+    );
+    let source_files: std::collections::BTreeSet<String> = source_manifest
         .into_iter()
         .map(|file| file.file_path)
         .collect();
@@ -4703,8 +5127,8 @@ async fn a_subset_compaction_copies_nothing() {
             true,
             true,
             true,
-            (6000, expected_sum(1, 6000)),
-            (6000, expected_sum(1, 6000)),
+            (16_000, expected_sum(1, 16_000)),
+            (16_000, expected_sum(1, 16_000)),
         ),
         "compacted by the subset path, copies, a new snapshot, the picked files retired ({retired:?}) and the others named ({named:?}), the earlier reader's rows, rows"
     );
@@ -4725,7 +5149,7 @@ async fn a_subset_compaction_copies_nothing() {
     );
     assert_eq!(
         count_and_sum(&ctx, "events").await,
-        (6000, expected_sum(1, 6000))
+        (16_000, expected_sum(1, 16_000))
     );
     drop(settled);
 }
@@ -5108,7 +5532,6 @@ async fn statistics_after_overwrite_race_then_restart(update_first: bool, overwr
         .expect("data prefix")
         .to_string();
     let head = format!("{log}/head");
-    let blobs = format!("{log}/objects/blobs/");
     let hold_next_commit = || {
         let head = head.clone();
         setup
@@ -5123,6 +5546,8 @@ async fn statistics_after_overwrite_race_then_restart(update_first: bool, overwr
     .await;
     table.flush_pending_maintenance().await.expect("flush");
     let table_id = catalog.get_table("orders").await.expect("table").table_id;
+    // The table's blobs, each created once under its directory.
+    let blobs = format!("{}/{table_id}/blobs/", setup.data_prefix);
     let recorded = catalog
         .get_table_statistics(&table_id)
         .await
@@ -5162,7 +5587,7 @@ async fn statistics_after_overwrite_race_then_restart(update_first: bool, overwr
     let (overwrite, update, first) = if update_first {
         let prefix = blobs.clone();
         setup.faults.arm(
-            Op::Put,
+            Op::Create,
             move |path| path.as_ref().starts_with(prefix.as_str()),
             Fault::Hold,
         );
@@ -5309,6 +5734,84 @@ async fn statistics_update_during_an_empty_overwrite_commit_keeps_no_count_acros
     statistics_after_overwrite_race_then_restart(false, 0).await;
 }
 
+/// A table's column statistics (bounds and null counts), which change with
+/// nearly every write, ride in its statistics record instead of as an object
+/// each (#16906): writes that widen a bound but move no distinct-value
+/// estimate past its publish threshold store no blob, yet the record states
+/// every write's statistics, and a reopen reads them back.
+#[tokio::test]
+async fn column_statistics_ride_in_the_statistics_record() {
+    let (setup, catalog, table, ctx) = create("inline_stats").await;
+    let table_id = table.metadata().table_id.clone();
+    let blobs = format!("{}/{table_id}/blobs/", setup.data_prefix);
+    let schema = schema();
+    // `(rows, exact, max id, max v)` of the table's statistics record.
+    let recorded = async |catalog: &Arc<dyn MetadataCatalog>| {
+        let stats = catalog
+            .get_table_statistics(&table_id)
+            .await
+            .expect("read statistics")
+            .expect("the table has a statistics record");
+        let columns = cayenne::stats::file_statistics_to_df(
+            &cayenne::stats::deserialize_file_statistics(&stats.statistics_blob, &schema)
+                .expect("the column statistics read"),
+            &schema,
+            stats.num_rows,
+        )
+        .column_statistics;
+        (
+            stats.num_rows,
+            stats.num_rows_exact,
+            columns[0].max_value.get_value().cloned(),
+            columns[1].max_value.get_value().cloned(),
+        )
+    };
+    run(
+        &ctx,
+        "INSERT INTO inline_stats SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+
+    // Each write widens `v`'s maximum, changing the column statistics, and
+    // adds one distinct `v` (1%), below the 10% that publishes new sketches.
+    let before = setup.faults.log().len();
+    for k in 1..=5 {
+        run(
+            &ctx,
+            &format!("INSERT INTO inline_stats VALUES (1, {})", 1_000 + k),
+        )
+        .await;
+        table.flush_pending_maintenance().await.expect("flush");
+    }
+    let blob_puts: Vec<String> = setup.faults.log()[before..]
+        .iter()
+        .filter(|request| request.op == Op::Create && request.path.as_ref().starts_with(&blobs))
+        .map(|request| request.path.to_string())
+        .collect();
+    assert_eq!(blob_puts, Vec::<String>::new(), "the writes store no blob");
+    let expected = (
+        105,
+        true,
+        Some(datafusion::scalar::ScalarValue::Int64(Some(100))),
+        Some(datafusion::scalar::ScalarValue::Int64(Some(1_005))),
+    );
+    assert_eq!(
+        recorded(&catalog).await,
+        expected,
+        "the record states every write's statistics"
+    );
+
+    // The writes' files are unsketched (their sketches were carried), so the
+    // reopen stops trusting the count as exact; the statistics stay.
+    let (reopened, _table, _ctx) = reopen_in(&setup.store, &setup.data_url, "inline_stats").await;
+    assert_eq!(
+        recorded(&reopened).await,
+        (105, false, expected.2, expected.3),
+        "a reopen reads the statistics back from the record"
+    );
+}
+
 /// An overwrite records its statistics in its own commit: the refresh makes
 /// one log head commit, and stores the statistics blobs before it.
 #[tokio::test]
@@ -5320,7 +5823,9 @@ async fn an_overwrite_records_its_statistics_in_its_own_commit() {
         .expect("data prefix")
         .to_string();
     let head = format!("{log}/head");
-    let blobs = format!("{log}/objects/blobs/");
+    let table_id = table.metadata().table_id.clone();
+    // The table's blobs, each created once under its directory.
+    let blobs = format!("{}/{table_id}/blobs/", setup.data_prefix);
     run(
         &ctx,
         "INSERT INTO refreshed SELECT value AS id, value * 10 AS v FROM generate_series(1, 1000)",
@@ -5344,7 +5849,9 @@ async fn an_overwrite_records_its_statistics_in_its_own_commit() {
     let blob_puts: Vec<usize> = requests
         .iter()
         .enumerate()
-        .filter(|(_, request)| request.op == Op::Put && request.path.as_ref().starts_with(&blobs))
+        .filter(|(_, request)| {
+            request.op == Op::Create && request.path.as_ref().starts_with(&blobs)
+        })
         .map(|(position, _)| position)
         .collect();
     assert_eq!(
@@ -5356,11 +5863,6 @@ async fn an_overwrite_records_its_statistics_in_its_own_commit() {
         !blob_puts.is_empty() && blob_puts.iter().all(|put| *put < commits[0]),
         "the statistics blobs are stored before the commit: blob PUTs at {blob_puts:?}, commit at {commits:?}"
     );
-    let table_id = catalog
-        .get_table("refreshed")
-        .await
-        .expect("table")
-        .table_id;
     let stored = catalog
         .get_table_statistics(&table_id)
         .await
@@ -5371,4 +5873,639 @@ async fn an_overwrite_records_its_statistics_in_its_own_commit() {
         count_and_sum(&ctx, "refreshed").await,
         (10, expected_sum(1, 10))
     );
+}
+
+/// The NDV sketches the table's statistics record publishes.
+async fn published_ndv(catalog: &Arc<dyn MetadataCatalog>, table_id: &str) -> Vec<u8> {
+    catalog
+        .get_table_statistics(table_id)
+        .await
+        .expect("read the statistics")
+        .and_then(|stats| stats.ndv_sketches)
+        .expect("the record has NDV sketches")
+}
+
+/// A full compaction re-sketches every row it rewrites, so its statistics
+/// record publishes them and names every file it wrote as sketched: the files
+/// a carried write left unsketched, and that the compaction replaced, are not
+/// read again at the next open.
+#[tokio::test]
+async fn a_full_compaction_publishes_and_sketches_every_file_it_writes() {
+    let (_setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 10000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    let first = published_ndv(&catalog, &table_id).await;
+    // 6% more distinct values: below the publish threshold, so carried.
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(10001, 10600)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    assert_eq!(
+        published_ndv(&catalog, &table_id).await,
+        first,
+        "precondition: the second write's sketches are carried, not published"
+    );
+    assert!(
+        !catalog
+            .unsketched_files(&table_id)
+            .await
+            .expect("read")
+            .is_empty(),
+        "precondition: the second write's files are unsketched"
+    );
+
+    assert!(
+        table.force_full_compaction().await.expect("compact"),
+        "the full compaction commits"
+    );
+    table.flush_pending_maintenance().await.expect("flush");
+
+    assert_eq!(
+        catalog.unsketched_files(&table_id).await.expect("read"),
+        Vec::<String>::new(),
+        "the compaction's record names every file it wrote"
+    );
+    assert_eq!(
+        cayenne::hll::NdvSketches::deserialize(&published_ndv(&catalog, &table_id).await)
+            .expect("the sketches read"),
+        id_and_value_sketches(1..=10_600),
+        "the published sketches hold every row the compaction rewrote"
+    );
+    table.quiesce().await;
+}
+
+/// A write whose distinct counts moved too little to publish is carried in
+/// memory, and its files stay unsketched in the metastore; an instance that
+/// stops without publishing them (a crash: no quiesce) loses the carried
+/// counts, and the writer that opens the table next sketches those files
+/// again and publishes them.
+#[tokio::test]
+async fn distinct_counts_a_stopped_writer_did_not_publish_are_sketched_again_at_open() {
+    let (setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 10000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    assert_eq!(
+        catalog.unsketched_files(&table_id).await.expect("read"),
+        Vec::<String>::new(),
+        "the published record named the first write's files"
+    );
+    let first = published_ndv(&catalog, &table_id).await;
+
+    // 6% more distinct values: below the publish threshold, so carried.
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(10001, 10600)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    assert_eq!(
+        published_ndv(&catalog, &table_id).await,
+        first,
+        "precondition: the second write's sketches are carried, not published"
+    );
+    let unsketched = catalog.unsketched_files(&table_id).await.expect("read");
+    assert!(
+        !unsketched.is_empty(),
+        "the second write's files are unsketched until a record names them"
+    );
+
+    // Stop without quiescing, then open from the store alone.
+    drop(ctx);
+    drop(table);
+    drop(catalog);
+    let reopened: Arc<dyn MetadataCatalog> = Arc::new(open_catalog(&setup.store).await);
+    let ctx = SessionContext::new();
+    let table = builder(&setup, Arc::clone(&reopened), &ctx)
+        .open("events")
+        .await
+        .expect("reopen the table");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !reopened
+        .unsketched_files(&table_id)
+        .await
+        .expect("read")
+        .is_empty()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the open sketches the unsketched files {unsketched:?} again"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        cayenne::hll::NdvSketches::deserialize(&published_ndv(&reopened, &table_id).await)
+            .expect("the sketches read"),
+        id_and_value_sketches(1..=10_600),
+        "the published sketches hold the rows of both writes"
+    );
+    table.quiesce().await;
+}
+
+/// A writer that stops after its rows commit but before any statistics record
+/// leaves the table with no record and its files unsketched. The re-sketch at
+/// the next open publishes their distinct counts, but it measured only those
+/// files, so the count it records is never claimed exact.
+#[tokio::test]
+async fn a_re_sketch_with_no_statistics_record_claims_no_exact_count() {
+    let (setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+    )
+    .await;
+    assert_eq!(
+        catalog
+            .get_table_statistics(&table_id)
+            .await
+            .expect("read")
+            .map(|s| (s.num_rows, s.num_rows_exact)),
+        None,
+        "precondition: no statistics record is persisted yet"
+    );
+    assert!(
+        !catalog
+            .unsketched_files(&table_id)
+            .await
+            .expect("read")
+            .is_empty(),
+        "precondition: the write's files are unsketched"
+    );
+
+    // Stop without quiescing, then open from the store alone.
+    drop(ctx);
+    drop(table);
+    drop(catalog);
+    let reopened: Arc<dyn MetadataCatalog> = Arc::new(open_catalog(&setup.store).await);
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        builder(&setup, Arc::clone(&reopened), &ctx)
+            .open("events")
+            .await
+            .expect("reopen the table"),
+    );
+    ctx.register_table("events", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register the reopened table");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !reopened
+        .unsketched_files(&table_id)
+        .await
+        .expect("read")
+        .is_empty()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the open sketches the unsketched files again"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let stored = reopened
+        .get_table_statistics(&table_id)
+        .await
+        .expect("read")
+        .map(|s| (s.num_rows, s.num_rows_exact));
+    assert!(
+        !matches!(stored, Some((_, true))),
+        "the re-sketch measured only the unsketched files, so it claims no exact count; stored {stored:?} with 100 rows live"
+    );
+    assert_eq!(
+        count_and_sum(&ctx, "events").await,
+        (100, expected_sum(1, 100))
+    );
+    table.quiesce().await;
+}
+
+/// A writer that stops after an append's rows commit but before its count is
+/// recorded leaves the table's exact count short of the live rows. The writer
+/// that opens the table next finds the append's files unsketched and never
+/// serves or records the short count as exact: `COUNT(*)` counts every live
+/// row, before and after the re-sketch.
+#[tokio::test]
+async fn an_append_whose_count_was_never_recorded_is_not_served_exact_after_a_restart() {
+    let (setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 10000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    let stored = |catalog: Arc<dyn MetadataCatalog>| {
+        let table_id = table_id.clone();
+        async move {
+            catalog
+                .get_table_statistics(&table_id)
+                .await
+                .expect("read the statistics")
+                .map(|stats| (stats.num_rows, stats.num_rows_exact))
+        }
+    };
+    assert_eq!(
+        stored(Arc::clone(&catalog)).await,
+        Some((10_000, true)),
+        "precondition: the first write's count is recorded exact"
+    );
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(10001, 10600)",
+    )
+    .await;
+    assert_eq!(
+        stored(Arc::clone(&catalog)).await,
+        Some((10_000, true)),
+        "precondition: the second write's count is not recorded yet"
+    );
+
+    // Stop without quiescing, then open from the store alone.
+    drop(ctx);
+    drop(table);
+    drop(catalog);
+    let (reopened_catalog, reopened, reopened_ctx) =
+        reopen_in(&setup.store, &setup.data_url, "events").await;
+    let optimizer_rows = reopened.optimizer_table_statistics().map(|s| s.num_rows);
+    assert!(
+        !matches!(optimizer_rows, Some(Precision::Exact(rows)) if rows != 10_600),
+        "the open serves no short exact count: {optimizer_rows:?}"
+    );
+    assert_eq!(
+        count_star_and_scanned(&reopened_ctx, "events").await,
+        (10_600, 10_600),
+        "COUNT(*) after the restart counts every live row"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !reopened_catalog
+        .unsketched_files(&table_id)
+        .await
+        .expect("read")
+        .is_empty()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the open sketches the unsketched files again"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after = stored(Arc::clone(&reopened_catalog)).await;
+    assert!(
+        after.is_none_or(|(rows, exact)| rows == 10_600 || !exact),
+        "the record counts the live rows or claims no exact count: {after:?}"
+    );
+    assert_eq!(
+        count_star_and_scanned(&reopened_ctx, "events").await,
+        (10_600, 10_600),
+        "COUNT(*) after the re-sketch counts every live row"
+    );
+    reopened.quiesce().await;
+}
+
+/// [`an_append_whose_count_was_never_recorded_is_not_served_exact_after_a_restart`]
+/// for a replica: it cannot record the distrust, and following the head
+/// reloads the record that still claims the short count exact, which must
+/// not make it exact again.
+#[tokio::test]
+async fn a_replica_does_not_serve_a_short_exact_count_after_following_the_head() {
+    let (setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 10000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(10001, 10600)",
+    )
+    .await;
+    assert_eq!(
+        catalog
+            .get_table_statistics(&table_id)
+            .await
+            .expect("read the statistics")
+            .map(|stats| (stats.num_rows, stats.num_rows_exact)),
+        Some((10_000, true)),
+        "precondition: the second write's count is not recorded yet"
+    );
+    drop(ctx);
+    drop(table);
+    drop(catalog);
+
+    let replica_catalog = ObjectNativeCatalog::open_or_create_at_with_config(
+        Arc::clone(&setup.store),
+        Path::from(CATALOG),
+        "s3://bucket/state/cayenne/v1",
+        NativeCatalogConfig {
+            access: Access::Replica,
+            ..NativeCatalogConfig::default()
+        },
+    )
+    .await
+    .expect("open the replica catalog");
+    replica_catalog.init().await.expect("init");
+    let replica_catalog: Arc<dyn MetadataCatalog> = Arc::new(replica_catalog);
+    let replica_ctx = SessionContext::new();
+    let replica = Arc::new(
+        builder(&setup, Arc::clone(&replica_catalog), &replica_ctx)
+            .open("events")
+            .await
+            .expect("open the replica's table"),
+    );
+    replica_ctx
+        .register_table("events", Arc::clone(&replica) as Arc<dyn TableProvider>)
+        .expect("register the replica's table");
+    let short_exact = |replica: &CayenneTableProvider| {
+        matches!(
+            replica.optimizer_table_statistics().map(|s| s.num_rows),
+            Some(Precision::Exact(rows)) if rows != 10_600
+        )
+    };
+    assert!(
+        !short_exact(&replica),
+        "the open serves no short exact count"
+    );
+    replica
+        .follow_committed_revision()
+        .await
+        .expect("follow the head");
+    assert!(
+        !short_exact(&replica),
+        "following the head serves no short exact count: {:?}",
+        replica.optimizer_table_statistics().map(|s| s.num_rows)
+    );
+    assert_eq!(
+        count_star_and_scanned(&replica_ctx, "events").await,
+        (10_600, 10_600),
+        "COUNT(*) on the replica counts every live row"
+    );
+}
+
+/// Sketches of `ids` in column 0 and of `id * 10` in column 1, built straight
+/// from the values rather than through a write.
+fn id_and_value_sketches(ids: std::ops::RangeInclusive<i64>) -> cayenne::hll::NdvSketches {
+    let mut sketches = cayenne::hll::NdvSketches::new();
+    for id in ids {
+        sketches.entry(0).add_i128(i128::from(id));
+        sketches.entry(1).add_i128(i128::from(id * 10));
+    }
+    sketches
+}
+
+/// An inline flush moves buffered rows into a data file and adds their
+/// distinct-value sketches to the table's statistics record: the record names
+/// the file it wrote as sketched, so the next open does not find it
+/// unsketched, stop serving the row count as exact, and read it again.
+#[tokio::test]
+async fn an_inline_flush_names_the_files_it_writes_as_sketched() {
+    let (_setup, catalog, table, ctx) = create_with_config(
+        "events",
+        VortexConfig {
+            inline_max_rows: 10_000,
+            inline_max_bytes: 64 * 1024 * 1024,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    assert_eq!(
+        table
+            .checkpoint_inlined_data()
+            .await
+            .expect("flush the inline rows"),
+        100,
+        "precondition: the rows were buffered inline and the flush wrote them"
+    );
+    table.flush_pending_maintenance().await.expect("flush");
+
+    assert_eq!(
+        count_and_sum(&ctx, "events").await,
+        (100, expected_sum(1, 100))
+    );
+    assert_eq!(
+        catalog
+            .unsketched_files(&table_id)
+            .await
+            .expect("read the unsketched files"),
+        Vec::<String>::new(),
+        "the flush's statistics record names the file it wrote"
+    );
+    assert_eq!(
+        cayenne::hll::NdvSketches::deserialize(&published_ndv(&catalog, &table_id).await)
+            .expect("the sketches read"),
+        id_and_value_sketches(1..=100),
+        "the published sketches hold the flushed rows"
+    );
+
+    // The same rows again: their flush adds nothing to the published
+    // sketches, and its record still names the file it wrote.
+    let published = published_ndv(&catalog, &table_id).await;
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    assert_eq!(
+        table
+            .checkpoint_inlined_data()
+            .await
+            .expect("flush the inline rows"),
+        100,
+        "precondition: the repeated rows were buffered inline and the flush wrote them"
+    );
+    table.flush_pending_maintenance().await.expect("flush");
+    assert_eq!(
+        published_ndv(&catalog, &table_id).await,
+        published,
+        "precondition: the repeated rows add nothing to the published sketches"
+    );
+    assert_eq!(
+        count_and_sum(&ctx, "events").await,
+        (200, 2 * expected_sum(1, 100))
+    );
+    assert_eq!(
+        catalog
+            .unsketched_files(&table_id)
+            .await
+            .expect("read the unsketched files"),
+        Vec::<String>::new(),
+        "the second flush's record names the file it wrote"
+    );
+}
+
+/// A staged append (the path a write-through dataset takes) records its rows'
+/// statistics once they are visible: the published sketches hold every row,
+/// and its files are not left unsketched.
+#[tokio::test]
+async fn a_staged_append_publishes_its_distinct_counts() {
+    let (_setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 10000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+
+    // 20% more distinct values: past the publish threshold.
+    let rows: Vec<(i64, i64)> = (10_001..=12_000).map(|id| (id, id * 10)).collect();
+    let batch = rows_batch(&rows);
+    let stream: datafusion::execution::SendableRecordBatchStream = Box::pin(
+        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ),
+    );
+    let staged = table
+        .begin_staged_append(stream, 1)
+        .await
+        .expect("stage the append");
+    staged.commit().await.expect("commit the append");
+    table.flush_pending_maintenance().await.expect("flush");
+
+    assert_eq!(
+        count_and_sum(&ctx, "events").await,
+        (12_000, expected_sum(1, 12_000))
+    );
+    assert_eq!(
+        cayenne::hll::NdvSketches::deserialize(&published_ndv(&catalog, &table_id).await)
+            .expect("the sketches read"),
+        id_and_value_sketches(1..=12_000),
+        "the published sketches hold the staged rows"
+    );
+    assert_eq!(
+        catalog
+            .get_table_statistics(&table_id)
+            .await
+            .expect("read the statistics")
+            .map(|stats| (stats.num_rows, stats.num_rows_exact)),
+        Some((12_000, true)),
+        "the record counts the staged rows"
+    );
+    assert_eq!(
+        catalog.unsketched_files(&table_id).await.expect("read"),
+        Vec::<String>::new(),
+        "the published record names the staged append's files"
+    );
+    table.quiesce().await;
+}
+
+/// A staged append into an empty table records the rows it made live as the
+/// table's exact count, not the empty table's zero.
+#[tokio::test]
+async fn a_staged_append_into_an_empty_table_counts_its_rows() {
+    let (_setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    let rows: Vec<(i64, i64)> = (1..=2_000).map(|id| (id, id * 10)).collect();
+    let batch = rows_batch(&rows);
+    let stream: datafusion::execution::SendableRecordBatchStream = Box::pin(
+        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ),
+    );
+    table
+        .begin_staged_append(stream, 1)
+        .await
+        .expect("stage the append")
+        .commit()
+        .await
+        .expect("commit the append");
+    table.flush_pending_maintenance().await.expect("flush");
+
+    assert_eq!(
+        count_and_sum(&ctx, "events").await,
+        (2_000, expected_sum(1, 2_000))
+    );
+    assert_eq!(
+        catalog
+            .get_table_statistics(&table_id)
+            .await
+            .expect("read the statistics")
+            .map(|stats| (stats.num_rows, stats.num_rows_exact)),
+        Some((2_000, true)),
+        "the record counts the staged rows"
+    );
+    table.quiesce().await;
+}
+
+/// One unsketched file the store lost does not keep the open from sketching
+/// the others again: they are named, and only the lost one stays unsketched.
+#[tokio::test]
+async fn an_unreadable_unsketched_file_leaves_only_itself_unsketched() {
+    let (setup, catalog, table, ctx) = create("events").await;
+    let table_id = table.table_id().to_string();
+    run(
+        &ctx,
+        "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series(1, 10000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    // Two writes of 3% each: carried, so their files stay unsketched.
+    for (first, last) in [(10_001, 10_300), (10_301, 10_600)] {
+        run(
+            &ctx,
+            &format!(
+                "INSERT INTO events SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"
+            ),
+        )
+        .await;
+        table.flush_pending_maintenance().await.expect("flush");
+    }
+    let unsketched = catalog.unsketched_files(&table_id).await.expect("read");
+    assert!(
+        unsketched.len() >= 2,
+        "precondition: both writes' files are unsketched: {unsketched:?}"
+    );
+    let lost = unsketched[0].clone();
+    let victim = data_objects(&setup)
+        .await
+        .into_iter()
+        .find(|key| key.ends_with(&lost))
+        .expect("the lost file's object");
+    setup
+        .counting
+        .inner
+        .delete(&Path::from(victim.as_str()))
+        .await
+        .expect("delete one unsketched file");
+
+    drop((table, ctx, catalog));
+    let reopened: Arc<dyn MetadataCatalog> = Arc::new(open_catalog(&setup.store).await);
+    let ctx = SessionContext::new();
+    let table = builder(&setup, Arc::clone(&reopened), &ctx)
+        .open("events")
+        .await
+        .expect("reopen the table");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let left = reopened.unsketched_files(&table_id).await.expect("read");
+        if left == [lost.clone()] {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "only the lost file stays unsketched; still {left:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    table.quiesce().await;
 }

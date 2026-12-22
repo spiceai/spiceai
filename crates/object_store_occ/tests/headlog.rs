@@ -20,8 +20,8 @@ use object_store::{
     ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
 };
 use object_store_occ::headlog::{
-    Collected, Collector, DEFAULT_RETENTION, HeadLog, HeadLogConfig, Outcome, PAGED_CHECKPOINTS,
-    PageOut, Poll, PreparedAttempt, Reader, Record, Writer,
+    Collected, Collector, DEFAULT_PAGE_UPLOADS, DEFAULT_RETENTION, HeadLog, HeadLogConfig, Outcome,
+    PAGED_CHECKPOINTS, PageOut, Poll, PreparedAttempt, Reader, Record, Writer,
 };
 use object_store_occ::{Expected, LocalConditionalPut, conditional_put};
 use object_store_sim::fault::FaultStore as GatedStore;
@@ -1854,7 +1854,7 @@ async fn headlog_paged_checkpoint_reopens_and_reuses_pages() {
         writer.wait_for_sealing().await;
         let first = writer.state().head.batches[0];
         let upload = writer
-            .stage_paged_checkpoint(first, move || out(&[1, 2, 3]))
+            .stage_paged_checkpoint(first, DEFAULT_PAGE_UPLOADS, move || out(&[1, 2, 3]))
             .expect("stage")
             .await
             .expect("upload");
@@ -1878,7 +1878,7 @@ async fn headlog_paged_checkpoint_reopens_and_reuses_pages() {
         writer.wait_for_sealing().await;
         let second = *writer.state().head.batches.last().expect("batch");
         let upload = writer
-            .stage_paged_checkpoint(second, move || out(&[1, 9, 3]))
+            .stage_paged_checkpoint(second, DEFAULT_PAGE_UPLOADS, move || out(&[1, 9, 3]))
             .expect("stage")
             .await
             .expect("upload");
@@ -1930,7 +1930,7 @@ async fn headlog_paged_checkpoint_reopens_and_reuses_pages() {
             ),
         ];
         let refused = writer
-            .stage_paged_checkpoint(third, move || stale)
+            .stage_paged_checkpoint(third, DEFAULT_PAGE_UPLOADS, move || stale)
             .expect("stage")
             .await;
         assert!(
@@ -1968,6 +1968,149 @@ async fn headlog_paged_checkpoint_reopens_and_reuses_pages() {
     }
 }
 
+/// A store that holds every page upload open until the test releases it, and
+/// records the most it held at once.
+#[derive(Debug)]
+struct PageGate {
+    inner: Arc<dyn ObjectStore>,
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+    release: tokio::sync::Semaphore,
+}
+impl fmt::Display for PageGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "headlog page gate")
+    }
+}
+#[async_trait]
+impl ObjectStore for PageGate {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        if !location.as_ref().contains("/pages/") {
+            return self.inner.put_opts(location, payload, options).await;
+        }
+        let held = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(held, Ordering::SeqCst);
+        self.release
+            .acquire()
+            .await
+            .expect("the gate stays open")
+            .forget();
+        let result = self.inner.put_opts(location, payload, options).await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        options: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, options).await
+    }
+    fn delete_stream(
+        &self,
+        paths: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(paths)
+    }
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// A checkpoint's pages upload beside the commits, so how many go at once is
+/// the caller's to bound: a store that takes one durable write at a time would
+/// otherwise queue them all ahead of the next commit.
+#[tokio::test]
+async fn headlog_paged_checkpoint_uploads_at_most_the_stated_pages_at_once() {
+    const PAGES: u8 = 6;
+    // (the bound stated, the most pages the store may hold at once)
+    for (page_uploads, expected_peak) in [(2, 2), (0, 1), (usize::from(PAGES) + 3, 6)] {
+        let gate = Arc::new(PageGate {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
+        let prefix = Path::from("gated");
+        HeadLog::create(Arc::clone(&store), prefix.clone(), config())
+            .await
+            .expect("create");
+        let mut writer = Writer::take_over(Arc::clone(&store), prefix.clone(), config(), 1)
+            .await
+            .expect("owner");
+        for commit in 1..=8_u8 {
+            append(&mut writer, Bytes::from(vec![commit; 10])).await;
+        }
+        writer.wait_for_sealing().await;
+        let at = writer.state().head.batches[0];
+        let upload = tokio::spawn(
+            writer
+                .stage_paged_checkpoint(at, page_uploads, || {
+                    (1..=PAGES)
+                        .map(|byte| PageOut::new(Bytes::from(vec![byte; 100])))
+                        .collect()
+                })
+                .expect("stage"),
+        );
+        // The upload starts every page its bound admits in one poll and then
+        // waits on the gate, so once that many are held no other can start
+        // until one is released.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while gate.in_flight.load(Ordering::SeqCst) < expected_peak {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the upload reaches its bound");
+        for _ in 0..PAGES {
+            // One page through at a time, so a page past the bound would be
+            // held together with the ones still waiting.
+            gate.release.add_permits(1);
+            tokio::task::yield_now().await;
+        }
+        let uploaded = upload.await.expect("join").expect("upload");
+        assert_eq!(
+            (uploaded.pages, uploaded.uploaded_pages),
+            (usize::from(PAGES), usize::from(PAGES)),
+            "bound {page_uploads}"
+        );
+        assert_eq!(
+            gate.peak.load(Ordering::SeqCst),
+            expected_peak,
+            "bound {page_uploads}"
+        );
+        assert_eq!(
+            gate.in_flight.load(Ordering::SeqCst),
+            0,
+            "bound {page_uploads}"
+        );
+    }
+}
+
 /// The names of a log's checkpoint pages, sorted: each `<at>-<digest hex>`.
 async fn page_names(backend: &Backend) -> Vec<String> {
     let mut names: Vec<String> = backend
@@ -1990,7 +2133,7 @@ async fn paged_floor(writer: &mut Writer, contents: &'static [u8]) -> u64 {
     writer.wait_for_sealing().await;
     let at = *writer.state().head.batches.last().expect("batch");
     writer
-        .stage_paged_checkpoint(at, move || {
+        .stage_paged_checkpoint(at, DEFAULT_PAGE_UPLOADS, move || {
             contents
                 .iter()
                 .map(|b| PageOut::new(Bytes::from(vec![*b; 100])))
@@ -2267,12 +2410,12 @@ async fn headlog_records_only_the_checkpoint_it_last_staged() {
         );
         let page = |b: u8| PageOut::new(Bytes::from(vec![b; 100]));
         writer
-            .stage_paged_checkpoint(first, move || vec![page(1)])
+            .stage_paged_checkpoint(first, DEFAULT_PAGE_UPLOADS, move || vec![page(1)])
             .expect("stage first")
             .await
             .expect("upload first");
         writer
-            .stage_paged_checkpoint(second, move || vec![page(2)])
+            .stage_paged_checkpoint(second, DEFAULT_PAGE_UPLOADS, move || vec![page(2)])
             .expect("stage second")
             .await
             .expect("upload second");
@@ -2314,7 +2457,9 @@ async fn headlog_refuses_restaging_a_commit_in_the_other_form() {
         writer.wait_for_sealing().await;
         let at = writer.state().head.batches[0];
         let paged = writer
-            .stage_paged_checkpoint(at, || vec![PageOut::new(Bytes::from(vec![1_u8; 100]))])
+            .stage_paged_checkpoint(at, DEFAULT_PAGE_UPLOADS, || {
+                vec![PageOut::new(Bytes::from(vec![1_u8; 100]))]
+            })
             .expect("stage paged");
         let Err(refused) = writer.stage_checkpoint(at, Bytes::from_static(b"root")) else {
             panic!("restaging the commit as a single root must be refused");
@@ -2327,5 +2472,148 @@ async fn headlog_refuses_restaging_a_commit_in_the_other_form() {
             writer.state().head.features,
             vec![PAGED_CHECKPOINTS.to_string()]
         );
+    }
+}
+
+#[tokio::test]
+async fn headlog_copy_ignores_lower_head_in_same_incarnation() {
+    for backend in backends() {
+        let mut writer = writer(&backend).await;
+        let path = backend.prefix.clone().join("head");
+        let previous = backend
+            .store
+            .get(&path)
+            .await
+            .expect("old head")
+            .bytes()
+            .await
+            .expect("old head bytes");
+        append(&mut writer, Bytes::from_static(b"first")).await;
+        let (mut ordinary, _) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("ordinary reader");
+        let (mut copy, _) =
+            Reader::open_with_late_arrival(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect("copy reader");
+        backend
+            .store
+            .put(&path, previous.into())
+            .await
+            .expect("old head arrives");
+        assert!(matches!(
+            ordinary.poll().await,
+            Err(object_store_occ::headlog::Error::Invalid { reason })
+                if reason == "reader observed a replaced or regressing log"
+        ));
+        assert_eq!(copy.poll().await.expect("lower head"), Poll::Unchanged);
+        assert_eq!(copy.state().head.commit, 1);
+    }
+}
+
+#[tokio::test]
+async fn headlog_copy_retries_batch_without_advancing() {
+    for backend in backends() {
+        let mut writer = writer(&backend).await;
+        let (mut reader, _) =
+            Reader::open_with_late_arrival(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect("copy reader");
+        for row in 1..=10 {
+            append(&mut writer, Bytes::from(vec![row])).await;
+        }
+        let path = backend
+            .prefix
+            .clone()
+            .join("wal")
+            .join("00000000000000000001");
+        let bytes = backend
+            .store
+            .get(&path)
+            .await
+            .expect("batch")
+            .bytes()
+            .await
+            .expect("batch bytes");
+        backend
+            .store
+            .delete(&path)
+            .await
+            .expect("batch has not arrived");
+        assert_eq!(
+            reader.poll().await.expect("pending batch"),
+            Poll::NotArrived
+        );
+        assert_eq!(reader.state().head.commit, 0);
+        backend
+            .store
+            .put(&path, bytes.into())
+            .await
+            .expect("batch arrives");
+        let Poll::Records(records) = reader.poll().await.expect("arrived batch") else {
+            panic!("expected ten records");
+        };
+        assert_eq!(
+            records
+                .iter()
+                .map(|entry| (entry.commit, entry.record.payload[0]))
+                .collect::<Vec<_>>(),
+            (1..=10u8)
+                .map(|row| (u64::from(row), row))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test]
+async fn headlog_copy_open_reports_missing_checkpoint_page() {
+    for backend in backends() {
+        let mut writer = writer(&backend).await;
+        let floor = paged_floor(&mut writer, &[1]).await;
+        let pages = page_names(&backend).await;
+        assert_eq!(pages.len(), 1);
+        let path = backend.prefix.clone().join("pages").join(pages[0].as_str());
+        let bytes = backend
+            .store
+            .get(&path)
+            .await
+            .expect("page")
+            .bytes()
+            .await
+            .expect("page bytes");
+        backend
+            .store
+            .delete(&path)
+            .await
+            .expect("page has not arrived");
+        let requests = Arc::new(GatedStore::new(Arc::clone(&backend.store)));
+        let copy = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+        assert!(matches!(
+            Reader::open_with_late_arrival(copy, backend.prefix.clone()).await,
+            Err(object_store_occ::headlog::Error::NotArrived {
+                source: object_store::Error::NotFound { .. },
+            })
+        ));
+        let head = backend.prefix.clone().join("head");
+        assert_eq!(
+            requests
+                .log()
+                .iter()
+                .filter(|request| request.path == head)
+                .count(),
+            1,
+            "a copy open reads only its original head",
+        );
+        backend
+            .store
+            .put(&path, bytes.into())
+            .await
+            .expect("page arrives");
+        let (_, opened) =
+            Reader::open_with_late_arrival(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect("complete open");
+        assert_eq!(opened.floor, floor);
+        assert_eq!(opened.checkpoint_root, Some(Bytes::from(vec![1; 100])));
     }
 }

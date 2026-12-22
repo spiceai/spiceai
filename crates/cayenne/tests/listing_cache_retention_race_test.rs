@@ -237,7 +237,7 @@ async fn run(
         clear_list_files_cache(&ctx);
     }
 
-    let outcomes = outcomes_around_append(&ctx, select).await?;
+    let outcomes = outcomes_around_append(&ctx, select, timestamps).await?;
     eprintln!(
         "writer={writer:?} race={race} writer_waited_for_listing={writer_waited_for_listing} \
          outcomes={outcomes:#?}"
@@ -274,37 +274,61 @@ async fn run_protected(fixture: TestFixture, race: bool) -> Result<(), Box<dyn s
     let store = PausedListStore::install(&ctx)?;
     let table = upsert_retention_table(&fixture, &ctx).await?;
     ctx.register_table("t", Arc::clone(&table) as _)?;
-    let select = "SELECT event_time FROM t ORDER BY event_time";
-    ctx.sql("INSERT INTO t VALUES (1, to_timestamp_nanos(3))")
-        .await?
-        .collect()
-        .await?;
+    // Rows per `event_time`, as counts: the upsert below is too large to
+    // compare row by row.
+    let select = "SELECT event_time, count(*) AS n FROM t GROUP BY event_time ORDER BY event_time";
+    ctx.sql(&format!(
+        "INSERT INTO t VALUES (1, to_timestamp_nanos({LIVE_TIME}))"
+    ))
+    .await?
+    .collect()
+    .await?;
     let base_snapshot = current_snapshot_dir(&fixture, &table).await?;
-    // One upsert writes a protected snapshot of two files, one of them all
-    // expired: retention unlinks that file and keeps the snapshot. (The first
-    // insert's file is a protected snapshot of its own.)
-    let batch = |id: i64, ts: i64| {
+    // One upsert writes a protected snapshot of several files, some of them all
+    // expired: retention unlinks those and keeps the snapshot. (The first
+    // insert's file is a protected snapshot of its own.) A write smaller than
+    // two encode units is measured and encoded as one file, so the upsert is
+    // larger than that (two units at the table's 1 MiB target file size), and
+    // the table shards by `event_time`, so no file holds both of its times.
+    let rows = |first: i64, ts: i64| {
+        let ids: Vec<i64> = (first..first + UPSERT_ROWS_PER_TIME).collect();
         RecordBatch::try_new(
             table.schema(),
             vec![
-                Arc::new(arrow::array::Int64Array::from(vec![id])),
-                Arc::new(arrow::array::TimestampNanosecondArray::from(vec![ts])),
+                Arc::new(arrow::array::Int64Array::from(ids)),
+                Arc::new(arrow::array::TimestampNanosecondArray::from(vec![
+                    ts;
+                    usize::try_from(UPSERT_ROWS_PER_TIME)
+                        .expect("row count fits usize")
+                ])),
             ],
         )
     };
-    common::insert_batches(table.as_ref(), vec![batch(2, 1)?, batch(3, 3)?]).await?;
+    let expired = rows(2, 1)?;
+    let live = rows(2 + UPSERT_ROWS_PER_TIME, LIVE_TIME)?;
+    let upsert_bytes = expired.get_array_memory_size() + live.get_array_memory_size();
+    assert!(
+        upsert_bytes > 2 * 1024 * 1024,
+        "premise: the upsert ({upsert_bytes} bytes) is larger than the size a write is measured up to"
+    );
+    common::insert_batches(table.as_ref(), vec![expired, live]).await?;
     assert_eq!(
-        timestamps(&ctx.sql(select).await?.collect().await?),
-        vec![1, 3, 3]
+        counts(&ctx.sql(select).await?.collect().await?),
+        vec![
+            (1, UPSERT_ROWS_PER_TIME),
+            (LIVE_TIME, UPSERT_ROWS_PER_TIME + 1)
+        ]
     );
     let protected = protected_snapshot_dirs(&fixture, &table, &base_snapshot)?;
-    let two_files: Vec<_> = protected.iter().filter(|(_, files)| *files == 2).collect();
-    assert_eq!(
-        (protected.len(), two_files.len()),
-        (2, 1),
-        "premise: two protected snapshots, the upsert's of two files, got {protected:?}"
+    let (upserted, upserted_files) = protected
+        .iter()
+        .max_by_key(|(_, files)| *files)
+        .cloned()
+        .ok_or("premise: the upsert wrote a protected snapshot")?;
+    assert!(
+        protected.len() == 2 && upserted_files >= 2,
+        "premise: two protected snapshots, the upsert's of several files, got {protected:?}"
     );
-    let upserted = two_files[0].0.clone();
 
     // Every directory's listing is uncached, and the pause lands on the query's
     // listing of the upserted snapshot's directory.
@@ -312,7 +336,7 @@ async fn run_protected(fixture: TestFixture, race: bool) -> Result<(), Box<dyn s
     *store.only.lock() = upserted.rsplit('/').next().map(str::to_string);
     store.armed.store(race, Ordering::Release);
     let query_ctx = ctx.clone();
-    let planning = tokio::spawn(async move { query(&query_ctx, select).await });
+    let planning = tokio::spawn(async move { query(&query_ctx, select, counts).await });
     let pending_query = if race {
         tokio::time::timeout(Duration::from_secs(10), store.listed.notified()).await?;
         Some(planning)
@@ -329,19 +353,26 @@ async fn run_protected(fixture: TestFixture, race: bool) -> Result<(), Box<dyn s
         write_while_listing(&store, pending_query, write).await?;
     written?;
     let after = protected_snapshot_dirs(&fixture, &table, &base_snapshot)?;
+    let kept = after
+        .iter()
+        .find(|(dir, _)| *dir == upserted)
+        .map(|(_, files)| *files);
     assert!(
-        after.contains(&(upserted.clone(), 1)) && after.len() == 2,
-        "premise: retention unlinked one of the upserted snapshot's files, got {after:?}"
+        after.len() == 2 && kept.is_some_and(|kept| kept > 0 && kept < upserted_files),
+        "premise: retention unlinked the upserted snapshot's expired files and kept its others, got {after:?}"
     );
 
-    let outcomes = outcomes_around_append(&ctx, select).await?;
+    let outcomes = outcomes_around_append(&ctx, select, counts).await?;
     eprintln!(
         "protected race={race} writer_waited_for_listing={writer_waited_for_listing} \
          outcomes={outcomes:#?}"
     );
     assert_eq!(
         outcomes,
-        vec![Ok(vec![3, 3]), Ok(vec![3, 3, 5])],
+        vec![
+            Ok(vec![(LIVE_TIME, UPSERT_ROWS_PER_TIME + 1)]),
+            Ok(vec![(LIVE_TIME, UPSERT_ROWS_PER_TIME + 1), (5, 1)])
+        ],
         "scans after retention must read only the protected snapshot's remaining file"
     );
     assert_eq!(
@@ -431,6 +462,10 @@ async fn upsert_retention_table(
             vortex_config: VortexConfig {
                 inline_max_rows: 0,
                 write_concurrency: Some(2),
+                // Small enough that the upsert in `run_protected` is encoded
+                // unmeasured, across both writers.
+                target_vortex_file_size_mb: 1,
+                shard_key_columns: vec!["event_time".to_string()],
                 compaction_background_interval_ms: 0,
                 compaction_trigger_files: usize::MAX,
                 compaction_trigger_protected_snapshots: usize::MAX,
@@ -463,17 +498,19 @@ async fn write_while_listing<T>(
     }
 }
 
-/// What `select` reads now, and again after a later append of `event_time = 5`.
-async fn outcomes_around_append(
+/// What `select` reads now, and again after a later append of `event_time = 5`,
+/// each as `read` takes it from the result.
+async fn outcomes_around_append<T>(
     ctx: &SessionContext,
     select: &str,
-) -> Result<Vec<Result<Vec<i64>, String>>, Box<dyn std::error::Error>> {
-    let before = query(ctx, select).await;
+    read: fn(&[RecordBatch]) -> T,
+) -> Result<Vec<Result<T, String>>, Box<dyn std::error::Error>> {
+    let before = query(ctx, select, read).await;
     ctx.sql("INSERT INTO t VALUES (5, to_timestamp_nanos(5))")
         .await?
         .collect()
         .await?;
-    Ok(vec![before, query(ctx, select).await])
+    Ok(vec![before, query(ctx, select, read).await])
 }
 
 /// Drops every cached directory listing, as after an evicting publish or an
@@ -486,12 +523,16 @@ fn clear_list_files_cache(ctx: &SessionContext) {
         .clear();
 }
 
-async fn query(ctx: &SessionContext, sql: &str) -> Result<Vec<i64>, String> {
+async fn query<T>(
+    ctx: &SessionContext,
+    sql: &str,
+    read: fn(&[RecordBatch]) -> T,
+) -> Result<T, String> {
     match ctx.sql(sql).await {
         Ok(df) => df
             .collect()
             .await
-            .map(|batches| timestamps(&batches))
+            .map(|batches| read(&batches))
             .map_err(|e| e.to_string()),
         Err(e) => Err(e.to_string()),
     }
@@ -562,6 +603,35 @@ async fn retention_table(
         })
         .await?,
     ))
+}
+
+/// Rows the protected-snapshot upsert writes at each of its two times.
+const UPSERT_ROWS_PER_TIME: i64 = 100_000;
+
+/// The protected-snapshot table's unexpired `event_time`: above retention's
+/// cutoff of 2, and sharded apart from the expired time 1.
+const LIVE_TIME: i64 = 4;
+
+/// `(event_time, n)` rows: a timestamp, then an `Int64` count.
+fn counts(batches: &[RecordBatch]) -> Vec<(i64, i64)> {
+    use arrow::array::AsArray;
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let times = batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::TimestampNanosecondType>();
+            let counts = batch
+                .column(1)
+                .as_primitive::<arrow::datatypes::Int64Type>();
+            times
+                .values()
+                .iter()
+                .copied()
+                .zip(counts.values().iter().copied())
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 fn timestamps(batches: &[RecordBatch]) -> Vec<i64> {
