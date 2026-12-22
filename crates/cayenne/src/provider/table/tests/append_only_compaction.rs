@@ -2357,14 +2357,26 @@ async fn a_compaction_in_place_retires_its_inputs_index_runs_without_a_scan() {
             .expect("run the lookup");
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    // The index retires only files a reconcile has seen live, so a lookup
+    // over a new file set (a fifth append) shows it the four indexed files.
+    insert_batch(&provider, id_value_rows(&schema, 400, 100)).await;
+    lookups
+        .sql("SELECT value FROM t WHERE id = 7")
+        .await
+        .expect("plan the lookup")
+        .collect()
+        .await
+        .expect("run the lookup");
 
     let candidate = subset_candidate_of_first_two(&listed.files);
+    let now = list_current(&provider).await;
+    assert_eq!(now.files.len(), 5, "fixture: the fifth append wrote a file");
     let committed = provider
         .rewrite_current_snapshot_small_file_subset(
             &candidate,
-            &listed.files,
-            &listed.snapshot_id,
-            listed.generation,
+            &now.files,
+            &now.snapshot_id,
+            now.generation,
         )
         .await
         .expect("the subset rewrite runs");

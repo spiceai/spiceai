@@ -725,6 +725,8 @@ mod tests {
 
     thread_local! {
         static CARRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Replaces in place refused because a protected snapshot names an input.
+        static REPLACES_REFUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// Joined runs compared whose first record carried files.
         static JOINED_CARRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// Rollbacks refused because the snapshot names a retired file.
@@ -1036,9 +1038,45 @@ mod tests {
                 }
                 // Compact in place: two or more of the current snapshot's files
                 // leave it and one merged file joins it; every other entry stays.
+                // Only files no protected snapshot names can be inputs: a replace
+                // of one is refused and changes nothing.
                 5 if files.len() >= 2 && rng.below(2) == 0 => {
-                    let take = 2 + rng.below(files.len() - 1);
-                    let inputs: Vec<String> = files.keys().take(take).cloned().collect();
+                    let protected: BTreeSet<&String> = oracle
+                        .groups
+                        .iter()
+                        .filter(|group| **group != current)
+                        .filter_map(|group| oracle.live.get(group))
+                        .flat_map(Files::keys)
+                        .collect();
+                    let free: Vec<String> = files
+                        .keys()
+                        .filter(|path| !protected.contains(path))
+                        .cloned()
+                        .collect();
+                    if free.len() < 2 {
+                        let unchanged = state.clone();
+                        let inputs: Vec<String> = files.keys().take(2).cloned().collect();
+                        let refused = state.apply(&Record {
+                            actions: vec![Action::new(Kind::ReplaceFiles(p::ReplaceFiles {
+                                table_id: TABLE.into(),
+                                snapshot_id: current.clone(),
+                                inputs,
+                                outputs: vec![entry(&format!("f{next_file}"), seq)],
+                                applied_deletes: Vec::new(),
+                            }))],
+                            committed_unix_ms: 0,
+                        });
+                        assert!(
+                            matches!(&refused, Err(crate::state::ApplyError::Lost { guard, .. })
+                                if guard.starts_with("protected snapshot ")),
+                            "a replace of a protected snapshot's file loses: {refused:?}"
+                        );
+                        assert_eq!(state, unchanged, "a refused replace changes nothing");
+                        REPLACES_REFUSED.with(|c| c.set(c.get() + 1));
+                        continue;
+                    }
+                    let take = 2 + rng.below(free.len() - 1);
+                    let inputs: Vec<String> = free.into_iter().take(take).collect();
                     let min = inputs.iter().map(|p| files[p].min_seq).min().expect("some");
                     let max = inputs.iter().map(|p| files[p].max_seq).max().expect("some");
                     let path = format!("f{next_file}");
@@ -1454,8 +1492,13 @@ mod tests {
         assert!(reused > 0, "no state reused a page");
         let refusals = REFUSED_ROLLBACKS.with(std::cell::Cell::get);
         assert!(refusals > 0, "no rollback was refused for a retired file");
+        let replaces_refused = REPLACES_REFUSED.with(std::cell::Cell::get);
+        assert!(
+            replaces_refused > 0,
+            "no replace in place met a protected snapshot's file"
+        );
         eprintln!(
-            "{seeds} seeds, {revived} replaced snapshots made live again, {refusals} rollbacks refused, {carried} carried, {joined} joined runs began carried, {reused} pages reused"
+            "{seeds} seeds, {revived} replaced snapshots made live again, {refusals} rollbacks refused, {replaces_refused} replaces refused for a protected file, {carried} carried, {joined} joined runs began carried, {reused} pages reused"
         );
     }
 
