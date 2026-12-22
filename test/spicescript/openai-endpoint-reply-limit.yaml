@@ -1,0 +1,223 @@
+name: openai-endpoint-reply-limit
+duration: 1s
+description: >
+  A client's limit on the reply reaches an `openai:` or `azure:` model's
+  endpoint in the parameter that endpoint reads (regression test for #17539).
+  The Messages and Gemini APIs give the limit to the model as
+  `max_completion_tokens`, and a server that knows only the older `max_tokens`,
+  such as DeepSeek, ignores it and sends the whole reply. An endpoint that is
+  not OpenAI's own gets `max_tokens`, streamed or not. A model that refuses
+  `max_tokens` gets `max_completion_tokens`, and is asked with `max_tokens`
+  only once, at load. A reasoning model always gets `max_completion_tokens`,
+  and a `spiceai:` model gets the limit as the client sent it, because Spice
+  reads both. A mock server stands in for each endpoint and records what it is
+  sent.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: openai-endpoint-reply-limit
+  models:
+    - from: openai:deepseek-chat
+      name: older
+      params: { endpoint: '${sources.api.url}/older/v1', openai_api_key: test }
+    - from: openai:gpt-6-luna
+      name: refuses
+      params: { endpoint: '${sources.api.url}/refuses/v1', openai_api_key: test }
+    - from: openai:gpt-5-mini
+      name: reasoning
+      params: { endpoint: '${sources.api.url}/reasoning/v1', openai_api_key: test }
+    - from: azure:gpt-4o-mini
+      name: azure_old
+      params:
+        endpoint: ${sources.api.url}/azure
+        azure_api_key: test
+        azure_deployment_name: gpt-old
+        azure_api_version: '2024-06-01'
+    - from: spiceai:upstream
+      name: spice
+      params: { spiceai_endpoint: '${sources.api.url}/spice', spiceai_api_key: test }
+
+steps:
+  # The route added last answers first: `refuses` turns down the first request, the one that
+  # carries `max_tokens`, then answers.
+  - source-exec:
+      api:
+        - |
+          path: /older/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"cut"},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":5,"total_tokens":6}}'
+        - |
+          path: /refuses/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"cut"},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":5,"total_tokens":6}}'
+        - |
+          path: /refuses/v1/chat/completions
+          times: 1
+          status: 400
+          headers: { content-type: application/json }
+          body: '{"error":{"message":"Unsupported parameter: ''max_tokens'' is not supported with this model. Use ''max_completion_tokens'' instead.","type":"invalid_request_error","param":"max_tokens","code":"unsupported_parameter"}}'
+        - |
+          path: /reasoning/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"cut"},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":5,"total_tokens":6}}'
+        - |
+          path: /azure/openai/deployments/gpt-old/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"cut"},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":5,"total_tokens":6}}'
+        - |
+          path: /spice/v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"cut"},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":5,"total_tokens":6}}'
+  - start: {}
+  - http: { method: GET, path: /v1/models, query: { status: 'true' } }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/*/status, equals: Ready, count: 5 }
+
+  # The Messages API: the limit of 5 arrives as `max_tokens`, and only there.
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json }
+      body: '{"model": "older", "max_tokens": 5, "messages": [{"role": "user", "content": "Write a story."}]}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /stop_reason, equals: max_tokens }
+  - source-query: { api: json /older/v1/chat/completions /max_tokens last }
+    expect: { rows: [['[5]']] }
+  - source-query: { api: json /older/v1/chat/completions /max_completion_tokens last }
+    expect: { rows: [['[]']] }
+
+  # The Gemini API.
+  - http:
+      method: POST
+      path: /v1beta/models/older:generateContent
+      headers: { content-type: application/json }
+      body: '{"contents": [{"role": "user", "parts": [{"text": "Write a story."}]}], "generationConfig": {"maxOutputTokens": 7}}'
+    expect: { status: 200 }
+  - source-query: { api: json /older/v1/chat/completions /max_tokens last }
+    expect: { rows: [['[7]']] }
+  - source-query: { api: json /older/v1/chat/completions /max_completion_tokens last }
+    expect: { rows: [['[]']] }
+
+  # Chat completions: either name of the limit arrives as `max_tokens`. A client that sets both
+  # sends both, as before.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "older", "max_completion_tokens": 8, "messages": [{"role": "user", "content": "Write a story."}]}'
+    expect: { status: 200 }
+  - source-query: { api: json /older/v1/chat/completions /max_tokens last }
+    expect: { rows: [['[8]']] }
+  - source-query: { api: json /older/v1/chat/completions /max_completion_tokens last }
+    expect: { rows: [['[]']] }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "older", "max_tokens": 9, "messages": [{"role": "user", "content": "Write a story."}]}'
+    expect: { status: 200 }
+  - source-query: { api: json /older/v1/chat/completions /max_tokens last }
+    expect: { rows: [['[9]']] }
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "older", "max_tokens": 10, "max_completion_tokens": 11, "messages": [{"role": "user", "content": "Write a story."}]}'
+    expect: { status: 200 }
+  - source-query: { api: json /older/v1/chat/completions /max_tokens last }
+    expect: { rows: [['[10]']] }
+  - source-query: { api: json /older/v1/chat/completions /max_completion_tokens last }
+    expect: { rows: [['[11]']] }
+
+  # A request with no limit gets none.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "older", "messages": [{"role": "user", "content": "Write a story."}]}'
+    expect: { status: 200 }
+  - source-query: { api: json /older/v1/chat/completions /max_tokens last }
+    expect: { rows: [['[]']] }
+  - source-query: { api: json /older/v1/chat/completions /max_completion_tokens last }
+    expect: { rows: [['[]']] }
+
+  # Streamed.
+  - source-exec:
+      api:
+        - |+
+          path: /older/v1/chat/completions
+          headers: { content-type: text/event-stream }
+          body: |+
+            data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"cut"},"finish_reason":"length"}]}
+
+            data: [DONE]
+
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json }
+      body: '{"model": "older", "max_tokens": 6, "stream": true, "messages": [{"role": "user", "content": "Write a story."}]}'
+    expect:
+      status: 200
+      body-matches: ['"stop_reason":"max_tokens"']
+  - source-query: { api: json /older/v1/chat/completions /max_tokens last }
+    expect: { rows: [['[6]']] }
+  - source-query: { api: json /older/v1/chat/completions /max_completion_tokens last }
+    expect: { rows: [['[]']] }
+
+  # The model that refused `max_tokens` at load: the refused check, the accepted check, and one
+  # request for the client's, already with the parameter it takes.
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json }
+      body: '{"model": "refuses", "max_tokens": 5, "messages": [{"role": "user", "content": "Write a story."}]}'
+    expect: { status: 200 }
+  - source-query: { api: json /refuses/v1/chat/completions /max_tokens }
+    expect: { rows: [['[300]'], ['[]'], ['[]']] }
+  - source-query: { api: json /refuses/v1/chat/completions /max_completion_tokens }
+    expect: { rows: [['[]'], ['[300]'], ['[5]']] }
+
+  # A reasoning model.
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json }
+      body: '{"model": "reasoning", "max_tokens": 5, "messages": [{"role": "user", "content": "Write a story."}]}'
+    expect: { status: 200 }
+  - source-query: { api: json /reasoning/v1/chat/completions /max_completion_tokens last }
+    expect: { rows: [['[5]']] }
+  - source-query: { api: json /reasoning/v1/chat/completions /max_tokens last }
+    expect: { rows: [['[]']] }
+
+  # Azure OpenAI before 2024-09-01, whose API has no `max_completion_tokens`.
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json }
+      body: '{"model": "azure_old", "max_tokens": 5, "messages": [{"role": "user", "content": "Write a story."}]}'
+    expect: { status: 200 }
+  - source-query: { api: json /azure/openai/deployments/gpt-old/chat/completions /max_tokens last }
+    expect: { rows: [['[5]']] }
+  - source-query: { api: json /azure/openai/deployments/gpt-old/chat/completions /max_completion_tokens last }
+    expect: { rows: [['[]']] }
+
+  # Another Spice.
+  - http:
+      method: POST
+      path: /v1/messages
+      headers: { content-type: application/json }
+      body: '{"model": "spice", "max_tokens": 5, "messages": [{"role": "user", "content": "Write a story."}]}'
+    expect: { status: 200 }
+  - source-query: { api: json /spice/v1/chat/completions /max_completion_tokens last }
+    expect: { rows: [['[5]']] }
+  - source-query: { api: json /spice/v1/chat/completions /max_tokens last }
+    expect: { rows: [['[]']] }
