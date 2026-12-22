@@ -1754,12 +1754,12 @@ fn strings(s_type: &DataType, rows: &[(i64, &str)]) -> RecordBatch {
 }
 
 /// The rows a fresh query of `name` returns, `(id, s)` by id, `s` cast to
-/// `Utf8`, after checking the query answers `s` in a string type or, when
-/// `integers`, in `Int64`.
+/// `Utf8`, after checking the query answers `s` in `answered_in`, the type the
+/// table declares for it.
 async fn strings_held(
     ctx: &SessionContext,
     name: &str,
-    integers: bool,
+    answered_in: &DataType,
 ) -> Result<Vec<(i64, Option<String>)>, Box<dyn std::error::Error>> {
     let answered = ctx
         .sql(&format!("SELECT id, s FROM {name} ORDER BY id"))
@@ -1768,11 +1768,10 @@ async fn strings_held(
         .await?;
     let mut rows = Vec::new();
     for batch in &answered {
-        let answered_in = batch.schema().field(1).data_type().clone();
         assert_eq!(
-            answered_in == DataType::Int64,
-            integers,
-            "{name}: the type a fresh query answers `s` in, {answered_in}"
+            batch.schema().field(1).data_type(),
+            answered_in,
+            "{name}: the type a fresh query answers `s` in"
         );
         let ids = batch
             .column(0)
@@ -1842,7 +1841,7 @@ async fn string_views(fixture: TestFixture) -> Result<(), Box<dyn std::error::Er
                 Ok(prepared) => {
                     let committed = prepared.apply_owned_txn().await;
                     let finished = prepared.finish().await;
-                    let now = strings_held(&ctx, &name, true).await;
+                    let now = strings_held(&ctx, &name, &DataType::Int64).await;
                     panic!(
                         "{context}: an overwrite of string views began after the retyping to Int64; its commit gave {committed:?}, its publish {finished:?}, and the table now answers {now:?}"
                     );
@@ -1868,7 +1867,7 @@ async fn string_views(fixture: TestFixture) -> Result<(), Box<dyn std::error::Er
             }
             assert_eq!(table.table_schema(), integers, "{context}: the live schema");
             assert_eq!(
-                strings_held(&ctx, &name, true).await?,
+                strings_held(&ctx, &name, &DataType::Int64).await?,
                 as_held(&retyped),
                 "{context}: the rows a fresh query returns"
             );
@@ -1897,7 +1896,7 @@ async fn string_views(fixture: TestFixture) -> Result<(), Box<dyn std::error::Er
         prepared.finish().await?;
         assert_eq!(table.table_schema(), back, "{name}: the live schema");
         assert_eq!(
-            strings_held(&ctx, &name, false).await?,
+            strings_held(&ctx, &name, &DataType::Utf8).await?,
             as_held(&fresh),
             "{name}: the rows a fresh query returns"
         );
