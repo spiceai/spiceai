@@ -25,7 +25,10 @@ use spice_table::Index;
 use util::{RetryError, session_state::CurrentScanView};
 
 use super::{RefreshWrite, SynchronizedTable, TableSink};
-use crate::accelerated::{Error, refresh_task::retry_from_df_error};
+use crate::accelerated::{
+    Error,
+    refresh_task::{inner_err_from_retry_ref, retry_from_df_error},
+};
 
 #[cfg(test)]
 mod synchronized_refresh;
@@ -81,13 +84,12 @@ impl MultiSink {
         // A copy may already hold its write lock while waiting for the parent's
         // encode permits. Finish the parent before asking any copy to write.
         let mut result = self.parent.insert_into(input, op, &state).await;
-        if !matches!(
-            result,
-            Ok(())
-                | Err(RetryError::Permanent(
-                    Error::RefreshFailedAfterCommit { .. }
-                ))
-        ) {
+        if let Err(error) = &result
+            && !matches!(
+                inner_err_from_retry_ref(error),
+                Error::RefreshFailedAfterCommit { .. }
+            )
+        {
             return result;
         }
 
@@ -105,7 +107,7 @@ impl MultiSink {
                 });
             if let Err(error) = replaced {
                 tracing::debug!(dataset = %copy.child_dataset_name(), "Failed to refresh synchronized copy: {error}");
-                result = result.and(Err(super::after_commit(error)));
+                result = result.and(Err(super::after_commit(error, op)));
             }
         }
         result
@@ -127,6 +129,7 @@ impl MultiSink {
             copy.child_accelerator(),
             copy.child_dataset_name().to_string(),
         )
+        .with_engine_type_rewrites(copy.child_type_rewrites())
         .insert_into(rows, InsertOp::Overwrite, &state)
         .await
     }
