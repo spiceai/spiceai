@@ -379,6 +379,24 @@ pub enum Error {
     #[snafu(display("The table {table_name} is not writable"))]
     TableNotWritable { table_name: String },
 
+    #[snafu(display("{}", status::read_replica_write_message(dataset, recorded_address)))]
+    WriteOnReadReplica {
+        dataset: String,
+        recorded_address: Arc<str>,
+    },
+
+    #[snafu(display("{}", status::read_replica_refresh_message(dataset, recorded_address)))]
+    RefreshOnReadReplica {
+        dataset: String,
+        recorded_address: Arc<str>,
+    },
+
+    #[snafu(display("Failed to load dataset '{name}' (cayenne) from the copy: {source}"))]
+    UnableToBuildReadReplica {
+        name: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
     #[snafu(display(
         "The table {table_name} was replaced by one that does not take this write; retry the write"
     ))]
@@ -1682,6 +1700,7 @@ pub struct DataFusion {
     /// Shared weak self-reference, populated after `Arc::new(DataFusion)`.
     /// Used by the extension planner to pass `Weak<DataFusion>` to physical plans.
     datafusion_ref: iceberg_ddl::SharedDataFusionRef,
+    pub(crate) state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
     accelerated_tables: TokioRwLock<HashSet<TableReference>>,
     /// The SQS consumers that reload `refresh_mode: snapshot` datasets when
     /// their snapshot location reports a new snapshot. Shared, so datasets on
@@ -1759,10 +1778,8 @@ pub struct DataFusion {
     /// to them at write time, so the tables need not exist yet. Absent when
     /// unconfigured.
     pub(crate) drasi_forwarders: OnceLock<Arc<crate::drasi::internal::InternalForwarders>>,
-    /// One permit per commit of a staged batch this instance keeps for its
-    /// query runtime, waiting or running, whoever sent the batch: another
-    /// instance through `PublisherService` or this instance itself (see
-    /// [`crate::staged_ingest`]).
+    /// One permit per queued or running commit, shared by local and remote
+    /// senders (see [`crate::staged_ingest`]).
     pub(crate) staged_commit_admission: Arc<tokio::sync::Semaphore>,
 
     /// Signalled after each completed streaming write; the cluster executor
@@ -1793,6 +1810,7 @@ pub struct DataFusion {
     pub(crate) task_history_captured_output: bool,
     // Dedicated runtime for CPU-bound DataFusion queries
     cpu_runtime: OnceLock<ManagedTokioRuntime>,
+    ingest_runtime: OnceLock<ManagedTokioRuntime>,
     // Dedicated runtime for queries that read a bounded set of rows by primary key
     // (`point_lookup::is_bounded_key_lookup`), so a lookup does not queue behind
     // analytical work on `cpu_runtime`.
@@ -2349,7 +2367,12 @@ impl DataFusion {
                         dataset.name
                     );
                     let (notifier, _permit) = self
-                        .install_prepared_acceleration(&dataset, source, *accelerated_table, false)
+                        .install_prepared_acceleration(
+                            &dataset,
+                            Some(source),
+                            *accelerated_table,
+                            false,
+                        )
                         .await?;
                     notifier
                 } else if crate::dataconnector::sink::registers_from_acceleration(
@@ -2462,6 +2485,40 @@ impl DataFusion {
         };
 
         Ok(is_ready)
+    }
+
+    fn dataset_read_replica(&self, name: &TableReference) -> Option<Arc<str>> {
+        if self.state_location_check.as_ref().is_none_or(|check| {
+            matches!(
+                check.role(),
+                Some(runtime_state_location::StateLocationRole::Writer)
+            )
+        }) {
+            return None;
+        }
+        // A pending check can finish and publish a replica before this lookup.
+        self.runtime_status.dataset_read_replica(name)
+    }
+
+    /// Check for a replicated acceleration before any write routing or buffering.
+    pub(crate) fn refuse_read_replica_write(&self, name: &TableReference) -> Result<()> {
+        if let Some(recorded_address) = self.dataset_read_replica(name) {
+            return Err(Error::WriteOnReadReplica {
+                dataset: name.to_string(),
+                recorded_address,
+            });
+        }
+        Ok(())
+    }
+
+    fn refuse_read_replica_refresh(&self, name: &TableReference) -> Result<()> {
+        if let Some(recorded_address) = self.dataset_read_replica(name) {
+            return Err(Error::RefreshOnReadReplica {
+                dataset: name.to_string(),
+                recorded_address,
+            });
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -2717,6 +2774,22 @@ impl DataFusion {
     #[must_use]
     pub fn cpu_runtime(&self) -> Option<&tokio::runtime::Handle> {
         self.cpu_runtime.get().map(ManagedTokioRuntime::handle)
+    }
+
+    /// Install the default-priority runtime for staged OTLP writes once at startup.
+    pub fn set_ingest_runtime(&self, runtime: ManagedTokioRuntime) {
+        let installed = self.ingest_runtime.set(runtime);
+        debug_assert!(installed.is_ok(), "OTLP ingest runtime already set");
+    }
+
+    /// Staging and publishing share a pool. A pod without one uses the query
+    /// pool, or the main runtime when dedicated pools are disabled.
+    pub(crate) fn ingest_runtime(&self) -> &tokio::runtime::Handle {
+        self.ingest_runtime
+            .get()
+            .map(ManagedTokioRuntime::handle)
+            .or_else(|| self.cpu_runtime())
+            .unwrap_or(&self.io_runtime)
     }
 
     /// Set the runtime that queries reading a bounded set of rows by primary key
@@ -3639,6 +3712,7 @@ impl DataFusion {
         data_update: DataUpdate,
         signal: Option<crate::otlp_datasets::OtlpSignal>,
     ) -> Result<()> {
+        self.refuse_read_replica_write(table_reference)?;
         if !self.is_writable(table_reference) && !self.is_path_catalog_writable(table_reference) {
             TableNotWritableSnafu {
                 table_name: table_reference.to_string(),
@@ -4083,6 +4157,7 @@ impl DataFusion {
         table_reference: &TableReference,
         streaming_update: StreamingDataUpdate,
     ) -> Result<()> {
+        self.refuse_read_replica_write(table_reference)?;
         if !self.is_writable(table_reference) && !self.is_path_catalog_writable(table_reference) {
             TableNotWritableSnafu {
                 table_name: table_reference.to_string(),
@@ -4434,7 +4509,7 @@ impl DataFusion {
         }
     }
 
-    async fn generation_lock(&self, name: &TableReference) -> Result<GenerationPermit> {
+    pub(crate) fn revoke_accelerator_bootstrap(&self, name: &TableReference) {
         if let Some(owner) = self
             .bootstrap_owners
             .lock()
@@ -4443,12 +4518,138 @@ impl DataFusion {
         {
             owner.revoke();
         }
+    }
+
+    async fn generation_lock(&self, name: &TableReference) -> Result<GenerationPermit> {
+        self.revoke_accelerator_bootstrap(name);
         self.change_generations
             .lock(name)
             .await
             .context(UnableToDrainChangesSnafu {
                 dataset_name: name.to_string(),
             })
+    }
+
+    /// Register directly from the schema and key written to a replicated table.
+    pub(crate) async fn register_read_replica(
+        &self,
+        dataset: &Dataset,
+        schema: SchemaRef,
+        primary_key: Vec<String>,
+        recorded_address: Arc<str>,
+        secrets: Arc<TokioRwLock<Secrets>>,
+    ) -> Result<()> {
+        let name = &dataset.name;
+        ensure_schema_exists(&self.ctx, SPICE_DEFAULT_CATALOG, name)?;
+        let mut settings =
+            dataset
+                .acceleration
+                .clone()
+                .ok_or_else(|| Error::ExpectedAccelerationSettings {
+                    name: name.to_string(),
+                })?;
+        // The stored key is authoritative, including inferred and quoted columns.
+        // Feed its positions into the same engine creation path as source constraints.
+        settings.primary_key = None;
+        let indexes = primary_key
+            .iter()
+            .map(|key| schema.index_of(key))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|source| Error::UnableToBuildReadReplica {
+                name: name.to_string(),
+                source: Box::new(source),
+            })?;
+        let constraints = Constraints::new_unverified(
+            (!indexes.is_empty())
+                .then_some(Constraint::PrimaryKey(indexes))
+                .into_iter()
+                .collect(),
+        );
+
+        let mut permit = self.generation_lock(name).await?;
+        permit
+            .drain_previous()
+            .await
+            .context(UnableToDrainChangesSnafu {
+                dataset_name: name.to_string(),
+            })?;
+        let df = self
+            .datafusion_ref
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| Error::UnableToBuildReadReplica {
+                name: name.to_string(),
+                source: "DataFusion self-reference is not initialized".into(),
+            })?;
+        let mut source = dataset.clone();
+        source.acceleration = Some(settings.clone());
+        let generation = permit
+            .construct(&self.io_runtime, async move {
+                let name = source.name.clone();
+                let provider = df
+                    .create_accelerator_table_for(
+                        &source,
+                        &schema,
+                        Some(&constraints),
+                        &settings,
+                        &secrets,
+                    )
+                    .await
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                let federated = FederatedTable::read_replica(
+                    schema,
+                    constraints,
+                    &name.to_string(),
+                    &recorded_address,
+                );
+                let mut builder = AcceleratedTable::builder(
+                    df.runtime_status(),
+                    name,
+                    Arc::new(federated),
+                    source.source().to_string(),
+                    provider,
+                    Refresh::new(RefreshMode::Disabled),
+                    df.io_runtime.clone(),
+                );
+                builder.shared(SharedAcceleration::ReadReplica { recorded_address });
+                builder.initial_load_complete(true);
+                builder.zero_results_action(settings.on_zero_results);
+                builder.disable_federation();
+                builder.caching(Some(Arc::clone(&df.caching)));
+                let table = Arc::new(
+                    builder
+                        .build()
+                        .await
+                        .map_err(|error| DataFusionError::External(Box::new(error)))?,
+                );
+                let owner = Arc::clone(&table);
+                Ok(GenerationOwner::new(
+                    PreparedTable {
+                        table,
+                        _schema_guard: None,
+                    },
+                    move || owner.begin_changes_drain(),
+                ))
+            })
+            .await
+            .map_err(|source| Error::UnableToBuildReadReplica {
+                name: name.to_string(),
+                source: Box::new(source),
+            })?;
+        let (_notifier, _permit) = self
+            .install_prepared_acceleration(
+                dataset,
+                None,
+                PreparedAcceleratedTable {
+                    generation,
+                    bootstrap: None,
+                },
+                false,
+            )
+            .await?;
+        self.runtime_status
+            .update_dataset(name, status::ComponentStatus::Ready);
+        Ok(())
     }
 
     pub async fn create_accelerated_table(
@@ -6451,6 +6652,7 @@ impl DataFusion {
         secrets: Arc<TokioRwLock<Secrets>>,
         target_schema: &SchemaRef,
     ) -> Result<Option<SchemaRef>> {
+        self.refuse_read_replica_write(&dataset.name)?;
         let Some(acceleration) = dataset.acceleration.as_ref() else {
             return Ok(None);
         };
@@ -6808,14 +7010,14 @@ impl DataFusion {
                 rebind,
             )
             .await?;
-        self.install_prepared_acceleration(&dataset, source, prepared, true)
+        self.install_prepared_acceleration(&dataset, Some(source), prepared, true)
             .await
     }
 
     async fn install_prepared_acceleration(
         &self,
         dataset: &Dataset,
-        source: Arc<dyn DataConnector>,
+        source: Option<Arc<dyn DataConnector>>,
         prepared: PreparedAcceleratedTable,
         register_metadata: bool,
     ) -> Result<(Option<RefreshCompletionWaiter>, GenerationPermit)> {
@@ -6864,12 +7066,17 @@ impl DataFusion {
                 .dataset_placements
                 .get(&dataset.name.to_string())
                 .is_none()
-            && source
-                .as_any()
-                .downcast_ref::<crate::dataconnector::reconnecting::ReconnectingConnector>()
-                .is_some_and(|connector| !connector.is_connected());
+            && source.as_ref().is_some_and(|source| {
+                source
+                    .as_any()
+                    .downcast_ref::<crate::dataconnector::reconnecting::ReconnectingConnector>()
+                    .is_some_and(|connector| !connector.is_connected())
+            });
         let installed_provider = defer_metadata.then(|| Arc::clone(&table_provider));
-        let metadata_provider = if register_metadata && !defer_metadata {
+        let metadata_provider = if let Some(source) = source
+            .as_ref()
+            .filter(|_| register_metadata && !defer_metadata)
+        {
             source
                 .metadata_provider(dataset)
                 .await
@@ -6879,17 +7086,21 @@ impl DataFusion {
             None
         };
         let mut accelerated_tables = self.accelerated_tables.write().await;
-        let mut writers = if dataset.access().allows_write() {
-            Some(
-                self.data_writers
-                    .write()
-                    .map_err(|_| Error::UnableToLockDataWriters {})?,
-            )
-        } else {
-            None
-        };
+        let read_replica_of = prepared.table().read_replica_of().cloned();
+        let mut writers =
+            if read_replica_of.is_some() || (source.is_some() && dataset.access().allows_write()) {
+                Some(
+                    self.data_writers
+                        .write()
+                        .map_err(|_| Error::UnableToLockDataWriters {})?,
+                )
+            } else {
+                None
+            };
         let caching_ready = dataset.acceleration.as_ref().is_some_and(|acceleration| {
-            source.resolve_refresh_mode(acceleration.refresh_mode) == RefreshMode::Caching
+            source.as_ref().is_some_and(|source| {
+                source.resolve_refresh_mode(acceleration.refresh_mode) == RefreshMode::Caching
+            })
         });
         let bootstrap_state = prepared.bootstrap.as_ref().map(|owner| owner.state.lock());
         if bootstrap_state.as_ref().is_some_and(|state| state.revoked) {
@@ -6916,7 +7127,7 @@ impl DataFusion {
         }
         // A metadata table left by a previous generation must not answer for this one
         // until the source connects and registers its own.
-        if installed_provider.is_some()
+        if (installed_provider.is_some() || read_replica_of.is_some())
             && let Err(error) = self.ctx.deregister_table(TableReference::partial(
                 SPICE_METADATA_SCHEMA,
                 dataset.name.to_string(),
@@ -6927,7 +7138,13 @@ impl DataFusion {
                 name = dataset.name,
             );
         }
-        if let Some(writers) = &mut writers {
+        if let Some(recorded_address) = read_replica_of {
+            if let Some(writers) = &mut writers {
+                writers.remove(&dataset.name);
+            }
+            self.runtime_status
+                .set_dataset_read_replica(&dataset.name, recorded_address, None);
+        } else if let Some(writers) = &mut writers {
             tracing::warn!(
                 "Access mode 'read_write' is enabled for dataset {}. This feature is currently in preview.",
                 dataset.name,
@@ -6939,7 +7156,7 @@ impl DataFusion {
             self.runtime_status
                 .update_dataset(&dataset.name, status::ComponentStatus::Ready);
         }
-        if let Some(installed) = installed_provider {
+        if let (Some(installed), Some(source)) = (installed_provider, source) {
             self.register_metadata_when_connected(dataset.clone(), source, installed);
         }
         Ok((notifier, permit))
@@ -7064,6 +7281,7 @@ impl DataFusion {
         dataset_name: &TableReference,
         overrides: Option<RefreshOverrides>,
     ) -> Result<Option<RefreshCompletionWaiter>> {
+        self.refuse_read_replica_refresh(dataset_name)?;
         // Overrides are checked before anything is queued or forwarded, so the caller
         // learns of a mode or `refresh_sql` that cannot run. A scheduler checks against
         // its own copy of the dataset when it has one, and always checks the mode.
@@ -7242,6 +7460,7 @@ impl DataFusion {
         dataset_name: TableReference,
         refresh_sql: String,
     ) -> Result<()> {
+        self.refuse_read_replica_refresh(&dataset_name)?;
         let table = self
             .get_accelerated_table_provider(&dataset_name.to_string())
             .await?;
@@ -7293,6 +7512,7 @@ impl DataFusion {
         dataset_name: TableReference,
         filters: Option<Vec<datafusion_expr::Expr>>,
     ) -> Result<()> {
+        self.refuse_read_replica_refresh(&dataset_name)?;
         let table = self
             .get_accelerated_table_provider(&dataset_name.to_string())
             .await?;
@@ -9126,6 +9346,7 @@ mod writer_role_watch_tests {
         let (writes, writes_rx) = watch::channel(true);
         let (reopens, reopens_rx) = watch::channel(0_u64);
         let role = data_accelerator_api::WriterRole {
+            read_replica_of: None,
             writes: writes_rx,
             writer: watch::channel(None).1,
             reopens: reopens_rx,
@@ -9605,6 +9826,47 @@ mod tests {
     use crate::builder::RuntimeBuilder;
 
     use super::*;
+
+    #[tokio::test]
+    async fn read_replica_refusals_skip_lookup_on_writer_and_without_state_location() {
+        use runtime_state_location::{StateLocationCheck, StateLocationRole};
+
+        let mut df = DataFusion::builder(
+            status::RuntimeStatus::new(),
+            Arc::new(AcceleratorEngineRegistry::default()),
+            Handle::current(),
+        )
+        .build();
+        let dataset = TableReference::bare("Orders");
+        let recorded_address = "s3://writer/state";
+        // Seed an entry whose lookup would reject both operations.
+        df.runtime_status
+            .set_dataset_read_replica(&dataset, recorded_address.into(), None);
+        let writer = StateLocationCheck::new(recorded_address);
+        writer.pass(StateLocationRole::Writer);
+
+        let outcomes = [None, Some(writer)].map(|check| {
+            df.state_location_check = check;
+            [
+                df.refuse_read_replica_write(&dataset),
+                df.refuse_read_replica_refresh(&dataset),
+            ]
+            .map(|result| result.map_err(|error| error.to_string()))
+        });
+        assert_eq!(outcomes, [[Ok(()), Ok(())], [Ok(()), Ok(())]]);
+
+        df.state_location_check = Some(StateLocationCheck::new("s3://copy/state"));
+        assert!(matches!(
+            df.refuse_read_replica_write(&dataset),
+            Err(Error::WriteOnReadReplica { dataset, recorded_address })
+                if dataset == "Orders" && recorded_address.as_ref() == "s3://writer/state"
+        ));
+        assert!(matches!(
+            df.refuse_read_replica_refresh(&dataset),
+            Err(Error::RefreshOnReadReplica { dataset, recorded_address })
+                if dataset == "Orders" && recorded_address.as_ref() == "s3://writer/state"
+        ));
+    }
 
     /// An append cancelled while the job measuring it waits for a CPU thread
     /// keeps none of its rows alive: the job holds them only weakly, and does

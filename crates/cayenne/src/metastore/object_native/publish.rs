@@ -68,6 +68,54 @@ pub(super) fn full_text_run_action(
     })))
 }
 
+pub(super) fn add_lookup_run_actions(
+    batch: &mut Vec<Action>,
+    table: &str,
+    files: &[crate::metadata::SnapshotFile],
+    runs: &[crate::metadata::IndexRunRecord],
+) -> CatalogResult<()> {
+    for run in runs {
+        if files.is_empty()
+            || run.table_id != table
+            || crate::full_text_index::owns_index_key(&run.index_key)
+        {
+            return Err(invalid(format!(
+                "lookup-index run requires data files of table '{table}'"
+            )));
+        }
+        batch.push(Action::new(Kind::AddIndexRun(proto::IndexRun {
+            table_id: run.table_id.clone(),
+            index_key: run.index_key.clone(),
+            run_name: run.run_name.clone(),
+            rows: run.row_count,
+            size: run.size_bytes,
+        })));
+    }
+    Ok(())
+}
+
+pub(super) fn add_manifest_actions(
+    batch: &mut Vec<Action>,
+    table: &str,
+    snapshot: &str,
+    manifest: crate::catalog::SnapshotManifest<'_>,
+    upsert: bool,
+) -> CatalogResult<()> {
+    batch.push(snapshot_manifest_action(
+        table,
+        snapshot,
+        manifest.files,
+        upsert,
+    )?);
+    if let Some(run) = manifest.full_text_run {
+        if manifest.files.is_empty() {
+            return Err(invalid("full-text run requires data files".to_owned()));
+        }
+        batch.push(full_text_run_action(table, run)?);
+    }
+    add_lookup_run_actions(batch, table, manifest.files, manifest.lookup_runs)
+}
+
 impl Inner {
     /// Buffer an applied record with the buffers it shares a table with, or
     /// commit it now outside a deferred scope.
@@ -87,32 +135,37 @@ impl Inner {
                 tables.extend(buffer.tables.iter().cloned());
             }
         }
-        // Merge every buffer this record shares a table with, oldest first.
+        // Keep the oldest matching buffer's storage. Rebuilding the group on
+        // every append would copy all earlier actions and ids each time.
         let id = self.outcomes.allocate();
-        let mut merged = Pending {
-            tables: tables.clone(),
-            actions: Vec::new(),
-            ids: vec![id],
-            scopes: Vec::new(),
-        };
-        let mut kept = Vec::with_capacity(self.pending.len());
-        for buffer in std::mem::take(&mut self.pending) {
-            if buffer.tables.is_disjoint(&tables) {
-                kept.push(buffer);
-            } else {
-                merged.tables.extend(buffer.tables);
-                merged.actions.extend(buffer.actions);
-                merged.ids.extend(buffer.ids);
-                for scope in buffer.scopes {
-                    merged.add_scope(scope);
+        let prior = self
+            .pending
+            .extract_if(.., |buffer| !buffer.tables.is_disjoint(&tables))
+            .reduce(|mut older, newer| {
+                older.tables.extend(newer.tables);
+                older.actions.extend(newer.actions);
+                older.ids.extend(newer.ids);
+                for scope in newer.scopes {
+                    older.add_scope(scope);
                 }
+                older
+            });
+        let mut merged = if let Some(mut buffer) = prior {
+            buffer.tables.extend(tables);
+            buffer.actions.extend(record.actions);
+            buffer.ids.push(id);
+            buffer
+        } else {
+            Pending {
+                tables,
+                actions: record.actions,
+                ids: vec![id],
+                scopes: Vec::new(),
             }
-        }
-        merged.actions.extend(record.actions);
+        };
         if let Some(scope) = crate::catalog::scope_changes() {
             merged.add_scope(scope);
         }
-        self.pending = kept;
         // Outside a deferred scope a change is durable when its method returns.
         // Inside one it waits for the scope's acknowledgement point however large
         // or old it grows, so the position staged last shares its record; every
@@ -377,6 +430,12 @@ impl Inner {
                 }
                 batch.push(full_text_run_action(publication.table_id, run)?);
             }
+            add_lookup_run_actions(
+                &mut batch,
+                publication.table_id,
+                publication.files,
+                publication.lookup_runs,
+            )?;
             batch.extend(self.conflict_batch(
                 publication.delete_files.to_vec(),
                 publication.table_id,
