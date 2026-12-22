@@ -132,6 +132,8 @@ mod nsql {
                         "model": "nql",
                         "sample_data_enabled": false,
                     }),
+                    // The dataset is refreshed with `LIMIT 10`.
+                    expected_response: Some(r#"[{"total_records":10}]"#),
                 },
                 TestCase {
                     name: "openai_with_model",
@@ -140,6 +142,8 @@ mod nsql {
                         "model": "nql-2",
                         "sample_data_enabled": false,
                     }),
+                    // The dataset is refreshed with `LIMIT 10`.
+                    expected_response: Some(r#"[{"total_records":10}]"#),
                 },
                 TestCase {
                     name: "openai_with_sample_data_enabled",
@@ -148,6 +152,8 @@ mod nsql {
                         "model": "nql",
                         "sample_data_enabled": true,
                     }),
+                    // The dataset is refreshed with `LIMIT 10`.
+                    expected_response: Some(r#"[{"total_records":10}]"#),
                 },
             ];
 
