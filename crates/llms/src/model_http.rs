@@ -57,6 +57,10 @@ const READ_TIMEOUT: Duration = Duration::from_mins(10);
 /// server-sent event of a stream.
 const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 
+/// The most choices of one streamed answer that are followed to their finish reason, so an endpoint
+/// cannot grow that record without end. `OpenAI` accepts at most 128 choices in a request.
+const MAX_FOLLOWED_CHOICES: usize = 1024;
+
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The timeouts and the size bound a model endpoint is held to.
@@ -316,7 +320,7 @@ struct AnswerProgress {
     /// Whether an event that ends any answer has arrived.
     ended: bool,
     /// Whether each choice has sent its finish reason. A choice can send more after it, such as
-    /// content filter results.
+    /// content filter results. Holds at most [`MAX_FOLLOWED_CHOICES`].
     finished: BTreeMap<u32, bool>,
 }
 
@@ -392,7 +396,11 @@ impl AnswerProgress {
                 )
             );
         for choice in event.choices.into_iter().flatten() {
-            *self.finished.entry(choice.index).or_default() |= choice.finish_reason.is_some();
+            if self.finished.len() < MAX_FOLLOWED_CHOICES
+                || self.finished.contains_key(&choice.index)
+            {
+                *self.finished.entry(choice.index).or_default() |= choice.finish_reason.is_some();
+            }
         }
     }
 
@@ -894,6 +902,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_choices_followed_are_bounded() {
+        let mut progress = AnswerProgress::default();
+        for index in 0..2 * MAX_FOLLOWED_CHOICES {
+            progress.read_event(
+                json!({"choices": [{"index": index, "finish_reason": null}]})
+                    .to_string()
+                    .as_bytes(),
+            );
+        }
+        assert_eq!(progress.finished.len(), MAX_FOLLOWED_CHOICES);
+        assert!(!progress.is_whole());
     }
 
     #[test]
