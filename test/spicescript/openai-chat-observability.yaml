@@ -166,7 +166,9 @@ steps:
           status: 200
           headers: { content-type: application/json }
           body: '{"id":"chatcmpl-nsql","object":"chat.completion","created":1,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"{\"sql\": \"SELECT * FROM t\"}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  # It prints the 3 rows of `t` and says so.
   - spice: [nsql, --model, m]
     input: "all rows\n"
+    output-contains: ' 3 rows.'
   - source-query: { api: count /v1/chat/completions }
     expect: { rows: [['4']] }

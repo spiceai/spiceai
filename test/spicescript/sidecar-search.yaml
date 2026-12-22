@@ -292,11 +292,13 @@ steps:
     on: upstream
 
   # Known limit: the embedding column cannot cross to a sidecar. Asking for it
-  # is refused with an error that names the column; it is never answered with
-  # other data. The rest of the error text is not part of the contract.
+  # is refused with an error that names the column in quotes (the SQL does not
+  # quote it, so the match cannot come from the echoed query); it is never
+  # answered with other data. The rest of the error text is not part of the
+  # contract.
   - query: SELECT id, body_embedding FROM docs WHERE id = 1
-    expect-error: body_embedding
+    expect-error: '"body_embedding"'
   - query: SELECT * FROM docs WHERE id = 1
-    expect-error: body_embedding
+    expect-error: '"body_embedding"'
   # Without it, the same rows are served.
   - query: SELECT id, body, fox, dog FROM docs WHERE id = 1

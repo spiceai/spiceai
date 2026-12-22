@@ -94,20 +94,22 @@ steps:
         quoted.csv: |
           "a""b",c
           1,2
-  # `wide` and `wide_gz` never become Ready, so readiness is not awaited and
-  # the first query on each dataset polls until it is registered.
+  # `wide` and `wide_gz` never become Ready, so readiness is not awaited.
+  # Every other dataset must still load, as with a plain `start`.
   - start: { ready: false }
+  - assert-status: { dataset: csv_fed, status: Ready }
+    eventually: 60s
+  - assert-status: { dataset: file_fed, status: Ready }
+    eventually: 60s
 
   - query: SELECT sum(amount_cents) AS amount_cents, sum(user_id) AS user_id FROM csv_fed
     expect: { rows: [['300', '30']] }
-    eventually: 30s
   - query: SELECT sum(amount_cents) AS amount_cents, sum(user_id) AS user_id FROM csv_acc
     expect: { rows: [['300', '30']] }
     eventually: 30s
   - query: SELECT id, small, label, large FROM file_fed ORDER BY id
     id: file-baseline
     expect: {}
-    eventually: 30s
   - query: SELECT id, small, label, large FROM file_acc ORDER BY id
     expect: { same-as: file-baseline }
     eventually: 30s
