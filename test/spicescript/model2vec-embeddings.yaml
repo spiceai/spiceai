@@ -1,0 +1,136 @@
+name: model2vec-embeddings
+duration: 16s
+description: >
+  A Model2Vec embedding model answers `/v1/embeddings` with the model's vectors
+  as floats and as base64, for one text and for several, reading each text up
+  to `embed_max_token_length`. The answer is the same when it comes from the
+  embeddings cache. Requests and failures are
+  counted in the metrics of the model they name, a request is a `text_embed`
+  task, and the one a vector search makes is a child of the search's query. A
+  model whose local path does not exist says so and leaves the others serving.
+
+# The expected vectors were worked out from the model's `tokenizer.json` and
+# `model.safetensors` with a WordPiece and a mean written for the purpose, not
+# read from Spice. The token counts an answer's `usage` should carry are in
+# known-failing/other/model2vec-embedding-usage.yaml.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: model2vec-embeddings
+  runtime:
+    caching:
+      embeddings: { enabled: true }
+  embeddings:
+    - from: model2vec:minishlab/potion-base-2M
+      name: potion
+    # The same model files, reading at most three tokens of each text.
+    - from: model2vec:minishlab/potion-base-2M
+      name: potion_short
+      params: { embed_max_token_length: 3 }
+  datasets:
+    - from: 'file://${sources.lake.path}/docs.csv'
+      name: docs
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne }
+      columns:
+        - name: body
+          embeddings: [{ from: potion, row_id: [id] }]
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      lake: |
+        docs.csv: "id,body\n1,hello world\n2,the food was delicious\n"
+  - start: {}
+  - mark-metrics: before
+
+  # The second request is answered from the cache.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "potion", "input": "hello world"}' }
+    expect: &hello
+      status: 200
+      json:
+        - { pointer: /object, equals: list }
+        - { pointer: /model, equals: potion }
+        - { pointer: /data, length: 1 }
+        - { pointer: /data/0/index, equals: 0 }
+        - { pointer: /data/0/embedding, length: 64 }
+        - { pointer: /data/0/embedding/0, matches: '^-0\.06458' }
+        - { pointer: /data/0/embedding/1, matches: '^-0\.15089' }
+        - { pointer: /data/0/embedding/2, matches: '^-0\.27086' }
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "potion", "input": "hello world"}' }
+    expect: *hello
+
+  # Base64 of the same little-endian 32-bit floats: 256 bytes, so 344 characters.
+  # The pattern is the first three, leaving out each one's lowest byte, where the
+  # last digit of a mean depends on the order it was summed in.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "potion", "input": "hello world", "encoding_format": "base64"}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/embedding, type: string, length: 344, matches: '^..KEv..EGr..roq\+' }
+
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "potion", "input": ["The food was delicious", "and the waiter..."]}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data, length: 2 }
+        - { pointer: /data/0/index, equals: 0 }
+        - { pointer: /data/0/embedding/0, matches: '^0\.03378' }
+        - { pointer: /data/1/index, equals: 1 }
+        - { pointer: /data/1/embedding/0, matches: '^-0\.11378' }
+
+  # Three tokens of the first text and both of the second.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "potion_short", "input": ["The food was delicious", "hello world"]}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /data/0/embedding/0, matches: '^0\.0603' }
+        - { pointer: /data/1/embedding/0, matches: '^-0\.06458' }
+
+  # Token IDs are not text.
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "potion_short", "input": [83, 8251]}' }
+    expect: { body-contains: 'Model2Vec models only support strings or vectors of strings' }
+
+  - wait-metric: { name: embeddings_requests, labels: { model: potion, encoding_format: base64 }, increased-by: 1, since: before, timeout: 30s }
+  - wait-metric: { name: embeddings_requests, labels: { model: potion_short }, increased-by: 2, since: before, timeout: 30s }
+  - wait-metric: { name: embeddings_failures, labels: { model: potion_short }, increased-by: 1, since: before, timeout: 30s }
+  - wait-metric: { name: embeddings_failures, labels: { model: potion }, increased-at-most: 0, since: before }
+
+  - query: >-
+      SELECT labels['model'] AS model, labels['outputs_produced'] AS vectors, error_message IS NULL AS ok
+      FROM runtime.task_history
+      WHERE task = 'text_embed' AND (input LIKE '%waiter%' OR input LIKE '%8251%') ORDER BY start_time
+    eventually: 30s
+    expect:
+      rows:
+        - ['potion', '2', 'true']
+        - ['potion_short', null, 'false']
+
+  # The search embeds its text in a task of its own, under the query.
+  - query: SELECT id FROM vector_search(docs, 'delicious food', 1)
+    expect: { rows: [['2']] }
+  - query: >-
+      SELECT p.task AS parent, strpos(p.input, 'vector_search') > 0 AS search, c.error_message IS NULL AS ok
+      FROM runtime.task_history c JOIN runtime.task_history p ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id
+      WHERE c.task = 'text_embed' AND c.input = '"delicious food"'
+    eventually: 30s
+    expect: { rows: [['sql_query', 'true', 'true']] }
+
+  - edit-spicepod:
+      spicepod:
+        embeddings:
+          - from: model2vec:minishlab/potion-base-2M
+            name: potion
+          - from: model2vec:/no/such/model
+            name: gone
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "gone", "input": "hello world"}' }
+    expect: { status: 404, body-contains: "local model path '/no/such/model' does not exist" }
+    eventually: 60s
+  - http: { method: POST, path: /v1/embeddings, headers: { content-type: application/json }, body: '{"model": "potion", "input": "hello world"}' }
+    expect: *hello
