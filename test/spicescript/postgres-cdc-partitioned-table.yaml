@@ -62,3 +62,5 @@ steps:
   - source-exec: { src: "UPDATE m SET region = 'eu' WHERE id = 5000" }
   - query: SELECT * FROM m WHERE region = 'eu'
     eventually: 30s
+  - query: SELECT * FROM m
+    eventually: 30s
