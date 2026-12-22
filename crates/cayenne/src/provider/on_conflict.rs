@@ -1510,15 +1510,26 @@ pub(crate) struct OnConflictContext<'a> {
     pub(crate) repeats_resolved_after_write: bool,
 }
 
+pub(crate) enum ValidationIndex {
+    Cached(CachedPkIndex),
+    Indexed(Arc<super::table::indexed_upsert::IndexedUpsertValidation>),
+}
+
 pub(crate) struct OnConflictValidationStream {
     pub(crate) table: CayenneTableProvider,
     pub(crate) inner: SendableRecordBatchStream,
     schema: SchemaRef,
     pub(crate) pk_indices: Vec<usize>,
-    pub(crate) converter: RowConverter,
+    pub(crate) converter: Arc<RowConverter>,
     pub(crate) on_conflict: OnConflict,
     pub(crate) upsert_options: UpsertOptions,
-    existing_keys: Option<CachedPkIndex>,
+    existing_keys: Option<ValidationIndex>,
+    pending_probe: Option<
+        futures::future::BoxFuture<
+            'static,
+            datafusion_common::Result<super::table::indexed_upsert::PreparedIndexedBatch>,
+        >,
+    >,
     pub(crate) incoming_keys: HashSet<u128, PrehashedBuildHasher>,
     pub(crate) kept_keys: PkDigestSet,
     pub(crate) delete_specs: HashMap<Arc<str>, Vec<u64>>,
@@ -1556,7 +1567,7 @@ impl OnConflictValidationStream {
         inner: SendableRecordBatchStream,
         pk_indices: Vec<usize>,
         converter: RowConverter,
-        existing_keys: CachedPkIndex,
+        existing_keys: ValidationIndex,
         on_conflict: OnConflict,
         post_validation: Arc<ParkingMutex<Option<PostValidationState>>>,
         pk_checkout: Option<PkCheckoutGuard>,
@@ -1568,9 +1579,10 @@ impl OnConflictValidationStream {
             inner,
             schema,
             pk_indices,
-            converter,
+            converter: Arc::new(converter),
             on_conflict,
             upsert_options,
+            pending_probe: None,
             existing_keys: Some(existing_keys),
             incoming_keys: HashSet::with_capacity_and_hasher(1024, PrehashedBuildHasher),
             kept_keys: PkDigestSet::with_capacity(1024),
@@ -1597,6 +1609,7 @@ impl OnConflictValidationStream {
     fn process_batch(
         &mut self,
         batch: RecordBatch,
+        prepared: Option<&CachedPkIndex>,
     ) -> datafusion_common::Result<Option<RecordBatch>> {
         if batch.num_rows() == 0 {
             return Ok(None);
@@ -1608,8 +1621,16 @@ impl OnConflictValidationStream {
                 self.table.table_name()
             ))
         })?;
-        let existing = match existing_index {
-            CachedPkIndex::Exact(keyset) => PkExistenceRef::Exact(keyset),
+        let keys = match (prepared, existing_index) {
+            (Some(keys), _) | (None, ValidationIndex::Cached(keys)) => keys,
+            (None, ValidationIndex::Indexed(_)) => {
+                return Err(datafusion_common::internal_datafusion_err!(
+                    "Indexed validation batch was not prepared"
+                ));
+            }
+        };
+        let existing = match keys {
+            CachedPkIndex::Exact(keys) => PkExistenceRef::Exact(keys),
             CachedPkIndex::Bloom(bloom) => PkExistenceRef::Bloom(bloom),
         };
 
@@ -1685,7 +1706,9 @@ impl OnConflictValidationStream {
         // Off-lock staging validates against a private keyset and must never publish
         // it to the shared cache (see `pk_checkout`). With no window there is nothing
         // to restore into and nothing to close — drop the keyset instead.
-        if let (Some(existing_keys), Some(checkout)) = (existing_keys, self.pk_checkout.take()) {
+        if let (Some(ValidationIndex::Cached(existing_keys)), Some(checkout)) =
+            (existing_keys, self.pk_checkout.take())
+        {
             self.table.store_cached_pk_index(existing_keys, checkout);
         }
     }
@@ -1733,24 +1756,57 @@ impl futures::Stream for OnConflictValidationStream {
         }
 
         loop {
-            match this.inner.as_mut().poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
-                    this.finish_success();
-                    return Poll::Ready(None);
-                }
-                Poll::Ready(Some(Err(err))) => {
-                    this.finish_after_error();
-                    return Poll::Ready(Some(Err(err)));
-                }
-                Poll::Ready(Some(Ok(batch))) => match this.process_batch(batch) {
-                    Ok(Some(filtered_batch)) => return Poll::Ready(Some(Ok(filtered_batch))),
-                    Ok(None) => {}
-                    Err(err) => {
-                        this.finish_after_error();
-                        return Poll::Ready(Some(Err(err)));
+            let processed = if let Some(probe) = this.pending_probe.as_mut() {
+                let result = match probe.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(result) => result,
+                };
+                this.pending_probe = None;
+                match result {
+                    Ok((batch, keys, reservation)) => {
+                        if reservation.is_none() {
+                            // Resource pressure chooses the ordinary validator for the rest of this stream.
+                            this.existing_keys = Some(ValidationIndex::Cached(keys));
+                            this.process_batch(batch, None)
+                        } else {
+                            this.process_batch(batch, Some(&keys))
+                        }
                     }
-                },
+                    Err(error) => Err(error),
+                }
+            } else {
+                match this.inner.as_mut().poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => {
+                        this.finish_success();
+                        return Poll::Ready(None);
+                    }
+                    Poll::Ready(Some(Err(error))) => Err(error),
+                    Poll::Ready(Some(Ok(batch))) => {
+                        if batch.num_rows() != 0
+                            && let Some(ValidationIndex::Indexed(index)) = &this.existing_keys
+                        {
+                            let index = Arc::clone(index);
+                            let converter = Arc::clone(&this.converter);
+                            let table = this.table.clone_for_write_operations();
+                            this.pending_probe = Some(Box::pin(async move {
+                                table
+                                    .prepare_indexed_upsert_batch(index, batch, converter)
+                                    .await
+                            }));
+                            continue;
+                        }
+                        this.process_batch(batch, None)
+                    }
+                }
+            };
+            match processed {
+                Ok(Some(batch)) => return Poll::Ready(Some(Ok(batch))),
+                Ok(None) => {}
+                Err(error) => {
+                    this.finish_after_error();
+                    return Poll::Ready(Some(Err(error)));
+                }
             }
         }
     }

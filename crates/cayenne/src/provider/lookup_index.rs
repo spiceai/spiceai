@@ -44,7 +44,8 @@ limitations under the License.
 //!     '(tenant_id, service_id)': enabled
 //! ```
 //!
-//! With no entry the whole module is inert. The runs' resident bytes, and every
+//! Eligible single nonnullable primary keys also receive an automatic index.
+//! Without an explicit or automatic key the module is inert. The runs' resident bytes, and every
 //! run's working memory while it is built, are reserved against the query
 //! memory pool; when the pool cannot fit them the run is dropped and its files
 //! are read in full. This index is always safe to go without, which is what
@@ -129,7 +130,7 @@ use vortex_session::VortexSession;
 pub(crate) const RUNTIME_INDEX_MAX_KEYS: usize = 2_048;
 /// Candidate rows may scale with the table, but stay within a fixed memory bound.
 const RUNTIME_INDEX_MIN_ROWS: usize = 2_048;
-const RUNTIME_INDEX_MAX_ROWS: usize = 1_000_000;
+pub(super) const RUNTIME_INDEX_MAX_ROWS: usize = 1_000_000;
 
 /// Runs a key holds before a background merge folds a size tier together: a
 /// lookup probes every run, so their number bounds its cost.
@@ -651,6 +652,74 @@ pub(crate) struct LookupIndexView {
 }
 
 impl LookupIndexView {
+    pub(crate) fn upsert_primary_key_shape(
+        &self,
+        column: &str,
+        data_type: &DataType,
+    ) -> Option<(usize, bool)> {
+        self.shapes.iter().enumerate().find_map(|(index, shape)| {
+            let matches = matches!(shape.columns.as_slice(), [key]
+                if key.name == column && &key.data_type == data_type && !key.nullable);
+            (matches
+                && (shape.encoder.exact_words()
+                    || matches!(
+                        data_type,
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    )))
+            .then(|| (index, shape.encoder.exact_words()))
+        })
+    }
+
+    pub(crate) fn upsert_covers(&self, shape: usize, path: &str) -> bool {
+        self.views[shape].covers(file_name(path))
+    }
+
+    /// Whether every key's view covers `path`, ignoring the single-column key
+    /// on `column`: an automatic primary-key shape added to an existing table.
+    pub(crate) fn covers_ignoring_single_column(&self, path: &str, column: &str) -> bool {
+        let name = file_name(path);
+        self.shapes.iter().zip(&self.views).all(|(shape, view)| {
+            matches!(shape.columns.as_slice(), [key] if key.name == column) || view.covers(name)
+        })
+    }
+
+    /// Visits candidate addresses. Hashed words require stored-value verification.
+    pub(crate) fn upsert_candidates(
+        &self,
+        shape: usize,
+        column: &ArrayRef,
+        mut visit: impl FnMut(usize, &str, u64) -> bool,
+    ) -> datafusion_common::Result<bool> {
+        // The ordinary classifier supplies the existing NULL-key error.
+        if column.null_count() != 0 {
+            return Ok(true);
+        }
+        let bound = self.shapes[shape]
+            .encoder
+            .bind(std::slice::from_ref(column))
+            .map_err(|error| {
+                datafusion_common::exec_datafusion_err!("Indexed upsert key: {error}")
+            })?;
+        let mut encoded = Vec::new();
+        for row in 0..column.len() {
+            encoded.clear();
+            bound.encode_row(row, &mut encoded);
+            if self.views[shape]
+                .try_candidates(&encoded, |candidate| {
+                    if visit(row, candidate.file, candidate.position) {
+                        std::ops::ControlFlow::Continue(())
+                    } else {
+                        std::ops::ControlFlow::Break(())
+                    }
+                })
+                .is_break()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Every key's current view of `shapes`, taken together.
     fn of(shapes: Shapes) -> Self {
         let views: Vec<IndexView> = shapes.iter().map(|shape| shape.index.view()).collect();
@@ -2391,8 +2460,33 @@ impl LookupIndexState {
         });
     }
 
+    /// Files whose native write already finished and published its observed runs.
+    /// Detached run builds have no completed group in the publication ledger.
+    pub(crate) fn completed_write_files(
+        &self,
+        write_key: &str,
+        names: &HashSet<&str>,
+    ) -> HashSet<String> {
+        let Some(persisted) = self
+            .persisted_runs
+            .get()
+            .filter(|runs| runs.native_catalog().is_some())
+        else {
+            return HashSet::new();
+        };
+        persisted
+            .in_flight
+            .lookup_runs(write_key, names)
+            .iter()
+            .flat_map(|group| group.runs.iter())
+            .flat_map(|run| run.run.files().iter())
+            .filter(|name| names.contains(name.as_ref()))
+            .map(ToString::to_string)
+            .collect()
+    }
+
     // Release coverage so the ordinary read-back path can rebuild this write.
-    fn uncover_write(&self, files: &[&str]) {
+    pub(crate) fn uncover_write(&self, files: &[&str]) {
         let _publishing = self.publish_lock.lock();
         for shape in self.shapes.load().iter() {
             shape.index.publish(Vec::new(), files);
@@ -3396,6 +3490,21 @@ impl PersistedRuns {
         // Capture the writer's intent before reading committed registrations.
         // A run over a held file can still be part of a data commit in flight.
         let held = self.native_catalog().map(|_| self.in_flight.held_keys());
+        // A queued view can outlive the write that produced it. Only committed
+        // files qualify for background uploads; write-owned runs are staged by
+        // their transaction. Registration still rechecks coverage after upload.
+        let committed = if let Some(native) = self.native_catalog() {
+            let Some(files) = native
+                .committed_lookup_files(&self.table_id)
+                .await
+                .map_err(|e| format!("read committed lookup files: {e}"))?
+            else {
+                return Err("the metastore log is stopped until its reopen".to_string());
+            };
+            Some(files)
+        } else {
+            None
+        };
         let registered = self
             .catalog
             .list_index_runs(&self.table_id)
@@ -3443,6 +3552,12 @@ impl PersistedRuns {
                     continue;
                 }
                 let row_count = run.len() as u64;
+                if committed
+                    .as_ref()
+                    .is_some_and(|committed| !files.iter().all(|file| committed.contains(file)))
+                {
+                    continue;
+                }
                 let bytes = tokio::task::spawn_blocking(move || run.to_bytes())
                     .await
                     .map_err(|e| format!("encode persisted run: {e}"))?;

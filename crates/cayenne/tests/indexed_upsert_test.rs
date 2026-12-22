@@ -1,0 +1,623 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! Differential mutation histories against an independent ordered map.
+
+#[path = "common/indexed_upsert.rs"]
+mod fixture;
+use cayenne::CayenneTransaction;
+use fixture::{Fixture, TestResult, commit, context, read, rows, seed, stream};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+async fn assert_model(
+    table: &Arc<cayenne::CayenneTableProvider>,
+    model: &BTreeMap<i64, i64>,
+) -> TestResult {
+    let ctx = context(table)?;
+    assert_eq!(
+        read(
+            &ctx,
+            "SELECT \"OrderId\", \"Payload\" FROM t ORDER BY \"OrderId\""
+        )
+        .await?,
+        model.iter().map(|(&k, &v)| vec![k, v]).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        read(&ctx, "SELECT COUNT(*) FROM t").await?,
+        vec![vec![i64::try_from(model.len())?]]
+    );
+    for key in [i64::MIN, 0, 1, 7, 12, 999, i64::MAX] {
+        assert_eq!(
+            read(
+                &ctx,
+                &format!("SELECT \"OrderId\", \"Payload\" FROM t WHERE \"OrderId\" = {key}")
+            )
+            .await?,
+            model.get(&key).map_or_default(|v| vec![vec![key, *v]])
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexed_upsert_mutations_compaction_and_reopen_match_model() -> TestResult {
+    let fixture = Fixture::new().await?;
+    let table = fixture.open("history", true, true, None).await?;
+    let initial = (0..128)
+        .map(|i| (i, i * 10))
+        .chain([(i64::MIN, -1), (i64::MAX, 1)])
+        .collect::<Vec<_>>();
+    seed(&table, rows(&initial)).await?;
+    table.catch_up_lookup_index().await;
+    let mut model = initial.into_iter().collect::<BTreeMap<_, _>>();
+    for changes in [
+        vec![(1, 91), (7, 97), (128, 1280), (i64::MIN, -10)],
+        vec![(1, 101), (12, 112), (129, 1290), (i64::MAX, 10)],
+    ] {
+        let before = table.indexed_upsert_batches();
+        commit(&table, rows(&changes)).await?;
+        assert!(
+            table.indexed_upsert_batches() > before,
+            "indexed validation did not run"
+        );
+        model.extend(changes);
+        assert_model(&table, &model).await?;
+    }
+    let ctx = context(&table)?;
+    ctx.sql("DELETE FROM t WHERE \"OrderId\" = 7")
+        .await?
+        .collect()
+        .await?;
+    model.remove(&7);
+    assert_model(&table, &model).await?;
+    let before = table.indexed_upsert_batches();
+    commit(&table, rows(&[(7, 707)])).await?;
+    assert!(table.indexed_upsert_batches() > before);
+    model.insert(7, 707);
+    assert_model(&table, &model).await?;
+    assert!(
+        table.force_full_compaction().await?,
+        "compaction must rewrite the fixture"
+    );
+    assert_model(&table, &model).await?;
+    let hold = table.persist_lookup_index_for_snapshot().await;
+    drop(hold);
+    drop(ctx);
+    drop(table);
+    let reopened_fixture = Fixture::on_store(Arc::clone(&fixture.store)).await?;
+    let reopened = reopened_fixture.open("history", true, true, None).await?;
+
+    commit(&reopened, rows(&[(12, 1212)])).await?;
+    assert!(reopened.indexed_upsert_batches() > 0);
+    model.insert(12, 1212);
+    assert_model(&reopened, &model).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexed_upsert_declines_absent_or_hashed_index() -> TestResult {
+    let fixture = Fixture::new().await?;
+    for (name, indexed, bits) in [("uncovered", false, None), ("hashed", true, Some(1))] {
+        let table = fixture.open(name, indexed, true, bits).await?;
+        seed(&table, rows(&[(1, 10), (2, 20)])).await?;
+        commit(&table, rows(&[(1, 99), (3, 30)])).await?;
+        assert_eq!(table.indexed_upsert_batches(), 0);
+        assert_model(&table, &BTreeMap::from([(1, 99), (2, 20), (3, 30)])).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexed_upsert_conflicting_transactions_preserve_one_version() -> TestResult {
+    let fixture = Fixture::new().await?;
+    let table = fixture.open("conflict", true, true, None).await?;
+    seed(&table, rows(&[(1, 10), (2, 20)])).await?;
+    table.catch_up_lookup_index().await;
+    let a = CayenneTransaction::new();
+    let b = CayenneTransaction::new();
+    let token = table.transaction_write_token().await;
+    for txn in [&a, &b] {
+        txn.register(
+            table.table_id().to_string(),
+            token,
+            table.clone_for_write_operations(),
+        );
+    }
+    let first = table
+        .begin_staged_upsert_occ(token, stream(rows(&[(1, 11)])), 1)
+        .await?;
+    a.set_staged(table.table_id(), first);
+    let second = table
+        .begin_staged_upsert_occ(token, stream(rows(&[(1, 12)])), 1)
+        .await?;
+    b.set_staged(table.table_id(), second);
+    assert!(table.indexed_upsert_batches() > 0);
+    a.commit().await?;
+    let error = b
+        .commit()
+        .await
+        .expect_err("same-key transaction must conflict");
+    assert!(
+        matches!(error, cayenne::provider::Error::WriteConflict { .. }),
+        "{error}"
+    );
+    assert_model(&table, &BTreeMap::from([(1, 11), (2, 20)])).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexed_upsert_declines_incomplete_file_coverage() -> TestResult {
+    use cayenne::MetadataCatalog;
+    let fixture = Fixture::new().await?;
+    let table = fixture.open("partial", true, true, None).await?;
+    seed(&table, rows(&[(1, 10), (2, 20)])).await?;
+    seed(&table, rows(&[(3, 30), (4, 40), (5, 50)])).await?;
+    let hold = table.persist_lookup_index_for_snapshot().await;
+    let runs = fixture.catalog.list_index_runs(table.table_id()).await?;
+    assert_eq!(runs.len(), 2, "one persisted run per write: {runs:?}");
+    let omitted = runs
+        .iter()
+        .find(|run| run.row_count == 3)
+        .expect("second run");
+    fixture
+        .catalog
+        .remove_index_run(table.table_id(), &omitted.index_key, &omitted.run_name)
+        .await?;
+    drop(hold);
+    drop(table);
+    let reopened_fixture = Fixture::on_store(Arc::clone(&fixture.store)).await?;
+    let table = reopened_fixture.open("partial", true, true, None).await?;
+    let coverage = table.verify_lookup_index_against_read_back().await?;
+    assert!(
+        coverage.files > 0 && coverage.uncovered_files > 0,
+        "must contain covered and uncovered files: {coverage:?}"
+    );
+    commit(&table, rows(&[(1, 111), (4, 999), (6, 600)])).await?;
+    assert_eq!(
+        table.indexed_upsert_batches(),
+        0,
+        "an incomplete index cannot prove absence"
+    );
+    assert_model(
+        &table,
+        &BTreeMap::from([(1, 111), (2, 20), (3, 30), (4, 999), (5, 50), (6, 600)]),
+    )
+    .await?;
+    Ok(())
+}
+
+fn typed_schema(data_type: arrow_schema::DataType) -> arrow_schema::SchemaRef {
+    Arc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("OrderId", data_type, false),
+        arrow_schema::Field::new("Payload", arrow_schema::DataType::Int64, false),
+    ]))
+}
+
+fn typed_rows(
+    schema: &arrow_schema::SchemaRef,
+    values: &[(String, i64)],
+) -> TestResult<arrow::record_batch::RecordBatch> {
+    use arrow::array::{Int64Array, StringArray};
+    let keys = StringArray::from_iter_values(values.iter().map(|(key, _)| key.as_str()));
+    Ok(arrow::record_batch::RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            arrow::compute::cast(&keys, schema.field(0).data_type())?,
+            Arc::new(Int64Array::from_iter_values(
+                values.iter().map(|(_, value)| *value),
+            )),
+        ],
+    )?)
+}
+
+async fn assert_typed_model(
+    table: &Arc<cayenne::CayenneTableProvider>,
+    model: &BTreeMap<String, i64>,
+) -> TestResult {
+    use arrow::array::{AsArray, Int64Array};
+    use datafusion::datasource::TableProvider;
+    use datafusion_common::{Column, ScalarValue};
+    use datafusion_expr::{Expr, lit};
+    let ctx = context(table)?;
+    let batches = ctx
+        .sql("SELECT CAST(\"OrderId\" AS VARCHAR), \"Payload\" FROM t")
+        .await?
+        .collect()
+        .await?;
+    let mut actual = BTreeMap::new();
+    for batch in batches {
+        let key_array = arrow::compute::cast(batch.column(0), &arrow_schema::DataType::Utf8)?;
+        let keys = key_array.as_string::<i32>();
+        let values = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("payload");
+        for row in 0..batch.num_rows() {
+            assert!(
+                actual
+                    .insert(keys.value(row).to_string(), values.value(row))
+                    .is_none(),
+                "duplicate key {}",
+                keys.value(row)
+            );
+        }
+    }
+    assert_eq!(&actual, model);
+    // Point lookups exercise the automatically supplied query index, while the
+    // unfiltered scan above remains an independent check on ingestion results.
+    for (key, value) in model.iter().take(1).chain(model.iter().rev().take(1)) {
+        let probe = typed_rows(&table.schema(), &[(key.clone(), *value)])?;
+        let scalar = ScalarValue::try_from_array(probe.column(0), 0)?;
+        let answer = ctx
+            .table("t")
+            .await?
+            .filter(Expr::Column(Column::new_unqualified("OrderId")).eq(lit(scalar)))?
+            .collect()
+            .await?;
+        assert_eq!(
+            answer
+                .iter()
+                .map(arrow::record_batch::RecordBatch::num_rows)
+                .sum::<usize>(),
+            1
+        );
+        let returned = answer
+            .iter()
+            .find(|batch| batch.num_rows() != 0)
+            .expect("point answer");
+        assert_eq!(
+            returned
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("payload")
+                .value(0),
+            *value
+        );
+    }
+    Ok(())
+}
+
+async fn typed_history(
+    data_type: arrow_schema::DataType,
+    keys: Vec<String>,
+    bits: Option<u32>,
+) -> TestResult {
+    let fixture = Fixture::new().await?;
+    let schema = typed_schema(data_type);
+    // No explicit index and no optimization opt-in: exercise the production default.
+    let table = fixture
+        .open_typed("typed", Arc::clone(&schema), false, true, bits, true)
+        .await?;
+    let initial = keys
+        .iter()
+        .enumerate()
+        .take(keys.len() - 2)
+        .map(|(i, key)| (key.clone(), i64::try_from(i).expect("fixture row index")))
+        .collect::<Vec<_>>();
+    seed(&table, typed_rows(&schema, &initial)?).await?;
+    table.catch_up_lookup_index().await;
+    let mut model = initial.into_iter().collect::<BTreeMap<_, _>>();
+    for round in 0..3 {
+        let changes = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 0 || *i >= keys.len() - 2)
+            .map(|(_, key)| (key.clone(), 100 + round))
+            .collect::<Vec<_>>();
+        let before = table.indexed_upsert_batches();
+        commit(&table, typed_rows(&schema, &changes)?).await?;
+        assert!(
+            table.indexed_upsert_batches() > before,
+            "automatic validation did not run for {:?}",
+            schema.field(0).data_type()
+        );
+        model.extend(changes);
+        assert_typed_model(&table, &model).await?;
+    }
+    // Delete by payload to avoid sharing string escaping or integer casts with the index.
+    context(&table)?
+        .sql("DELETE FROM t WHERE \"Payload\" = 1")
+        .await?
+        .collect()
+        .await?;
+    model.remove(&keys[1]);
+    assert_typed_model(&table, &model).await?;
+    commit(&table, typed_rows(&schema, &[(keys[1].clone(), 777)])?).await?;
+    model.insert(keys[1].clone(), 777);
+    assert_typed_model(&table, &model).await?;
+    table.force_full_compaction().await?;
+    assert_typed_model(&table, &model).await?;
+    let hold = table.persist_lookup_index_for_snapshot().await;
+    drop(hold);
+    drop(table);
+    let reopened_fixture = Fixture::on_store(Arc::clone(&fixture.store)).await?;
+    let reopened = reopened_fixture
+        .open_typed("typed", Arc::clone(&schema), false, true, bits, true)
+        .await?;
+    commit(&reopened, typed_rows(&schema, &[(keys[0].clone(), 999)])?).await?;
+    model.insert(keys[0].clone(), 999);
+    assert_typed_model(&reopened, &model).await?;
+    assert!(
+        reopened.indexed_upsert_batches() > 0,
+        "persisted automatic index was not reused"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexed_upsert_automatic_integer_types_match_model() -> TestResult {
+    use arrow_schema::DataType;
+    for (kind, keys) in [
+        (
+            DataType::Int32,
+            vec![
+                i32::MIN.to_string(),
+                "-1".into(),
+                "0".into(),
+                "1".into(),
+                i32::MAX.to_string(),
+            ],
+        ),
+        (
+            DataType::UInt32,
+            vec![
+                "0".into(),
+                "1".into(),
+                "2147483648".into(),
+                u32::MAX.to_string(),
+            ],
+        ),
+        (
+            DataType::UInt64,
+            vec![
+                "0".into(),
+                "1".into(),
+                i64::MAX.to_string(),
+                "9223372036854775808".into(),
+                u64::MAX.to_string(),
+            ],
+        ),
+    ] {
+        typed_history(kind, keys, None).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexed_upsert_automatic_string_collisions_match_model() -> TestResult {
+    use arrow_schema::DataType;
+    for kind in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+        // One-bit words force many distinct strings to share candidates.
+        let keys = ["", "a", "A", "é", "é", "東京", "a\0b", "position"]
+            .into_iter()
+            .map(str::to_string)
+            .chain(["long".repeat(4096)])
+            .chain((0..32).map(|n| format!("collision-{n}")))
+            .collect();
+        typed_history(kind, keys, Some(1)).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexed_upsert_legacy_table_backfills_automatically() -> TestResult {
+    let fixture = Fixture::new().await?;
+    let table = fixture.open("legacy", false, false, None).await?;
+    seed(&table, rows(&[(1, 10), (2, 20)])).await?;
+    assert!(table.lookup_index_counters().is_none());
+    drop(table);
+    let reopened_fixture = Fixture::on_store(Arc::clone(&fixture.store)).await?;
+    let table = reopened_fixture
+        .open_typed("legacy", fixture::schema(), false, true, None, true)
+        .await?;
+    // An uncovered file must use the ordinary validator, while scheduling backfill.
+    commit(&table, rows(&[(1, 11), (3, 30)])).await?;
+    assert_model(&table, &BTreeMap::from([(1, 11), (2, 20), (3, 30)])).await?;
+    table.catch_up_lookup_index().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let coverage = table
+                .verify_lookup_index_against_read_back()
+                .await
+                .expect("read-back coverage");
+            if coverage.uncovered_files == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let before = table.indexed_upsert_batches();
+    commit(&table, rows(&[(2, 22)])).await?;
+    assert!(table.indexed_upsert_batches() > before);
+    assert_model(&table, &BTreeMap::from([(1, 11), (2, 22), (3, 30)])).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexed_upsert_string_budget_fallback_keeps_all_rows() -> TestResult {
+    let schema = typed_schema(arrow_schema::DataType::Utf8);
+    let initial = (0..16384)
+        .map(|n| (format!("collision-{n}"), n))
+        .collect::<Vec<_>>();
+    let changes = vec![("collision-1".to_string(), -1), ("new-key".to_string(), -2)];
+    let mut model = initial.iter().cloned().collect::<BTreeMap<_, _>>();
+    model.extend(changes.clone());
+    // The same history under the default budget takes the indexed path, so
+    // only the budget can turn the second table to the ordinary validator.
+    for (budget_mb, indexed) in [(None, true), (Some(1), false)] {
+        let mut fixture = Fixture::new().await?;
+        fixture.key_budget_mb = budget_mb;
+        let table = fixture
+            .open_typed("budget", Arc::clone(&schema), false, true, Some(1), true)
+            .await?;
+        seed(&table, typed_rows(&schema, &initial)?).await?;
+        table.catch_up_lookup_index().await;
+        commit(&table, typed_rows(&schema, &changes)?).await?;
+        assert_eq!(
+            table.indexed_upsert_batches() > 0,
+            indexed,
+            "budget {budget_mb:?}: candidate fanout must exceed only the 1 MiB budget"
+        );
+        assert_typed_model(&table, &model).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexed_upsert_rollback_releases_abandoned_runs() -> TestResult {
+    let fixture = Fixture::new().await?;
+    let table = fixture.open("rollback", true, true, None).await?;
+    seed(&table, rows(&[(1, 10), (2, 20)])).await?;
+    let initial = table.lookup_index_counters().expect("index").index_bytes;
+    for value in 0..16 {
+        let token = table.transaction_write_token().await;
+        let staged = table
+            .begin_staged_upsert_occ(token, stream(rows(&[(1, value)])), 1)
+            .await?;
+        assert!(
+            table.lookup_index_counters().expect("index").index_bytes > initial,
+            "fixture must publish a staged run"
+        );
+        staged.rollback().await?;
+        let after = table.lookup_index_counters().expect("index").index_bytes;
+        assert_eq!(after, initial, "rolled-back write retained index bytes");
+    }
+    assert_model(&table, &BTreeMap::from([(1, 10), (2, 20)])).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexed_upsert_ineligible_key_types_keep_ordinary_validation() -> TestResult {
+    use arrow_schema::{DataType, Field, Schema};
+    let fixture = Fixture::new().await?;
+    for (name, kind, nullable) in [
+        ("small", DataType::Int16, false),
+        ("nullable", DataType::Int64, true),
+    ] {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("OrderId", kind, nullable),
+            Field::new("Payload", DataType::Int64, false),
+        ]));
+        let table = fixture
+            .open_typed(name, Arc::clone(&schema), false, true, None, true)
+            .await?;
+        seed(
+            &table,
+            typed_rows(&schema, &[("1".into(), 10), ("2".into(), 20)])?,
+        )
+        .await?;
+        commit(
+            &table,
+            typed_rows(&schema, &[("1".into(), 11), ("3".into(), 30)])?,
+        )
+        .await?;
+        assert_eq!(table.indexed_upsert_batches(), 0);
+        assert!(table.lookup_index_counters().is_none());
+        assert_typed_model(
+            &table,
+            &BTreeMap::from([("1".into(), 11), ("2".into(), 20), ("3".into(), 30)]),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// A table pinned to position deletes never validates through the index, so
+/// it gets no automatic one, and its upserts keep the ordinary validation.
+#[tokio::test]
+async fn indexed_upsert_position_deletes_get_no_automatic_index() -> TestResult {
+    let mut fixture = Fixture::new().await?;
+    fixture.deletion_mode = cayenne::metadata::DeletionMode::Position;
+    let schema = typed_schema(arrow_schema::DataType::Int64);
+    let table = fixture
+        .open_typed("position", Arc::clone(&schema), false, true, None, true)
+        .await?;
+    seed(
+        &table,
+        typed_rows(&schema, &[("1".into(), 10), ("2".into(), 20)])?,
+    )
+    .await?;
+    commit(
+        &table,
+        typed_rows(&schema, &[("1".into(), 11), ("3".into(), 30)])?,
+    )
+    .await?;
+    assert_eq!(table.indexed_upsert_batches(), 0);
+    assert!(table.lookup_index_counters().is_none());
+    assert_typed_model(
+        &table,
+        &BTreeMap::from([("1".into(), 11), ("2".into(), 20), ("3".into(), 30)]),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn indexed_upsert_string_view_budget_counts_logical_key_bytes() -> TestResult {
+    use arrow::array::{Array, Int64Array, StringViewBuilder};
+    let mut fixture = Fixture::new().await?;
+    fixture.key_budget_mb = Some(1);
+    let schema = typed_schema(arrow_schema::DataType::Utf8View);
+    let table = fixture
+        .open_typed("shared_views", Arc::clone(&schema), false, true, None, true)
+        .await?;
+    let backing = "shared".repeat(8192);
+    let first = backing[..backing.len() - 128].to_string();
+    seed(&table, typed_rows(&schema, &[(first, -1)])?).await?;
+    table.catch_up_lookup_index().await;
+    // A small batch shows the table takes the indexed path, so only the
+    // oversized batch below can choose the ordinary validator.
+    commit(&table, typed_rows(&schema, &[("small".to_string(), -2)])?).await?;
+    assert_eq!(
+        table.indexed_upsert_batches(),
+        1,
+        "the fixture must be eligible for indexed validation"
+    );
+    let mut keys = StringViewBuilder::new();
+    let block = keys.append_block(arrow::buffer::Buffer::from(backing.as_bytes()));
+    let mut model = BTreeMap::from([("small".to_string(), -2)]);
+    for i in 0..128 {
+        let len = backing.len() - 128 + i;
+        keys.try_append_view(block, 0, u32::try_from(len)?)?;
+        model.insert(backing[..len].to_string(), i64::try_from(i)?);
+    }
+    let keys = Arc::new(keys.finish());
+    assert!(
+        keys.get_array_memory_size() < 1024 * 1024,
+        "views must share their backing string"
+    );
+    assert!(
+        model.keys().map(String::len).sum::<usize>() > 1024 * 1024,
+        "distinct encoded rows exceed the probe budget"
+    );
+    let before = table.indexed_upsert_batches();
+    let batch = arrow::record_batch::RecordBatch::try_new(
+        schema,
+        vec![keys, Arc::new(Int64Array::from_iter_values(0..128))],
+    )?;
+    commit(&table, batch).await?;
+    assert_eq!(
+        table.indexed_upsert_batches(),
+        before,
+        "logical string bytes must choose the ordinary validator before encoding probe rows"
+    );
+    assert_typed_model(&table, &model).await?;
+    Ok(())
+}

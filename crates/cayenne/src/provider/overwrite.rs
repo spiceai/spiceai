@@ -121,7 +121,6 @@ pub struct PreparedOverwrite {
     /// recorded already, or there is none.
     manifest: Option<Vec<SnapshotFile>>,
     full_text_run: Option<crate::metadata::IndexRunRecord>,
-    lookup_runs: Vec<crate::metadata::IndexRunRecord>,
     /// The statistics record [`Self::apply_owned_txn`] committed with the flip
     /// (`Some(None)`: the commit left the table with no record), for
     /// [`Self::finish`] to publish. Unset when the caller committed through
@@ -130,6 +129,40 @@ pub struct PreparedOverwrite {
     /// The overwrite's admission as a write of its table, held until it is
     /// published or rolled back (see [`super::hand_over`]).
     _permit: super::hand_over::WritePermit,
+    _uncommitted_files: PreparedSnapshotFiles,
+    /// How far [`Self::apply_owned_txn`] got, held for the whole of each call
+    /// so two calls on one handle never overlap.
+    publication: tokio::sync::Mutex<Publication>,
+}
+
+/// What a prepared overwrite's own publication has done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Publication {
+    /// No commit has been tried, so nothing can name the overwrite's files.
+    Unattempted,
+    /// A commit was tried and may have been accepted: its files stay.
+    Attempted,
+    /// A lookup-index upload failed before any commit and the overwrite's
+    /// files were removed: the handle can no longer publish.
+    Abandoned,
+}
+
+/// Releasing a prepared handle makes any unpublished files available to the
+/// ordinary orphan sweep. Committed and uncertain publications keep the
+/// existing catalog protections; this guard deletes no objects.
+struct PreparedSnapshotFiles {
+    _snapshot: super::uncommitted_files::SnapshotFilesGuard,
+    storage: Option<Arc<crate::dataset_storage::DatasetStorage>>,
+    deletion_paths: Vec<std::path::PathBuf>,
+}
+
+impl Drop for PreparedSnapshotFiles {
+    fn drop(&mut self) {
+        super::delete::vector_io::release_deletion_files(
+            self.storage.as_deref(),
+            self.deletion_paths.iter().map(std::path::PathBuf::as_path),
+        );
+    }
 }
 
 impl std::fmt::Debug for PreparedOverwrite {
@@ -240,6 +273,55 @@ impl PreparedOverwrite {
     ///
     /// Returns any error surfaced by the catalog's `commit_overwrite`.
     pub async fn apply_owned_txn(&self) -> CatalogResult<()> {
+        let mut publication = self.publication.lock().await;
+        if *publication == Publication::Abandoned {
+            return Err(crate::catalog::CatalogError::InvalidOperationNoSource {
+                message: format!(
+                    "The overwrite of table {} was abandoned after its lookup index could not be uploaded; run the overwrite again",
+                    self.table.table_name()
+                ),
+            });
+        }
+        // Upload index objects only for a write entering publication. A prepared
+        // overwrite can be discarded without leaving unregistered run objects.
+        let lookup_runs = if self.manifest.is_some() {
+            match self
+                .table
+                .stage_lookup_runs(
+                    &self.new_snapshot_id,
+                    &self.table.uncommitted_files().files(&self.new_snapshot_id),
+                )
+                .await
+            {
+                Ok(runs) => runs,
+                Err(source) => {
+                    // Before any commit nothing names these files, so remove
+                    // them now, as a failed prepare would, rather than leave a
+                    // whole snapshot to the orphan sweep. The handle holds the
+                    // table's write guard, so no other commit can name them. A
+                    // retry after a commit was tried keeps them: that commit
+                    // may have been accepted.
+                    if *publication == Publication::Unattempted {
+                        *publication = Publication::Abandoned;
+                        self.table
+                            .remove_unpublished_snapshot_dir(&self.new_snapshot_id)
+                            .await;
+                        remove_deletion_vectors(
+                            &self.delete_files,
+                            self.table.dataset_storage().map(AsRef::as_ref),
+                        )
+                        .await;
+                    }
+                    return Err(crate::catalog::CatalogError::InvalidOperation {
+                        message: "Could not prepare the overwrite's lookup index".to_string(),
+                        source: Box::new(source),
+                    });
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        *publication = Publication::Attempted;
         let _stats_persistence_guard = self.table.lock_table_statistics_persistence().await;
         let table_statistics = self
             .table
@@ -258,7 +340,7 @@ impl PreparedOverwrite {
                     .map(|files| crate::catalog::SnapshotManifest {
                         files,
                         full_text_run: self.full_text_run.as_ref(),
-                        lookup_runs: &self.lookup_runs,
+                        lookup_runs: &lookup_runs,
                     }),
                 table_statistics.as_ref(),
             )
@@ -755,6 +837,14 @@ impl CayenneTableProvider {
                 });
                 return Ok(PreparedOverwrite {
                     table: self.clone_for_write(),
+                    _uncommitted_files: PreparedSnapshotFiles {
+                        _snapshot: super::uncommitted_files::SnapshotFilesGuard::new(
+                            self.uncommitted_files_shared(),
+                            &new_snapshot_id,
+                        ),
+                        storage: self.dataset_storage().cloned(),
+                        deletion_paths: Vec::new(),
+                    },
                     write_guard: Some(write_guard),
                     checkpoint_guard: Some(checkpoint_guard),
                     new_snapshot_id,
@@ -766,9 +856,9 @@ impl CayenneTableProvider {
                     position_deletions: HashMap::new(),
                     manifest: None,
                     full_text_run: None,
-                    lookup_runs: Vec::new(),
                     committed_statistics: OnceLock::new(),
                     _permit: permit,
+                    publication: tokio::sync::Mutex::new(Publication::Unattempted),
                 });
             }
             OverwriteAdmission::Fallback(stream) => stream,
@@ -1048,21 +1138,19 @@ impl CayenneTableProvider {
                 return Err(error);
             }
         };
-        let lookup_runs = match self
-            .stage_lookup_runs(
-                &new_snapshot_id,
-                &self.uncommitted_files().files(&new_snapshot_id),
-            )
-            .await
-        {
-            Ok(runs) => runs,
-            Err(error) => {
-                self.abandon_overwrite_snapshot(&new_snapshot_id).await;
-                return Err(error);
-            }
-        };
         Ok(PreparedOverwrite {
             table: self.clone_for_write(),
+            _uncommitted_files: PreparedSnapshotFiles {
+                _snapshot: super::uncommitted_files::SnapshotFilesGuard::new(
+                    self.uncommitted_files_shared(),
+                    &new_snapshot_id,
+                ),
+                storage: self.dataset_storage().cloned(),
+                deletion_paths: delete_files
+                    .iter()
+                    .map(|file| std::path::PathBuf::from(&file.path))
+                    .collect(),
+            },
             write_guard: Some(write_guard),
             checkpoint_guard: Some(checkpoint_guard),
             new_snapshot_id,
@@ -1074,9 +1162,9 @@ impl CayenneTableProvider {
             position_deletions,
             manifest,
             full_text_run,
-            lookup_runs,
             committed_statistics: OnceLock::new(),
             _permit: permit,
+            publication: tokio::sync::Mutex::new(Publication::Unattempted),
         })
     }
 

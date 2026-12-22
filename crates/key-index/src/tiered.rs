@@ -331,25 +331,34 @@ impl IndexRun {
     /// Call `f(file, position)` with each row of the word at `at`, in posting
     /// order: `file` indexes [`Self::files`].
     fn rows_at(&self, at: usize, mut f: impl FnMut(usize, u64)) {
+        let _ = self.try_rows_at(at, |file, position| {
+            f(file, position);
+            std::ops::ControlFlow::Continue(())
+        });
+    }
+
+    fn try_rows_at(
+        &self,
+        at: usize,
+        mut f: impl FnMut(usize, u64) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
         let mut f = |posting| {
             let (file, position) = self.decode(posting);
-            f(file, position);
+            f(file, position)
         };
         let slot = self.slots[at];
         if word_proof::slot_is_lone(slot) {
-            f(u64::from(slot));
-            return;
+            return f(u64::from(slot));
         }
-        // `from_bytes` checks that every list decodes in full, and a built run
-        // is written by `RunWriter`, so neither ends early here.
-        let Some(list) =
+        // Runs are validated on load or emitted by RunWriter.
+        if let Some(list) =
             varint::PostingList::at(&self.postings, word_proof::slot_offset(slot) as usize)
-        else {
-            return;
-        };
-        for posting in list.map_while(Result::ok) {
-            f(posting);
+        {
+            for posting in list.map_while(Result::ok) {
+                f(posting)?;
+            }
         }
+        std::ops::ControlFlow::Continue(())
     }
 
     /// Call `f(word, file, position)` for every row the run indexes, in word
@@ -1349,10 +1358,30 @@ impl IndexView {
         Self::candidates_in(&self.layers, self.encoder.key_word(key), f);
     }
 
+    /// Visit candidates until the caller stops, including within a posting list.
+    pub fn try_candidates(
+        &self,
+        key: &[u8],
+        f: impl FnMut(Candidate<'_>) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
+        Self::try_candidates_in(&self.layers, self.encoder.key_word(key), f)
+    }
+
     fn candidates_in(layers: &Layers, word: u64, mut f: impl FnMut(Candidate<'_>)) {
+        let _ = Self::try_candidates_in(layers, word, |candidate| {
+            f(candidate);
+            std::ops::ControlFlow::Continue(())
+        });
+    }
+
+    fn try_candidates_in(
+        layers: &Layers,
+        word: u64,
+        mut f: impl FnMut(Candidate<'_>) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
         let hash = word_hash(word);
         if !layers.filter.filter.might_contain(hash) {
-            return;
+            return std::ops::ControlFlow::Continue(());
         }
         for entry in &layers.runs {
             let (states, run) = (&entry.files, &entry.run);
@@ -1362,17 +1391,20 @@ impl IndexView {
             let Some(at) = run.find(word) else {
                 continue;
             };
-            run.rows_at(at, |file, position| {
+            run.try_rows_at(at, |file, position| {
                 if states.get(file).is_some_and(|state| state.is_live())
                     && let Some(path) = run.files.get(file)
                 {
                     f(Candidate {
                         file: path,
                         position,
-                    });
+                    })
+                } else {
+                    std::ops::ControlFlow::Continue(())
                 }
-            });
+            })?;
         }
+        std::ops::ControlFlow::Continue(())
     }
 
     /// [`Self::candidates`] for many keys at once: `f(i, candidate)` for

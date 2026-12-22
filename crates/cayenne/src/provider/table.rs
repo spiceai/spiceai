@@ -53,6 +53,8 @@ use super::maintenance::{
 use super::maintenance_metrics::{
     self, CompactionKind, CompactionOutcome, CompactionTrigger, MaintenanceOp, MaintenanceOutcome,
 };
+pub(super) mod indexed_upsert;
+
 use super::manifest::{ManifestSequenceTag, SeqPrefixPlan};
 use super::mutation_writer::AppendMutationWriter;
 use super::on_conflict::{
@@ -63,7 +65,7 @@ use super::on_conflict::{
     PkKeysetInvalidatingDeletionSink, PreparedInsertStream, PreparedOnConflictDeletionPublish,
     PreparedOnConflictDurablePayload, PreparedProtectedSnapshotUpdate, PreparedShardedInsertStream,
     ProtectedSnapshotScan, RowCountExactnessTaintingDeletionSink, RowKeyDeletionDelta,
-    ShardedApplyBatches, ShardedApplyResult, TombstoneActivation,
+    ShardedApplyBatches, ShardedApplyResult, TombstoneActivation, ValidationIndex,
     pk_deletion_snapshot_for_strategy,
 };
 use super::pk_deletion_mode::{AutoDeletionMode, AutoKeyTableKind, PkDeletionMode, TableStorage};
@@ -4110,6 +4112,13 @@ pub struct CayenneTableProvider {
     /// Delete paths invalidate this cache because arbitrary predicates can
     /// remove keys without telling us which keys were affected.
     pk_keyset_cache: Arc<ParkingMutex<Option<CachedPkIndex>>>,
+    /// Automatic lookup-run reuse, with a developer-only comparison override.
+    indexed_upsert_validation: bool,
+    /// The primary-key column of an automatic index shape no configured index
+    /// supplies. Backfilling only that shape must not block serving the table.
+    automatic_primary_key_column: Option<String>,
+    /// Batches served by indexed validation, shared with write-operation clones.
+    indexed_upsert_batches: Arc<AtomicU64>,
     /// Per-shard PK existence cache for the N>1 in-memory CDC path (§2.3c).
     /// Kept SEPARATE from `pk_keyset_cache` so the single-shard (N=1) path — which
     /// never touches this — stays byte-identical. Populated/consumed only by
@@ -5199,6 +5208,7 @@ pub struct CayenneTableProviderBuilder {
     replica_view_lag: Duration,
     secondary_indexes: Vec<Vec<String>>,
     automatic_index_columns: Vec<String>,
+    automatic_primary_key_index: PrimaryKeyIndex,
     index_persistence: IndexPersistence,
     inline_deletion_vectors: InlineDeletionVectors,
     full_text_write: Option<Arc<crate::full_text_index::FullTextWrite>>,
@@ -5244,6 +5254,7 @@ fn validated_lookup_index_keys(
     indexes: &[Vec<String>],
     memory_mode: bool,
     automatic_index_columns: &[String],
+    primary_key: &[String],
 ) -> CatalogResult<Vec<super::lookup_index::KeySpec>> {
     let invalid = |message| Error::InvalidConfiguration {
         table: table_name.to_string(),
@@ -5271,6 +5282,16 @@ fn validated_lookup_index_keys(
             })
             .map(|field| vec![field.name().clone()]),
     );
+    if !memory_mode
+        && let [column] = primary_key
+        && let Ok(column) = super::lookup_index::KeyColumn::resolve(schema, column)
+        && schema
+            .field_with_name(&column.name)
+            .is_ok_and(|field| !field.is_nullable())
+        && indexed_upsert::supported_primary_key(&column.data_type)
+    {
+        indexes.push(vec![column.name]);
+    }
     for key in super::lookup_index::KeySpec::from_indexes(&indexes) {
         let mut columns = Vec::with_capacity(key.columns().len());
         for column in key.columns() {
@@ -5463,6 +5484,7 @@ struct CayenneTableProviderOpenOptions {
     replica_view_lag: Duration,
     secondary_indexes: Vec<Vec<String>>,
     automatic_index_columns: Vec<String>,
+    automatic_primary_key_index: PrimaryKeyIndex,
     index_persistence: IndexPersistence,
     inline_deletion_vectors: InlineDeletionVectors,
     full_text_write: Option<Arc<crate::full_text_index::FullTextWrite>>,
@@ -5607,6 +5629,7 @@ impl CayenneTableProviderBuilder {
             replica_view_lag: Duration::ZERO,
             secondary_indexes: Vec::new(),
             automatic_index_columns: Vec::new(),
+            automatic_primary_key_index: PrimaryKeyIndex::Declared,
             index_persistence: IndexPersistence::default(),
             inline_deletion_vectors: InlineDeletionVectors::default(),
             full_text_write: None,
@@ -5794,6 +5817,18 @@ impl CayenneTableProviderBuilder {
         self
     }
 
+    /// Index the primary key automatically when staged upserts can validate
+    /// keys through it: a single non-nullable key of a supported type on an
+    /// unpartitioned upsert table in file mode that is not pinned to position
+    /// deletes. For tables that take gated
+    /// transactional writes; any other table would pay the index's memory and
+    /// backfill for no write it serves.
+    #[must_use]
+    pub fn with_automatic_primary_key_index(mut self) -> Self {
+        self.automatic_primary_key_index = PrimaryKeyIndex::Automatic;
+        self
+    }
+
     /// Request internal indexes from field metadata, independently of configured
     /// indexes. Missing columns in an older stored schema are ignored on open.
     #[must_use]
@@ -5862,6 +5897,7 @@ impl CayenneTableProviderBuilder {
             replica_view_lag: self.replica_view_lag,
             secondary_indexes: self.secondary_indexes,
             automatic_index_columns: self.automatic_index_columns,
+            automatic_primary_key_index: self.automatic_primary_key_index,
             index_persistence: self.index_persistence,
             inline_deletion_vectors: self.inline_deletion_vectors,
             full_text_write: self.full_text_write,
@@ -5912,6 +5948,13 @@ impl CayenneTableProviderBuilder {
             &self.secondary_indexes,
             options.vortex_config.memory_mode,
             &self.automatic_index_columns,
+            automatic_index_primary_key(
+                self.automatic_primary_key_index,
+                &options.primary_key,
+                options.on_conflict.as_ref(),
+                options.partition_column.as_deref(),
+                &options.vortex_config,
+            ),
         )?;
         if let Some(index) = &self.full_text_write {
             crate::full_text_index::validate_storage(
@@ -5949,6 +5992,7 @@ impl CayenneTableProviderBuilder {
             replica_view_lag: self.replica_view_lag,
             secondary_indexes: self.secondary_indexes,
             automatic_index_columns: self.automatic_index_columns,
+            automatic_primary_key_index: self.automatic_primary_key_index,
             index_persistence: self.index_persistence,
             inline_deletion_vectors: self.inline_deletion_vectors,
             full_text_write: self.full_text_write,
@@ -5962,6 +6006,41 @@ impl CayenneTableProviderBuilder {
         };
 
         CayenneTableProvider::new_internal(&table_name, catalog, self.runtime_env, options).await
+    }
+}
+
+/// Which keys a table indexes beyond its declared indexes (see
+/// [`CayenneTableProviderBuilder::with_automatic_primary_key_index`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PrimaryKeyIndex {
+    /// Only the declared indexes.
+    #[default]
+    Declared,
+    /// The primary key too, where staged upserts can validate through it.
+    Automatic,
+}
+
+/// The primary key an automatic lookup index covers, or none. Only a table
+/// whose staged upserts validate keys can use that index (see
+/// `capture_indexed_upsert_validation`); any other table would pay its memory
+/// and backfill for no write it serves. A table pinned to position deletes
+/// never validates through it; one on `auto` does once it records key deletes.
+fn automatic_index_primary_key<'a>(
+    mode: PrimaryKeyIndex,
+    primary_key: &'a [String],
+    on_conflict: Option<&OnConflict>,
+    partition_column: Option<&str>,
+    config: &crate::metadata::VortexConfig,
+) -> &'a [String] {
+    if mode == PrimaryKeyIndex::Automatic
+        && on_conflict.is_some()
+        && partition_column.is_none()
+        && config.pk_conflict_detection != PkConflictDetection::None
+        && config.deletion_mode != crate::metadata::DeletionMode::Position
+    {
+        primary_key
+    } else {
+        &[]
     }
 }
 
@@ -14421,6 +14500,16 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         files: Vec<(String, u64)>,
     ) -> Result<()> {
+        self.delete_uncommitted_uploads_with_indexes(snapshot_id, files, &HashSet::new())
+            .await
+    }
+
+    async fn delete_uncommitted_uploads_with_indexes(
+        &self,
+        snapshot_id: &str,
+        files: Vec<(String, u64)>,
+        completed_index_files: &HashSet<String>,
+    ) -> Result<()> {
         if files.is_empty() || self.publication_outcome_unknown.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -14455,6 +14544,18 @@ impl CayenneTableProvider {
         if objects.is_empty() {
             return Ok(());
         }
+        if let Some(index) = &self.lookup_index {
+            // Retire only proven-uncommitted files of completed native run groups.
+            // A detached build cannot later republish one of these groups' files.
+            let retired = objects
+                .iter()
+                .filter_map(|(path, _)| path.filename())
+                .filter(|name| completed_index_files.contains(*name))
+                .collect::<Vec<_>>();
+            if !retired.is_empty() {
+                index.uncover_write(&retired);
+            }
+        }
         let store = Arc::clone(&self.require_object_store()?.store);
         self.delete_sized_counted(&store, objects, "delete object from snapshot cleanup")
             .await
@@ -14472,7 +14573,22 @@ impl CayenneTableProvider {
             .files(snapshot_id)
             .into_iter()
             .collect();
-        self.uncommitted_files.forget(snapshot_id);
+        // Hold the write until its runs have been retired from the live index.
+        // Releasing it first would let background persistence upload a run while
+        // cleanup awaits the committed-file check. Cancellation still releases it.
+        let _files = super::uncommitted_files::SnapshotFilesGuard::new(
+            self.uncommitted_files_shared(),
+            snapshot_id,
+        );
+        let completed_index_files = self
+            .lookup_index
+            .as_ref()
+            .map_or_else(HashSet::new, |index| {
+                index.completed_write_files(
+                    snapshot_id,
+                    &written.keys().map(String::as_str).collect(),
+                )
+            });
         if Self::is_flat(&self.table_metadata.path, snapshot_id) {
             for row in self
                 .catalog
@@ -14485,8 +14601,12 @@ impl CayenneTableProvider {
                     .or_insert_with(|| u64::try_from(row.file_size_bytes).unwrap_or(0));
             }
         }
-        self.delete_uncommitted_uploads(snapshot_id, written.into_iter().collect())
-            .await
+        self.delete_uncommitted_uploads_with_indexes(
+            snapshot_id,
+            written.into_iter().collect(),
+            &completed_index_files,
+        )
+        .await
     }
 
     async fn cleanup_old_snapshots_s3(&self, pins: &SnapshotSweepPins) -> Result<bool> {
@@ -17368,6 +17488,13 @@ impl CayenneTableProvider {
                 &options.secondary_indexes,
                 false,
                 &options.automatic_index_columns,
+                automatic_index_primary_key(
+                    options.automatic_primary_key_index,
+                    &metadata.primary_key,
+                    metadata.on_conflict.as_ref(),
+                    metadata.partition_column.as_deref(),
+                    &metadata.vortex_config,
+                ),
             )?
             .is_empty()
             && let Some(native) = catalog
@@ -17434,6 +17561,7 @@ impl CayenneTableProvider {
             replica_view_lag,
             secondary_indexes,
             automatic_index_columns,
+            automatic_primary_key_index,
             index_persistence,
             inline_deletion_vectors,
             full_text_write,
@@ -17735,7 +17863,35 @@ impl CayenneTableProvider {
             &secondary_indexes,
             table_metadata.vortex_config.memory_mode,
             &automatic_index_columns,
+            automatic_index_primary_key(
+                automatic_primary_key_index,
+                &table_metadata.primary_key,
+                table_metadata.on_conflict.as_ref(),
+                table_metadata.partition_column.as_deref(),
+                &table_metadata.vortex_config,
+            ),
         )?;
+        // The automatic key's column when it adds a shape the configured
+        // indexes lack: only that shape is backfilled without blocking open.
+        let automatic_primary_key_column = if validated_lookup_index_keys(
+            table_name,
+            &table_metadata.schema,
+            &secondary_indexes,
+            table_metadata.vortex_config.memory_mode,
+            &automatic_index_columns,
+            &[],
+        )?
+        .len()
+            < index_keys.len()
+        {
+            table_metadata.primary_key.first().and_then(|column| {
+                super::lookup_index::KeyColumn::resolve(&table_metadata.schema, column)
+                    .ok()
+                    .map(|column| column.name)
+            })
+        } else {
+            None
+        };
         // Shared with the lookup index, which invalidates cached scan views when
         // its published index changes.
         let scan_input_version = Arc::new(AtomicU64::new(0));
@@ -18006,6 +18162,9 @@ impl CayenneTableProvider {
             protected_snapshot_age_warning_keys: Arc::new(ParkingMutex::new(
                 BoundedFifoSet::with_capacity(PROTECTED_SNAPSHOT_AGE_WARNING_KEY_LIMIT),
             )),
+            indexed_upsert_validation: true,
+            automatic_primary_key_column,
+            indexed_upsert_batches: Arc::new(AtomicU64::new(0)),
             pk_keyset_cache: Arc::new(ParkingMutex::new(None)),
             sharded_pk_keyset_cache: Arc::new(ParkingMutex::new(None)),
             pk_keyset_pending: Arc::new(ParkingMutex::new(PendingPkKeys::default())),
@@ -21090,6 +21249,9 @@ impl CayenneTableProvider {
             protected_snapshot_age_warning_keys: Arc::clone(
                 &self.protected_snapshot_age_warning_keys,
             ),
+            indexed_upsert_validation: self.indexed_upsert_validation,
+            automatic_primary_key_column: self.automatic_primary_key_column.clone(),
+            indexed_upsert_batches: Arc::clone(&self.indexed_upsert_batches),
             pk_keyset_cache: Arc::clone(&self.pk_keyset_cache),
             sharded_pk_keyset_cache: Arc::clone(&self.sharded_pk_keyset_cache),
             pk_keyset_pending: Arc::clone(&self.pk_keyset_pending),
@@ -24717,10 +24879,19 @@ impl CayenneTableProvider {
         // checkout window. The ordinary path reuses the shared cache and carries the
         // window it opened into the validation stream, which stores the keyset back
         // and closes the window however the stream ends.
-        let (existing_keys, pk_checkout) = if offlock {
+        let indexed = if offlock && self.indexed_upsert_validation {
+            self.capture_indexed_upsert_validation().await?
+        } else {
+            None
+        };
+        let (existing_keys, pk_checkout) = if let Some(indexed) = indexed {
+            (ValidationIndex::Indexed(Arc::new(indexed)), None)
+        } else if offlock {
             (
-                self.load_pk_index_for_validation(&pk_indices, &converter)
-                    .await?,
+                ValidationIndex::Cached(
+                    self.load_pk_index_for_validation(&pk_indices, &converter)
+                        .await?,
+                ),
                 None,
             )
         } else {
@@ -24742,7 +24913,7 @@ impl CayenneTableProvider {
                         .await?
                 }
             };
-            (existing_keys, Some(checkout))
+            (ValidationIndex::Cached(existing_keys), Some(checkout))
         };
 
         let on_conflict = self
@@ -62285,7 +62456,10 @@ impl CayenneTableProvider {
     }
 
     /// Indexes every file a lookup reads that no secondary index run covers yet,
-    /// and returns once that build has finished. Called before an opened table
+    /// and returns once that build has finished, unless the only key missing
+    /// runs is the automatic primary-key key no configured index supplies: that
+    /// backfill, the first open of a table written before the key existed, runs
+    /// in the background. Called before an opened table
     /// is served — one restored from a snapshot taken behind its index, or one
     /// whose persisted runs could not all be loaded — so its first lookups are
     /// answered from the index rather than by reading those files in full. A
@@ -62308,12 +62482,28 @@ impl CayenneTableProvider {
         let Some(claim) = index_state.claim_build() else {
             return;
         };
+        // When only an added automatic primary-key shape is missing, as on the
+        // first open after upgrading, the build runs in the background: ordinary
+        // scans and validation answer until it covers every file.
+        let detach = self
+            .automatic_primary_key_column
+            .as_ref()
+            .is_some_and(|column| {
+                let view = index_state.published();
+                uncovered
+                    .iter()
+                    .all(|file| view.covers_ignoring_single_column(&file.path, column))
+            });
         let build = super::lookup_index::spawn_build(
             claim,
             store,
             uncovered,
             self.lookup_index_list_live(),
         );
+        if detach {
+            // Dropping the handle detaches the bounded build.
+            return;
+        }
         if let Err(error) = build.await {
             tracing::debug!(table = %self.table_metadata.table_name, %error, "Secondary index catch-up build did not complete");
         }

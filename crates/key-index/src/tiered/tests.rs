@@ -1429,3 +1429,30 @@ fn a_run_files_start_with_an_impossible_name_length_is_refused() {
         "a name longer than any object key is corrupt"
     );
 }
+
+/// A caller's budget stops enumeration inside a repeated-key posting list.
+#[test]
+fn candidate_visitor_can_stop_and_resume_with_a_new_probe() {
+    let index = TieredIndex::new(encoder());
+    let mut builder = RunBuilder::new(encoder());
+    builder
+        .add_batch("repeated.vortex", 0, &column(&[7; 128]))
+        .expect("batch");
+    let run = builder.finish().expect("run");
+    index.publish(vec![run], &[]);
+    let view = index.view();
+    let mut visited = Vec::new();
+    let result = view.try_candidates(&encoded(7), |candidate| {
+        visited.push(candidate.position);
+        if visited.len() == 3 {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    });
+    assert!(result.is_break());
+    assert_eq!(visited, vec![0, 1, 2]);
+    let mut all = Vec::new();
+    view.candidates(&encoded(7), |candidate| all.push(candidate.position));
+    assert_eq!(all, (0..128).collect::<Vec<_>>());
+}
