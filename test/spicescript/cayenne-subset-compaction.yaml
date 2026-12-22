@@ -201,13 +201,14 @@ steps:
       timeout: 60s
   # Passes committed in place in the object-native location, those after the
   # overwrite too (none logged a new snapshot), and as a new snapshot in the
-  # local one.
+  # local one. The waits above see one pass commit before the overwrite and
+  # one after it, so at least two.
   - assert-log:
-      count: { 'small-file rewrite table="?churn_ev"? .*commit="?in_place': '>=4' }
+      count: { 'small-file rewrite table="?churn_ev"? .*commit="?in_place': '>=2' }
       lacks: ['small-file rewrite table="?churn_ev"? .*commit="?new_snapshot']
     except: local
   - assert-log:
-      count: { 'small-file rewrite table="?churn_ev"? .*commit="?new_snapshot': '>=4' }
+      count: { 'small-file rewrite table="?churn_ev"? .*commit="?new_snapshot': '>=2' }
       lacks: ['commit="?in_place']
     only: local
 
