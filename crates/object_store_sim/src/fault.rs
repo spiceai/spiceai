@@ -42,6 +42,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream::BoxStream};
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -219,12 +220,13 @@ impl Shared {
 
     /// Whether a stalled put of `payload` to `path` is not delivered yet.
     fn stalled(&self, path: &Path, payload: &PutPayload) -> bool {
+        let bytes = Bytes::from(payload.clone());
         self.state.lock().held.values().any(|held| {
             held.stalls_copies
                 && held.first.is_none()
                 && held.path == *path
                 && matches!(&held.request, Request::Put { payload: sent, .. }
-                    if sent.iter().eq(payload.iter()))
+                    if Bytes::from(sent.clone()) == bytes)
         })
     }
 

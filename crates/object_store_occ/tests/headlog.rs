@@ -453,11 +453,19 @@ async fn headlog_slow_head_write_commits_beside_its_copies() {
                 .expect_err("a copy of a write that landed is refused");
         }
     });
+    let sent = tokio::time::Instant::now();
     assert_eq!(
         commit_promptly(&mut writer, &attempt)
             .await
             .expect("committed"),
         Outcome::Accepted { commit: 1 }
+    );
+    // The third copy is sent after two waits of 2 s. A commit that had given
+    // up on the first write would wait a third time before it read the head.
+    assert!(
+        sent.elapsed() < Duration::from_secs(5),
+        "the first write's answer ends the commit: {:?}",
+        sent.elapsed()
     );
     answered.await.expect("the store answered");
     append(&mut writer, Bytes::from_static(b"next")).await;

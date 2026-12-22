@@ -3365,15 +3365,19 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
             _ = faults.wait_held(last) => {}
         }
     };
+    let head_writes = || {
+        faults
+            .log()
+            .iter()
+            .filter(|request| request.op == Op::Cas && is_head(&request.path))
+            .count()
+    };
+    let before = head_writes();
     let during = tokio::time::timeout(Duration::from_secs(10), sorted_rows(&ctx, name))
         .await
         .expect("a scan does not wait for the held statistics write");
     assert_eq!(during, prefix_rows(250));
-    assert_eq!(
-        faults.held_ids().last(),
-        Some(&held),
-        "the statistics write is still held"
-    );
+    assert_eq!(head_writes(), before, "the statistics write is still held");
     let counters = table.scan_file_statistics_counters();
     assert_eq!(
         counters.persisted_hits,
