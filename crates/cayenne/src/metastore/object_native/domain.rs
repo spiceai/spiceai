@@ -1765,13 +1765,27 @@ impl Domain {
         files: &[SnapshotFile],
         full_text_run: Option<&crate::metadata::IndexRunRecord>,
         groups: &[(&str, &[(String, i64)])],
+        gate: Option<&crate::catalog::DataWriteGate>,
     ) -> CatalogResult<Option<String>> {
         let mut inner = self.inner.take().await;
         // A log that accepts no change may still hold, applied, a change that
         // never committed, until it has read its state back: a file found
         // in that state is not one the table names.
         inner.ensure_accepting()?;
-        if let Some(named) = first_named_file(inner.table(table_id)?, files) {
+        let table = inner.table(table_id)?;
+        // Under the log, which a takeover by this process holds while it
+        // closes the gate: a gate that allows the write here saw no takeover
+        // since its table opened, and one after this drops what is buffered
+        // here, so the files' checks, made by that table, still cover every
+        // sweep that could have removed them.
+        if let Some(gate) = gate
+            && !gate.allows()
+        {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: gate.refusal_during_write(&table.name),
+            });
+        }
+        if let Some(named) = first_named_file(table, files) {
             return Ok(Some(named));
         }
         let mut actions = snapshot_file_actions_with(files, false);
@@ -1802,16 +1816,22 @@ impl Domain {
     /// returned: adding it again would hold its rows twice, which the state
     /// refuses and which would stop the log. The check and the commit hold
     /// the log, so no other entry lands in between.
+    ///
+    /// With `gate`, the write gate of the table that checked the entries,
+    /// nothing commits unless the gate allows the write when they are
+    /// recorded.
     /// # Errors
     /// Returns an error when an entry carries no id, two of them carry the
     /// same one, one is of another table, a counter name is empty, the table
-    /// is unknown, or the commit is not accepted.
+    /// is unknown, the commit is not accepted, or the gate no longer allows
+    /// the write.
     pub(super) async fn add_inlined_data_and_advance_counters(
         &self,
         table_id: &str,
         data: Vec<InlinedData>,
         sequence: i64,
         groups: &[(&str, &[(String, i64)])],
+        gate: Option<&crate::catalog::DataWriteGate>,
     ) -> CatalogResult<Option<String>> {
         let mut inner = self.inner.take().await;
         // A log that accepts no change may still hold, applied, a change that
@@ -1819,6 +1839,19 @@ impl Domain {
         // in that state is not one the table holds.
         inner.ensure_accepting()?;
         let table = inner.table(table_id)?;
+        // Under the log, as for a batch of files
+        // ([`Self::add_new_snapshot_files_and_advance_counters`]): the
+        // entries' checks were made by the gate's table. After a takeover
+        // since it opened, another instance may have committed the same
+        // entries and moved their rows to a file, and the check below, by the
+        // ids the table still holds, would no longer find them.
+        if let Some(gate) = gate
+            && !gate.allows()
+        {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: gate.refusal_during_write(&table.name),
+            });
+        }
         let mut ids = std::collections::BTreeSet::new();
         for entry in &data {
             if entry.table_id != table_id {
@@ -4097,6 +4130,7 @@ mod tests {
                     vec![inline_entry("e1", b"rows-1", 3)],
                     7,
                     &groups,
+                    None,
                 )
                 .await
                 .expect("commit the rows with the counters"),
@@ -4163,6 +4197,7 @@ mod tests {
                     vec![inline_entry("e1", b"rows-1-again", 3)],
                     8,
                     &later_groups,
+                    None,
                 )
                 .await
                 .expect("an entry the table holds is answered, not refused by the log"),
@@ -4181,6 +4216,7 @@ mod tests {
                     vec![inline_entry("e2", b"rows-2", 1)],
                     8,
                     &later_groups,
+                    None,
                 )
                 .await
                 .expect("the log still accepts changes"),
@@ -4236,6 +4272,7 @@ mod tests {
                         vec![inline_entry(id, id.as_bytes(), 2)],
                         number,
                         &groups,
+                        None,
                     )
                     .await
             }
@@ -4373,6 +4410,7 @@ mod tests {
                 std::slice::from_ref(&file),
                 None,
                 &groups,
+                None,
             )
         };
         // The files the table names and slice `a`'s position, as the store

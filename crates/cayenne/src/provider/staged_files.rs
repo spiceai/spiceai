@@ -611,13 +611,6 @@ impl Drop for InlinePublishGuard<'_> {
     }
 }
 
-/// What [`CayenneTableProvider::staged_publish_locks`] takes, released in the
-/// reverse order.
-struct StagedPublishLocks {
-    _fence: tokio::sync::OwnedRwLockWriteGuard<()>,
-    _visibility: tokio::sync::OwnedMutexGuard<()>,
-}
-
 /// Where a batch's answer is sent once its commit ends.
 type Reply = tokio::sync::oneshot::Sender<Result<StagedCommit>>;
 
@@ -1845,16 +1838,15 @@ impl CayenneTableProvider {
     ) -> Result<StagedBatch> {
         self.ensure_stages_files()?;
         let write_key = Self::new_staging_snapshot_id();
-        // Any snapshot's directory is the table's own (the table is flat): the
-        // current one is where its appends write.
-        // The batch commits into the snapshot current at its commit, so its
-        // write follows rewrites rather than holding compaction off.
-        let (_, write) = self
-            .begin_append_into_current_snapshot(
-                &write_key,
-                super::uncommitted_files::FinalKeyTarget::FollowsRewrites,
-            )
-            .await;
+        // Any snapshot's directory is the table's own (the table is flat), and
+        // the batch commits into the snapshot current at its commit, so its
+        // write follows rewrites rather than holding compaction off, and begins
+        // without waiting on the listing fence.
+        let target = self.staged_batch_write_target();
+        // A test acts here, between the snapshot read and the begin.
+        #[cfg(test)]
+        self.run_test_append_target_chosen_hook().await;
+        let write = target.map(|target| self.begin_staged_batch_write(&write_key, target));
         let Some(write) = write else {
             return StagedAppendUnsupportedSnafu {
                 table: self.table_name(),
@@ -2763,23 +2755,32 @@ impl CayenneTableProvider {
     ///
     /// A scan takes the fence to capture what it reads, so a round that held
     /// it across its commit would keep every query that starts meanwhile
-    /// waiting for the store. A round that records no file takes the
-    /// visibility lock and the fence only once its record committed, for the
-    /// in-memory publish, as an inline append does. No scan sees its rows
-    /// before that publish: until the record commits, the catalog serves
-    /// readers the state without it, and from then on a scan leaves out every
-    /// inline entry above the sequence published last. The write lock and the
-    /// round's turn, both held throughout, exclude what reads or replaces the
-    /// inline tier meanwhile: an inline flush, a delete, an overwrite, a
-    /// reload, and a compaction, which commits the snapshot of a table with
-    /// no primary key under the write lock too.
+    /// waiting for the store. What a round holds while it records and commits
+    /// follows from what it records:
     ///
-    /// A round that records a file holds both from before it records anything
-    /// until the rows are published. A scan reads the current snapshot's
-    /// files from the committed manifest, which marks none of them as not yet
-    /// published: one that started between the commit and the publish would
-    /// read the round's files while the inline rows of the same record and
-    /// the table's maintained aggregates still lack its batches.
+    /// - Rows only: neither the visibility lock nor the fence, until its
+    ///   record committed; then both, for the in-memory publish, as an inline
+    ///   append does. No scan sees its rows before that publish: until the
+    ///   record commits, the catalog serves readers the state without it, and
+    ///   from then on a scan leaves out every inline entry above the sequence
+    ///   published last. The write lock and the round's turn, both held
+    ///   throughout, exclude what reads or replaces the inline tier meanwhile:
+    ///   an inline flush, a delete, an overwrite, a reload, and a compaction,
+    ///   which commits the snapshot of a table with no primary key under the
+    ///   write lock too.
+    /// - Files only: the visibility lock for the whole round, which with the
+    ///   write lock excludes every other change to the table's snapshot or
+    ///   files, and the fence only to make the committed rows visible. A scan
+    ///   that lists the snapshot reads the catalog's manifest, which holds the
+    ///   round's files once its commit is accepted, before that publish:
+    ///   those rows are committed, and the round withdraws the sorted-order
+    ///   claim and the maintained aggregates' currency before it records
+    ///   anything, so no such scan reads them as part of a sorted run or
+    ///   answers from an aggregate that lacks them.
+    /// - Files and rows: both, from before it records anything until the rows
+    ///   are published. A scan that listed the committed manifest between the
+    ///   commit and the publish would read the record's files without the
+    ///   inline rows of the same record, a state the log never held.
     async fn record_staged_round(&self, accepted: Vec<(Reply, AcceptedBatch)>) -> RecordedRound {
         let mut recorded = RecordedRound::default();
         if accepted.is_empty() {
@@ -2804,8 +2805,15 @@ impl CayenneTableProvider {
         let records_files = accepted
             .iter()
             .any(|(_, batch)| batch.rows > 0 && batch.inline.is_none());
-        let mut publish_locks = if records_files {
-            Some(self.staged_publish_locks().await)
+        // Declared in the order they are taken, so they are released in the
+        // reverse order: the visibility lock, then the listing fence.
+        let mut visibility = if records_files {
+            Some(self.visibility_lock_arc().lock_owned().await)
+        } else {
+            None
+        };
+        let mut fence = if records_files && carries_rows && !rows_wait {
+            Some(self.lock_listing_fence_write_owned().await)
         } else {
             None
         };
@@ -2834,11 +2842,24 @@ impl CayenneTableProvider {
                 }
             }
         };
+        // Between the gate's check (the reservation above) and the first
+        // change buffered below.
+        #[cfg(test)]
+        if with_rows > 0 {
+            self.run_test_staged_round_checked_hook().await;
+        }
+        // Before the first file is recorded: once recorded, any commit of
+        // the log may carry it, and a scan may then list it. A round that
+        // records rows only adds no file, and feeds its rows to the
+        // maintained aggregates once they are published.
+        if records_files {
+            self.withdraw_file_set_claims_before_files_added();
+        }
         // Read under the write lock, so the snapshot named here stays current
-        // until this record is published: an overwrite, a reload, and a
-        // compaction of a table with no primary key all replace it under that
-        // lock. The batches' files are in this snapshot's directory as in
-        // every other's: the table is flat.
+        // until this record is published: an overwrite, a reload, and every
+        // compaction of a keyless table replace it only under the write lock.
+        // The batches' files are in this snapshot's directory as in every
+        // other's: the table is flat.
         let current = self.get_current_snapshot_id();
         let mut buffered: Vec<(
             Reply,
@@ -2981,12 +3002,35 @@ impl CayenneTableProvider {
         if flushed.is_ok() {
             recorded.head_written = Some(record_began);
         }
-        let mut published = Vec::new();
+        // Each batch's outcome, read back from the catalog when the commit
+        // failed, before the fence where the round does not hold it yet:
+        // scans need not wait for those reads.
+        let mut outcomes = Vec::with_capacity(buffered.len());
         for (reply, batch, reserved_delta) in buffered {
             let landed = match &flushed {
                 Ok(()) => Ok(()),
                 Err(error) => self.staged_batch_landed(&current, &batch, error).await,
             };
+            outcomes.push((reply, batch, reserved_delta, landed));
+        }
+        // A test scans here, after the commit and before the publish. Not in
+        // a round that holds the fence across its commit, where a scan would
+        // wait for the round.
+        #[cfg(test)]
+        if fence.is_none() {
+            self.run_test_staged_round_committed_hook().await;
+        }
+        // From here the committed batches become visible, as one step for
+        // scans: under the visibility lock, then the listing fence, as every
+        // write's rows do.
+        if visibility.is_none() {
+            visibility = Some(self.visibility_lock_arc().lock_owned().await);
+        }
+        if fence.is_none() {
+            fence = Some(self.lock_listing_fence_write_owned().await);
+        }
+        let mut published = Vec::new();
+        for (reply, batch, reserved_delta, landed) in outcomes {
             match landed {
                 Ok(()) => {
                     if batch.inline.is_none() {
@@ -3028,9 +3072,6 @@ impl CayenneTableProvider {
         let published_files = published
             .iter()
             .any(|(_, batch, _)| batch.rows > 0 && batch.inline.is_none());
-        if publish_locks.is_none() {
-            publish_locks = Some(self.staged_publish_locks().await);
-        }
         if published_files {
             self.publish_current_snapshot_files_changed_under_held_fence();
             self.mark_maintained_aggregates_stale();
@@ -3047,7 +3088,8 @@ impl CayenneTableProvider {
         inline_publish.disarm();
         // As an inline append does: the feed may wait for the applier, so it
         // runs under the write lock alone.
-        drop(publish_locks);
+        drop(fence);
+        drop(visibility);
         self.feed_published_inline_appends(inline_published).await;
         let appended_rows = published.iter().any(|(_, batch, _)| batch.inline.is_some());
         let retention = self.has_retention_delete_filters();
@@ -3076,16 +3118,6 @@ impl CayenneTableProvider {
             self.schedule_inline_checkpoint_if_memtable_pressure_exceeded();
         }
         recorded
-    }
-
-    /// The locks a round's rows become visible under, as every write's do:
-    /// the visibility lock, then the listing fence.
-    async fn staged_publish_locks(&self) -> StagedPublishLocks {
-        let visibility = self.visibility_lock_arc().lock_owned().await;
-        StagedPublishLocks {
-            _fence: self.lock_listing_fence_write_owned().await,
-            _visibility: visibility,
-        }
     }
 
     /// Answer each batch of `skipped`, left out of the round's record because
@@ -3233,6 +3265,10 @@ impl CayenneTableProvider {
                     ),
                     (activity_key.as_str(), written.as_slice()),
                 ],
+                // The files' checks were made by this table: a takeover since
+                // it opened, which its gate refuses, may have let another
+                // instance's orphan sweep remove them.
+                Some(&self.table_writes),
             )
             .await
             .map_err(|source| Error::Catalog { source })?;
@@ -3290,6 +3326,10 @@ impl CayenneTableProvider {
                     ),
                     (activity_key.as_str(), written.as_slice()),
                 ],
+                // The entry's checks were made by this table: after a takeover
+                // since it opened, which its gate refuses, another instance
+                // may have committed the batch and flushed its rows to a file.
+                Some(&self.table_writes),
             )
             .await
             .map_err(|source| Error::Catalog { source })?;
