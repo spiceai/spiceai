@@ -21,8 +21,13 @@ use crate::{
     spiced_metrics::MetricsScraper,
 };
 use chbench_driver::ChBenchDriver as _;
+use futures::StreamExt as _;
+use runtime_secrets::Secrets;
+use runtime_state_location::{StateFeature, build_unmetered_replica_store};
+use spicepod::component::runtime::{RuntimeState, StateLocation, StateSource};
+use std::sync::Arc;
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     time::{Duration, Instant},
 };
 use test_framework::{
@@ -40,44 +45,13 @@ use test_framework::{
     tokio_util::sync::CancellationToken,
     utils::{observe_memory, recursively_get_dir_size},
 };
+use tokio::{runtime::Handle, sync::RwLock};
 
-/// Where a spicepod's `runtime.state.location` keeps its files, for measuring them.
-#[derive(Debug, PartialEq, Eq)]
-enum StateLocation {
-    /// A `file://` location: a folder on this machine.
-    Local(PathBuf),
-    /// An object store location (`s3://`, `abfs://`, ...), which is not measured.
-    Remote(String),
-}
-
-impl StateLocation {
-    /// Parses `location` after resolving its `${ env:NAME }` references with `lookup`, as
-    /// testoperator does before it starts `spiced`.
-    fn parse(location: &str, lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
-        let resolved = super::resolve_env_references(location, lookup)?;
-        let url = url::Url::parse(&resolved)
-            .map_err(|e| anyhow::anyhow!("'{resolved}' is not a URL: {e}"))?;
-        if url.scheme() != "file" {
-            return Ok(Self::Remote(resolved));
-        }
-        let path = url
-            .to_file_path()
-            .map_err(|()| anyhow::anyhow!("'{resolved}' is not an absolute local path"))?;
-        Ok(Self::Local(path))
-    }
-}
-
-/// Records `acceleration_size_bytes`: the bytes on disk under the app's `.spice` folder,
-/// plus those under a local `runtime.state.location` outside it. Cayenne keeps its data
-/// files there when the spicepod sets a state location, and its native full-text index
-/// beside them. Only for apps with a Cayenne file acceleration on a dataset or a view.
-///
-/// A state location that cannot be measured is reported and left out; it never fails the
-/// benchmark.
 pub(crate) fn emit_acceleration_size_if_applicable(
     app: &App,
     app_path: &Path,
 ) -> anyhow::Result<()> {
+    // Only for a Cayenne file acceleration, on a dataset or a view.
     let is_cayenne_file = |accel: &Acceleration| {
         matches!(accel.mode, Mode::File | Mode::FileCreate | Mode::FileUpdate)
             && accel.enabled
@@ -97,46 +71,10 @@ pub(crate) fn emit_acceleration_size_if_applicable(
         return Ok(());
     }
 
+    // calculate the total size of all files inside .spice
     let spice_dir = app_path.join(".spice");
-    let spice_size = recursively_get_dir_size(&spice_dir)?;
-    println!(
-        "Acceleration size under {}: {spice_size} bytes",
-        spice_dir.display()
-    );
+    let total_size = recursively_get_dir_size(&spice_dir)?;
 
-    let state_size = match app
-        .runtime
-        .state
-        .as_ref()
-        .map(|state| StateLocation::parse(&state.location, |name| std::env::var(name).ok()))
-    {
-        None => 0,
-        Some(Ok(StateLocation::Local(dir))) => {
-            if is_within(&dir, &spice_dir) {
-                // Already counted with `.spice`.
-                0
-            } else {
-                let size = recursively_get_dir_size(&dir)?;
-                println!(
-                    "Acceleration size under runtime.state.location {}: {size} bytes",
-                    dir.display()
-                );
-                size
-            }
-        }
-        Some(Ok(StateLocation::Remote(location))) => {
-            println!(
-                "runtime.state.location {location} is not on local disk; its size is not measured"
-            );
-            0
-        }
-        Some(Err(e)) => {
-            println!("Could not measure runtime.state.location: {e}");
-            0
-        }
-    };
-
-    let total_size = spice_size + state_size;
     println!("Total acceleration size on disk: {total_size} bytes");
 
     crate::metrics::ACCELERATION_SIZE_BYTES.record(total_size.try_into().unwrap_or_default(), &[]);
@@ -144,12 +82,65 @@ pub(crate) fn emit_acceleration_size_if_applicable(
     Ok(())
 }
 
-/// Whether `path` is `dir` or inside it, comparing canonical paths when both exist.
-fn is_within(path: &Path, dir: &Path) -> bool {
-    match (path.canonicalize(), dir.canonicalize()) {
-        (Ok(path), Ok(dir)) => path.starts_with(dir),
-        _ => path.starts_with(dir),
+/// The objects under a state location.
+struct LocationSize {
+    bytes: u64,
+    objects: u64,
+}
+
+/// Records `state_location_size_bytes`: the total size of the objects under the spicepod's
+/// `runtime.state.location`. It reads the location through the store `spiced` builds for it,
+/// so it works for every scheme `spiced` accepts (`file://`, `s3://`, `abfs://`, `gs://`).
+///
+/// A location that cannot be read is reported and left out: it never fails the benchmark.
+pub(crate) async fn emit_state_location_size_if_applicable(app: &App) {
+    let Some(state) = app.runtime.state.as_ref() else {
+        return;
+    };
+    match state_location_size(app, state).await {
+        Ok(size) => {
+            println!(
+                "runtime.state.location size: {} bytes in {} objects",
+                size.bytes, size.objects
+            );
+            crate::metrics::STATE_LOCATION_SIZE_BYTES.record(size.bytes, &[]);
+        }
+        Err(e) => println!("Could not measure the size of runtime.state.location: {e}"),
     }
+}
+
+async fn state_location_size(app: &App, state: &RuntimeState) -> anyhow::Result<LocationSize> {
+    // Resolved as testoperator resolves it before it starts `spiced`.
+    let location = super::resolve_env_references(&state.location, |name| std::env::var(name).ok())?;
+    // The app's secret stores, and always `env`, resolve `${ secrets:KEY }` in the params.
+    let mut secrets = Secrets::new();
+    secrets.load_from(&app.secrets).await?;
+    // A feature's own setting with a Cayenne feature gives the location's root as the
+    // prefix, not one feature's folder in it.
+    let target = StateLocation {
+        location,
+        params: state.params.clone(),
+        source: StateSource::FeatureSetting,
+    };
+    // The replica store does not create the location or write to it.
+    let built = build_unmetered_replica_store(
+        Arc::new(RwLock::new(secrets)),
+        Handle::current(),
+        &target,
+        StateFeature::CayenneData,
+    )
+    .await?;
+    let prefix = object_store::path::Path::from(built.prefix.as_str());
+    let mut listing = built.store.list(Some(&prefix));
+    let mut size = LocationSize {
+        bytes: 0,
+        objects: 0,
+    };
+    while let Some(meta) = listing.next().await {
+        size.bytes += meta?.size;
+        size.objects += 1;
+    }
+    Ok(size)
 }
 
 pub(crate) async fn run(args: &DatasetTestArgs, runs: Runs) -> anyhow::Result<RowCounts> {
@@ -360,6 +351,7 @@ async fn run_inner(
     if let Ok(tempdir_path) = spiced_instance.get_tempdir_path() {
         emit_acceleration_size_if_applicable(&app, &tempdir_path)?;
     }
+    emit_state_location_size_if_applicable(&app).await;
 
     let metrics = match memory_usage {
         Some((max_memory, _)) => metrics.with_memory_usage(max_memory),
@@ -644,35 +636,8 @@ pub(crate) async fn prepare_chbench_source(
 mod tests {
     use super::{
         IGNORED_SNAPSHOT_RESULT_QUERIES, SNAPSHOTTED_CLICKBENCH_QUERIES, SnapshotMode,
-        StateLocation, snapshot_predicate,
+        snapshot_predicate,
     };
-    use std::path::PathBuf;
-
-    #[test]
-    fn state_location_resolves_env_and_reads_local_paths() {
-        let lookup = |name: &str| match name {
-            "RUNNER_TEMP" => Some("/home/runner/_work/_temp".to_string()),
-            "GITHUB_RUN_ID" => Some("42".to_string()),
-            _ => None,
-        };
-        assert_eq!(
-            StateLocation::parse(
-                "file://${env:RUNNER_TEMP}/state/${env:GITHUB_RUN_ID}/",
-                lookup
-            )
-            .expect("parses"),
-            StateLocation::Local(PathBuf::from("/home/runner/_work/_temp/state/42/"))
-        );
-        assert_eq!(
-            StateLocation::parse("s3://benchmarks/state/${env:GITHUB_RUN_ID}/", lookup)
-                .expect("parses"),
-            StateLocation::Remote("s3://benchmarks/state/42/".to_string())
-        );
-        // A host in a `file://` URL is not a local path.
-        assert!(StateLocation::parse("file://relative/state", lookup).is_err());
-        // An unset variable is an error, as when testoperator starts `spiced`.
-        assert!(StateLocation::parse("file:///tmp/${env:UNSET}/", lookup).is_err());
-    }
 
     /// A decimal-source scenario: asserts exact rendered results.
     const EXACT_SCENARIO: &str = "s3[parquet]-federated";
