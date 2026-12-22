@@ -383,9 +383,17 @@ async fn apply_legs(
     }
 
     if !rows.is_empty() {
+        // Inside the one change, the replacements are appended without a key
+        // lookup, which would still find the rows the delete leg removes.
+        let held = !upsert_only && crate::catalog::held_changes().is_some();
+        let insert_provider: Arc<dyn TableProvider> = if held {
+            Arc::new(table.for_update_replacements())
+        } else {
+            Arc::clone(&provider)
+        };
         let input_exec =
             MemorySourceConfig::try_new_exec(&[rows], Arc::clone(&target_schema), None)?;
-        let insert_plan = provider
+        let insert_plan = insert_provider
             .insert_into(session_state, input_exec, InsertOp::Append)
             .await?;
         let insert_stream = execute_stream(insert_plan, context)?;
@@ -402,6 +410,11 @@ async fn apply_legs(
                 "Failed to update dataset '{}': the UPDATE matched {matched} rows but wrote {written} of them back. Report this at https://github.com/spiceai/spiceai/issues",
                 table.table_name()
             )));
+        }
+        if held {
+            // The cached keys were not told of the replacements; the next
+            // write rebuilds them from the table.
+            table.clear_cached_pk_keyset();
         }
     }
     Ok(matched)
