@@ -24259,7 +24259,7 @@ dependencies = [
 [[package]]
 name = "vortex"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "vortex-alp",
  "vortex-array",
@@ -24295,7 +24295,7 @@ dependencies = [
 [[package]]
 name = "vortex-alp"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "alp",
  "itertools 0.14.0",
@@ -24312,7 +24312,7 @@ dependencies = [
 [[package]]
 name = "vortex-array"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "arcref",
  "arrow-buffer",
@@ -24356,7 +24356,7 @@ dependencies = [
 [[package]]
 name = "vortex-array-macros"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -24366,7 +24366,7 @@ dependencies = [
 [[package]]
 name = "vortex-arrow"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -24388,7 +24388,7 @@ dependencies = [
 [[package]]
 name = "vortex-btrblocks"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "itertools 0.14.0",
  "pco",
@@ -24416,7 +24416,7 @@ dependencies = [
 [[package]]
 name = "vortex-buffer"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "allocator-api2",
  "arrow-buffer",
@@ -24433,7 +24433,7 @@ dependencies = [
 [[package]]
 name = "vortex-bytebool"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "num-traits",
  "vortex-array",
@@ -24447,7 +24447,7 @@ dependencies = [
 [[package]]
 name = "vortex-compressor"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
@@ -24465,7 +24465,7 @@ dependencies = [
 [[package]]
 name = "vortex-compute"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "vortex-buffer",
 ]
@@ -24522,7 +24522,7 @@ dependencies = [
 [[package]]
 name = "vortex-datetime-parts"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "num-traits",
  "prost 0.14.3",
@@ -24537,7 +24537,7 @@ dependencies = [
 [[package]]
 name = "vortex-decimal-byte-parts"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "num-traits",
  "prost 0.14.3",
@@ -24552,7 +24552,7 @@ dependencies = [
 [[package]]
 name = "vortex-edition"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "parking_lot",
  "vortex-error",
@@ -24562,7 +24562,7 @@ dependencies = [
 [[package]]
 name = "vortex-error"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "arrow-schema",
  "flatbuffers",
@@ -24575,7 +24575,7 @@ dependencies = [
 [[package]]
 name = "vortex-expr"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "itertools 0.14.0",
  "parking_lot",
@@ -24589,7 +24589,7 @@ dependencies = [
 [[package]]
 name = "vortex-fastlanes"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "fastlanes 0.7.2",
  "itertools 0.14.0",
@@ -24607,7 +24607,7 @@ dependencies = [
 [[package]]
 name = "vortex-file"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -24656,7 +24656,7 @@ dependencies = [
 [[package]]
 name = "vortex-fsst"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "fsst-rs",
  "num-traits",
@@ -24671,7 +24671,7 @@ dependencies = [
 [[package]]
 name = "vortex-io"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "async-channel",
  "async-executor",
@@ -24701,7 +24701,7 @@ dependencies = [
 [[package]]
 name = "vortex-ipc"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "bytes",
  "flatbuffers",
@@ -24717,7 +24717,7 @@ dependencies = [
 [[package]]
 name = "vortex-json"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -24732,7 +24732,7 @@ dependencies = [
 [[package]]
 name = "vortex-layout"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "arcref",
  "arrow-array",
@@ -24778,7 +24778,7 @@ dependencies = [
 [[package]]
 name = "vortex-mask"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "itertools 0.14.0",
  "vortex-buffer",
@@ -24788,7 +24788,7 @@ dependencies = [
 [[package]]
 name = "vortex-metrics"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "parking_lot",
  "sketches-ddsketch",
@@ -24797,7 +24797,7 @@ dependencies = [
 [[package]]
 name = "vortex-onpair"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "num-traits",
  "onpair",
@@ -24812,7 +24812,7 @@ dependencies = [
 [[package]]
 name = "vortex-parquet-variant"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -24833,7 +24833,7 @@ dependencies = [
 [[package]]
 name = "vortex-pco"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "pco",
  "prost 0.14.3",
@@ -24847,7 +24847,7 @@ dependencies = [
 [[package]]
 name = "vortex-scan"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "async-trait",
  "futures",
@@ -24865,7 +24865,7 @@ dependencies = [
 [[package]]
 name = "vortex-sequence"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "num-traits",
  "prost 0.14.3",
@@ -24881,7 +24881,7 @@ dependencies = [
 [[package]]
 name = "vortex-session"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "arc-swap",
  "lasso",
@@ -24893,7 +24893,7 @@ dependencies = [
 [[package]]
 name = "vortex-sparse"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
@@ -24908,7 +24908,7 @@ dependencies = [
 [[package]]
 name = "vortex-utils"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "dashmap",
  "hashbrown 0.17.1",
@@ -24917,7 +24917,7 @@ dependencies = [
 [[package]]
 name = "vortex-uuid"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -24932,7 +24932,7 @@ dependencies = [
 [[package]]
 name = "vortex-zigzag"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "vortex-array",
  "vortex-buffer",
@@ -24946,7 +24946,7 @@ dependencies = [
 [[package]]
 name = "vortex-zstd"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/vortex.git?rev=798fcd4eb8378d36fd1383aefceb7be0ceac1832#798fcd4eb8378d36fd1383aefceb7be0ceac1832"
+source = "git+https://github.com/spiceai/vortex.git?rev=259d61193605d9ce65141ab20e46dbbb3a08ea6b#259d61193605d9ce65141ab20e46dbbb3a08ea6b"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
