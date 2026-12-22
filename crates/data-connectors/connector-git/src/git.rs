@@ -1319,18 +1319,20 @@ fn repository_identity(repo_url: &str) -> String {
     url.to_string()
 }
 
-/// The directory name of a repository's default cache: a readable form of its identity, then a
-/// digest of it. The readable form alone is not unique, because `/`, `:` and `_` all read as `_`,
-/// so `host/a/b_c` and `host/a_b/c` would share one clone. It is cut short so that a long URL still
-/// makes a file name, which most file systems limit to 255 bytes.
+/// The directory name of a dataset's default cache: a readable form of the repository, then a digest
+/// of the URL. The readable form alone is not unique, because `/`, `:` and `_` all read as `_`, so
+/// `host/a/b_c` and `host/a_b/c` would share one clone. The digest covers credentials in the URL,
+/// because a server can show each user different branches of one repository.
+///
+/// The readable form is cut short so that a long URL still makes a file name, which most file
+/// systems limit to 255 bytes.
 fn default_cache_dir_name(repo_url: &str) -> String {
-    let identity = repository_identity(repo_url);
-    let readable = identity
+    let readable = repository_identity(repo_url)
         .replace("https://", "")
         .replace("git@", "")
         .replace([':', '/'], "_");
     let readable = &readable[..readable.floor_char_boundary(200)];
-    let digest = Sha256::digest(identity.as_bytes());
+    let digest = Sha256::digest(repo_url.as_bytes());
     let suffix = digest[..8].iter().fold(String::new(), |mut hex, byte| {
         let _ = write!(hex, "{byte:02x}");
         hex
@@ -2486,6 +2488,23 @@ mod tests {
     }
 
     #[test]
+    fn credentials_in_a_url_separate_default_caches_without_being_readable() {
+        // The digests are from `printf %s <url> | shasum -a 256`.
+        for (url, name) in [
+            (
+                "https://example.com/a/b_c",
+                "example.com_a_b_c-b1d957e520b4dae6",
+            ),
+            (
+                "https://user:s3cret@example.com/a/b_c",
+                "example.com_a_b_c-d1cceb8d54decdaf",
+            ),
+        ] {
+            assert_eq!(default_cache_dir_name(url), name);
+        }
+    }
+
+    #[test]
     fn a_long_url_still_makes_a_file_name() {
         for group in ["group/", "\u{e9}\u{6f22}/"] {
             let groups = group.repeat(100);
@@ -2508,11 +2527,6 @@ mod tests {
             "https://rotated@example.com/a/b_c",
         ] {
             assert_eq!(repository_identity(url), "https://example.com/a/b_c");
-            // The digest is `printf %s https://example.com/a/b_c | shasum -a 256`.
-            assert_eq!(
-                default_cache_dir_name(url),
-                "example.com_a_b_c-b1d957e520b4dae6"
-            );
         }
         for (url, identity) in [
             ("git@example.com:a/b.git/", "git@example.com:a/b.git"),
