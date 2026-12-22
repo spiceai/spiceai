@@ -57,7 +57,7 @@ pub const DATASET_STORE_SCHEME: &str = "cayenne";
 const STORE_NAME: &str = "cayenne";
 
 /// Keys per `DeleteObjects` request: small enough that a slow S3-compatible store answers within the client timeout.
-pub(crate) const DELETE_BATCH: usize = 250;
+pub const DELETE_BATCH: usize = 250;
 
 /// Which of a dataset's files a [`DataFileError`] is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
