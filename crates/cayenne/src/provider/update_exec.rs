@@ -389,7 +389,20 @@ async fn apply_legs(
             .insert_into(session_state, input_exec, InsertOp::Append)
             .await?;
         let insert_stream = execute_stream(insert_plan, context)?;
-        let _insert_batches: Vec<RecordBatch> = insert_stream.try_collect().await?;
+        let insert_batches: Vec<RecordBatch> = insert_stream.try_collect().await?;
+        // Every matched row is written back: a replacement dropped on the way
+        // (as a duplicate of the row it replaces) would lose the row.
+        let written: u64 = insert_batches
+            .iter()
+            .filter_map(|batch| batch.column(0).as_any().downcast_ref::<UInt64Array>())
+            .flat_map(|counts| counts.iter().flatten())
+            .sum();
+        if written != matched {
+            return Err(DataFusionError::Execution(format!(
+                "Failed to update dataset '{}': the UPDATE matched {matched} rows but wrote {written} of them back. Report this at https://github.com/spiceai/spiceai/issues",
+                table.table_name()
+            )));
+        }
     }
     Ok(matched)
 }

@@ -6722,7 +6722,21 @@ async fn a_keyless_update_is_one_head_write_and_readers_never_see_it_in_part() {
         );
         let after = match (after, outcome) {
             (Some(after), outcome) => {
-                outcome.expect("the UPDATE succeeds");
+                let reported: u64 = outcome
+                    .expect("the UPDATE succeeds")
+                    .iter()
+                    .filter_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<arrow::array::UInt64Array>()
+                            .map(|counts| counts.iter().flatten().sum::<u64>())
+                    })
+                    .sum();
+                // Every changing UPDATE here matches 10 rows (hand arithmetic).
+                if reported != 10 {
+                    failures.push(format!("{label}: the UPDATE reported {reported} rows, not 10"));
+                }
                 after
             }
             (None, Err(error)) => {
