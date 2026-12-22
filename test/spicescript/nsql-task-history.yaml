@@ -1,0 +1,112 @@
+name: nsql-task-history
+duration: 1s
+description: >
+  runtime.task_history links the SQL that /v1/nsql runs to the request. Each
+  generated query's `sql_query` task has the request's `nsql` task as its
+  parent and the same trace ID, as the model's `ai_completion` task does, so
+  `spice trace nsql` shows both. This also holds for a generated query that
+  fails, for the query of the retry after it, and for a request that brings
+  its own trace ID in a `traceparent` header. A mock server stands in for the
+  model and answers each question with SQL no other step runs.
+
+sources:
+  api: { kind: mock-http }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: nsql-task-history
+  models:
+    - name: nsql_model
+      from: openai:gpt-test
+      params: { endpoint: '${sources.api.url}/v1', openai_api_key: test }
+
+steps:
+  # The model's startup health check takes the first response.
+  - source-exec:
+      api:
+        - |
+          path: /v1/chat/completions
+          times: 1
+          headers: { content-type: application/json }
+          body: '{"id":"health","object":"chat.completion","created":0,"model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - start: {}
+
+  # One query, which succeeds.
+  - source-exec:
+      api:
+        - reset
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c","object":"chat.completion","created":0,"model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"{\"sql\":\"SELECT 41 AS first_try\"}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - http:
+      method: POST
+      path: /v1/nsql
+      headers: { content-type: application/json }
+      body: '{"query":"one query","model":"nsql_model"}'
+    expect: { status: 200, json: [{ pointer: /0/first_try, equals: 41 }] }
+  - query: |
+      SELECT p.input AS question, c.task, c.input AS sql, c.error_message IS NOT NULL AS failed
+      FROM runtime.task_history c JOIN runtime.task_history p
+        ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id
+      WHERE p.task = 'nsql' AND p.input = 'one query' AND c.task = 'sql_query' AND c.input LIKE '%first_try%'
+    expect: { rows: [[one query, sql_query, SELECT 41 AS first_try, false]] }
+    eventually: 30s
+  # The model's own task has the same parent, so one trace holds the whole request.
+  - query: |
+      SELECT count(*) AS n
+      FROM runtime.task_history c JOIN runtime.task_history p
+        ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id
+      WHERE p.task = 'nsql' AND p.input = 'one query' AND c.task = 'ai_completion'
+    expect: { rows: [[1]] }
+    eventually: 30s
+
+  # The first query fails, and the model is asked again.
+  - source-exec:
+      api:
+        - reset
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c","object":"chat.completion","created":0,"model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"{\"sql\":\"SELECT 42 AS second_try\"}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /v1/chat/completions
+          times: 1
+          headers: { content-type: application/json }
+          body: '{"id":"c","object":"chat.completion","created":0,"model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"{\"sql\":\"SELECT second_try FROM no_such_table\"}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - http:
+      method: POST
+      path: /v1/nsql
+      headers: { content-type: application/json }
+      body: '{"query":"a retried query","model":"nsql_model"}'
+    expect: { status: 200, json: [{ pointer: /0/second_try, equals: 42 }] }
+  - query: |
+      SELECT c.input AS sql, c.error_message IS NOT NULL AS failed
+      FROM runtime.task_history c JOIN runtime.task_history p
+        ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id
+      WHERE p.task = 'nsql' AND p.input = 'a retried query' AND c.task = 'sql_query' AND c.input LIKE '%second_try%'
+      ORDER BY failed DESC
+    expect: { rows: [[SELECT second_try FROM no_such_table, true], [SELECT 42 AS second_try, false]] }
+    eventually: 30s
+
+  # A request that brings its own trace ID. The generated query is still the `nsql` task's child.
+  - source-exec:
+      api:
+        - reset
+        - |
+          path: /v1/chat/completions
+          headers: { content-type: application/json }
+          body: '{"id":"c","object":"chat.completion","created":0,"model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"{\"sql\":\"SELECT 43 AS pinned_try\"}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+  - http:
+      method: POST
+      path: /v1/nsql
+      headers: { content-type: application/json, traceparent: 00-5bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 }
+      body: '{"query":"a pinned trace","model":"nsql_model"}'
+    expect: { status: 200, json: [{ pointer: /0/pinned_try, equals: 43 }] }
+  - query: |
+      SELECT p.trace_id, p.parent_span_id, c.trace_id AS child_trace_id, c.input AS sql
+      FROM runtime.task_history c JOIN runtime.task_history p ON c.parent_span_id = p.span_id
+      WHERE p.task = 'nsql' AND p.input = 'a pinned trace' AND c.task = 'sql_query' AND c.input LIKE '%pinned_try%'
+    expect: { rows: [[5bf92f3577b34da6a3ce929d0e0e4736, 00f067aa0ba902b7, 5bf92f3577b34da6a3ce929d0e0e4736, SELECT 43 AS pinned_try]] }
+    eventually: 30s
