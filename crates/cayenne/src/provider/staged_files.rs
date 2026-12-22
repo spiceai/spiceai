@@ -1122,14 +1122,15 @@ const fn discards_on_failure(staged_here: bool, stamped: bool) -> bool {
     staged_here && !stamped
 }
 
-/// What recording a round's batches did.
+/// What recording one record of a round did.
 #[derive(Default)]
 struct RecordedRound {
     /// The batches that committed, with their rows.
     committed: Vec<(Reply, StagedBatchId, u64)>,
     /// The other accepted batches' answers.
     answers: Vec<(Reply, Result<StagedCommit>)>,
-    /// The error of the round's record when it did not commit.
+    /// The error of the record when it did not commit, or when the sequences
+    /// for it could not be reserved.
     failed: Option<String>,
     /// When the record's commit returned, for the `staged_round_publish`
     /// phase; `None` when nothing was sent to commit.
@@ -1141,18 +1142,16 @@ struct RecordedRound {
     head_written: Option<Instant>,
 }
 
-impl RecordedRound {
-    /// Add what a later record of the same round did: the answer phase and
-    /// the store time are those of the last record that has them.
-    fn absorb(&mut self, later: Self) {
-        self.committed.extend(later.committed);
-        self.answers.extend(later.answers);
-        if self.failed.is_none() {
-            self.failed = later.failed;
-        }
-        self.answer_started = later.answer_started.or(self.answer_started);
-        self.head_written = later.head_written.or(self.head_written);
-    }
+/// What a round did, once the batches of each of its records are answered.
+#[derive(Default)]
+struct RoundOutcome {
+    /// The batches that committed.
+    committed: Vec<StagedBatchId>,
+    /// The error of the round's first record that did not commit.
+    failed: Option<String>,
+    /// [`RecordedRound::head_written`] of the round's last record that
+    /// committed.
+    head_written: Option<Instant>,
 }
 
 /// What a batch with rows adds to a record of its round.
@@ -2300,31 +2299,20 @@ impl CayenneTableProvider {
         for (_, batch) in &accepted {
             test_pause(TestPausePoint::BeforePublish, self.table_name(), &batch.id).await;
         }
-        let mut recorded = self.record_staged_round(accepted).await;
-        let answer_started = recorded.answer_started.take();
-        let head_written = recorded.head_written;
-        for (_, id, _) in &recorded.committed {
-            test_pause(TestPausePoint::BeforeReply, self.table_name(), id).await;
-        }
+        let RoundOutcome {
+            committed,
+            failed,
+            head_written,
+        } = self.record_staged_round(accepted).await;
         // A copy is already committed only when the copy accepted ahead of
         // it, the same batch of the same slice, committed: whatever else of
         // the round did.
-        let committed: std::collections::HashSet<StagedBatchId> = recorded
-            .committed
-            .iter()
-            .map(|(_, id, _)| id.clone())
-            .collect();
-        for (reply, _, rows) in recorded.committed {
-            let _ = reply.send(Ok(StagedCommit::Committed { rows }));
-        }
-        for (reply, answer) in recorded.answers {
-            let _ = reply.send(answer);
-        }
+        let committed: std::collections::HashSet<StagedBatchId> = committed.into_iter().collect();
         for (reply, id, position) in in_round {
             let _ = reply.send(if committed.contains(&id) {
                 Ok(StagedCommit::AlreadyCommitted { position })
             } else {
-                Err(catalog_error(&recorded.failed.clone().unwrap_or_else(|| {
+                Err(catalog_error(&failed.clone().unwrap_or_else(|| {
                     format!(
                         "batch {} of staged slice '{}' to dataset '{}' was not committed, as the copy of it sent with it did not commit. Send the batch again",
                         id.number,
@@ -2336,9 +2324,6 @@ impl CayenneTableProvider {
         }
         for (reply, answer) in answers {
             let _ = reply.send(answer);
-        }
-        if let Some(started) = answer_started {
-            record_cayenne_write_phase(self.table_name(), "staged_round_publish", started);
         }
         // After the answers, still under the write lock.
         if let Some(began) = head_written {
@@ -2802,8 +2787,9 @@ impl CayenneTableProvider {
         })
     }
 
-    /// Record every batch of `accepted`, in order, and make the rows of the
-    /// batches that commit visible. Runs under the write lock.
+    /// Record every batch of `accepted`, in order, make the rows of the
+    /// batches that commit visible, and answer each batch. Runs under the
+    /// write lock.
     ///
     /// A round whose batches with rows are all of one kind, data files or
     /// rows, commits in one record ([`Self::record_staged_run`]). A round
@@ -2818,12 +2804,16 @@ impl CayenneTableProvider {
     /// the log's state after one of the round's records, and a slice's
     /// batches become visible in number order.
     ///
+    /// A run's batches are answered once its rows are visible, before the
+    /// next run records anything: a batch waits for its own record's commit,
+    /// not for the round's later ones.
+    ///
     /// A slice stopped in one run stays stopped in the later ones. When a
-    /// run's record does not commit, no later run is recorded: its batches
-    /// are answered with that record's error, as the batches left out of one
-    /// record are.
-    async fn record_staged_round(&self, accepted: Vec<(Reply, AcceptedBatch)>) -> RecordedRound {
-        let mut round = RecordedRound::default();
+    /// run's record does not commit, or the sequences for it cannot be
+    /// reserved, no later run is recorded: its batches are answered with that
+    /// error, as the batches left out of one record are.
+    async fn record_staged_round(&self, accepted: Vec<(Reply, AcceptedBatch)>) -> RoundOutcome {
+        let mut round = RoundOutcome::default();
         let mut stopped: BTreeMap<String, bool> = BTreeMap::new();
         let runs = split_by_record_kind(
             accepted,
@@ -2831,21 +2821,35 @@ impl CayenneTableProvider {
             |(_, batch)| batch.record_kind(),
         );
         for run in runs {
-            if let Some(failed) = round.failed.clone() {
+            let recorded = if let Some(failed) = &round.failed {
+                let mut unrecorded = RecordedRound::default();
                 let skipped = run
                     .into_iter()
                     .map(|(reply, batch)| (reply, batch, false))
                     .collect();
-                self.answer_skipped(skipped, &[], Some(&failed), &mut round);
-                continue;
+                self.answer_skipped(skipped, &[], Some(failed.as_str()), &mut unrecorded);
+                unrecorded
+            } else {
+                self.record_staged_run(run, &mut stopped, &round.committed)
+                    .await
+            };
+            for (_, id, _) in &recorded.committed {
+                test_pause(TestPausePoint::BeforeReply, self.table_name(), id).await;
             }
-            let landed: Vec<StagedBatchId> = round
-                .committed
-                .iter()
-                .map(|(_, id, _)| id.clone())
-                .collect();
-            let recorded = self.record_staged_run(run, &mut stopped, &landed).await;
-            round.absorb(recorded);
+            for (reply, id, rows) in recorded.committed {
+                let _ = reply.send(Ok(StagedCommit::Committed { rows }));
+                round.committed.push(id);
+            }
+            for (reply, answer) in recorded.answers {
+                let _ = reply.send(answer);
+            }
+            if let Some(started) = recorded.answer_started {
+                record_cayenne_write_phase(self.table_name(), "staged_round_publish", started);
+            }
+            if round.failed.is_none() {
+                round.failed = recorded.failed;
+            }
+            round.head_written = recorded.head_written.or(round.head_written);
         }
         round
     }
@@ -2972,9 +2976,11 @@ impl CayenneTableProvider {
                         if batch.discard_on_failure && batch.rows > 0 {
                             self.discard_staged_files(&batch.write_key).await;
                         }
-                        stopped.entry(batch.id.slice).or_insert(false);
                         recorded.answers.push((reply, Err(catalog_error(&message))));
                     }
+                    // As a record that does not commit: the round records
+                    // nothing after it.
+                    recorded.failed = Some(message);
                     return recorded;
                 }
             }
