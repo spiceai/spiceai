@@ -30,6 +30,11 @@ use fixture::{Fixture, TestResult, commit, context, read, rows, seed, stream};
 use std::sync::Arc;
 use std::time::Instant;
 
+// spiced's default allocator, so RSS is what a release build retains: glibc's
+// per-thread arenas keep memory freed on the blocking pool's threads resident.
+#[global_allocator]
+static GLOBAL: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
+
 const SAMPLES: usize = 1_000;
 const COMMITTED_SAMPLES: usize = 1_024;
 

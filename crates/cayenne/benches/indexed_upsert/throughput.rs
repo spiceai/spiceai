@@ -91,7 +91,10 @@ impl KeyType {
 /// A 16-byte key whose order differs from the integer's, so string keys do
 /// not arrive sorted.
 fn string_key(key: i64) -> String {
-    format!("{:016x}", (key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    format!(
+        "{:016x}",
+        key.cast_unsigned().wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    )
 }
 
 fn parse_key(kind: KeyType, column: &ArrayRef, row: usize) -> TestResult<i64> {
@@ -104,7 +107,7 @@ fn parse_key(kind: KeyType, column: &ArrayRef, row: usize) -> TestResult<i64> {
         KeyType::Str => {
             let hashed = u64::from_str_radix(column.as_string::<i32>().value(row), 16)?;
             // The multiplier is odd, so its inverse modulo 2^64 recovers the key.
-            hashed.wrapping_mul(0xf1de_83e1_9937_733d) as i64
+            hashed.wrapping_mul(0xf1de_83e1_9937_733d).cast_signed()
         }
     })
 }
@@ -162,6 +165,11 @@ fn percentile(samples: &[f64], per_mille: usize) -> f64 {
     let mut sorted = samples.to_vec();
     sorted.sort_by(f64::total_cmp);
     sorted[(sorted.len() * per_mille).div_ceil(1000).max(1) - 1]
+}
+
+/// A uniformly chosen seed key; every seed key stays live through the writes.
+fn random_seed_key(state: &mut u64) -> i64 {
+    (splitmix(state) % SEED_ROWS as u64).cast_signed()
 }
 
 fn splitmix(state: &mut u64) -> u64 {
@@ -311,16 +319,31 @@ fn report_latencies(label: &str, samples: &[f64]) {
     );
 }
 
+/// What one arm's table keeps: the automatic primary-key index, and whether
+/// staged upserts validate through it. `index-only` maintains the index but
+/// validates the ordinary way, which isolates the index's own cost.
+#[derive(Clone, Copy)]
 struct Arm {
     automatic: bool,
+    validate: bool,
 }
 
 impl Arm {
     fn parse(value: &str) -> TestResult<Self> {
         match value {
-            "none" => Ok(Self { automatic: false }),
-            "automatic" => Ok(Self { automatic: true }),
-            _ => Err("arm must be none or automatic".into()),
+            "none" => Ok(Self {
+                automatic: false,
+                validate: false,
+            }),
+            "automatic" | "backfill" => Ok(Self {
+                automatic: true,
+                validate: true,
+            }),
+            "index-only" => Ok(Self {
+                automatic: true,
+                validate: false,
+            }),
+            _ => Err("arm must be none, automatic, index-only or backfill".into()),
         }
     }
 }
@@ -331,7 +354,7 @@ async fn open_table(
     store: &Arc<dyn ObjectStore>,
     data_url: &str,
     kind: KeyType,
-    automatic: bool,
+    arm: Arm,
     create: bool,
 ) -> TestResult<Arc<CayenneTableProvider>> {
     let config = VortexConfig {
@@ -348,7 +371,7 @@ async fn open_table(
         url: url::Url::parse(data_url)?,
         store: Arc::clone(store),
     });
-    if automatic {
+    if arm.automatic {
         builder = builder.with_automatic_primary_key_index();
     }
     let provider = if create {
@@ -368,7 +391,7 @@ async fn open_table(
     } else {
         builder.open("throughput").await?
     };
-    Ok(Arc::new(if automatic {
+    Ok(Arc::new(if arm.validate {
         provider
     } else {
         provider.without_indexed_upsert_validation()
@@ -397,17 +420,18 @@ pub async fn run() -> TestResult {
         .skip(1)
         .collect::<Vec<_>>();
     if args.len() != 6 {
-        return Err("usage: --throughput <batch_rows> <transactions> <insert|mixed|update> <none|automatic|backfill> <int|string> <query_clients>".into());
+        return Err("usage: --throughput <batch_rows> <transactions> <insert|mixed|update> <none|automatic|index-only|backfill> <int|string> <query_clients>".into());
     }
     let batch_rows = args[0].parse::<usize>()?;
     let transactions = args[1].parse::<usize>()?;
     let workload = args[2].as_str();
     let backfill = args[3] == "backfill";
-    let arm = if backfill {
-        Arm { automatic: true }
-    } else {
-        Arm::parse(&args[3])?
-    };
+    let arm = Arm::parse(&args[3])?;
+    // A minimum time per transaction, to compare arms at one ingest rate.
+    let pace = std::env::var("INDEXED_UPSERT_PACE_MS")
+        .ok()
+        .map(|ms| ms.parse::<u64>().map(Duration::from_millis))
+        .transpose()?;
     let kind = match args[4].as_str() {
         "int" => KeyType::Int,
         "string" => KeyType::Str,
@@ -468,7 +492,7 @@ pub async fn run() -> TestResult {
         &store,
         &data_url,
         kind,
-        arm.automatic && !backfill,
+        if backfill { Arm::parse("none")? } else { arm },
         true,
     )
     .await?;
@@ -502,7 +526,7 @@ pub async fn run() -> TestResult {
         table.quiesce().await;
         drop(table);
         let reopen_start = Instant::now();
-        table = open_table(&catalog, &runtime, &store, &data_url, kind, true, false).await?;
+        table = open_table(&catalog, &runtime, &store, &data_url, kind, arm, false).await?;
         table.catch_up_lookup_index().await;
         let opened = reopen_start.elapsed().as_secs_f64();
         let mut peak = rss_bytes();
@@ -533,11 +557,13 @@ pub async fn run() -> TestResult {
     // Concurrent point lookups of seed keys, which stay live through every
     // write, so each must return exactly one row.
     let stop = Arc::new(AtomicBool::new(false));
+    // Peak RSS through the writes and the maintenance drain after them.
+    let drained = Arc::new(AtomicBool::new(false));
     let peak_rss = Arc::new(AtomicU64::new(rss_bytes()));
-    let sampler = {
-        let (stop, peak_rss) = (Arc::clone(&stop), Arc::clone(&peak_rss));
+    let rss_sampler = {
+        let (drained, peak_rss) = (Arc::clone(&drained), Arc::clone(&peak_rss));
         tokio::spawn(async move {
-            while !stop.load(Ordering::Relaxed) {
+            while !drained.load(Ordering::Relaxed) {
                 peak_rss.fetch_max(rss_bytes(), Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -551,7 +577,7 @@ pub async fn run() -> TestResult {
                 let mut state = 0x5eed_0000 + client as u64;
                 let mut samples = Vec::new();
                 while !stop.load(Ordering::Relaxed) {
-                    let key = (splitmix(&mut state) % SEED_ROWS as u64) as i64;
+                    let key = random_seed_key(&mut state);
                     samples.push(
                         point_query(&ctx, kind, key)
                             .await
@@ -596,6 +622,9 @@ pub async fn run() -> TestResult {
         let operation = Instant::now();
         commit(&table, input).await?;
         latencies.push(operation.elapsed().as_secs_f64() * 1000.0);
+        if let Some(pace) = pace {
+            tokio::time::sleep(pace.saturating_sub(operation.elapsed())).await;
+        }
         window_rows += batch_rows;
         if (sequence + 1) % (transactions / 4).max(1) == 0 || sequence + 1 == transactions {
             let seconds = window_start.elapsed().as_secs_f64();
@@ -608,6 +637,7 @@ pub async fn run() -> TestResult {
                 table.indexed_upsert_batches(),
                 rss_bytes()
             );
+            state(&catalog, &table, &format!("window{}", sequence + 1)).await?;
             window_rows = 0;
             window_start = Instant::now();
         }
@@ -628,7 +658,8 @@ pub async fn run() -> TestResult {
     .await??;
     let drain_seconds = drain_start.elapsed().as_secs_f64();
     let drain_inclusive_seconds = start.elapsed().as_secs_f64();
-    sampler.await?;
+    drained.store(true, Ordering::Relaxed);
+    rss_sampler.await?;
     let bytes = (transactions * batch_rows * row_bytes) as u64;
     println!(
         "throughput key_type={kind:?} workload={workload} arm={} batch_rows={batch_rows} transactions={transactions} query_clients={query_clients} logical_input_bytes={bytes} acknowledgement_s={ack_seconds:.6} drain_s={drain_seconds:.6} drain_inclusive_s={drain_inclusive_seconds:.6} ack_mb_s={:.6} drain_inclusive_mb_s={:.6} indexed_batches={} max_transaction_ms={:.6} samples={} peak_rss_bytes={} windows_mb_s={windows:?}\ntransaction_samples_ms={latencies:?}",
@@ -646,6 +677,11 @@ pub async fn run() -> TestResult {
     }
     state(&catalog, &table, "drained").await?;
     compaction_metrics("drained", &reader)?;
+    // For a heap profile of the writes alone, without the lookups and checks.
+    if std::env::var_os("INDEXED_UPSERT_STOP_AFTER_DRAIN").is_some() {
+        println!("validation=skipped reason=INDEXED_UPSERT_STOP_AFTER_DRAIN");
+        return Ok(());
+    }
 
     // Quiet point lookups after the writes, one client, random seed keys.
     let ctx = query_context(&table)?;
@@ -663,7 +699,7 @@ pub async fn run() -> TestResult {
     );
     let mut state = 0x9e37_u64;
     for _ in 0..1_000 {
-        point_query(&ctx, kind, (splitmix(&mut state) % SEED_ROWS as u64) as i64).await?;
+        point_query(&ctx, kind, random_seed_key(&mut state)).await?;
     }
     // A table without an index scans for every lookup, so its arm can ask for
     // fewer samples; P99 needs 1,000 and P99.9 10,000.
@@ -674,8 +710,7 @@ pub async fn run() -> TestResult {
         .unwrap_or(QUIET_QUERIES);
     let mut quiet = Vec::with_capacity(quiet_queries);
     for _ in 0..quiet_queries {
-        quiet
-            .push(point_query(&ctx, kind, (splitmix(&mut state) % SEED_ROWS as u64) as i64).await?);
+        quiet.push(point_query(&ctx, kind, random_seed_key(&mut state)).await?);
     }
     report_latencies("quiet_point_query", &quiet);
     drop(ctx);
@@ -689,7 +724,7 @@ pub async fn run() -> TestResult {
         &store,
         &data_url,
         kind,
-        arm.automatic,
+        arm,
         false,
     )
     .await?;

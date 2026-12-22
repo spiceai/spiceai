@@ -82,10 +82,13 @@ cargo bench -p cayenne --bench indexed_upsert -- --throughput 32768 256 mixed au
 ```
 
 Arguments are batch rows, transaction count, `insert|mixed|update`,
-`none|automatic|backfill`, `int|string`, and concurrent point-query clients.
+`none|automatic|index-only|backfill`, `int|string`, and concurrent point-query
+clients.
 `none` has no lookup index and the ordinary validator: what such a table does
 without this change. `automatic` creates and maintains the automatic index
 from the first write, so its seed and ingestion rates include the index's cost.
+`index-only` maintains the same index but validates the ordinary way, which
+isolates what keeping the index costs from what validating through it saves.
 `backfill` seeds without the index, as an older release wrote the table, then
 reopens with it and reports the time and memory until every file is covered.
 
@@ -104,8 +107,15 @@ lookup must return exactly its key, once. After the writes drain, one client
 runs 20,000 lookups of random seed keys (after a 1,000-lookup warmup) for P99
 and P99.9, and the plan of one is printed. `INDEXED_UPSERT_QUIET_QUERIES=<n>`
 changes the count, for an arm without an index whose lookups scan the table
-(P99 needs at least 1,000, P99.9 at least 10,000). The run reports peak and phase RSS,
-resident index bytes, and persisted index runs.
+(P99 needs at least 1,000, P99.9 at least 10,000). `INDEXED_UPSERT_PACE_MS=<ms>`
+gives each transaction a minimum time, to compare arms at one ingest rate: a
+faster arm otherwise builds a larger maintenance backlog, and with it more
+memory, in the same number of transactions. The run reports peak RSS through
+the writes and drain, and the RSS, live and protected files, and index bytes
+at each quarter of the writes and at each phase. `INDEXED_UPSERT_STOP_AFTER_DRAIN=1` ends
+the run after the drain, for a heap profile of the writes alone: it skips the
+lookups and both row validations, and prints `validation=skipped`, so its
+numbers are not validated results.
 
 The durable local object store lives in a fresh temporary directory. Set
 `TMPDIR` to the desired persistent filesystem and record its mount; do not use
