@@ -347,8 +347,8 @@ type RefreshRunFuture =
 /// carries.
 ///
 /// The id travels with the request so the completion it produces can be
-/// attributed to it. A refresh already running when a request arrives is
-/// cancelled and never completes, so a completion cannot be attributed by
+/// attributed to it. An earlier request can be superseded before it
+/// completes, so a completion cannot be attributed by
 /// counting requests — see [`RefreshRequestId`].
 pub type RefreshRequest = (RefreshRequestId, Option<RefreshOverrides>);
 
@@ -410,10 +410,9 @@ impl RefreshTaskRunner {
         self.task = Some(tokio::spawn(async move {
             let mut task_completion: Option<RefreshRunFuture> = None;
             // The request the in-flight refresh was started for, so its
-            // completion is reported under the id that asked for it. A request
-            // arriving mid-refresh replaces both together: the running future is
-            // dropped by the `select!` below, so it never reports at all.
+            // completion is reported under the id that asked for it.
             let mut running_request: RefreshRequestId = 0;
+            let mut queued = None;
             // The owed reload the in-flight refresh runs as, if any.
             let mut running_reload: Option<u64> = None;
 
@@ -458,7 +457,18 @@ impl RefreshTaskRunner {
                                 }
                             }
                         },
-                        Some((request_id, overrides_opt)) = on_start_refresh.recv() => {
+                        Some((request_id, overrides_opt)) = std::future::poll_fn(|cx| {
+                            if queued.is_none() {
+                                queued = std::task::ready!(on_start_refresh.poll_recv(cx));
+                            }
+                            // Both futures are polled by this runner. A failed write
+                            // permits supersession again when the retry is polled.
+                            if refresh_task.synchronized_write.load(std::sync::atomic::Ordering::Acquire) {
+                                std::task::Poll::Pending
+                            } else {
+                                std::task::Poll::Ready(queued.take())
+                            }
+                        }) => {
                             running_request = request_id;
                             let request = Self::create_refresh_from_overrides(Arc::clone(&base_refresh), overrides_opt).await;
                             running_reload = request.reload.then_some(request.reload_generation);
@@ -466,18 +476,27 @@ impl RefreshTaskRunner {
                         }
                     }
                 } else {
-                    select! {
-                        Some((request_id, overrides_opt)) = on_start_refresh.recv() => {
-                            running_request = request_id;
-                            let request = Self::create_refresh_from_overrides(Arc::clone(&base_refresh), overrides_opt).await;
-                            running_reload = request.reload.then_some(request.reload_generation);
-                            task_completion = Some(Self::wrap_refresh_future(Arc::clone(&refresh_task), request));
-                        }
-                        else => {
-                            // The parent refresher is shutting down, we should too
-                            break;
-                        }
-                    }
+                    let next = match queued.take() {
+                        Some(request) => Some(request),
+                        None => on_start_refresh.recv().await,
+                    };
+                    let Some((request_id, overrides_opt)) = next else {
+                        break;
+                    };
+                    refresh_task
+                        .synchronized_write
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    running_request = request_id;
+                    let request = Self::create_refresh_from_overrides(
+                        Arc::clone(&base_refresh),
+                        overrides_opt,
+                    )
+                    .await;
+                    running_reload = request.reload.then_some(request.reload_generation);
+                    task_completion = Some(Self::wrap_refresh_future(
+                        Arc::clone(&refresh_task),
+                        request,
+                    ));
                 }
             }
         }));
@@ -516,7 +535,7 @@ impl RefreshTaskRunner {
         Box::pin(AssertUnwindSafe(async move { refresh_task.run(request).await }).catch_unwind())
     }
 
-    fn panic_to_message(panic: Box<dyn Any + Send>) -> String {
+    pub(super) fn panic_to_message(panic: Box<dyn Any + Send>) -> String {
         match panic.downcast::<String>() {
             Ok(message) => *message,
             Err(panic) => match panic.downcast::<&'static str>() {
