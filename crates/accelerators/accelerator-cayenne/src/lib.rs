@@ -5198,6 +5198,13 @@ impl DataAccelerator for CayenneAccelerator {
         let pk_keyset_budget_bytes = budgets.pk_keyset_budget_bytes;
         cayenne::set_global_pk_keyset_bytes(pk_keyset_budget_bytes);
         if cayenne_configured {
+            tracing::debug!(target: "runtime::datafusion",
+                decoded_cache_budget_bytes = cayenne::predicate_cache::decoded_cache_counters().capacity,
+                query_memory_pool_bytes = budgets.query_memory_pool_bytes,
+                compaction_memory_bytes = budgets.compaction_memory_bytes.unwrap_or(0),
+                total_memory = budgets.memory_budget,
+                "Cayenne decoded string cache and memory pools"
+            );
             tracing::info!(target: "runtime::datafusion",
                 pk_keyset_budget_bytes,
                 total_memory = budgets.memory_budget,

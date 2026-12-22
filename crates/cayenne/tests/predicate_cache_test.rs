@@ -1699,7 +1699,7 @@ async fn decoded_body_rewrite_matches_uncached_substrings() -> TestResult {
         let ids: Vec<i64> = (part * 76_000..(part + 1) * 76_000).collect();
         let messages = StringArray::from_iter(ids.iter().map(|id| {
             let mut bytes = [0_u8; 1024];
-            for chunk in bytes.chunks_exact_mut(8) {
+            for chunk in bytes.as_chunks_mut::<8>().0 {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
                 seed ^= seed << 17;

@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 
 use arrow::array::{ArrayAccessor, LargeStringArray, RecordBatch, StringArray, StringViewArray};
 use datafusion::scalar::ScalarValue;
@@ -31,7 +31,6 @@ pub(super) static CACHE: LazyLock<BodyCache> = LazyLock::new(BodyCache::default)
 /// produces no decoded buffers.
 pub fn set_decoded_cache_budget(bytes: u64) {
     CACHE.resize(usize::try_from(bytes).unwrap_or(usize::MAX));
-    tracing::debug!(capacity_bytes = bytes, "Decoded string cache budget");
 }
 
 /// Process-local diagnostics for checks of the physical scan path.
@@ -235,7 +234,7 @@ impl BodyCache {
                     (name == column.as_ref()).then(|| Finder::new(term.as_bytes()).into_owned())
                 })
                 .collect::<Option<Vec<_>>>()?;
-            let file = weak.clone();
+            let file = Weak::clone(&weak);
             let hits = Arc::clone(&hits);
             let evaluate: VortexCachedFilter = Box::new(move |rows, range, input| {
                 let file = file.upgrade()?;
@@ -343,7 +342,10 @@ impl BodyFile {
         }
     }
 
-    fn copy<'a>(&mut self, cache: &BodyCache, a: impl ArrayAccessor<Item = &'a str>) -> Option<()> {
+    fn copy<'a, T: arrow::array::Array>(&mut self, cache: &BodyCache, a: &'a T) -> Option<()>
+    where
+        &'a T: ArrayAccessor<Item = &'a str>,
+    {
         // A NULL and an empty body are both non-matches for nonempty, positive LIKE.
         let body = |i| if a.is_valid(i) { a.value(i) } else { "" };
         let len = (0..a.len()).try_fold(0usize, |n, i| n.checked_add(body(i).len()))?;
@@ -640,11 +642,12 @@ mod tests {
                 (1..8, vec![0, 1, 2, 3, 5]),
                 (2..7, vec![]),
             ] {
-                let len = (range.end - range.start) as usize;
+                let start = usize::try_from(range.start).expect("fixture row");
+                let len = usize::try_from(range.end - range.start).expect("fixture length");
                 let expected = Mask::from_indices(
                     len,
                     selected.iter().copied().filter(|&i| {
-                        let row = range.start as usize + i;
+                        let row = start + i;
                         truth.is_valid(row) && truth.value(row)
                     }),
                 );
