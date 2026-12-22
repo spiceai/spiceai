@@ -15,6 +15,8 @@ assignees: ''
 | Docs           |              |
 | Comms          | @wyattwenzel |
 
+The Primary DRI is the Engineering DRI. The Engineering DRI publishes the OSS release post to [spiceai.org/releases](https://spiceai.org/releases) using the `release-blog-post` skill, and this endgame stays open until that post is live. Comms owns the social and community announcements.
+
 **Note**: Until this endgame is closed, whenever Primary DRI goes offline, he/she should clearly handoff control of the release to the Secondary DRI in the
 release coordination channel. Secondary DRI should positively acknowledge the handoff.
 
@@ -79,8 +81,10 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
    - **Data Connectors**
      - [ ] [AWS RDS Aurora (MySQL Compatible)](https://github.com/spiceai/cookbook/blob/trunk/mysql/rds-aurora/README.md)
      - [ ] [AWS RDS PostgreSQL](https://github.com/spiceai/cookbook/blob/trunk/postgres/rds/README.md)
+     - [ ] [Azure Blob Storage (ABFS)](https://github.com/spiceai/cookbook/blob/trunk/abfs/README.md)
      - [ ] [Clickhouse](https://github.com/spiceai/cookbook/blob/trunk/clickhouse/README.md)
      - [ ] [Databricks](https://github.com/spiceai/cookbook/blob/trunk/databricks/README.md)
+     - [ ] [Delta Lake](https://github.com/spiceai/cookbook/blob/trunk/delta-lake/README.md)
      - [ ] [Dremio](https://github.com/spiceai/cookbook/blob/trunk/dremio/README.md)
      - [ ] [DuckDB](https://github.com/spiceai/cookbook/blob/trunk/duckdb/connector/README.md)
      - [ ] [DynamoDB](https://github.com/spiceai/cookbook/blob/trunk/dynamodb/README.md)
@@ -91,6 +95,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] [Glue](https://github.com/spiceai/cookbook/tree/trunk/glue/README.md)
      - [ ] [GraphQL](https://github.com/spiceai/cookbook/blob/trunk/graphql/README.md)
      - [ ] [HTTP](https://github.com/spiceai/cookbook/blob/trunk/http/README.md)
+     - [ ] [Hugging Face Datasets](https://github.com/spiceai/cookbook/blob/trunk/huggingface/README.md)
      - [ ] [MSSQL](https://github.com/spiceai/cookbook/blob/trunk/mssql/README.md)
      - [ ] [MySQL](https://github.com/spiceai/cookbook/blob/trunk/mysql/connector/README.md)
      - [ ] [MySQL CDC](https://github.com/spiceai/cookbook/blob/trunk/mysql/cdc/README.md)
@@ -143,7 +148,7 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] [LLM Memory](https://github.com/spiceai/cookbook/tree/trunk/llm-memory)
      - [ ] [Model-Context-Protocol (MCP)](https://github.com/spiceai/cookbook/tree/trunk/mcp)
      - [ ] [AI SQL Function](https://github.com/spiceai/cookbook/blob/trunk/ai/README.md)
-     - [ ] [Hybrid Search & Real Time Indexing](https://github.com/spiceai/cookbook/blob/trunk/search/README.md)
+     - [ ] [Hybrid Search & Real Time Indexing](https://github.com/spiceai/cookbook/blob/trunk/search/hybrid/README.md)
      - [ ] [DeepSeek](https://github.com/spiceai/cookbook/blob/trunk/deepseek/README.md)
      - [ ] [Llama](https://github.com/spiceai/cookbook/blob/trunk/llama/README.md)
      - [ ] [OpenAI Model](https://github.com/spiceai/cookbook/blob/trunk/models/openai/README.md)
@@ -153,7 +158,6 @@ release coordination channel. Secondary DRI should positively acknowledge the ha
      - [ ] [MCP Server](https://github.com/spiceai/cookbook/blob/trunk/mcp-server/README.md)
      - [ ] [LLM Judge](https://github.com/spiceai/cookbook/blob/trunk/llm-judge/README.md)
      - [ ] [Generative Visualisations](https://github.com/spiceai/cookbook/blob/trunk/generative-visualisations/README.md)
-     - [ ] [Web Search](https://github.com/spiceai/cookbook/blob/trunk/websearch/README.md)
      - [ ] [Elasticsearch Search](https://github.com/spiceai/cookbook/blob/trunk/search/elasticsearch/README.md)
 
    - **SDK Samples**
@@ -259,7 +263,7 @@ In these steps, `{version}` is the version in `version.txt` on the release branc
 - [ ] Run [publish_release](https://github.com/spiceai/spiceai/actions/workflows/publish_release.yml) on the release branch with `release_version` set to `{version}`. If commits that don't change the release were merged to the release branch after the build, set `commit` to the full SHA that `build_release` built.
   - [ ] Have a release approver other than the person who started the run approve the `publish` job. It publishes the release and marks it automatically: an RC as a pre-release, and a stable version as the latest release when it's the highest stable version released.
   - [ ] Check the [GitHub Release](https://github.com/spiceai/spiceai/releases) has its binaries and is marked as described above. There is nothing to mark by hand.
-  - [ ] Monitor the [publish_release run](https://github.com/spiceai/spiceai/actions/workflows/publish_release.yml) for the Docker image builds. When they finish, approve the two Docker image publish jobs. They push the `{version}` and `{version}-cuda` image tags, and move `latest` and `latest-cuda` automatically when the release is the latest release.
+  - [ ] Monitor the [publish_release run](https://github.com/spiceai/spiceai/actions/workflows/publish_release.yml) for the Docker image builds. When they finish, approve the Docker image publish job. It pushes the `{version}` image tag, and moves `latest` automatically when the release is the latest release. Open source releases publish no CUDA image.
   - [ ] Check the [Docker Hub](https://hub.docker.com/r/spiceai/spiceai/tags) and [GHCR](https://github.com/spiceai/spiceai/pkgs/container/spiceai) image tags.
   - If a job fails, re-run the failed jobs of the same run.
 - [ ] **Latest release only:** Pin `v{version}` on install.spiceai.org. Follow "Updating the scripts" in the install.spiceai.org Worker's README, and merge the pull request once its checks pass. Merging starts the Worker's deploy, which waits for a second person to approve it ("Deploying" in the same README); the pin is live once that deploy finishes. Until then, the `Check install.spiceai.org` job of the publish_release run warns with the pin to make.
@@ -277,6 +281,11 @@ In these steps, `{version}` is the version in `version.txt` on the release branc
       - Branch: `trunk`
       - Build the CLI: `false`
       - Release Version: the version tag released.
+- [ ] **Engineering DRI (Primary):** Publish the OSS release post to [spiceai.org/releases](https://spiceai.org/releases) using the `release-blog-post` skill. Do this after the GitHub Release is published. Do not close this endgame until the post is live.
+  - [ ] Add `website/releases/v{version}.md` in [spiceai/docs](https://github.com/spiceai/docs) under `website/releases/`, and merge that pull request.
+  - [ ] When applicable, update the docs banner version in [docusaurus.config.ts](https://github.com/spiceai/docs/blob/trunk/website/docusaurus.config.ts). The banner names this release only when GitHub marks it Latest. Release candidates and patches on an older line leave the banner unchanged.
+  - [ ] Ensure version numbers and references match the release.
+  - [ ] Confirm the post is live at `https://spiceai.org/releases/v{version}`.
 - [ ] Notify that the OSS release is complete and ready for communications in the release coordination channel.
 
 ## Post-Release Housekeeping
@@ -296,10 +305,9 @@ In these steps, `{version}` is the version in `version.txt` on the release branc
 
 ## Announcement Checklist
 
+Comms owns these social and community announcements.
+
 - [ ] X (Twitter): [@spice_ai](https://x.com/spice_ai)
 - [ ] Reddit: [reddit.com/r/spiceai](https://reddit.com/r/spiceai)
 - [ ] Discord: [#announcements](https://discord.gg/zv8ahzZVpf)
 - [ ] Telegram: [spiceai](https://t.me/spiceai)
-- [ ] Release Notes: [spiceai.org/releases](https://spiceai.org/releases)
-  - [ ] Update docs banner version in [docusaurus.config.ts](https://github.com/spiceai/docs/blob/trunk/website/docusaurus.config.ts#L95).
-  - [ ] Ensure version numbers and references match the release.

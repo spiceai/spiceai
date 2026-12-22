@@ -24,6 +24,7 @@ pub mod llms;
 // Credential-free tests that run in `make nextest`; `llms` calls live provider
 // APIs and runs in `integration_llms.yml`.
 mod anthropic_stream_errors;
+mod bedrock_nova_reasoning;
 #[cfg(feature = "local_llm")]
 mod gguf_hf_cache;
 mod list_models_errors;
@@ -31,6 +32,7 @@ mod list_models_errors;
 mod model2vec_hf_cache;
 #[cfg(feature = "local_llm")]
 mod safetensors_hf_cache;
+mod spiceai_errors;
 mod xai_errors;
 
 use std::{collections::HashSet, sync::LazyLock};
