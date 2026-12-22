@@ -84,6 +84,7 @@ struct IcebergDdlAccelerationSource {
     name: TableReference,
     acceleration: RuntimeAcceleration,
     time_column: Option<String>,
+    state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
 }
 
 impl IcebergDdlAccelerationSource {
@@ -92,6 +93,7 @@ impl IcebergDdlAccelerationSource {
         name: TableReference,
         mut acceleration: RuntimeAcceleration,
         time_column: Option<String>,
+        state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
     ) -> Self {
         let app = App {
             name: app_name,
@@ -106,6 +108,7 @@ impl IcebergDdlAccelerationSource {
             name,
             acceleration,
             time_column,
+            state_location_check,
         }
     }
 }
@@ -117,6 +120,7 @@ impl AccelerationSource for IcebergDdlAccelerationSource {
             name: self.name.clone(),
             acceleration: self.acceleration.clone(),
             time_column: self.time_column.clone(),
+            state_location_check: self.state_location_check.clone(),
         })
     }
 
@@ -126,6 +130,10 @@ impl AccelerationSource for IcebergDdlAccelerationSource {
 
     fn app(&self) -> Arc<App> {
         Arc::clone(&self.app)
+    }
+
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>> {
+        self.state_location_check.as_ref()
     }
 
     fn secrets(&self) -> Arc<tokio::sync::RwLock<crate::secrets::Secrets>> {
@@ -891,6 +899,7 @@ async fn create_accelerated_iceberg_table(
         dataset_name.clone(),
         runtime_accel.clone(),
         dataset_options.time_column.clone(),
+        df.state_location_check.clone(),
     );
 
     // Create the accelerator engine table (Arrow/DuckDB/SQLite in-memory or file)
@@ -1547,6 +1556,7 @@ mod tests {
             "app".to_string(),
             TableReference::bare("t"),
             acceleration,
+            None,
             None,
         );
         assert!(
