@@ -19151,6 +19151,7 @@ impl CayenneTableProvider {
             sorted_input,
             sort_input_bytes,
             marks_unsketched,
+            side_by_side_writes,
         } = policy;
         // A range plan routes on its key column, whatever the policy asked for.
         let routing = if range.is_some() {
@@ -19364,6 +19365,11 @@ impl CayenneTableProvider {
                 // `MAX_BUFFERED_PARTITION_BYTES`).
                 config.max_open_partition_files =
                     config.max_open_partition_files.min(partition_encoders);
+                // Writes of one pass that run side by side share one write's bound.
+                if side_by_side_writes > 1 && config.max_buffered_partition_bytes > 0 {
+                    config.max_buffered_partition_bytes =
+                        (config.max_buffered_partition_bytes / side_by_side_writes).max(1);
+                }
                 config.max_partition_encoders = config
                     .max_partition_encoders
                     .min(max_shards.unwrap_or(usize::MAX));
@@ -32076,6 +32082,7 @@ impl CayenneTableProvider {
             let policy = if to_write.len() > 1 {
                 super::delta_encoding::WritePolicy {
                     fan_out: EncodeFanOut::PerCaller,
+                    side_by_side_writes: to_write.len(),
                     ..super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL
                 }
             } else {

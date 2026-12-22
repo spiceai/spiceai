@@ -504,6 +504,22 @@ async fn a_sorted_keyed_table_asked_for_merge_groups_splits_its_pass_by_key() {
     .await;
 }
 
+/// A sorted keyed table with a primary key splits its pass by key too: each key
+/// ends with one file, in order, and every row once.
+#[tokio::test]
+async fn a_sorted_keyed_table_with_a_primary_key_asked_for_merge_groups_splits_its_pass_by_key() {
+    merges_only_the_keys_that_hold_two_files_in_order(
+        "sorted_keyed_primary_key_subset_grouped",
+        Layout::SortedByV,
+        Rows::PrimaryKey,
+        MergeGroups::Asked {
+            asked: 3,
+            merged_in: 3,
+        },
+    )
+    .await;
+}
+
 /// A clustered table's merge sorts each key's rows, so asked to split its pass
 /// into merge groups, whose sorts would each size themselves to the same free
 /// memory, it merges as one group: each key still ends with one file in order.
@@ -1099,7 +1115,8 @@ async fn a_key_larger_than_a_merge_groups_share_is_cut_into_parts() {
     // Key 0 (even ids) gains one small file per write; key 1 holds one file.
     let other: Vec<i64> = (0..ROWS_PER_KEY).map(|i| 2 * i + 1).collect();
     table.insert_and_settle(&other).await;
-    let writes = i64::try_from(files_that_qualify(&table.provider)).expect("write count");
+    // Six files or more allow three groups of two.
+    let writes = i64::try_from(files_that_qualify(&table.provider).max(6)).expect("write count");
     let mut expected = other.clone();
     for write in 0..writes {
         let ids: Vec<i64> = (0..ROWS_PER_KEY)

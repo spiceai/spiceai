@@ -720,7 +720,9 @@ pub(crate) fn merge_group_ranges(
 
 /// Splits a partitioned table's picked files, `sizes` in pick order and `keys`
 /// their partition keys, into the merge groups it encodes side by side: sets of
-/// indices that together cover every index once, each in pick order.
+/// indices that together cover every index once, each in pick order. A file
+/// whose key is `None` may hold rows of any key, so a pick that holds one is
+/// one group.
 ///
 /// Its write gives each key in a group its own file, so a key whose files fell
 /// in two groups would keep a file from each. So a key goes to one group
@@ -734,7 +736,7 @@ pub(crate) fn merge_group_ranges(
 /// that key's input, however the keys are grouped.
 #[must_use]
 pub(crate) fn partitioned_merge_groups<K: Eq + std::hash::Hash>(
-    keys: &[K],
+    keys: &[Option<K>],
     sizes: &[u64],
     max_groups: usize,
     min_group_bytes: u64,
@@ -743,13 +745,13 @@ pub(crate) fn partitioned_merge_groups<K: Eq + std::hash::Hash>(
     let whole = || std::iter::once((0..sizes.len()).collect()).collect();
     let total: u128 = sizes.iter().map(|size| u128::from(*size)).sum();
     let groups = merge_group_count(sizes.len(), total, max_groups, min_group_bytes);
-    if groups <= 1 || keys.len() != sizes.len() {
+    if groups <= 1 || keys.len() != sizes.len() || keys.iter().any(Option::is_none) {
         return whole();
     }
     let share = total.div_ceil(groups as u128).max(1);
     // Each key's files, in pick order, keys in the order the pick first names them.
     let mut key_files: Vec<Vec<usize>> = Vec::new();
-    let mut slot_of: std::collections::HashMap<&K, usize> =
+    let mut slot_of: std::collections::HashMap<&Option<K>, usize> =
         std::collections::HashMap::with_capacity(keys.len());
     for (index, key) in keys.iter().enumerate() {
         let slot = *slot_of.entry(key).or_insert_with(|| {
@@ -3394,7 +3396,8 @@ mod tests {
     /// files or more. Expected groups are worked by hand from that rule.
     #[test]
     fn partitioned_merge_groups_keep_each_key_whole_unless_it_outgrows_a_share() {
-        /// Keys and sizes in pick order, group cap and bytes floor, groups expected.
+        /// Keys ('?' for none recorded) and sizes in pick order, group cap and bytes
+        /// floor, groups expected.
         type Case<'a> = (&'a [char], &'a [u64], usize, u64, &'a [&'a [usize]]);
         let cases: &[Case] = &[
             // Pick order interleaves the keys; the groups do not.
@@ -3434,11 +3437,18 @@ mod tests {
                 &[&[0, 1, 2], &[3, 4]],
             ),
             (&[], &[], 3, 0, &[&[]]),
+            // A file with no recorded key ('?') may hold rows of any key, so the
+            // pass that would split as the first case stays one merge.
+            (&['a', 'b', 'a', '?'], &[5, 5, 5, 5], 2, 0, &[&[0, 1, 2, 3]]),
         ];
         for (keys, sizes, max_groups, floor, expected) in cases {
             let expected: Vec<Vec<usize>> = expected.iter().map(|group| group.to_vec()).collect();
+            let keys: Vec<Option<char>> = keys
+                .iter()
+                .map(|key| (*key != '?').then_some(*key))
+                .collect();
             assert_eq!(
-                partitioned_merge_groups(keys, sizes, *max_groups, *floor),
+                partitioned_merge_groups(&keys, sizes, *max_groups, *floor),
                 expected,
                 "keys {keys:?}, sizes {sizes:?}, at most {max_groups} groups, floor {floor}"
             );
@@ -3447,8 +3457,8 @@ mod tests {
 
     /// Over seeded random picks, the groups cover every file once, in pick order
     /// within each group, stay within the cap, and never split a key that holds
-    /// no more than `1 / max_groups` of the bytes; a key that is split has two
-    /// files or more, and the floor's bytes, in each group it is in.
+    /// no more than its share of the groups the pick allows; a key that is split
+    /// has two files or more, and the floor's bytes, in each group it is in.
     #[test]
     fn partitioned_merge_groups_cover_the_pick_and_split_only_large_keys() {
         let seed: u64 = 0x5EED_17780;
@@ -3463,7 +3473,7 @@ mod tests {
         for case in 0..5_000 {
             let files = usize::try_from(next(40)).expect("file count");
             let key_count = next(6) + 1;
-            let keys: Vec<u64> = (0..files).map(|_| next(key_count)).collect();
+            let keys: Vec<Option<u64>> = (0..files).map(|_| Some(next(key_count))).collect();
             let sizes: Vec<u64> = (0..files).map(|_| next(100) + 1).collect();
             let max_groups = usize::try_from(next(5) + 1).expect("cap");
             let floor = if next(2) == 0 { 0 } else { next(200) };
@@ -3483,24 +3493,26 @@ mod tests {
             for key in 0..key_count {
                 let holding: Vec<&Vec<usize>> = groups
                     .iter()
-                    .filter(|group| group.iter().any(|index| keys[*index] == key))
+                    .filter(|group| group.iter().any(|index| keys[*index] == Some(key)))
                     .collect();
                 if holding.len() < 2 {
                     continue;
                 }
                 let key_bytes: u64 = (0..files)
-                    .filter(|index| keys[*index] == key)
+                    .filter(|index| keys[*index] == Some(key))
                     .map(|index| sizes[index])
                     .sum();
+                // A key is cut only past its share of the groups the pick allows.
+                let allowed = merge_group_count(files, u128::from(total), max_groups, floor);
                 assert!(
-                    key_bytes * u64::try_from(max_groups).expect("cap") > total,
+                    u128::from(key_bytes) > u128::from(total).div_ceil(allowed as u128),
                     "key {key} of {key_bytes} bytes was split: {context}"
                 );
                 for group in holding {
                     let part: Vec<usize> = group
                         .iter()
                         .copied()
-                        .filter(|index| keys[*index] == key)
+                        .filter(|index| keys[*index] == Some(key))
                         .collect();
                     assert!(part.len() >= 2, "key {key} part {part:?}: {context}");
                     assert!(
