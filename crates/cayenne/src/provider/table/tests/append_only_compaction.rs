@@ -2357,20 +2357,11 @@ async fn a_compaction_in_place_retires_its_inputs_index_runs_without_a_scan() {
             .expect("run the lookup");
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    // The index retires only files a reconcile has seen live, so a lookup
-    // over a new file set (a fifth append) shows it the four indexed files.
-    insert_batch(&provider, id_value_rows(&schema, 400, 100)).await;
-    lookups
-        .sql("SELECT value FROM t WHERE id = 7")
-        .await
-        .expect("plan the lookup")
-        .collect()
-        .await
-        .expect("run the lookup");
-
     let candidate = subset_candidate_of_first_two(&listed.files);
+    // The lookups built the runs after the reconcile of this file set, so no
+    // reconcile has seen the inputs live: only the commit can retire them.
     let now = list_current(&provider).await;
-    assert_eq!(now.files.len(), 5, "fixture: the fifth append wrote a file");
+    assert_eq!(now.files.len(), 4, "fixture: no write since the listing");
     let committed = provider
         .rewrite_current_snapshot_small_file_subset(
             &candidate,
@@ -2387,18 +2378,16 @@ async fn a_compaction_in_place_retires_its_inputs_index_runs_without_a_scan() {
         "precondition: the pass committed in place"
     );
 
-    // No scan from here: only the pass can retire the inputs' runs.
+    // No scan from here, and no waiting: the commit itself retired the
+    // inputs' runs before it returned.
     let inputs: Vec<&str> = candidate.paths.clone();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while covered(&inputs) > 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the lookup index still holds runs of {} of the pass's {} inputs",
-            covered(&inputs),
-            inputs.len()
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    assert_eq!(
+        covered(&inputs),
+        0,
+        "the lookup index still holds runs of {} of the pass's {} inputs",
+        covered(&inputs),
+        inputs.len()
+    );
     let unpicked: Vec<&str> = all[2..].to_vec();
     assert_eq!(
         covered(&unpicked),

@@ -33030,8 +33030,14 @@ impl CayenneTableProvider {
             // Also leaves the sorted-run claim withdrawn: the outputs overlap the
             // files the pass left.
             self.publish_current_snapshot_files_changed_under_held_fence();
-            // The snapshot id stays, so retire the inputs' secondary index runs
-            // here, as a snapshot change does.
+            // The snapshot id stays, so no snapshot change retires the inputs'
+            // secondary index runs: retire them here, also those no reconcile
+            // has seen live yet, then reconcile the rest as a snapshot change
+            // does.
+            if let Some(index) = &self.lookup_index {
+                let inputs: Vec<&str> = picked_names.iter().copied().collect();
+                index.retire_files(&inputs);
+            }
             self.spawn_lookup_index_reconcile();
             outcome.disarm();
             self.retire_position_deletes(picked_names, None);
