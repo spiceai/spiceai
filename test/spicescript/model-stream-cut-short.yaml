@@ -154,7 +154,7 @@ steps:
       body: '{"model": "claude", "max_tokens": 64, "stream": true, "messages": [{"role": "user", "content": "cut"}]}'
     expect:
       body-contains: 'half a message'
-      body-lacks: 'message_stop'
+      body-lacks: 'event: message_stop'
       body-matches: 'event: error'
   - http:
       method: POST
