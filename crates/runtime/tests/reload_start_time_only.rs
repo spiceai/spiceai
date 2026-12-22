@@ -14,11 +14,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Most of `runtime.*` is consumed once at startup, so a spicepod reload that
-//! edits it leaves the process running the value it booted with. The reload
-//! reports each such section by name instead of diverging from the file in
-//! silence.
+//! Most of `runtime.*`, and the `secrets` stores, are consumed once at startup,
+//! so a spicepod reload that edits them leaves the process running what it
+//! booted with. The reload reports each such section by name instead of
+//! diverging from the file in silence.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 
@@ -26,6 +27,8 @@ use app::App;
 use parking_lot::Mutex;
 use runtime::Runtime;
 use spicepod::component::runtime::RuntimeReadyState;
+use spicepod::component::secret::Secret;
+use spicepod::param::Params;
 use tracing_subscriber::fmt::MakeWriter;
 
 #[tokio::test(flavor = "current_thread")]
@@ -61,6 +64,36 @@ async fn a_reload_reports_the_start_time_only_sections_it_changes() {
     assert!(
         !logs.contains("`runtime.tls`"),
         "an unedited section must not be reported: {logs}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_reload_that_reorders_the_secret_stores_reports_that_a_restart_applies_it() {
+    let env_store = |name: &str, file: &str| Secret {
+        from: "env".to_string(),
+        name: name.to_string(),
+        description: None,
+        params: Some(Params::from_string_map(HashMap::from([(
+            "file_path".to_string(),
+            file.to_string(),
+        )]))),
+    };
+    let rt = Arc::new(Runtime::builder().build().await);
+
+    let booted = App {
+        secrets: vec![env_store("dev", "dev.env"), env_store("prod", "prod.env")],
+        ..App::default()
+    };
+    Arc::clone(&rt).apply_app(Arc::new(booted.clone())).await;
+
+    let mut reloaded = booted;
+    reloaded.secrets.reverse();
+
+    let logs = capture(Arc::clone(&rt), reloaded).await;
+
+    assert!(
+        logs.contains("`secrets` changed") && logs.contains("Restart spiced to apply it."),
+        "expected the reload to say a restart applies the new secret stores, got: {logs}"
     );
 }
 

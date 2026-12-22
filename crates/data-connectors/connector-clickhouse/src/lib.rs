@@ -25,7 +25,9 @@ limitations under the License.
 
 mod block_to_arrow;
 mod conn;
+mod dialect;
 mod factory;
+mod federation;
 mod pool;
 
 use async_trait::async_trait;
@@ -43,7 +45,6 @@ use ns_lookup::verify_ns_lookup_and_tcp_connect;
 use pool::ClickhouseConnectionPool;
 use runtime_component::dataset::DatasetSpec;
 use runtime_parameters::{ParamLookup, ParameterSpec, Parameters};
-use runtime_udfs_api::deny_spice_specific_functions;
 use secrecy::ExposeSecret;
 use snafu::prelude::*;
 use std::any::Any;
@@ -188,11 +189,7 @@ impl DataConnectorFactory for ClickhouseFactory {
                         config.db,
                         config.compute_context,
                     );
-                    // Install the Spice function deny-list so Spice-only UDFs
-                    // (json_get_str, etc.) are evaluated locally instead of pushed
-                    // into ClickHouse SQL, which would reject them (#10703).
-                    let clickhouse_factory = ClickhouseTableFactory::new(Arc::new(pool))
-                        .with_function_support(deny_spice_specific_functions().as_ref().clone());
+                    let clickhouse_factory = ClickhouseTableFactory::new(Arc::new(pool));
                     Ok(Arc::new(Clickhouse { clickhouse_factory }) as Arc<dyn DataConnector>)
                 }
 
@@ -338,8 +335,7 @@ async fn get_config_from_params(params: Parameters) -> Result<ClickhouseConfig> 
                 .get("pass")
                 .expose()
                 .ok()
-                .map(ToString::to_string)
-                .unwrap_or_default();
+                .map_or_default(ToString::to_string);
             let host = params.get("host").expose().ok_or_else(|p| {
                 Error::MissingRequiredParameterForConnection {
                     parameter_name: p.0,
@@ -482,6 +478,77 @@ mod tests {
     fn test_get_database_from_url_with_invalid_path() {
         let result = get_database_from_url("tcp://user:pass@host:9000/db/invalid");
         assert!(result.is_none(), "Expected None for invalid path");
+    }
+
+    /// The longest server name, time zone or other protocol string `clickhouse-rs` accepts.
+    const PROTOCOL_STRING_LIMIT: u64 = 1 << 20;
+
+    fn uvarint(mut value: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        loop {
+            let low = u8::try_from(value & 0x7f).expect("seven bits fit in a byte");
+            value >>= 7;
+            if value == 0 {
+                bytes.push(low);
+                return bytes;
+            }
+            bytes.push(low | 0x80);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_name_longer_than_the_limit_fails_the_connection() {
+        use datafusion_table_providers::sql::db_connection_pool::DbConnectionPool;
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept the client");
+            drop(listener);
+            socket
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("set a read timeout");
+            let mut client_hello = [0_u8; 4096];
+            let read = socket
+                .read(&mut client_hello)
+                .expect("read the client hello");
+            assert!(read > 0, "the client sends its hello first");
+            // A server hello packet whose name is declared one byte over the limit.
+            let mut hello = uvarint(0);
+            hello.extend(uvarint(PROTOCOL_STRING_LIMIT + 1));
+            socket.write_all(&hello).expect("send the server hello");
+            let _ = socket.read_to_end(&mut Vec::new());
+        });
+
+        let options = Options::from_str(&format!("tcp://default@127.0.0.1:{port}/default"))
+            .expect("connection options")
+            .connection_timeout(Duration::from_secs(5));
+        let pool =
+            crate::pool::ClickhouseConnectionPool::new(options, "default".into(), String::new());
+        let Err(err) = pool.connect().await else {
+            panic!("the connection must fail");
+        };
+        let Some(crate::pool::Error::ConnectionFailed { source }) =
+            err.downcast_ref::<crate::pool::Error>()
+        else {
+            panic!("expected a connection failure, got: {err}");
+        };
+        // A protocol error found while reading a packet surfaces as an I/O error of kind `Other`;
+        // a short read would leave the client waiting until the connection timeout.
+        let clickhouse_rs::errors::Error::Io(io_error) = source else {
+            panic!("expected a protocol error, got: {source}");
+        };
+        assert_eq!(io_error.kind(), std::io::ErrorKind::Other, "{io_error}");
+        assert!(
+            io_error.to_string().contains(&format!(
+                "longer than the {PROTOCOL_STRING_LIMIT}-byte limit"
+            )),
+            "{io_error}"
+        );
+
+        drop(pool);
+        server.join().expect("the server thread finishes");
     }
 }
 

@@ -22,7 +22,7 @@ limitations under the License.
 //! [`ColumnarValue`] arguments are packed into a [`RecordBatch`] that
 //! matches that schema and the physical expression is evaluated.
 //!
-//! Parsing uses a fresh [`SessionContext`], which registers standard
+//! Parsing uses a [`SessionContext`] built from the session config the runtime passes in, which registers standard
 //! `DataFusion` scalar functions (math, string, datetime, etc.).
 //!
 //! The beta surface supports scalar and complex Arrow types, including lists,
@@ -46,6 +46,7 @@ use datafusion::common::TableReference;
 use datafusion::common::{Column, DFSchema, DataFusionError, Result as DataFusionResult, Spans};
 use datafusion::datasource::{MemTable, TableType};
 use datafusion::execution::SessionState;
+use datafusion::execution::config::SessionConfig;
 use datafusion::logical_expr::{
     ColumnarValue, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery,
     Volatility as DfVolatility,
@@ -69,7 +70,7 @@ use spicepod::component::function::{
 use util::session_state::builder_from_existing;
 
 use crate::user_functions::args_inliner::inline_args_into_plan;
-use crate::user_functions::search_query_rewrite::inline_search_query_args;
+use crate::user_functions::table_function_args_rewrite::inline_table_function_args;
 
 pub(crate) const SQL_TABLE_ARGS_TABLE_NAME: &str = "args";
 
@@ -172,9 +173,13 @@ pub type Result<T, E = SqlBuildError> = std::result::Result<T, E>;
 /// unsupported, `signature.returns` is missing, the body cannot be
 /// parsed or lowered to a physical expression, or the body's computed
 /// return type is not coercible to the declared return type.
-pub fn build_scalar_udf(decl: &Function, body: &str) -> Result<Arc<ScalarUDF>> {
+pub fn build_scalar_udf(
+    decl: &Function,
+    body: &str,
+    config: &SessionConfig,
+) -> Result<Arc<ScalarUDF>> {
     if !decl.signature.tables.is_empty() {
-        return build_scalar_table_arg_udf(decl, body);
+        return build_scalar_table_arg_udf(decl, body, config);
     }
 
     let arg_specs = decl
@@ -197,7 +202,7 @@ pub fn build_scalar_udf(decl: &Function, body: &str) -> Result<Arc<ScalarUDF>> {
     let arrow_schema = Arc::new(Schema::new(fields));
     let df_schema = DFSchema::try_from(arrow_schema.as_ref().clone()).context(BuildSchemaSnafu)?;
 
-    let ctx = util::session_state::session_context();
+    let ctx = SessionContext::new_with_config(config.clone());
 
     let logical_expr = ctx
         .parse_sql_expr(body, &df_schema)
@@ -239,7 +244,11 @@ pub fn build_scalar_udf(decl: &Function, body: &str) -> Result<Arc<ScalarUDF>> {
     Ok(Arc::new(ScalarUDF::from(udf_impl)))
 }
 
-fn build_scalar_table_arg_udf(decl: &Function, body: &str) -> Result<Arc<ScalarUDF>> {
+fn build_scalar_table_arg_udf(
+    decl: &Function,
+    body: &str,
+    config: &SessionConfig,
+) -> Result<Arc<ScalarUDF>> {
     validate_table_body_syntax(body)?;
     let arg_schema = function_arg_schema(&decl.signature.args)?;
     let table_args = table_arg_specs(&decl.signature.tables)?;
@@ -255,6 +264,7 @@ fn build_scalar_table_arg_udf(decl: &Function, body: &str) -> Result<Arc<ScalarU
         table_args,
         output_schema,
         body: body.to_string(),
+        config: Arc::new(config.clone()),
         table_type: super::table_type_for_volatility(decl.volatility),
     });
     let udf_impl = SqlScalarTableArgUdf {
@@ -381,7 +391,11 @@ impl ScalarUDFImpl for SqlScalarUdf {
             .iter()
             .map(|cv| cv.to_array(n))
             .collect::<Result<Vec<_>, _>>()?;
-        let batch = RecordBatch::try_new(Arc::clone(&self.arrow_schema), arrays)?;
+        let batch = RecordBatch::try_new_with_options(
+            Arc::clone(&self.arrow_schema),
+            arrays,
+            &RecordBatchOptions::new().with_row_count(Some(n)),
+        )?;
         self.physical_expr.evaluate(&batch)
     }
 }
@@ -396,15 +410,24 @@ impl ScalarUDFImpl for SqlScalarUdf {
 /// Returns [`SqlBuildError`] when the return schema is missing or invalid, any
 /// argument type is invalid, or the query cannot be planned against a typed
 /// `args` table.
-pub async fn build_table_udtf(decl: &Function, body: &str) -> Result<Arc<dyn TableFunctionImpl>> {
+pub async fn build_table_udtf(
+    decl: &Function,
+    body: &str,
+    config: &SessionConfig,
+) -> Result<Arc<dyn TableFunctionImpl>> {
     let arg_schema = function_arg_schema(&decl.signature.args)?;
     let table_args = table_arg_specs(&decl.signature.tables)?;
     let output_schema = table_return_schema(decl)?;
     validate_table_body_syntax(body)?;
 
     let validation_args = typed_null_args(arg_schema.as_ref()).context(BuildTableArgsSnafu)?;
-    let ctx = validation_context(Arc::clone(&arg_schema), &validation_args, &table_args)
-        .context(BuildTableArgsSnafu)?;
+    let ctx = validation_context(
+        config,
+        Arc::clone(&arg_schema),
+        &validation_args,
+        &table_args,
+    )
+    .context(BuildTableArgsSnafu)?;
     match ctx.sql(body).await {
         Ok(df) => {
             validate_output_schema(&decl.name, df.schema().as_arrow(), output_schema.as_ref())?;
@@ -420,6 +443,7 @@ pub async fn build_table_udtf(decl: &Function, body: &str) -> Result<Arc<dyn Tab
         table_args,
         output_schema,
         body: body.to_string(),
+        config: Arc::new(config.clone()),
         table_type: super::table_type_for_volatility(decl.volatility),
     }))
 }
@@ -450,6 +474,7 @@ struct SqlTableFunc {
     table_args: Vec<TableArgSpec>,
     output_schema: SchemaRef,
     body: String,
+    config: Arc<SessionConfig>,
     /// See [`super::table_type_for_volatility`].
     table_type: TableType,
 }
@@ -466,6 +491,23 @@ impl Debug for SqlTableFunc {
 }
 
 impl TableFunctionImpl for SqlTableFunc {
+    /// Runs the function once for each row of a `LATERAL` input whose arguments read its
+    /// columns. A NULL argument is passed as NULL, as in a call with a NULL literal.
+    fn bind_with_input(
+        &self,
+        args: datafusion::catalog::TableFunctionArgs,
+        input: &datafusion::common::DFSchema,
+    ) -> DataFusionResult<Option<datafusion::physical_plan::table_function::TableFunctionBinding>>
+    {
+        crate::lateral::bind_per_row(
+            &self.name,
+            Arc::new(self.clone()),
+            &args,
+            input,
+            crate::lateral::NullRows::Call,
+        )
+    }
+
     fn call(&self, exprs: &[Expr]) -> DataFusionResult<Arc<dyn TableProvider>> {
         let (table_args, scalar_exprs) = split_table_and_scalar_exprs(
             &self.name,
@@ -480,6 +522,7 @@ impl TableFunctionImpl for SqlTableFunc {
             table_args,
             schema: Arc::clone(&self.output_schema),
             body: self.body.clone(),
+            config: Arc::clone(&self.config),
             args,
             table_type: self.table_type,
         }))
@@ -493,6 +536,7 @@ struct SqlTableProvider {
     table_args: Vec<TableArgValue>,
     schema: SchemaRef,
     body: String,
+    config: Arc<SessionConfig>,
     args: Vec<ScalarValue>,
     table_type: TableType,
 }
@@ -516,6 +560,7 @@ impl TableProvider for SqlTableProvider {
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let ctx = context_with_args_and_tables(
             Some(state),
+            &self.config,
             Arc::clone(&self.arg_schema),
             &self.args,
             &self.table_args,
@@ -523,23 +568,30 @@ impl TableProvider for SqlTableProvider {
         )
         .await?;
 
-        // Search UDTFs require their query argument to be a literal while the
-        // SQL planner is constructing the logical plan. The regular args
-        // table cannot satisfy that requirement: its values are only made
-        // literal by `inline_args_into_plan`, after this planning step.
-        // Rewrite search-query argument positions before planning, preserving
-        // the args table for all other references in the body. Parse with
-        // the session's configured SQL dialect so this pre-parse agrees with
-        // the `ctx.sql` planning parse just below.
+        // Table functions in the body (`text_search`, `rrf`, `rerank`, ...)
+        // read their arguments while the SQL planner constructs the logical
+        // plan, and most accept only literals. The regular args table cannot
+        // satisfy that requirement: its values are only made literal by
+        // `inline_args_into_plan`, after this planning step. Rewrite table
+        // function arguments that name a function argument before planning,
+        // preserving the args table for all other references in the body.
+        // Parse with the session's configured SQL dialect so this pre-parse
+        // agrees with the `ctx.sql` planning parse just below.
         let body = {
             let dialect: Box<dyn Dialect> =
                 dialect_from_str(state.config_options().sql_parser.dialect.as_ref())
                     .unwrap_or_else(|| Box::new(GenericDialect {}));
-            inline_search_query_args(
+            let table_arg_names: Vec<&str> = self
+                .table_args
+                .iter()
+                .map(|table_arg| table_arg.name.as_str())
+                .collect();
+            inline_table_function_args(
                 &self.body,
                 dialect.as_ref(),
                 self.arg_schema.as_ref(),
                 &self.args,
+                &table_arg_names,
             )?
         };
         let (session_state, plan) = ctx.sql(&body).await?.into_parts();
@@ -833,6 +885,7 @@ fn cast_scalar_arg(value: &ScalarValue, data_type: &DataType) -> DataFusionResul
 
 fn context_with_args(
     state: Option<&dyn Session>,
+    config: &SessionConfig,
     schema: SchemaRef,
     values: &[ScalarValue],
 ) -> DataFusionResult<SessionContext> {
@@ -847,7 +900,7 @@ fn context_with_args(
             })?;
         SessionContext::new_with_state(builder_from_existing(state).build())
     } else {
-        util::session_state::session_context()
+        SessionContext::new_with_config(config.clone())
     };
     let batch = args_record_batch(Arc::clone(&schema), values)?;
     let table = MemTable::try_new(schema, vec![vec![batch]])?;
@@ -857,11 +910,12 @@ fn context_with_args(
 }
 
 fn validation_context(
+    config: &SessionConfig,
     arg_schema: SchemaRef,
     values: &[ScalarValue],
     table_args: &[TableArgSpec],
 ) -> DataFusionResult<SessionContext> {
-    let ctx = context_with_args(None, arg_schema, values)?;
+    let ctx = context_with_args(None, config, arg_schema, values)?;
     for table_arg in table_args {
         let table = MemTable::try_new(
             Arc::clone(&table_arg.schema),
@@ -875,12 +929,13 @@ fn validation_context(
 
 async fn context_with_args_and_tables(
     state: Option<&dyn Session>,
+    config: &SessionConfig,
     arg_schema: SchemaRef,
     values: &[ScalarValue],
     table_args: &[TableArgValue],
     function_name: &str,
 ) -> DataFusionResult<SessionContext> {
-    let ctx = context_with_args(state, arg_schema, values)?;
+    let ctx = context_with_args(state, config, arg_schema, values)?;
     for table_arg in table_args {
         let df = match &table_arg.source {
             DynamicTableSource::Table(table) => ctx.table(table.clone()).await?,
@@ -1059,6 +1114,15 @@ fn parse_arrow_type(s: &str) -> Result<DataType> {
     })
 }
 
+/// Mirrors the runtime's query config, which this crate cannot depend on.
+#[cfg(test)]
+pub(crate) fn test_session_config() -> SessionConfig {
+    let mut config = SessionConfig::new();
+    config.options_mut().sql_parser.enable_ident_normalization = false;
+    config.options_mut().sql_parser.dialect = datafusion::common::config::Dialect::PostgreSQL;
+    config
+}
+
 #[cfg(test)]
 mod tests {
     #![expect(deprecated)] // DF54: test-only TableFunctionImpl::call/create_table_provider; migration deferred (needs Session)
@@ -1099,6 +1163,7 @@ mod tests {
             depends_on: vec![],
             metrics: None,
             as_tool: true,
+            build: None,
         }
     }
 
@@ -1134,6 +1199,7 @@ mod tests {
             depends_on: vec![],
             metrics: None,
             as_tool: false,
+            build: None,
         }
     }
 
@@ -1186,6 +1252,7 @@ mod tests {
             depends_on: vec![],
             metrics: None,
             as_tool: false,
+            build: None,
         }
     }
 
@@ -1271,7 +1338,8 @@ mod tests {
     #[test]
     fn build_and_invoke_arithmetic_udf() {
         let d = decl("x + y", vec![("x", "int64"), ("y", "int64")], "int64");
-        let udf = build_scalar_udf(&d, d.body.as_deref().expect("test")).expect("builds");
+        let udf = build_scalar_udf(&d, d.body.as_deref().expect("test"), &test_session_config())
+            .expect("builds");
 
         // Evaluate via ScalarUDFImpl::invoke_with_args
         let x: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
@@ -1301,7 +1369,8 @@ mod tests {
     #[test]
     fn compatible_return_type_is_cast_to_declared_type() {
         let d = decl("x", vec![("x", "int32")], "int64");
-        let udf = build_scalar_udf(&d, d.body.as_deref().expect("test")).expect("builds");
+        let udf = build_scalar_udf(&d, d.body.as_deref().expect("test"), &test_session_config())
+            .expect("builds");
 
         let x: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
         let args = ScalarFunctionArgs {
@@ -1327,7 +1396,8 @@ mod tests {
     #[test]
     fn build_and_invoke_string_udf() {
         let d = decl("upper(s)", vec![("s", "utf8")], "utf8");
-        let udf = build_scalar_udf(&d, d.body.as_deref().expect("test")).expect("builds");
+        let udf = build_scalar_udf(&d, d.body.as_deref().expect("test"), &test_session_config())
+            .expect("builds");
 
         let s: ArrayRef = Arc::new(StringArray::from(vec!["hello", "world"]));
         let args = ScalarFunctionArgs {
@@ -1354,7 +1424,8 @@ mod tests {
     fn build_and_invoke_list_identity_udf() {
         let list_type = DataType::List(Arc::new(ArrowField::new_list_field(DataType::Int64, true)));
         let d = decl("x", vec![("x", "list<int64>")], "list<int64>");
-        let udf = build_scalar_udf(&d, d.body.as_deref().expect("test")).expect("builds");
+        let udf = build_scalar_udf(&d, d.body.as_deref().expect("test"), &test_session_config())
+            .expect("builds");
 
         let x: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
             Some(vec![Some(1), Some(2)]),
@@ -1392,7 +1463,8 @@ mod tests {
             vec![("lat1", "float64"), ("lat2", "float64")],
             "float64",
         );
-        let udf = build_scalar_udf(&d, d.body.as_deref().expect("test")).expect("builds");
+        let udf = build_scalar_udf(&d, d.body.as_deref().expect("test"), &test_session_config())
+            .expect("builds");
 
         // 0,0 to 0,0 → acos(1) = 0 → 0 km
         let lat1: ArrayRef = Arc::new(Float64Array::from(vec![0.0_f64]));
@@ -1424,21 +1496,24 @@ mod tests {
     fn missing_return_type_rejected() {
         let mut d = decl("x + 1", vec![("x", "int64")], "int64");
         d.signature.returns = None;
-        let err = build_scalar_udf(&d, d.body.as_deref().expect("test")).expect_err("no return");
+        let err = build_scalar_udf(&d, d.body.as_deref().expect("test"), &test_session_config())
+            .expect_err("no return");
         assert!(matches!(err, SqlBuildError::MissingReturnType));
     }
 
     #[test]
     fn unsupported_arg_type_rejected() {
         let d = decl("x", vec![("x", "not_a_type")], "int64");
-        let err = build_scalar_udf(&d, d.body.as_deref().expect("test")).expect_err("bad type");
+        let err = build_scalar_udf(&d, d.body.as_deref().expect("test"), &test_session_config())
+            .expect_err("bad type");
         assert!(matches!(err, SqlBuildError::UnsupportedArrowType { .. }));
     }
 
     #[test]
     fn invalid_body_surfaces_parser_error() {
         let d = decl("this is not sql 😵", vec![("x", "int64")], "int64");
-        let err = build_scalar_udf(&d, d.body.as_deref().expect("test")).expect_err("bad sql");
+        let err = build_scalar_udf(&d, d.body.as_deref().expect("test"), &test_session_config())
+            .expect_err("bad sql");
         assert!(matches!(err, SqlBuildError::ParseBody { .. }));
     }
 
@@ -1451,7 +1526,7 @@ mod tests {
              UNION ALL \
              SELECT x + 1 AS value, (x + 1) * 2 AS doubled FROM args",
         );
-        let udtf = build_table_udtf(&d, d.body.as_deref().expect("test"))
+        let udtf = build_table_udtf(&d, d.body.as_deref().expect("test"), &test_session_config())
             .await
             .expect("builds");
 
@@ -1487,9 +1562,13 @@ mod tests {
              UNION ALL \
              SELECT x + 1 AS value, (x + 1) * 2 AS doubled FROM args",
         );
-        let udtf = build_table_udtf(&decl, decl.body.as_deref().expect("test"))
-            .await
-            .expect("builds");
+        let udtf = build_table_udtf(
+            &decl,
+            decl.body.as_deref().expect("test"),
+            &test_session_config(),
+        )
+        .await
+        .expect("builds");
 
         let ctx = SessionContext::new();
         ctx.register_udtf(&decl.name, udtf);
@@ -1539,7 +1618,7 @@ mod tests {
              FROM numbers CROSS JOIN args",
         );
         d.name = "scale_values".into();
-        let udtf = build_table_udtf(&d, d.body.as_deref().expect("test"))
+        let udtf = build_table_udtf(&d, d.body.as_deref().expect("test"), &test_session_config())
             .await
             .expect("builds even when caller tables are resolved at execution");
 
@@ -1590,9 +1669,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sql_scalar_udf_without_arguments_returns_its_body() {
+        let d = decl("0.0825", vec![], "float64");
+        let udf = build_scalar_udf(&d, d.body.as_deref().expect("test"), &test_session_config())
+            .expect("builds");
+
+        let ctx = SessionContext::new();
+        ctx.register_udf(udf.as_ref().clone());
+        let results = ctx
+            .sql("SELECT f() AS rate")
+            .await
+            .expect("sql compiles")
+            .collect()
+            .await
+            .expect("query runs");
+        let values = results[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("float64 values");
+        assert_eq!(values.len(), 1);
+        assert!((values.value(0) - 0.0825).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test]
     async fn sql_scalar_udf_accepts_dynamic_table_arg_from_sql_subquery() {
         let decl = dynamic_scalar_table_decl();
-        let udf = build_scalar_udf(&decl, decl.body.as_deref().expect("test")).expect("builds");
+        let udf = build_scalar_udf(
+            &decl,
+            decl.body.as_deref().expect("test"),
+            &test_session_config(),
+        )
+        .expect("builds");
 
         let ctx = SessionContext::new();
         register_numbers(&ctx);
@@ -1619,7 +1727,12 @@ mod tests {
     #[tokio::test]
     async fn sql_scalar_udf_accepts_dynamic_table_arg_via_dataframe_api() {
         let decl = dynamic_scalar_table_decl();
-        let udf = build_scalar_udf(&decl, decl.body.as_deref().expect("test")).expect("builds");
+        let udf = build_scalar_udf(
+            &decl,
+            decl.body.as_deref().expect("test"),
+            &test_session_config(),
+        )
+        .expect("builds");
 
         let ctx = SessionContext::new();
         register_numbers(&ctx);
@@ -1650,9 +1763,13 @@ mod tests {
     #[tokio::test]
     async fn sql_table_udtf_accepts_dynamic_table_arg_from_sql_subquery() {
         let decl = dynamic_table_decl();
-        let udtf = build_table_udtf(&decl, decl.body.as_deref().expect("test"))
-            .await
-            .expect("builds");
+        let udtf = build_table_udtf(
+            &decl,
+            decl.body.as_deref().expect("test"),
+            &test_session_config(),
+        )
+        .await
+        .expect("builds");
 
         let ctx = SessionContext::new();
         register_numbers(&ctx);
@@ -1679,9 +1796,13 @@ mod tests {
     #[tokio::test]
     async fn sql_table_udtf_accepts_dynamic_table_arg_via_dataframe_api() {
         let decl = dynamic_table_decl();
-        let udtf = build_table_udtf(&decl, decl.body.as_deref().expect("test"))
-            .await
-            .expect("builds");
+        let udtf = build_table_udtf(
+            &decl,
+            decl.body.as_deref().expect("test"),
+            &test_session_config(),
+        )
+        .await
+        .expect("builds");
 
         let ctx = SessionContext::new();
         register_numbers(&ctx);
@@ -1717,7 +1838,7 @@ mod tests {
     #[tokio::test]
     async fn sql_table_udtf_rejects_body_schema_mismatch() {
         let d = table_decl("SELECT x AS not_value, x * 2 AS doubled FROM args");
-        let err = build_table_udtf(&d, d.body.as_deref().expect("test"))
+        let err = build_table_udtf(&d, d.body.as_deref().expect("test"), &test_session_config())
             .await
             .expect_err("schema mismatch should fail");
         assert!(matches!(err, SqlBuildError::ReturnSchemaMismatch { .. }));

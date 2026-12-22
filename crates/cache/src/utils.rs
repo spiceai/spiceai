@@ -24,7 +24,10 @@ use arrow_tools::metadata_keys::{
 use datafusion::{
     common::TableReference,
     common::tree_node::TreeNodeRecursion,
-    execution::SendableRecordBatchStream,
+    execution::{
+        SendableRecordBatchStream,
+        memory_pool::{MemoryConsumer, MemoryPool},
+    },
     logical_expr::LogicalPlan,
     physical_plan::{ExecutionPlan, stream::RecordBatchStreamAdapter},
 };
@@ -210,11 +213,7 @@ pub fn plan_saw_transient_http_failure(plan: &Arc<dyn ExecutionPlan>) -> bool {
 /// unrelated business logic.
 #[must_use]
 pub fn batches_cacheable(batches: &[RecordBatch]) -> bool {
-    if has_transient_http_error_responses(batches) {
-        return false;
-    }
-
-    true
+    !has_transient_http_error_responses(batches)
 }
 
 /// Whether an in-memory results-cache entry over `batches` can be bounded by
@@ -259,6 +258,9 @@ const MAX_ENCODING_COMPRESSION_RATIO: usize = 16;
 /// start of the read, not the moment the result is stored: a change landing in
 /// between has to disqualify the entry. The same instant anchors the entry's TTL
 /// and stale window.
+///
+/// The batches held for the cache are reserved in `memory_pool`; when the pool
+/// cannot grant a batch, the result is not cached and the stream continues.
 #[must_use]
 #[expect(clippy::implicit_hasher)]
 pub fn to_cached_record_batch_stream(
@@ -268,11 +270,20 @@ pub fn to_cached_record_batch_stream(
     input_tables: Arc<HashSet<TableReference>>,
     read_started_at: std::time::Instant,
     physical_plan: Option<Arc<dyn ExecutionPlan>>,
+    memory_pool: &Arc<dyn MemoryPool>,
 ) -> SendableRecordBatchStream {
     let schema = stream.schema();
+    let memory_pool = Arc::clone(memory_pool);
     let cache_schema = Arc::clone(&schema);
 
     let cached_result_stream = stream! {
+        // The copies held for the cache are charged to the query memory pool, so
+        // concurrent cacheable queries cannot hold more than the pool allows. A
+        // refused grow only abandons caching, so the consumer is spillable and
+        // leaves the pool's unspillable headroom to operators that cannot give up.
+        let reservation = MemoryConsumer::new("QueryResultsCache")
+            .with_can_spill(true)
+            .register(&memory_pool);
         let mut records: Vec<RecordBatch> = Vec::new();
         let mut records_size: usize = 0;
         // Set on any `Err` the stream yields, at any position. A prefix of
@@ -298,10 +309,17 @@ pub fn to_cached_record_batch_stream(
         };
 
         while let Some(batch_result) = stream.next().await {
-            if batch_result.is_err() {
+            if batch_result.is_err() && !stream_failed {
+                // The result will not be cached, so nothing more is held for it.
                 stream_failed = true;
+                records.clear();
+                records.shrink_to_fit();
+                reservation.free();
             }
-            if records_size < raw_size_limit && let Ok(batch) = &batch_result {
+            if !stream_failed
+                && records_size < raw_size_limit
+                && let Ok(batch) = &batch_result
+            {
                 // Accumulate compacted batches, not the batches as they arrive.
                 // A `LIMIT`/`OFFSET` plan yields zero-copy slices, so holding
                 // one keeps its whole scan batch alive until the stream drains
@@ -311,13 +329,26 @@ pub fn to_cached_record_batch_stream(
                 // Measure before copying, so the copy is only paid for a result
                 // that can still be cached: `compacted_memory_size` is what the
                 // batch will occupy, computed without allocating.
-                records_size = records_size
-                    .saturating_add(arrow_tools::record_batch::compacted_memory_size(batch));
-                if records_size < raw_size_limit {
+                let batch_size = arrow_tools::record_batch::compacted_memory_size(batch);
+                records_size = records_size.saturating_add(batch_size);
+                let fits = records_size < raw_size_limit
+                    && reservation
+                        .try_grow(batch_size)
+                        .inspect_err(|e| {
+                            tracing::debug!(
+                                "Not caching the query result: the query memory pool cannot hold it: {e}"
+                            );
+                        })
+                        .is_ok();
+                if fits {
                     records.push(arrow_tools::record_batch::compact_retained_buffers(batch));
                 } else {
+                    // Over the size limit, or the memory pool cannot hold the
+                    // copy: caching is abandoned for this result.
+                    records_size = usize::MAX;
                     records.clear();
                     records.shrink_to_fit();
+                    reservation.free();
                 }
             } else if !records.is_empty() && records_size >= raw_size_limit {
                 // The result can no longer fit in the cache: eagerly drop the
@@ -441,6 +472,80 @@ pub fn get_logical_plan_input_tables(plan: &LogicalPlan) -> HashSet<TableReferen
     });
 
     table_names
+}
+
+/// `input_tables` with each table `plan` reads through a search table function
+/// added, together with its [`crate::search_function_dependency`]: the table set a
+/// results-cache entry for `plan` records.
+///
+/// A `text_search(docs, 'fox')` or `vector_search(docs, 'fox')` call is planned as
+/// a scan of the function's provider named after the call, so
+/// [`get_logical_plan_input_tables`] does not name `docs`. `searched_table` returns
+/// the table a scanned provider searches, or `None` for any other provider: the
+/// search providers are defined in crates this one cannot depend on. Recording
+/// `docs` lets a write to it evict the entry as it evicts a scan of `docs`, and the
+/// dependency lets a refresh of it evict the entry as it evicts the search cache's
+/// results. Subqueries are walked as [`get_logical_plan_input_tables`] walks them.
+#[must_use]
+#[expect(clippy::implicit_hasher)]
+pub fn with_search_function_dependencies(
+    plan: &LogicalPlan,
+    input_tables: &Arc<HashSet<TableReference>>,
+    searched_table: impl Fn(&dyn datafusion::catalog::TableProvider) -> Option<TableReference>,
+) -> Arc<HashSet<TableReference>> {
+    let mut searched = Vec::new();
+    collect_searched_tables(plan, &searched_table, &mut searched);
+    if searched.is_empty() {
+        return Arc::clone(input_tables);
+    }
+    let mut tables = HashSet::clone(input_tables);
+    for table in searched {
+        tables.insert(crate::search_function_dependency(&table));
+        tables.insert(table);
+    }
+    Arc::new(tables)
+}
+
+/// Collects the tables `plan` reads through a search table function, including
+/// through the plan of a view it scans, which is not inlined until the plan is
+/// analyzed.
+fn collect_searched_tables(
+    plan: &LogicalPlan,
+    searched_table: &impl Fn(&dyn datafusion::catalog::TableProvider) -> Option<TableReference>,
+    searched: &mut Vec<TableReference>,
+) {
+    // The closure is infallible, so the returned Result cannot be an error.
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node
+            && let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source)
+        {
+            if let Some(table) = searched_table(provider.as_ref()) {
+                searched.push(table);
+            } else if let Some(view) = provider.get_logical_plan() {
+                collect_searched_tables(&view, searched_table, searched);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+}
+
+/// `tables` without the [`crate::search_function_dependency`] references, which
+/// name no table: the datasets a query reports.
+#[must_use]
+#[expect(clippy::implicit_hasher)]
+pub fn without_search_function_dependencies(
+    tables: Arc<HashSet<TableReference>>,
+) -> Arc<HashSet<TableReference>> {
+    if !tables.iter().any(crate::is_search_function_dependency) {
+        return tables;
+    }
+    Arc::new(
+        tables
+            .iter()
+            .filter(|table| !crate::is_search_function_dependency(table))
+            .cloned()
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -853,6 +958,124 @@ pub(crate) mod tests {
         );
     }
 
+    /// A stand-in for a search table function's provider: the rows of the table it
+    /// searches, and that table.
+    #[derive(Debug)]
+    struct SearchProvider {
+        table: TableReference,
+        rows: Arc<MemTable>,
+    }
+
+    #[async_trait::async_trait]
+    impl datafusion::catalog::TableProvider for SearchProvider {
+        fn schema(&self) -> arrow::datatypes::SchemaRef {
+            self.rows.schema()
+        }
+
+        fn table_type(&self) -> datafusion::datasource::TableType {
+            datafusion::datasource::TableType::Base
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn datafusion::catalog::Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[datafusion::prelude::Expr],
+            limit: Option<usize>,
+        ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+            self.rows.scan(state, projection, filters, limit).await
+        }
+    }
+
+    /// `text_search(tbl, query)`, planned as a scan of a [`SearchProvider`] for `tbl`.
+    #[derive(Debug)]
+    struct TextSearch;
+
+    impl datafusion::catalog::TableFunctionImpl for TextSearch {
+        fn call(
+            &self,
+            args: &[datafusion::prelude::Expr],
+        ) -> datafusion::error::Result<Arc<dyn datafusion::catalog::TableProvider>> {
+            let Some(datafusion::prelude::Expr::Column(column)) = args.first() else {
+                return datafusion::common::plan_err!("text_search takes a table");
+            };
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            Ok(Arc::new(SearchProvider {
+                table: TableReference::bare(column.name.as_str()),
+                rows: Arc::new(MemTable::try_new(schema, vec![vec![]])?),
+            }))
+        }
+    }
+
+    async fn plan_with_text_search(sql: &str) -> LogicalPlan {
+        let ctx = create_session_context();
+        ctx.register_udtf("text_search", Arc::new(TextSearch));
+        ctx.sql("CREATE VIEW zulu_docs AS SELECT id FROM text_search(docs, 'zulu')")
+            .await
+            .expect("Should create the view");
+        ctx.state()
+            .create_logical_plan(sql)
+            .await
+            .expect("Should parse SQL to logical plan")
+    }
+
+    fn search_provider_table(
+        provider: &dyn datafusion::catalog::TableProvider,
+    ) -> Option<TableReference> {
+        provider
+            .downcast_ref::<SearchProvider>()
+            .map(|provider| provider.table.clone())
+    }
+
+    /// A search table function's scan is named after the call, so the plan's input
+    /// tables miss the table it searches. The results cache records the table and
+    /// its search-function dependency, wherever the call is, so a write or a
+    /// refresh of the table evicts the result.
+    #[rstest::rstest]
+    #[case::from("SELECT id FROM text_search(docs, 'zulu')")]
+    #[case::join("SELECT s.id FROM text_search(docs, 'zulu') s JOIN customer c ON s.id = c.id")]
+    #[case::subquery_expression(
+        "SELECT * FROM customer WHERE id IN (SELECT id FROM text_search(docs, 'zulu'))"
+    )]
+    #[case::derived_table("SELECT count(*) FROM (SELECT id FROM text_search(docs, 'zulu')) t")]
+    #[case::view("SELECT id FROM zulu_docs")]
+    #[tokio::test]
+    async fn a_search_function_records_the_table_it_searches(#[case] sql: &str) {
+        let plan = plan_with_text_search(sql).await;
+        let input_tables = Arc::new(get_logical_plan_input_tables(&plan));
+        assert!(
+            !input_tables.contains(&TableReference::bare("docs")),
+            "the premise: the plan's input tables do not name the searched table; sql={sql}"
+        );
+
+        let tables = with_search_function_dependencies(&plan, &input_tables, search_provider_table);
+
+        let docs = TableReference::bare("docs");
+        assert!(tables.contains(&docs), "sql={sql}");
+        assert!(
+            tables.contains(&crate::search_function_dependency(&docs)),
+            "sql={sql}"
+        );
+        assert!(tables.is_superset(&input_tables), "sql={sql}");
+        let reported = without_search_function_dependencies(Arc::clone(&tables));
+        let mut expected: HashSet<TableReference> = HashSet::clone(&input_tables);
+        expected.insert(docs);
+        assert_eq!(*reported, expected, "sql={sql}");
+    }
+
+    /// A plan with no search table function keeps its table set, without a copy.
+    #[tokio::test]
+    async fn a_plan_without_a_search_function_keeps_its_tables() {
+        let plan = plan_with_text_search("SELECT * FROM customer").await;
+        let input_tables = Arc::new(get_logical_plan_input_tables(&plan));
+        let tables = with_search_function_dependencies(&plan, &input_tables, search_provider_table);
+        assert!(Arc::ptr_eq(&tables, &input_tables));
+        assert!(Arc::ptr_eq(
+            &without_search_function_dependencies(Arc::clone(&tables)),
+            &tables
+        ));
+    }
+
     /// Drains `sql`-less canned batches through the caching wrapper and reports
     /// whether the result was stored and is served fresh.
     async fn stored_after_drain(
@@ -890,6 +1113,7 @@ pub(crate) mod tests {
             Arc::new(input_tables),
             read_started_at,
             None,
+            &test_memory_pool(),
         );
         while wrapped.next().await.is_some() {}
 
@@ -906,6 +1130,78 @@ pub(crate) mod tests {
             )
             .expect("valid cache provider"),
         )
+    }
+
+    fn test_memory_pool() -> Arc<dyn MemoryPool> {
+        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+    }
+
+    /// Drains two 1000-row batches through the caching wrapper with a pool of
+    /// `pool_limit` bytes, and reports whether the result was stored, the rows
+    /// the stream yielded, and the bytes still reserved afterwards.
+    async fn drain_with_pool_limit(pool_limit: usize) -> (bool, usize, usize) {
+        use datafusion::error::DataFusionError;
+        use futures::TryStreamExt;
+
+        let provider = test_cache_provider();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batches: Vec<Result<RecordBatch, DataFusionError>> = (0..2)
+            .map(|i| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(arrow::array::Int64Array::from_iter_values(
+                        i * 1000..(i + 1) * 1000,
+                    ))],
+                )
+                .map_err(DataFusionError::from)
+            })
+            .collect();
+        let pool: Arc<dyn MemoryPool> = Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(pool_limit),
+        );
+        let key = RawCacheKey::new(46);
+        let rows: usize = to_cached_record_batch_stream(
+            Arc::clone(&provider),
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                futures::stream::iter(batches),
+            )),
+            key,
+            Arc::new(HashSet::from([TableReference::bare("t")])),
+            std::time::Instant::now(),
+            None,
+            &pool,
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("the stream yields no errors")
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+        let stored = provider
+            .get_raw_key(&key)
+            .await
+            .expect("cache access should succeed")
+            .is_some();
+        (stored, rows, pool.reserved())
+    }
+
+    /// The copies held for the cache are charged to the query memory pool. A
+    /// result the pool cannot hold is not cached, and the query still returns
+    /// every row.
+    #[tokio::test]
+    async fn a_result_the_memory_pool_cannot_hold_is_not_cached_and_still_streams() {
+        assert_eq!(
+            drain_with_pool_limit(1 << 20).await,
+            (true, 2000, 0),
+            "a pool with room caches the result"
+        );
+        // Room for the first 1000-row batch (8000 bytes) but not the second.
+        assert_eq!(
+            drain_with_pool_limit(12_000).await,
+            (false, 2000, 0),
+            "a pool without room for the whole result skips caching, streams every row and releases what it reserved"
+        );
     }
 
     fn test_cache_provider() -> Arc<QueryResultsCacheProvider> {
@@ -1212,6 +1508,7 @@ pub(crate) mod tests {
             Arc::new(HashSet::from(["local_table".into()])),
             std::time::Instant::now(),
             None,
+            &test_memory_pool(),
         );
 
         let output_batches = cached_stream
@@ -1287,6 +1584,7 @@ pub(crate) mod tests {
             Arc::new(HashSet::from(["http_table".into()])),
             std::time::Instant::now(),
             None,
+            &test_memory_pool(),
         );
 
         let output_batches = cached_stream
@@ -1362,6 +1660,7 @@ pub(crate) mod tests {
             Arc::new(HashSet::from(["http_table".into()])),
             std::time::Instant::now(),
             None,
+            &test_memory_pool(),
         );
 
         let output_batches = cached_stream
@@ -1384,7 +1683,7 @@ pub(crate) mod tests {
 
     /// Every real consumer of this stream (`QueryResult::collect_batches`'s
     /// `try_collect`, the HTTP JSON writer's `?`-propagating loop in
-    /// `json_array_body_from_batches`, and the Flight encoder's `return` on
+    /// `sql_body_from_batches`, and the Flight encoder's `return` on
     /// `Err` in `crates/runtime/src/flight/mod.rs`) stops polling on the
     /// first `Err` item. `stream!` compiles to a generator that only
     /// advances past a `yield` when polled again, so with every caller
@@ -1431,6 +1730,7 @@ pub(crate) mod tests {
             Arc::new(HashSet::from(["some_table".into()])),
             std::time::Instant::now(),
             None,
+            &test_memory_pool(),
         );
 
         let result = cached_stream.try_collect::<Vec<_>>().await;
@@ -1499,6 +1799,7 @@ pub(crate) mod tests {
             Arc::new(HashSet::from(["some_table".into()])),
             std::time::Instant::now(),
             None,
+            &test_memory_pool(),
         );
 
         // Poll to completion regardless of the `Err` in the middle — unlike
@@ -1981,6 +2282,7 @@ pub(crate) mod tests {
             Arc::new(HashSet::from(["test_table".into()])),
             std::time::Instant::now(),
             None,
+            &test_memory_pool(),
         );
 
         // Consume the stream to trigger caching.
@@ -2074,6 +2376,7 @@ pub(crate) mod tests {
             Arc::new(HashSet::from(["test_table".into()])),
             std::time::Instant::now(),
             None,
+            &test_memory_pool(),
         );
 
         let _output = cached_stream
@@ -2156,6 +2459,7 @@ pub(crate) mod tests {
             Arc::new(HashSet::from(["test_table".into()])),
             std::time::Instant::now(),
             None,
+            &test_memory_pool(),
         );
 
         let _output = cached_stream
@@ -2227,6 +2531,7 @@ pub(crate) mod tests {
             Arc::new(HashSet::from(["test_table".into()])),
             std::time::Instant::now(),
             None,
+            &test_memory_pool(),
         );
 
         let output = cached_stream
@@ -2284,13 +2589,14 @@ pub(crate) mod tests {
             Arc::new(HashSet::from(["local_table".into()])),
             std::time::Instant::now(),
             None,
+            &test_memory_pool(),
         );
 
         let output_batches = cached_stream
             .try_collect::<Vec<_>>()
             .await
             .expect("stream should be collected successfully");
-        assert!(output_batches.is_empty());
+        assert_eq!(output_batches, [] as [RecordBatch; 0]);
 
         let cached = cache_provider
             .get_raw_key(&raw_cache_key)
@@ -2349,6 +2655,7 @@ pub(crate) mod tests {
             Arc::new(HashSet::from(["local_table".into()])),
             std::time::Instant::now(),
             None,
+            &test_memory_pool(),
         );
 
         let _output = cached_stream
@@ -2412,6 +2719,7 @@ pub(crate) mod tests {
             Arc::new(HashSet::from(["test_table".into()])),
             std::time::Instant::now(),
             None,
+            &test_memory_pool(),
         );
 
         let _output = cached_stream
@@ -2490,6 +2798,7 @@ pub(crate) mod tests {
             Arc::new(HashSet::from(["docs".into()])),
             std::time::Instant::now(),
             None,
+            &test_memory_pool(),
         );
 
         let output = cached_stream

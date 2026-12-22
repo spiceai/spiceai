@@ -15,16 +15,21 @@ limitations under the License.
 */
 
 //! Bounded primary-key predicates and index deletion batches.
+//!
+//! Backends use these helpers to turn the primary keys of selected CDC delete
+//! rows into a `delete_from` filter, and into a key-only batch for
+//! `Index::delete_by_keys`.
 
 use arrow::array::RecordBatch;
 use data_components::cdc::ChangeBatch;
 use data_components::pk_filter_expr::{self, balanced_binary};
-use datafusion::common::{Column, ScalarValue};
+use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result};
-use datafusion::logical_expr::{Expr, col, lit};
+use datafusion::logical_expr::{Expr, ident, lit};
 
 use super::cdc::select_rows;
 
+/// The error for a CDC delete row that has no primary key to match on.
 #[must_use]
 pub fn missing_primary_keys(dataset_name: &str) -> DataFusionError {
     DataFusionError::Execution(format!(
@@ -89,7 +94,7 @@ pub fn build_primary_key_delete_expr(keys: &RecordBatch) -> Result<Option<Expr>>
     let schema = keys.schema();
     let value =
         |column: usize, row: usize| ScalarValue::try_from_array(keys.column(column), row).map(lit);
-    let key_column = |column: usize| col(Column::from_name(schema.field(column).name()));
+    let key_column = |column: usize| ident(schema.field(column).name());
     if keys.num_columns() == 1 {
         let values = (0..keys.num_rows())
             .map(|row| value(0, row))

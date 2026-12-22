@@ -301,7 +301,7 @@ mod tests {
     use super::*;
     use arrow_flight::sql::client::FlightSqlServiceClient;
     use datafusion::arrow::array::{
-        Decimal128Array, Float64Array, RecordBatch, StringViewArray, UInt64Array,
+        Array, ArrayRef, Decimal128Array, Float64Array, RecordBatch, StringViewArray, UInt64Array,
     };
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::common::TableReference;
@@ -1644,6 +1644,479 @@ mod tests {
             pretty_sorted(&result)
         );
 
+        Ok(())
+    }
+
+    /// `sum` whose partial state is `Decimal128(38, 0)` — the same shape as
+    /// Spice's checked integer `SUM`. Drives the `FlightSQL` pushdown path
+    /// without depending on `runtime-datafusion`.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct WidePartialInt64Sum {
+        signature: datafusion::logical_expr::Signature,
+    }
+
+    impl WidePartialInt64Sum {
+        fn new() -> Self {
+            Self {
+                signature: datafusion::logical_expr::Signature::uniform(
+                    1,
+                    vec![DataType::Int64],
+                    datafusion::logical_expr::Volatility::Immutable,
+                ),
+            }
+        }
+
+        fn udaf() -> Arc<datafusion::logical_expr::AggregateUDF> {
+            Arc::new(datafusion::logical_expr::AggregateUDF::from(Self::new()))
+        }
+    }
+
+    impl datafusion::logical_expr::AggregateUDFImpl for WidePartialInt64Sum {
+        fn name(&self) -> &'static str {
+            "sum"
+        }
+
+        fn signature(&self) -> &datafusion::logical_expr::Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Int64)
+        }
+
+        fn accumulator(
+            &self,
+            _acc_args: datafusion::logical_expr::function::AccumulatorArgs,
+        ) -> Result<Box<dyn datafusion::logical_expr::Accumulator>> {
+            Ok(Box::new(WidePartialInt64SumAcc::default()))
+        }
+
+        fn state_fields(
+            &self,
+            args: datafusion::logical_expr::function::StateFieldsArgs,
+        ) -> Result<Vec<datafusion::arrow::datatypes::FieldRef>> {
+            Ok(vec![
+                Field::new(
+                    datafusion::logical_expr::utils::format_state_name(args.name, "sum"),
+                    DataType::Decimal128(38, 0),
+                    true,
+                )
+                .into(),
+            ])
+        }
+
+        fn groups_accumulator_supported(
+            &self,
+            _args: datafusion::logical_expr::function::AccumulatorArgs,
+        ) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct WidePartialInt64SumAcc {
+        sum: i128,
+        nonempty: bool,
+    }
+
+    impl datafusion::logical_expr::Accumulator for WidePartialInt64SumAcc {
+        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+            use datafusion::arrow::array::AsArray;
+            let Some(values) = values.first() else {
+                return Ok(());
+            };
+            let array = values.as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+            for index in 0..array.len() {
+                if !array.is_valid(index) {
+                    continue;
+                }
+                self.sum = self
+                    .sum
+                    .checked_add(i128::from(array.value(index)))
+                    .ok_or_else(|| {
+                        datafusion::common::DataFusionError::Execution(
+                            "Overflow in SUM of BIGINT".to_string(),
+                        )
+                    })?;
+                self.nonempty = true;
+            }
+            Ok(())
+        }
+
+        fn evaluate(&mut self) -> Result<datafusion::scalar::ScalarValue> {
+            if !self.nonempty {
+                return Ok(datafusion::scalar::ScalarValue::Int64(None));
+            }
+            i64::try_from(self.sum).map_or_else(
+                |_| {
+                    Err(datafusion::common::DataFusionError::Execution(
+                        "Overflow in SUM of BIGINT".to_string(),
+                    ))
+                },
+                |value| Ok(datafusion::scalar::ScalarValue::Int64(Some(value))),
+            )
+        }
+
+        fn size(&self) -> usize {
+            std::mem::size_of_val(self)
+        }
+
+        fn state(&mut self) -> Result<Vec<datafusion::scalar::ScalarValue>> {
+            Ok(vec![datafusion::scalar::ScalarValue::Decimal128(
+                self.nonempty.then_some(self.sum),
+                38,
+                0,
+            )])
+        }
+
+        fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+            use datafusion::arrow::array::AsArray;
+            let Some(states) = states.first() else {
+                return Ok(());
+            };
+            let array = states.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>();
+            for index in 0..array.len() {
+                if !array.is_valid(index) {
+                    continue;
+                }
+                self.sum = self.sum.checked_add(array.value(index)).ok_or_else(|| {
+                    datafusion::common::DataFusionError::Execution(
+                        "Overflow in SUM of BIGINT".to_string(),
+                    )
+                })?;
+                self.nonempty = true;
+            }
+            Ok(())
+        }
+    }
+
+    fn int64_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]))
+    }
+
+    /// A scheduler-side `SUM` over two executors whose per-executor totals do
+    /// not fit in `Int64` must still return `MAX` when the true total does.
+    /// The pushed SQL has to compute a wide sum; a plain `SUM("v")` would
+    /// evaluate to `Int64` on the first executor (`MAX+MAX`) and error. A
+    /// true overflow (`MAX+MAX` on both sides) must still error.
+    #[tokio::test]
+    async fn test_wide_integer_sum_pushdown_cancels_across_executors_and_errors_when_true_total_overflows()
+    -> Result<()> {
+        let schema = int64_schema();
+        let union_input = make_union(vec![
+            make_flight_exec(&schema, "spice.public.t", &[]),
+            make_flight_exec(&schema, "spice.public.t", &[]),
+        ]);
+
+        let sum_expr = AggregateExprBuilder::new(
+            WidePartialInt64Sum::udaf(),
+            vec![Arc::new(Column::new("v", 0))],
+        )
+        .schema(Arc::clone(&schema))
+        .alias("sum(v)")
+        .build()?;
+
+        let plan = full_aggregate(union_input, &[], vec![Arc::new(sum_expr)])?;
+        let optimized = optimize(plan)?;
+        let displayed = plan_display(&optimized);
+        assert!(
+            displayed.contains(r#"SUM(CAST("v" AS DECIMAL(38,0)))"#),
+            "checked integer SUM must push a wide remote sum, got:\n{displayed}"
+        );
+        assert!(
+            !displayed.contains(r#"sql=SELECT SUM("v")"#),
+            "plain SUM(\"v\") would narrow on each executor, got:\n{displayed}"
+        );
+        assert!(
+            displayed.contains("PartialAggregationFlightSqlExec"),
+            "the two-executor plan must still push the aggregate, got:\n{displayed}"
+        );
+
+        let partial_schema = optimized.children()[0].children()[0].schema();
+        assert_eq!(
+            partial_schema.field(0).data_type(),
+            &DataType::Decimal128(38, 0),
+            "partial state must stay Decimal128(38, 0)"
+        );
+
+        let wide_partial = |value: i128| -> Result<RecordBatch> {
+            RecordBatch::try_new(
+                Arc::clone(&partial_schema),
+                vec![Arc::new(
+                    Decimal128Array::from(vec![value])
+                        .with_precision_and_scale(38, 0)
+                        .expect("decimal"),
+                )],
+            )
+            .map_err(|e| datafusion::common::DataFusionError::ArrowError(Box::new(e), None))
+        };
+
+        // Executor 1: MAX+MAX. Executor 2: -MAX. True total is MAX.
+        let mut cancel_data = vec![
+            vec![wide_partial(i128::from(i64::MAX).saturating_mul(2))?],
+            vec![wide_partial(i128::from(-i64::MAX))?],
+        ]
+        .into_iter();
+        let cancel_plan = replace_pushdown_with_memory(Arc::clone(&optimized), &mut cancel_data)?;
+        let cancel = execute_plan(cancel_plan).await?;
+        let cancel_col = cancel
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("final SUM is Int64");
+        assert_eq!(
+            cancel_col.value(0),
+            i64::MAX,
+            "MAX+MAX and -MAX across executors must cancel to MAX"
+        );
+
+        // Both executors return MAX+MAX. True total overflows.
+        let mut overflow_data = vec![
+            vec![wide_partial(i128::from(i64::MAX).saturating_mul(2))?],
+            vec![wide_partial(i128::from(i64::MAX).saturating_mul(2))?],
+        ]
+        .into_iter();
+        let overflow_plan =
+            replace_pushdown_with_memory(Arc::clone(&optimized), &mut overflow_data)?;
+        let overflow = execute_plan(overflow_plan).await;
+        let overflow_err = overflow.expect_err("true total MAX+MAX+MAX+MAX must overflow");
+        assert!(
+            overflow_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("overflow"),
+            "true overflow must error, got {overflow_err}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_vanilla_int64_sum_pushdown_keeps_plain_sql() -> Result<()> {
+        let schema = int64_schema();
+        let flight = make_flight_exec(&schema, "spice.public.t", &[]);
+        let sum_expr = AggregateExprBuilder::new(sum_udaf(), vec![Arc::new(Column::new("v", 0))])
+            .schema(Arc::clone(&schema))
+            .alias("sum(v)")
+            .build()?;
+        let optimized = optimize(partial_aggregate(flight, &[], vec![Arc::new(sum_expr)])?)?;
+        let displayed = plan_display(&optimized);
+        assert!(
+            displayed.contains(r#"SUM("v")"#),
+            "vanilla Int64 SUM state is Int64, so the remote SQL stays SUM(\"v\"), got:\n{displayed}"
+        );
+        assert!(
+            !displayed.contains("DECIMAL(38,0)"),
+            "vanilla Int64 SUM must not emit a wide cast, got:\n{displayed}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_avg_of_int64_pushdown_uses_wide_sum() -> Result<()> {
+        let schema = int64_schema();
+        let flight = make_flight_exec(&schema, "spice.public.t", &[]);
+        let avg_expr = AggregateExprBuilder::new(avg_udaf(), vec![Arc::new(Column::new("v", 0))])
+            .schema(Arc::clone(&schema))
+            .alias("avg(v)")
+            .build()?;
+        let optimized = optimize(partial_aggregate(flight, &[], vec![Arc::new(avg_expr)])?)?;
+        let displayed = plan_display(&optimized);
+        assert!(
+            displayed.contains(r#"SUM(CAST("v" AS DECIMAL(38,0)))"#),
+            "AVG(Int64) must not push a narrowing SUM(\"v\"), got:\n{displayed}"
+        );
+        Ok(())
+    }
+
+    // ─── Credentials of the source scan ──────────────────────────────
+
+    /// The bearer token [`BearerRecordingService`] issues from `Handshake`.
+    const PUSHDOWN_TOKEN: &str = "pushdown-token";
+
+    type BoxedStream<T> =
+        futures::stream::BoxStream<'static, std::result::Result<T, tonic::Status>>;
+
+    /// A Flight server that issues [`PUSHDOWN_TOKEN`] from `Handshake` and records the
+    /// `authorization` header of each `GetFlightInfo` call, which it answers with an error.
+    #[derive(Clone, Default)]
+    struct BearerRecordingService {
+        seen: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    #[tonic::async_trait]
+    impl arrow_flight::flight_service_server::FlightService for BearerRecordingService {
+        type HandshakeStream = BoxedStream<arrow_flight::HandshakeResponse>;
+        type ListFlightsStream = BoxedStream<arrow_flight::FlightInfo>;
+        type DoGetStream = BoxedStream<arrow_flight::FlightData>;
+        type DoPutStream = BoxedStream<arrow_flight::PutResult>;
+        type DoExchangeStream = BoxedStream<arrow_flight::FlightData>;
+        type DoActionStream = BoxedStream<arrow_flight::Result>;
+        type ListActionsStream = BoxedStream<arrow_flight::ActionType>;
+
+        async fn handshake(
+            &self,
+            _request: tonic::Request<tonic::Streaming<arrow_flight::HandshakeRequest>>,
+        ) -> std::result::Result<tonic::Response<Self::HandshakeStream>, tonic::Status> {
+            let stream: Self::HandshakeStream = Box::pin(futures::stream::empty());
+            let mut response = tonic::Response::new(stream);
+            response.metadata_mut().insert(
+                "authorization",
+                format!("Bearer {PUSHDOWN_TOKEN}")
+                    .parse()
+                    .expect("header should parse"),
+            );
+            Ok(response)
+        }
+
+        async fn list_flights(
+            &self,
+            _request: tonic::Request<arrow_flight::Criteria>,
+        ) -> std::result::Result<tonic::Response<Self::ListFlightsStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("list_flights"))
+        }
+
+        async fn get_flight_info(
+            &self,
+            request: tonic::Request<arrow_flight::FlightDescriptor>,
+        ) -> std::result::Result<tonic::Response<arrow_flight::FlightInfo>, tonic::Status> {
+            let bearer = request
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            self.seen
+                .lock()
+                .expect("lock should not be poisoned")
+                .push(bearer);
+            Err(tonic::Status::unimplemented("get_flight_info"))
+        }
+
+        async fn poll_flight_info(
+            &self,
+            _request: tonic::Request<arrow_flight::FlightDescriptor>,
+        ) -> std::result::Result<tonic::Response<arrow_flight::PollInfo>, tonic::Status> {
+            Err(tonic::Status::unimplemented("poll_flight_info"))
+        }
+
+        async fn get_schema(
+            &self,
+            _request: tonic::Request<arrow_flight::FlightDescriptor>,
+        ) -> std::result::Result<tonic::Response<arrow_flight::SchemaResult>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("get_schema"))
+        }
+
+        async fn do_get(
+            &self,
+            _request: tonic::Request<arrow_flight::Ticket>,
+        ) -> std::result::Result<tonic::Response<Self::DoGetStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("do_get"))
+        }
+
+        async fn do_put(
+            &self,
+            _request: tonic::Request<tonic::Streaming<arrow_flight::FlightData>>,
+        ) -> std::result::Result<tonic::Response<Self::DoPutStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("do_put"))
+        }
+
+        async fn do_exchange(
+            &self,
+            _request: tonic::Request<tonic::Streaming<arrow_flight::FlightData>>,
+        ) -> std::result::Result<tonic::Response<Self::DoExchangeStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("do_exchange"))
+        }
+
+        async fn do_action(
+            &self,
+            _request: tonic::Request<arrow_flight::Action>,
+        ) -> std::result::Result<tonic::Response<Self::DoActionStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("do_action"))
+        }
+
+        async fn list_actions(
+            &self,
+            _request: tonic::Request<arrow_flight::Empty>,
+        ) -> std::result::Result<tonic::Response<Self::ListActionsStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("list_actions"))
+        }
+    }
+
+    fn find_pushdown(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+        if plan.is::<PartialAggregationFlightSqlExec>() {
+            return Some(Arc::clone(plan));
+        }
+        plan.children().into_iter().find_map(find_pushdown)
+    }
+
+    /// The partial aggregate pushed into a scan of a Flight SQL server that requires a login
+    /// sends the scan's bearer token, as the scan itself would.
+    #[tokio::test]
+    async fn pushed_down_partial_aggregate_sends_the_scans_bearer_token() -> Result<()> {
+        let service = BearerRecordingService::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener should bind");
+        let addr = listener.local_addr().expect("listener should have addr");
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(
+                    arrow_flight::flight_service_server::FlightServiceServer::new(service.clone()),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .expect("channel should parse")
+            .connect()
+            .await
+            .expect("channel should connect");
+        let client = FlightSqlServiceClient::new(flight_client::cookie::CookieService::new(
+            channel,
+            Arc::new(CookieStore::new()),
+        ));
+        let auth = Arc::new(
+            data_components::flightsql::auth::FlightSqlAuth::login(
+                &client,
+                "user",
+                secrecy::SecretString::from("password"),
+            )
+            .await
+            .expect("login should succeed"),
+        );
+
+        let schema = lineitem_schema();
+        let scan: Arc<dyn ExecutionPlan> = Arc::new(
+            FlightSqlExec::new(
+                None,
+                &schema,
+                &TableReference::parse_str("lineitem"),
+                client,
+                &[],
+                None,
+                Arc::new(CookieStore::new()),
+            )?
+            .with_auth(auth),
+        );
+        let count_expr = AggregateExprBuilder::new(
+            count_udaf(),
+            vec![Arc::new(Literal::new(ScalarValue::Int64(Some(1))))],
+        )
+        .schema(Arc::clone(&schema))
+        .alias("count(*)")
+        .build()?;
+        let plan = partial_aggregate(scan, &[(3, "l_returnflag")], vec![Arc::new(count_expr)])?;
+        let pushdown = find_pushdown(&optimize(plan)?)
+            .expect("the partial aggregate should be pushed into the scan");
+
+        // The server answers no query; only the header it was sent matters here.
+        let _ = collect(pushdown, Arc::new(TaskContext::default())).await;
+        assert_eq!(
+            *service.seen.lock().expect("lock should not be poisoned"),
+            vec![Some(format!("Bearer {PUSHDOWN_TOKEN}"))]
+        );
+
+        server.abort();
         Ok(())
     }
 }

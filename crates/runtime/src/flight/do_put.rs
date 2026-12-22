@@ -24,7 +24,9 @@ use arrow_flight::{
 };
 use arrow_ipc::convert::try_schema_from_flatbuffer_bytes;
 use arrow_schema::SchemaRef;
-use arrow_tools::ipc::{declares_ipc_data, declares_record_batch};
+use arrow_tools::ipc::{
+    check_declared_decompressed_size, declares_ipc_data, declares_record_batch,
+};
 use arrow_tools::map_entries::{self, MapEntriesNormalizer};
 use arrow_tools::schema::verify_schema;
 use datafusion::{
@@ -172,15 +174,11 @@ pub(crate) async fn handle(
             }
         }
         None => {
-            if allow_scheduler_trusted_executor_write(&datafusion) {
-                tracing::debug!(
-                    "Allowing unauthenticated DoPut on executor in mTLS scheduler-trusted mode"
-                );
+            if crate::cluster::peer::is_from_scheduler(&context) {
+                tracing::debug!("Accepting a DoPut the scheduler forwarded to this executor");
             } else {
                 let _start = metrics::track_flight_request("do_put", None).await;
-                return Err(Status::unauthenticated(
-                    "Flight DoPut requires authentication.\nFor auth details, visit https://spiceai.org/docs/api/auth",
-                ));
+                return Err(crate::flight::write_without_credentials_refusal(&context));
             }
         }
     }
@@ -220,6 +218,9 @@ pub(crate) async fn handle(
         metrics::track_flight_request_value("do_put", Some(Value::from(Arc::clone(&path_label))))
             .await;
 
+    datafusion
+        .refuse_read_replica_write(&path)
+        .map_err(|error| Status::failed_precondition(error.to_string()))?;
     if !datafusion.is_writable(&path) && !datafusion.is_path_catalog_writable(&path) {
         return Err(Status::invalid_argument(format!(
             "Path doesn't exist or is not writable: {path}",
@@ -302,6 +303,14 @@ pub(crate) async fn handle(
     // checked against the shape that will actually be written. See [`MapEntriesGuard`].
     let guard = MapEntriesGuard::for_declared(&schema);
 
+    // A `sink` dataset has no table until its first write registers one with that write's
+    // schema. Register it before the lookup below, and after the refusals above, so a node
+    // that refuses the write (such as a scheduler) registers nothing.
+    datafusion
+        .ensure_sink_dataset(path.clone(), Arc::clone(guard.write_schema()))
+        .await
+        .map_err(|e| Status::internal(format!("Failed to register sink dataset `{path}`: {e}")))?;
+
     let target_schema = datafusion
         .get_arrow_schema(path.clone())
         .await
@@ -327,11 +336,6 @@ pub(crate) async fn handle(
     let timed_stream = TimedStream::new(response_stream, move || start);
 
     Ok(Response::new(Box::pin(timed_stream)))
-}
-
-fn allow_scheduler_trusted_executor_write(datafusion: &DataFusion) -> bool {
-    datafusion.cluster_config.effective_role() == Some(ClusterRole::Executor)
-        && datafusion.cluster_config.tls_config().is_some()
 }
 
 /// What draining the inbound stream after an early write completion found.
@@ -456,6 +460,14 @@ impl MapEntriesGuard {
         if !declares_batch {
             return Ok(None);
         }
+
+        check_declared_decompressed_size(&message.data_header, &message.data_body).map_err(
+            |e| {
+                let message = decode_failure_message(path, &e);
+                tracing::error!(dataset = %path, "{message}");
+                Status::invalid_argument(message)
+            },
+        )?;
 
         let batch = arrow_flight::utils::flight_data_to_arrow_batch(
             message,

@@ -16,6 +16,9 @@ limitations under the License.
 pub mod duplicate_plan_node;
 pub use duplicate_plan_node::*;
 
+pub mod decimal_comparison_float_constant;
+pub use decimal_comparison_float_constant::DecimalComparisonFloatConstant;
+
 pub mod exact_float_decimal_cast;
 pub use exact_float_decimal_cast::ExactFloatLiteralDecimalCast;
 
@@ -27,6 +30,7 @@ pub use correlated_filter_push_down::{CorrelatedFilterPushDown, federation_analy
 
 use std::sync::Arc;
 
+use crate::checked_arithmetic::CheckedIntegerOverflow;
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::optimizer::analyzer::{
     resolve_grouping_function::ResolveGroupingFunction, type_coercion::TypeCoercion,
@@ -67,18 +71,36 @@ impl AnalyzerRulesBuilder {
     pub fn build(self) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
         let mut rules: Vec<Arc<dyn AnalyzerRule + Send + Sync>> = vec![];
         if self.include_federation {
+            // Before federation, which hands sources uncoerced comparisons: a
+            // constant float compared with a decimal is sent as the decimal
+            // `DataFusion` compares it as.
+            rules.push(Arc::new(DecimalComparisonFloatConstant::new()));
             rules.push(Arc::new(federation_analyzer_rule()));
         }
         // The rest of these rules are run after the federation analyzer since they only affect internal DataFusion execution.
+        rules.push(Arc::new(ResolveGroupingFunction::new()));
+        rules.extend(coercion_rules());
         rules.extend([
-            Arc::new(ResolveGroupingFunction::new()) as Arc<dyn AnalyzerRule + Send + Sync>,
-            Arc::new(TypeCoercion::new()) as Arc<dyn AnalyzerRule + Send + Sync>,
             // After coercion has placed the float-literal-to-decimal casts, and
             // before the optimizer folds them inexactly (#14970).
             Arc::new(ExactFloatLiteralDecimalCast::new()) as Arc<dyn AnalyzerRule + Send + Sync>,
+            // After coercion, before SimplifyExpressions can fold integer
+            // literals with wrapping kernels.
+            Arc::new(CheckedIntegerOverflow::new()) as Arc<dyn AnalyzerRule + Send + Sync>,
         ]);
         rules.into_iter().chain(self.extra_rules).collect()
     }
+}
+
+/// The analyzer rules that settle a plan's types, in the order Spice runs them.
+///
+/// A plan federated to another Spice runtime as Substrait is cut out before
+/// these run (see [`AnalyzerRulesBuilder::build`]), so the sidecar runs them on
+/// it before encoding: the types it then expects back, and the plan it sends,
+/// are the ones the upstream would derive from the same query.
+#[must_use]
+pub fn coercion_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
+    vec![Arc::new(TypeCoercion::new())]
 }
 
 impl Default for AnalyzerRulesBuilder {

@@ -1,0 +1,18 @@
+# Can the suite see one extra refetch per 1,000 lookups? Counters, not
+# latency, carry this one: refetched MiB and store GETs per phase.
+name = "canary-refetch"
+repetitions = 5
+aa = "base"
+reference = "base"
+
+[[arm]]
+name = "base"
+
+[[arm]]
+name = "canary"
+args = ["--canary", "refetch"]
+
+[[step]]
+kind = "lookup"
+args = ["--files", "8", "--file-mib", "32", "--keys", "4096", "--rate", "2000", "--secs", "10", "--restart", "off"]
+seed = 100

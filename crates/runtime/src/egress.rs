@@ -23,9 +23,12 @@ limitations under the License.
 //! [`MemoryPool`] the query executed under and applies light back-pressure when
 //! the pool is under real pressure.
 
-use std::sync::Arc;
+use std::{borrow::Borrow, sync::Arc};
 
+use arrow::array::RecordBatch;
+use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use futures::{Stream, StreamExt};
 
 /// Cooperative yields [`EgressAccount::reserve`] makes while the pool is full
 /// before it over-commits, so it never blocks egress waiting for pool space.
@@ -40,7 +43,7 @@ const MAX_RESERVE_YIELDS: usize = 8;
 /// `runtime.query.memory_limit`. Dropping the account frees any still-held bytes
 /// (RAII via [`MemoryReservation`]'s `Drop`), so a client disconnect can't leak a
 /// reservation.
-pub(crate) struct EgressAccount {
+pub struct EgressAccount {
     // `MemoryReservation` is `Send + Sync` and interior-mutable (its size is an
     // atomic; grow/shrink take `&self`), so it needs no lock — reserve (producer)
     // and release (consumer) can hit it from different threads on the Flight
@@ -50,7 +53,7 @@ pub(crate) struct EgressAccount {
 
 impl EgressAccount {
     /// Register a new egress consumer against `pool`.
-    pub(crate) fn register(pool: &Arc<dyn MemoryPool>, name: impl Into<String>) -> Arc<Self> {
+    pub fn register(pool: &Arc<dyn MemoryPool>, name: impl Into<String>) -> Arc<Self> {
         Arc::new(Self {
             reservation: MemoryConsumer::new(name).register(pool),
         })
@@ -64,7 +67,7 @@ impl EgressAccount {
     /// with the infallible `grow` rather than fail the query or block forever — a
     /// single oversized result or a stalled client must never deadlock egress,
     /// and the per-stream bounded channel still caps buffering.
-    pub(crate) async fn reserve(&self, bytes: usize) {
+    pub async fn reserve(&self, bytes: usize) {
         if bytes == 0 {
             return;
         }
@@ -83,7 +86,7 @@ impl EgressAccount {
     /// resort [`Self::reserve`] uses after its yield loop. Used by the inline
     /// Flight encoder, which queues schema and batch messages on the request
     /// task as the client polls.
-    pub(crate) fn reserve_now(&self, bytes: usize) {
+    pub fn reserve_now(&self, bytes: usize) {
         if bytes == 0 {
             return;
         }
@@ -95,11 +98,44 @@ impl EgressAccount {
 
     /// Release `bytes` once the chunk has been handed downstream. Never shrinks
     /// past the current reservation size (which would panic).
-    pub(crate) fn release(&self, bytes: usize) {
+    pub fn release(&self, bytes: usize) {
         if bytes == 0 {
             return;
         }
         let to_free = bytes.min(self.reservation.size());
         self.reservation.shrink(to_free);
     }
+}
+
+/// Why [`collect_reserved`] stopped before the end of its stream.
+#[derive(Debug)]
+pub enum CollectError {
+    /// The stream failed: the query itself, which can also run out of memory.
+    Stream(DataFusionError),
+    /// The reservation refused a batch: the complete result does not fit in the
+    /// pool.
+    Refused(DataFusionError),
+}
+
+/// Collects a result that is sent only once complete, growing `reservation` by
+/// each batch's size. Hold `reservation` for as long as the batches live.
+pub async fn collect_reserved<S, B>(
+    batches: S,
+    reservation: &MemoryReservation,
+) -> Result<Vec<RecordBatch>, CollectError>
+where
+    S: Stream<Item = Result<B, DataFusionError>>,
+    B: Borrow<RecordBatch>,
+{
+    let mut batches = std::pin::pin!(batches);
+    let mut data = Vec::new();
+    while let Some(batch) = batches.next().await {
+        let batch = batch.map_err(CollectError::Stream)?;
+        let batch: &RecordBatch = batch.borrow();
+        reservation
+            .try_grow(batch.get_array_memory_size())
+            .map_err(CollectError::Refused)?;
+        data.push(batch.clone());
+    }
+    Ok(data)
 }

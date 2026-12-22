@@ -1,0 +1,45 @@
+version: v1
+kind: Spicepod
+name: hippodrome-otel_logs_1b-cayenne[file]-no_fts
+
+# Log search latency benchmark, with the 57 Hippodrome queries of searchbench
+# (https://github.com/quickwit-oss/searchbench, run set `runs/hippo-20261105`), for
+# `testoperator run bench` with the scenario query file `test/scenario/search/hippodrome.yaml`:
+#   testoperator run bench -p <this file> --query-set scenario \
+#     --scenario-query-file test/scenario/search/hippodrome.yaml --disable-caching
+#
+# Baseline arm: Cayenne with no full-text index. It loads through the same `_id` view as the
+# full-text arm, so the two arms differ only in the index. Each `text_match` evaluates row by
+# row, through a temporary in-memory index for each batch. Compare with
+# `otel_logs_1b-full_text_search-cayenne[file].yaml`, which answers `text_match` from the index.
+#
+# Data: the first 997,785,600 rows of searchbench's `otel_logs` corpus, at
+# `s3://benchmarks/searchbench/otel_logs_1b/part_000.parquet` in the store that the
+# `S3_*` secrets name (locally, `testoperator object-store`).
+# It is all of `s3://public-pme/text_bench/part_000.parquet` (about 41 GB).
+runtime:
+  caching:
+    sql_results:
+      enabled: false
+
+datasets:
+  - from: s3://benchmarks/searchbench/otel_logs_1b/part_000.parquet
+    name: otel_logs_raw
+    params:
+      file_format: parquet
+      allow_http: true
+      s3_auth: key
+      s3_endpoint: ${secrets:S3_ENDPOINT}
+      s3_key: ${secrets:S3_KEY}
+      s3_secret: ${secrets:S3_SECRET}
+      s3_session_token: ${secrets:S3_SESSION_TOKEN}
+
+views:
+  # Same view as the full-text arm (which needs `_id` as its row id), without the index.
+  - name: otel_logs
+    sql: |
+      SELECT CAST(row_number() OVER () AS BIGINT) AS _id, * FROM otel_logs_raw
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file

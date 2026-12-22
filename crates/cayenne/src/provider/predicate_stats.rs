@@ -249,13 +249,12 @@ fn pins_of(expr: &Expr) -> HashMap<String, Pin> {
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
             Operator::And => and_pins(pins_of(left), pins_of(right)),
             Operator::Or => or_pins(pins_of(left), pins_of(right)),
-            Operator::Eq => column_and_literal(left, right)
-                .map(|(column, value)| HashMap::from([(column, Pin::Values(vec![value]))]))
-                .unwrap_or_default(),
+            Operator::Eq => column_and_literal(left, right).map_or_default(|(column, value)| {
+                HashMap::from([(column, Pin::Values(vec![value]))])
+            }),
             Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => {
                 column_and_literal(left, right)
-                    .map(|(column, _)| HashMap::from([(column, Pin::Range)]))
-                    .unwrap_or_default()
+                    .map_or_default(|(column, _)| HashMap::from([(column, Pin::Range)]))
             }
             _ => HashMap::new(),
         },
@@ -278,8 +277,7 @@ fn pins_of(expr: &Expr) -> HashMap<String, Pin> {
                 && literal(&between.high).is_some() =>
         {
             column_name(&between.expr)
-                .map(|column| HashMap::from([(column, Pin::Range)]))
-                .unwrap_or_default()
+                .map_or_default(|column| HashMap::from([(column, Pin::Range)]))
         }
         _ => HashMap::new(),
     }
@@ -525,7 +523,7 @@ mod tests {
     fn top_columns_empty_without_observations() {
         let observations = FilterColumnObservations::new();
         let schema = test_schema();
-        assert!(observations.top_columns(2, &schema).is_empty());
+        assert_eq!(observations.top_columns(2, &schema), [] as [String; 0]);
     }
 
     #[test]

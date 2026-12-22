@@ -1,0 +1,116 @@
+name: rerank-routing
+duration: 1s
+description: >
+  rerank() reaches a model with a native decisions API (gpt-6-luna) through
+  that API, and a listwise rerank asks one choice question over all the
+  documents in one request, whose probabilities are the scores. `via => 'chat'`
+  uses only the chat prompt. A prompt template on the decisions path, or on a
+  model with no chat, is refused before any request. One document scores 1
+  with no request, and more than 255 documents are refused with the limit. A
+  mock server stands in for the models.
+
+sources:
+  api: { kind: mock-http }
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: rerank-routing
+  models:
+    # A model with a native decisions API, which also has chat.
+    - from: openai:gpt-6-luna
+      name: luna
+      params:
+        endpoint: ${sources.api.url}/luna/v1
+        openai_api_key: test
+    # A decision model with no chat.
+    - from: typesafe:jev
+      name: jev
+      params:
+        typesafe_endpoint: ${sources.api.url}/ts
+        typesafe_api_key: test
+  datasets:
+    - from: 'file://${sources.lake.path}/docs/'
+      name: docs
+      params: { file_format: parquet }
+    - from: 'file://${sources.lake.path}/one/'
+      name: one
+      params: { file_format: parquet }
+    - from: 'file://${sources.lake.path}/many/'
+      name: many
+      params: { file_format: parquet }
+
+steps:
+  - source-exec:
+      api:
+        # The listwise answer: one distribution over the 5 documents, by
+        # position ("0" is the first document).
+        - |
+          path: /luna/v1/decisions
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"model":"gpt-6-luna","answers":[{"type":"choice","name":"best","choice":"2","probabilities":[{"value":"0","probability":0.05},{"value":"1","probability":0.15},{"value":"2","probability":0.4},{"value":"3","probability":0.3},{"value":"4","probability":0.1}],"confidence":0.5}]}'
+        # The chat judge's answer, by 1-based id; also the health check's.
+        - |
+          path: /luna/v1/chat/completions
+          method: POST
+          headers: { content-type: application/json }
+          body: '{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-6-luna","choices":[{"index":0,"message":{"role":"assistant","content":"[{\"id\": 1, \"score\": 0.9}, {\"id\": 2, \"score\": 0.7}, {\"id\": 3, \"score\": 0.5}, {\"id\": 4, \"score\": 0.3}, {\"id\": 5, \"score\": 0.1}]"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}'
+        - |
+          path: /ts/v1/models
+          method: GET
+          headers: { content-type: application/json }
+          body: '{"data":[{"id":"jev-1.13.0","alias":["jev","jev-latest"]}]}'
+  - generate:
+      lake: { table: docs, rows: 5, seed: 31, format: parquet, columns: [{ name: id, sequence: 1 }, { name: doc, text: [10, 20] }] }
+  - generate:
+      lake: { table: one, rows: 1, seed: 32, format: parquet, columns: [{ name: id, sequence: 1 }, { name: doc, text: [10, 20] }] }
+  - generate:
+      lake: { table: many, rows: 256, seed: 33, format: parquet, columns: [{ name: id, sequence: 1 }, { name: doc, text: [10, 20] }] }
+  - start: {}
+  - source-query: { api: count /luna/v1/decisions }
+    expect: { rows: [['0']] }
+  # The model's health check at start asks for one chat completion.
+  - source-query: { api: count /luna/v1/chat/completions }
+    expect: { rows: [['1']] }
+
+  # Listwise through the decisions API: one request with one choice question,
+  # whose options are the documents; a document's score is its probability.
+  - query: >-
+      SELECT id, rerank_score FROM rerank(docs, model => 'luna', query => 'which', document => 'doc', strategy => 'listwise')
+      ORDER BY rerank_score DESC
+    expect: { rows: [['3', '0.4'], ['4', '0.3'], ['2', '0.15'], ['5', '0.1'], ['1', '0.05']] }
+  - source-query: { api: count /luna/v1/decisions }
+    expect: { rows: [['1']] }
+  - source-query: { api: json /luna/v1/decisions /questions/*/type last }
+    expect: { rows: [['["choice"]']] }
+  - source-query: { api: json /luna/v1/decisions /questions/0/choices/*/value last }
+    expect: { rows: [['["0","1","2","3","4"]']] }
+
+  # `via => 'chat'`: the chat judge only, no decision request.
+  - query: >-
+      SELECT id, rerank_score FROM rerank(docs, model => 'luna', query => 'which', document => 'doc', via => 'chat')
+      ORDER BY rerank_score DESC
+    expect: { rows: [['1', '0.9'], ['2', '0.7'], ['3', '0.5'], ['4', '0.3'], ['5', '0.1']] }
+  - source-query: { api: count /luna/v1/decisions }
+    expect: { rows: [['1']] }
+  - source-query: { api: count /luna/v1/chat/completions }
+    expect: { rows: [['2']] }
+
+  # A prompt template needs the chat path.
+  - query: >-
+      SELECT id FROM rerank(docs, model => 'luna', query => 'which', document => 'doc', via => 'decisions', prompt_template => '{query} {documents}')
+    expect-error: "'prompt_template' applies only to via => 'chat'"
+  - query: >-
+      SELECT id FROM rerank(docs, model => 'jev', query => 'which', document => 'doc', prompt_template => '{query} {documents}')
+    expect-error: no chat completions
+
+  # One document is the foregone answer, with no request.
+  - query: SELECT id, rerank_score FROM rerank(one, model => 'luna', query => 'which', document => 'doc', strategy => 'listwise')
+    expect: { rows: [['1', '1']] }
+  # More documents than a choice question can have options.
+  - query: SELECT id FROM rerank(many, model => 'luna', query => 'which', document => 'doc', strategy => 'listwise')
+    expect-error: can rank at most 255 documents in one listwise request, but got 256
+  - source-query: { api: count /luna/v1/decisions }
+    expect: { rows: [['1']] }

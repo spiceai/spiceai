@@ -33,9 +33,12 @@ use http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
 use object_store::{ClientOptions, ObjectStore, aws::AmazonS3Builder, http::HttpBuilder};
 use object_store_spawn::{DestinationGuard, SpawnedReqwestConnector};
 use tokio::runtime::Handle;
-use url::{Url, form_urlencoded::parse};
+use url::{
+    Url,
+    form_urlencoded::{self, parse},
+};
 
-use crate::{http_auth, ssrf};
+use crate::{http_auth, ssrf, url_table};
 
 /// Records how a cached object store entry was built so fragment-aware lookups
 /// can repair a poisoned (env-default) entry without clobbering deliberate
@@ -418,7 +421,11 @@ impl SpiceObjectStoreRegistry {
         {
             s3_builder = s3_builder.with_access_key_id(key);
             s3_builder = s3_builder.with_secret_access_key(secret);
-            if let Some(token) = params.get("session_token") {
+            // An unset session-token secret resolves to an empty string; static keys need no token.
+            if let Some(token) = params
+                .get("session_token")
+                .filter(|token| !token.is_empty())
+            {
                 s3_builder = s3_builder.with_token(token);
             }
         }
@@ -501,7 +508,7 @@ impl SpiceObjectStoreRegistry {
             }
         }
 
-        Ok(Arc::new(s3_builder.build()?))
+        Ok(crate::builder::wrap_redacted(s3_builder.build()?, params))
     }
 
     /// Builds the store a URL table reads `target` through. Unless `allow_private` is set, it
@@ -524,6 +531,18 @@ impl SpiceObjectStoreRegistry {
             )));
         }
         self.prepare_https_object_store(target, Some(ssrf::url_table_destination_guard()))
+    }
+
+    /// Builds the store an `http`/`https` dataset reads `url` through. The dataset's own host is
+    /// allowed whatever it resolves to; unless `allow_private` is set, a redirect to another host
+    /// is refused when that host is internal.
+    fn prepare_dataset_http_object_store(
+        &self,
+        url: &Url,
+        allow_private: bool,
+    ) -> datafusion::error::Result<Arc<dyn ObjectStore>> {
+        let guard = (!allow_private).then(|| ssrf::redirect_destination_guard().redirects_only());
+        self.prepare_https_object_store(url, guard)
     }
 
     fn prepare_https_object_store(
@@ -584,7 +603,7 @@ impl SpiceObjectStoreRegistry {
             .with_http_connector(connector)
             .with_client_options(client_options);
 
-        Ok(Arc::new(builder.build()?))
+        Ok(crate::builder::wrap_redacted(builder.build()?, &params))
     }
 
     #[cfg(feature = "ftp")]
@@ -781,7 +800,8 @@ impl SpiceObjectStoreRegistry {
         // Rewrite the URL Scheme
         url.set_scheme("abfss").map_err(|()| {
             DataFusionError::Configuration(format!(
-                "Unable to set scheme to abfss for URL: {url:?}"
+                "Unable to set scheme to abfss for URL: {}",
+                shown_url(&url)
             ))
         })?;
 
@@ -810,15 +830,57 @@ impl SpiceObjectStoreRegistry {
         crate::builder::build_gcs_object_store(bucket_name, &params, self.io_runtime.clone())
     }
 
+    /// Builds the store for `url` without registering it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no store serves `url`'s scheme, or the store's settings in the URL
+    /// fragment are invalid.
+    pub fn build_store(&self, url: &Url) -> datafusion::error::Result<Arc<dyn ObjectStore>> {
+        self.get_feature_store(url)
+    }
+
+    /// Builds the store a URL table reads an object-store location through when no dataset
+    /// covers it: the location's store with no credentials at all, so it reads only what is
+    /// public. Of the URL's settings, only those a query may choose are kept.
+    fn prepare_url_table_anonymous_object_store(
+        &self,
+        target: &Url,
+    ) -> datafusion::error::Result<Arc<dyn ObjectStore>> {
+        let mut unsigned = target.clone();
+        let mut fragment = form_urlencoded::Serializer::new(String::new());
+        for (key, value) in parse(target.fragment().unwrap_or_default().as_bytes()) {
+            if url_table::ANONYMOUS_FRAGMENT_KEYS.contains(&key.as_ref()) {
+                fragment.append_pair(&key, &value);
+            }
+        }
+        match url_table::StoreFamily::of_scheme(target.scheme()) {
+            Some(url_table::StoreFamily::S3) => fragment.append_pair("auth", "public"),
+            Some(url_table::StoreFamily::Azure | url_table::StoreFamily::Gcs) => {
+                fragment.append_pair("skip_signature", "true")
+            }
+            None => {
+                return Err(DataFusionError::Execution(format!(
+                    "No object store available for: {target:?}"
+                )));
+            }
+        };
+        unsigned.set_fragment(Some(&fragment.finish()));
+        self.get_feature_store(&unsigned)
+    }
+
     fn get_feature_store(&self, url: &Url) -> datafusion::error::Result<Arc<dyn ObjectStore>> {
         if url.as_str().starts_with(ssrf::URL_TABLE_SCHEME_PREFIX) {
+            if let Some(target) = url_table::anonymous_target(url) {
+                return self.prepare_url_table_anonymous_object_store(&target);
+            }
             let target = ssrf::url_table_target(url).ok_or_else(|| {
                 DataFusionError::Execution(format!("No object store available for: {url:?}"))
             })?;
             return self.prepare_url_table_http_object_store(&target, ssrf::allow_private_hosts());
         }
         if url.as_str().starts_with("https://") || url.as_str().starts_with("http://") {
-            return self.prepare_https_object_store(url, None);
+            return self.prepare_dataset_http_object_store(url, ssrf::allow_private_hosts());
         }
         if url.as_str().starts_with("s3://") {
             return self.prepare_s3_object_store(url);
@@ -853,7 +915,8 @@ impl SpiceObjectStoreRegistry {
         }
 
         Err(DataFusionError::Execution(format!(
-            "No object store available for: {url:?}"
+            "No object store available for: {}",
+            shown_url(url)
         )))
     }
 }
@@ -918,6 +981,16 @@ impl ObjectStoreRegistry for SpiceObjectStoreRegistry {
         }
         Ok(store)
     }
+}
+
+/// The URL for an error message: without its fragment, query and password, which can hold
+/// the store's credentials.
+fn shown_url(url: &Url) -> Url {
+    let mut shown = url.clone();
+    shown.set_fragment(None);
+    shown.set_query(None);
+    let _ = shown.set_password(None);
+    shown
 }
 
 /// True when the fragment sets `allow_http` to false, after the same form
@@ -1124,6 +1197,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn s3_store_wraps_errors_for_redaction() {
+        let url = Url::parse("s3://spice-datasets-gjezag77s0hu/tpch/nation/#auth=public")
+            .expect("valid URL");
+        let store = SpiceObjectStoreRegistry::new(Handle::current())
+            .get_store(&url)
+            .expect("a public S3 store builds without credentials");
+        assert!(
+            format!("{store:?}").contains("RedactedErrors"),
+            "S3 store must wrap errors so they are redacted: {store:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_store_error_leaves_out_the_url_credentials() {
+        let url = Url::parse(
+            "s3a://user:url-password@bucket/tables/t/?sig=query-secret#key=AKIAEXAMPLE&secret=fragment-secret",
+        )
+        .expect("valid URL");
+        let err = SpiceObjectStoreRegistry::new(Handle::current())
+            .get_store(&url)
+            .expect_err("the registry has no s3a store")
+            .to_string();
+        assert!(
+            err.ends_with("No object store available for: s3a://user@bucket/tables/t/"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
     async fn http_store_sends_a_stored_credential_only_to_its_origin() {
         let (origin, origin_seen) = header_recording_server().await;
         let (other, other_seen) = header_recording_server().await;
@@ -1185,55 +1287,39 @@ mod tests {
 
     #[tokio::test]
     async fn http_redirect_is_followed_only_when_allow_http_is_set() {
-        use axum::{Router, body::Body, extract::State, http::Request, response::Response};
+        use axum::{Router, body::Body, http::Request, response::Response};
         use object_store::ObjectStoreExt;
 
-        async fn record(
-            State(seen): State<Arc<Mutex<Vec<String>>>>,
-            request: Request<Body>,
-        ) -> Response<Body> {
-            seen.lock()
-                .expect("the request log is not poisoned")
-                .push(request.uri().path().to_string());
-            Response::builder()
-                .status(404)
-                .body(Body::empty())
-                .expect("a 404 response builds")
-        }
-
-        let target_seen = Arc::new(Mutex::new(Vec::new()));
-        let target = Router::new()
-            .fallback(axum::routing::any(record))
-            .with_state(Arc::clone(&target_seen));
-        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("the redirect target binds");
-        let target_addr = target_listener
-            .local_addr()
-            .expect("the redirect target has an address");
-        tokio::spawn(async move {
-            let _ = axum::serve(target_listener, target).await;
-        });
-
+        // One origin that redirects `/items.csv` to `/secret` on itself, so the redirect stays
+        // on the dataset's origin and only `allow_http` decides whether it is followed.
         let origin_seen = Arc::new(Mutex::new(Vec::new()));
-        let location = format!("http://{target_addr}/secret");
-        let origin = Router::new()
-            .fallback(axum::routing::any(
-                move |State(seen): State<Arc<Mutex<Vec<String>>>>, request: Request<Body>| {
-                    let location = location.clone();
-                    async move {
-                        seen.lock()
-                            .expect("the request log is not poisoned")
-                            .push(request.uri().path().to_string());
-                        Response::builder()
-                            .status(302)
-                            .header("location", location)
-                            .body(Body::empty())
-                            .expect("a redirect response builds")
-                    }
-                },
-            ))
-            .with_state(Arc::clone(&origin_seen));
+        let target_seen = Arc::new(Mutex::new(Vec::new()));
+        let (origin_log, target_log) = (Arc::clone(&origin_seen), Arc::clone(&target_seen));
+        let origin = Router::new().fallback(axum::routing::any(move |request: Request<Body>| {
+            let (origin_log, target_log) = (Arc::clone(&origin_log), Arc::clone(&target_log));
+            async move {
+                let path = request.uri().path().to_string();
+                if path == "/secret" {
+                    target_log
+                        .lock()
+                        .expect("the request log is not poisoned")
+                        .push(path);
+                    return Response::builder()
+                        .status(404)
+                        .body(Body::empty())
+                        .expect("a 404 response builds");
+                }
+                origin_log
+                    .lock()
+                    .expect("the request log is not poisoned")
+                    .push(path);
+                Response::builder()
+                    .status(302)
+                    .header("location", "/secret")
+                    .body(Body::empty())
+                    .expect("a redirect response builds")
+            }
+        }));
         let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("the redirect origin binds");
@@ -1305,6 +1391,13 @@ mod tests {
     /// returns the origin URL, with `allow_http=true` set the way an `http` dataset or URL table
     /// sets it, and the number of requests the target received.
     async fn redirect_to_loopback_target() -> (Url, Arc<std::sync::atomic::AtomicUsize>) {
+        redirect_to_loopback_target_named("127.0.0.1").await
+    }
+
+    /// As [`redirect_to_loopback_target`], with the redirect naming the target as `target_host`.
+    async fn redirect_to_loopback_target_named(
+        target_host: &'static str,
+    ) -> (Url, Arc<std::sync::atomic::AtomicUsize>) {
         use axum::{Router, http::StatusCode, response::IntoResponse};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1326,7 +1419,7 @@ mod tests {
             async { "id\n1\n" }
         }))
         .await;
-        let location = format!("http://{target}/items.csv");
+        let location = format!("http://{target_host}:{}/items.csv", target.port());
         let origin =
             serve(
                 Router::new().fallback(move || {
@@ -1419,12 +1512,10 @@ mod tests {
     }
 
     /// A dataset's HTTP store for a host must not be served to a URL table for the same host,
-    /// and the dataset's store keeps following redirects.
+    /// and the dataset's store follows a redirect that stays on its own origin.
     #[tokio::test]
     async fn url_table_and_dataset_stores_for_one_host_are_separate() {
-        use std::sync::atomic::Ordering;
-
-        let (origin, target_hits) = redirect_to_loopback_target().await;
+        let origin = same_host_redirecting_origin("127.0.0.1").await;
         let registry = SpiceObjectStoreRegistry::new(Handle::current());
 
         let dataset_store = registry
@@ -1433,7 +1524,7 @@ mod tests {
         assert_eq!(
             get_items(&dataset_store)
                 .await
-                .expect("a dataset store follows redirects"),
+                .expect("a dataset store reads its own loopback origin, redirect included"),
             "id\n1\n"
         );
 
@@ -1449,6 +1540,115 @@ mod tests {
         assert!(
             error.contains("targets a private, loopback, or link-local address"),
             "{error}"
+        );
+    }
+
+    /// A loopback origin that serves a CSV body at `/moved/items.csv` and redirects every other
+    /// path there; returns the origin as a dataset URL on `host`.
+    async fn same_host_redirecting_origin(host: &str) -> Url {
+        use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the server binds a loopback port");
+        let port = listener
+            .local_addr()
+            .expect("the server has an address")
+            .port();
+        let router = Router::new()
+            .route("/moved/items.csv", get(|| async { "id\n1\n" }))
+            .fallback(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(http::header::LOCATION, "/moved/items.csv")],
+                )
+                    .into_response()
+            });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Url::parse(&format!("http://{host}:{port}/#allow_http=true")).expect("valid URL")
+    }
+
+    /// A dataset on a loopback host still loads, including through a redirect that stays on
+    /// that host.
+    #[tokio::test]
+    async fn dataset_store_reads_its_own_loopback_host() {
+        for host in ["127.0.0.1", "localhost"] {
+            let origin = same_host_redirecting_origin(host).await;
+            let store = SpiceObjectStoreRegistry::new(Handle::current())
+                .prepare_dataset_http_object_store(&origin, false)
+                .expect("the dataset store builds");
+            assert_eq!(
+                get_items(&store)
+                    .await
+                    .unwrap_or_else(|e| panic!("a dataset on {host} loads: {e}")),
+                "id\n1\n"
+            );
+        }
+    }
+
+    /// A dataset whose origin redirects to another host that is internal is refused before the
+    /// redirect target is reached, whether that host is an address or a name that resolves to
+    /// one.
+    #[tokio::test]
+    async fn dataset_store_refuses_a_redirect_to_another_internal_host() {
+        use std::sync::atomic::Ordering;
+
+        // The origin is reached as `localhost` and redirects to the `127.0.0.1` address.
+        let (origin, target_hits) = redirect_to_loopback_target().await;
+        let mut origin_by_name = origin.clone();
+        origin_by_name
+            .set_host(Some("localhost"))
+            .expect("http URL takes a host");
+        let store = SpiceObjectStoreRegistry::new(Handle::current())
+            .prepare_dataset_http_object_store(&origin_by_name, false)
+            .expect("the dataset store builds");
+        let error = get_items(&store)
+            .await
+            .expect_err("the redirect is refused")
+            .to_string();
+        assert!(
+            error.contains("Refused to connect to http://127.0.0.1:")
+                && error.contains("the HTTPS data connector does not follow a redirect to a private, loopback, or link-local address"),
+            "{error}"
+        );
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+        // The origin redirects to `localhost.`, a name only the resolver finds internal.
+        let (origin, target_hits) = redirect_to_loopback_target_named("localhost.").await;
+        let store = SpiceObjectStoreRegistry::new(Handle::current())
+            .prepare_dataset_http_object_store(&origin, false)
+            .expect("the dataset store builds");
+        let error = get_items(&store)
+            .await
+            .expect_err("the redirect is refused")
+            .to_string();
+        assert!(
+            error.contains("Refused to connect to localhost")
+                && error.contains("the HTTPS data connector does not follow a redirect to a private, loopback, or link-local address"),
+            "{error}"
+        );
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn dataset_store_follows_a_redirect_to_another_internal_host_when_private_hosts_are_allowed()
+     {
+        use std::sync::atomic::Ordering;
+
+        let (origin, target_hits) = redirect_to_loopback_target().await;
+        let mut origin_by_name = origin.clone();
+        origin_by_name
+            .set_host(Some("localhost"))
+            .expect("http URL takes a host");
+        let store = SpiceObjectStoreRegistry::new(Handle::current())
+            .prepare_dataset_http_object_store(&origin_by_name, true)
+            .expect("the dataset store builds");
+
+        assert_eq!(
+            get_items(&store).await.expect("the redirect is followed"),
+            "id\n1\n"
         );
         assert_eq!(target_hits.load(Ordering::SeqCst), 1);
     }
@@ -1529,7 +1729,7 @@ mod tests {
     fn test_endpoint_for_s3_url_style_path_keeps_endpoint() {
         let endpoint = SpiceObjectStoreRegistry::endpoint_for_s3_url_style(
             "https://t3.storage.dev",
-            "spiceai-public-datasets",
+            "spice-datasets-gjezag77s0hu",
             S3UrlStyle::Path,
         )
         .expect("path-style endpoint should parse");
@@ -1541,27 +1741,30 @@ mod tests {
     fn test_endpoint_for_s3_url_style_vhost_adds_bucket_prefix() {
         let endpoint = SpiceObjectStoreRegistry::endpoint_for_s3_url_style(
             "https://t3.storage.dev",
-            "spiceai-public-datasets",
-            S3UrlStyle::VirtualHosted,
-        )
-        .expect("virtual-hosted endpoint should parse");
-
-        assert_eq!(endpoint, "https://spiceai-public-datasets.t3.storage.dev");
-    }
-
-    #[test]
-    fn test_endpoint_for_s3_url_style_vhost_always_prepends_bucket() {
-        // Even when bucket name matches the start of the host, always prepend.
-        let endpoint = SpiceObjectStoreRegistry::endpoint_for_s3_url_style(
-            "https://spiceai-public-datasets.t3.storage.dev",
-            "spiceai-public-datasets",
+            "spice-datasets-gjezag77s0hu",
             S3UrlStyle::VirtualHosted,
         )
         .expect("virtual-hosted endpoint should parse");
 
         assert_eq!(
             endpoint,
-            "https://spiceai-public-datasets.spiceai-public-datasets.t3.storage.dev"
+            "https://spice-datasets-gjezag77s0hu.t3.storage.dev"
+        );
+    }
+
+    #[test]
+    fn test_endpoint_for_s3_url_style_vhost_always_prepends_bucket() {
+        // Even when bucket name matches the start of the host, always prepend.
+        let endpoint = SpiceObjectStoreRegistry::endpoint_for_s3_url_style(
+            "https://spice-datasets-gjezag77s0hu.t3.storage.dev",
+            "spice-datasets-gjezag77s0hu",
+            S3UrlStyle::VirtualHosted,
+        )
+        .expect("virtual-hosted endpoint should parse");
+
+        assert_eq!(
+            endpoint,
+            "https://spice-datasets-gjezag77s0hu.spice-datasets-gjezag77s0hu.t3.storage.dev"
         );
     }
 

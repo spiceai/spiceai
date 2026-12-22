@@ -14,7 +14,9 @@ use std::sync::Arc;
 #[cfg(not(feature = "tls-rustls"))]
 use crate::config::SslMode;
 
-use super::worker::{ReplicationEvent, ReplicationEventReceiver, SharedProgress, WorkerState};
+use super::worker::{
+    unless_stopped, ReplicationEvent, ReplicationEventReceiver, SharedProgress, WorkerState,
+};
 
 /// `PostgreSQL` logical replication client.
 ///
@@ -213,8 +215,14 @@ impl ReplicationClient {
     /// After calling this, [`recv()`](Self::recv) will return remaining buffered
     /// events, then `Ok(None)` once the worker exits cleanly.
     ///
-    /// This sends a `CopyDone` message to the server to cleanly terminate
-    /// the replication stream.
+    /// The worker sends `CopyDone` and waits for the server to confirm the end
+    /// of the stream, by which point `PostgreSQL` has released the replication
+    /// slot. After 5 seconds without that confirmation it closes the connection
+    /// anyway, and `PostgreSQL` releases the slot once it notices. A worker
+    /// still opening its connection exits without starting the stream. With
+    /// [`feedback_while_backpressured`](crate::ReplicationConfig::feedback_while_backpressured)
+    /// off, a worker blocked on a full event channel acts on the stop only
+    /// once events are received or the client is dropped.
     #[inline]
     pub fn stop(&self) {
         let _ = self.stop_tx.send(true);
@@ -321,7 +329,12 @@ async fn run_worker(worker: &mut WorkerState, cfg: &ReplicationConfig) -> Result
         }
 
         let path = cfg.unix_socket_path();
-        let mut stream = UnixStream::connect(&path).await.map_err(|e| {
+        let Some(connected) =
+            unless_stopped(worker.stop_signal(), UnixStream::connect(&path)).await
+        else {
+            return Ok(());
+        };
+        let mut stream = connected.map_err(|e| {
             PgWireError::Io(std::sync::Arc::new(std::io::Error::new(
                 e.kind(),
                 format!("failed to connect to Unix socket {}: {e}", path.display()),
@@ -331,13 +344,29 @@ async fn run_worker(worker: &mut WorkerState, cfg: &ReplicationConfig) -> Result
         return worker.run_on_stream(&mut stream).await;
     }
 
-    let tcp = TcpStream::connect((cfg.host.as_str(), cfg.port)).await?;
+    let Some(connected) = unless_stopped(
+        worker.stop_signal(),
+        TcpStream::connect((cfg.host.as_str(), cfg.port)),
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    let tcp = connected?;
     tcp.set_nodelay(true)?;
 
     #[cfg(feature = "tls-rustls")]
     {
         use crate::tls::rustls::{maybe_upgrade_to_tls, MaybeTlsStream};
-        let upgraded = maybe_upgrade_to_tls(tcp, &cfg.tls, &cfg.host).await?;
+        let Some(upgraded) = unless_stopped(
+            worker.stop_signal(),
+            maybe_upgrade_to_tls(tcp, &cfg.tls, &cfg.host),
+        )
+        .await
+        else {
+            return Ok(());
+        };
+        let upgraded = upgraded?;
         match upgraded {
             MaybeTlsStream::Plain(mut s) => worker.run_on_stream(&mut s).await,
             MaybeTlsStream::Tls(mut s) => worker.run_on_stream(s.as_mut()).await,

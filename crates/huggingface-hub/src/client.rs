@@ -17,7 +17,8 @@ limitations under the License.
 //! A client for the parts of the Hugging Face Hub Spice reads, for model, dataset and space
 //! repositories alike (`{type}s` below is `models`, `datasets` or `spaces`).
 //!
-//! - `GET /api/{type}s/{repo}/revision/{revision}` resolves a branch or tag to a commit;
+//! - `GET /api/{type}s/{repo}/revision/{revision}` resolves a branch or tag to a commit, and
+//!   with `blobs=true` and `expand[]=siblings` describes every file at it, too;
 //! - `GET /api/{type}s/{repo}/tree/{commit}/{path}` lists files, 1,000 per page;
 //! - `POST /api/{type}s/{repo}/paths-info/{commit}` describes one path;
 //! - `GET /[{type}s/]{repo}/resolve/{commit}/{path}` reads a file (a model repository has no
@@ -38,12 +39,14 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use http_egress::DestinationRefused;
 use moka::future::Cache;
 use object_store::GetRange;
 use reqwest::header::{
     AUTHORIZATION, CONTENT_RANGE, HeaderMap, HeaderValue, LINK, LOCATION, RANGE, RETRY_AFTER,
 };
 use reqwest::{Method, StatusCode};
+use runtime_object_store::ssrf::{self, RedirectHostResolver};
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use snafu::prelude::*;
@@ -172,8 +175,11 @@ pub enum Error {
         source: Arc<reqwest::Error>,
     },
 
+    /// `message` can quote what the response held, which the endpoint decides, so it prints
+    /// as [`crate::printable`] prints it.
     #[snafu(display(
-        "The Hugging Face Hub returned an unexpected response for {kind} '{repo}': {message}",
+        "The Hugging Face Hub returned an unexpected response for {kind} '{repo}': {}",
+        crate::printable(message),
         kind = repo.kind()
     ))]
     UnexpectedResponse { repo: RepoId, message: String },
@@ -389,11 +395,45 @@ impl TreeEntry {
     }
 }
 
+/// The revision endpoint's answer: the commit a revision names and, when asked for, every file
+/// at it.
 #[derive(Debug, Deserialize)]
 struct RevisionInfo {
     sha: String,
     #[serde(rename = "lastModified")]
     last_modified: DateTime<Utc>,
+    /// `None` when the files were not asked for, or the endpoint does not list them, as a mirror
+    /// may not.
+    siblings: Option<Vec<Sibling>>,
+}
+
+/// A file of a [`RevisionInfo`]. Its blob id and size are `None` when the endpoint does not
+/// describe blobs.
+#[derive(Debug, Deserialize)]
+struct Sibling {
+    rfilename: String,
+    #[serde(rename = "blobId")]
+    blob_id: Option<String>,
+    size: Option<u64>,
+    lfs: Option<SiblingLfs>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SiblingLfs {
+    sha256: String,
+}
+
+impl Sibling {
+    /// The file as the tree endpoint would describe it, `None` when its blob is not described.
+    fn into_entry(self) -> Option<TreeEntry> {
+        Some(TreeEntry {
+            kind: EntryKind::File,
+            path: self.rfilename,
+            size: self.size?,
+            oid: self.blob_id?,
+            lfs: self.lfs.map(|lfs| LfsInfo { oid: lfs.sha256 }),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -448,6 +488,9 @@ pub struct Hub {
     /// `Authorization: Bearer {token}`, marked sensitive so it is never logged.
     authorization: Option<HeaderValue>,
     http: reqwest::Client,
+    /// Checks the addresses of the hosts download redirects name; `None` when
+    /// `SPICE_URL_TABLE_ALLOW_PRIVATE_HOSTS` lets a download reach internal addresses.
+    redirect_hosts: Option<RedirectHostResolver>,
     io_runtime: Handle,
     revisions: Cache<(RepoId, String), Commit>,
     commit_dates: Cache<(RepoId, String), DateTime<Utc>>,
@@ -493,10 +536,13 @@ impl Hub {
                 Ok::<_, Error>(value)
             })
             .transpose()?;
-        // Redirects are followed by hand: the CDN target of a file is cached, and the token is
-        // sent only to the Hub's own origin. Transparent decompression is off: a byte range
-        // must address the file as stored, and its length must be the file's.
-        let http = reqwest::Client::builder()
+        // Redirects are followed by hand: the CDN target of a file is cached, the token is sent
+        // only to the Hub's own origin, and a redirect off the endpoint's host is checked for
+        // internal addresses (see `Hub::check_redirect`). Transparent decompression is off: a
+        // byte range must address the file as stored, and its length must be the file's.
+        let redirect_hosts = (!ssrf::allow_private_hosts())
+            .then(|| RedirectHostResolver::new(ssrf::connector_redirect_guard("Hugging Face")));
+        let mut http = reqwest::Client::builder()
             .user_agent(util::spiceai_user_agent())
             .redirect(reqwest::redirect::Policy::none())
             .no_gzip()
@@ -504,9 +550,11 @@ impl Hub {
             .no_zstd()
             .no_deflate()
             .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .build()
-            .context(HttpClientSnafu)?;
+            .read_timeout(READ_TIMEOUT);
+        if let Some(hosts) = &redirect_hosts {
+            http = http.dns_resolver(Arc::new(hosts.clone()));
+        }
+        let http = http.build().context(HttpClientSnafu)?;
         let listing_weigher = |_: &ListingKey, entries: &Arc<[TreeEntry]>| {
             u32::try_from(entries.len()).unwrap_or(u32::MAX).max(1)
         };
@@ -514,6 +562,7 @@ impl Hub {
             config,
             authorization,
             http,
+            redirect_hosts,
             io_runtime,
             revisions: Cache::builder()
                 .max_capacity(MAX_CACHED_COMMITS)
@@ -601,11 +650,74 @@ impl Hub {
             .map_err(|error| Arc::try_unwrap(error).unwrap_or_else(|shared| shared.duplicate()))
     }
 
+    /// Resolves `revision` (a branch, tag or commit) to a commit and describes every file at it,
+    /// in one request: [`Hub::commit`] and a recursive [`Hub::list`] in one. The files are
+    /// `None` when the endpoint does not describe them, as a mirror may not; [`Hub::list`]
+    /// lists them then.
+    ///
+    /// The request asks for the files' blobs and only the fields Spice reads, a combination
+    /// `huggingface_hub` never sends. An endpoint that refuses it with HTTP 400 is asked for the
+    /// revision alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository or revision does not exist, access is denied, or the
+    /// Hub cannot be reached.
+    pub(crate) async fn describe(
+        &self,
+        repo: &RepoId,
+        revision: &str,
+    ) -> Result<(Commit, Option<Arc<[TreeEntry]>>)> {
+        let info = match self.fetch_revision(repo, revision, true).await {
+            Ok(info) => info,
+            Err(Error::Status { status: 400, .. }) => {
+                self.fetch_revision(repo, revision, false).await?
+            }
+            Err(error) => return Err(error),
+        };
+        let entries = info.siblings.and_then(|siblings| {
+            siblings
+                .into_iter()
+                .map(Sibling::into_entry)
+                .collect::<Option<Vec<_>>>()
+                .map(Into::into)
+        });
+        let commit = Commit {
+            sha: info.sha,
+            date: info.last_modified,
+        };
+        Ok((commit, entries))
+    }
+
     async fn fetch_commit(&self, repo: &RepoId, revision: &str) -> Result<Commit> {
+        let info = self.fetch_revision(repo, revision, false).await?;
+        Ok(Commit {
+            sha: info.sha,
+            date: info.last_modified,
+        })
+    }
+
+    /// The revision endpoint's answer for `revision`, which lists every file at its commit when
+    /// `files` is set.
+    async fn fetch_revision(
+        &self,
+        repo: &RepoId,
+        revision: &str,
+        files: bool,
+    ) -> Result<RevisionInfo> {
         let mut url = self.api_url(repo, &["revision"], revision, "");
-        url.query_pairs_mut()
-            .append_pair("expand[]", "sha")
-            .append_pair("expand[]", "lastModified");
+        {
+            let mut query = url.query_pairs_mut();
+            if files {
+                query.append_pair("blobs", "true");
+            }
+            query
+                .append_pair("expand[]", "sha")
+                .append_pair("expand[]", "lastModified");
+            if files {
+                query.append_pair("expand[]", "siblings");
+            }
+        }
         let (_, body) = self
             .request_body(repo, Some(revision), Method::GET, url, None)
             .await?;
@@ -621,10 +733,7 @@ impl Hub {
                 message: format!("revision '{revision}' resolved to an invalid commit id"),
             }
         );
-        Ok(Commit {
-            sha: info.sha,
-            date: info.last_modified,
-        })
+        Ok(info)
     }
 
     /// Lists the entries under `path` at `commit`: every file and folder below it when
@@ -840,7 +949,8 @@ impl Hub {
                     url.clone(),
                     range_header.clone(),
                 )
-                .await?;
+                .await
+                .map_err(|error| refused_download(error, repo, path, &url))?;
             if let Some(linked) = header_str(response.headers(), "x-linked-etag")
                 .or_else(|| header_str(response.headers(), "etag"))
             {
@@ -867,6 +977,7 @@ impl Hub {
                     ),
                 }
             );
+            self.check_redirect(repo, path, &location)?;
             // Only a redirect off the Hub's origin is a CDN URL worth reusing: the Hub's own
             // `resolve-cache` redirects are cheap and not signed.
             if !self.is_endpoint_origin(&location) {
@@ -905,15 +1016,14 @@ impl Hub {
 
     /// `{endpoint}/[{type}s/]{repo}/resolve/{commit}/{path}`.
     /// The commit `revision` names now, read from the Hub's answer to a `HEAD` of `path` at
-    /// that revision. The Hub answers without sending the file, so this is one request where
-    /// [`Hub::commit`] and a listing are two. `None` when the answer does not say, as a
+    /// that revision, which leaves the file unread. `None` when the answer does not say, as a
     /// renamed repository's redirect does not.
     ///
     /// # Errors
     ///
     /// Returns an error if the repository, revision or file does not exist, access is denied,
     /// or the Hub cannot be reached.
-    pub async fn commit_of_file(
+    pub(crate) async fn commit_of_file(
         &self,
         repo: &RepoId,
         revision: &str,
@@ -944,6 +1054,27 @@ impl Hub {
 
     fn is_endpoint_origin(&self, url: &Url) -> bool {
         url.origin() == self.config.endpoint.origin()
+    }
+
+    /// Refuses a download redirect off the endpoint's host to an internal IP literal or a
+    /// well-known internal name, and has the addresses of any other host it names checked when
+    /// the download connects to it. Through a proxy, which resolves the host itself, only the
+    /// literal and name checks apply. The endpoint's own host is trusted, whatever it resolves to.
+    fn check_redirect(&self, repo: &RepoId, path: &str, location: &Url) -> Result<()> {
+        let Some(hosts) = &self.redirect_hosts else {
+            return Ok(());
+        };
+        let host = location.host_str().map(host_key);
+        if host.is_some() && host == self.config.endpoint.host_str().map(host_key) {
+            return Ok(());
+        }
+        if ssrf::redirect_target_is_internal(location) {
+            return Err(redirect_refused(repo, path, location));
+        }
+        if let Some(url::Host::Domain(domain)) = location.host() {
+            hosts.check_host(domain);
+        }
+        Ok(())
     }
 
     /// Where the token every request carries came from, which an error about access names.
@@ -1139,7 +1270,7 @@ impl Hub {
             let response = match outcome {
                 Ok(response) => response,
                 Err(source) => {
-                    if attempts.can_retry() && is_transient(&source) {
+                    if attempts.can_retry() && is_transient(&source) && !is_refused(&source) {
                         tracing::debug!(
                             "Retrying a request for Hugging Face {} '{repo}' after {source} (attempt {attempt} of {MAX_ATTEMPTS})",
                             repo.kind()
@@ -1627,10 +1758,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 /// The file path of a `resolve` or `tree` URL, for an error message.
 fn url_file_path(url: &Url) -> String {
-    let segments: Vec<_> = url
-        .path_segments()
-        .map(Iterator::collect)
-        .unwrap_or_default();
+    let segments: Vec<_> = url.path_segments().map_or_default(Iterator::collect);
     let skip = segments
         .iter()
         .position(|segment| matches!(*segment, "resolve" | "tree" | "paths-info"))
@@ -1664,6 +1792,42 @@ fn is_transient_status(status: StatusCode) -> bool {
             | StatusCode::SERVICE_UNAVAILABLE
             | StatusCode::GATEWAY_TIMEOUT
     )
+}
+
+/// Whether `error` comes from the redirect guard refusing an address a host resolved to.
+fn is_refused(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source())
+        .any(<dyn std::error::Error>::is::<DestinationRefused>)
+}
+
+/// `host` as a redirect is compared with the endpoint's: `example.com.` and `example.com` name
+/// the same host.
+fn host_key(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// `error`, or the refusal of the download of `path` when the redirect guard refused to connect
+/// to the host of `url`.
+fn refused_download(error: Error, repo: &RepoId, path: &str, url: &Url) -> Error {
+    match &error {
+        Error::Request { source, .. } if is_refused(source.as_ref()) => {
+            redirect_refused(repo, path, url)
+        }
+        _ => error,
+    }
+}
+
+/// The refusal of the download of `path` from `url`, a private, loopback, or link-local address.
+/// It names only the origin: the rest of a CDN URL carries its signature.
+fn redirect_refused(repo: &RepoId, path: &str, url: &Url) -> Error {
+    Error::UnexpectedResponse {
+        repo: repo.clone(),
+        message: format!(
+            "the download of '{path}' redirected to {}, a private, loopback, or link-local address, which was not followed. If the Hub serves files from an internal host on purpose, set {}=true",
+            url.origin().ascii_serialization(),
+            ssrf::ALLOW_PRIVATE_HOSTS_ENV
+        ),
+    }
 }
 
 /// Whether a file read may follow a redirect to `location`: bytes from an https Hub are never

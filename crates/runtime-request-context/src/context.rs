@@ -15,7 +15,7 @@ limitations under the License.
 */
 #![allow(clippy::missing_errors_doc)]
 
-use super::{CacheControl, CacheKeyType, CacheNamespace, Protocol, UserAgent, baggage};
+use super::{CacheControl, CacheKeyType, CacheNamespace, Protocol, UserAgent};
 use crate::TraceParent;
 use app::App;
 use futures::{Stream, StreamExt};
@@ -304,19 +304,44 @@ impl RequestContext {
     ///
     /// Mapping:
     /// - `Protocol::Internal` → [`CacheNamespace::System`].
+    /// - A principal that shares the results cache of callers without credentials
+    ///   (`AuthPrincipal::results_cache_is_shared`, the local operator) →
+    ///   [`CacheNamespace::Public`].
     /// - Authenticated principal whose `stable_id()` is `Some(id)` →
     ///   [`CacheNamespace::Principal(id)`].
     /// - Anything else (no principal, anonymous principal) →
     ///   [`CacheNamespace::Public`].
+    ///
+    /// What a caller owns (its async query jobs and active queries) and the model caches it
+    /// reuses follow [`Self::caller_namespace`] instead.
     #[must_use]
     pub fn cache_namespace(&self) -> CacheNamespace {
+        self.namespace(true)
+    }
+
+    /// The scope of the caller this request runs for: the async query jobs and active queries it
+    /// owns, and the model caches it may reuse. The same as [`Self::cache_namespace`], except
+    /// that a principal sharing the results cache of callers without credentials keeps its own
+    /// scope here, so what it owns is not theirs.
+    #[must_use]
+    pub fn caller_namespace(&self) -> CacheNamespace {
+        self.namespace(false)
+    }
+
+    fn namespace(&self, for_results_cache: bool) -> CacheNamespace {
         if let Some(ns) = &self.cache_namespace_override {
             return ns.clone();
         }
         if matches!(self.protocol(), Protocol::Internal) {
             return CacheNamespace::System;
         }
-        match self.auth_principal.get().and_then(|p| p.stable_id()) {
+        let Some(principal) = self.auth_principal.get() else {
+            return CacheNamespace::Public;
+        };
+        if for_results_cache && principal.results_cache_is_shared() {
+            return CacheNamespace::Public;
+        }
+        match principal.stable_id() {
             Some(id) => CacheNamespace::Principal(Arc::from(id.as_ref())),
             None => CacheNamespace::Public,
         }
@@ -345,9 +370,8 @@ impl RequestContext {
     /// The trace id an earlier RPC of this same exchange already returned to
     /// the client, if one was carried in.
     ///
-    /// Unlike [`Self::client_trace_id`] this id is the runtime's own, so the
-    /// task that adopts it can join that trace outright rather than declaring
-    /// an override the exporter has to reconcile afterwards.
+    /// Unless the client pinned a different id, the request's root task joins
+    /// this trace, so the exporter has no override to reconcile afterwards.
     #[must_use]
     pub fn propagated_trace_id(&self) -> Option<&Arc<str>> {
         self.propagated_trace_id.get()
@@ -575,14 +599,13 @@ impl RequestContextBuilder {
         };
         self.cache_control = CacheControl::from_headers(headers);
         self.client_supplied_cache_key = match self.cache_control {
-            CacheControl::Cache(CacheKeyType::ClientSupplied) => headers
+            CacheControl::Cache(CacheKeyType::ClientSupplied)
+            | CacheControl::Revalidate(CacheKeyType::ClientSupplied) => headers
                 .get("Spice-Cache-Key")
                 .and_then(|h| h.to_str().ok())
                 .map(str::to_string),
             _ => None,
         };
-
-        self.baggage.extend(baggage::from_headers(headers));
 
         self.authorization_header = headers
             .get(http::header::AUTHORIZATION)
@@ -699,41 +722,14 @@ impl RequestContextBuilder {
     pub fn build(self) -> RequestContext {
         let mut dimensions = self.baggage;
 
-        let add_runtime_dimensions = |dimensions: &mut Vec<KeyValue>| {
+        if let Some(client) = self.user_agent.metric_client() {
+            dimensions.push(KeyValue::new("client", client));
             dimensions.push(KeyValue::new("runtime", super::RUNTIME_NAME));
             dimensions.push(KeyValue::new("runtime_version", super::RUNTIME_VERSION));
             dimensions.push(KeyValue::new(
                 "runtime_system",
                 Arc::clone(&*super::RUNTIME_SYSTEM),
             ));
-        };
-
-        match self.user_agent {
-            UserAgent::Absent => (),
-            UserAgent::Raw(raw) => {
-                // Display appends runtime identity; keep that combined value for metric
-                // continuity (runtime is also recorded separately below).
-                dimensions.push(KeyValue::new("user_agent", UserAgent::Raw(raw).to_string()));
-                add_runtime_dimensions(&mut dimensions);
-            }
-            UserAgent::Parsed(parsed) => {
-                dimensions.push(KeyValue::new("client", Arc::clone(&parsed.client_name)));
-                dimensions.push(KeyValue::new(
-                    "client_version",
-                    Arc::clone(&parsed.client_version),
-                ));
-
-                if let Some(client_system) = &parsed.client_system {
-                    dimensions.push(KeyValue::new("client_system", Arc::clone(client_system)));
-                }
-                // Display appends runtime identity; keep that combined value for metric
-                // continuity (runtime is also recorded separately below).
-                dimensions.push(KeyValue::new(
-                    "user_agent",
-                    UserAgent::Parsed(parsed).to_string(),
-                ));
-                add_runtime_dimensions(&mut dimensions);
-            }
         }
 
         let user_cache_key = self
@@ -758,6 +754,10 @@ impl RequestContextBuilder {
                 let cache_key_type = CacheKeyType::from_app_runtime(self.app.as_ref());
                 CacheControl::OnlyIfCached(cache_key_type)
             }
+            CacheControl::Revalidate(CacheKeyType::Default) => {
+                let cache_key_type = CacheKeyType::from_app_runtime(self.app.as_ref());
+                CacheControl::Revalidate(cache_key_type)
+            }
             // If sanitized out, fall back to default
             CacheControl::Cache(CacheKeyType::ClientSupplied) if user_cache_key.is_none() => {
                 CacheControl::Cache(CacheKeyType::Default)
@@ -776,6 +776,9 @@ impl RequestContextBuilder {
                 if user_cache_key.is_none() =>
             {
                 CacheControl::OnlyIfCached(CacheKeyType::Default)
+            }
+            CacheControl::Revalidate(CacheKeyType::ClientSupplied) if user_cache_key.is_none() => {
+                CacheControl::Revalidate(CacheKeyType::Default)
             }
             cache_control => cache_control,
         };
@@ -885,6 +888,64 @@ mod tests {
         );
     }
 
+    /// A principal with an identity of its own, as an API key has.
+    struct KeyHolder;
+
+    impl runtime_auth::AuthPrincipal for KeyHolder {
+        fn username(&self) -> &'static str {
+            "key-holder"
+        }
+
+        fn groups(&self) -> &[&str] {
+            &["read_write"]
+        }
+
+        fn stable_id(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed("apikey:0123456789abcdef"))
+        }
+    }
+
+    /// The local operator shares the results cache of callers without credentials, but owns
+    /// its jobs and active queries in a scope of its own; any other principal with a stable id
+    /// has its own scope for both, and a request without a principal shares the public one.
+    #[test]
+    fn the_local_operator_shares_the_results_cache_but_not_what_it_owns() {
+        use crate::{CacheNamespace, RequestContext};
+        use runtime_auth::{AuthPrincipalRef, AuthRequestContext, LocalPrincipal};
+        use std::sync::Arc;
+
+        let namespaces = |protocol: Protocol, principal: Option<AuthPrincipalRef>| {
+            let context = RequestContext::builder(protocol).build();
+            if let Some(principal) = principal {
+                context
+                    .set_auth_principal(principal)
+                    .expect("an empty context takes a principal");
+            }
+            (context.cache_namespace(), context.caller_namespace())
+        };
+
+        assert_eq!(
+            namespaces(Protocol::Http, Some(Arc::new(LocalPrincipal))),
+            (
+                CacheNamespace::Public,
+                CacheNamespace::Principal(Arc::from("local:operator"))
+            )
+        );
+        let key = CacheNamespace::Principal(Arc::from("apikey:0123456789abcdef"));
+        assert_eq!(
+            namespaces(Protocol::Http, Some(Arc::new(KeyHolder))),
+            (key.clone(), key)
+        );
+        assert_eq!(
+            namespaces(Protocol::Http, None),
+            (CacheNamespace::Public, CacheNamespace::Public)
+        );
+        assert_eq!(
+            namespaces(Protocol::Internal, Some(Arc::new(LocalPrincipal))),
+            (CacheNamespace::System, CacheNamespace::System)
+        );
+    }
+
     const PINNED_TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
     const TRACEPARENT_TRACE_ID: &str = "0af7651916cd43dd8448eb211c80319c";
     const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
@@ -977,6 +1038,47 @@ mod tests {
             .build();
 
         assert!(ctx.client_trace_id().is_none());
+    }
+
+    /// HTTP and Flight both build their request context from the request's
+    /// headers: a client's `no-cache` revalidates under the cache key a plain
+    /// request would read, including its own `Spice-Cache-Key`.
+    #[test]
+    fn no_cache_revalidates_under_the_request_cache_key_on_http_and_flight() {
+        for protocol in [Protocol::Http, Protocol::Flight, Protocol::FlightSQL] {
+            let mut headers = HeaderMap::new();
+            headers.append("cache-control", HeaderValue::from_static("no-cache"));
+            let ctx = RequestContextBuilder::new(protocol)
+                .from_headers(&headers)
+                .build();
+            let plain = RequestContextBuilder::new(protocol)
+                .from_headers(&HeaderMap::new())
+                .build();
+            assert_eq!(
+                ctx.cache_control.cache_key_type(),
+                plain.cache_control.cache_key_type(),
+                "{protocol:?}"
+            );
+            assert!(
+                matches!(ctx.cache_control, CacheControl::Revalidate(_)),
+                "{protocol:?}"
+            );
+
+            headers.append("Spice-Cache-Key", HeaderValue::from_static("foo"));
+            let ctx = RequestContextBuilder::new(protocol)
+                .from_headers(&headers)
+                .build();
+            assert_eq!(
+                ctx.cache_control,
+                CacheControl::Revalidate(CacheKeyType::ClientSupplied),
+                "{protocol:?}"
+            );
+            assert_eq!(
+                ctx.client_supplied_cache_key,
+                Some(String::from("foo")),
+                "{protocol:?}"
+            );
+        }
     }
 
     #[test]

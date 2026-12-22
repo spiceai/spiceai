@@ -12,7 +12,7 @@ Covers the automated tests added for the distributed-scheduler failover work
    - `try_acquire_job` refuses unknown jobs, self-owned jobs, and corrupt-status jobs.
    - `remove_job` deletes metadata then graph.
 
-2. **Failover integration tests** (`crates/runtime/tests/cluster/scheduler_failover.rs`)
+2. **Failover integration tests** (`crates/runtime-http/tests/cluster/scheduler_failover.rs`)
    — end-to-end: a distributed async query whose driving scheduler is lost is
    recovered by another scheduler sharing the same object-store job state and
    **driven to completion with correct results**.

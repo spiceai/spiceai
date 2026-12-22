@@ -24,7 +24,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 
 # The guards that read the workspace through `cargo_metadata()`.
-CARGO_METADATA_GUARDS = ("check_crate_layers.py", "check_module_reachability.py")
+CARGO_METADATA_GUARDS = (
+    "check_crate_layers.py",
+    "check_module_reachability.py",
+    "check_runtime_http_features.py",
+)
 
 failures = 0
 checks = 0

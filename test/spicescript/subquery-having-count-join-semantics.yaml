@@ -1,0 +1,99 @@
+name: subquery-having-count-join-semantics
+duration: 5s
+description: >
+  Over CSV datasets, a correlated scalar subquery over an aggregate without
+  GROUP BY applies its HAVING to every outer row, also when the HAVING is NULL
+  and when one query holds two such subqueries; a HAVING that reads an outer
+  column is refused. count(DISTINCT t.*) and count(t.*) on the nullable side
+  of an outer join are refused with a rewrite, and a NATURAL outer join with
+  no common column keeps its preserved rows. Answers are checked against
+  PostgreSQL. Under `runtime.query.memory_limit`, a nested loop join whose
+  build side does not fit fails instead of spilling.
+
+sources:
+  lake: { kind: files }
+  pg: { kind: postgres }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: subquery-having-count-join-semantics
+  runtime:
+    query: { memory_limit: 64MiB }
+  datasets:
+    - from: 'file://${sources.lake.path}/o/'
+      name: o
+      params: { file_format: csv }
+    - from: 'file://${sources.lake.path}/i/'
+      name: i
+      params: { file_format: csv }
+
+defaults:
+  expect: { oracle: pg }
+
+steps:
+  - generate:
+      lake:
+        table: o
+        rows: 12
+        seed: 316
+        format: csv
+        columns:
+          - { name: k, sequence: 1 }
+          - { name: v, int: [1, 50] }
+    mirror: pg
+  - generate:
+      lake:
+        table: i
+        rows: 24
+        seed: 317
+        format: csv
+        columns:
+          - { name: k, int: [1, 10] }
+          - { name: v, int: [1, 50], nulls: 0.2 }
+    mirror: pg
+  - start: {}
+
+  # The fixtures hold what the cases need: an outer key with no inner row, one
+  # with exactly one, one with several, and one with inner rows but no value
+  # below 30, for which the third HAVING below is NULL.
+  - query: >-
+      SELECT bool_or(n = 0) AS none, bool_or(n = 1) AS one, bool_or(n > 1) AS several,
+        bool_or(n > 0 AND low IS NULL) AS null_having
+      FROM (SELECT o.k, count(i.k) AS n, max(CASE WHEN i.v < 30 THEN i.v END) AS low FROM o LEFT JOIN i ON i.k = o.k GROUP BY o.k) c
+    expect: { rows: [['true', 'true', 'true', 'true']] }
+
+  # A lifted HAVING applies to every value of the subquery: a constant, a
+  # value that is NULL over no rows, and a HAVING that is NULL.
+  - query: SELECT o.k, (SELECT max(i.v) FROM i WHERE i.k = o.k HAVING count(*) < 2) AS m FROM o
+  - query: SELECT o.k, (SELECT true FROM i WHERE i.k = o.k HAVING count(*) = 0) AS t FROM o
+  - query: >-
+      SELECT o.k, (SELECT count(*) FROM i WHERE i.k = o.k
+        HAVING count(*) = 0 OR max(CASE WHEN i.v < 30 THEN i.v END) > 25) AS c
+      FROM o
+  - query: >-
+      SELECT o.k,
+        (SELECT count(*) FROM i WHERE i.k = o.k HAVING count(*) < 2) AS a,
+        (SELECT count(*) FROM i WHERE i.k = o.k HAVING count(*) < 3) AS b
+      FROM o
+  - query: SELECT o.k, (SELECT count(*) FROM i WHERE i.k = o.k HAVING count(*) < o.k) AS c FROM o
+    expect-error: a HAVING or filter above a count-like aggregate reads outer columns
+
+  # count(DISTINCT t.*) is refused; the row-value form it names counts distinct rows.
+  - query: SELECT count(DISTINCT i.*) AS n FROM i
+    expect-error: count(DISTINCT (a, b))
+  - query: SELECT count(DISTINCT (i.k, i.v)) AS n FROM i
+
+  # count(t.*) is refused on the nullable side of an outer join, and allowed on the preserved side.
+  - query: SELECT o.k, count(i.*) AS n FROM o LEFT JOIN i ON i.k = o.k GROUP BY o.k
+    expect-error: is on the nullable side of an outer join
+  - query: SELECT count(o.*) AS n_o, count(*) AS n, count(i.k) AS n_i FROM o LEFT JOIN i ON i.k = o.k
+
+  # A NATURAL outer join with no common column joins ON true: an empty other side keeps every preserved row.
+  - query: SELECT * FROM o NATURAL LEFT JOIN (SELECT k AS y FROM i WHERE false) e
+  - query: SELECT * FROM o NATURAL FULL JOIN (SELECT k AS y FROM i WHERE false) e
+  - query: SELECT o.k, e.y FROM o NATURAL JOIN (SELECT 7 AS y) e
+
+  # A nested loop join whose build side does not fit in the memory limit fails instead of spilling.
+  - query: SELECT count(*) AS n FROM generate_series(1, 20000000) AS t1(v1) LEFT JOIN generate_series(1, 1) AS t2(v2) ON (t1.v1 + t2.v2) > 0
+    expect-error: Additional allocation failed for NestedLoopJoinLoad

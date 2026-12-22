@@ -187,9 +187,7 @@ pub(crate) fn build_sink(
     on_delivery_error: OnDeliveryError,
     params: Option<&spicepod::param::Params>,
 ) -> runtime_drasi::Result<Arc<DrasiSink>> {
-    let params = params
-        .map(spicepod::param::Params::as_string_map)
-        .unwrap_or_default();
+    let params = params.map_or_default(spicepod::param::Params::as_string_map);
 
     let transport = match transport {
         DrasiTransportSpec::Http => TransportConfig::Http {
@@ -388,7 +386,7 @@ pub(crate) async fn forward_change_envelope(
     // Materialize a deferred batch here, off this async worker — the same
     // trade-off the index decorator makes, for the same reason: a large deferred
     // burst would otherwise stall the stream while it is built.
-    let (committer, batch, is_dataset_ready, history_unavailable) =
+    let (committer, batch, is_dataset_ready, history_unavailable, snapshot_rows) =
         envelope.into_parts_offloaded().await?;
 
     let data = batch.data_batch();
@@ -452,6 +450,7 @@ pub(crate) async fn forward_change_envelope(
         batch,
         is_dataset_ready,
         history_unavailable,
+        snapshot_rows,
     ))
 }
 

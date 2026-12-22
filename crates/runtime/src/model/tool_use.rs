@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 #![allow(clippy::missing_errors_doc)]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use std::pin::Pin;
@@ -28,13 +28,14 @@ use async_openai::error::OpenAIError;
 use async_openai::types::chat::{
     ChatChoiceLogprobs, ChatChoiceStream, ChatCompletionMessageToolCall,
     ChatCompletionMessageToolCallChunk, ChatCompletionMessageToolCalls,
-    ChatCompletionRequestAssistantMessage, ChatCompletionRequestAssistantMessageArgs,
-    ChatCompletionRequestMessage, ChatCompletionRequestToolMessageArgs,
-    ChatCompletionResponseStream, ChatCompletionTool, ChatCompletionToolChoiceOption,
-    ChatCompletionTools, CompletionTokensDetails, CompletionUsage, CreateChatCompletionRequest,
-    CreateChatCompletionResponse, CreateChatCompletionStreamResponse, FinishReason, FunctionCall,
-    FunctionCallStream, FunctionObject, FunctionType, PromptTokensDetails, ResponseFormat,
-    ToolChoiceAllowedMode, ToolChoiceOptions,
+    ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage,
+    ChatCompletionRequestSystemMessage, ChatCompletionRequestSystemMessageArgs,
+    ChatCompletionRequestSystemMessageContent, ChatCompletionRequestSystemMessageContentPart,
+    ChatCompletionRequestToolMessageArgs, ChatCompletionResponseStream, ChatCompletionTool,
+    ChatCompletionToolChoiceOption, ChatCompletionTools, CompletionTokensDetails, CompletionUsage,
+    CreateChatCompletionRequest, CreateChatCompletionResponse, CreateChatCompletionStreamResponse,
+    FinishReason, FunctionCall, FunctionCallStream, FunctionObject, FunctionType,
+    PromptTokensDetails, ResponseFormat, ToolChoiceAllowedMode, ToolChoiceOptions,
 };
 
 use async_trait::async_trait;
@@ -42,6 +43,10 @@ use futures::{Stream, StreamExt};
 use pin_project::pin_project;
 use serde_json::Value;
 
+use runtime_auth::AuthRequestContext;
+use runtime_auth::anonymous::{HOW_TO_WRITE, READ_ONLY_BECAUSE};
+use runtime_tools::builtin::list_datasets::catalog_prompt_from_tool;
+use runtime_tools::result::{ResultBudget, tool_result_text, with_budget};
 use tokio::sync::mpsc;
 use tools::SpiceModelTool;
 use tracing::{Instrument, Span};
@@ -50,6 +55,7 @@ use super::tool_trace::{
     CallerScope, PendingTurn, StreamedReply, ToolTraceStore, returned_message,
 };
 use crate::model::ModelContextExtension;
+use crate::model::wrapper::defaults::ToolOffer;
 use crate::tools::utils::tool_call_error_response;
 use llms::progress::Progress;
 use runtime_request_context::{AsyncMarker, RequestContext};
@@ -89,6 +95,95 @@ pub(crate) fn warn_if_over_tool_call_limit(model: &str, requested: usize) {
     }
 }
 
+/// The error for a request whose `tool_choice` requires a call to one of `tools`, Spice tools
+/// that can write, none of which its caller may call, so none was offered to the model.
+/// `has_credentials` is whether the request carried credentials, which then do not allow write
+/// access; a request without any is served read-only.
+pub(crate) fn withheld_tool_choice_message(tools: &[String], has_credentials: bool) -> String {
+    let (required, which, what) = match tools {
+        [tool] => (
+            format!("tool '{tool}'"),
+            "which this request may not call",
+            "the tool",
+        ),
+        [first @ .., last] => (
+            format!(
+                "one of the tools {} or '{last}'",
+                first.iter().map(|tool| format!("'{tool}'")).join(", ")
+            ),
+            "none of which this request may call",
+            "each",
+        ),
+        [] => (
+            "a tool".to_string(),
+            "which this request may not call",
+            "the tool",
+        ),
+    };
+    let (why, fix) = if has_credentials {
+        (
+            "the credentials on this request do not allow write access".to_string(),
+            "retry with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`). See https://spiceai.org/docs/api/auth".to_string(),
+        )
+    } else {
+        (
+            format!(
+                "the request has no credentials, which this runtime serves read-only {READ_ONLY_BECAUSE}"
+            ),
+            format!("retry with write access. {HOW_TO_WRITE}"),
+        )
+    };
+    format!(
+        "`tool_choice` requires a call to {required}, {which}: {what} can change data or act outside Spice, and {why}. Name a tool this request may call in `tool_choice`, or {fix}"
+    )
+}
+
+/// The refusal of a request whose `tool_choice` requires a call to one of `tools`, which the
+/// caller of the current request may not call (see [`withheld_tool_choice_message`]).
+pub(crate) async fn withheld_tool_choice_error(tools: &[String]) -> OpenAIError {
+    let context = RequestContext::current(AsyncMarker::new().await);
+    let has_credentials = AuthRequestContext::auth_principal(context.as_ref()).is_some();
+    OpenAIError::InvalidArgument(withheld_tool_choice_message(tools, has_credentials))
+}
+
+/// The names, as the model knows them, of the Spice `tools` a caller that `can_write` is not
+/// offered: those that can write, to a caller without write access (see
+/// [`ToolUsingChat::runtime_tools`]). A name the request offers anyway, which `offered` says,
+/// such as the client's own function of that name, is not withheld.
+pub(crate) fn withheld_tool_names(
+    tools: &[Arc<dyn SpiceModelTool>],
+    can_write: bool,
+    offered: impl Fn(&str) -> bool,
+) -> HashSet<String> {
+    if can_write {
+        return HashSet::new();
+    }
+    tools
+        .iter()
+        .filter(|t| t.access() != ::tools::ToolAccess::ReadOnly)
+        .map(|t| encode_tool_name(t.name().as_ref()))
+        .filter(|name| !offered(name))
+        .collect()
+}
+
+/// Takes the entries of `allowed`, an `allowed_tools` list, that name one of the `withheld`
+/// tools, by the name `name_of` reads from an entry, out of the list, and returns their names.
+pub(crate) fn take_withheld(
+    allowed: &mut Vec<Value>,
+    withheld: &HashSet<String>,
+    name_of: impl Fn(&Value) -> Option<&str>,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    allowed.retain(|tool| match name_of(tool) {
+        Some(name) if withheld.contains(name) => {
+            removed.push(name.to_string());
+            false
+        }
+        _ => true,
+    });
+    removed
+}
+
 pub struct ToolUsingChat {
     inner_chat: Arc<dyn Chat>,
     tools: Vec<Arc<dyn SpiceModelTool>>,
@@ -123,10 +218,29 @@ impl ToolUsingChat {
         }
     }
 
+    /// The budget for one tool result, sized from the model's context window.
+    async fn result_budget(&self) -> ResultBudget {
+        ResultBudget::for_context_window(self.inner_chat.token_limits().await.context_window)
+    }
+
+    /// The tools that this model sends the provider with a request.
     #[must_use]
-    pub fn runtime_tools(&self) -> Vec<ChatCompletionTool> {
+    pub fn tool_offer(&self) -> ToolOffer {
+        if self.tools.is_empty() || self.recursion_limit == Some(0) {
+            ToolOffer::RequestOnly
+        } else {
+            ToolOffer::WithRuntimeTools
+        }
+    }
+
+    /// The runtime tools offered to the model for a caller that `can_write`: every read-only
+    /// tool, and the read-write tools only to a caller with write access, so the model is not
+    /// offered a tool its caller would be refused.
+    #[must_use]
+    pub fn runtime_tools(&self, can_write: bool) -> Vec<ChatCompletionTool> {
         self.tools
             .iter()
+            .filter(|t| can_write || t.access() == ::tools::ToolAccess::ReadOnly)
             .map(|t| ChatCompletionTool {
                 function: FunctionObject {
                     strict: t.strict(),
@@ -138,56 +252,18 @@ impl ToolUsingChat {
             .collect_vec()
     }
 
-    /// Create a new [`CreateChatCompletionRequest`] with the system prompt injected as the first message.
+    /// `req` with a system message naming the datasets the model can query, so that it can write
+    /// a query without first calling `list_datasets` (see [`catalog_prompt`]).
     async fn prepare_req(
         &self,
         mut req: CreateChatCompletionRequest,
     ) -> Result<CreateChatCompletionRequest, OpenAIError> {
-        if let Some(list_datasets) = self.tools.iter().find(|t| t.name() == "list_datasets") {
-            let list_dataset_messages = self.create_list_dataset_messages(list_datasets).await?;
-            req.messages =
-                insert_initial_tools(req.messages, "list_datasets", &list_dataset_messages);
+        if let Some(list_datasets) = self.tools.iter().find(|t| t.name() == "list_datasets")
+            && let Some(catalog) = catalog_prompt_from_tool(list_datasets.as_ref()).await
+        {
+            req.messages = insert_catalog_message(req.messages, catalog)?;
         }
-
         Ok(req)
-    }
-
-    /// Create the messagges expected from a model if it has called the `list_datasets` tool, and recieved a response.
-    /// This is useful to prime the model as if it has already asked to list the available datasets.
-    async fn create_list_dataset_messages(
-        &self,
-        list_datasets: &Arc<dyn SpiceModelTool>,
-    ) -> Result<Vec<ChatCompletionRequestMessage>, OpenAIError> {
-        let t_resp = match list_datasets.call("").await {
-            Ok(resp) => resp,
-            Err(e) => {
-                let tool_name = list_datasets.name();
-                let error = e.to_string();
-                tracing::warn!(
-                    "Tool '{tool_name}' failed while creating initial tool-use messages: {error}"
-                );
-                tool_call_error_response(tool_name.as_ref(), error)
-            }
-        };
-        Ok(vec![
-            ChatCompletionRequestAssistantMessageArgs::default()
-                .tool_calls(vec![ChatCompletionMessageToolCalls::Function(
-                    ChatCompletionMessageToolCall {
-                        id: "initial_list_datasets".to_string(),
-                        function: FunctionCall {
-                            name: list_datasets.name().to_string(),
-                            arguments: String::new(),
-                        },
-                    },
-                )])
-                .build()?
-                .into(),
-            ChatCompletionRequestToolMessageArgs::default()
-                .content(t_resp.to_string())
-                .tool_call_id("initial_list_datasets".to_string())
-                .build()?
-                .into(),
-        ])
     }
 
     /// Check if a tool call is a spiced runtime tool.
@@ -201,46 +277,52 @@ impl ToolUsingChat {
     /// Call a spiced runtime tool.
     ///
     /// Return the result as a JSON value.
+    #[expect(
+        clippy::manual_assert,
+        reason = "if cfg!(...) is intentionally conditional on feature flag"
+    )]
     async fn call_tool(&self, tool_call: &ChatCompletionMessageToolCall) -> Value {
-        match self.as_spiced_tool(tool_call) {
-            Some(t) => match t.call(&tool_call.function.arguments).await {
-                Ok(v) => {
-                    tracing::info!(
-                        target: "task_history",
-                        progress = Progress::log()
-                            .id(Some(tool_call.id.clone()))
-                            .title(format!("'{}' tool completed successfully", tool_call.function.name))
-                            .json_content(v.clone())
-                            .to_jsonl(),
-                    );
-                    v
-                }
-                Err(e) => {
-                    tracing::info!(
-                        target: "task_history",
-                        progress = Progress::error()
-                            .id(Some(tool_call.id.clone()))
-                            .title(format!("'{}' tool completed unsuccessfully", tool_call.function.name))
-                            .content(e.to_string())
-                            .to_jsonl(),
-                    );
-                    tool_call_error_response(t.name().as_ref(), e)
-                }
-            },
-            None => {
-                // All calls to `call_tool` should have previously checked that `tool_call` has an associated tool.
-                if cfg!(feature = "dev") {
-                    panic!(
-                        "Tool '{}' was provided to LLM, but now no longer exists. This should not be possible.",
-                        tool_call.function.name
-                    );
-                } else {
-                    tracing::warn!(
-                        "Tool '{}' was provided to LLM, but now no longer exists. This should not be possible.",
-                        tool_call.function.name
-                    );
-                    Value::Null
-                }
+        let Some(t) = self.as_spiced_tool(tool_call) else {
+            // All calls to `call_tool` should have previously checked that `tool_call` has an associated tool.
+            if cfg!(feature = "dev") {
+                panic!(
+                    "Tool '{}' was provided to LLM, but now no longer exists. This should not be possible.",
+                    tool_call.function.name
+                );
+            }
+            tracing::warn!(
+                "Tool '{}' was provided to LLM, but now no longer exists. This should not be possible.",
+                tool_call.function.name
+            );
+            return Value::Null;
+        };
+        match with_budget(
+            self.result_budget().await,
+            t.call(&tool_call.function.arguments),
+        )
+        .await
+        {
+            Ok(v) => {
+                tracing::info!(
+                    target: "task_history",
+                    progress = Progress::log()
+                        .id(Some(tool_call.id.clone()))
+                        .title(format!("'{}' tool completed successfully", tool_call.function.name))
+                        .json_content(v.clone())
+                        .to_jsonl(),
+                );
+                v
+            }
+            Err(e) => {
+                tracing::info!(
+                    target: "task_history",
+                    progress = Progress::error()
+                        .id(Some(tool_call.id.clone()))
+                        .title(format!("'{}' tool completed unsuccessfully", tool_call.function.name))
+                        .content(e.to_string())
+                        .to_jsonl(),
+                );
+                tool_call_error_response(t.name().as_ref(), e)
             }
         }
     }
@@ -335,7 +417,7 @@ impl ToolUsingChat {
             .iter()
             .map(|(tool_call, response_content)| {
                 Ok(ChatCompletionRequestToolMessageArgs::default()
-                    .content(response_content.to_string())
+                    .content(tool_result_text(response_content).into_owned())
                     .tool_call_id(tool_call.id.clone())
                     .build()?
                     .into())
@@ -364,7 +446,9 @@ impl ToolUsingChat {
             }) {
                 tracing::debug!("User asked for no tools, calling inner chat model");
                 return Ok(ToolLoopResponse::without_tools(
-                    self.inner_chat.chat_request(req).await?,
+                    self.inner_chat
+                        .chat_request(without_orphan_tool_choice(req))
+                        .await?,
                 ));
             }
 
@@ -373,12 +457,14 @@ impl ToolUsingChat {
                     "Tool-use recursion limit reached. Will call model, but not process further"
                 );
                 return Ok(ToolLoopResponse::without_tools(
-                    self.inner_chat.chat_request(req).await?,
+                    self.inner_chat
+                        .chat_request(without_orphan_tool_choice(req))
+                        .await?,
                 ));
             }
 
             // Append spiced runtime tools to the request.
-            let inner_req = self.add_runtime_tools(&req);
+            let inner_req = self.add_runtime_tools(&req).await?;
 
             let resp = self.inner_chat.chat_request(inner_req.clone()).await?;
             let usage = resp.usage.clone();
@@ -438,9 +524,17 @@ impl ToolUsingChat {
         .await
     }
 
-    /// Add the spice runtime tools to a list of tools (may contain external tools too), and ensure no duplicates.
-    fn add_runtime_tools(&self, req: &CreateChatCompletionRequest) -> CreateChatCompletionRequest {
-        let mut runtime_tools = self.runtime_tools();
+    /// Add the spice runtime tools the caller of the current request may call to a list of tools
+    /// (may contain external tools too), and ensure no duplicates. The request's `tool_choice`
+    /// keeps only the tools offered (see [`tool_choice_without_withheld`]), and one that requires
+    /// a Spice tool the caller may not call is refused. A request left with no tools sends none,
+    /// and so no tool choice either.
+    async fn add_runtime_tools(
+        &self,
+        req: &CreateChatCompletionRequest,
+    ) -> Result<CreateChatCompletionRequest, OpenAIError> {
+        let can_write = ::tools::caller_can_write().await;
+        let mut runtime_tools = self.runtime_tools(can_write);
         if let Some(ref request_tools) = req.tools {
             runtime_tools.extend(request_tools.iter().filter_map(|t| match t {
                 ChatCompletionTools::Function(f) => Some(f.clone()),
@@ -451,13 +545,24 @@ impl ToolUsingChat {
         runtime_tools.sort_by(|a, b| a.function.name.cmp(&b.function.name));
         runtime_tools.dedup_by(|a, b| a.function.name == b.function.name);
         let mut req = req.clone();
+        let withheld = withheld_tool_names(&self.tools, can_write, |name| {
+            runtime_tools.iter().any(|t| t.function.name == name)
+        });
+        req.tool_choice = match tool_choice_without_withheld(req.tool_choice.take(), &withheld) {
+            Ok(choice) => choice,
+            Err(required) => return Err(withheld_tool_choice_error(&required).await),
+        };
+        if runtime_tools.is_empty() {
+            req.tools = None;
+            return Ok(without_orphan_tool_choice(req));
+        }
         req.tools = Some(
             runtime_tools
                 .into_iter()
                 .map(ChatCompletionTools::Function)
                 .collect(),
         );
-        req
+        Ok(req)
     }
 
     /// Streams the completion of `req`, running Spice tools as the model calls them. Every round
@@ -473,18 +578,24 @@ impl ToolUsingChat {
             .as_ref()
             .is_some_and(|c| *c == ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::None))
         {
-            return self.inner_chat.chat_stream(req).await;
+            return self
+                .inner_chat
+                .chat_stream(without_orphan_tool_choice(req))
+                .await;
         }
 
         if self.recursion_limit.is_some_and(|f| f == 0) {
             tracing::debug!(
                 "Tool-use recursion limit reached. Will call model, but not process further"
             );
-            return self.inner_chat.chat_stream(req).await;
+            return self
+                .inner_chat
+                .chat_stream(without_orphan_tool_choice(req))
+                .await;
         }
 
         // Append spiced runtime tools to the request. Avoid clone if no runtime tools.
-        let updated_req = self.add_runtime_tools(&req);
+        let updated_req = self.add_runtime_tools(&req).await?;
         let s = self.inner_chat.chat_stream(updated_req.clone()).await?;
 
         Ok(make_a_stream(
@@ -534,6 +645,10 @@ impl HiddenMessages {
 #[deny(clippy::missing_trait_methods)]
 #[async_trait]
 impl Chat for ToolUsingChat {
+    async fn token_limits(&self) -> llms::chat::TokenLimits {
+        self.inner_chat.token_limits().await
+    }
+
     async fn run(&self, prompt: String) -> ChatResult<Option<String>> {
         self.inner_chat.run(prompt).await
     }
@@ -618,7 +733,7 @@ impl Chat for ToolUsingChat {
         self.inner_chat.as_sql()
     }
 
-    /// Override health endpoint to 1. avoid passing tools in request, 2. pre-calling `list_datasets` in [`ToolUsingChat::prepare_req`].
+    /// Override health endpoint to 1. avoid passing tools in request, 2. listing datasets in [`ToolUsingChat::prepare_req`].
     async fn health(&self) -> ChatResult<()> {
         self.inner_chat.health().await
     }
@@ -633,7 +748,7 @@ fn create_new_recursive_req(
 ) -> CreateChatCompletionRequest {
     let mut new_req = req.clone();
     new_req.messages = new_msg;
-    new_req.tool_choice = Some(next_round_tool_choice(new_req.tool_choice.take()));
+    new_req.tool_choice = next_round_tool_choice(new_req.tool_choice.take());
 
     // Adjust input `max_completion_tokens` if usage is known to ensure we don't exceed the limit.
     if let Some(max_completion_tokens) = new_req.max_completion_tokens
@@ -654,31 +769,88 @@ fn create_new_recursive_req(
 /// mode. Re-sending it would force a call on every round until
 /// `tool_recursion_limit` runs out, and the turn could never end in an answer.
 ///
-/// An unset choice becomes `auto` too: the model's Spicepod `tool_choice` default is
-/// filled into an unset choice on every round, below this loop.
+/// Any other choice, unset included, stays as it is: the Spicepod's `tool_choice` default is
+/// already in the request, and a round that changes the choice can lose the provider's prompt
+/// cache (Anthropic keys its cache of messages on `tool_choice`).
 fn next_round_tool_choice(
     choice: Option<ChatCompletionToolChoiceOption>,
-) -> ChatCompletionToolChoiceOption {
+) -> Option<ChatCompletionToolChoiceOption> {
     match choice {
-        None => ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::Auto),
         Some(
             ChatCompletionToolChoiceOption::Function(_)
             | ChatCompletionToolChoiceOption::Custom(_)
             | ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::Required),
         ) => {
             tracing::debug!("Not forcing a tool call again after a round that made one.");
-            ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::Auto)
+            Some(ChatCompletionToolChoiceOption::Mode(
+                ToolChoiceOptions::Auto,
+            ))
         }
         Some(ChatCompletionToolChoiceOption::AllowedTools(mut allowed)) => {
             allowed.allowed_tools.mode = ToolChoiceAllowedMode::Auto;
-            ChatCompletionToolChoiceOption::AllowedTools(allowed)
+            Some(ChatCompletionToolChoiceOption::AllowedTools(allowed))
         }
-        Some(
-            choice @ ChatCompletionToolChoiceOption::Mode(
-                ToolChoiceOptions::Auto | ToolChoiceOptions::None,
-            ),
-        ) => choice,
+        unforced @ (None
+        | Some(ChatCompletionToolChoiceOption::Mode(
+            ToolChoiceOptions::Auto | ToolChoiceOptions::None,
+        ))) => unforced,
     }
+}
+
+/// `choice`, the `tool_choice` of a request whose caller is not offered the Spice tools named in
+/// `withheld`, naming only tools the provider is offered: an `allowed_tools` list loses the
+/// withheld tools and keeps the rest in its mode, and one that allowed only withheld tools lets
+/// the model call none in `auto` mode. A choice that requires a call to a withheld tool, a named
+/// function or such a list in `required` mode, is `Err` with the tools it requires, for the
+/// request to be refused: the provider would reject a choice naming a tool it was not offered,
+/// and dropping it would answer without the call the client required.
+fn tool_choice_without_withheld(
+    choice: Option<ChatCompletionToolChoiceOption>,
+    withheld: &HashSet<String>,
+) -> Result<Option<ChatCompletionToolChoiceOption>, Vec<String>> {
+    match choice {
+        Some(ChatCompletionToolChoiceOption::Function(named))
+            if withheld.contains(&named.function.name) =>
+        {
+            Err(vec![named.function.name])
+        }
+        Some(ChatCompletionToolChoiceOption::AllowedTools(mut choice)) => {
+            let allowed = &mut choice.allowed_tools;
+            let removed = take_withheld(&mut allowed.tools, withheld, allowed_function_name);
+            if removed.is_empty() || !allowed.tools.is_empty() {
+                Ok(Some(ChatCompletionToolChoiceOption::AllowedTools(choice)))
+            } else if allowed.mode == ToolChoiceAllowedMode::Required {
+                Err(removed)
+            } else {
+                Ok(Some(ChatCompletionToolChoiceOption::Mode(
+                    ToolChoiceOptions::None,
+                )))
+            }
+        }
+        choice => Ok(choice),
+    }
+}
+
+/// The function an entry of a Chat Completions `allowed_tools` list names:
+/// `{"type": "function", "function": {"name": ...}}`.
+fn allowed_function_name(tool: &Value) -> Option<&str> {
+    if tool.get("type")?.as_str()? != "function" {
+        return None;
+    }
+    tool.get("function")?.get("name")?.as_str()
+}
+
+/// `req` without its `tool_choice` and `parallel_tool_calls` when it offers no tools: a request
+/// with `tool_choice: none` that gets no runtime tools, or the last round of a streamed tool loop
+/// once `tool_recursion_limit` is reached (that round is built from the client's request, which
+/// may carry a `tool_choice` and no tools), would otherwise carry tool settings and no tools,
+/// which a provider rejects (issue #14821).
+fn without_orphan_tool_choice(mut req: CreateChatCompletionRequest) -> CreateChatCompletionRequest {
+    if req.tools.as_ref().is_none_or(Vec::is_empty) {
+        req.tool_choice = None;
+        req.parallel_tool_calls = None;
+    }
+    req
 }
 
 /// What goes between the text a model wrote beside a tool call and the first text of the answer
@@ -806,54 +978,49 @@ pub fn combine_opt_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
     }
 }
 
-// Ensure that `tool_messages` have been added to `messages` after all initial developer/system messages and after initial user messages (i.e. not including user messages after assistant messages).
-fn insert_initial_tools(
-    messages: Vec<ChatCompletionRequestMessage>,
-    tool_name: &str,
-    tool_messages: &[ChatCompletionRequestMessage],
-) -> Vec<ChatCompletionRequestMessage> {
-    // Do not add `tool_messages` if already in `messages`.
-    if messages.iter().any(|m| {
-        let ChatCompletionRequestMessage::Assistant(ChatCompletionRequestAssistantMessage {
-            tool_calls: Some(tools),
+/// `messages` with a system message holding `catalog`, after the leading system and developer
+/// messages (the Spicepod `system_prompt` and the client's), and before the conversation. A
+/// conversation that already holds the same message, as text or as one of its text parts, keeps
+/// the one it has.
+fn insert_catalog_message(
+    mut messages: Vec<ChatCompletionRequestMessage>,
+    catalog: String,
+) -> Result<Vec<ChatCompletionRequestMessage>, OpenAIError> {
+    let is_catalog = |m: &ChatCompletionRequestMessage| match m {
+        ChatCompletionRequestMessage::System(ChatCompletionRequestSystemMessage {
+            content: ChatCompletionRequestSystemMessageContent::Text(text),
             ..
-        }) = m
-        else {
-            return false;
-        };
-        tools.iter().any(|t| match t {
-            ChatCompletionMessageToolCalls::Function(call) => call.function.name == tool_name,
-            ChatCompletionMessageToolCalls::Custom(_) => false,
-        })
-    }) {
-        return messages;
+        }) => *text == catalog,
+        ChatCompletionRequestMessage::System(ChatCompletionRequestSystemMessage {
+            content: ChatCompletionRequestSystemMessageContent::Array(parts),
+            ..
+        }) => parts
+            .iter()
+            .any(|ChatCompletionRequestSystemMessageContentPart::Text(part)| part.text == catalog),
+        _ => false,
+    };
+    if messages.iter().any(is_catalog) {
+        return Ok(messages);
     }
-
-    // Find index to insert at
-    let idx = messages
+    let at = messages
         .iter()
-        .enumerate()
-        .find_map(|(i, m)| {
-            if matches!(
+        .position(|m| {
+            !matches!(
                 m,
-                ChatCompletionRequestMessage::Assistant(_)
-                    | ChatCompletionRequestMessage::Tool(_)
-                    | ChatCompletionRequestMessage::Function(_)
-            ) {
-                return Some(i);
-            }
-            None
+                ChatCompletionRequestMessage::System(_)
+                    | ChatCompletionRequestMessage::Developer(_)
+            )
         })
         .unwrap_or(messages.len());
-
-    let Some((a, b)) = messages.split_at_checked(idx) else {
-        return messages;
-    };
-
-    [a, tool_messages, b].concat()
+    let message = ChatCompletionRequestSystemMessageArgs::default()
+        .content(catalog)
+        .build()?;
+    messages.insert(at, message.into());
+    Ok(messages)
 }
 
 struct CustomStream {
+    _producer: tokio_util::task::AbortOnDropHandle<()>,
     receiver: mpsc::Receiver<Result<CreateChatCompletionStreamResponse, OpenAIError>>,
 }
 
@@ -873,7 +1040,7 @@ enum ChoiceDisposition {
     /// The model finished a tool call: run the Spice tools it named and stream the
     /// follow-up answer in place of this choice.
     RunTools,
-    /// Nothing in the choice is for the caller: no finish and no content.
+    /// Nothing in the choice is for the caller: no finish, no content and no reasoning.
     Drop,
 }
 
@@ -887,20 +1054,22 @@ enum ChoiceDisposition {
 /// the stream ended on `finish_reason: tool_calls` although the tool had run and
 /// the answer was complete, and a chunk carrying both content and `stop` was
 /// forwarded twice.
+///
+/// A chunk carrying only reasoning is forwarded as it arrives, in every round, so a
+/// reasoning model's thinking streams before its answer or its tool calls.
 fn choice_disposition(choice: &ChatChoiceStream) -> ChoiceDisposition {
     match choice.finish_reason {
         Some(FinishReason::ToolCalls) => ChoiceDisposition::RunTools,
         Some(_) => ChoiceDisposition::Forward,
-        None if choice.delta.content.is_some() => ChoiceDisposition::Forward,
+        None if choice.delta.content.is_some() || choice.delta.reasoning_content.is_some() => {
+            ChoiceDisposition::Forward
+        }
         None => ChoiceDisposition::Drop,
     }
 }
 
 /// Passes `stream` through to the client, and records `turn` in `traces` once the stream ends:
 /// unless it yielded an error, or the request was cancelled first.
-///
-/// The stream is drained even after its client goes away (see `http::v1::chat`), and the
-/// request's cancellation is what tells such a turn apart from one the client received whole.
 fn record_turn_at_end(
     mut stream: ChatCompletionResponseStream,
     traces: Arc<ToolTraceStore>,
@@ -943,7 +1112,7 @@ fn make_a_stream(
         .unwrap_or(false);
     let wants_logprobs = req.logprobs == Some(true);
 
-    tokio::spawn(
+    let producer = tokio::spawn(
         request_context
             .scope(async move {
                 // Ordered by (choice index, tool call index), so the calls run, and go back to
@@ -1213,7 +1382,10 @@ fn make_a_stream(
             })
             .instrument(span),
     );
-    Box::pin(CustomStream { receiver }) as ChatCompletionResponseStream
+    Box::pin(CustomStream {
+        receiver,
+        _producer: tokio_util::task::AbortOnDropHandle::new(producer),
+    }) as ChatCompletionResponseStream
 }
 
 /// Takes the tool calls of the choice at `choice_index`, accumulated from its chunks, in call
@@ -1314,12 +1486,12 @@ impl<S: Stream> Stream for InferenceTrackingStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::wrapper::defaults::RequestDefaults;
     use async_openai::types::chat::{
         ChatCompletionAllowedTools, ChatCompletionAllowedToolsChoice,
         ChatCompletionMessageToolCall, ChatCompletionNamedToolChoiceCustom,
         ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestSystemMessageArgs,
-        ChatCompletionRequestToolMessageArgs, ChatCompletionRequestUserMessageArgs, CustomName,
-        FunctionCall,
+        ChatCompletionRequestUserMessageArgs, CustomName, FunctionCall,
     };
     use runtime_auth::{AuthPrincipalRef, AuthRequestContext};
     use runtime_request_context::Protocol;
@@ -1337,6 +1509,26 @@ mod tests {
         assert_eq!(
             tool_calls_over_limit_warning("chatm", 20_000),
             "Model 'chatm' made 20000 tool calls in one response, more than the 64 Spice runs from one response, so Spice ran the first 64 and told the model the other 19936 did not run. If the model needs more, prompt it to make fewer tool calls at once. See: https://spiceai.org/docs/features/large-language-models/tools"
+        );
+    }
+
+    /// The refusal of a `tool_choice` that requires a Spice tool its caller may not call names
+    /// the tools, says why the caller may not call them, and says what to do instead, for a
+    /// caller whose credentials only read and for one with none.
+    #[test]
+    fn the_withheld_tool_choice_error_names_the_tools_why_and_the_fix() {
+        let tools = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            withheld_tool_choice_message(&tools(&["store_note"]), true),
+            "`tool_choice` requires a call to tool 'store_note', which this request may not call: the tool can change data or act outside Spice, and the credentials on this request do not allow write access. Name a tool this request may call in `tool_choice`, or retry with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`). See https://spiceai.org/docs/api/auth"
+        );
+        assert_eq!(
+            withheld_tool_choice_message(&tools(&["store_note"]), false),
+            "`tool_choice` requires a call to tool 'store_note', which this request may not call: the tool can change data or act outside Spice, and the request has no credentials, which this runtime serves read-only because it reached Spice over the network or through a proxy and `runtime.auth` is not configured. Name a tool this request may call in `tool_choice`, or retry with write access. Configure `runtime.auth` with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`) and send it with the request. See https://spiceai.org/docs/api/auth"
+        );
+        assert_eq!(
+            withheld_tool_choice_message(&tools(&["store_note", "send_alert", "run_job"]), true),
+            "`tool_choice` requires a call to one of the tools 'store_note', 'send_alert' or 'run_job', none of which this request may call: each can change data or act outside Spice, and the credentials on this request do not allow write access. Name a tool this request may call in `tool_choice`, or retry with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`). See https://spiceai.org/docs/api/auth"
         );
     }
 
@@ -1407,10 +1599,17 @@ mod tests {
     }
 
     #[test]
-    fn a_choice_without_a_finish_is_forwarded_only_when_it_carries_content() {
+    fn a_choice_without_a_finish_is_forwarded_only_when_it_carries_content_or_reasoning() {
         assert_eq!(
             choice_disposition(&stream_choice(
                 r#"{"index":0,"delta":{"content":"The table has "}}"#
+            )),
+            ChoiceDisposition::Forward
+        );
+        // A reasoning model thinks before it answers or calls a tool: its thinking streams.
+        assert_eq!(
+            choice_disposition(&stream_choice(
+                r#"{"index":0,"delta":{"reasoning_content":"I need the orders table"}}"#
             )),
             ChoiceDisposition::Forward
         );
@@ -1441,10 +1640,11 @@ mod tests {
             None
         }
 
-        async fn call(
-            &self,
-            _arg: &str,
-        ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        fn access(&self) -> ::tools::ToolAccess {
+            ::tools::ToolAccess::ReadOnly
+        }
+
+        async fn run(&self, _arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(json!([{ "rows": 3 }]))
         }
@@ -1752,14 +1952,6 @@ mod tests {
         assert_eq!(provider.messages(1), follow_up_messages("Let me check."));
     }
 
-    fn create_system_message(content: &str) -> ChatCompletionRequestMessage {
-        ChatCompletionRequestSystemMessageArgs::default()
-            .content(content)
-            .build()
-            .expect("couldn't create system message")
-            .into()
-    }
-
     fn create_user_message(content: &str) -> ChatCompletionRequestMessage {
         ChatCompletionRequestUserMessageArgs::default()
             .content(content)
@@ -1768,168 +1960,81 @@ mod tests {
             .into()
     }
 
-    fn create_assistant_message_with_tool_calls(
-        tool_calls: Vec<ChatCompletionMessageToolCall>,
-    ) -> ChatCompletionRequestMessage {
-        ChatCompletionRequestAssistantMessageArgs::default()
-            .tool_calls(
-                tool_calls
-                    .into_iter()
-                    .map(ChatCompletionMessageToolCalls::Function)
-                    .collect::<Vec<_>>(),
-            )
+    #[test]
+    fn the_catalog_goes_after_the_system_messages_and_only_once() {
+        let catalog =
+            "Datasets (use these names in sql, search, and table_schema):\n- spice.public.t"
+                .to_string();
+        let system = ChatCompletionRequestSystemMessageArgs::default()
+            .content("You answer questions about sales.")
             .build()
-            .expect("couldn't create assistant message w. tools")
-            .into()
-    }
-
-    fn create_tool_message(tool_call_id: &str, content: &str) -> ChatCompletionRequestMessage {
-        ChatCompletionRequestToolMessageArgs::default()
-            .tool_call_id(tool_call_id)
-            .content(content)
+            .expect("system message")
+            .into();
+        let user = ChatCompletionRequestUserMessageArgs::default()
+            .content("How many orders?")
             .build()
-            .expect("couldn't create tool message")
-            .into()
+            .expect("user message")
+            .into();
+        let messages = insert_catalog_message(vec![system, user], catalog.clone())
+            .expect("inserts the catalog");
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|m| match m {
+                ChatCompletionRequestMessage::System(ChatCompletionRequestSystemMessage {
+                    content: ChatCompletionRequestSystemMessageContent::Text(text),
+                    ..
+                }) if *text == catalog => "catalog",
+                ChatCompletionRequestMessage::System(_) => "system",
+                ChatCompletionRequestMessage::User(_) => "user",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(roles, ["system", "catalog", "user"]);
+
+        let again = insert_catalog_message(messages.clone(), catalog).expect("keeps the catalog");
+        assert_eq!(
+            again.len(),
+            messages.len(),
+            "a second round does not add it twice"
+        );
     }
 
-    fn create_list_datasets_tool_call() -> ChatCompletionMessageToolCall {
-        ChatCompletionMessageToolCall {
-            id: "test_id".to_string(),
-            function: FunctionCall {
-                name: "list_datasets".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }
+    /// A client that sends the dataset list back as a system message of text parts, as the API
+    /// allows, gets it once.
+    #[test]
+    fn a_catalog_sent_back_as_text_parts_is_kept_once() {
+        let catalog =
+            "Datasets (use these names in sql, search, and table_schema):\n- spice.public.t";
+        let messages: Vec<ChatCompletionRequestMessage> = serde_json::from_value(json!([
+            {"role": "system", "content": [{"type": "text", "text": catalog}]},
+            {"role": "user", "content": "How many orders?"},
+        ]))
+        .expect("valid messages");
+        let again = insert_catalog_message(messages.clone(), catalog.to_string())
+            .expect("keeps the catalog");
+        assert_eq!(again, messages);
     }
 
     #[test]
-    fn test_insert_initial_tools_empty_messages() {
-        let messages = vec![];
-        let tool_messages = vec![
-            create_assistant_message_with_tool_calls(vec![create_list_datasets_tool_call()]),
-            create_tool_message("test_id", "dataset1, dataset2"),
-        ];
-
-        let result = insert_initial_tools(messages, "list_datasets", &tool_messages);
-
-        insta::assert_json_snapshot!(result, {
-            "[].Assistant.tool_calls[].id" => "[tool_call_id]",
-            "[].Tool.tool_call_id" => "[tool_call_id]"
-        });
-    }
-
-    #[test]
-    fn test_insert_initial_tools_with_system_and_user_messages() {
-        let messages = vec![
-            create_system_message("You are a helpful assistant"),
-            create_user_message("Hello"),
-        ];
-        let tool_messages = vec![
-            create_assistant_message_with_tool_calls(vec![create_list_datasets_tool_call()]),
-            create_tool_message("test_id", "dataset1, dataset2"),
-        ];
-
-        let result = insert_initial_tools(messages, "list_datasets", &tool_messages);
-
-        insta::assert_json_snapshot!(result, {
-            "[].Assistant.tool_calls[].id" => "[tool_call_id]",
-            "[].Tool.tool_call_id" => "[tool_call_id]"
-        });
-    }
-
-    #[test]
-    fn test_insert_initial_tools_with_existing_assistant_message() {
-        let existing_tool_call = ChatCompletionMessageToolCall {
-            id: "existing_id".to_string(),
-            function: FunctionCall {
-                name: "other_tool".to_string(),
-                arguments: "{}".to_string(),
-            },
-        };
-
-        let messages = vec![
-            create_system_message("You are a helpful assistant"),
-            create_user_message("Hello"),
-            create_assistant_message_with_tool_calls(vec![existing_tool_call]),
-        ];
-        let tool_messages = vec![
-            create_assistant_message_with_tool_calls(vec![create_list_datasets_tool_call()]),
-            create_tool_message("test_id", "dataset1, dataset2"),
-        ];
-
-        let result = insert_initial_tools(messages, "list_datasets", &tool_messages);
-
-        insta::assert_json_snapshot!(result, {
-            "[].Assistant.tool_calls[].id" => "[tool_call_id]",
-            "[].Tool.tool_call_id" => "[tool_call_id]"
-        });
-    }
-
-    #[test]
-    fn test_insert_initial_tools_skips_if_tool_already_exists() {
-        let existing_list_datasets_call = create_list_datasets_tool_call();
-        let messages = vec![
-            create_system_message("You are a helpful assistant"),
-            create_user_message("Hello"),
-            create_assistant_message_with_tool_calls(vec![existing_list_datasets_call]),
-        ];
-        let tool_messages = vec![
-            create_assistant_message_with_tool_calls(vec![create_list_datasets_tool_call()]),
-            create_tool_message("test_id", "dataset1, dataset2"),
-        ];
-
-        let result = insert_initial_tools(messages, "list_datasets", &tool_messages);
-
-        insta::assert_json_snapshot!(result, {
-            "[].Assistant.tool_calls[].id" => "[tool_call_id]"
-        });
-    }
-
-    #[test]
-    fn test_insert_initial_tools_with_different_tool_name() {
-        let existing_tool_call = ChatCompletionMessageToolCall {
-            id: "other_id".to_string(),
-            function: FunctionCall {
-                name: "other_tool".to_string(),
-                arguments: "{}".to_string(),
-            },
-        };
-
-        let messages = vec![
-            create_system_message("You are a helpful assistant"),
-            create_assistant_message_with_tool_calls(vec![existing_tool_call]),
-        ];
-        let tool_messages = vec![
-            create_assistant_message_with_tool_calls(vec![create_list_datasets_tool_call()]),
-            create_tool_message("test_id", "dataset1, dataset2"),
-        ];
-
-        let result = insert_initial_tools(messages, "list_datasets", &tool_messages);
-
-        insta::assert_json_snapshot!(result, {
-            "[].Assistant.tool_calls[].id" => "[tool_call_id]",
-            "[].Tool.tool_call_id" => "[tool_call_id]"
-        });
-    }
-
-    #[test]
-    fn test_insert_initial_tools_insertion_point_end_of_messages() {
-        let messages = vec![
-            create_system_message("You are a helpful assistant"),
-            create_user_message("What datasets are available?"),
-            create_user_message("And what about tables?"),
-        ];
-        let tool_messages = vec![
-            create_assistant_message_with_tool_calls(vec![create_list_datasets_tool_call()]),
-            create_tool_message("test_id", "dataset1, dataset2"),
-        ];
-
-        let result = insert_initial_tools(messages, "list_datasets", &tool_messages);
-
-        insta::assert_json_snapshot!(result, {
-            "[].Assistant.tool_calls[].id" => "[tool_call_id]",
-            "[].Tool.tool_call_id" => "[tool_call_id]"
-        });
+    fn the_catalog_leads_a_conversation_without_system_messages() {
+        let user: ChatCompletionRequestMessage = ChatCompletionRequestUserMessageArgs::default()
+            .content("hi")
+            .build()
+            .expect("user message")
+            .into();
+        let messages = insert_catalog_message(
+            vec![user],
+            "No datasets are available to query.".to_string(),
+        )
+        .expect("inserts the catalog");
+        assert!(matches!(
+            &messages[0],
+            ChatCompletionRequestMessage::System(ChatCompletionRequestSystemMessage {
+                content: ChatCompletionRequestSystemMessageContent::Text(text),
+                ..
+            }) if text == "No datasets are available to query."
+        ));
+        assert!(matches!(messages[1], ChatCompletionRequestMessage::User(_)));
     }
 
     fn allowed_tools(mode: ToolChoiceAllowedMode) -> ChatCompletionToolChoiceOption {
@@ -1947,39 +2052,44 @@ mod tests {
     // regression test for #14459
     #[test]
     fn test_next_round_tool_choice() {
-        let auto = ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::Auto);
+        let auto = Some(ChatCompletionToolChoiceOption::Mode(
+            ToolChoiceOptions::Auto,
+        ));
         for forced in [
-            None,
-            Some(ChatCompletionToolChoiceOption::Mode(
-                ToolChoiceOptions::Required,
-            )),
-            Some(ChatCompletionToolChoiceOption::Function(
-                "list_datasets".into(),
-            )),
-            Some(ChatCompletionToolChoiceOption::Custom(
-                ChatCompletionNamedToolChoiceCustom {
-                    custom: CustomName {
-                        name: "client_tool".to_string(),
-                    },
+            ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::Required),
+            ChatCompletionToolChoiceOption::Function("list_datasets".into()),
+            ChatCompletionToolChoiceOption::Custom(ChatCompletionNamedToolChoiceCustom {
+                custom: CustomName {
+                    name: "client_tool".to_string(),
                 },
-            )),
+            }),
         ] {
-            assert_eq!(next_round_tool_choice(forced.clone()), auto, "{forced:?}");
+            assert_eq!(
+                next_round_tool_choice(Some(forced.clone())),
+                auto,
+                "{forced:?}"
+            );
         }
 
         // `allowed_tools` keeps its tool list, in `auto` mode.
         assert_eq!(
             next_round_tool_choice(Some(allowed_tools(ToolChoiceAllowedMode::Required))),
-            allowed_tools(ToolChoiceAllowedMode::Auto)
+            Some(allowed_tools(ToolChoiceAllowedMode::Auto))
         );
 
-        // Choices that force nothing pass through unchanged.
+        // Choices that force nothing pass through unchanged, so each round sends the provider
+        // the same request prefix.
         for unforced in [
-            ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::Auto),
-            ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::None),
-            allowed_tools(ToolChoiceAllowedMode::Auto),
+            None,
+            Some(ChatCompletionToolChoiceOption::Mode(
+                ToolChoiceOptions::Auto,
+            )),
+            Some(ChatCompletionToolChoiceOption::Mode(
+                ToolChoiceOptions::None,
+            )),
+            Some(allowed_tools(ToolChoiceAllowedMode::Auto)),
         ] {
-            assert_eq!(next_round_tool_choice(Some(unforced.clone())), unforced);
+            assert_eq!(next_round_tool_choice(unforced.clone()), unforced);
         }
     }
 
@@ -2016,10 +2126,11 @@ mod tests {
             None
         }
 
-        async fn call(
-            &self,
-            _arg: &str,
-        ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        fn access(&self) -> ::tools::ToolAccess {
+            ::tools::ToolAccess::ReadOnly
+        }
+
+        async fn run(&self, _arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
             Ok(json!([{ "answer": 42 }]))
         }
     }
@@ -2041,12 +2152,15 @@ mod tests {
             None
         }
 
-        async fn call(
-            &self,
-            _arg: &str,
-        ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        fn access(&self) -> ::tools::ToolAccess {
+            ::tools::ToolAccess::ReadOnly
+        }
+
+        async fn run(&self, _arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
             let call = self.0.fetch_add(1, Ordering::SeqCst) + 1;
-            Ok(json!([format!("dataset_{call}")]))
+            Ok(
+                json!({"datasets": [{"table": format!("dataset_{call}")}], "total": 1, "has_more": false}),
+            )
         }
     }
 
@@ -2254,7 +2368,10 @@ mod tests {
     /// The steps of the round that called `sql` as request 2, summarized.
     const CALL_2: &str = "assistant calls sql#call_2";
     const RESULT_2: &str = r#"tool call_2: [{"answer":42}]"#;
-    const LIST_DATASETS: &str = "assistant calls list_datasets#initial_list_datasets";
+    /// The system message naming `dataset`, the one dataset the mock `list_datasets` returns.
+    fn catalog(dataset: &str) -> String {
+        format!("system: Datasets (use these names in sql, search, and table_schema):\n- {dataset}")
+    }
 
     fn model(provider: &Arc<ScriptedChat>, tools: Vec<Arc<dyn SpiceModelTool>>) -> ToolUsingChat {
         ToolUsingChat::new(Arc::clone(provider) as Arc<dyn Chat>, tools, None)
@@ -2486,7 +2603,8 @@ mod tests {
         let tool_result = |choice: u32, index: usize, content: &str| {
             format!("tool call_{choice}_{index}: {content}")
         };
-        let not_run = |requested: usize| json!(tool_call_not_run_message(requested)).to_string();
+        // A string result reaches the model as it is, not as an escaped JSON string literal.
+        let not_run = |requested: usize| tool_call_not_run_message(requested);
 
         let mut choice_0 = vec!["user: A".to_string(), assistant(0)];
         choice_0.extend((0..MAX_SPICE_TOOL_CALLS_PER_RESPONSE).map(|i| tool_result(0, i, &ran)));
@@ -2793,8 +2911,10 @@ mod tests {
         );
     }
 
+    /// The datasets go to the model as one system message per turn, listed afresh each turn: no
+    /// `list_datasets` call is injected, and nothing of an earlier turn's list is replayed (#15578).
     #[tokio::test]
-    async fn test_the_initial_list_datasets_steps_are_never_stored() {
+    async fn the_dataset_list_is_a_system_message_listed_afresh_each_turn() {
         let provider =
             ScriptedChat::new(vec![Reply::CallSql, Reply::Answer("D"), Reply::Answer("F")]);
         let model = model(
@@ -2808,30 +2928,488 @@ mod tests {
         turn(&model, vec![user("A")]).await.expect("turn 1");
         assert_eq!(
             provider.messages(1),
-            [
-                "user: A",
-                LIST_DATASETS,
-                r#"tool initial_list_datasets: ["dataset_1"]"#,
-                CALL_0,
-                RESULT_0
-            ]
+            [catalog("dataset_1").as_str(), "user: A", CALL_0, RESULT_0]
         );
 
-        // Turn 2 gets new `list_datasets` steps, not a stored copy of turn 1's.
         turn(&model, vec![user("A"), assistant("D"), user("E")])
             .await
             .expect("turn 2");
         assert_eq!(
             provider.messages(2),
             [
+                catalog("dataset_2").as_str(),
                 "user: A",
-                LIST_DATASETS,
-                r#"tool initial_list_datasets: ["dataset_2"]"#,
                 CALL_0,
                 RESULT_0,
                 "assistant: D",
                 "user: E"
             ]
         );
+    }
+
+    impl ScriptedChat {
+        /// The `tool_choice` of each request, in order.
+        fn tool_choices(&self) -> Vec<Option<ChatCompletionToolChoiceOption>> {
+            self.requests
+                .lock()
+                .iter()
+                .map(|req| req.tool_choice.clone())
+                .collect()
+        }
+    }
+
+    /// `model` under the Spicepod request defaults `defaults`, as `try_to_chat_model` builds it.
+    fn with_defaults(model: ToolUsingChat, defaults: &[(&str, Value)]) -> RequestDefaults {
+        let tool_offer = model.tool_offer();
+        RequestDefaults::new(
+            Arc::new(model),
+            "scripted",
+            defaults
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), value.clone()))
+                .collect(),
+            tool_offer,
+        )
+    }
+
+    /// With no `tool_choice`, each round sends the provider none, so the request prefix stays
+    /// the same from one round to the next and the provider can read it from its prompt cache.
+    #[tokio::test]
+    async fn test_an_unset_tool_choice_stays_unset_on_every_round() {
+        let provider = ScriptedChat::new(vec![
+            Reply::CallSql,
+            Reply::Answer("D"),
+            Reply::CallSql,
+            Reply::Answer("F"),
+        ]);
+        let model = with_defaults(sql_model(&provider), &[("temperature", json!(0.5))]);
+
+        model
+            .chat_request(request(vec![user("A")]))
+            .await
+            .expect("turn 1");
+        let chunks: Vec<_> = model
+            .chat_stream(request(vec![user("E")]))
+            .await
+            .expect("turn 2")
+            .collect()
+            .await;
+        assert!(chunks.iter().all(Result::is_ok), "{chunks:?}");
+
+        assert_eq!(provider.tool_choices(), [None, None, None, None]);
+    }
+
+    /// A Spicepod `tool_choice: required` forces the call of the first round only, and the next
+    /// round can answer (#14459).
+    #[tokio::test]
+    async fn test_a_required_tool_choice_default_forces_only_the_first_round() {
+        let provider = ScriptedChat::new(vec![
+            Reply::CallSql,
+            Reply::Answer("D"),
+            Reply::CallSql,
+            Reply::Answer("F"),
+        ]);
+        let model = with_defaults(sql_model(&provider), &[("tool_choice", json!("required"))]);
+
+        model
+            .chat_request(request(vec![user("A")]))
+            .await
+            .expect("turn 1");
+        let chunks: Vec<_> = model
+            .chat_stream(request(vec![user("E")]))
+            .await
+            .expect("turn 2")
+            .collect()
+            .await;
+        assert!(chunks.iter().all(Result::is_ok), "{chunks:?}");
+
+        let required = Some(ChatCompletionToolChoiceOption::Mode(
+            ToolChoiceOptions::Required,
+        ));
+        let auto = Some(ChatCompletionToolChoiceOption::Mode(
+            ToolChoiceOptions::Auto,
+        ));
+        assert_eq!(
+            provider.tool_choices(),
+            [required.clone(), auto.clone(), required, auto]
+        );
+    }
+
+    /// A `tool_choice: none` turns the runtime tools off, so the request reaches the provider
+    /// with no tools and no tool choice of its own.
+    #[tokio::test]
+    async fn test_a_none_tool_choice_sends_no_tool_choice_without_tools() {
+        let provider = ScriptedChat::new(vec![Reply::Answer("D")]);
+        let model = with_defaults(sql_model(&provider), &[("tool_choice", json!("none"))]);
+
+        model
+            .chat_request(request(vec![user("A")]))
+            .await
+            .expect("turn 1");
+
+        let requests = provider.requests.lock();
+        assert_eq!(requests[0].tools, None);
+        assert_eq!(requests[0].tool_choice, None);
+    }
+
+    /// `parallel_tool_calls` is a tool setting too, so a `tool_choice: none` that turns the
+    /// runtime tools off also drops the client's `parallel_tool_calls`, streamed or not.
+    #[tokio::test]
+    async fn test_a_none_tool_choice_sends_no_parallel_tool_calls_without_tools() {
+        let provider = ScriptedChat::new(vec![Reply::Answer("D"), Reply::Answer("F")]);
+        let model = with_defaults(sql_model(&provider), &[("tool_choice", json!("none"))]);
+        let with_parallel_tool_calls = |text| {
+            let mut req = request(vec![user(text)]);
+            req.parallel_tool_calls = Some(false);
+            req
+        };
+
+        model
+            .chat_request(with_parallel_tool_calls("A"))
+            .await
+            .expect("turn 1");
+        let chunks: Vec<_> = model
+            .chat_stream(with_parallel_tool_calls("E"))
+            .await
+            .expect("turn 2")
+            .collect()
+            .await;
+        assert!(chunks.iter().all(Result::is_ok), "{chunks:?}");
+
+        let requests = provider.requests.lock();
+        assert_eq!(requests.len(), 2);
+        for sent in requests.iter() {
+            assert_eq!(sent.tools, None);
+            assert_eq!(sent.tool_choice, None);
+            assert_eq!(sent.parallel_tool_calls, None);
+        }
+    }
+
+    /// A `store_note` Spice tool whose calls write, so only a caller with write access is
+    /// offered it.
+    struct StoreNote;
+
+    #[async_trait]
+    impl SpiceModelTool for StoreNote {
+        fn name(&self) -> Cow<'_, str> {
+            "store_note".into()
+        }
+
+        fn description(&self) -> Option<Cow<'_, str>> {
+            None
+        }
+
+        fn parameters(&self) -> Option<Value> {
+            None
+        }
+
+        fn access(&self) -> ::tools::ToolAccess {
+            ::tools::ToolAccess::ReadWrite
+        }
+
+        async fn run(&self, _arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(json!("stored"))
+        }
+    }
+
+    /// The tool fields of the one request `provider` received, as it is sent: `tools`,
+    /// `tool_choice` and `parallel_tool_calls`, each only when the request carries it.
+    fn sent_tool_fields(provider: &ScriptedChat) -> Value {
+        let requests = provider.requests.lock();
+        assert_eq!(requests.len(), 1, "one request reaches the provider");
+        let sent = serde_json::to_value(&requests[0]).expect("a serializable request");
+        Value::Object(
+            ["tools", "tool_choice", "parallel_tool_calls"]
+                .into_iter()
+                .filter_map(|field| Some((field.to_string(), sent.get(field)?.clone())))
+                .collect(),
+        )
+    }
+
+    /// A caller without write access is not offered a Spice tool that writes. When that leaves no
+    /// tool at all, the request reaches the provider without `tools`, and without the
+    /// `tool_choice` and `parallel_tool_calls` a request with no tools may not carry (#14821),
+    /// streamed or not. A client's own function stays, with the client's tool settings, and a
+    /// caller with write access is offered the Spice tool.
+    #[tokio::test]
+    async fn test_a_caller_offered_no_tools_is_sent_no_tool_fields() {
+        let lookup = json!({ "type": "function", "function": { "name": "lookup_order" } });
+        let store_note = json!({ "type": "function", "function": { "name": "store_note" } });
+        let none = ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::None);
+        let auto = ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::Auto);
+        let required = ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::Required);
+        for stream in [false, true] {
+            for (can_write, client_tools, choice, expected) in [
+                (false, json!(null), &auto, json!({})),
+                (false, json!(null), &required, json!({})),
+                (false, json!(null), &none, json!({})),
+                (
+                    false,
+                    json!([lookup]),
+                    &auto,
+                    json!({ "tools": [lookup], "tool_choice": "auto", "parallel_tool_calls": true }),
+                ),
+                (
+                    true,
+                    json!(null),
+                    &auto,
+                    json!({ "tools": [store_note], "tool_choice": "auto", "parallel_tool_calls": true }),
+                ),
+            ] {
+                let provider = ScriptedChat::new(vec![Reply::Answer("D")]);
+                let model = model(
+                    &provider,
+                    vec![Arc::new(StoreNote) as Arc<dyn SpiceModelTool>],
+                );
+                let mut req = request(vec![user("A")]);
+                req.tools = serde_json::from_value(client_tools.clone()).expect("valid tools");
+                req.tool_choice = Some(choice.clone());
+                req.parallel_tool_calls = Some(true);
+
+                let key = "key-1".to_string();
+                let principal = if can_write {
+                    ApiKey::ReadWrite { key }
+                } else {
+                    ApiKey::ReadOnly { key }
+                };
+                let context = Arc::new(RequestContext::builder(Protocol::Http).build());
+                context
+                    .set_auth_principal(Arc::new(principal) as AuthPrincipalRef)
+                    .expect("auth principal should be set");
+                context
+                    .scope(async {
+                        if stream {
+                            let chunks: Vec<_> = model
+                                .chat_stream(req)
+                                .await
+                                .expect("a stream")
+                                .collect()
+                                .await;
+                            assert!(chunks.iter().all(Result::is_ok), "{chunks:?}");
+                        } else {
+                            model.chat_request(req).await.expect("a response");
+                        }
+                    })
+                    .await;
+
+                assert_eq!(
+                    sent_tool_fields(&provider),
+                    expected,
+                    "stream: {stream}, can write: {can_write}, tools: {client_tools}, {choice:?}"
+                );
+            }
+        }
+    }
+
+    /// Who sends a request: a caller whose API key may write, one whose API key may only read,
+    /// or one with no credentials, which a runtime without `runtime.auth` serves read-only
+    /// beyond loopback.
+    #[derive(Clone, Copy, Debug)]
+    enum Caller {
+        Writer,
+        Reader,
+        Anonymous,
+    }
+
+    impl Caller {
+        fn context(self) -> Arc<RequestContext> {
+            let context = Arc::new(RequestContext::builder(Protocol::Http).build());
+            let key = "key-1".to_string();
+            let principal = match self {
+                Self::Writer => ApiKey::ReadWrite { key },
+                Self::Reader => ApiKey::ReadOnly { key },
+                Self::Anonymous => return context,
+            };
+            context
+                .set_auth_principal(Arc::new(principal) as AuthPrincipalRef)
+                .expect("auth principal should be set");
+            context
+        }
+
+        /// Whether the caller's request carries credentials.
+        fn has_credentials(self) -> bool {
+            !matches!(self, Self::Anonymous)
+        }
+    }
+
+    /// Sends `req` through `model` as `caller`, streamed or not, to the end of the stream, and
+    /// returns the error the client gets before the provider answers, if any.
+    async fn send_as(
+        caller: Caller,
+        model: &ToolUsingChat,
+        req: CreateChatCompletionRequest,
+        stream: bool,
+    ) -> Result<(), OpenAIError> {
+        caller
+            .context()
+            .scope(async {
+                if stream {
+                    let chunks: Vec<_> = model.chat_stream(req).await?.collect().await;
+                    assert!(chunks.iter().all(Result::is_ok), "{chunks:?}");
+                } else {
+                    model.chat_request(req).await?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    fn named_choice(name: &str) -> ChatCompletionToolChoiceOption {
+        ChatCompletionToolChoiceOption::Function(name.into())
+    }
+
+    fn allowed_choice(
+        mode: ToolChoiceAllowedMode,
+        names: &[&str],
+    ) -> ChatCompletionToolChoiceOption {
+        ChatCompletionToolChoiceOption::AllowedTools(ChatCompletionAllowedToolsChoice {
+            allowed_tools: ChatCompletionAllowedTools {
+                mode,
+                tools: names
+                    .iter()
+                    .map(|name| json!({ "type": "function", "function": { "name": name } }))
+                    .collect(),
+            },
+        })
+    }
+
+    /// A `tool_choice` that requires a call to a Spice tool its caller may not call is refused
+    /// before the provider is sent anything, streamed or not, with an error that names the tool:
+    /// a choice naming the tool or allowing only it in `required` mode, whether the caller is
+    /// offered other tools or none, and whether its credentials only read or it has none.
+    #[tokio::test]
+    async fn test_a_tool_choice_requiring_a_tool_the_caller_may_not_call_is_refused() {
+        for stream in [false, true] {
+            for (caller, offers_sql, choice) in [
+                (Caller::Reader, true, named_choice("store_note")),
+                (Caller::Anonymous, true, named_choice("store_note")),
+                (Caller::Reader, false, named_choice("store_note")),
+                (Caller::Anonymous, false, named_choice("store_note")),
+                (
+                    Caller::Reader,
+                    true,
+                    allowed_choice(ToolChoiceAllowedMode::Required, &["store_note"]),
+                ),
+            ] {
+                let provider = ScriptedChat::new(vec![Reply::Answer("D")]);
+                let mut tools = vec![Arc::new(StoreNote) as Arc<dyn SpiceModelTool>];
+                if offers_sql {
+                    tools.push(Arc::new(Sql));
+                }
+                let model = model(&provider, tools);
+                let mut req = request(vec![user("A")]);
+                req.tool_choice = Some(choice.clone());
+
+                let case =
+                    format!("stream: {stream}, {caller:?}, offers sql: {offers_sql}, {choice:?}");
+                match send_as(caller, &model, req, stream).await {
+                    Err(OpenAIError::InvalidArgument(message)) => assert_eq!(
+                        message,
+                        withheld_tool_choice_message(
+                            &["store_note".to_string()],
+                            caller.has_credentials()
+                        ),
+                        "{case}"
+                    ),
+                    other => panic!("{case}: expected the request to be refused, got {other:?}"),
+                }
+                assert_eq!(
+                    provider.requests.lock().len(),
+                    0,
+                    "{case}: the provider is sent nothing"
+                );
+            }
+        }
+    }
+
+    /// An `allowed_tools` choice loses the Spice tools its caller may not call and keeps the
+    /// rest in its mode; one that allowed only those, in `auto` mode, lets the model call none.
+    /// A choice naming a tool the caller is offered reaches the provider as the client sent it:
+    /// a Spice tool it may call, the client's own function, even one named like a Spice tool it
+    /// may not call, and any Spice tool for a caller with write access.
+    #[tokio::test]
+    async fn test_a_tool_choice_keeps_only_the_tools_the_caller_is_offered() {
+        let lookup = json!([{ "type": "function", "function": { "name": "lookup_order" } }]);
+        let own_store_note = json!([{ "type": "function", "function": { "name": "store_note" } }]);
+        let as_sent = |choice: &ChatCompletionToolChoiceOption| {
+            serde_json::to_value(choice).expect("a serializable tool choice")
+        };
+        let required = ToolChoiceAllowedMode::Required;
+        let auto = ToolChoiceAllowedMode::Auto;
+        for stream in [false, true] {
+            for (caller, client_tools, choice, expected) in [
+                (
+                    Caller::Reader,
+                    json!(null),
+                    allowed_choice(required.clone(), &["sql", "store_note"]),
+                    as_sent(&allowed_choice(required.clone(), &["sql"])),
+                ),
+                (
+                    Caller::Anonymous,
+                    json!(null),
+                    allowed_choice(auto.clone(), &["store_note"]),
+                    json!("none"),
+                ),
+                (
+                    Caller::Reader,
+                    lookup.clone(),
+                    allowed_choice(auto.clone(), &["store_note", "lookup_order"]),
+                    as_sent(&allowed_choice(auto.clone(), &["lookup_order"])),
+                ),
+                (
+                    Caller::Reader,
+                    json!(null),
+                    named_choice("sql"),
+                    as_sent(&named_choice("sql")),
+                ),
+                (
+                    Caller::Reader,
+                    lookup.clone(),
+                    named_choice("lookup_order"),
+                    as_sent(&named_choice("lookup_order")),
+                ),
+                (
+                    Caller::Reader,
+                    own_store_note.clone(),
+                    named_choice("store_note"),
+                    as_sent(&named_choice("store_note")),
+                ),
+                (
+                    Caller::Writer,
+                    json!(null),
+                    named_choice("store_note"),
+                    as_sent(&named_choice("store_note")),
+                ),
+                (
+                    Caller::Writer,
+                    json!(null),
+                    allowed_choice(required.clone(), &["sql", "store_note"]),
+                    as_sent(&allowed_choice(required.clone(), &["sql", "store_note"])),
+                ),
+            ] {
+                let provider = ScriptedChat::new(vec![Reply::Answer("D")]);
+                let model = model(
+                    &provider,
+                    vec![
+                        Arc::new(Sql) as Arc<dyn SpiceModelTool>,
+                        Arc::new(StoreNote) as Arc<dyn SpiceModelTool>,
+                    ],
+                );
+                let mut req = request(vec![user("A")]);
+                req.tools = serde_json::from_value(client_tools.clone()).expect("valid tools");
+                req.tool_choice = Some(choice.clone());
+
+                let case =
+                    format!("stream: {stream}, {caller:?}, tools: {client_tools}, {choice:?}");
+                send_as(caller, &model, req, stream)
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert_eq!(
+                    sent_tool_fields(&provider)["tool_choice"],
+                    expected,
+                    "{case}"
+                );
+            }
+        }
     }
 }

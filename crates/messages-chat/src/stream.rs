@@ -30,7 +30,7 @@ use async_openai::types::chat::{
 };
 use futures::StreamExt;
 use messages_api::stream::{ContentBlockDelta, DeltaUsage, MessageDelta, StreamEvent};
-use messages_api::types::{ContentBlock, Message, StopReason};
+use messages_api::types::{ContentBlock, Message, StopReason, ThinkingDisplay};
 use messages_api::{MessageStream, MessagesError};
 use serde_json::{Map, Value};
 
@@ -41,6 +41,7 @@ use crate::response::{
 /// The content block an event stream has open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenBlock {
+    Thinking { index: usize },
     Text { index: usize },
     ToolUse { index: usize, tool_call: u32 },
 }
@@ -48,7 +49,9 @@ enum OpenBlock {
 impl OpenBlock {
     fn index(self) -> usize {
         match self {
-            OpenBlock::Text { index } | OpenBlock::ToolUse { index, .. } => index,
+            OpenBlock::Thinking { index }
+            | OpenBlock::Text { index }
+            | OpenBlock::ToolUse { index, .. } => index,
         }
     }
 }
@@ -67,6 +70,10 @@ struct HeldToolCall {
 pub struct Translator {
     /// The model the request named, which a chunk without one is answered as.
     model: String,
+    /// What the model's reasoning streams as: `thinking` blocks with its text, thinking blocks
+    /// with the text left empty, or nothing, as the request's `thinking` asks and as the
+    /// unstreamed answer carries it.
+    thinking: ThinkingDisplay,
     started: bool,
     open: Option<OpenBlock>,
     /// The tool the open `tool_use` block calls.
@@ -85,9 +92,10 @@ pub struct Translator {
 
 impl Translator {
     #[must_use]
-    pub fn new(model: String) -> Self {
+    pub fn new(model: String, thinking: ThinkingDisplay) -> Self {
         Self {
             model,
+            thinking,
             started: false,
             open: None,
             tool_name: String::new(),
@@ -110,7 +118,7 @@ impl Translator {
             return;
         }
         self.started = true;
-        let id = message_id(chunk.map(|chunk| chunk.id.as_str()).unwrap_or_default());
+        let id = message_id(chunk.map_or_default(|chunk| chunk.id.as_str()));
         let model = chunk
             .map(|chunk| chunk.model.clone())
             .filter(|model| !model.is_empty())
@@ -209,6 +217,38 @@ impl Translator {
         Ok(index)
     }
 
+    /// More of the model's reasoning, as a `thinking` block: the one open, or a new one after the
+    /// open block and the tool calls held back. Its text streams when thinking is shown, and is
+    /// left empty when it is omitted. Its signature is empty, as in the unstreamed answer: the
+    /// reasoning is the model's own text, not a provider's signed record.
+    fn thinking(
+        &mut self,
+        thinking: String,
+        events: &mut Vec<StreamEvent>,
+    ) -> Result<(), MessagesError> {
+        let index = if let Some(OpenBlock::Thinking { index }) = self.open {
+            index
+        } else {
+            self.release_held(events)?;
+            let index = self.open(
+                ContentBlock::Thinking {
+                    thinking: String::new(),
+                    signature: String::new(),
+                },
+                events,
+            )?;
+            self.open = Some(OpenBlock::Thinking { index });
+            index
+        };
+        if self.thinking == ThinkingDisplay::Shown {
+            events.push(StreamEvent::ContentBlockDelta {
+                index,
+                delta: ContentBlockDelta::ThinkingDelta { thinking },
+            });
+        }
+        Ok(())
+    }
+
     fn text(&mut self, text: String, events: &mut Vec<StreamEvent>) -> Result<(), MessagesError> {
         let index = if let Some(OpenBlock::Text { index }) = self.open {
             index
@@ -250,6 +290,11 @@ impl Translator {
             return Ok(events);
         };
         let delta = choice.delta;
+        if self.thinking != ThinkingDisplay::Off
+            && let Some(thinking) = delta.reasoning_content.filter(|text| !text.is_empty())
+        {
+            self.thinking(thinking, &mut events)?;
+        }
         if let Some(text) = delta.content.filter(|text| !text.is_empty()) {
             self.text(text, &mut events)?;
         }
@@ -260,8 +305,7 @@ impl Translator {
         for call in delta.tool_calls.into_iter().flatten() {
             let (name, arguments) = call
                 .function
-                .map(|function| (function.name, function.arguments))
-                .unwrap_or_default();
+                .map_or_default(|function| (function.name, function.arguments));
             let arguments = arguments.unwrap_or_default();
             if let Some(OpenBlock::ToolUse { index, tool_call }) = self.open
                 && tool_call == call.index
@@ -393,12 +437,16 @@ impl State {
     }
 }
 
-/// `chunks`, a chat completion's stream, as a Message's stream of events. An error ends it.
-#[must_use]
-pub fn message_stream(chunks: ChatCompletionResponseStream, model: String) -> MessageStream {
+/// `chunks`, a chat completion's stream, as a Message's stream of events, with the model's
+/// reasoning as `thinking` asks. An error ends it.
+pub fn message_stream(
+    chunks: ChatCompletionResponseStream,
+    model: String,
+    thinking: ThinkingDisplay,
+) -> MessageStream {
     let state = State {
         chunks,
-        translator: Some(Translator::new(model)),
+        translator: Some(Translator::new(model, thinking)),
         queue: VecDeque::new(),
     };
     Box::pin(futures::stream::unfold(state, |mut state| async move {

@@ -61,6 +61,11 @@ pub enum MessageCreateStreamResponse {
     /// actually reported.
     #[serde(rename = "error")]
     Error { error: ApiError },
+    /// An event type this client does not know. Anthropic adds stream event types over time and
+    /// asks clients to ignore the ones they do not handle, so it is skipped rather than failing
+    /// the whole stream.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -83,8 +88,13 @@ pub enum ContentBlock {
     Text { text: String },
     #[serde(rename = "tool_use")]
     ToolUse(ContentBlockToolUse),
+    /// The signature is not forwarded, so a block that starts without one still parses.
     #[serde(rename = "thinking")]
-    Thinking { thinking: String, signature: String },
+    Thinking {
+        thinking: String,
+        #[serde(default)]
+        signature: String,
+    },
     #[serde(rename = "redacted_thinking")]
     RedactedThinking { data: String },
 }
@@ -95,6 +105,7 @@ impl ContentBlock {
     pub fn into_completion(self, tool_call_index: u32) -> ChatCompletionStreamResponseDelta {
         match self {
             ContentBlock::Text { text } => ChatCompletionStreamResponseDelta {
+                reasoning_content: None,
                 content: Some(text),
                 function_call: None,
                 tool_calls: None,
@@ -103,6 +114,7 @@ impl ContentBlock {
             },
             ContentBlock::ToolUse(ContentBlockToolUse { id, name, .. }) => {
                 ChatCompletionStreamResponseDelta {
+                    reasoning_content: None,
                     content: None,
                     function_call: None,
                     tool_calls: Some(vec![ChatCompletionMessageToolCallChunk {
@@ -118,15 +130,25 @@ impl ContentBlock {
                     role: None,
                 }
             }
-            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
-                ChatCompletionStreamResponseDelta {
-                    content: None,
-                    function_call: None,
-                    tool_calls: None,
-                    refusal: None,
-                    role: None,
-                }
-            }
+            // A thinking block usually starts empty; its text follows in `thinking_delta`s. An
+            // empty fragment is no reasoning, so the field stays absent.
+            ContentBlock::Thinking { thinking, .. } => ChatCompletionStreamResponseDelta {
+                reasoning_content: (!thinking.is_empty()).then_some(thinking),
+                content: None,
+                function_call: None,
+                tool_calls: None,
+                refusal: None,
+                role: None,
+            },
+            // Redacted thinking is encrypted and has no text to show.
+            ContentBlock::RedactedThinking { .. } => ChatCompletionStreamResponseDelta {
+                reasoning_content: None,
+                content: None,
+                function_call: None,
+                tool_calls: None,
+                refusal: None,
+                role: None,
+            },
         }
     }
 }
@@ -165,8 +187,9 @@ pub(crate) enum Delta {
 }
 
 impl Delta {
-    /// The `OpenAI` delta for this packet, or `None` for a thinking block's deltas: thinking is not
-    /// exposed to the caller, as on the non-streaming path, so they produce no chunk.
+    /// The `OpenAI` delta for this packet. A `thinking_delta` becomes `reasoning_content`, as a
+    /// thinking block does on the non-streaming path. `None`, so no chunk, for a `signature_delta`
+    /// and an empty `thinking_delta`: neither has text to show.
     pub fn into_completion(
         self,
         role: Option<&MessageRole>,
@@ -174,6 +197,7 @@ impl Delta {
     ) -> Option<ChatCompletionStreamResponseDelta> {
         match (self, tool_use) {
             (Delta::Text { text }, _) => Some(ChatCompletionStreamResponseDelta {
+                reasoning_content: None,
                 content: Some(text),
                 function_call: None,
                 tool_calls: None,
@@ -191,6 +215,7 @@ impl Delta {
                     tool_call_index,
                 }),
             ) => Some(ChatCompletionStreamResponseDelta {
+                reasoning_content: None,
                 content: None,
                 function_call: None,
                 tool_calls: Some(vec![ChatCompletionMessageToolCallChunk {
@@ -213,6 +238,7 @@ impl Delta {
             // This should never happen, but we need to handle it as an 'empty' response.
             (Delta::InputJson { partial_json: _ }, None) => {
                 Some(ChatCompletionStreamResponseDelta {
+                    reasoning_content: None,
                     content: None,
                     function_call: None,
                     tool_calls: None,
@@ -225,6 +251,20 @@ impl Delta {
                 })
             }
 
+            (Delta::Thinking { thinking }, _) if !thinking.is_empty() => {
+                Some(ChatCompletionStreamResponseDelta {
+                    reasoning_content: Some(thinking),
+                    content: None,
+                    function_call: None,
+                    tool_calls: None,
+                    refusal: None,
+                    role: match role {
+                        Some(MessageRole::Assistant) => Some(Role::Assistant),
+                        Some(MessageRole::User) => Some(Role::User),
+                        None => None,
+                    },
+                })
+            }
             (Delta::Thinking { .. } | Delta::Signature { .. }, _) => None,
         }
     }
@@ -331,7 +371,7 @@ pub fn transform_stream(
                         ))
                     }
                     Ok(MessageCreateStreamResponse::ContentBlockDelta { index, delta }) => {
-                        // A thinking block's deltas have no `OpenAI` counterpart and yield no chunk.
+                        // A signature, or an empty thinking fragment, yields no chunk.
                         let delta = delta.into_completion(
                             state.role.as_ref(),
                             state.tool_uses.get(&index),
@@ -379,6 +419,7 @@ pub fn transform_stream(
                                     None => None,
                                 },
                                 delta: ChatCompletionStreamResponseDelta {
+                                    reasoning_content: None,
                                     content: None,
                                     function_call: None,
                                     tool_calls: None,
@@ -391,7 +432,8 @@ pub fn transform_stream(
                     Ok(
                         MessageCreateStreamResponse::Ping
                         | MessageCreateStreamResponse::ContentBlockStop { .. }
-                        | MessageCreateStreamResponse::MessageStop,
+                        | MessageCreateStreamResponse::MessageStop
+                        | MessageCreateStreamResponse::Unknown,
                     ) => None,
                     Ok(MessageCreateStreamResponse::Error { error }) => {
                         // An error Anthropic delivered as a stream packet is the same failure as
@@ -649,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_deltas_deserialize_and_yield_no_chunk() {
+    fn a_signature_or_an_empty_thinking_delta_yields_no_chunk() {
         for payload in [
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}"#,
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"abc"}}"#,
@@ -662,6 +704,115 @@ mod tests {
             let out = delta.into_completion(Some(&MessageRole::Assistant), None);
             assert!(out.is_none(), "{payload} must yield no chunk: {out:?}");
         }
+    }
+
+    #[test]
+    fn a_thinking_delta_yields_reasoning_content_only() {
+        let MessageCreateStreamResponse::ContentBlockDelta { delta, .. } = serde_json::from_str(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"The user wants"}}"#,
+        )
+        .expect("a thinking delta") else {
+            panic!("expected a content block delta");
+        };
+        let out = delta
+            .into_completion(Some(&MessageRole::Assistant), None)
+            .expect("a thinking fragment yields a chunk");
+        assert_eq!(out.reasoning_content.as_deref(), Some("The user wants"));
+        assert_eq!(out.content, None);
+    }
+
+    /// A thinking block that starts without a signature still parses.
+    #[test]
+    fn a_thinking_block_start_without_a_signature_parses() {
+        let event: MessageCreateStreamResponse = serde_json::from_str(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        )
+        .expect("a thinking block start");
+        let MessageCreateStreamResponse::ContentBlockStart { content_block, .. } = event else {
+            panic!("expected a content block start");
+        };
+        assert_eq!(content_block.into_completion(0).reasoning_content, None);
+    }
+
+    /// The streamed and non-streamed forms of one synthetic reply carry the same reasoning and
+    /// answer. Redacted thinking and signatures are dropped in both.
+    #[tokio::test]
+    async fn streamed_and_non_streamed_replies_carry_the_same_reasoning() {
+        let events = [
+            r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"The user asks for 17 + 25."}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" That is 42."}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EqQBCkgIAR"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"EmwKAhgB"}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"17 + 25"}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":" = 42"}}"#,
+            r#"{"type":"content_block_stop","index":2}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":30}}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let response = r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":30},"content":[
+            {"type":"thinking","thinking":"The user asks for 17 + 25. That is 42.","signature":"EqQBCkgIAR"},
+            {"type":"redacted_thinking","data":"EmwKAhgB"},
+            {"type":"text","text":"17 + 25 = 42"}
+        ]}"#;
+
+        let events: Vec<Result<MessageCreateStreamResponse, OpenAIError>> = events
+            .iter()
+            .map(|event| Ok(serde_json::from_str(event).expect("a stream event")))
+            .collect();
+        let chunks: Vec<_> = transform_stream(
+            Box::pin(futures::stream::iter(events)),
+            context_with(vec![]),
+        )
+        .collect()
+        .await;
+        let deltas: Vec<_> = chunks
+            .into_iter()
+            .flat_map(|chunk| chunk.expect("a chunk").choices)
+            .map(|choice| choice.delta)
+            .collect();
+
+        for delta in &deltas {
+            assert!(
+                delta.reasoning_content.is_none() || delta.content.is_none(),
+                "a chunk carries both: {delta:?}"
+            );
+            assert_ne!(delta.reasoning_content.as_deref(), Some(""));
+        }
+        let last_reasoning = deltas
+            .iter()
+            .rposition(|d| d.reasoning_content.is_some())
+            .expect("a reasoning chunk");
+        let first_answer = deltas
+            .iter()
+            .position(|d| d.content.as_deref().is_some_and(|c| !c.is_empty()))
+            .expect("an answer chunk");
+        assert!(
+            last_reasoning < first_answer,
+            "reasoning follows the answer"
+        );
+        let streamed_reasoning: String = deltas
+            .iter()
+            .filter_map(|d| d.reasoning_content.as_deref())
+            .collect();
+        let streamed_content: String = deltas.iter().filter_map(|d| d.content.as_deref()).collect();
+
+        let response: super::super::types::MessageCreateResponse =
+            serde_json::from_str(response).expect("a response");
+        let response = async_openai::types::chat::CreateChatCompletionResponse::try_from(response)
+            .expect("the response converts");
+        let message = &response.choices[0].message;
+        let reasoning = message
+            .reasoning_content
+            .as_deref()
+            .expect("the non-streamed reply carries reasoning");
+        assert_ne!(reasoning, "");
+        assert_eq!(streamed_reasoning, reasoning);
+        assert_eq!(Some(streamed_content.as_str()), message.content.as_deref());
     }
 
     /// The tool calls that a client assembles from `events`, as `(index, id, name, arguments)`:
@@ -741,6 +892,43 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// An event type Anthropic adds after this client was written is skipped: the stream around
+    /// it still answers in full.
+    #[tokio::test]
+    async fn an_unknown_event_type_is_skipped() {
+        let events: Vec<Result<MessageCreateStreamResponse, OpenAIError>> = [
+            r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-haiku-4-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"po"}}"#,
+            r#"{"type":"future_event","detail":"a field no client knows"}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ng"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]
+        .iter()
+        .map(|event| Ok(serde_json::from_str(event).expect("a stream event")))
+        .collect();
+        let chunks: Vec<_> = transform_stream(
+            Box::pin(futures::stream::iter(events)),
+            context_with(vec![]),
+        )
+        .collect()
+        .await;
+
+        let mut text = String::new();
+        let mut finish_reasons = Vec::new();
+        for chunk in chunks {
+            let chunk = chunk.expect("no event fails the stream");
+            for choice in chunk.choices {
+                text.push_str(&choice.delta.content.unwrap_or_default());
+                finish_reasons.extend(choice.finish_reason);
+            }
+        }
+        assert_eq!(text, "pong");
+        assert_eq!(finish_reasons, [FinishReason::Stop]);
     }
 
     /// The `usage` of a streamed event, from its JSON as Anthropic sends it.

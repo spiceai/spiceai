@@ -1,0 +1,118 @@
+name: perf-object-native-full-refresh
+duration: 587s
+description: >
+  Full-refresh time with object-native Cayenne data, against the SQLite
+  metastore with local data: `lineitem` and `orders` (TPC-H SF1, 7.5M rows)
+  refreshed in full from MySQL 20 times, ten each, timed per refresh, while
+  point lookups (100 a second) and an analytical join (20 a second) run, each
+  with its latency and rate reported. Rows are checked against the source
+  before and after. A measurement, not a gate: it sets no latency bounds.
+
+sources:
+  src: { kind: mysql }
+  # The state location of the flag-on-s3 arm, with S3 Standard's latency per
+  # method. For one fixed delay instead, use `slow-lake: { kind: rustfs,
+  # latency: 20ms }` here and `object-native-s3-latency` below.
+  s3-standard-lake: { kind: rustfs, latency: s3-standard }
+
+# Flag off (Cayenne `mode: file`, SQLite metastore, local data), flag on with
+# a local state location, and flag on with the state location in RustFS
+# behind S3 Standard's latency.
+variants:
+  flag-off: {}
+  flag-on-local: object-native
+  flag-on-s3: object-native-s3-standard
+
+# Acceleration settings from the object-native configs of the full-refresh
+# customer scenarios in the e2e suite (tables refreshed in full from MySQL):
+# `storage_profile: ebs`, `cayenne_write_concurrency: '2'`, the table's key as
+# `primary_key` and sort column, and the segment and footer caches. Results caching, on in those
+# configs, is off here. Left out: the refresh retries and jitter (the
+# refreshes here are triggered, not scheduled), and the pod's CPU, memory and
+# query limits.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: perf-object-native-full-refresh
+  runtime:
+    params: { cayenne_segment_cache_mb: '2048', cayenne_footer_cache_mb: '256' }
+    # On by default; it would answer repeated queries from memory.
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - from: mysql:orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        storage_profile: ebs
+        refresh_mode: full
+        refresh_check_interval: 1h
+        primary_key: o_orderkey
+        params: { cayenne_sort_columns: o_orderkey, cayenne_write_concurrency: '2' }
+    - from: mysql:lineitem
+      name: lineitem
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        storage_profile: ebs
+        refresh_mode: full
+        refresh_check_interval: 1h
+        primary_key: (l_orderkey, l_linenumber)
+        params: { cayenne_sort_columns: l_orderkey, cayenne_write_concurrency: '2' }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+  query-timeout: 120s
+
+steps:
+  - dbgen: { scale: 1, into: [src] }
+  - start: {}
+  - query: SELECT count(*) AS n, sum(o_totalprice) AS total, sum(o_custkey) AS c FROM orders
+  - query: SELECT count(*) AS n, sum(l_quantity) AS q, sum(l_extendedprice) AS p, sum(l_orderkey) AS k FROM lineitem
+  # Non-vacuous: all of SF1 is there.
+  - query: SELECT (SELECT count(*) FROM orders) AS orders, (SELECT count(*) FROM lineitem) AS lineitem
+    expect: { rows: [['1500000', '6001215']] }
+
+  # Point lookups throughout the refreshes, each required to find its row:
+  # every refresh replaces the table with the same rows. TPC-H uses the first
+  # eight of every 32 order keys, so each of these keys is an order.
+  - background:
+      id: lookups
+      every: 10ms
+      query: SELECT count(*) AS n FROM orders WHERE o_orderkey = 4000000 + (${round} % 1000) * 32 + 1
+      expect: { n: '1' }
+  # An analytical query (a join and aggregations over the urgent orders
+  # among the first 50,000) 20 times a second. It and the lookups are a fixed
+  # load, so every arm carries the same one while it refreshes; capacity is
+  # the queries script's sweep. Every refresh loads the same rows, so its
+  # answer, from DuckDB's TPC-H at SF1 and checked against the source here,
+  # holds throughout.
+  - query: &analytical SELECT count(*) AS n, CAST(sum(l_extendedprice * 100) AS BIGINT) AS revenue_cents, count(DISTINCT o_custkey) AS customers FROM lineitem JOIN orders ON l_orderkey = o_orderkey WHERE o_orderkey <= 200000 AND o_orderpriority = '1-URGENT'
+    # MySQL casts to `SIGNED`, not `BIGINT`.
+    oracle-sql: SELECT count(*) AS n, CAST(sum(l_extendedprice * 100) AS SIGNED) AS revenue_cents, count(DISTINCT o_custkey) AS customers FROM lineitem JOIN orders ON l_orderkey = o_orderkey WHERE o_orderkey <= 200000 AND o_orderpriority = '1-URGENT'
+  - background:
+      id: analytical
+      every: 50ms
+      query: *analytical
+      expect: { n: '39793', revenue_cents: '152414296464', customers: '9450' }
+  - background:
+      id: whole
+      every: 1s
+      query: SELECT count(*) AS n FROM lineitem
+      expect: { n: '6001215' }
+  - refresh: orders
+    times: 10
+  - refresh: lineitem
+    times: 10
+  - stop-background: lookups
+  - stop-background: whole
+  - stop-background: analytical
+
+  - query: SELECT count(*) AS n, sum(o_totalprice) AS total, sum(o_custkey) AS c FROM orders
+  - query: SELECT count(*) AS n, sum(l_quantity) AS q, sum(l_extendedprice) AS p, sum(l_orderkey) AS k FROM lineitem
+  - query: SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey IN (1, 4000001, 5999975) ORDER BY o_orderkey

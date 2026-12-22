@@ -26,9 +26,11 @@ use huggingface_hub::settings::{Environment, Settings};
 use huggingface_hub::snapshot::{Requester, Snapshot};
 use huggingface_hub::{RepoId, RepoType};
 
-use crate::mock_hub::{C1, C2, MockFile, MockHub};
+use crate::mock_hub::{C1, C2, MockFile, MockHub, RevisionFiles};
 
 const MODEL: &str = "models/o/m";
+/// The request that resolves `main` of the test model and describes its files.
+const REVISION_DESCRIBED: &str = "/api/models/o/m/revision/main?blobs=true&expand%5B%5D=sha&expand%5B%5D=lastModified&expand%5B%5D=siblings";
 
 /// The environment a test resolves its settings in: the mock's endpoint, a cache in a
 /// temporary directory, and nothing else.
@@ -102,6 +104,18 @@ impl Fixture {
         extra: &[(&'static str, &str)],
     ) -> Result<Snapshot, huggingface_hub::DownloadError> {
         self.try_open_for(requester(), revision, extra).await
+    }
+
+    async fn open_paths(&self, paths: &[&str]) -> Snapshot {
+        Snapshot::open_paths(
+            self.settings(&[]).await,
+            requester(),
+            RepoId::new(RepoType::Model, "o", "m").expect("a valid repository"),
+            None,
+            paths,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the snapshot opens: {e}"))
     }
 
     async fn try_open_for(
@@ -298,6 +312,8 @@ fn modes_under(root: &Path) -> Vec<(String, String)> {
 
 #[tokio::test]
 async fn a_second_load_downloads_nothing() {
+    // The request that resolves the revision describes every file too: a cold load lists
+    // nothing more, and a warm one makes that request alone.
     let fixture = Fixture::new().await;
     fixture.mock.commit(MODEL, C1, model_files());
     fixture.mock.branch(MODEL, "main", C1);
@@ -312,6 +328,7 @@ async fn a_second_load_downloads_nothing() {
         "{:?}",
         fixture.mock.downloads()
     );
+    assert_eq!(fixture.mock.api_paths(), vec![REVISION_DESCRIBED]);
 
     fixture.mock.clear_seen();
     let snapshot = fixture.open(None, &[]).await;
@@ -319,11 +336,7 @@ async fn a_second_load_downloads_nothing() {
         .download(&["config.json", "model.safetensors"])
         .await
         .expect("the files load from the cache");
-    assert!(
-        fixture.mock.downloads().is_empty(),
-        "{:?}",
-        fixture.mock.downloads()
-    );
+    assert_eq!(fixture.mock.seen_paths(), vec![REVISION_DESCRIBED]);
 }
 
 #[tokio::test]
@@ -549,6 +562,30 @@ async fn rate_limiting_is_waited_out() {
 }
 
 #[tokio::test]
+async fn a_server_error_is_retried() {
+    let fixture = Fixture::new().await;
+    fixture.mock.commit(MODEL, C1, model_files());
+    fixture.mock.branch(MODEL, "main", C1);
+    fixture.mock.faults(|faults| faults.unavailable = 2);
+
+    let snapshot = fixture.open(None, &[]).await;
+    snapshot
+        .download(&["config.json"])
+        .await
+        .expect("the download succeeds after the retries");
+    let revision_lookups = fixture
+        .mock
+        .seen()
+        .iter()
+        .filter(|seen| seen.path.contains("/revision/"))
+        .count();
+    assert_eq!(
+        revision_lookups, 3,
+        "two answers of HTTP 503, then the revision"
+    );
+}
+
+#[tokio::test]
 async fn concurrent_downloads_of_one_file_download_it_once() {
     let fixture = Fixture::new().await;
     let files = model_files();
@@ -635,6 +672,58 @@ async fn offline_mode_with_a_cold_cache_says_how_to_fill_it() {
     );
     assert!(!error.is_configuration_error());
     assert!(fixture.mock.seen().is_empty());
+}
+
+/// `TRANSFORMERS_OFFLINE` keeps Spice off the Hub as `HF_HUB_OFFLINE` does, and a message
+/// names the variable that is set, so that its fix unsets what keeps the cache read alone.
+#[tokio::test]
+async fn transformers_offline_is_named_as_what_keeps_the_hub_unread() {
+    let fixture = Fixture::new().await;
+    fixture.mock.commit(MODEL, C1, model_files());
+    fixture.mock.branch(MODEL, "main", C1);
+
+    let error = fixture
+        .try_open(None, &[("TRANSFORMERS_OFFLINE", "1")])
+        .await
+        .expect_err("nothing is cached");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Failed to download model 'test' from Hugging Face repo 'o/m' (revision 'main'): `TRANSFORMERS_OFFLINE` is set and revision 'main' of the repo is not in the Hugging Face cache at '{}'. Run `hf download o/m --revision main` while online, or unset `TRANSFORMERS_OFFLINE`. See: https://spiceai.org/docs/components/models/huggingface",
+            fixture.cache().display()
+        )
+    );
+    assert!(fixture.mock.seen().is_empty());
+
+    fixture
+        .open(None, &[])
+        .await
+        .download(&["config.json"])
+        .await
+        .expect("the config downloads");
+    fixture.mock.clear_seen();
+    let snapshot = fixture
+        .open(
+            None,
+            &[("TRANSFORMERS_OFFLINE", "1"), ("HF_HUB_OFFLINE", "1")],
+        )
+        .await;
+    assert_eq!(
+        snapshot.cache_only_reason().as_deref(),
+        Some("`HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE` are set")
+    );
+    let error = snapshot
+        .download(&["tokenizer.json"])
+        .await
+        .expect_err("the tokenizer was never downloaded");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Failed to download model 'test' from Hugging Face repo 'o/m' (revision 'main'): `HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE` are set and the Hugging Face cache at '{}' does not hold 'tokenizer.json'. Run `hf download o/m --revision main` while online, or unset `HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE`. See: https://spiceai.org/docs/components/models/huggingface",
+            fixture.cache().display()
+        )
+    );
+    assert!(fixture.mock.seen().is_empty(), "{:?}", fixture.mock.seen());
 }
 
 #[tokio::test]
@@ -772,36 +861,13 @@ async fn a_component_spice_loads_once_says_to_restart() {
 
 #[tokio::test]
 async fn open_paths_describes_only_the_files_named() {
-    // A component that reads one file of a repository looks at that file, and never lists a
-    // repository that may hold many. Warm, it costs one request: the answer that names the
-    // commit.
+    // A component that reads one file of a repository describes only that file. Warm, it
+    // costs one request: the answer that names the commit.
     let fixture = Fixture::new().await;
     fixture.mock.commit(MODEL, C1, model_files());
     fixture.mock.branch(MODEL, "main", C1);
-    let open = |paths: &'static [&'static str]| {
-        let fixture = &fixture;
-        async move {
-            Snapshot::open_paths(
-                fixture.settings(&[]).await,
-                requester(),
-                RepoId::new(RepoType::Model, "o", "m").expect("a valid repository"),
-                None,
-                paths,
-            )
-            .await
-            .unwrap_or_else(|e| panic!("the snapshot opens: {e}"))
-        }
-    };
-    let requests = |fixture: &Fixture| -> Vec<String> {
-        fixture
-            .mock
-            .seen()
-            .into_iter()
-            .map(|seen| seen.path)
-            .collect()
-    };
 
-    let snapshot = open(&["tokenizer.json", "absent.json"]).await;
+    let snapshot = fixture.open_paths(&["tokenizer.json", "absent.json"]).await;
     assert_eq!(snapshot.commit(), C1);
     assert_eq!(
         snapshot
@@ -818,13 +884,13 @@ async fn open_paths_describes_only_the_files_named() {
         std::fs::read_to_string(&paths[0]).expect("the file"),
         "{\"version\":\"1.0\"}"
     );
-    let cold = requests(&fixture);
-    assert!(
-        cold.iter()
-            .any(|path| path.starts_with("/o/m/resolve/main/tokenizer.json"))
-            && cold.iter().any(|path| path.contains("/paths-info/"))
-            && !cold.iter().any(|path| path.contains("/tree/")),
-        "{cold:#?}"
+    // Cold: the answer that names the commit describes the file, which is then downloaded.
+    assert_eq!(
+        fixture.mock.seen_paths(),
+        vec![
+            REVISION_DESCRIBED.to_string(),
+            format!("/o/m/resolve/{C1}/tokenizer.json"),
+        ]
     );
     // A file the repository does not have is named when it is downloaded.
     let error = snapshot
@@ -836,17 +902,146 @@ async fn open_paths_describes_only_the_files_named() {
         "Failed to download model 'test' from Hugging Face repo 'o/m' (revision 'main'): the repo has no 'absent.json'. See: https://spiceai.org/docs/components/models/huggingface"
     );
 
-    // Warm: one request names the commit, and the cached file is used as it is.
+    // Warm: a `HEAD` confirms the commit `main` names is the one the cache holds the file at,
+    // and the cached file is used as it is.
     fixture.mock.clear_seen();
-    let warm = open(&["tokenizer.json"]).await;
+    let warm = fixture.open_paths(&["tokenizer.json"]).await;
     let located = warm
         .download(&["tokenizer.json"])
         .await
         .unwrap_or_else(|e| panic!("the cached file loads: {e}"));
     assert_eq!(located, paths);
     assert_eq!(
-        requests(&fixture),
-        vec!["/o/m/resolve/main/tokenizer.json".to_string()]
+        fixture.mock.seen_paths(),
+        vec!["/o/m/resolve/main/tokenizer.json"]
+    );
+}
+
+#[tokio::test]
+async fn open_paths_follows_a_branch_that_moved() {
+    // The cache holds the file at the commit `main` named before; `main` has moved since, so
+    // the `HEAD` names another commit, at which the file is described and downloaded.
+    let fixture = Fixture::new().await;
+    fixture.mock.commit(MODEL, C1, model_files());
+    fixture.mock.branch(MODEL, "main", C1);
+    fixture
+        .open_paths(&["tokenizer.json"])
+        .await
+        .download(&["tokenizer.json"])
+        .await
+        .unwrap_or_else(|e| panic!("the first commit's file downloads: {e}"));
+    fixture.mock.commit(
+        MODEL,
+        C2,
+        vec![("tokenizer.json", MockFile::text("{\"version\":\"2.0\"}"))],
+    );
+    fixture.mock.branch(MODEL, "main", C2);
+    fixture.mock.clear_seen();
+
+    let snapshot = fixture.open_paths(&["tokenizer.json"]).await;
+    assert_eq!(snapshot.commit(), C2);
+    let paths = snapshot
+        .download(&["tokenizer.json"])
+        .await
+        .unwrap_or_else(|e| panic!("the new commit's file downloads: {e}"));
+    assert_eq!(
+        std::fs::read_to_string(&paths[0]).expect("the file"),
+        "{\"version\":\"2.0\"}"
+    );
+    assert_eq!(
+        fixture.mock.seen_paths(),
+        vec![
+            "/o/m/resolve/main/tokenizer.json".to_string(),
+            REVISION_DESCRIBED.to_string(),
+            format!("/o/m/resolve/{C2}/tokenizer.json"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_endpoint_that_refuses_to_describe_files_is_asked_for_the_revision_alone() {
+    // An endpoint that answers HTTP 400 to the request for the revision with its files'
+    // blobs, a combination `huggingface_hub` never sends: the revision is asked for alone, the
+    // files are listed, and the load downloads as from the Hub.
+    let fixture = Fixture::new().await;
+    let files = model_files();
+    fixture.mock.commit(MODEL, C1, files.clone());
+    fixture.mock.branch(MODEL, "main", C1);
+    fixture
+        .mock
+        .faults(|faults| faults.revision_files = RevisionFiles::Refused);
+
+    let paths = fixture
+        .open(None, &[])
+        .await
+        .download(&["model.safetensors"])
+        .await
+        .unwrap_or_else(|e| panic!("the file downloads: {e}"));
+    assert_eq!(
+        std::fs::read(&paths[0]).expect("the weights"),
+        files[2].1.bytes.as_ref()
+    );
+    assert_eq!(
+        fixture.mock.api_paths(),
+        vec![
+            REVISION_DESCRIBED.to_string(),
+            "/api/models/o/m/revision/main?expand%5B%5D=sha&expand%5B%5D=lastModified".to_string(),
+            format!("/api/models/o/m/tree/{C1}?recursive=true&expand=false"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_endpoint_that_does_not_describe_files_is_listed() {
+    // A mirror that answers the revision without its files: they are listed, or described one
+    // path at a time, and download as from the Hub.
+    let fixture = Fixture::new().await;
+    fixture.mock.commit(MODEL, C1, model_files());
+    fixture.mock.branch(MODEL, "main", C1);
+    fixture
+        .mock
+        .faults(|faults| faults.revision_files = RevisionFiles::Omitted);
+
+    let snapshot = fixture.open(None, &[]).await;
+    let files: Vec<&str> = snapshot.files().map(|file| file.path.as_str()).collect();
+    assert_eq!(
+        files,
+        vec![
+            "config.json",
+            "model.safetensors",
+            "onnx/model.onnx",
+            "tokenizer.json"
+        ]
+    );
+    snapshot
+        .download(&["config.json", "model.safetensors"])
+        .await
+        .unwrap_or_else(|e| panic!("the files download: {e}"));
+    let seen = fixture.mock.seen_paths();
+    assert!(
+        seen.iter()
+            .any(|path| path.starts_with(&format!("/api/models/o/m/tree/{C1}"))),
+        "{seen:#?}"
+    );
+
+    fixture.mock.clear_seen();
+    let path = fixture
+        .open_paths(&["tokenizer.json"])
+        .await
+        .download(&["tokenizer.json"])
+        .await
+        .unwrap_or_else(|e| panic!("the file downloads: {e}"));
+    assert_eq!(
+        std::fs::read_to_string(&path[0]).expect("the file"),
+        "{\"version\":\"1.0\"}"
+    );
+    assert_eq!(
+        fixture.mock.seen_paths(),
+        vec![
+            REVISION_DESCRIBED.to_string(),
+            format!("/api/models/o/m/paths-info/{C1}"),
+            format!("/o/m/resolve/{C1}/tokenizer.json"),
+        ]
     );
 }
 
@@ -903,6 +1098,52 @@ async fn a_rejected_token_is_named_by_its_source() {
         .download(&["config.json"])
         .await
         .expect("the token file's token is accepted");
+}
+
+/// A rejected token falls back to the cache, as every failure but a missing repository,
+/// revision or file does, and what the cache then lacks is reported as the token's fault, with
+/// its fix, not as a network failure.
+#[tokio::test]
+async fn a_rejected_token_with_a_cached_snapshot_says_to_fix_the_token() {
+    let fixture = Fixture::new().await;
+    fixture.mock.commit(MODEL, C1, model_files());
+    fixture.mock.branch(MODEL, "main", C1);
+    fixture
+        .open(None, &[])
+        .await
+        .download(&["config.json"])
+        .await
+        .expect("the config downloads");
+
+    fixture.mock.require_token("hf_right");
+    let snapshot = fixture.open(None, &[("HF_TOKEN", "hf_wrong")]).await;
+    assert_eq!(snapshot.commit(), C1);
+    assert_eq!(
+        snapshot.cache_only_reason().as_deref(),
+        Some("the Hugging Face Hub refused the request (token rejected, HTTP 401)")
+    );
+    snapshot
+        .download(&["config.json"])
+        .await
+        .expect("the cached config loads");
+
+    let error = snapshot
+        .download(&["tokenizer.json"])
+        .await
+        .expect_err("the tokenizer was never downloaded");
+    assert_eq!(
+        error.to_string(),
+        "Failed to download model 'test' from Hugging Face repo 'o/m' (revision 'main'): the Hub rejected the token from `HF_TOKEN` (HTTP 401), so Spice read only the Hugging Face cache, which does not hold 'tokenizer.json'. Set `HF_TOKEN` to a token with access to this repo, or set `hf_token`. See: https://spiceai.org/docs/components/models/huggingface"
+    );
+    assert!(!error.is_configuration_error());
+
+    let error =
+        huggingface_hub::DownloadError::unusable(&snapshot, "there is no file 'model.gguf'");
+    assert_eq!(
+        error.to_string(),
+        "Failed to download model 'test' from Hugging Face repo 'o/m' (revision 'main'): the Hub rejected the token from `HF_TOKEN` (HTTP 401), so Spice read only the Hugging Face cache, where there is no file 'model.gguf'. Set `HF_TOKEN` to a token with access to this repo, or set `hf_token`. See: https://spiceai.org/docs/components/models/huggingface"
+    );
+    assert!(!error.is_configuration_error());
 }
 
 #[tokio::test]
@@ -999,6 +1240,199 @@ async fn offline_mode_names_a_needed_file_the_cache_lacks() {
     );
     // `hf download` can fill the cache while Spice runs: a retry may succeed.
     assert!(!error.is_configuration_error());
+}
+
+/// What a component cannot use in the Hub's listing is a mistake in the Spicepod, which no
+/// retry fixes. In a listing of the cache alone it is a gap in the cache, which `hf download`
+/// or the Hub's return can fill: the error says only the cache was read, and how to fill it,
+/// and a retry may succeed.
+#[tokio::test]
+async fn an_unusable_listing_read_from_the_cache_says_so_and_is_retried() {
+    const WHY: &str = "there is no file 'model.gguf'";
+    let fixture = Fixture::new().await;
+    fixture.mock.commit(MODEL, C1, model_files());
+    fixture.mock.branch(MODEL, "main", C1);
+    let online = fixture.open(None, &[]).await;
+    online
+        .download(&["config.json"])
+        .await
+        .expect("the config downloads");
+    assert_eq!(online.cache_only_reason(), None);
+    let error = huggingface_hub::DownloadError::unusable(&online, WHY);
+    assert_eq!(
+        error.to_string(),
+        "Failed to download model 'test' from Hugging Face repo 'o/m' (revision 'main'): there is no file 'model.gguf'. See: https://spiceai.org/docs/components/models/huggingface"
+    );
+    assert!(error.is_configuration_error());
+
+    let offline = fixture.open(None, &[("HF_HUB_OFFLINE", "1")]).await;
+    assert_eq!(
+        offline.cache_only_reason().as_deref(),
+        Some("`HF_HUB_OFFLINE` is set")
+    );
+    let error = huggingface_hub::DownloadError::unusable(&offline, WHY);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Failed to download model 'test' from Hugging Face repo 'o/m' (revision 'main'): `HF_HUB_OFFLINE` is set, so Spice read only the Hugging Face cache at '{}', where there is no file 'model.gguf'. Run `hf download o/m --revision main` while online, or unset `HF_HUB_OFFLINE`. See: https://spiceai.org/docs/components/models/huggingface",
+            fixture.cache().display()
+        )
+    );
+    assert!(!error.is_configuration_error());
+
+    fixture.mock.faults(|faults| faults.hub_down = true);
+    let outage = fixture.open(None, &[]).await;
+    assert_eq!(
+        outage.cache_only_reason().as_deref(),
+        Some("the Hugging Face Hub could not be reached (HTTP 503)")
+    );
+    let error = huggingface_hub::DownloadError::unusable(&outage, WHY);
+    assert_eq!(
+        error.to_string(),
+        "Failed to download model 'test' from Hugging Face repo 'o/m' (revision 'main'): the Hugging Face Hub could not be reached (HTTP 503), so Spice read only the Hugging Face cache, where there is no file 'model.gguf'. Spice retries the download; check the network connection. See: https://spiceai.org/docs/components/models/huggingface"
+    );
+    assert!(!error.is_configuration_error());
+}
+
+/// A file the snapshot holds whose content cannot be used is a mistake in the repository when the
+/// Hub was read. Read from the cache alone, the copy need not be the one the repository committed,
+/// so the error says only the cache was read. Offline, retries read the same copy, so it is not
+/// retried, and it says to unset the variable so that Spice compares the copy with the Hub. In an
+/// outage it is retried, since the Hub's return lets Spice do that itself.
+#[tokio::test]
+async fn a_file_whose_content_cannot_be_used_is_retried_only_in_an_outage() {
+    const WHY: &str = "'model.safetensors.index.json' has no `weight_map`";
+    let fixture = Fixture::new().await;
+    fixture.mock.commit(MODEL, C1, model_files());
+    fixture.mock.branch(MODEL, "main", C1);
+    let online = fixture.open(None, &[]).await;
+    online
+        .download(&["config.json"])
+        .await
+        .expect("the config downloads");
+    let offline = fixture.open(None, &[("HF_HUB_OFFLINE", "1")]).await;
+    fixture.mock.faults(|faults| faults.hub_down = true);
+    let outage = fixture.open(None, &[]).await;
+
+    for (snapshot, message, permanent) in [
+        (
+            &online,
+            "Failed to download model 'test' from Hugging Face repo 'o/m' (revision 'main'): 'model.safetensors.index.json' has no `weight_map`. See: https://spiceai.org/docs/components/models/huggingface".to_string(),
+            true,
+        ),
+        (
+            &offline,
+            format!(
+                "Failed to download model 'test' from Hugging Face repo 'o/m' (revision 'main'): `HF_HUB_OFFLINE` is set, so Spice read only the Hugging Face cache at '{}', where 'model.safetensors.index.json' has no `weight_map`. Unset `HF_HUB_OFFLINE` so that Spice compares the cache's copy with the Hugging Face Hub and downloads it again if its size differs. See: https://spiceai.org/docs/components/models/huggingface",
+                fixture.cache().display()
+            ),
+            true,
+        ),
+        (
+            &outage,
+            "Failed to download model 'test' from Hugging Face repo 'o/m' (revision 'main'): the Hugging Face Hub could not be reached (HTTP 503), so Spice read only the Hugging Face cache, where 'model.safetensors.index.json' has no `weight_map`. Spice retries the download; check the network connection. See: https://spiceai.org/docs/components/models/huggingface".to_string(),
+            false,
+        ),
+    ] {
+        let error = huggingface_hub::DownloadError::invalid_file(snapshot, WHY);
+        assert_eq!(error.to_string(), message);
+        assert_eq!(error.is_configuration_error(), permanent, "{message}");
+    }
+}
+
+/// A copy in the cache can be short: a copy made where the filesystem has no links, or a blob
+/// another writer renamed into place, cut off by a crash. Read from the cache alone it is used as
+/// it is; once the Hub's listing is read, a copy whose size differs is downloaded again. That is
+/// what retrying in an outage, and reading the Hub when offline, rely on.
+#[tokio::test]
+async fn a_short_copy_in_the_cache_is_downloaded_again_once_the_hub_is_read() {
+    const INDEX: &str = r#"{"metadata":{},"weight_map":{"a":"model-00001-of-00001.safetensors"}}"#;
+    const NAME: &str = "model.safetensors.index.json";
+    for damage in ["short copy", "empty copy", "truncated blob"] {
+        let fixture = Fixture::new().await;
+        fixture.mock.commit(
+            MODEL,
+            C1,
+            vec![
+                ("config.json", MockFile::text("{}")),
+                (NAME, MockFile::text(INDEX)),
+            ],
+        );
+        fixture.mock.branch(MODEL, "main", C1);
+        let online = fixture.open(None, &[]).await;
+        online.download(&[NAME]).await.expect("the index downloads");
+        let entry = online.dir().join(NAME);
+        let damaged: &[u8] = match damage {
+            "short copy" => &INDEX.as_bytes()[..30],
+            _ => b"",
+        };
+        if damage == "truncated blob" {
+            let blob = std::fs::canonicalize(&entry).expect("the entry links to a blob");
+            assert_ne!(blob, entry, "the cache links the entry to its blob");
+            std::fs::write(&blob, damaged).expect("truncates the blob");
+        } else {
+            std::fs::remove_file(&entry).expect("removes the entry");
+            std::fs::write(&entry, damaged).expect("writes the copy");
+        }
+
+        fixture.mock.faults(|faults| faults.hub_down = true);
+        let outage = fixture.open(None, &[]).await;
+        assert!(outage.cache_only_reason().is_some(), "{damage}");
+        let read = outage
+            .fetch_quietly(&[NAME])
+            .await
+            .expect("the cache lists the index");
+        assert_eq!(
+            std::fs::read(&read[0]).expect("reads the copy"),
+            damaged,
+            "{damage}: read from the cache alone, the copy is used as it is"
+        );
+
+        fixture.mock.faults(|faults| faults.hub_down = false);
+        let back = fixture.open(None, &[]).await;
+        assert_eq!(back.cache_only_reason(), None, "{damage}");
+        let read = back
+            .fetch_quietly(&[NAME])
+            .await
+            .expect("the index downloads again");
+        assert_eq!(
+            std::fs::read_to_string(&read[0]).expect("reads the index"),
+            INDEX,
+            "{damage}: with the Hub read, the copy is the committed index again"
+        );
+    }
+}
+
+/// What a response the client cannot read held prints as printable ASCII wherever the failure
+/// is quoted, so the endpoint cannot break a line: here a listing whose entry type carries a
+/// newline and an escape sequence, which the JSON error quotes as it came.
+#[tokio::test]
+async fn a_listing_that_cannot_be_read_is_quoted_as_printable_ascii() {
+    const QUOTED: &str = "the Hugging Face Hub could not be reached (the Hugging Face Hub returned an unexpected response for model 'o/m': a page of the file listing could not be read (unknown variant `file\\nnext line\\u{1b}[2K`, expected `file` or `directory` at line 1 column 35))";
+    let fixture = Fixture::new().await;
+    fixture.mock.commit(MODEL, C1, model_files());
+    fixture.mock.branch(MODEL, "main", C1);
+    fixture
+        .open(None, &[])
+        .await
+        .download(&["config.json"])
+        .await
+        .expect("the config downloads");
+
+    fixture.mock.faults(|faults| {
+        faults.revision_files = RevisionFiles::Omitted;
+        faults.tree_body =
+            Some(r#"[{"type":"file\nnext line\u001b[2K","path":"a.gguf","size":1}]"#.to_string());
+    });
+    let snapshot = fixture.open(None, &[]).await;
+    assert_eq!(snapshot.cache_only_reason().as_deref(), Some(QUOTED));
+    let error = huggingface_hub::DownloadError::unusable(&snapshot, "x");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Failed to download model 'test' from Hugging Face repo 'o/m' (revision 'main'): {QUOTED}, so Spice read only the Hugging Face cache, where x. Spice retries the download; check the network connection. See: https://spiceai.org/docs/components/models/huggingface"
+        )
+    );
 }
 
 #[tokio::test]

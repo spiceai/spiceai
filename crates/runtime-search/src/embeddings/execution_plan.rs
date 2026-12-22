@@ -30,11 +30,12 @@ use async_stream::stream;
 use chunking::Chunker;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::Expr;
-use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_plan::filter::batch_filter;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
+    apply_expression_roots,
 };
 use futures::stream::{Stream, StreamExt};
 use itertools::Itertools;
@@ -44,7 +45,7 @@ use snafu::ResultExt;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use super::EmbeddingModelStore;
+use super::{EmbeddingModelStore, VectorTarget};
 use crate::udtf::{EmbeddingColumnConfig, EmbeddingInputMode};
 use crate::{embedding_col, offset_col};
 
@@ -56,7 +57,9 @@ use util::convert_string_arrow_to_iterator;
 
 pub struct EmbeddingTableExec {
     projected_schema: SchemaRef,
-    filters: Vec<Expr>,
+    /// Rows `base_plan` returns that must not be embedded: those `predicate`
+    /// rejects, and those beyond `limit` in each partition.
+    predicate: Option<Arc<dyn PhysicalExpr>>,
     limit: Option<usize>,
     properties: Arc<PlanProperties>,
 
@@ -79,7 +82,14 @@ impl std::fmt::Debug for EmbeddingTableExec {
 
 impl DisplayAs for EmbeddingTableExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> std::fmt::Result {
-        write!(f, "EmbeddingTable: inner={:?}", self.base_plan)
+        write!(f, "EmbeddingTable: ")?;
+        if let Some(predicate) = &self.predicate {
+            write!(f, "predicate={predicate}, ")?;
+        }
+        if let Some(limit) = self.limit {
+            write!(f, "limit={limit}, ")?;
+        }
+        write!(f, "inner={:?}", self.base_plan)
     }
 }
 
@@ -104,11 +114,20 @@ impl ExecutionPlan for EmbeddingTableExec {
             datafusion::common::tree_node::TreeNodeRecursion,
         >,
     ) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion> {
-        self.base_plan.apply_expressions(f)
+        self.base_plan
+            .apply_expressions(f)?
+            .visit_sibling(|| apply_expression_roots(&self.predicate, f))
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         self.base_plan.children()
+    }
+
+    /// `limit` bounds each partition, so under a limit every extra partition
+    /// embeds up to `limit` rows the query discards, and a repartition beneath
+    /// this plan would read the whole source before the limit stops it.
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![self.limit.is_none(); self.children().len()]
     }
 
     fn with_new_children(
@@ -117,7 +136,7 @@ impl ExecutionPlan for EmbeddingTableExec {
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(Self::new(
             &Arc::clone(&self.projected_schema),
-            &self.filters,
+            self.predicate.clone(),
             self.limit,
             Arc::clone(&self.base_plan).replace_children(
                 children,
@@ -140,6 +159,8 @@ impl ExecutionPlan for EmbeddingTableExec {
             self.schema(),
             to_sendable_stream(
                 s,
+                self.predicate.clone(),
+                self.limit,
                 Arc::clone(&self.projected_schema),
                 Arc::clone(&self.embedded_columns),
                 Arc::clone(&self.embedding_models),
@@ -152,7 +173,7 @@ impl ExecutionPlan for EmbeddingTableExec {
 impl EmbeddingTableExec {
     pub(crate) fn new(
         projected_schema: &SchemaRef,
-        filters: &[Expr],
+        predicate: Option<Arc<dyn PhysicalExpr>>,
         limit: Option<usize>,
         base_plan: Arc<dyn ExecutionPlan>,
         embedded_columns: Arc<HashMap<String, EmbeddingColumnConfig>>,
@@ -160,7 +181,7 @@ impl EmbeddingTableExec {
     ) -> Self {
         Self {
             projected_schema: Arc::clone(projected_schema),
-            filters: filters.to_vec(),
+            predicate,
             limit,
             properties: Self::compute_properties(&base_plan, projected_schema),
             base_plan,
@@ -188,14 +209,32 @@ impl EmbeddingTableExec {
 
 fn to_sendable_stream(
     mut base_stream: SendableRecordBatchStream,
+    predicate: Option<Arc<dyn PhysicalExpr>>,
+    limit: Option<usize>,
     projected_schema: SchemaRef,
     embedded_columns: Arc<HashMap<String, EmbeddingColumnConfig>>,
     embedding_models: Arc<RwLock<EmbeddingModelStore>>,
 ) -> impl Stream<Item = DataFusionResult<RecordBatch>> + 'static {
     stream! {
-        while let Some(batch_result) = base_stream.next().await {
+        let mut remaining = limit;
+        while remaining != Some(0) {
+            let Some(batch_result) = base_stream.next().await else {
+                break;
+            };
+            let batch_result = batch_result.and_then(|batch| match &predicate {
+                Some(predicate) => batch_filter(&batch, predicate),
+                None => Ok(batch),
+            });
             match batch_result {
                 Ok(batch) => {
+                    let batch = match remaining {
+                        Some(rows) if batch.num_rows() > rows => batch.slice(0, rows),
+                        _ => batch,
+                    };
+                    if batch.num_rows() == 0 {
+                        continue;
+                    }
+                    remaining = remaining.map(|rows| rows.saturating_sub(batch.num_rows()));
                     match compute_additional_embedding_columns(&batch, &embedded_columns, Arc::clone(&embedding_models)).await {
                         Ok(embeddings) => {
 
@@ -213,7 +252,9 @@ fn to_sendable_stream(
                         }
                         Err(e) => {
                             tracing::debug!("Error when getting embedding columns: {:?}", e);
-                            yield Err(DataFusionError::External(e.to_string().into()));
+                            // The type is kept, so a refresh can tell an error that a
+                            // retry cannot clear.
+                            yield Err(DataFusionError::External(e));
 
                         },
                     }
@@ -312,6 +353,12 @@ pub async fn compute_additional_embedding_columns<S: std::hash::BuildHasher>(
             continue;
         };
 
+        let target = VectorTarget {
+            model: model_name.clone(),
+            column: col.clone(),
+            dimensions: cfg.vector_size,
+        };
+
         // Multi-vector path (list-of-strings source): decompose the
         // list column into per-row strings, embed each, and rebuild as
         // `List<FixedSizeList<F32, D>>`. No offsets column is emitted.
@@ -330,13 +377,12 @@ pub async fn compute_additional_embedding_columns<S: std::hash::BuildHasher>(
 
             let list_array = if model.supports_sync_embeddings() {
                 let task_model = Arc::clone(&model);
-                let vector_size = cfg.vector_size;
                 task::spawn_blocking(move || {
-                    get_vectors_per_list_element_in_process(rows, &task_model, vector_size)
+                    get_vectors_per_list_element_in_process(rows, &task_model, &target)
                 })
                 .await??
             } else {
-                get_vectors_per_list_element(rows, &*model, cfg.vector_size).await?
+                get_vectors_per_list_element(rows, &*model, &target).await?
             };
 
             tracing::trace!("Successfully embedded column '{col}' in multi-vector mode");
@@ -354,8 +400,13 @@ pub async fn compute_additional_embedding_columns<S: std::hash::BuildHasher>(
         };
 
         let list_array = if let Some(chunker) = chunker_opt {
-            let (vectors, offsets) =
-                get_vectors_with_chunker(arr_iter, Arc::clone(chunker), Arc::clone(&model)).await?;
+            let (vectors, offsets) = get_vectors_with_chunker(
+                arr_iter,
+                Arc::clone(chunker),
+                Arc::clone(&model),
+                &target,
+            )
+            .await?;
             tracing::trace!("Successfully embedded column '{col}' with chunking");
             embed_arrays.insert(offset_col!(col), Arc::new(offsets) as ArrayRef);
 
@@ -364,14 +415,11 @@ pub async fn compute_additional_embedding_columns<S: std::hash::BuildHasher>(
             let fixed_size_array = if model.supports_sync_embeddings() {
                 let task_model = Arc::clone(&model);
                 let batch: Vec<_> = arr_iter.map(|o| o.map(str::to_string)).collect();
-                let vector_size = cfg.vector_size;
 
-                task::spawn_blocking(move || {
-                    get_vectors_in_process(batch, &task_model, vector_size)
-                })
-                .await??
+                task::spawn_blocking(move || get_vectors_in_process(batch, &task_model, &target))
+                    .await??
             } else {
-                get_vectors(arr_iter, &*model, cfg.vector_size).await?
+                get_vectors(arr_iter, &*model, &target).await?
             };
 
             tracing::trace!("Successfully embedded column '{col}'");
@@ -422,7 +470,7 @@ pub async fn compute_additional_embedding_columns<S: std::hash::BuildHasher>(
 pub(super) async fn get_vectors(
     arr: impl Iterator<Item = Option<&str>>,
     model: &dyn Embed,
-    vector_length: i32,
+    target: &VectorTarget,
 ) -> Result<FixedSizeListArray, Box<dyn std::error::Error + Send + Sync>> {
     // Filter out nulls or empty strings before calling [`Embed::embed`].
     let (null_pairs, values): (Vec<_>, Vec<_>) = arr
@@ -434,11 +482,14 @@ pub(super) async fn get_vectors(
         .filter_map(|(_, s)| s.map(ToString::to_string))
         .collect();
 
+    let texts = column.len();
     tracing::trace!("Sending request to upstream embedding model");
     let embedded_data =
         std::sync::Arc::unwrap_or_clone(model.embed(EmbeddingInput::StringArray(column)).await?);
     tracing::trace!("Received response from upstream embedding model");
+    target.check(&embedded_data, texts)?;
 
+    let vector_length = target.dimensions;
     let mut builder = FixedSizeListBuilder::with_capacity(
         PrimitiveBuilder::<Float32Type>::with_capacity(
             (embedded_data.len() + nulls.len()) * (vector_length as usize),
@@ -488,8 +539,9 @@ pub(super) async fn get_vectors(
 pub(super) fn get_vectors_in_process(
     arr: Vec<Option<String>>,
     model: &Arc<dyn Embed>,
-    vector_length: i32,
+    target: &VectorTarget,
 ) -> Result<FixedSizeListArray, Box<dyn std::error::Error + Send + Sync>> {
+    let vector_length = target.dimensions;
     let mut builder = FixedSizeListBuilder::with_capacity(
         PrimitiveBuilder::<Float32Type>::with_capacity(arr.len() * (vector_length as usize)),
         vector_length,
@@ -514,6 +566,7 @@ pub(super) fn get_vectors_in_process(
 
         for embed in embeds {
             if let Some(embedding) = embed {
+                target.check(&embedding, 1)?;
                 builder.values().append_slice(&embedding[0]);
                 builder.append(true);
             } else {
@@ -526,9 +579,12 @@ pub(super) fn get_vectors_in_process(
             arr.into_par_iter()
                 .chunks(32)
                 .map(|chunk| {
-                    model.embed_sync(EmbeddingInput::StringArray(
-                        chunk.iter().flatten().cloned().collect(),
-                    ))
+                    let texts = chunk.len();
+                    let vectors = model.embed_sync(EmbeddingInput::StringArray(
+                        chunk.into_iter().flatten().collect(),
+                    ))?;
+                    target.check(&vectors, texts)?;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(vectors)
                 })
                 .collect::<Result<Vec<_>, _>>()
         })?;
@@ -712,8 +768,9 @@ fn build_multi_vector_list_array(
     positions_validity: &[Vec<bool>],
     row_lengths: &[usize],
     embedded: &[Vec<f32>],
-    vector_length: i32,
+    target: &VectorTarget,
 ) -> Result<ListArray, Box<dyn std::error::Error + Send + Sync>> {
+    let vector_length = target.dimensions;
     let total_elements: usize = row_lengths.iter().sum();
 
     let mut inner_builder = FixedSizeListBuilder::with_capacity(
@@ -728,28 +785,14 @@ fn build_multi_vector_list_array(
         .flat_map(|v| v.iter())
         .filter(|&&valid| valid)
         .count();
-    if embedded.len() != expected_slots {
-        return Err(format!(
-            "embedding count mismatch: expected {expected_slots} vectors but got {}",
-            embedded.len()
-        )
-        .into());
-    }
+    target.check(embedded, expected_slots)?;
 
     let expected_dims = vector_length as usize;
     let mut embed_ptr: usize = 0;
     for validity in positions_validity {
         for &valid in validity {
             if valid {
-                let vec = &embedded[embed_ptr];
-                if vec.len() != expected_dims {
-                    return Err(format!(
-                        "embedding vector length mismatch at index {embed_ptr}: expected {expected_dims} dimensions but got {}",
-                        vec.len()
-                    )
-                    .into());
-                }
-                inner_builder.values().append_slice(vec);
+                inner_builder.values().append_slice(&embedded[embed_ptr]);
                 inner_builder.append(true);
                 embed_ptr += 1;
             } else {
@@ -786,7 +829,7 @@ fn build_multi_vector_list_array(
 pub(super) async fn get_vectors_per_list_element(
     rows: DecomposedListOfStrings,
     model: &dyn Embed,
-    vector_length: i32,
+    target: &VectorTarget,
 ) -> Result<ListArray, Box<dyn std::error::Error + Send + Sync>> {
     let (flat, validity, lengths) = flatten_rows_for_embedding(rows);
 
@@ -796,7 +839,7 @@ pub(super) async fn get_vectors_per_list_element(
         std::sync::Arc::unwrap_or_clone(model.embed(EmbeddingInput::StringArray(flat)).await?)
     };
 
-    build_multi_vector_list_array(&validity, &lengths, &embedded, vector_length)
+    build_multi_vector_list_array(&validity, &lengths, &embedded, target)
 }
 
 /// Sync counterpart to [`get_vectors_per_list_element`], using rayon
@@ -804,7 +847,7 @@ pub(super) async fn get_vectors_per_list_element(
 pub(super) fn get_vectors_per_list_element_in_process(
     rows: DecomposedListOfStrings,
     model: &Arc<dyn Embed>,
-    vector_length: i32,
+    target: &VectorTarget,
 ) -> Result<ListArray, Box<dyn std::error::Error + Send + Sync>> {
     let (flat, validity, lengths) = flatten_rows_for_embedding(rows);
 
@@ -824,7 +867,7 @@ pub(super) fn get_vectors_per_list_element_in_process(
             .collect()
     };
 
-    build_multi_vector_list_array(&validity, &lengths, &embedded, vector_length)
+    build_multi_vector_list_array(&validity, &lengths, &embedded, target)
 }
 
 /// Embed a [`StringArray`] using the provided [`Embed`] model and [`Chunker`]. The output is a [`ListArray`],
@@ -851,6 +894,7 @@ async fn get_vectors_with_chunker(
     arr: impl Iterator<Item = Option<&str>>,
     chunker: Arc<dyn Chunker>,
     model: Arc<dyn Embed>,
+    target: &VectorTarget,
 ) -> Result<(ListArray, ListArray), Box<dyn std::error::Error + Send + Sync>> {
     // Iterate over (chunks per row, (starting_offset into row, chunk))
     let (chunks_per_row, chunks_in_row): (Vec<_>, Vec<_>) = arr
@@ -872,6 +916,7 @@ async fn get_vectors_with_chunker(
         .unzip();
 
     let (chunk_offsets, chunks): (Vec<_>, Vec<_>) = chunks_in_row.into_iter().flatten().unzip();
+    let texts = chunks.len();
     let embedded_data: Vec<Vec<f32>> = if model.supports_sync_embeddings() {
         let pool = build_embedding_pool(model.parallelism())?;
         let model = Arc::clone(&model);
@@ -902,7 +947,9 @@ async fn get_vectors_with_chunker(
         )
     };
 
-    let vector_length = model.size();
+    target.check(&embedded_data, texts)?;
+
+    let vector_length = target.dimensions;
     let capacity = chunks_per_row.iter().sum();
 
     #[expect(clippy::cast_sign_loss)]
@@ -925,11 +972,9 @@ async fn get_vectors_with_chunker(
     #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     for chunkz_in_row in chunks_per_row {
         // Get the actual vectors
-        for i in curr..curr + chunkz_in_row {
-            if let Some(v) = embedded_data.get(i) {
-                vectors_builder.values().append_slice(v); // I believe this is a clone under the hood.
-                vectors_builder.append(true);
-            }
+        for vector in &embedded_data[curr..curr + chunkz_in_row] {
+            vectors_builder.values().append_slice(vector);
+            vectors_builder.append(true);
         }
 
         // `chunk_with_char_offsets` already supplies the exact (start, end)
@@ -1006,18 +1051,23 @@ fn build_embedding_pool(
     Ok(pool)
 }
 
-#[expect(clippy::float_cmp)]
 #[cfg(test)]
 mod tests {
-    use crate::embeddings::execution_plan::get_vectors;
+    use crate::embeddings::execution_plan::{
+        get_vectors, get_vectors_in_process, get_vectors_per_list_element_in_process,
+        get_vectors_with_chunker,
+    };
+    use crate::embeddings::{VectorTarget, is_wrong_dimensions};
     use arrow::{
         array::{Array, AsArray},
         datatypes::Float32Type,
     };
     use async_openai::types::embeddings::EmbeddingInput;
     use async_trait::async_trait;
+    use chunking::ChunkingConfig;
     use llms::embeddings::{self, Embed};
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     #[derive(Default, Debug)]
     pub(crate) struct MockEmbedder {
@@ -1038,6 +1088,13 @@ mod tests {
         }
 
         async fn embed(
+            &self,
+            input: EmbeddingInput,
+        ) -> Result<std::sync::Arc<Vec<Vec<f32>>>, embeddings::Error> {
+            self.embed_sync(input)
+        }
+
+        fn embed_sync(
             &self,
             input: EmbeddingInput,
         ) -> Result<std::sync::Arc<Vec<Vec<f32>>>, embeddings::Error> {
@@ -1062,6 +1119,88 @@ mod tests {
         }
     }
 
+    fn target(dimensions: i32) -> VectorTarget {
+        VectorTarget {
+            model: "emb".to_string(),
+            column: "body".to_string(),
+            dimensions,
+        }
+    }
+
+    const WRONG_DIMENSIONS: &str = "Embedding model 'emb' returned vectors of 2 dimensions for column 'body', but 3 were expected. Set the `from` of embedding model 'emb' to the model its endpoint serves. For details, visit: https://spiceai.org/docs/components/embeddings";
+
+    /// Regression test for #17741: every path that builds an embedding column refuses vectors
+    /// of another size, on which the Arrow builders panic.
+    #[tokio::test]
+    async fn vectors_of_another_size_are_refused_on_every_path() {
+        let model: Arc<dyn Embed> = Arc::new(
+            MockEmbedder::default()
+                .with_pair("a", vec![0.1, 0.2])
+                .with_pair("b", vec![0.3, 0.4]),
+        );
+        let target = target(3);
+        let texts = [Some("a"), Some("b")];
+        let owned = || vec![Some("a".to_string()), Some("b".to_string())];
+        let with_null = vec![Some("a".to_string()), None];
+        let chunker = model
+            .chunker(&ChunkingConfig {
+                target_chunk_size: 16,
+                overlap_size: 0,
+                trim_whitespace: false,
+                file_format: None,
+            })
+            .expect("a chunker");
+
+        let errors = [
+            (
+                "remote",
+                get_vectors(texts.into_iter(), &*model, &target).await.err(),
+            ),
+            (
+                "in process",
+                get_vectors_in_process(owned(), &model, &target).err(),
+            ),
+            (
+                "in process with a null",
+                get_vectors_in_process(with_null, &model, &target).err(),
+            ),
+            (
+                "list elements",
+                get_vectors_per_list_element(vec![Some(owned())], &*model, &target)
+                    .await
+                    .err(),
+            ),
+            (
+                "list elements in process",
+                get_vectors_per_list_element_in_process(vec![Some(owned())], &model, &target).err(),
+            ),
+            (
+                "chunked",
+                get_vectors_with_chunker(texts.into_iter(), chunker, Arc::clone(&model), &target)
+                    .await
+                    .err(),
+            ),
+        ];
+        for (path, error) in errors {
+            let error = error.unwrap_or_else(|| panic!("{path}: the vectors were accepted"));
+            assert_eq!(error.to_string(), WRONG_DIMENSIONS, "{path}");
+            assert!(is_wrong_dimensions(&*error), "{path}");
+        }
+    }
+
+    /// A missing vector would put the ones after it on the wrong rows.
+    #[test]
+    fn a_missing_vector_is_refused_and_may_be_retried() {
+        let error = target(2)
+            .check(&[vec![0.1, 0.2]], 2)
+            .expect_err("one vector for two texts");
+        assert_eq!(
+            error.to_string(),
+            "Embedding model 'emb' returned 1 vectors for 2 texts of column 'body'. Verify that the model's endpoint returns one vector for each text. For details, visit: https://spiceai.org/docs/components/embeddings"
+        );
+        assert!(!is_wrong_dimensions(&error));
+    }
+
     #[tokio::test]
     async fn test_get_vectors_basic() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let fixed_size_array = get_vectors(
@@ -1069,7 +1208,7 @@ mod tests {
             &MockEmbedder::default()
                 .with_pair("hello", vec![0.1, 0.2])
                 .with_pair("world", vec![0.3, 0.4]),
-            2,
+            &target(2),
         )
         .await?;
 
@@ -1092,7 +1231,7 @@ mod tests {
             &MockEmbedder::default()
                 .with_pair("hello", vec![0.1, 0.2])
                 .with_pair("world", vec![0.3, 0.4]),
-            2,
+            &target(2),
         )
         .await?;
 
@@ -1123,7 +1262,6 @@ mod tests {
     use arrow::array::{
         ArrayRef, FixedSizeListArray, LargeListBuilder, ListBuilder, StringBuilder,
     };
-    use std::sync::Arc;
 
     fn mk_list_array(rows: &[Option<Vec<Option<&str>>>]) -> ArrayRef {
         let mut builder = ListBuilder::new(StringBuilder::new());
@@ -1272,7 +1410,7 @@ mod tests {
         let validity = vec![vec![true, false], vec![], vec![true]];
         let lengths = vec![2, 0, 1];
         let embedded = vec![vec![0.1, 0.2], vec![0.9, 0.8]];
-        let out = build_multi_vector_list_array(&validity, &lengths, &embedded, 2)?;
+        let out = build_multi_vector_list_array(&validity, &lengths, &embedded, &target(2))?;
 
         assert_eq!(out.len(), 3);
         // Row 0: two elements, second is null
@@ -1312,7 +1450,7 @@ mod tests {
             .with_pair("red", vec![0.1, 0.2])
             .with_pair("round", vec![0.3, 0.4])
             .with_pair("blue", vec![0.5, 0.6]);
-        let out = get_vectors_per_list_element(rows, &model, 2).await?;
+        let out = get_vectors_per_list_element(rows, &model, &target(2)).await?;
 
         assert_eq!(out.len(), 2);
         let out_row0 = out.value(0);
@@ -1361,7 +1499,7 @@ mod tests {
         let model = MockEmbedder::default()
             .with_pair("hello", vec![1.0, 2.0])
             .with_pair("world", vec![3.0, 4.0]);
-        let out = get_vectors_per_list_element(rows, &model, 2).await?;
+        let out = get_vectors_per_list_element(rows, &model, &target(2)).await?;
 
         assert_eq!(out.len(), 3);
         // Row 0: null source → empty list

@@ -53,6 +53,7 @@ impl ClickHouse {
                 "clickhouse-client --user {USER} --password {PASSWORD} --query 'SELECT 1'"
             ))),
             network: None,
+            alias: None,
         })
         .await?;
         Ok(Self { container })
@@ -160,7 +161,7 @@ impl Source for ClickHouse {
         });
         let insert = format!(
             "INSERT INTO {table} ({}) FORMAT TabSeparated",
-            columns.join(", ")
+            crate::generate::Dialect::ClickHouse.quote_all(columns)
         );
         let cmd = Self::client(namespace, &insert);
         let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
@@ -190,8 +191,7 @@ fn parse_tsv(text: &str) -> TextResult {
     let mut lines = text.lines();
     let columns = lines
         .next()
-        .map(|h| h.split('\t').map(unescape).collect())
-        .unwrap_or_default();
+        .map_or_default(|h| h.split('\t').map(unescape).collect());
     let rows = lines
         .map(|line| {
             line.split('\t')

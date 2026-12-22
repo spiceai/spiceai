@@ -14,8 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#[cfg(feature = "duckdb")]
-pub mod duckdb;
 #[cfg(feature = "elasticsearch")]
 pub mod elasticsearch;
 #[cfg(feature = "s3_vectors")]
@@ -206,13 +204,12 @@ pub mod tests {
         fn dimension(&self) -> i32 {
             self.schema
                 .column_with_name(self.search_column().as_str())
-                .map(|(_, f)| {
+                .map_or_default(|(_, f)| {
                     match f.data_type() {
                         DataType::FixedSizeList(_, dim) => *dim,
                         _ => 0, // Should not be reachable
                     }
                 })
-                .unwrap_or_default()
         }
         fn list_table_provider(&self) -> Result<LogicalPlan, DataFusionError> {
             let mem_table = MemTable::try_new(

@@ -26,6 +26,7 @@ limitations under the License.
 //! writes rows that a primary key deduplicates. It hashes a typed encoding of the attributes
 //! rather than their JSON, which renders some distinct values alike.
 
+use std::fmt::{self, Write as _};
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::{
@@ -43,6 +44,7 @@ use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
 use opentelemetry_proto::tonic::metrics::v1::{
     ExponentialHistogramDataPoint, HistogramDataPoint, NumberDataPoint, SummaryDataPoint,
 };
+#[cfg(test)]
 use serde_json::Value as JsonValue;
 
 /// Dataset param that routes OTLP metrics into a dataset. The only accepted value is `all`.
@@ -99,12 +101,146 @@ pub static METRICS_STORE_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     ]))
 });
 
-/// JSON form of an OTLP attribute value. Integers, doubles, booleans and strings keep their
-/// JSON type; arrays and key-value lists nest. Bytes become `{"bytes": "<base64>"}` and NaN or
-/// an infinity becomes `{"double": "NaN"}`, so neither reads as a string attribute carrying
-/// the same text. A key-value list can still render the same JSON, so `series_hash` hashes
-/// [`encode_attributes`] instead.
-pub(crate) fn any_value_to_json(value: Option<&AnyValue>) -> JsonValue {
+/// JSON form of an OTLP attribute value, as its [`fmt::Display`]. Integers, doubles, booleans
+/// and strings keep their JSON type; arrays and key-value lists nest. Bytes become
+/// `{"bytes": "<base64>"}` and NaN or an infinity becomes `{"double": "NaN"}`, so neither reads
+/// as a string attribute carrying the same text. A key-value list can still render the same
+/// JSON, so `series_hash` hashes [`encode_attributes`] instead.
+///
+/// The JSON is written straight from the value, with no JSON value built first: the logs and
+/// metrics stores render one per record or data point. It is byte-for-byte what serializing
+/// the equivalent `serde_json::Value` writes (the tests compare the two).
+pub(crate) struct AnyValueJson<'a>(pub(crate) Option<&'a AnyValue>);
+
+impl fmt::Display for AnyValueJson<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_any_value_json(f, self.0)
+    }
+}
+
+/// Attributes as a JSON object with keys in sorted order, as its [`fmt::Display`], so equal
+/// attribute sets always serialize, and hash, the same way. A repeated key keeps its last
+/// value. Written as [`AnyValueJson`] is.
+pub(crate) struct AttributesJson<'a>(Vec<(&'a str, Option<&'a AnyValue>)>);
+
+impl<'a> AttributesJson<'a> {
+    pub(crate) fn new(attributes: &'a [KeyValue]) -> Self {
+        Self(sorted_attributes(attributes))
+    }
+}
+
+impl fmt::Display for AttributesJson<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_sorted_attributes_json(f, &self.0)
+    }
+}
+
+fn write_sorted_attributes_json(
+    f: &mut fmt::Formatter<'_>,
+    sorted: &[(&str, Option<&AnyValue>)],
+) -> fmt::Result {
+    f.write_char('{')?;
+    for (i, (key, value)) in sorted.iter().enumerate() {
+        if i > 0 {
+            f.write_char(',')?;
+        }
+        write_json_string(f, key)?;
+        f.write_char(':')?;
+        write_any_value_json(f, *value)?;
+    }
+    f.write_char('}')
+}
+
+fn write_any_value_json(f: &mut fmt::Formatter<'_>, value: Option<&AnyValue>) -> fmt::Result {
+    let Some(value) = value.and_then(|v| v.value.as_ref()) else {
+        return f.write_str("null");
+    };
+    match value {
+        any_value::Value::StringValue(s) => write_json_string(f, s),
+        any_value::Value::BoolValue(b) => f.write_str(if *b { "true" } else { "false" }),
+        any_value::Value::IntValue(i) => write!(f, "{i}"),
+        // NaN and infinities have no JSON number form; tag them so they stay distinct from
+        // strings such as "NaN". A finite double is written as serde_json writes it.
+        any_value::Value::DoubleValue(d) => {
+            if let Some(number) = serde_json::Number::from_f64(*d) {
+                write!(f, "{number}")
+            } else {
+                f.write_str("{\"double\":")?;
+                write_json_string(f, &d.to_string())?;
+                f.write_char('}')
+            }
+        }
+        // Standard base64 has no character JSON escapes.
+        any_value::Value::BytesValue(b) => {
+            f.write_str("{\"bytes\":\"")?;
+            f.write_str(&base64::engine::general_purpose::STANDARD.encode(b))?;
+            f.write_str("\"}")
+        }
+        any_value::Value::ArrayValue(a) => {
+            f.write_char('[')?;
+            for (i, v) in a.values.iter().enumerate() {
+                if i > 0 {
+                    f.write_char(',')?;
+                }
+                write_any_value_json(f, Some(v))?;
+            }
+            f.write_char(']')
+        }
+        any_value::Value::KvlistValue(kv) => {
+            write_sorted_attributes_json(f, &sorted_attributes(&kv.values))
+        }
+        // String-table references are a profiling-signal encoding; metrics never carry them.
+        any_value::Value::StringValueStrindex(_) => f.write_str("null"),
+    }
+}
+
+/// `s` as a JSON string, escaped as `serde_json` escapes it: `"` and `\`, the control
+/// characters with a short escape (`\b`, `\t`, `\n`, `\f`, `\r`) by it, every other control
+/// character as `\u00XX` in lowercase hex, and everything else as is.
+/// A string as a JSON string literal, escaped as the attributes JSON escapes its strings.
+pub(crate) struct JsonString<'a>(pub(crate) &'a str);
+
+impl fmt::Display for JsonString<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_json_string(f, self.0)
+    }
+}
+
+fn write_json_string(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    f.write_char('"')?;
+    let mut start = 0;
+    for (i, byte) in s.bytes().enumerate() {
+        let short = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            0x00..=0x1f => "",
+            _ => continue,
+        };
+        // Every escaped byte is ASCII, so both slices start and end on character boundaries.
+        f.write_str(&s[start..i])?;
+        if short.is_empty() {
+            f.write_str("\\u00")?;
+            f.write_char(char::from(HEX[usize::from(byte >> 4)]))?;
+            f.write_char(char::from(HEX[usize::from(byte & 0x0f)]))?;
+        } else {
+            f.write_str(short)?;
+        }
+        start = i + 1;
+    }
+    f.write_str(&s[start..])?;
+    f.write_char('"')
+}
+
+/// The `serde_json::Value` an attribute value serializes to: the reference [`AnyValueJson`] is
+/// tested against.
+#[cfg(test)]
+fn any_value_to_json(value: Option<&AnyValue>) -> JsonValue {
     let Some(value) = value.and_then(|v| v.value.as_ref()) else {
         return JsonValue::Null;
     };
@@ -112,8 +248,6 @@ pub(crate) fn any_value_to_json(value: Option<&AnyValue>) -> JsonValue {
         any_value::Value::StringValue(s) => JsonValue::String(s.clone()),
         any_value::Value::BoolValue(b) => JsonValue::Bool(*b),
         any_value::Value::IntValue(i) => JsonValue::from(*i),
-        // NaN and infinities have no JSON number form; tag them so they stay distinct from
-        // strings such as "NaN".
         any_value::Value::DoubleValue(d) => serde_json::Number::from_f64(*d).map_or_else(
             || serde_json::json!({ "double": d.to_string() }),
             JsonValue::Number,
@@ -128,21 +262,17 @@ pub(crate) fn any_value_to_json(value: Option<&AnyValue>) -> JsonValue {
                 .collect(),
         ),
         any_value::Value::KvlistValue(kv) => attributes_to_json(&kv.values),
-        // String-table references are a profiling-signal encoding; metrics never carry them.
         any_value::Value::StringValueStrindex(_) => JsonValue::Null,
     }
 }
 
-/// Attributes as a JSON object with keys in sorted order, so equal attribute sets always
-/// serialize, and hash, the same way. A repeated key keeps its last value.
-pub(crate) fn attributes_to_json(attributes: &[KeyValue]) -> JsonValue {
-    sorted_attributes_to_json(&sorted_attributes(attributes))
-}
-
-fn sorted_attributes_to_json(sorted: &[(&str, Option<&AnyValue>)]) -> JsonValue {
-    let mut map = serde_json::Map::with_capacity(sorted.len());
-    for (key, value) in sorted {
-        map.insert((*key).to_string(), any_value_to_json(*value));
+/// The `serde_json::Value` attributes serialize to: the reference [`AttributesJson`] is tested
+/// against.
+#[cfg(test)]
+fn attributes_to_json(attributes: &[KeyValue]) -> JsonValue {
+    let mut map = serde_json::Map::new();
+    for (key, value) in sorted_attributes(attributes) {
+        map.insert(key.to_string(), any_value_to_json(value));
     }
     JsonValue::Object(map)
 }
@@ -172,12 +302,12 @@ fn sorted_attributes(attributes: &[KeyValue]) -> Vec<(&str, Option<&AnyValue>)> 
 fn serialize_attributes(attributes: &[KeyValue], encoded: &mut Vec<u8>) -> String {
     let sorted = sorted_attributes(attributes);
     encode_sorted_attributes(&sorted, encoded);
-    sorted_attributes_to_json(&sorted).to_string()
+    AttributesJson(sorted).to_string()
 }
 
 #[cfg(test)]
 fn attributes_to_json_string(attributes: &[KeyValue]) -> String {
-    attributes_to_json(attributes).to_string()
+    AttributesJson::new(attributes).to_string()
 }
 
 /// Attributes as the stored JSON and as the [`encode_attributes`] bytes `series_hash` hashes.
@@ -206,7 +336,7 @@ fn encode_bytes(bytes: &[u8], out: &mut Vec<u8>) {
 /// Appends an unambiguous encoding of `attributes` to `out`: every value is tagged with its
 /// `AnyValue` kind and every string, byte string and collection is length-prefixed, so two
 /// encodings are equal only for equal attributes. Keys are sorted and a repeated key keeps its
-/// last value, as in [`attributes_to_json`].
+/// last value, as in [`AttributesJson`].
 fn encode_attributes(attributes: &[KeyValue], out: &mut Vec<u8>) {
     encode_sorted_attributes(&sorted_attributes(attributes), out);
 }
@@ -341,8 +471,6 @@ struct StoreBuilders {
     negative_bucket_counts: ListBuilder<UInt64Builder>,
     quantiles: ListBuilder<Float64Builder>,
     quantile_values: ListBuilder<Float64Builder>,
-    /// Scratch for a point's [`encode_attributes`] bytes, reused across points.
-    encoded_attributes: Vec<u8>,
 }
 
 /// Columns shared by every row of one metric of one scope.
@@ -406,15 +534,15 @@ impl StoreBuilders {
     fn append(
         &mut self,
         ctx: &MetricContext<'_>,
-        time_unix_nano: u64,
-        start_time_unix_nano: u64,
-        attributes: &[KeyValue],
-        flags: u32,
+        point: &PointColumns,
+        prepared: &PreparedPoint,
         values: PointValues<'_>,
     ) {
-        let mut encoded = std::mem::take(&mut self.encoded_attributes);
-        encoded.clear();
-        let attributes_json = serialize_attributes(attributes, &mut encoded);
+        let PointColumns {
+            time_unix_nano,
+            start_time_unix_nano,
+            flags,
+        } = *point;
         self.metric_name.append_value(ctx.name);
         self.metric_type.append_value(ctx.metric_type);
         self.description.append_option(non_empty(ctx.description));
@@ -425,16 +553,8 @@ impl StoreBuilders {
         // OTLP uses 0 for "not set".
         self.start_time_unix_nano
             .append_option((start_time_unix_nano != 0).then_some(start_time_unix_nano));
-        self.series_hash.append_value(series_hash(
-            ctx.name,
-            &ctx.resource_attributes.encoded,
-            ctx.scope_name,
-            ctx.scope_version,
-            &ctx.scope_attributes.encoded,
-            &encoded,
-        ));
-        self.encoded_attributes = encoded;
-        self.attributes.append_value(&attributes_json);
+        self.series_hash.append_value(prepared.series_hash);
+        self.attributes.append_value(&prepared.attributes_json);
         self.resource_attributes
             .append_value(&ctx.resource_attributes.json);
         self.scope_name.append_option(non_empty(ctx.scope_name));
@@ -517,6 +637,14 @@ impl StoreBuilders {
 /// attributes are repeated on every row.
 pub const MAX_STORE_BATCH_ROWS: usize = 8192;
 
+/// String bytes per metrics store batch. This keeps every `Utf8` column well below its 32-bit
+/// Arrow offset limit when resource and scope attributes repeat across many rows.
+pub const MAX_STORE_BATCH_STRING_BYTES: usize = 256 * 1024 * 1024;
+
+/// String bytes per metrics store export, across all its batches. Resource and scope attributes
+/// repeat on every row, so a small export can otherwise expand to an unbounded size.
+pub const MAX_STORE_EXPORT_STRING_BYTES: usize = 512 * 1024 * 1024;
+
 /// One data point of an export, by reference.
 #[derive(Clone, Copy)]
 enum PointRef<'a> {
@@ -524,6 +652,17 @@ enum PointRef<'a> {
     Histogram(&'a HistogramDataPoint),
     Exponential(&'a ExponentialHistogramDataPoint),
     Summary(&'a SummaryDataPoint),
+}
+
+impl<'a> PointRef<'a> {
+    fn attributes(self) -> &'a [KeyValue] {
+        match self {
+            PointRef::Number(p) => &p.attributes,
+            PointRef::Histogram(p) => &p.attributes,
+            PointRef::Exponential(p) => &p.attributes,
+            PointRef::Summary(p) => &p.attributes,
+        }
+    }
 }
 
 /// Columns shared by every point of one metric of one scope, by index into the export's
@@ -539,6 +678,24 @@ struct OwnedContext<'a> {
     scope_name: &'a str,
     scope_version: &'a str,
     scope_attributes: usize,
+    /// String bytes of the columns this context repeats on every row.
+    string_bytes: usize,
+}
+
+/// A data point's serialized attributes, series hash and row string bytes, computed for every
+/// point before any batch is built.
+struct PreparedPoint {
+    attributes_json: String,
+    series_hash: u64,
+    string_bytes: usize,
+}
+
+/// Columns of one data point common to every point type.
+#[derive(Clone, Copy)]
+struct PointColumns {
+    time_unix_nano: u64,
+    start_time_unix_nano: u64,
+    flags: u32,
 }
 
 /// Every data point of an export, in order, ready to build metrics store batches of bounded
@@ -600,6 +757,19 @@ impl<'a> StoreExport<'a> {
                         Data::Summary(_) => ("summary", None, None),
                     };
                     let context = export.contexts.len();
+                    let string_bytes = [
+                        metric.name.len(),
+                        metric_type.len(),
+                        metric.description.len(),
+                        metric.unit.len(),
+                        temporality.map_or(0, str::len),
+                        export.resources[resource].json.len(),
+                        scope_name.len(),
+                        scope_version.len(),
+                        export.scopes[scope_attributes].json.len(),
+                    ]
+                    .into_iter()
+                    .fold(0_usize, usize::saturating_add);
                     export.contexts.push(OwnedContext {
                         name: &metric.name,
                         metric_type,
@@ -611,6 +781,7 @@ impl<'a> StoreExport<'a> {
                         scope_name,
                         scope_version,
                         scope_attributes,
+                        string_bytes,
                     });
                     match data {
                         Data::Gauge(g) => export
@@ -650,19 +821,91 @@ impl<'a> StoreExport<'a> {
         self.points.len()
     }
 
-    /// Metrics store batches of at most `max_rows` rows each, built one at a time.
+    /// Metrics store batches of at most `max_rows` rows and `max_batch_string_bytes` string
+    /// bytes each, built one at a time. Returns an invalid-argument error, before building any
+    /// batch, when one row takes more than `max_batch_string_bytes` or all rows together take
+    /// more than `max_export_string_bytes`.
     pub fn batches(
         &self,
         max_rows: usize,
-    ) -> impl Iterator<Item = Result<RecordBatch, ArrowError>> + '_ {
-        self.points
-            .chunks(max_rows.max(1))
-            .map(|chunk| self.build(chunk))
+        max_batch_string_bytes: usize,
+        max_export_string_bytes: usize,
+    ) -> Result<impl Iterator<Item = Result<RecordBatch, ArrowError>> + '_, ArrowError> {
+        let max_rows = max_rows.max(1);
+        let max_batch_string_bytes = max_batch_string_bytes.max(1);
+        let prepared = self.prepare(max_batch_string_bytes, max_export_string_bytes)?;
+        let mut start = 0;
+        Ok(std::iter::from_fn(move || {
+            if start >= self.points.len() {
+                return None;
+            }
+            let (batch, end) = self.build(&prepared, start, max_rows, max_batch_string_bytes);
+            start = end;
+            Some(batch)
+        }))
     }
 
-    fn build(&self, points: &[(usize, PointRef<'a>)]) -> Result<RecordBatch, ArrowError> {
+    fn prepare(
+        &self,
+        max_row_string_bytes: usize,
+        max_export_string_bytes: usize,
+    ) -> Result<Vec<PreparedPoint>, ArrowError> {
+        let mut prepared = Vec::with_capacity(self.points.len());
+        let mut encoded = Vec::new();
+        let mut export_string_bytes = 0_usize;
+        for (context, point) in &self.points {
+            let c = &self.contexts[*context];
+            encoded.clear();
+            let attributes_json = serialize_attributes(point.attributes(), &mut encoded);
+            let string_bytes = c.string_bytes.saturating_add(attributes_json.len());
+            if string_bytes > max_row_string_bytes {
+                return Err(ArrowError::InvalidArgumentError(format!(
+                    "The OpenTelemetry metrics export contains one data point that expands to {string_bytes} string bytes, above the per-batch limit of {max_row_string_bytes} bytes; reduce its attributes or its resource and scope attributes"
+                )));
+            }
+            export_string_bytes = export_string_bytes.saturating_add(string_bytes);
+            if export_string_bytes > max_export_string_bytes {
+                return Err(ArrowError::InvalidArgumentError(format!(
+                    "The OpenTelemetry metrics export expands to more than {max_export_string_bytes} string bytes, with resource and scope attributes repeated on every data point; send its data points in smaller exports"
+                )));
+            }
+            let resource = &self.resources[c.resource];
+            let scope = &self.scopes[c.scope_attributes];
+            prepared.push(PreparedPoint {
+                series_hash: series_hash(
+                    c.name,
+                    &resource.encoded,
+                    c.scope_name,
+                    c.scope_version,
+                    &scope.encoded,
+                    &encoded,
+                ),
+                attributes_json,
+                string_bytes,
+            });
+        }
+        Ok(prepared)
+    }
+
+    /// Builds one batch from the points starting at `start`, returning it and the index of the
+    /// first point it does not hold.
+    fn build(
+        &self,
+        prepared: &[PreparedPoint],
+        start: usize,
+        max_rows: usize,
+        max_string_bytes: usize,
+    ) -> (Result<RecordBatch, ArrowError>, usize) {
         let mut builders = StoreBuilders::default();
-        for (context, point) in points {
+        let mut batch_string_bytes = 0_usize;
+        let mut end = start;
+        for ((context, point), prepared) in self.points[start..].iter().zip(&prepared[start..]) {
+            if end - start == max_rows
+                || (end > start
+                    && batch_string_bytes.saturating_add(prepared.string_bytes) > max_string_bytes)
+            {
+                break;
+            }
             let c = &self.contexts[*context];
             let ctx = MetricContext {
                 name: c.name,
@@ -676,79 +919,87 @@ impl<'a> StoreExport<'a> {
                 scope_version: c.scope_version,
                 scope_attributes: &self.scopes[c.scope_attributes],
             };
-            match point {
-                PointRef::Number(p) => builders.append(
-                    &ctx,
-                    p.time_unix_nano,
-                    p.start_time_unix_nano,
-                    &p.attributes,
-                    p.flags,
-                    number_values(p.value.as_ref()),
-                ),
-                PointRef::Histogram(p) => builders.append(
-                    &ctx,
-                    p.time_unix_nano,
-                    p.start_time_unix_nano,
-                    &p.attributes,
-                    p.flags,
-                    PointValues {
-                        count: Some(p.count),
-                        sum: p.sum,
-                        min: p.min,
-                        max: p.max,
-                        explicit_bounds: Some(&p.explicit_bounds),
-                        bucket_counts: Some(&p.bucket_counts),
-                        ..PointValues::default()
-                    },
-                ),
-                PointRef::Exponential(p) => builders.append(
-                    &ctx,
-                    p.time_unix_nano,
-                    p.start_time_unix_nano,
-                    &p.attributes,
-                    p.flags,
-                    PointValues {
-                        count: Some(p.count),
-                        sum: p.sum,
-                        min: p.min,
-                        max: p.max,
-                        scale: Some(p.scale),
-                        zero_count: Some(p.zero_count),
-                        zero_threshold: Some(p.zero_threshold),
-                        positive: p
-                            .positive
-                            .as_ref()
-                            .map(|b| (b.offset, b.bucket_counts.as_slice())),
-                        negative: p
-                            .negative
-                            .as_ref()
-                            .map(|b| (b.offset, b.bucket_counts.as_slice())),
-                        ..PointValues::default()
-                    },
-                ),
-                PointRef::Summary(p) => {
-                    let (quantiles, values) = p
-                        .quantile_values
-                        .iter()
-                        .map(|q| (q.quantile, q.value))
-                        .unzip();
-                    builders.append(
-                        &ctx,
-                        p.time_unix_nano,
-                        p.start_time_unix_nano,
-                        &p.attributes,
-                        p.flags,
-                        PointValues {
-                            count: Some(p.count),
-                            sum: Some(p.sum),
-                            quantiles: Some((quantiles, values)),
-                            ..PointValues::default()
-                        },
-                    );
-                }
-            }
+            let (columns, values) = point_columns(*point);
+            builders.append(&ctx, &columns, prepared, values);
+            batch_string_bytes = batch_string_bytes.saturating_add(prepared.string_bytes);
+            end += 1;
         }
-        builders.finish()
+        (builders.finish(), end)
+    }
+}
+
+/// A data point's common columns and its type-specific values.
+fn point_columns(point: PointRef<'_>) -> (PointColumns, PointValues<'_>) {
+    match point {
+        PointRef::Number(p) => (
+            PointColumns {
+                time_unix_nano: p.time_unix_nano,
+                start_time_unix_nano: p.start_time_unix_nano,
+                flags: p.flags,
+            },
+            number_values(p.value.as_ref()),
+        ),
+        PointRef::Histogram(p) => (
+            PointColumns {
+                time_unix_nano: p.time_unix_nano,
+                start_time_unix_nano: p.start_time_unix_nano,
+                flags: p.flags,
+            },
+            PointValues {
+                count: Some(p.count),
+                sum: p.sum,
+                min: p.min,
+                max: p.max,
+                explicit_bounds: Some(&p.explicit_bounds),
+                bucket_counts: Some(&p.bucket_counts),
+                ..PointValues::default()
+            },
+        ),
+        PointRef::Exponential(p) => (
+            PointColumns {
+                time_unix_nano: p.time_unix_nano,
+                start_time_unix_nano: p.start_time_unix_nano,
+                flags: p.flags,
+            },
+            PointValues {
+                count: Some(p.count),
+                sum: p.sum,
+                min: p.min,
+                max: p.max,
+                scale: Some(p.scale),
+                zero_count: Some(p.zero_count),
+                zero_threshold: Some(p.zero_threshold),
+                positive: p
+                    .positive
+                    .as_ref()
+                    .map(|b| (b.offset, b.bucket_counts.as_slice())),
+                negative: p
+                    .negative
+                    .as_ref()
+                    .map(|b| (b.offset, b.bucket_counts.as_slice())),
+                ..PointValues::default()
+            },
+        ),
+        PointRef::Summary(p) => {
+            let (quantiles, values) = p
+                .quantile_values
+                .iter()
+                .map(|q| (q.quantile, q.value))
+                .unzip();
+            (
+                PointColumns {
+                    time_unix_nano: p.time_unix_nano,
+                    start_time_unix_nano: p.start_time_unix_nano,
+                    flags: p.flags,
+                },
+                PointValues {
+                    count: Some(p.count),
+                    sum: Some(p.sum),
+                    quantiles: Some((quantiles, values)),
+                    ..PointValues::default()
+                },
+            )
+        }
     }
 }
 
@@ -762,7 +1013,10 @@ fn export_to_store_batch(
     if export.rows() == 0 {
         return Ok(None);
     }
-    export.batches(usize::MAX).next().transpose()
+    export
+        .batches(usize::MAX, usize::MAX, usize::MAX)?
+        .next()
+        .transpose()
 }
 
 fn number_values(value: Option<&Value>) -> PointValues<'static> {
@@ -784,7 +1038,7 @@ mod tests {
     use super::*;
     use arrow::array::{Array, AsArray};
     use arrow::datatypes::{Float64Type, Int64Type, UInt64Type};
-    use opentelemetry_proto::tonic::common::v1::{InstrumentationScope, KeyValueList};
+    use opentelemetry_proto::tonic::common::v1::{ArrayValue, InstrumentationScope, KeyValueList};
     use opentelemetry_proto::tonic::metrics::v1::{
         ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram, HistogramDataPoint,
         Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, Summary, SummaryDataPoint,
@@ -1203,6 +1457,133 @@ mod tests {
         assert_eq!(encoded, expected);
     }
 
+    /// A small seeded generator, so a failing case names the seed that rebuilds it.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn bits(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 11
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.bits() % n
+        }
+
+        /// A string mixing what JSON escapes (quotes, backslashes, every control character,
+        /// DEL) with ASCII, multi-byte and astral characters.
+        fn string(&mut self) -> String {
+            const PIECES: &[&str] = &[
+                "a", "Z", "0", " ", "/", "\"", "\\", "\n", "\r", "\t", "\u{8}", "\u{c}", "\u{0}",
+                "\u{1}", "\u{1f}", "\u{7f}", "é", "→", "日本", "🦀", "\u{2028}", "url.path", "k",
+            ];
+            let len = self.below(9);
+            (0..len)
+                .map(|_| match self.below(4) {
+                    0 => char::from_u32(u32::try_from(self.below(0x20)).unwrap_or(0))
+                        .map_or_else(String::new, String::from),
+                    _ => PIECES[usize::try_from(self.below(PIECES.len() as u64)).unwrap_or(0)]
+                        .to_string(),
+                })
+                .collect()
+        }
+
+        fn double(&mut self) -> f64 {
+            const SPECIAL: &[f64] = &[
+                0.0,
+                -0.0,
+                1.5,
+                -2.25,
+                1e21,
+                1e-7,
+                123_456_789.012_345_68,
+                f64::MIN_POSITIVE,
+                5e-324,
+                f64::MAX,
+                f64::MIN,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            if self.below(2) == 0 {
+                SPECIAL[usize::try_from(self.below(SPECIAL.len() as u64)).unwrap_or(0)]
+            } else {
+                f64::from_bits((self.bits() << 11) | self.below(1 << 11))
+            }
+        }
+
+        fn value(&mut self, depth: u32) -> Option<AnyValue> {
+            let kinds = if depth == 0 { 7 } else { 9 };
+            let value = match self.below(kinds) {
+                0 => return None,
+                1 => any_value::Value::StringValue(self.string()),
+                2 => any_value::Value::BoolValue(self.below(2) == 0),
+                3 => any_value::Value::IntValue(match self.below(4) {
+                    0 => i64::MIN,
+                    1 => i64::MAX,
+                    _ => i64::from_ne_bytes((self.bits() << 11).to_ne_bytes()) >> self.below(64),
+                }),
+                4 => any_value::Value::DoubleValue(self.double()),
+                5 => any_value::Value::BytesValue(
+                    (0..self.below(7))
+                        .map(|_| u8::try_from(self.bits() & 0xff).unwrap_or(0))
+                        .collect(),
+                ),
+                6 => any_value::Value::StringValueStrindex(1),
+                7 => any_value::Value::ArrayValue(ArrayValue {
+                    values: (0..self.below(4))
+                        .filter_map(|_| self.value(depth - 1))
+                        .collect(),
+                }),
+                _ => any_value::Value::KvlistValue(KeyValueList {
+                    values: self.attributes(depth - 1),
+                }),
+            };
+            Some(AnyValue { value: Some(value) })
+        }
+
+        /// Attributes whose keys repeat often, so the last-value-wins rule is exercised.
+        fn attributes(&mut self, depth: u32) -> Vec<KeyValue> {
+            (0..self.below(7))
+                .map(|_| KeyValue {
+                    key: if self.below(3) == 0 {
+                        ["a", "b", "service.name"][usize::try_from(self.below(3)).unwrap_or(0)]
+                            .to_string()
+                    } else {
+                        self.string()
+                    },
+                    value: self.value(depth),
+                    key_strindex: 0,
+                })
+                .collect()
+        }
+    }
+
+    /// The JSON written straight from the attributes is byte-for-byte what serializing the
+    /// equivalent `serde_json::Value` writes, over seeded random attribute sets of every value
+    /// kind, nested, with repeated keys and every character JSON escapes.
+    #[test]
+    fn attribute_json_matches_serde_json_byte_for_byte() {
+        for seed in 0..20_000_u64 {
+            let mut rng = Lcg(seed);
+            let attributes = rng.attributes(3);
+            let written = AttributesJson::new(&attributes).to_string();
+            let reference = attributes_to_json(&attributes).to_string();
+            assert_eq!(written, reference, "seed {seed}: {attributes:?}");
+            serde_json::from_str::<JsonValue>(&written)
+                .unwrap_or_else(|e| panic!("seed {seed}: {written} is not JSON: {e}"));
+            let value = rng.value(3);
+            assert_eq!(
+                AnyValueJson(value.as_ref()).to_string(),
+                any_value_to_json(value.as_ref()).to_string(),
+                "seed {seed}: {value:?}"
+            );
+        }
+    }
+
     #[test]
     fn typed_attribute_values_keep_their_json_type() {
         let json = attributes_to_json_string(&[
@@ -1232,10 +1613,110 @@ mod tests {
         )]);
         let export = StoreExport::new(&req);
         let sizes: Vec<usize> = export
-            .batches(2)
+            .batches(2, usize::MAX, usize::MAX)
+            .expect("within the export limit")
             .map(|b| b.expect("batch").num_rows())
             .collect();
         assert_eq!(sizes, vec![2, 2, 1]);
+    }
+
+    /// Five gauge points of metric "m" whose resource attributes are `{"k":"vvv…"}` with 100
+    /// `v`s. Each row's strings are "m", "gauge", the 108-byte resource attributes, "runtime",
+    /// "1.0", and "{}" for the scope and point attributes: 128 bytes.
+    fn large_resource_request() -> ExportMetricsServiceRequest {
+        let points: Vec<NumberDataPoint> = (0..5)
+            .map(|i| number_point(i, Value::AsInt(1), vec![]))
+            .collect();
+        let mut req = request(vec![metric(
+            "m",
+            "",
+            Data::Gauge(Gauge {
+                data_points: points,
+            }),
+        )]);
+        req.resource_metrics[0]
+            .resource
+            .as_mut()
+            .expect("resource")
+            .attributes = vec![s("k", &"v".repeat(100))];
+        req
+    }
+
+    fn batch_sizes(
+        export: &StoreExport<'_>,
+        max_batch_string_bytes: usize,
+    ) -> Result<Vec<usize>, ArrowError> {
+        export
+            .batches(usize::MAX, max_batch_string_bytes, usize::MAX)?
+            .map(|b| b.map(|b| b.num_rows()))
+            .collect()
+    }
+
+    #[test]
+    fn repeated_resource_attributes_split_batches_at_the_byte_limit() {
+        let req = large_resource_request();
+        let export = StoreExport::new(&req);
+        assert_eq!(batch_sizes(&export, 256).expect("batches"), vec![2, 2, 1]);
+        assert_eq!(
+            batch_sizes(&export, 255).expect("batches"),
+            vec![1, 1, 1, 1, 1]
+        );
+    }
+
+    #[test]
+    fn a_data_point_larger_than_the_byte_limit_is_invalid() {
+        let req = large_resource_request();
+        let export = StoreExport::new(&req);
+        assert_eq!(batch_sizes(&export, 128).expect("batches").len(), 5);
+        let Err(ArrowError::InvalidArgumentError(message)) = batch_sizes(&export, 127) else {
+            panic!("a data point over the per-batch limit must be an invalid argument");
+        };
+        assert_eq!(
+            message,
+            "The OpenTelemetry metrics export contains one data point that expands to 128 string bytes, above the per-batch limit of 127 bytes; reduce its attributes or its resource and scope attributes"
+        );
+    }
+
+    #[test]
+    fn an_oversized_data_point_after_full_batches_is_rejected_before_any_batch() {
+        let mut req = large_resource_request();
+        let Some(Data::Gauge(gauge)) = req.resource_metrics[0].scope_metrics[0].metrics[0]
+            .data
+            .as_mut()
+        else {
+            panic!("gauge");
+        };
+        gauge.data_points.push(number_point(
+            5,
+            Value::AsInt(1),
+            vec![s("k", &"v".repeat(200))],
+        ));
+        let export = StoreExport::new(&req);
+        assert!(
+            export.batches(2, 256, usize::MAX).is_err(),
+            "the sixth point is over the per-batch limit, so no batch of the first five is built"
+        );
+    }
+
+    #[test]
+    fn an_export_that_expands_past_the_export_limit_is_invalid() {
+        let req = large_resource_request();
+        let export = StoreExport::new(&req);
+        let rows: usize = export
+            .batches(2, usize::MAX, 5 * 128)
+            .expect("an export at the limit is stored")
+            .map(|b| b.expect("batch").num_rows())
+            .sum();
+        assert_eq!(rows, 5);
+        let Err(ArrowError::InvalidArgumentError(message)) =
+            export.batches(2, usize::MAX, 5 * 128 - 1)
+        else {
+            panic!("an export one byte over the limit must be an invalid argument");
+        };
+        assert_eq!(
+            message,
+            "The OpenTelemetry metrics export expands to more than 639 string bytes, with resource and scope attributes repeated on every data point; send its data points in smaller exports"
+        );
     }
 
     #[test]

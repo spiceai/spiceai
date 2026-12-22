@@ -39,7 +39,6 @@ use datafusion::logical_expr::{ColumnarValue, DocSection, Documentation, Signatu
 use datafusion::{
     catalog::{Session, TableFunctionImpl, TableProvider},
     common::Column,
-    common::TableReference,
     datasource::{DefaultTableSource, TableType},
     error::{DataFusionError, Result as DataFusionResult},
     logical_expr::{Operator, SortExpr, expr::ScalarFunction},
@@ -52,7 +51,7 @@ use datafusion_expr::{
     LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDFImpl, TableProviderFilterPushDown,
     binary_expr, ident,
 };
-#[cfg(any(feature = "s3_vectors", feature = "elasticsearch", feature = "duckdb"))]
+#[cfg(any(feature = "s3_vectors", feature = "elasticsearch"))]
 use futures::FutureExt;
 #[cfg(feature = "models")]
 use runtime_datafusion_udfs::embed::EMBED_UDF_NAME;
@@ -67,7 +66,7 @@ use std::{
 };
 
 use runtime_datafusion_udfs::cosine_distance::COSINE_DISTANCE_UDF_NAME;
-use search::{SEARCH_SCORE_COLUMN_NAME, generation::util::append_fields};
+use search::{SEARCH_SCORE_COLUMN_NAME, generation::util::append_fields, provider::UdtfSource};
 use snafu::ResultExt;
 
 use crate::datafusion::{SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA};
@@ -77,14 +76,14 @@ use runtime_request_context::{AsyncMarker, RequestContext};
 use runtime_search::{
     candidate::vector::ChunkedNonIndexVectorGeneration,
     embeddings::table::EmbeddingTable,
+    search_engine::ExplicitPrimaryKeys,
     udtf::{EmbeddingColumnConfig, table_ref_from_column_expr},
 };
 
-#[cfg(any(feature = "s3_vectors", feature = "elasticsearch", feature = "duckdb"))]
+#[cfg(any(feature = "s3_vectors", feature = "elasticsearch"))]
 use {
-    crate::search::util::find_index_in_table_provider,
-    search::index::SearchIndex,
-    search::provider::{SearchQueryProvider, UdtfSource},
+    crate::search::util::find_index_in_table_provider, search::index::SearchIndex,
+    search::provider::SearchQueryProvider,
 };
 
 #[cfg(feature = "elasticsearch")]
@@ -93,7 +92,7 @@ use crate::accelerated::AcceleratedTable;
 #[cfg(feature = "s3_vectors")]
 use search::index::s3_vectors::S3Vector;
 
-#[cfg(any(feature = "s3_vectors", feature = "elasticsearch", feature = "duckdb"))]
+#[cfg(any(feature = "s3_vectors", feature = "elasticsearch"))]
 use search::index::chunking::ChunkedSearchIndex;
 
 #[cfg(feature = "elasticsearch")]
@@ -171,7 +170,7 @@ static VECTOR_SEARCH_DOCUMENTATION: LazyLock<Documentation> = LazyLock::new(|| D
     related_udfs: Some(vec!["rrf".to_string(), "rerank".to_string()]),
 });
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VectorSearchTableFunc {
     // This needs to be a weak reference because the DataFusion instance contains the SessionContext which contains this UDTF.
     df: Weak<DataFusion>,
@@ -179,12 +178,12 @@ pub struct VectorSearchTableFunc {
     // store a pointer to use for Hash/Eq since UDTF impls require this trait bound but we cannot feasibly make `DataFusion` implement them.
     df_ptr: u64,
 
-    explicit_pks: HashMap<TableReference, Vec<String>>,
+    explicit_pks: ExplicitPrimaryKeys,
 }
 
 impl PartialEq for VectorSearchTableFunc {
     fn eq(&self, other: &Self) -> bool {
-        self.df_ptr == other.df_ptr && self.explicit_pks == other.explicit_pks
+        self.df_ptr == other.df_ptr && self.explicit_pks.ptr_eq(&other.explicit_pks)
     }
 }
 
@@ -197,6 +196,10 @@ impl std::hash::Hash for VectorSearchTableFunc {
 }
 
 pub fn parse_limit_scalar(scalar: &ScalarValue) -> Result<u64, DataFusionError> {
+    runtime_search::request::check_sql_search_limit(parse_non_negative_limit(scalar)?)
+}
+
+fn parse_non_negative_limit(scalar: &ScalarValue) -> Result<u64, DataFusionError> {
     match scalar {
         ScalarValue::Int64(Some(limit)) => u64::try_from(*limit).map_err(|_| {
             DataFusionError::Plan(format!(
@@ -216,8 +219,23 @@ pub fn parse_limit_scalar(scalar: &ScalarValue) -> Result<u64, DataFusionError> 
 }
 
 impl VectorSearchTableFunc {
+    /// The columns that order rows tied on `_score`: the table's primary key, else the configured
+    /// `row_id` (`explicit_pks`). This is the order `/v1/search` uses for the same table, so a
+    /// tie at a generator's cutoff and at the response's cutoff is broken by the same key.
+    fn tie_break_keys(
+        &self,
+        tbl: &datafusion::common::TableReference,
+        table_provider: &Arc<dyn TableProvider>,
+    ) -> Vec<String> {
+        get_primary_keys(table_provider)
+            .ok()
+            .filter(|keys| !keys.is_empty())
+            .or_else(|| self.explicit_pks.get(tbl))
+            .unwrap_or_default()
+    }
+
     #[must_use]
-    pub fn new(df: Weak<DataFusion>, explicit_pks: HashMap<TableReference, Vec<String>>) -> Self {
+    pub fn new(df: Weak<DataFusion>, explicit_pks: ExplicitPrimaryKeys) -> Self {
         let ptr = df.as_ptr().addr() as u64;
         Self {
             df,
@@ -313,13 +331,17 @@ impl VectorSearchTableFunc {
         let (positional, named) = split_named_args(args);
 
         // Extract distance_metric from named args (vector_search-specific).
-        let distance_metric = named
-            .get("distance_metric")
-            .and_then(|e| match e {
-                Expr::Literal(ScalarValue::Utf8(Some(s)), _) => Some(DistanceMetric::parse(s)),
-                _ => None,
-            })
-            .transpose()?;
+        // A non-string value is an error, so the search never silently runs
+        // with the default metric instead of the requested one.
+        let distance_metric = match named.get("distance_metric") {
+            None => None,
+            Some(Expr::Literal(ScalarValue::Utf8(Some(s)), _)) => Some(DistanceMetric::parse(s)?),
+            Some(other) => {
+                return Err(DataFusionError::Plan(format!(
+                    "Named 'distance_metric' argument must be a string literal, got {other}."
+                )));
+            }
+        };
 
         let mut pos = positional.into_iter();
 
@@ -356,7 +378,7 @@ impl VectorSearchTableFunc {
         })
     }
 
-    #[cfg(any(feature = "s3_vectors", feature = "elasticsearch", feature = "duckdb"))]
+    #[cfg(any(feature = "s3_vectors", feature = "elasticsearch"))]
     fn index_based_vector_table(
         tbl: &Arc<dyn TableProvider>,
         args: &VectorSearchTableFuncArgs,
@@ -379,20 +401,6 @@ impl VectorSearchTableFunc {
             if let Some((es_indexes, _)) = find_index_in_table_provider::<ElasticsearchIndex>(tbl) {
                 vector_indexes.extend(
                     es_indexes
-                        .into_iter()
-                        .map(|c| Arc::new(c.clone()) as Arc<dyn SearchIndex>),
-                );
-            }
-        }
-
-        #[cfg(feature = "duckdb")]
-        {
-            use search::index::duckdb::DuckDBVectorIndex;
-            if let Some((duckdb_indexes, _)) =
-                find_index_in_table_provider::<DuckDBVectorIndex>(tbl)
-            {
-                vector_indexes.extend(
-                    duckdb_indexes
                         .into_iter()
                         .map(|c| Arc::new(c.clone()) as Arc<dyn SearchIndex>),
                 );
@@ -525,6 +533,25 @@ impl VectorSearchTableFunc {
 }
 
 impl TableFunctionImpl for VectorSearchTableFunc {
+    /// Runs the search once for each row of a `LATERAL` input whose query reads its columns,
+    /// as in `FROM q CROSS JOIN LATERAL vector_search(docs, q.term)`. A row with a NULL query
+    /// finds nothing.
+    fn bind_with_input(
+        &self,
+        args: datafusion::catalog::TableFunctionArgs,
+        input: &datafusion::common::DFSchema,
+    ) -> datafusion::common::Result<
+        Option<datafusion::physical_plan::table_function::TableFunctionBinding>,
+    > {
+        runtime_datafusion_udfs::lateral::bind_per_row(
+            VECTOR_SEARCH_UDTF_NAME,
+            Arc::new(self.clone()),
+            &args,
+            input,
+            runtime_datafusion_udfs::lateral::NullRows::Skip,
+        )
+    }
+
     fn call(&self, args: &[Expr]) -> DataFusionResult<Arc<dyn TableProvider>> {
         let args = Self::parse_args(args)?;
         let df = self.df.upgrade().ok_or_else(|| {
@@ -540,22 +567,38 @@ impl TableFunctionImpl for VectorSearchTableFunc {
         };
 
         // For table with a vector engine, use it.
-        #[cfg(any(feature = "s3_vectors", feature = "elasticsearch", feature = "duckdb"))]
+        #[cfg(any(feature = "s3_vectors", feature = "elasticsearch"))]
         if let Some(table_provider) = Self::index_based_vector_table(&table_provider, &args)? {
             return Ok(table_provider);
         }
 
         // If an embedding column is defined, fallback to JIT or.
-        let embedding_table_provider = spice_table::find_layer::<EmbeddingTable>(
+        let Some(embedding_table_provider) = spice_table::find_layer::<EmbeddingTable>(
             table_provider.as_ref(),
             spice_table::LayerWalk::Read,
-        )
-        .ok_or_else(|| {
-            DataFusionError::Plan(format!(
+        ) else {
+            // A sidecar's Spice table is searched by the upstream that holds its
+            // embeddings. One call carries one query.
+            if args.queries.len() <= 1
+                && let Some(delegated) = runtime_search::delegated::delegated_search(
+                    table_provider.as_ref(),
+                    &UdtfSource::VectorSearch {
+                        table: args.tbl.to_string(),
+                        query: args.query.clone(),
+                        column: args.column.clone(),
+                        limit: args.limit,
+                        include_score: args.include_score,
+                        distance_metric: args.distance_metric.map(|m| m.as_str().to_string()),
+                    },
+                )
+            {
+                return Ok(delegated);
+            }
+            return Err(DataFusionError::Plan(format!(
                 "Table '{}' does not have an embedding index.",
-                args.tbl.clone()
-            ))
-        })?;
+                args.tbl
+            )));
+        };
 
         let (col, _) = args.get_column_and_config(&embedding_table_provider.embedded_columns)?;
         // Both chunked-scalar and multi-vector (list-typed) columns use
@@ -585,13 +628,13 @@ impl TableFunctionImpl for VectorSearchTableFunc {
             let pks = self
                 .explicit_pks
                 .get(&args.tbl)
-                .cloned()
                 .or_else(|| get_primary_keys(&table_provider).ok());
 
             let model_name = embedding_table_provider
                 .get_embedding_model_used_by(&col)
                 .unwrap_or_default();
             let pks_vec = pks.unwrap_or_default();
+            let tie_break_columns = self.tie_break_keys(&args.tbl, &table_provider);
 
             let table = if is_multi_vector {
                 if args.queries.len() > 1 {
@@ -606,7 +649,7 @@ impl TableFunctionImpl for VectorSearchTableFunc {
                         &col,
                         args.queries.clone(),
                     )
-                    .search(args.query)?
+                    .search(args.query, None)?
                 } else {
                     let aggregation = embedding_table_provider
                         .multi_vector_aggregation(col.as_str())
@@ -620,7 +663,7 @@ impl TableFunctionImpl for VectorSearchTableFunc {
                         &col,
                         aggregation,
                     )
-                    .search(args.query)?
+                    .search(args.query, None)?
                 }
             } else {
                 if args.queries.len() > 1 {
@@ -636,9 +679,10 @@ impl TableFunctionImpl for VectorSearchTableFunc {
                     pks_vec,
                     &col,
                 )
-                .search(args.query)?
+                .search(args.query, None)?
             };
             return Ok(Arc::new(TopKByScoreProvider {
+                searched_table: args.tbl.clone(),
                 candidates: alias_value_to_match(table)?,
                 base_columns: table_provider
                     .schema()
@@ -647,12 +691,15 @@ impl TableFunctionImpl for VectorSearchTableFunc {
                     .map(|f| f.name().clone())
                     .collect(),
                 limit: args.limit,
+                tie_break_columns,
             }));
         }
 
+        let primary_keys = self.tie_break_keys(&args.tbl, &table_provider);
         Ok(Arc::new(VectorSearchUDTFProvider {
             args,
             underlying: Arc::clone(&table_provider),
+            primary_keys,
             embedded_columns: embedding_table_provider.embedded_columns.clone(),
             embedding_models: Arc::clone(&embedding_table_provider.embedding_models),
         }))
@@ -695,6 +742,9 @@ impl ScalarUDFImpl for VectorSearchTableFunc {
 pub struct VectorSearchUDTFProvider {
     args: VectorSearchTableFuncArgs,
     underlying: Arc<dyn TableProvider>,
+    /// Columns that order rows tied on `_score`: the table's primary key, else the configured
+    /// `row_id`. Empty when the table has neither.
+    primary_keys: Vec<String>,
     embedded_columns: HashMap<String, EmbeddingColumnConfig>,
     embedding_models: Arc<RwLock<EmbeddingModelStore>>,
 }
@@ -712,8 +762,14 @@ impl VectorSearchUDTFProvider {
         col: &str,
         cfg: &EmbeddingColumnConfig,
     ) -> Result<FixedSizeListArray, Box<dyn std::error::Error + Send + Sync>> {
-        let models = self.embedding_models.read().await;
-        let Some(embedding_model) = models.get(&cfg.model_name) else {
+        // Not held while embedding, so a model load or reload does not wait on the provider.
+        let embedding_model = self
+            .embedding_models
+            .read()
+            .await
+            .get(&cfg.model_name)
+            .cloned();
+        let Some(embedding_model) = embedding_model else {
             return Err(Box::from(format!(
                 "Column '{col}' in '{}' requires '{}' embedding model, but is not available.",
                 self.args.tbl, cfg.model_name
@@ -754,12 +810,18 @@ impl TableProvider for VectorSearchUDTFProvider {
         if matches!(self.args.include_score, Some(false)) {
             return self.underlying.schema();
         }
+        // `_score` is nullable. Every scoring function `scan` can pick
+        // (`cosine_distance`, `array_distance`, `inner_product`) returns NULL when the
+        // distance is undefined (a NaN component, a NULL element), so the plan `scan`
+        // builds reports `_score` as nullable. This schema is what the logical plan,
+        // and so Flight SQL `GetFlightInfo`, advertises; it must match the batches the
+        // scan streams, or clients that check the two (ADBC, arrow-go) reject the result.
         append_fields(
             &self.underlying.schema(),
             vec![Arc::new(Field::new(
                 SEARCH_SCORE_COLUMN_NAME.to_string(),
                 arrow_schema::DataType::Float64,
-                false,
+                true,
             ))],
         )
     }
@@ -940,6 +1002,27 @@ impl TableProvider for VectorSearchUDTFProvider {
 
         base_expr.push(score_expr.clone().alias(SEARCH_SCORE_COLUMN_NAME));
 
+        // Rows tied on `_score` (duplicate or identical embeddings) are ordered by primary key so
+        // `limit` keeps the same rows on every run; without a primary key, by the embedded column.
+        let mut tie_break = self.primary_keys.clone();
+        if tie_break.is_empty() {
+            tie_break.push(embed_col.clone());
+        }
+        for name in &tie_break {
+            if !base_expr
+                .iter()
+                .any(|expr| expr.qualified_name().1 == *name)
+            {
+                base_expr.push(ident(name));
+            }
+        }
+        let mut sort_exprs = vec![SortExpr::new(score_expr.clone(), false, false)];
+        sort_exprs.extend(
+            tie_break
+                .iter()
+                .map(|name| SortExpr::new(ident(name), true, true)),
+        );
+
         // Only project `_score` into the output when the caller asked for it
         // AND either asked for all columns or explicitly projected that index.
         if let Some(idx) = search_field_index
@@ -950,7 +1033,7 @@ impl TableProvider for VectorSearchUDTFProvider {
 
         let final_plan = scan
             .project(base_expr)?
-            .sort(vec![SortExpr::new(score_expr, false, false)])?
+            .sort(sort_exprs)?
             .limit(0, Some(resolve_limit(self.args.limit, limit)))?
             // Keep the score calculation and helper columns in a subquery,
             // then project the user-visible output schema.
@@ -1000,6 +1083,20 @@ fn alias_value_to_match(
     Ok(Arc::new(ViewTable::new(bldr.project(cols)?.build()?, None)))
 }
 
+/// The table a provider built by [`VectorSearchTableFunc`] searches, or `None` for any
+/// other provider. The index-backed providers are [`search::provider::SearchQueryProvider`]s,
+/// which carry the table in their `udtf_source`.
+pub(crate) fn searched_table(
+    provider: &dyn TableProvider,
+) -> Option<datafusion::common::TableReference> {
+    if let Some(provider) = provider.downcast_ref::<VectorSearchUDTFProvider>() {
+        return Some(provider.args.tbl.clone());
+    }
+    provider
+        .downcast_ref::<TopKByScoreProvider>()
+        .map(|provider| provider.searched_table.clone())
+}
+
 /// A [`TableProvider`] that returns a candidate table's best `limit` rows by `_score`.
 ///
 /// The chunked and multi-vector `vector_search` paths take their candidates from
@@ -1011,9 +1108,14 @@ fn alias_value_to_match(
 /// (`_score`, `_match`, `_value`, ...) is left above the limit.
 #[derive(Debug)]
 struct TopKByScoreProvider {
+    /// The table `vector_search` was called on.
+    searched_table: datafusion::common::TableReference,
     candidates: Arc<dyn TableProvider>,
     base_columns: HashSet<String>,
     limit: Option<usize>,
+    /// Columns that order rows tied on `_score` (the primary key), so `limit` keeps the same rows
+    /// on every run. A column the candidates do not carry is skipped.
+    tie_break_columns: Vec<String>,
 }
 
 #[async_trait::async_trait]
@@ -1061,8 +1163,16 @@ impl TableProvider for TopKByScoreProvider {
         if let Some(f) = filters.iter().cloned().reduce(Expr::and) {
             plan = plan.filter(f)?;
         }
+        let candidate_schema = self.candidates.schema();
+        let mut sort_exprs = vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)];
+        sort_exprs.extend(
+            self.tie_break_columns
+                .iter()
+                .filter(|name| candidate_schema.field_with_name(name).is_ok())
+                .map(|name| ident(name).sort(true, true)),
+        );
         plan = plan
-            .sort(vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])?
+            .sort(sort_exprs)?
             .limit(0, Some(resolve_limit(self.limit, limit)))?;
         if let Some(projection) = projection {
             let schema = self.schema();
@@ -1393,6 +1503,7 @@ mod tests {
                 distance_metric: None,
             },
             underlying,
+            primary_keys: Vec::new(),
             embedded_columns: HashMap::new(),
             embedding_models: Arc::new(RwLock::new(EmbeddingModelStore::default())),
         }
@@ -1549,6 +1660,30 @@ mod tests {
     }
 
     #[test]
+    fn parse_args_named_non_literal_arguments_are_rejected() {
+        // `limit => k` or `distance_metric => m` where the value did not
+        // plan to a literal must fail, not silently fall back to a default.
+        for name in ["limit", "include_score", "distance_metric"] {
+            let meta = FieldMetadata::new(BTreeMap::from([(
+                "spice.parameter_name".to_string(),
+                name.to_string(),
+            )]));
+            let exprs = vec![
+                Expr::Column(datafusion::common::Column::new_unqualified("docs")),
+                lit_utf8("hello"),
+                Expr::Column(datafusion::common::Column::new_unqualified("k"))
+                    .alias_with_metadata(name, Some(meta)),
+            ];
+            let err = VectorSearchTableFunc::parse_args(&exprs)
+                .expect_err("Non-literal named argument should be rejected");
+            assert!(
+                matches!(&err, DataFusionError::Plan(message) if message.contains(&format!("Named '{name}' argument must be"))),
+                "unexpected error for {name}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_args_positional_limit_still_works() {
         let exprs = vec![
             Expr::Column(datafusion::common::Column::new_unqualified("docs")),
@@ -1630,5 +1765,140 @@ mod tests {
                 "Named 'column' argument must be a column reference or string, got {named_column:?}."
             ),
         );
+    }
+
+    /// An embedding model that embeds every query as the same vector.
+    #[derive(Debug)]
+    struct FixedEmbed;
+
+    #[async_trait::async_trait]
+    impl llms::embeddings::Embed for FixedEmbed {
+        async fn embed(
+            &self,
+            _input: llms::embeddings::EmbeddingInput,
+        ) -> llms::embeddings::Result<Arc<Vec<Vec<f32>>>> {
+            Ok(Arc::new(vec![vec![1.0, 0.0, 0.0]]))
+        }
+
+        fn size(&self) -> i32 {
+            3
+        }
+    }
+
+    /// A `vector_search` provider over three rows of `content` with a 3-dimension
+    /// embedding. The third row's embedding has a NaN component, which
+    /// `cosine_distance` answers with NULL.
+    fn scored_provider(
+        distance_metric: Option<runtime_search::udtf::DistanceMetric>,
+    ) -> VectorSearchUDTFProvider {
+        use arrow::array::{Array as _, FixedSizeListArray, Int64Array, RecordBatch, StringArray};
+        use arrow::datatypes::Float32Type;
+        use runtime_search::udtf::{EmbeddingColumnConfig, EmbeddingInputMode};
+
+        let embeddings = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            vec![
+                Some(vec![Some(1.0), Some(0.0), Some(0.0)]),
+                Some(vec![Some(0.0), Some(1.0), Some(0.0)]),
+                Some(vec![Some(f32::NAN), Some(0.0), Some(0.0)]),
+            ],
+            3,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("content", DataType::Utf8, true),
+            Field::new("content_embedding", embeddings.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                Arc::new(embeddings),
+            ],
+        )
+        .expect("valid batch");
+        let underlying: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("valid MemTable"));
+
+        let mut models = EmbeddingModelStore::default();
+        models.insert(
+            "fixed".to_string(),
+            Arc::new(FixedEmbed) as Arc<dyn llms::embeddings::Embed>,
+        );
+        VectorSearchUDTFProvider {
+            args: VectorSearchTableFuncArgs {
+                tbl: TableReference::bare("test_table"),
+                query: "q".to_string(),
+                queries: vec!["q".to_string()],
+                column: None,
+                limit: Some(5),
+                include_score: Some(true),
+                distance_metric,
+            },
+            underlying,
+            primary_keys: Vec::new(),
+            embedded_columns: HashMap::from([(
+                "content".to_string(),
+                EmbeddingColumnConfig {
+                    model_name: "fixed".to_string(),
+                    vector_size: 3,
+                    in_base_table: true,
+                    chunker: None,
+                    input_mode: EmbeddingInputMode::Scalar,
+                },
+            )]),
+            embedding_models: Arc::new(RwLock::new(models)),
+        }
+    }
+
+    /// The schema the logical plan reports for a `vector_search` scan (what Flight SQL
+    /// `GetFlightInfo` advertises) must equal the schema of the batches it streams
+    /// (what `DoGet` sends), `_score` nullability included, for every distance metric.
+    /// ADBC and arrow-go reject a result whose two schemas differ.
+    #[tokio::test]
+    async fn score_column_schema_matches_streamed_batches() {
+        use datafusion::logical_expr::ScalarUDF;
+        use datafusion::prelude::SessionContext;
+        use runtime_datafusion_udfs::{
+            cosine_distance::CosineDistance, inner_product::InnerProduct,
+        };
+        use runtime_search::udtf::DistanceMetric;
+
+        for metric in [None, Some(DistanceMetric::L2), Some(DistanceMetric::Dot)] {
+            let ctx = SessionContext::new();
+            ctx.register_udf(ScalarUDF::from(CosineDistance::new()));
+            ctx.register_udf(ScalarUDF::from(InnerProduct::new()));
+            ctx.register_table("vs", Arc::new(scored_provider(metric)))
+                .expect("register provider");
+
+            for sql in [
+                "SELECT id, _score FROM vs",
+                "SELECT * FROM vs",
+                "SELECT id, _score FROM vs WHERE id > 0",
+            ] {
+                let df = ctx.sql(sql).await.expect("plan");
+                let advertised = df.schema().as_arrow().clone();
+                let batches = df.collect().await.expect("execute");
+                let streamed = batches.first().expect("at least one batch").schema();
+                let fields = |s: &Schema| {
+                    s.fields()
+                        .iter()
+                        .map(|f| (f.name().clone(), f.data_type().clone(), f.is_nullable()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    fields(&advertised),
+                    fields(streamed.as_ref()),
+                    "{metric:?} `{sql}`: the advertised schema must equal the streamed one"
+                );
+                let score = streamed
+                    .index_of(SEARCH_SCORE_COLUMN_NAME)
+                    .expect("`_score` is projected");
+                assert!(
+                    advertised.field(score).is_nullable(),
+                    "{metric:?} `{sql}`: `_score` is NULL when the distance is undefined"
+                );
+            }
+        }
     }
 }

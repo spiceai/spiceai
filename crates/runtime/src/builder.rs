@@ -21,9 +21,8 @@ use crate::cluster::PartitionStore;
 use crate::cluster::ResolvedClusterConfig;
 use crate::cluster::SchedulerHeartbeatStore;
 use crate::cluster::partition::service::PartitionService;
-#[cfg(not(windows))]
-use crate::config::ClusterRole;
 use crate::config::Config;
+use crate::config::{ClusterRole, Role};
 use crate::datafusion::builder::{CayenneOptimizerRules, OutputPreview};
 use crate::datafusion::udf::register_udfs;
 use crate::{
@@ -38,7 +37,6 @@ use crate::{
     status,
 };
 use app::App;
-#[cfg(not(windows))]
 use runtime_acceleration::CayenneAccelerationDemand;
 use runtime_acceleration::acceleration::{RefreshMode, unset_refresh_mode_for_connector};
 use runtime_metrics as metrics;
@@ -61,7 +59,19 @@ pub use runtime_acceleration::CayenneWorkload;
 type DatafusionConfigurationCallback = fn(&mut DataFusion);
 
 const CAYENNE_FOOTER_CACHE_MB_PARAM: &str = "cayenne_footer_cache_mb";
+/// Puts new file-mode Cayenne datasets on the object-native metastore; read by
+/// the Cayenne accelerator.
+const CAYENNE_VNEXT_PARAM: &str = "cayenne_vnext";
 const CAYENNE_SEGMENT_CACHE_MB_PARAM: &str = "cayenne_segment_cache_mb";
+/// The size in MiB of the Cayenne warm tier for data in an `s3://`
+/// `runtime.state.location`; read by the Cayenne accelerator.
+const CAYENNE_WARM_TIER_MB_PARAM: &str = "cayenne_warm_tier_mb";
+/// Expert tuning: the size in MiB of the Cayenne warm tier's files; read by the
+/// Cayenne accelerator.
+const CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM: &str = "cayenne_warm_tier_blocks_file_size_mb";
+/// The directory the Cayenne warm tier keeps its files in; read by the
+/// Cayenne accelerator.
+const CAYENNE_WARM_TIER_PATH_PARAM: &str = "cayenne_warm_tier_path";
 const CAYENNE_SORT_MERGE_MIN_ROWS_PARAM: &str = "cayenne_sort_merge_min_rows";
 const CAYENNE_SORT_MERGE_MEMORY_POOL_FRACTION_PARAM: &str =
     "cayenne_sort_merge_memory_pool_fraction";
@@ -70,7 +80,7 @@ const CAYENNE_OPTIMIZER_RULES_PARAM: &str = "cayenne_optimizer_rules";
 
 /// Process-global `SQLite` metastore pragma tuning keys (cache, mmap, busy
 /// timeout, WAL autocheckpoint, `auto_vacuum`). Consumed once at startup in
-/// `build_internal`; declared here so they're part of the recognized
+/// the accelerator; declared here so they're part of the recognized
 /// `runtime.params` vocabulary and don't false-warn as unknown.
 const CAYENNE_METASTORE_CACHE_MB_PARAM: &str = "cayenne_metastore_cache_mb";
 const CAYENNE_METASTORE_MMAP_MB_PARAM: &str = "cayenne_metastore_mmap_mb";
@@ -101,7 +111,11 @@ const MAX_SORT_MERGE_MEMORY_POOL_FRACTION: f64 = 1.0;
 /// `runtime.params` keys with a `cayenne_` prefix that the runtime recognizes.
 const KNOWN_CAYENNE_RUNTIME_PARAMS: &[&str] = &[
     CAYENNE_FOOTER_CACHE_MB_PARAM,
+    CAYENNE_VNEXT_PARAM,
     CAYENNE_SEGMENT_CACHE_MB_PARAM,
+    CAYENNE_WARM_TIER_MB_PARAM,
+    CAYENNE_WARM_TIER_BLOCKS_FILE_SIZE_MB_PARAM,
+    CAYENNE_WARM_TIER_PATH_PARAM,
     CAYENNE_SORT_MERGE_MIN_ROWS_PARAM,
     CAYENNE_SORT_MERGE_MEMORY_POOL_FRACTION_PARAM,
     CAYENNE_FILTER_PROPAGATION_PARAM,
@@ -175,6 +189,7 @@ pub struct RuntimeBuilder {
     runtime_config: Arc<Config>,
     resolved_cluster_config: Option<ResolvedClusterConfig>,
     telemetry_config: Option<Arc<tokio::sync::SetOnce<TelemetryConfig>>>,
+    http_api: Option<Arc<dyn crate::http_server::HttpApi>>,
 }
 
 /// Whether SQL results-cache warmup should be armed for this config.
@@ -212,6 +227,7 @@ impl RuntimeBuilder {
             runtime_config: Arc::new(Config::default()),
             resolved_cluster_config: None,
             telemetry_config: None,
+            http_api: None,
         }
     }
 
@@ -316,6 +332,14 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Sets the HTTP API that [`crate::Runtime::start_servers`] serves. Without one,
+    /// `start_servers` fails, except on a cluster executor, which serves only `/health`.
+    #[must_use]
+    pub fn with_http_api(mut self, http_api: Arc<dyn crate::http_server::HttpApi>) -> Self {
+        self.http_api = Some(http_api);
+        self
+    }
+
     /// Sets the metrics reader for on-demand OTLP metrics collection in cluster mode.
     ///
     /// This reader is used by:
@@ -343,12 +367,6 @@ impl RuntimeBuilder {
             Ok(()) | Err(datafusion::common::runtime::IoWaitHookError::AlreadySet) => {}
         }
 
-        // Cayenne compaction shutdown state is process-global. Reset it when a
-        // fresh Runtime is built so embedded/test runtimes created after a prior
-        // shutdown can start maintenance passes again, including when dedicated
-        // thread pools are disabled and no compaction runtime handle is injected.
-        cayenne::reset_compaction_shutdown();
-
         // Resolve the effective spicepod runtime config: config override > app > default.
         let spicepod_rt = self.runtime_config.runtime.clone().unwrap_or_else(|| {
             self.app
@@ -362,20 +380,43 @@ impl RuntimeBuilder {
         // afterwards instead would mean naming the concrete accelerator from here.
         let cayenne_footer_cache_mb =
             parse_usize_runtime_param(&spicepod_rt.params, CAYENNE_FOOTER_CACHE_MB_PARAM);
+        // A resolved cluster configuration carries the `--role` it was resolved
+        // from; a runtime built without one takes the role from its config.
+        let role = self.resolved_cluster_config.as_ref().map_or_else(
+            || self.runtime_config.cluster.effective_role(),
+            ResolvedClusterConfig::role,
+        );
         let accelerator_configs = [data_accelerator_api::AcceleratorRuntimeConfig::Cayenne(
             data_accelerator_api::CayenneRuntimeConfig {
                 footer_cache_mb: cayenne_footer_cache_mb,
+                cluster_role: role.cluster_role(),
             },
         )];
 
         self.accelerator_engine_registry
             .register_all(&accelerator_configs)
             .await;
+        let accelerator_engine = self
+            .accelerator_engine_registry
+            .get_accelerator_engine(runtime_acceleration::Engine::Cayenne)
+            .await;
+        // Cayenne compaction shutdown state is process-global. Reset it when a
+        // fresh Runtime is built so embedded/test runtimes created after a prior
+        // shutdown can start maintenance passes again, including when dedicated
+        // thread pools are disabled and no compaction runtime handle is injected.
+        if let Some(engine) = &accelerator_engine {
+            engine.reset_shutdown();
+        }
         dataconnector::register_all().await;
         catalogconnector::register_all().await;
         document_parse::register_all().await;
 
         let query = spicepod_rt.query.clone().unwrap_or_default();
+        if role == Role::Sidecar {
+            tracing::info!(
+                "Starting as a sidecar. Remote Spice reads use Substrait plans created locally."
+            );
+        }
 
         let memory_limit = parse_memory_limit(query.memory_limit.clone());
         let target_partitions = query.target_partitions;
@@ -425,84 +466,26 @@ impl RuntimeBuilder {
         let cayenne_segment_cache_mb =
             parse_usize_runtime_param(&spicepod_rt.params, CAYENNE_SEGMENT_CACHE_MB_PARAM);
         log_applied_cayenne_param(CAYENNE_SEGMENT_CACHE_MB_PARAM, cayenne_segment_cache_mb);
-        // The cache decision must exist before a Cayenne table added through DDL can
-        // initialize, but an initially non-Cayenne Spicepod has no user-visible
-        // Cayenne cache to report at startup.
+        // The segment cache is installed process-wide before a Cayenne table added
+        // through DDL can initialize, but an initially non-Cayenne Spicepod has no
+        // user-visible segment cache to report at startup.
         let cayenne_configured = cayenne_configured_for_startup_log(self.app.as_ref());
         install_segment_cache(cayenne_segment_cache_mb, cayenne_configured);
-        let cayenne_filter_propagation = parse_cayenne_filter_propagation(&spicepod_rt.params);
-
-        // Process-global SQLite metastore pragma tuning (cache, mmap, busy
-        // timeout, WAL autocheckpoint, auto_vacuum). Applied once at startup;
-        // connections opened afterward pick up the values. Unset params keep the
-        // defaults on `SqliteMetastoreConfig`.
-        {
-            let mut metastore_cfg = cayenne::SqliteMetastoreConfig::default();
-            if let Some(v) =
-                parse_usize_runtime_param(&spicepod_rt.params, CAYENNE_METASTORE_CACHE_MB_PARAM)
-            {
-                metastore_cfg.cache_size_mb = v;
-            }
-            if let Some(v) =
-                parse_usize_runtime_param(&spicepod_rt.params, CAYENNE_METASTORE_MMAP_MB_PARAM)
-            {
-                metastore_cfg.mmap_size_bytes = i64::try_from(v.saturating_mul(1024 * 1024))
-                    .unwrap_or(metastore_cfg.mmap_size_bytes);
-            }
-            if let Some(v) = parse_usize_runtime_param(
-                &spicepod_rt.params,
-                CAYENNE_METASTORE_BUSY_TIMEOUT_MS_PARAM,
-            ) {
-                metastore_cfg.busy_timeout_ms =
-                    u64::try_from(v).unwrap_or(metastore_cfg.busy_timeout_ms);
-            }
-            if let Some(v) = parse_usize_runtime_param(
-                &spicepod_rt.params,
-                CAYENNE_METASTORE_WAL_AUTOCHECKPOINT_PAGES_PARAM,
-            ) {
-                metastore_cfg.wal_autocheckpoint_pages =
-                    u32::try_from(v).unwrap_or(metastore_cfg.wal_autocheckpoint_pages);
-            }
-            if let Some(v) = parse_usize_runtime_param(
-                &spicepod_rt.params,
-                CAYENNE_METASTORE_WAL_TRUNCATE_THRESHOLD_MB_PARAM,
-            ) {
-                metastore_cfg.wal_truncate_threshold_bytes =
-                    u64::try_from(v.saturating_mul(1024 * 1024))
-                        .unwrap_or(metastore_cfg.wal_truncate_threshold_bytes);
-            }
-            if let Some(av) = spicepod_rt.params.get(CAYENNE_METASTORE_AUTO_VACUUM_PARAM) {
-                let mode = match av.to_lowercase().as_str() {
-                    "none" => Some(cayenne::SqliteAutoVacuum::None),
-                    "incremental" => Some(cayenne::SqliteAutoVacuum::Incremental),
-                    "full" => Some(cayenne::SqliteAutoVacuum::Full),
-                    other => {
-                        tracing::warn!(
-                            "Invalid `cayenne_metastore_auto_vacuum` value '{other}'; expected none|incremental|full. Keeping the default, so metastore page reclamation is unchanged. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
-                        );
-                        None
-                    }
-                };
-                // Like every sibling tunable in this block, an unusable value
-                // leaves `metastore_cfg` on the value it already holds — one
-                // source for the default, which cannot drift when it moves.
-                if let Some(mode) = mode {
-                    metastore_cfg.auto_vacuum = mode;
-                }
-                log_applied_cayenne_param(
-                    CAYENNE_METASTORE_AUTO_VACUUM_PARAM,
-                    mode.map(|_| av.to_lowercase()),
-                );
-            }
-            if let Some(v) = parse_usize_runtime_param(
-                &spicepod_rt.params,
-                CAYENNE_METASTORE_INCREMENTAL_VACUUM_PAGES_PARAM,
-            ) {
-                metastore_cfg.incremental_vacuum_pages =
-                    u32::try_from(v).unwrap_or(metastore_cfg.incremental_vacuum_pages);
-            }
-            cayenne::set_sqlite_metastore_config(metastore_cfg);
+        // `configure` registers the node disk cache decision: the first
+        // object-native catalog opens the cache and wraps its data store with
+        // it, so it is registered before a catalog can be added through DDL or a
+        // Spicepod reload.
+        if let Some(engine) = &accelerator_engine {
+            engine.configure(&data_accelerator_api::EngineConfig {
+                runtime_params: &spicepod_rt.params,
+                state: spicepod_rt.state.as_ref(),
+                cluster_role: role.cluster_role().as_ref(),
+                scan_cache_budget_bytes: scan_cache_budget_bytes(
+                    crate::resource_monitor::get_total_memory(),
+                ),
+            });
         }
+        let cayenne_filter_propagation = parse_cayenne_filter_propagation(&spicepod_rt.params);
 
         let cayenne_filter_propagation_enabled =
             cayenne_filter_propagation.is_some_and(CayenneFilterPropagation::is_enabled);
@@ -535,66 +518,6 @@ impl RuntimeBuilder {
         // caches stay within host RAM as the table count grows.
         let cayenne_reservation_bytes =
             estimate_cayenne_reservation_bytes(self.app.as_ref(), &spicepod_rt.params);
-
-        // ---- Coordinated cgroup-aware memory budget for DuckDB accelerators ----
-        // The DataFusion query pool defaults to 90% of RAM and EACH distinct DuckDB
-        // instance defaults to DuckDB's own ~80%-of-RAM `memory_limit`; stacked they
-        // over-commit host memory (N datasets on N separate DuckDB files ⇒ N×80%).
-        // Compute a cgroup-aware split that fits, publish the per-instance cap for
-        // the DuckDB accelerator to apply, and warn with what was applied /
-        // recommended. An explicit `runtime.query.memory_limit` / per-dataset
-        // `duckdb_memory_limit` always overrides. See `runtime_acceleration::memory_budget`.
-        let duckdb_budget_inputs = duckdb_budget_inputs(self.app.as_ref());
-        let has_duckdb_instances = duckdb_budget_inputs.num_unset_instances > 0
-            || duckdb_budget_inputs.num_explicit_instances > 0;
-        let duckdb_query_pool_cap = if has_duckdb_instances {
-            // Only a CDC pod pays the reduced query-pool default (it leaves room for
-            // the in-memory tier); a bulk-only Cayenne pod keeps the standard default
-            // minus its measured cache reservation. Same expression the DataFusion
-            // builder applies, so the projected base matches the pool it will build.
-            let cayenne_cdc_active =
-                dedicated_thread_pools_enabled && cayenne_workload.uses_cdc_tier();
-            let total_memory = crate::resource_monitor::get_total_memory();
-            // DuckDB's own default memory_limit is ~80% of HOST RAM (not the cgroup
-            // limit), so project the un-coordinated ceiling from host memory —
-            // otherwise a container (host RAM > cgroup) would under-estimate it and
-            // skip coordination exactly where the OOM risk is highest.
-            let duckdb_default_per_instance =
-                runtime_acceleration::memory_budget::duckdb_default_per_instance_bytes(
-                    crate::resource_monitor::get_host_memory(),
-                );
-            let base_query_budget = crate::datafusion::builder::effective_query_memory_limit(
-                None,
-                cayenne_cdc_active,
-                cayenne_reservation_bytes,
-                None,
-            );
-            let plan = runtime_acceleration::memory_budget::plan(
-                total_memory,
-                duckdb_default_per_instance,
-                base_query_budget,
-                memory_limit,
-                &duckdb_budget_inputs,
-            );
-            runtime_acceleration::memory_budget::publish_duckdb_budget(
-                plan.per_instance_cap_bytes,
-                plan.duckdb_reservation_bytes,
-            );
-            emit_duckdb_memory_budget_warning(
-                &plan,
-                total_memory,
-                duckdb_default_per_instance,
-                &duckdb_budget_inputs,
-            );
-            plan.query_pool_cap_bytes
-        } else {
-            // No DuckDB accelerators (or the duckdb feature isn't compiled in): skip
-            // the cgroup/host memory probes and the planner entirely — the plan would
-            // NoOp anyway. Clear any previously-published budget so a hot-reload that
-            // removed all DuckDB accelerators doesn't leave a stale reservation.
-            runtime_acceleration::memory_budget::publish_duckdb_budget(0, 0);
-            None
-        };
 
         let caching = Runtime::init_caching(Some(&spicepod_rt.caching));
         // Invalid `warmup` + `cache_key_type: sql` is rejected when the spicepod
@@ -645,14 +568,6 @@ impl RuntimeBuilder {
             .state
             .as_ref()
             .map(|state| runtime_state_location::StateLocationCheck::new(&state.location));
-        if let Some(check) = &state_location_check
-            && self
-                .app
-                .as_deref()
-                .is_some_and(crate::state_location::snapshots_use_runtime_state)
-        {
-            check.record_feature(runtime_state_location::StateFeature::Snapshots);
-        }
 
         // Create the shared app reference early so DataFusion, Runtime, and PartitionService share it.
         let shared_app: Arc<RwLock<Option<Arc<App>>>> = Arc::new(RwLock::new(self.app));
@@ -798,8 +713,10 @@ impl RuntimeBuilder {
             Arc::clone(&self.accelerator_engine_registry),
             io_runtime.clone(),
         )
+        .accelerator_engine(accelerator_engine.clone())
         .memory_limit(memory_limit)
         .target_partitions(target_partitions)
+        .role(role)
         .max_concurrent_queries(max_concurrent_queries)
         .prefer_hash_join(query.prefer_hash_join)
         .eager_aggregation(query.eager_aggregation)
@@ -830,7 +747,6 @@ impl RuntimeBuilder {
         .cayenne_workload(cayenne_workload)
         .dedicated_thread_pools_enabled(dedicated_thread_pools_enabled)
         .cayenne_reservation_bytes(cayenne_reservation_bytes)
-        .duckdb_query_pool_cap(duckdb_query_pool_cap)
         .cayenne_optimizer_rules(cayenne_optimizer_rules);
 
         if let Some(DistributedNode::Scheduler {
@@ -855,6 +771,7 @@ impl RuntimeBuilder {
         }
 
         let mut df = df_builder.build();
+        df.state_location_check.clone_from(&state_location_check);
 
         if let Some(callback) = self.datafusion_configuration_fn {
             callback(&mut df);
@@ -903,6 +820,7 @@ impl RuntimeBuilder {
             accelerator_engine_registry: self.accelerator_engine_registry,
             token_provider_registry: self.token_provider_registry,
             schedulers: Arc::new(RwLock::new(HashMap::new())),
+            dataset_schedule_waiters: Arc::default(),
             distributed,
             resource_monitor,
             config: Arc::clone(&self.runtime_config),
@@ -910,11 +828,23 @@ impl RuntimeBuilder {
                 dataset_parallelism.unwrap_or(tokio::sync::Semaphore::MAX_PERMITS),
             )),
             dataset_loads: Arc::default(),
+            synthesized_datasets: Arc::default(),
             model_loads: Arc::default(),
+            tool_loads: Arc::default(),
+            embedding_loads: Arc::default(),
+            reranker_loads: Arc::default(),
+            catalog_loads: Arc::default(),
+            tool_udfs: Arc::default(),
+            search_primary_keys: runtime_search::search_engine::ExplicitPrimaryKeys::default(),
             view_loads: Arc::default(),
             telemetry_config: self.telemetry_config,
+            http_api: self.http_api,
             snapshot_sources: Arc::default(),
             state_location_check: state_location_check.clone(),
+            cayenne_vnext: spicepod_rt
+                .params
+                .get(CAYENNE_VNEXT_PARAM)
+                .is_some_and(|value| value == "enabled"),
         };
 
         if let (Some(state), Some(check)) = (spicepod_rt.state.clone(), state_location_check) {
@@ -1052,7 +982,7 @@ async fn build_http_rate_control_registry(
                 base_prefix,
                 refresh_interval,
             ));
-            registry.start_persistence_task();
+            registry.start_persistence_task(state_location_check.cloned());
             registry
         }
         Err(error) => {
@@ -1202,6 +1132,23 @@ fn install_segment_cache(configured_mb: Option<usize>, cayenne_configured: bool)
     }
 }
 
+/// Bytes the process-wide Cayenne scan caches (predicate positions and per-file
+/// aggregate states) may hold together: 1/40 of `total_memory` (1.2 GiB on a
+/// 48 GiB host), clamped to [192 MiB, 2 GiB]. At the floor the per-file
+/// aggregate cache, which takes a third, still holds 64 MiB; the ceiling is the
+/// segment cache's. Like the segment cache, the budget is counted in
+/// `estimate_cayenne_reservation_bytes`.
+fn scan_cache_budget_bytes(total_memory: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const FLOOR_MIB: u64 = 192;
+    const CEIL_MIB: u64 = 2048;
+    const HOST_FRACTION: u64 = 40;
+
+    (total_memory / HOST_FRACTION / MIB)
+        .clamp(FLOOR_MIB, CEIL_MIB)
+        .saturating_mul(MIB)
+}
+
 fn log_applied_cayenne_param<V: std::fmt::Display>(key: &str, value: Option<V>) {
     if let Some(value) = value {
         tracing::info!("Cayenne runtime tunable applied: runtime.params.{key}={value}");
@@ -1273,7 +1220,7 @@ pub(crate) fn connector_unset_refresh_mode(from: &str) -> RefreshMode {
 
 /// The connector name in a Spicepod `from:` value, via the same normalization the
 /// initialized `Dataset` uses (`runtime_component::DatasetSpec::source`).
-fn spicepod_dataset_source(from: &str) -> &str {
+pub(crate) fn spicepod_dataset_source(from: &str) -> &str {
     if from == "sink" || from.is_empty() {
         return "sink";
     }
@@ -1330,6 +1277,29 @@ pub fn streams_cdc_changes(app: Option<&Arc<app::App>>) -> bool {
     })
 }
 
+/// Whether any dataset in `app` ingests OpenTelemetry logs or traces (`from: otlp:logs` or
+/// `from: otlp:traces`): many small concurrent appends, whose writes must keep running
+/// promptly while analytical queries take the CPU they leave.
+#[must_use]
+pub fn ingests_otlp_records(app: Option<&Arc<app::App>>) -> bool {
+    use crate::otlp_datasets::{OtlpSignal, dataset_signal};
+    app.is_some_and(|app| {
+        app.datasets.iter().any(|dataset| {
+            matches!(
+                dataset_signal(dataset),
+                Some(OtlpSignal::Logs | OtlpSignal::Traces)
+            )
+        })
+    })
+}
+
+/// Initialize the global `rayon` thread pool on the calling thread so worker
+/// threads inherit its OS scheduling priority rather than a lowered priority
+/// from an analytical query runtime.
+pub fn warm_global_rayon_pool() {
+    let _ = rayon::current_num_threads();
+}
+
 /// Classify the Cayenne accelerations `app` configures (see [`CayenneWorkload`]).
 ///
 /// Covers every component kind that creates a Cayenne table — `app.datasets`,
@@ -1349,7 +1319,6 @@ pub fn streams_cdc_changes(app: Option<&Arc<app::App>>) -> bool {
 /// This enumerates component kinds by hand because it runs *before* initialization,
 /// against the Spicepod — the pre-init counterpart of the `AccelerationSource`
 /// trait that datasets and views both implement once components exist.
-#[cfg(not(windows))]
 fn cayenne_workload(app: Option<&Arc<app::App>>) -> CayenneWorkload {
     let Some(app) = app else {
         return CayenneWorkload::default();
@@ -1360,13 +1329,6 @@ fn cayenne_workload(app: Option<&Arc<app::App>>) -> CayenneWorkload {
             needs_compaction: compacts_into_carved_pool(&accel, profile),
         })
     })
-}
-
-/// Cayenne is not compiled on Windows (`accelerator-cayenne` is a `cfg(not(windows))`
-/// dependency), so no acceleration there can demand anything of the host.
-#[cfg(windows)]
-fn cayenne_workload(_app: Option<&Arc<app::App>>) -> CayenneWorkload {
-    CayenneWorkload::default()
 }
 
 /// Whether an enabled Cayenne acceleration can compact into the carved compaction
@@ -1380,7 +1342,6 @@ fn cayenne_workload(_app: Option<&Arc<app::App>>) -> CayenneWorkload {
 /// - **A profile that accumulates files.** A whole-table replace discards what the
 ///   previous refresh wrote, leaving nothing to consolidate; every other profile
 ///   builds files up across writes.
-#[cfg(not(windows))]
 fn compacts_into_carved_pool(
     accel: &spicepod::acceleration::Acceleration,
     profile: data_accelerator_api::SpicepodWriteProfile,
@@ -1398,18 +1359,12 @@ fn compacts_into_carved_pool(
 /// An accelerated catalog counts once, not once per table: how many tables it
 /// discovers is unknowable before the connector connects. The count is a log line
 /// about which configuration earned the carve, not a table census.
-#[cfg(not(windows))]
 fn count_compaction_eligible_accelerations(app: Option<&Arc<app::App>>) -> usize {
     app.map_or(0, |app| {
         cayenne_accelerations(app)
             .filter(|(accel, profile)| compacts_into_carved_pool(accel, *profile))
             .count()
     })
-}
-
-#[cfg(windows)]
-fn count_compaction_eligible_accelerations(_app: Option<&Arc<app::App>>) -> usize {
-    0
 }
 
 /// The Cayenne memory decisions the Runtime builder makes at startup.
@@ -1486,7 +1441,6 @@ fn plan_cayenne_memory_budgets(
 /// at all — [`cayenne_accelerations`] converts a catalog's `CatalogAcceleration`
 /// and drops the catalogs that have none, which is every catalog of this shape.
 /// It is the one way a pod hosts Cayenne tables that no acceleration block names.
-#[cfg(not(windows))]
 fn reads_from_cayenne_catalog(app: &Arc<app::App>) -> bool {
     app.catalogs.iter().any(|catalog| {
         catalog
@@ -1503,16 +1457,8 @@ fn reads_from_cayenne_catalog(app: &Arc<app::App>) -> bool {
 /// acceleration of its own (see [`reads_from_cayenne_catalog`]), so gating the
 /// startup log on [`CayenneWorkload::is_configured`] alone would suppress it for
 /// a catalog-only pod even though that pod installs and uses the cache.
-#[cfg(not(windows))]
 fn cayenne_configured_for_startup_log(app: Option<&Arc<app::App>>) -> bool {
     cayenne_workload(app).is_configured() || app.is_some_and(reads_from_cayenne_catalog)
-}
-
-/// Cayenne is not compiled on Windows (`accelerator-cayenne` is a
-/// `cfg(not(windows))` dependency), so no catalog can read from it either.
-#[cfg(windows)]
-fn cayenne_configured_for_startup_log(app: Option<&Arc<app::App>>) -> bool {
-    cayenne_workload(app).is_configured()
 }
 
 /// Every enabled Cayenne acceleration in `app`, paired with its RESOLVED write
@@ -1538,7 +1484,6 @@ fn cayenne_configured_for_startup_log(app: Option<&Arc<app::App>>) -> bool {
 ///
 /// The yielded acceleration is therefore owned for a catalog and borrowed for the
 /// two component kinds that declare one directly.
-#[cfg(not(windows))]
 fn cayenne_accelerations(
     app: &Arc<app::App>,
 ) -> impl Iterator<
@@ -1549,18 +1494,22 @@ fn cayenne_accelerations(
 > {
     use std::borrow::Cow;
 
+    // Each acceleration with what its source's connector resolves an unset
+    // `refresh_mode` to, and the connector's name where it has one of its own.
     app.datasets
         .iter()
         .map(|dataset| {
             (
                 dataset.acceleration.as_ref().map(Cow::Borrowed),
                 connector_unset_refresh_mode(&dataset.from),
+                Some(spicepod_dataset_source(&dataset.from)),
             )
         })
         .chain(app.views.iter().map(|view| {
             (
                 view.acceleration.as_ref().map(Cow::Borrowed),
                 RefreshMode::Full,
+                None,
             )
         }))
         .chain(app.catalogs.iter().map(|catalog| {
@@ -1572,15 +1521,17 @@ fn cayenne_accelerations(
             });
             // The expansion always names a `refresh_mode` (catalog acceleration
             // requires one), so this fallback is never consulted.
-            (converted, RefreshMode::Changes)
+            (converted, RefreshMode::Changes, None)
         }))
-        .filter_map(|(accel, unset)| accel.map(|accel| (accel, unset)))
-        .filter(|(accel, _)| accel.enabled && accel.engine_name().eq_ignore_ascii_case("cayenne"))
-        .filter_map(|(accel, unset)| {
+        .filter_map(|(accel, unset, connector)| accel.map(|accel| (accel, unset, connector)))
+        .filter(|(accel, _, _)| {
+            accel.enabled && accel.engine_name().eq_ignore_ascii_case("cayenne")
+        })
+        .filter_map(|(accel, unset, connector)| {
             // The engine classifies; this only enumerates. Filtered rather than
             // defaulted: a build with no Cayenne engine linked declares no Cayenne
             // workload, which is exactly what the budget should see.
-            cayenne_write_profile(&accel, unset).map(|profile| (accel, profile))
+            cayenne_write_profile(&accel, unset, connector).map(|profile| (accel, profile))
         })
 }
 
@@ -1589,18 +1540,20 @@ fn cayenne_accelerations(
 ///
 /// Reached through the registration slice rather than by naming the engine crate, which
 /// the runtime must not depend on.
-#[cfg(not(windows))]
 pub(crate) fn cayenne_write_profile(
     acceleration: &spicepod::acceleration::Acceleration,
     unset_refresh_mode: RefreshMode,
+    connector: Option<&str>,
 ) -> Option<data_accelerator_api::SpicepodWriteProfile> {
     data_accelerator_api::DATA_ACCELERATOR_REGISTRATIONS
         .iter()
         .find(|registration| registration.engine == runtime_acceleration::Engine::Cayenne)
         .and_then(|registration| {
-            registration
-                .build_with_defaults()?
-                .spicepod_write_profile(acceleration, unset_refresh_mode)
+            registration.build_with_defaults()?.spicepod_write_profile(
+                acceleration,
+                unset_refresh_mode,
+                connector,
+            )
         })
 }
 
@@ -1618,12 +1571,18 @@ pub(crate) fn cayenne_write_profile(
 ///   per-acceleration fold, at whatever capacity was installed — so adding a table
 ///   divides that pool rather than reserving another cache. Its presence in this
 ///   estimate is gated on the pod having something to read through it at all.
-/// * The **PK keyset, CDC coalesce buffer, and inline memtable** are write-path
-///   state that only a small-write (CDC-profile) table populates, so they are
-///   counted only for those.
+/// * The **scan caches** (predicate positions and per-file aggregate states) are
+///   process-wide too, and counted once beside the segment cache at
+///   [`scan_cache_budget_bytes`], under the same gate.
+/// * The **PK keyset and CDC coalesce buffer** are write-path state that only a
+///   table on the in-memory CDC tier (the small-write profile) populates, so they
+///   are counted only for those.
+/// * The **inline memtable** holds inlined writes until a flush on every profile
+///   that inlines writes and keeps them across writes (small writes, and appends
+///   to a `sink` dataset), so it is counted for those.
 /// * The **inline-admission buffer plus the serialized entry it produces** are
-///   counted for every profile that inlines small writes, which now includes the
-///   whole-table replace. One of each per acceleration is exact for the overwrite
+///   counted for every profile that inlines small writes, the whole-table replace
+///   included. One of each per acceleration is exact for the overwrite
 ///   path: `CayenneContext` hands out a single inline-admission slot, and a
 ///   partitioned dataset's children share the parent's context
 ///   (`CayennePartitionCreator::new`), so N concurrent partition overwrites still
@@ -1643,7 +1602,6 @@ pub(crate) fn cayenne_write_profile(
 /// before the connector connects. Under-counting a catalog leaves the query pool
 /// larger than the tables warrant, but counting it as zero — which is what excluding
 /// catalogs did — reserves nothing at all for a pod built entirely on one.
-#[cfg(not(windows))]
 fn estimate_cayenne_reservation_bytes(
     app: Option<&Arc<app::App>>,
     runtime_params: &HashMap<String, String>,
@@ -1679,35 +1637,51 @@ fn estimate_cayenne_reservation_bytes(
         let params = accel
             .params
             .as_ref()
-            .map(spicepod::param::Params::as_string_map)
-            .unwrap_or_default();
+            .map_or_default(spicepod::param::Params::as_string_map);
         // Inline-admission state: the bounded Arrow buffer a write is admitted
         // through, plus the Arrow IPC entry it serializes into. Byte-valued
         // params, so no MB conversion; the accelerator's key lists (with the
-        // `cayenne_`-prefixed aliases) and its unset defaults are mirrored here.
+        // `cayenne_`-prefixed aliases) are mirrored here, and its unset defaults
+        // come with the profile.
         if profile.inlines_small_writes {
             let inline_entry =
-                parse_u64(&params, &["cayenne_inline_max_bytes", "inline_max_bytes"]).unwrap_or(
-                    u64::try_from(cayenne::metadata::DEFAULT_INLINE_MAX_BYTES).unwrap_or(u64::MAX),
-                );
+                parse_u64(&params, &["cayenne_inline_max_bytes", "inline_max_bytes"])
+                    .unwrap_or(u64::try_from(profile.inline_max_bytes).unwrap_or(u64::MAX));
             let inline_buffer = parse_u64(
                 &params,
                 &["cayenne_inline_max_buffer_bytes", "inline_max_buffer_bytes"],
             )
-            .unwrap_or(
-                u64::try_from(cayenne::metadata::DEFAULT_INLINE_MAX_BUFFER_BYTES)
-                    .unwrap_or(u64::MAX),
-            );
+            .unwrap_or(u64::try_from(profile.inline_max_buffer_bytes).unwrap_or(u64::MAX));
             total = total
                 .saturating_add(inline_entry)
                 .saturating_add(inline_buffer);
+        }
+
+        // The inline memtable accumulates inlined writes until a flush, on every
+        // profile that inlines writes and keeps them across writes; a whole-table
+        // replace (no compaction) keeps one entry, which the admission state above
+        // already counts.
+        if profile.inlines_small_writes && profile.needs_compaction {
+            // Inline memtable is byte-valued; match the accelerator's key list including
+            // the `cayenne_`-prefixed aliases (see the `accelerator-cayenne` crate).
+            let inline = parse_u64(
+                &params,
+                &[
+                    "cayenne_inline_flush_max_bytes",
+                    "inline_flush_max_bytes",
+                    "cayenne_inline_memtable_max_bytes",
+                    "inline_memtable_max_bytes",
+                ],
+            )
+            .unwrap_or(DEFAULT_INLINE_BYTES);
+            total = total.saturating_add(inline);
         }
 
         if !profile.uses_cdc_tier {
             continue;
         }
         // Write-path state below: only a small-write (CDC-profile) table populates
-        // the keyset, the coalesce buffer, or the inline memtable.
+        // the keyset or the coalesce buffer.
         //
         // MB-valued cache params -> bytes; else the accelerator's auto host-fraction cap.
         let keyset = parse_u64(
@@ -1718,33 +1692,19 @@ fn estimate_cayenne_reservation_bytes(
             || (total_memory / KEYSET_CACHE_HOST_FRACTION).clamp(256 * MIB, 8 * GIB),
             |mb| mb.saturating_mul(MIB),
         );
-        // Inline memtable is byte-valued; match the accelerator's key list including
-        // the `cayenne_`-prefixed aliases (see the `accelerator-cayenne` crate).
-        let inline = parse_u64(
-            &params,
-            &[
-                "cayenne_inline_flush_max_bytes",
-                "inline_flush_max_bytes",
-                "cayenne_inline_memtable_max_bytes",
-                "inline_memtable_max_bytes",
-            ],
-        )
-        .unwrap_or(DEFAULT_INLINE_BYTES);
         // Per-dataset coalesce override wins over the global (mirrors cdc_config_overlay).
         let coalesce =
             parse_u64(&params, &["cdc_max_coalesced_bytes"]).unwrap_or(global_coalesce_bytes);
-        total = total
-            .saturating_add(keyset)
-            .saturating_add(coalesce)
-            .saturating_add(inline);
+        total = total.saturating_add(keyset).saturating_add(coalesce);
     }
 
-    // Scan-path cache: one process-wide cache shared by every table, so it is
-    // counted once rather than per acceleration — and only when something exists
-    // to use it, since reserving against the query pool for a cache no table can
-    // read would shrink every other query's budget for nothing. Reading the
-    // installed capacity rather than recomputing the budget also reports zero
-    // when caching is switched off.
+    // Scan-path caches: the segment cache and the scan caches are process-wide,
+    // shared by every table, so they are counted once rather than per
+    // acceleration — and only when something exists to use them, since reserving
+    // against the query pool for a cache no table can read would shrink every
+    // other query's budget for nothing. Reading the segment cache's installed
+    // capacity rather than recomputing its budget also reports zero when it is
+    // switched off.
     //
     // Catalogs count as much as datasets here: a `from: cayenne` catalog builds
     // its tables through `CayenneTableProviderBuilder` and `CayenneContext`, which
@@ -1752,141 +1712,10 @@ fn estimate_cayenne_reservation_bytes(
     // full query pool while the cache filled beside it.
     if has_cayenne_acceleration || reads_from_cayenne_catalog(app) {
         total = total
-            .saturating_add(vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0));
+            .saturating_add(vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0))
+            .saturating_add(scan_cache_budget_bytes(total_memory));
     }
     total
-}
-
-/// Cayenne is not compiled on Windows (`accelerator-cayenne` is a `cfg(not(windows))`
-/// dependency), so nothing there holds an off-pool Cayenne cache.
-#[cfg(windows)]
-fn estimate_cayenne_reservation_bytes(
-    _app: Option<&Arc<app::App>>,
-    _runtime_params: &HashMap<String, String>,
-) -> u64 {
-    0
-}
-
-/// Deduped-by-instance summary of the `DuckDB` accelerators in `app`, for the
-/// coordinated memory budget ([`runtime_acceleration::memory_budget::plan`]).
-///
-/// Groups accelerations by `DuckDB` instance identity — one per distinct resolved
-/// file path, plus a single shared key for all memory-mode accelerations (mirroring
-/// the fork's `DbInstanceKey`) — and classifies each instance as explicit (something
-/// on it sets `duckdb_memory_limit`, taking the max) or un-limited. Imperfect path
-/// canonicalization only ever OVER-counts instances, yielding smaller, safer caps.
-///
-/// Covers both `app.datasets` and `app.views`: a view carries its own `acceleration`
-/// block and creates a `DuckDB` instance exactly as a dataset does, so an instance
-/// the budget cannot see is an instance left at `DuckDB`'s own ~80%-of-RAM default —
-/// the over-commit this budget exists to prevent. Catalogs are excluded because they
-/// cannot create a `DuckDB` instance at all: `CatalogAcceleration`'s engine enum
-/// admits only Cayenne. That is a statement about this engine, not about whether a
-/// catalog demands memory — the Cayenne classification counts catalogs (see
-/// `cayenne_accelerations`).
-///
-/// This enumerates component kinds by hand because it runs *before* initialization,
-/// against the Spicepod. It is the pre-init mirror of the `AccelerationSource` trait,
-/// which datasets and views both implement and which is therefore already
-/// kind-agnostic once components exist — the authority after init, but unavailable
-/// to the builder here.
-#[cfg(feature = "duckdb")]
-fn duckdb_budget_inputs(
-    app: Option<&Arc<app::App>>,
-) -> runtime_acceleration::memory_budget::DuckDbBudgetInputs {
-    use runtime_acceleration::memory_budget::DuckDbBudgetInputs;
-
-    // The instance-identity rule is `DuckDB`'s own — it resolves `duckdb_file`,
-    // `duckdb_data_dir` and the default filename through the same factory the engine
-    // opens databases with — so the engine answers, and the two cannot disagree about
-    // which accelerations share an instance. Asked through the registration slice
-    // rather than by naming the engine crate, which the runtime must not depend on.
-    data_accelerator_api::DATA_ACCELERATOR_REGISTRATIONS
-        .iter()
-        .find(|registration| registration.engine == runtime_acceleration::Engine::DuckDB)
-        .and_then(data_accelerator_api::AcceleratorRegistration::build_with_defaults)
-        .map_or_else(DuckDbBudgetInputs::default, |accelerator| {
-            accelerator.memory_budget_inputs(app)
-        })
-}
-
-/// Without the `duckdb` feature no `DuckDB` accelerators can be configured, so the
-/// coordinated budget has nothing to do.
-#[cfg(not(feature = "duckdb"))]
-fn duckdb_budget_inputs(
-    _app: Option<&Arc<app::App>>,
-) -> runtime_acceleration::memory_budget::DuckDbBudgetInputs {
-    runtime_acceleration::memory_budget::DuckDbBudgetInputs::default()
-}
-
-/// Emits the "auto-limit with warning" guidance when the coordinated `DuckDB`
-/// budget engaged. `NoOp` (no `DuckDB` accelerators, or the naive ceilings already
-/// fit) stays silent.
-fn emit_duckdb_memory_budget_warning(
-    plan: &runtime_acceleration::memory_budget::AcceleratorMemoryPlan,
-    total_memory: u64,
-    duckdb_default_per_instance: u64,
-    inputs: &runtime_acceleration::memory_budget::DuckDbBudgetInputs,
-) {
-    use runtime_acceleration::memory_budget::PlanOutcome;
-
-    if plan.outcome != PlanOutcome::Applied {
-        return;
-    }
-
-    let hb = |bytes: u64| util::human_readable_bytes(usize::try_from(bytes).unwrap_or(usize::MAX));
-    let n = inputs.num_unset_instances;
-    let total_h = hb(total_memory);
-    let query_h = hb(plan.effective_query_pool_bytes);
-    let per_instance_h = hb(plan.per_instance_cap_bytes);
-    // DuckDB's own default is ~80% of HOST RAM (not the cgroup total) — the value the
-    // projection/decision used.
-    let duckdb_default_h = hb(duckdb_default_per_instance);
-    let mixed = if inputs.has_mixed_instance {
-        " One or more DuckDB instances have inconsistent duckdb_memory_limit across the datasets that share them (mixed set/unset, or different explicit values); because DuckDB's memory_limit is per-instance the last dataset created wins, so set it consistently on all datasets sharing an instance."
-    } else {
-        ""
-    };
-
-    if n == 0 {
-        // Every DuckDB instance set an explicit duckdb_memory_limit — there are no
-        // un-limited instances to auto-cap, only the query pool was reduced to fit
-        // those explicit ceilings. (Describe just that, not a "0 instances capped".)
-        if plan.residual_overcommit {
-            tracing::warn!(
-                total_memory_bytes = total_memory,
-                query_pool_bytes = plan.effective_query_pool_bytes,
-                duckdb_explicit_bytes = inputs.sum_explicit_bytes,
-                "The explicit DuckDB accelerator memory limits plus the query memory limit exceed the coordinated memory budget and cut into the safety headroom below the {total_h} available to this process; combined ceilings may approach or exceed it and risk an OOM kill under load. Lower the per-dataset duckdb_memory_limit values and/or runtime.query.memory_limit so combined ceilings fit.{mixed} For details, visit: https://spiceai.org/docs/reference/memory"
-            );
-        } else {
-            tracing::warn!(
-                total_memory_bytes = total_memory,
-                query_pool_bytes = plan.effective_query_pool_bytes,
-                duckdb_explicit_bytes = inputs.sum_explicit_bytes,
-                "Reduced the DataFusion query memory limit to {query_h} so it plus the explicit DuckDB accelerator memory limits fit the {total_h} available to this process. To customize, set runtime.query.memory_limit.{mixed} For details, visit: https://spiceai.org/docs/reference/memory"
-            );
-        }
-    } else if plan.residual_overcommit {
-        tracing::warn!(
-            total_memory_bytes = total_memory,
-            projected_ceiling_bytes = plan.projected_ceiling_bytes,
-            query_pool_bytes = plan.effective_query_pool_bytes,
-            duckdb_unset_instances = n,
-            recommended_duckdb_memory_limit_bytes = plan.per_instance_cap_bytes,
-            recommended_query_memory_limit_bytes = plan.effective_query_pool_bytes,
-            "Even after auto-capping, the {n} DuckDB instance(s) without an explicit duckdb_memory_limit plus the query memory limit exceed the coordinated memory budget and cut into the safety headroom below the {total_h} available to this process; combined ceilings may approach or exceed it and risk an OOM kill under load. Reduce the number of distinct DuckDB files, or set runtime.query.memory_limit: \"{query_h}\" and duckdb_memory_limit: \"{per_instance_h}\" on each DuckDB-accelerated dataset so combined ceilings fit.{mixed} For details, visit: https://spiceai.org/docs/reference/memory"
-        );
-    } else {
-        tracing::warn!(
-            total_memory_bytes = total_memory,
-            query_pool_bytes = plan.effective_query_pool_bytes,
-            duckdb_unset_instances = n,
-            duckdb_per_instance_bytes = plan.per_instance_cap_bytes,
-            duckdb_unset_instance_paths = ?inputs.unset_instance_labels,
-            "Detected potential memory over-commit from DuckDB accelerators and automatically capped memory to fit the {total_h} available to this process: {n} DuckDB instance(s) without an explicit duckdb_memory_limit — each would otherwise default to ~80% of host RAM (about {duckdb_default_h} here, or more in a container where DuckDB sees the host's RAM rather than this process's cgroup limit) — are capped at {per_instance_h} each, and the query memory limit at {query_h}. To customize, set runtime.query.memory_limit and/or per-dataset duckdb_memory_limit.{mixed} For details, visit: https://spiceai.org/docs/reference/memory"
-        );
-    }
 }
 
 fn parse_f64_runtime_param(params: &HashMap<String, String>, key: &str) -> Option<f64> {
@@ -2113,7 +1942,6 @@ fn task_history_output_preview(
 
 #[cfg(test)]
 mod test {
-
     #[test]
     fn sql_results_cache_warmup_requires_plan_key_type() {
         use spicepod::component::caching::{
@@ -2179,7 +2007,6 @@ mod test {
         );
     }
 
-    #[cfg(not(windows))]
     fn dataset_with_cayenne(
         name: &str,
         segment_cache_mb: Option<&str>,
@@ -2204,7 +2031,6 @@ mod test {
     /// A pod with no Cayenne acceleration must reserve nothing. The reservation is
     /// subtracted from the query memory limit, so counting a cache that is never
     /// installed would shrink every query's budget for memory nothing allocates.
-    #[cfg(not(windows))]
     #[test]
     fn no_cayenne_acceleration_reserves_nothing() {
         let app = Arc::new(
@@ -2225,7 +2051,6 @@ mod test {
     /// The counterpart to the no-Cayenne case: a pod that does have a Cayenne
     /// table reserves its write-path state, so the gate above is what decides,
     /// not an empty estimator.
-    #[cfg(not(windows))]
     #[test]
     fn a_cayenne_acceleration_reserves_its_write_path_state() {
         const MIB: u64 = 1024 * 1024;
@@ -2263,24 +2088,36 @@ mod test {
     }
 
     /// Asserts the reservation for `app` is `write_path` plus the process-wide
-    /// segment cache. That cache is installed at most once per process, so the
-    /// estimate, which reads it between the two reads here, matches one of them.
-    #[cfg(not(windows))]
+    /// scan caches and segment cache. The segment cache is installed at most once
+    /// per process, so the estimate, which reads it between the two reads here,
+    /// matches one of them.
     fn assert_cayenne_reservation(app: &Arc<app::App>, write_path: u64) {
+        let scan_caches = scan_cache_budget_bytes(crate::resource_monitor::get_total_memory());
         let cache_before = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
         let estimate = estimate_cayenne_reservation_bytes(Some(app), &HashMap::new());
         let cache_after = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
+        let expected = write_path + scan_caches;
         assert!(
-            estimate == write_path + cache_before || estimate == write_path + cache_after,
-            "expected {write_path} bytes of write-path state plus the segment cache \
-             ({cache_before} or {cache_after} bytes), got {estimate}"
+            estimate == expected + cache_before || estimate == expected + cache_after,
+            "expected {write_path} bytes of write-path state, {scan_caches} of scan caches \
+             and the segment cache ({cache_before} or {cache_after} bytes), got {estimate}"
         );
+    }
+
+    /// Small hosts hold 192 MiB of scan caches, 64 MiB of it per-file aggregate
+    /// states, and large hosts stop at the segment cache's 2 GiB ceiling.
+    #[test]
+    fn scan_cache_budget_is_clamped() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        assert_eq!(scan_cache_budget_bytes(2 * GIB), 192 * MIB);
+        assert_eq!(scan_cache_budget_bytes(48 * GIB), 48 * GIB / 40 / MIB * MIB);
+        assert_eq!(scan_cache_budget_bytes(1024 * GIB), 2 * GIB);
     }
 
     /// A catalog-only pod hosts Cayenne tables with no dataset acceleration block,
     /// so the reservation has to see it or the shared cache grows beside a query
     /// pool that never accounted for it.
-    #[cfg(not(windows))]
     #[test]
     fn a_cayenne_catalog_reserves_even_without_a_dataset_acceleration() {
         let catalog =
@@ -2367,168 +2204,6 @@ mod test {
         }
     }
 
-    /// Builds the `duckdb` acceleration block shared by the budget-adapter tests.
-    #[cfg(feature = "duckdb")]
-    fn duckdb_acceleration(
-        mode: spicepod::acceleration::Mode,
-        params: &[(&str, &str)],
-    ) -> spicepod::acceleration::Acceleration {
-        spicepod::acceleration::Acceleration {
-            enabled: true,
-            engine: Some("duckdb".to_string()),
-            mode,
-            params: Some(spicepod::param::Params::from_string_map(
-                params
-                    .iter()
-                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                    .collect::<HashMap<String, String>>(),
-            )),
-            ..spicepod::acceleration::Acceleration::default()
-        }
-    }
-
-    #[cfg(feature = "duckdb")]
-    fn duckdb_ds(
-        name: &str,
-        mode: spicepod::acceleration::Mode,
-        params: &[(&str, &str)],
-    ) -> spicepod::component::dataset::Dataset {
-        let mut ds = spicepod::component::dataset::Dataset::new("dummy:source", name);
-        ds.acceleration = Some(duckdb_acceleration(mode, params));
-        ds
-    }
-
-    #[cfg(feature = "duckdb")]
-    fn duckdb_view(
-        name: &str,
-        mode: spicepod::acceleration::Mode,
-        params: &[(&str, &str)],
-    ) -> spicepod::component::view::View {
-        duckdb_view_with(name, duckdb_acceleration(mode, params))
-    }
-
-    #[cfg(feature = "duckdb")]
-    fn duckdb_view_with(
-        name: &str,
-        acceleration: spicepod::acceleration::Acceleration,
-    ) -> spicepod::component::view::View {
-        spicepod::component::view::View::new(name.to_string())
-            .with_sql("SELECT 1")
-            .with_acceleration(acceleration)
-    }
-
-    /// Runs the budget adapter over an app built from `datasets` and `views`.
-    #[cfg(feature = "duckdb")]
-    fn budget_inputs_for(
-        datasets: Vec<spicepod::component::dataset::Dataset>,
-        views: Vec<spicepod::component::view::View>,
-    ) -> runtime_acceleration::memory_budget::DuckDbBudgetInputs {
-        let mut builder = app::AppBuilder::new("mem-budget-test");
-        for dataset in datasets {
-            builder = builder.with_dataset(dataset);
-        }
-        for view in views {
-            builder = builder.with_view(view);
-        }
-        duckdb_budget_inputs(Some(&std::sync::Arc::new(builder.build())))
-    }
-
-    /// The `DuckDB` budget adapter groups datasets by instance identity (distinct
-    /// file paths → distinct instances; a shared file or all memory-mode datasets →
-    /// one), classifies explicit vs un-limited, and ignores non-DuckDB engines.
-    #[cfg(feature = "duckdb")]
-    #[test]
-    fn test_duckdb_budget_inputs_groups_by_instance() {
-        use spicepod::acceleration::{Acceleration, Mode};
-        use spicepod::component::dataset::Dataset;
-
-        let inputs_for = |datasets: Vec<Dataset>| budget_inputs_for(datasets, vec![]);
-
-        // Two file-mode datasets on DISTINCT files → two un-limited instances.
-        let inputs = inputs_for(vec![
-            duckdb_ds("a", Mode::File, &[("duckdb_file", "/tmp/spice-mbt-a.db")]),
-            duckdb_ds("b", Mode::File, &[("duckdb_file", "/tmp/spice-mbt-b.db")]),
-        ]);
-        assert_eq!(inputs.num_unset_instances, 2);
-        assert_eq!(inputs.num_explicit_instances, 0);
-
-        // Two file-mode datasets on the SAME file share ONE instance.
-        let inputs = inputs_for(vec![
-            duckdb_ds(
-                "a",
-                Mode::File,
-                &[("duckdb_file", "/tmp/spice-mbt-shared.db")],
-            ),
-            duckdb_ds(
-                "b",
-                Mode::File,
-                &[("duckdb_file", "/tmp/spice-mbt-shared.db")],
-            ),
-        ]);
-        assert_eq!(inputs.num_unset_instances, 1);
-
-        // One explicit + one un-limited instance.
-        let inputs = inputs_for(vec![
-            duckdb_ds(
-                "a",
-                Mode::File,
-                &[
-                    ("duckdb_file", "/tmp/spice-mbt-x.db"),
-                    ("duckdb_memory_limit", "2GiB"),
-                ],
-            ),
-            duckdb_ds("b", Mode::File, &[("duckdb_file", "/tmp/spice-mbt-y.db")]),
-        ]);
-        assert_eq!(inputs.num_unset_instances, 1);
-        assert_eq!(inputs.num_explicit_instances, 1);
-        assert_eq!(inputs.sum_explicit_bytes, 2 * 1024 * 1024 * 1024);
-
-        // All memory-mode datasets collapse to ONE in-memory instance.
-        let inputs = inputs_for(vec![
-            duckdb_ds("a", Mode::Memory, &[]),
-            duckdb_ds("b", Mode::Memory, &[]),
-        ]);
-        assert_eq!(inputs.num_unset_instances, 1);
-
-        // A non-DuckDB (default engine) accelerated dataset is ignored.
-        let mut default_engine_ds = Dataset::new("dummy:source", "default_engine");
-        default_engine_ds.acceleration = Some(Acceleration {
-            enabled: true,
-            engine: None,
-            mode: Mode::Memory,
-            ..Acceleration::default()
-        });
-        let inputs = inputs_for(vec![default_engine_ds]);
-        assert_eq!(inputs.num_unset_instances, 0);
-        assert_eq!(inputs.num_explicit_instances, 0);
-
-        // Two datasets on the SAME file with DIFFERENT explicit limits → one
-        // explicit instance flagged as inconsistent (per-instance limit is ambiguous).
-        let inputs = inputs_for(vec![
-            duckdb_ds(
-                "a",
-                Mode::File,
-                &[
-                    ("duckdb_file", "/tmp/spice-mbt-conflict.db"),
-                    ("duckdb_memory_limit", "2GiB"),
-                ],
-            ),
-            duckdb_ds(
-                "b",
-                Mode::File,
-                &[
-                    ("duckdb_file", "/tmp/spice-mbt-conflict.db"),
-                    ("duckdb_memory_limit", "4GiB"),
-                ],
-            ),
-        ]);
-        assert_eq!(inputs.num_explicit_instances, 1);
-        assert_eq!(inputs.num_unset_instances, 0);
-        assert!(inputs.has_mixed_instance, "conflicting per-instance limits");
-        // The instance's ceiling uses the max of the conflicting values.
-        assert_eq!(inputs.sum_explicit_bytes, 4 * 1024 * 1024 * 1024);
-    }
-
     /// A file-mode Cayenne acceleration. `mode` is set explicitly because the
     /// Spicepod default is `mode: memory`, which never compacts whatever its refresh
     /// mode — that would mask the refresh-mode classification these tests exercise.
@@ -2558,7 +2233,6 @@ mod test {
         ds
     }
 
-    #[cfg(not(windows))]
     fn cayenne_test_view(
         name: &str,
         accel: spicepod::acceleration::Acceleration,
@@ -2589,7 +2263,6 @@ mod test {
     /// `DataAccelerator::init` path as a dataset, so Cayenne on a view must count
     /// toward the compaction-pool gate — otherwise a view-only Cayenne pod carves no
     /// compaction pool and sizes its query pool as if no Cayenne tier existed.
-    #[cfg(not(windows))]
     #[test]
     fn cayenne_workload_counts_views_and_datasets() {
         use spicepod::component::dataset::Dataset;
@@ -2651,7 +2324,6 @@ mod test {
     /// mode, not merely on Cayenne being present: a full-refresh-only pod has no
     /// reachable in-memory CDC tier to reserve host RAM for, and nothing for
     /// compaction to consolidate.
-    #[cfg(not(windows))]
     #[test]
     fn cayenne_workload_separates_cdc_tier_from_compaction() {
         use spicepod::acceleration::RefreshMode;
@@ -2736,7 +2408,6 @@ mod test {
     /// default, so the pre-init classifier must apply the same connector defaults.
     /// Assuming `full` for an unannotated `debezium:`/`cdc:` dataset would classify
     /// a genuine CDC pod as a whole-table replace and under-provision its memory.
-    #[cfg(not(windows))]
     #[test]
     fn cayenne_workload_honors_connector_unset_refresh_defaults() {
         let workload_for = |from: &str| {
@@ -2864,9 +2535,44 @@ mod test {
         )))));
     }
 
+    #[test]
+    fn ingests_otlp_records_detects_logs_and_traces_datasets() {
+        use spicepod::param::Params;
+
+        assert!(!ingests_otlp_records(None));
+        assert!(!ingests_otlp_records(Some(&cayenne_test_app(
+            vec![],
+            vec![]
+        ))));
+
+        let dataset = |from: &str| {
+            cayenne_test_dataset_from(from, "otel", cayenne_test_accel("cayenne", true))
+        };
+        for from in ["sink:otel_logs", "otlp:metrics", "otlp:spans"] {
+            assert!(
+                !ingests_otlp_records(Some(&cayenne_test_app(vec![dataset(from)], vec![]))),
+                "{from}"
+            );
+        }
+        // The retired param fails the dataset's load, so the dataset ingests nothing.
+        let mut retired = dataset("sink:otel_logs");
+        retired.params = Some(Params::from_string_map(std::collections::HashMap::from([
+            ("otlp_logs".to_string(), "all".to_string()),
+        ])));
+        assert!(!ingests_otlp_records(Some(&cayenne_test_app(
+            vec![retired],
+            vec![]
+        ))));
+        for from in ["otlp:logs", "otlp:traces"] {
+            assert!(
+                ingests_otlp_records(Some(&cayenne_test_app(vec![dataset(from)], vec![]))),
+                "{from}"
+            );
+        }
+    }
+
     /// One accelerated dataset for [`cayenne_budget_app`], as
     /// `(engine, enabled, mode, refresh_mode, refresh_check_interval)`.
-    #[cfg(not(windows))]
     type DatasetSpec<'a> = (
         &'a str,
         bool,
@@ -2877,7 +2583,6 @@ mod test {
 
     /// Build a Spicepod app from `datasets`, plus `cayenne_views` Cayenne-accelerated
     /// file-mode views.
-    #[cfg(not(windows))]
     fn cayenne_budget_app(datasets: Vec<DatasetSpec<'_>>, cayenne_views: usize) -> Arc<app::App> {
         use spicepod::acceleration::{Acceleration, Mode};
         use spicepod::component::{dataset::Dataset, view::View};
@@ -2916,7 +2621,6 @@ mod test {
     /// file-mode and on a write profile that accumulates files, so only those are
     /// counted. Views never qualify today: `ViewBuilder::try_from` rejects every view
     /// refresh mode except `full`, a whole-table replace.
-    #[cfg(not(windows))]
     #[test]
     fn count_compaction_eligible_accelerations_counts_only_eligible_accelerations() {
         use spicepod::acceleration::{Mode, RefreshMode};
@@ -3179,7 +2883,6 @@ mod test {
     ///
     /// Asserted against an equivalent dataset rather than against literals, so the
     /// two component kinds cannot drift apart as the classification evolves.
-    #[cfg(not(windows))]
     #[test]
     fn cayenne_workload_counts_accelerated_catalogs() {
         use spicepod::acceleration::{Acceleration, Mode, RefreshMode};
@@ -3284,7 +2987,6 @@ mod test {
     /// REACHABLE (`uses_cdc_tier`) rather than on the carve: the query-pool default
     /// is itself reduced to leave room for that tier, so a pod that cannot reach it
     /// would otherwise pay that haircut for nothing.
-    #[cfg(not(windows))]
     #[test]
     fn cayenne_memory_budgets_are_reserved_only_for_an_eligible_dataset() {
         use spicepod::acceleration::{Mode, RefreshMode};
@@ -3421,7 +3123,6 @@ mod test {
     /// with no ceiling installed every mem-tier reserve succeeds unconditionally —
     /// the coordinated host partition would hold on paper while the tier grew
     /// unbounded, which is the shape of the SF1000 process OOM it exists to prevent.
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn memory_mode_cdc_pod_installs_the_mem_tier_budget_without_a_compaction_runtime() {
         use spicepod::acceleration::{Mode, RefreshMode};
@@ -3450,6 +3151,9 @@ mod test {
             Arc::new(AcceleratorEngineRegistry::default()),
             Handle::current(),
         )
+        .accelerator_engine(Some(Arc::new(
+            accelerator_cayenne::CayenneAccelerator::new(),
+        )))
         .cayenne_workload(workload)
         .build();
 
@@ -3459,138 +3163,6 @@ mod test {
             cayenne::global_mem_tier_total().is_some_and(|bytes| bytes > 0),
             "the aggregate in-memory CDC tier ceiling must be installed for a pod that has no compaction runtime"
         );
-    }
-
-    /// A view carrying its own `acceleration` block creates a `DuckDB` instance just
-    /// as a dataset does, so the budget must count it: a view-only pod is coordinated
-    /// at all, a mixed pod divides by every instance, and a view shares instance
-    /// identity (and the explicit/un-limited classification) with a dataset on the
-    /// same file.
-    #[cfg(feature = "duckdb")]
-    #[test]
-    fn test_duckdb_budget_inputs_counts_accelerated_views() {
-        use spicepod::acceleration::{Acceleration, Mode};
-        use spicepod::component::view::View;
-
-        // A pod whose only DuckDB accelerators are on views is still coordinated —
-        // before the fix this reported zero instances, so the builder took its
-        // early-out and every view instance kept DuckDB's ~80%-of-RAM default.
-        let inputs = budget_inputs_for(
-            vec![],
-            vec![duckdb_view(
-                "sales_summary",
-                Mode::File,
-                &[("duckdb_file", "/tmp/spice-mbt-view-only.db")],
-            )],
-        );
-        assert_eq!(inputs.num_unset_instances, 1);
-        assert_eq!(inputs.num_explicit_instances, 0);
-        assert_eq!(
-            inputs.unset_instance_labels,
-            vec!["/tmp/spice-mbt-view-only.db".to_string()]
-        );
-
-        // A mixed pod divides the DuckDB pool by every instance, dataset or view.
-        let inputs = budget_inputs_for(
-            vec![duckdb_ds(
-                "orders",
-                Mode::File,
-                &[("duckdb_file", "/tmp/spice-mbt-view-ds.db")],
-            )],
-            vec![duckdb_view(
-                "orders_summary",
-                Mode::File,
-                &[("duckdb_file", "/tmp/spice-mbt-view-v.db")],
-            )],
-        );
-        assert_eq!(inputs.num_unset_instances, 2);
-
-        // A view on the SAME file as a dataset is the SAME instance, not a second one.
-        let inputs = budget_inputs_for(
-            vec![duckdb_ds(
-                "orders",
-                Mode::File,
-                &[("duckdb_file", "/tmp/spice-mbt-view-shared.db")],
-            )],
-            vec![duckdb_view(
-                "orders_summary",
-                Mode::File,
-                &[("duckdb_file", "/tmp/spice-mbt-view-shared.db")],
-            )],
-        );
-        assert_eq!(inputs.num_unset_instances, 1);
-        assert_eq!(inputs.num_explicit_instances, 0);
-
-        // A memory-mode view joins the one shared in-memory instance.
-        let inputs = budget_inputs_for(
-            vec![duckdb_ds("orders", Mode::Memory, &[])],
-            vec![duckdb_view("orders_summary", Mode::Memory, &[])],
-        );
-        assert_eq!(inputs.num_unset_instances, 1);
-
-        // A view's explicit `duckdb_memory_limit` counts toward the explicit sum.
-        let inputs = budget_inputs_for(
-            vec![],
-            vec![duckdb_view(
-                "sales_summary",
-                Mode::File,
-                &[
-                    ("duckdb_file", "/tmp/spice-mbt-view-explicit.db"),
-                    ("duckdb_memory_limit", "2GiB"),
-                ],
-            )],
-        );
-        assert_eq!(inputs.num_explicit_instances, 1);
-        assert_eq!(inputs.num_unset_instances, 0);
-        assert_eq!(inputs.sum_explicit_bytes, 2 * 1024 * 1024 * 1024);
-
-        // An un-limited view sharing a dataset's instance makes that instance mixed:
-        // DuckDB's `memory_limit` is per-instance, so the effective limit is ambiguous.
-        let inputs = budget_inputs_for(
-            vec![duckdb_ds(
-                "orders",
-                Mode::File,
-                &[
-                    ("duckdb_file", "/tmp/spice-mbt-view-mixed.db"),
-                    ("duckdb_memory_limit", "2GiB"),
-                ],
-            )],
-            vec![duckdb_view(
-                "orders_summary",
-                Mode::File,
-                &[("duckdb_file", "/tmp/spice-mbt-view-mixed.db")],
-            )],
-        );
-        assert_eq!(inputs.num_explicit_instances, 1);
-        assert_eq!(inputs.num_unset_instances, 0);
-        assert!(
-            inputs.has_mixed_instance,
-            "an un-limited view on an explicitly-limited instance is a mixed instance"
-        );
-
-        // A disabled or non-DuckDB view creates no instance.
-        let default_engine_view = duckdb_view_with(
-            "default_engine_summary",
-            Acceleration {
-                enabled: true,
-                engine: None,
-                mode: Mode::Memory,
-                ..Acceleration::default()
-            },
-        );
-        let mut disabled = duckdb_acceleration(
-            Mode::File,
-            &[("duckdb_file", "/tmp/spice-mbt-view-disabled.db")],
-        );
-        disabled.enabled = false;
-        let disabled_view = duckdb_view_with("disabled_summary", disabled);
-        let unaccelerated_view = View::new("plain_summary".to_string()).with_sql("SELECT 1");
-        let inputs = budget_inputs_for(
-            vec![],
-            vec![default_engine_view, disabled_view, unaccelerated_view],
-        );
-        assert_eq!(inputs.num_unset_instances, 0);
-        assert_eq!(inputs.num_explicit_instances, 0);
     }
 
     #[test]

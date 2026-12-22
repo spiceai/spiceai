@@ -21,7 +21,7 @@
 # commit. `--json` prints machine-readable metrics for the eval harness.
 #
 # Usage:
-#   python3 .agents/skills/write-release-notes/scripts/check_ste.py docs/release_notes/v2.1.4.md
+#   python3 .agents/skills/write-release-notes/scripts/check_ste.py docs/release_notes/v2.4.1.md
 #   python3 .agents/skills/write-release-notes/scripts/check_ste.py --json docs/release_notes/*.md
 
 from __future__ import annotations
@@ -100,6 +100,15 @@ BANNED_TERMS = {
     "robust": "state the failure it survives",
     "rich set": "list them",
 }
+
+# The forks that Spice builds from are an internal detail: a reader cannot act on
+# one, so the notes describe what changed for the user instead. A project fork is
+# a product feature of the Spice.ai platform, so it is removed before the search.
+PROJECT_FORK_RE = re.compile(r"\bfork(?:s|ed|ing)?\s+(?:\w+\s+)?projects?\b|\bprojects?\s+forks?\b", re.IGNORECASE)
+FORK_RE = re.compile(r"\bfork(?:s|ed|ing)?\b", re.IGNORECASE)
+
+# The wording that SKILL.md gives for the upgrade verdict.
+UPGRADE_VERDICT_RE = re.compile(r"\bit is recommended to upgrade\b", re.IGNORECASE)
 
 # Pairs that must not both appear: the same concept written two ways forces the
 # reader to decide whether the difference is meaningful.
@@ -204,12 +213,13 @@ def strip_markdown(text: str) -> str:
     return text.strip()
 
 
-def prose_lines(lines: list[str]) -> list[tuple[int, str, bool]]:
+def prose_lines(lines: list[str], structure: bool = False) -> list[tuple[int, str, bool]]:
     """Yield (line_number, prose, is_list_item) for author-written prose only.
 
     The list flag bounds a block: a run of bullets is already the structure the
     paragraph-length rule asks for, so bullets must neither be counted together
-    as one long paragraph nor joined into one long sentence.
+    as one long paragraph nor joined into one long sentence. `structure`
+    yields the headings and bold labels of the authored sections instead.
     """
     out: list[tuple[int, str, bool]] = []
     in_code = False
@@ -231,6 +241,8 @@ def prose_lines(lines: list[str]) -> list[tuple[int, str, bool]]:
                 in_mechanical = True
             elif line.startswith("## "):
                 in_mechanical = False
+            if structure and not in_mechanical:
+                out.append((idx, strip_markdown(line.lstrip("# ")), True))
             continue
 
         if in_mechanical:
@@ -249,7 +261,13 @@ def prose_lines(lines: list[str]) -> list[tuple[int, str, bool]]:
         body = re.sub(r"^\d+\.\s+", "", body)  # ordered list marker
         # A bold lead-in label ("**Shared Replication Slot**:") is a heading in
         # disguise, so drop it rather than fold it into the first sentence.
-        body = re.sub(r"^\*\*[^*]{1,60}\*\*:\s*", "", body)
+        label = re.match(r"^\*\*[^*]{1,60}\*\*:\s*", body)
+        if structure:
+            if label:
+                out.append((idx, strip_markdown(label[0]), True))
+            continue
+        if label:
+            body = body[label.end():]
 
         text = strip_markdown(body)
         if not text or text in {":", "-"}:
@@ -458,7 +476,7 @@ def check_file(path: str) -> Report:
                 )
             )
 
-        passive_match = PASSIVE_RE.search(sentence)
+        passive_match = PASSIVE_RE.search(UPGRADE_VERDICT_RE.sub("", sentence))
         if passive_match and passive_match.group(1).lower() in ADJECTIVAL_PARTICIPLES:
             passive_match = None
         if passive_match:
@@ -482,6 +500,21 @@ def check_file(path: str) -> Report:
                     f"Four or more stacked nouns ('{stack}'). Break them with a "
                     "preposition or a hyphen.",
                     excerpt,
+                )
+            )
+
+    # Headings and labels are not sentences, but they are authored text. Tables
+    # are left out: the version table may name a fork and its revision.
+    structure = [(line_no, text) for line_no, text, _ in prose_lines(lines, structure=True)]
+    for line_no, text in sorted(sentences + structure):
+        if FORK_RE.search(PROJECT_FORK_RE.sub("", text)):
+            report.errors.append(
+                Finding(
+                    line_no,
+                    "internal-detail",
+                    "A fork that Spice builds from is an internal detail. Describe "
+                    "what changed for the user, and link the upstream issue.",
+                    text if len(text) <= 120 else text[:117] + "...",
                 )
             )
 

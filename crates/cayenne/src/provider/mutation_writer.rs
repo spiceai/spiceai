@@ -64,7 +64,6 @@ limitations under the License.
 //! exceeded.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use arrow::record_batch::RecordBatch;
@@ -85,6 +84,7 @@ use super::on_conflict::{PostValidationState, PreparedShardedInsertStream};
 use super::pk_index::PkDigestSet;
 use super::staging_wal::{CayenneStagedAppend, PreparedStagedAppend, StagingWalTargetKind};
 use super::table::{CayenneCdcWrite, CayenneTableProvider, record_cayenne_write_phase};
+use super::uncommitted_files::FinalKeyTarget;
 
 /// Record METRIC 4 (`cayenne_cdc_burst_rows` / `cayenne_cdc_burst_bytes`) for one
 /// prepared CDC batch at the staged/inlined write entry, labeled by table. The
@@ -277,6 +277,9 @@ struct PreparedStagedAppendTarget {
     target_snapshot_id: String,
     target_kind: StagingWalTargetKind,
     estimated_bytes: Option<u64>,
+    /// The append's write at final keys, held until the prepared append takes
+    /// it over.
+    final_key_write: Option<super::uncommitted_files::FinalKeyWriteGuard>,
 }
 
 pub(super) fn take_post_validation(
@@ -302,6 +305,45 @@ enum WriteKind {
     ChangeStream,
 }
 
+/// The per-table write lock and the mem-tier checkpoint lock, held by a durable
+/// write until its rows are published and accounted for.
+pub(super) struct HeldWriteGuards {
+    _write: OwnedMutexGuard<()>,
+    _checkpoint: OwnedMutexGuard<()>,
+    /// When the caller already held `write_lock` (autocommit `UPDATE`), `_write`
+    /// is a dummy, because the mutex is not reentrant, and this is the real hold
+    /// ([`super::write_lock_held`]). A publish that outlives a cancelled caller
+    /// keeps it, so cancellation cannot release the lock mid-publish.
+    outer_write: Option<Arc<OwnedMutexGuard<()>>>,
+}
+
+impl HeldWriteGuards {
+    pub(super) fn new(write: OwnedMutexGuard<()>, checkpoint: OwnedMutexGuard<()>) -> Self {
+        Self {
+            _write: write,
+            _checkpoint: checkpoint,
+            outer_write: super::write_lock_held::held_guard(),
+        }
+    }
+
+    /// The caller's outer `write_lock` hold, if it had one; see `outer_write`.
+    fn outer_write(&self) -> Option<Arc<OwnedMutexGuard<()>>> {
+        self.outer_write.as_ref().map(Arc::clone)
+    }
+}
+
+/// A plain append's rows, written to a private staging directory and not yet
+/// published.
+struct StagedPlainAppend {
+    staging_snapshot_id: String,
+    rows: u64,
+    writer_ops: usize,
+    stats_acc: Arc<ColumnStatsAccumulator>,
+    /// The append's write at final keys, which ends if the append is dropped
+    /// before its publish ends it.
+    final_key_write: Option<super::uncommitted_files::FinalKeyWriteGuard>,
+}
+
 pub(super) struct AppendMutationWriter<'a> {
     table: &'a CayenneTableProvider,
     context: &'a Arc<CayenneContext>,
@@ -310,6 +352,25 @@ pub(super) struct AppendMutationWriter<'a> {
     /// (`CayenneTableProvider::holds_no_rows`), so a streaming append has no
     /// stored key to check its own against.
     into_empty_table: bool,
+}
+
+/// What a write whose rows are already visible hands to
+/// [`AppendMutationWriter::finish_published_write`].
+struct PublishedWrite {
+    /// Rows the write stored.
+    rows: u64,
+    /// Column statistics of the stored rows, for post-write maintenance.
+    stats: Arc<ColumnStatsAccumulator>,
+    /// Primary-key digests the write validated, recorded in the keyset.
+    validated_keys: PkDigestSet,
+    /// Existing rows the write replaced; the live-row delta is
+    /// `rows - superseded`.
+    superseded: usize,
+    /// The sequence the write drew for its primary-key OCC stamp; `None` when it
+    /// drew none, in which case the stamp falls back to the high water.
+    append_sequence: Option<i64>,
+    /// The write published a new snapshot, so maintenance refreshes the listing.
+    wrote_new_snapshot: bool,
 }
 
 impl<'a> AppendMutationWriter<'a> {
@@ -402,8 +463,7 @@ impl<'a> AppendMutationWriter<'a> {
                         // `prepare_stream_for_insert` so the durable path re-runs
                         // on-conflict validation against the single index — keeping
                         // conflict semantics intact without a second sharded apply.
-                        let _write_guard = write_guard;
-                        let _checkpoint_guard = self
+                        let checkpoint_guard = self
                             .table
                             .lock_mem_tier_checkpoint_for_durable_write()
                             .await;
@@ -419,6 +479,7 @@ impl<'a> AppendMutationWriter<'a> {
                                 post_validation,
                                 pending_pk_deletions,
                                 may_have_on_conflict_deletions,
+                                HeldWriteGuards::new(write_guard, checkpoint_guard),
                             )
                             .await?;
                         record_cayenne_write_phase(
@@ -526,14 +587,13 @@ impl<'a> AppendMutationWriter<'a> {
         let can_stage_for_pipeline = self.table.metadata().partition_column.is_none();
 
         if !can_stage_for_pipeline {
-            let _write_guard = write_guard;
-            let _checkpoint_guard = checkpoint_guard;
             let rows = self
                 .write_prepared_stream(
                     prepared_stream,
                     post_validation,
                     pending_pk_deletions,
                     may_have_on_conflict_deletions,
+                    HeldWriteGuards::new(write_guard, checkpoint_guard),
                 )
                 .await?;
             tracing::debug!(
@@ -620,25 +680,52 @@ impl<'a> AppendMutationWriter<'a> {
                 // bare ProtectedSnapshot).
                 let stage_on_conflict = may_have_on_conflict_deletions || pending_pk_deletions;
 
-                let (staging_snapshot_id, target_snapshot_id, target_kind) = if stage_on_conflict {
-                    let (staging_snapshot_id, target_snapshot_id) =
-                        CayenneTableProvider::new_staging_snapshot_id_pair();
-                    (
-                        staging_snapshot_id,
-                        target_snapshot_id,
-                        StagingWalTargetKind::ProtectedSnapshot,
-                    )
-                } else {
-                    (
-                        CayenneTableProvider::new_staging_snapshot_id(),
-                        self.table.get_current_snapshot_id(),
-                        StagingWalTargetKind::CurrentSnapshot,
-                    )
-                };
                 let target_size_bytes = self.context.target_file_size_bytes();
-                self.table
-                    .clear_staging_snapshot_dir(&staging_snapshot_id)
-                    .await?;
+                // On an object store a table in the object-native location writes
+                // each file once, at its final key in the snapshot it commits to.
+                // A new protected snapshot then commits once, at finalize, in one
+                // record with the deletes that hide the rows it replaces
+                // (`CayenneCdcWrite::finish`); nothing below commits it.
+                let (staging_snapshot_id, target_snapshot_id, target_kind, final_key_write) =
+                    if stage_on_conflict {
+                        let (staging_snapshot_id, target_snapshot_id) =
+                            CayenneTableProvider::new_staging_snapshot_id_pair();
+                        let final_key_write = self.table.begin_append_into_new_snapshot(
+                            &staging_snapshot_id,
+                            &target_snapshot_id,
+                        );
+                        (
+                            staging_snapshot_id,
+                            target_snapshot_id,
+                            StagingWalTargetKind::ProtectedSnapshot,
+                            final_key_write,
+                        )
+                    } else {
+                        // Published by `apply_under_barrier`, which reads the
+                        // current snapshot under the locks a compaction's flip
+                        // takes, so on a table whose appends may follow a rewrite
+                        // it commits into the snapshot a rewrite published
+                        // meanwhile, and holds no rewrite off.
+                        let staging_snapshot_id = CayenneTableProvider::new_staging_snapshot_id();
+                        let (target_snapshot_id, final_key_write) = self
+                            .table
+                            .begin_append_into_current_snapshot(
+                                &staging_snapshot_id,
+                                FinalKeyTarget::FollowsRewrites,
+                            )
+                            .await;
+                        (
+                            staging_snapshot_id,
+                            target_snapshot_id,
+                            StagingWalTargetKind::CurrentSnapshot,
+                            final_key_write,
+                        )
+                    };
+                if final_key_write.is_none() {
+                    self.table
+                        .clear_new_staging_snapshot_dir(&staging_snapshot_id)
+                        .await?;
+                }
 
                 // Hold `write_lock` only through Stage A (staging the WAL and
                 // registering the in-flight append), then release it at the
@@ -647,10 +734,10 @@ impl<'a> AppendMutationWriter<'a> {
                 // prepared receipt would block a second pipelined Stage A on this
                 // write's finalize and self-deadlock finish()'s
                 // `lock_current_snapshot_for_apply` re-acquire. Compaction-skip
-                // (via the in-flight registration) and apply-time consistency
-                // (`ensure_current_snapshot_target_unchanged` + the re-acquired
-                // lock under the listing fence) do not need the guard held across
-                // the staged window. The cross-partition coordinator retains its
+                // (via the in-flight registration, for an append pinned to its
+                // snapshot) and apply-time consistency (`snapshot_to_commit_into`
+                // + the re-acquired lock under the listing fence) do not need the
+                // guard held across the staged window. The cross-partition coordinator retains its
                 // own guard via a separate entry point (`begin_deferred_snapshot_append`).
                 let (write_guard_for_prepare, held_write_guard) = (None, Some(write_guard));
 
@@ -665,6 +752,7 @@ impl<'a> AppendMutationWriter<'a> {
                             target_snapshot_id: target_snapshot_id.clone(),
                             target_kind,
                             estimated_bytes,
+                            final_key_write,
                         },
                     )
                     .await?;
@@ -690,16 +778,29 @@ impl<'a> AppendMutationWriter<'a> {
                 // gone; the only remaining synchronous resort is the hard error
                 // path below when staging genuinely cannot complete.
                 let prepared_on_conflict = if stage_on_conflict {
+                    // At final keys the deletes, the snapshot's sequence and its
+                    // inline tombstone wait for the one record that also names the
+                    // snapshot's files, so a commit by anything else on the table
+                    // (the previous burst's, a merge's) cannot make them durable
+                    // without those files. The tombstone commits active in that
+                    // record, and inline-view rebuilds skip it until the publish
+                    // (see `CayenneCdcWrite::finish_in_one_record`).
+                    let one_record = prepared_append.writes_new_protected_snapshot_at_final_keys();
                     match self
                         .table
                         .prepare_on_conflict_deletions_for_staged_snapshot(
                             on_conflict_deletions,
                             target_snapshot_id,
-                            false,
+                            one_record,
                         )
                         .await
                     {
-                        Ok(prepared_on_conflict) => Some(prepared_on_conflict),
+                        Ok(mut prepared_on_conflict) => {
+                            // The record makes the snapshot live, and the publish
+                            // adds it to the protected snapshots in memory.
+                            prepared_on_conflict.publish_as_protected_snapshot |= one_record;
+                            Some(prepared_on_conflict)
+                        }
                         Err(err) => {
                             if let Err(cleanup_err) = prepared_append.rollback().await {
                                 tracing::warn!(
@@ -1245,6 +1346,7 @@ impl<'a> AppendMutationWriter<'a> {
             post_validation,
             pending_pk_deletions,
             may_have_on_conflict_deletions,
+            HeldWriteGuards::new(write_guard, checkpoint_guard),
         )
         .await
     }
@@ -1293,6 +1395,11 @@ impl<'a> AppendMutationWriter<'a> {
             target_partitions: self.task_context.session_config().target_partitions(),
             write_policy,
         };
+        // The publication runs in a task of its own
+        // (`PreparedResolvedAppend::commit`), which holds this permit until it
+        // ends (`super::hand_over`). Taken within the caller's write, before
+        // anything is staged.
+        let permit = self.table.admit_write()?;
         let super::append_stage::StagedAppend {
             new_snapshot_id: snapshot_id,
             on_conflict_deletions,
@@ -1325,13 +1432,14 @@ impl<'a> AppendMutationWriter<'a> {
             superseded: superseded_rows,
             into_empty_table: self.into_empty_table,
             first_load_pk_bloom,
+            _permit: permit,
         }
         .commit()
         .await
     }
 
     async fn cleanup_layered_append_dirs(&self, snapshot_ids: &[String]) {
-        if self.table.table_path().starts_with("s3://") {
+        if self.table.data_in_store() {
             return;
         }
         for snapshot_id in snapshot_ids {
@@ -1355,6 +1463,7 @@ impl<'a> AppendMutationWriter<'a> {
         post_validation: Arc<ParkingMutex<Option<PostValidationState>>>,
         pending_pk_deletions: bool,
         may_have_on_conflict_deletions: bool,
+        held: HeldWriteGuards,
     ) -> Result<u64> {
         let has_on_conflict_deletions = may_have_on_conflict_deletions;
 
@@ -1383,10 +1492,20 @@ impl<'a> AppendMutationWriter<'a> {
         let mut estimated_bytes: Option<u64> = None;
 
         if inline_policy.can_inline() {
-            match self
-                .try_inline_or_restream(prepared_stream, &post_validation)
-                .await?
-            {
+            let attempt = self.try_inline_or_restream(prepared_stream, &post_validation);
+            // Inside a grouped write, an inline write buffers its catalog
+            // change and leaves its publish to the caller, which commits after
+            // releasing the write lock, in one commit with other writes.
+            let outcome = match crate::catalog::grouped_inline() {
+                Some(grouped) => {
+                    let (outcome, after_commit) =
+                        crate::catalog::with_same_record_commits(attempt).await;
+                    grouped.leave(after_commit);
+                    outcome?
+                }
+                None => attempt.await?,
+            };
+            match outcome {
                 InlineMutationOutcome::Inlined {
                     rows,
                     post_validation,
@@ -1427,70 +1546,166 @@ impl<'a> AppendMutationWriter<'a> {
         // nothing was published.
         let reserved_live_rows_delta = self.table.reserve_live_rows_delta();
 
+        if !needs_new_snapshot {
+            let target_size_bytes = self.context.target_file_size_bytes();
+            let write_start = Instant::now();
+            // The publish below runs in a task of its own, which holds this
+            // permit until it ends (`super::hand_over`). Taken within the
+            // caller's write, before anything is staged: once staged, the
+            // append commits.
+            let permit = self.table.admit_write()?;
+            let staged = self
+                .stage_plain_append(
+                    prepared_stream,
+                    target_size_bytes,
+                    self.plain_append_size(estimated_bytes),
+                )
+                .await?;
+            // Once staged, the append commits: its staging WAL is rolled forward by
+            // recovery. So its publish and accounting run to completion in their own
+            // task, holding the write and checkpoint locks, even when this future is
+            // dropped (an exporter timing out). Dropping the locks mid-publish lets
+            // compaction move the snapshot the WAL targets, and recovery then refuses
+            // that WAL on every later write.
+            let table = self.table.clone_for_write_operations();
+            let context = Arc::clone(self.context);
+            let task_context = Arc::clone(self.task_context);
+            let into_empty_table = self.into_empty_table;
+            let table_name = self.table.table_name().to_string();
+            // The outer hold is task-local and does not cross `tokio::spawn`, so
+            // the publish re-enters it: a nested write then shares the lock instead
+            // of waiting on it.
+            let outer_write = held.outer_write();
+            return tokio::spawn(async move {
+                let _held = held;
+                let _permit = permit;
+                #[cfg(test)]
+                table.run_test_detached_publish_hook().await;
+                let writer = AppendMutationWriter {
+                    table: &table,
+                    context: &context,
+                    task_context: &task_context,
+                    into_empty_table,
+                };
+                let publish = writer.publish_plain_append(
+                    staged,
+                    write_start,
+                    &post_validation,
+                    reserved_live_rows_delta,
+                );
+                match outer_write {
+                    Some(guard) => super::write_lock_held::scope(guard, publish).await,
+                    None => publish.await,
+                }
+            })
+            .await
+            .map_err(|source| super::Error::TaskPanicked {
+                table: table_name,
+                source,
+            })?;
+        }
+
+        let _held = held;
+        let new_snapshot_start = Instant::now();
+        let (rows, stats_acc, validated_keys, superseded) = self
+            .write_new_snapshot_after_validation(prepared_stream, &post_validation, estimated_bytes)
+            .await?;
+        tracing::debug!(
+            table = self.table.table_name(),
+            rows,
+            superseded,
+            duration_ms = new_snapshot_start.elapsed().as_millis(),
+            "New snapshot write and publish completed"
+        );
+        // This arm draws its own sequence while writing its snapshot (and none when
+        // it writes no rows), so the primary-key OCC stamp falls back to the high water.
+        self.finish_published_write(
+            PublishedWrite {
+                rows,
+                stats: stats_acc,
+                validated_keys,
+                superseded,
+                append_sequence: None,
+                wrote_new_snapshot: true,
+            },
+            reserved_live_rows_delta,
+        )
+        .await
+    }
+
+    /// Publish a staged plain append and account for it: draw its sequence,
+    /// finalize the staging WAL, apply conflict deletions, then hand the live-row
+    /// delta and stats to maintenance.
+    async fn publish_plain_append(
+        &self,
+        staged: StagedPlainAppend,
+        write_start: Instant,
+        post_validation: &Arc<ParkingMutex<Option<PostValidationState>>>,
+        reserved_live_rows_delta: super::maintenance::OutstandingLiveRowsDelta,
+    ) -> Result<u64> {
+        let (rows, writer_ops, stats_acc, append_sequence) =
+            self.publish_staged_plain_append(staged).await?;
+
+        tracing::debug!(
+            table = self.table.table_name(),
+            rows,
+            writer_ops,
+            duration_ms = write_start.elapsed().as_millis(),
+            "Insert completed"
+        );
+
+        let PostValidationState {
+            on_conflict_deletions,
+            validated_keys,
+        } = take_post_validation(post_validation);
+
+        let superseded = on_conflict_deletions.total_superseded();
+        let update = self
+            .table
+            .apply_on_conflict_deletions(on_conflict_deletions)
+            .await?;
+        // Publish any deletion-cache update under the consistency lock. This path writes no protected snapshot
+        self.table.commit_on_conflict_publish(update, None).await;
+
+        self.finish_published_write(
+            PublishedWrite {
+                rows,
+                stats: stats_acc,
+                validated_keys,
+                superseded,
+                append_sequence,
+                wrote_new_snapshot: false,
+            },
+            reserved_live_rows_delta,
+        )
+        .await
+    }
+
+    /// Account for a write whose rows are already visible: the live-row delta,
+    /// post-write maintenance and the primary-key keyset.
+    async fn finish_published_write(
+        &self,
+        write: PublishedWrite,
+        reserved_live_rows_delta: super::maintenance::OutstandingLiveRowsDelta,
+    ) -> Result<u64> {
+        let PublishedWrite {
+            rows: total_rows,
+            stats: write_stats_acc,
+            validated_keys,
+            superseded,
+            append_sequence,
+            wrote_new_snapshot,
+        } = write;
         // `superseded` = existing rows replaced by this upsert (deleted as part
         // of the conflict resolution). The live-row delta is `inserted -
         // superseded`, which keeps the metastore `num_rows` tracking COUNT(*)
         // under CDC upsert instead of summing every insert.
-        // This write's own sequence for the primary-key OCC stamp below, `None`
-        // when it drew none: `write_staged_append` draws it for the plain-append
-        // arm and returns it, the `needs_new_snapshot` arm draws its own while
-        // writing its snapshot (and nothing at all when it writes no rows, for the
-        // same reason `write_staged_append` does not), and the stamp falls back to
-        // the high water in both of those cases.
-        let mut append_sequence: Option<i64> = None;
-        let (total_rows, write_stats_acc, validated_keys, superseded) = if needs_new_snapshot {
-            let new_snapshot_start = Instant::now();
-            let (rows, stats_acc, validated_keys, superseded) = self
-                .write_new_snapshot_after_validation(
-                    prepared_stream,
-                    &post_validation,
-                    estimated_bytes,
-                )
-                .await?;
-            tracing::debug!(
-                table = self.table.table_name(),
-                rows,
-                superseded,
-                duration_ms = new_snapshot_start.elapsed().as_millis(),
-                "New snapshot write and publish completed"
-            );
-            (rows, stats_acc, validated_keys, superseded)
-        } else {
-            let target_size_bytes = self.context.target_file_size_bytes();
-            let write_start = Instant::now();
-            let (rows, writer_ops, stats_acc, drawn_sequence) = self
-                .write_staged_append(prepared_stream, target_size_bytes, estimated_bytes)
-                .await?;
-            append_sequence = drawn_sequence;
-
-            tracing::debug!(
-                table = self.table.table_name(),
-                rows,
-                writer_ops,
-                duration_ms = write_start.elapsed().as_millis(),
-                "Insert completed"
-            );
-
-            let PostValidationState {
-                on_conflict_deletions,
-                validated_keys,
-            } = take_post_validation(&post_validation);
-
-            let superseded = on_conflict_deletions.total_superseded();
-            let update = self
-                .table
-                .apply_on_conflict_deletions(on_conflict_deletions)
-                .await?;
-            // Publish any deletion-cache update under the consistency lock. This path writes no protected snapshot
-            self.table.commit_on_conflict_publish(update, None).await;
-
-            (rows, stats_acc, validated_keys, superseded)
-        };
-
-        // Both branches above have made this commit's rows visible, so from here
-        // the claim survives a cancellation or a failure: a commit that dies
-        // after publishing has left rows it will never queue a delta for.
-        let published_live_rows_delta = reserved_live_rows_delta.published();
+        // The caller has made this commit's rows visible, so from here the claim
+        // survives a cancellation or a failure: a commit that dies after
+        // publishing has left rows it will never queue a delta for.
+        // Still under the `write_lock` the caller held across the publish.
+        let published_live_rows_delta =
+            reserved_live_rows_delta.published(self.table.statistics_epoch());
 
         let retention_requested = self.table.has_retention_delete_filters();
 
@@ -1499,7 +1714,7 @@ impl<'a> AppendMutationWriter<'a> {
             .saturating_sub(i64::try_from(superseded).unwrap_or(i64::MAX));
         self.table.schedule_post_write_maintenance(
             Some(write_stats_acc),
-            needs_new_snapshot,
+            wrote_new_snapshot,
             retention_requested,
             live_rows_delta,
             published_live_rows_delta,
@@ -1587,6 +1802,27 @@ impl<'a> AppendMutationWriter<'a> {
         rows: u64,
         on_conflict_deletions: super::on_conflict::OnConflictDeletions,
     ) -> Result<()> {
+        // A refused index upload must precede any durable conflict deletion.
+        let files = self.table.uncommitted_files().files(new_snapshot_id);
+        let staged = async {
+            let full_text_run = self
+                .table
+                .stage_full_text_run(new_snapshot_id, new_snapshot_id, &files)
+                .await?;
+            let lookup_runs = self
+                .table
+                .stage_lookup_runs(new_snapshot_id, &files)
+                .await?;
+            Ok((full_text_run, lookup_runs))
+        };
+        let (full_text_run, lookup_runs) = match staged.await {
+            Ok(runs) => runs,
+            Err(error) => {
+                self.table.uncommitted_files().forget(new_snapshot_id);
+                return Err(error);
+            }
+        };
+
         // Acquiring the visibility lock + listing fence serializes this table's
         // commits; under concurrent upserts `publish_lock_wait` is the contention
         // signal (commits queueing). Split it out so it is not hidden inside the
@@ -1634,7 +1870,12 @@ impl<'a> AppendMutationWriter<'a> {
 
         // Durably record the new snapshot's sequence before making it visible.
         self.table
-            .record_written_snapshot_sequence(new_snapshot_id, new_sequence)
+            .record_written_snapshot_sequence(
+                new_snapshot_id,
+                new_sequence,
+                full_text_run.as_ref(),
+                &lookup_runs,
+            )
             .await?;
         record_cayenne_write_phase(self.table.table_name(), "publish_seq", seq_start);
         // Atomically publish the deletion-cache update and the protected snapshot
@@ -1680,13 +1921,24 @@ impl<'a> AppendMutationWriter<'a> {
                 });
             }
 
-            // Taken before the inline write, which makes its rows visible as
-            // soon as it returns. The resident-inline-row proxy covers this
-            // window today, but it is cleared by a checkpoint that does not
-            // drain the delta queue, so the count still needs its own claim.
+            // The column statistics the publish schedules maintenance with,
+            // accumulated on rayon's pool while the inline write encodes and
+            // commits instead of after it, inside the table's serialized write.
+            // Inline tier0 (metastore BLOB) write — the synchronous CDC hot
+            // loop. Always skip NDV here (lazy): these rows contribute their
+            // distinct-count for free when the inline memtable later spills to
+            // a Vortex file at checkpoint (`write_to_snapshot` folds NDV
+            // there). Min/max/null-count stats are maintained regardless.
+            let pending_stats =
+                InlineStats::spawn(&schema, buffer.batches(), self.table.table_name())?;
+
+            // Taken before the inline write's publish, which makes its rows
+            // visible. The resident-inline-row proxy covers that window today,
+            // but it is cleared by a checkpoint that does not drain the delta
+            // queue, so the count still needs its own claim.
             let reserved_live_rows_delta = self.table.reserve_live_rows_delta();
 
-            if self
+            if let Some(publish) = self
                 .table
                 .try_inline_batches_with_inlined_deletions(
                     buffer.batches(),
@@ -1697,28 +1949,7 @@ impl<'a> AppendMutationWriter<'a> {
                 )
                 .await?
             {
-                // The inline rows are visible now, so the claim survives from
-                // here. `try_inline_batches_with_inlined_deletions` awaits the
-                // maintained-aggregate apply after its own visibility flip, so
-                // a cancellation inside it still loses the claim — see #13721.
-                let published_live_rows_delta = reserved_live_rows_delta.published();
-
-                // Inline tier0 (metastore BLOB) write — the synchronous CDC hot
-                // loop. Always skip NDV here (lazy): these rows contribute their
-                // distinct-count for free when the inline memtable later spills to
-                // a Vortex file at checkpoint (`write_to_snapshot` folds NDV
-                // there). Min/max/null-count stats are maintained regardless.
-                let stats_acc =
-                    ColumnStatsAccumulator::new_with_ndv(&schema, false).map_err(|e| {
-                        super::Error::Vortex {
-                            operation: "derive the column statistics types from the table schema",
-                            table: self.table.table_name().to_string(),
-                            source: Box::new(e),
-                        }
-                    })?;
-                for batch in buffer.batches() {
-                    stats_acc.update(batch);
-                }
+                let stats_acc = pending_stats.finish(buffer.batches()).await?;
 
                 // Net live-row delta: inlined inserts minus rows superseded by
                 // this inline upsert (across inlined + file-backed deletes).
@@ -1726,22 +1957,6 @@ impl<'a> AppendMutationWriter<'a> {
                 let live_rows_delta = i64::try_from(buffer.total_rows())
                     .unwrap_or(i64::MAX)
                     .saturating_sub(i64::try_from(superseded).unwrap_or(i64::MAX));
-                // `write_cdc_pipelined` reaches this inline commit without consulting
-                // `InlineMutationPolicy`, so unlike the staged path it can land here on
-                // a table that has retention delete filters — and an inlined outcome
-                // returns `CayenneCdcWrite::completed`, whose `finish` schedules
-                // nothing. This is the only place on that route that can arm the
-                // retention the header comment above promises the scheduler picks up.
-                self.table.schedule_post_write_maintenance(
-                    Some(Arc::new(stats_acc)),
-                    false,
-                    self.table.has_retention_delete_filters(),
-                    live_rows_delta,
-                    published_live_rows_delta,
-                );
-
-                self.table
-                    .schedule_inline_checkpoint_if_memtable_pressure_exceeded();
 
                 // METRIC 4 (burst shape): rows + Arrow bytes of this inlined CDC
                 // batch. Both are exact here — the whole delta fit in the buffer.
@@ -1750,6 +1965,41 @@ impl<'a> AppendMutationWriter<'a> {
                     buffer.total_rows() as u64,
                     buffer.total_bytes() as u64,
                 );
+
+                // The publish makes the rows visible once the write's catalog
+                // change has committed: now, or after the enclosing same-record
+                // scope commits its record. What it schedules reads the
+                // published state, so it follows the publish.
+                let table = self.table.clone_for_write_operations();
+                let retention_requested = table.has_retention_delete_filters();
+                self.table
+                    .publish_when_committed(async move {
+                        let statistics_epoch = publish.run().await;
+                        // The inline rows are visible now, so the claim
+                        // survives from here. `run` awaits the
+                        // maintained-aggregate apply after its own visibility
+                        // flip, so a cancellation inside it still loses the
+                        // claim — see #13721.
+                        let published_live_rows_delta =
+                            reserved_live_rows_delta.published(statistics_epoch);
+                        // `write_cdc_pipelined` reaches this inline commit
+                        // without consulting `InlineMutationPolicy`, so unlike
+                        // the staged path it can land here on a table that has
+                        // retention delete filters — and an inlined outcome
+                        // returns `CayenneCdcWrite::completed`, whose `finish`
+                        // schedules nothing. This is the only place on that
+                        // route that can arm the retention the header comment
+                        // above promises the scheduler picks up.
+                        table.schedule_post_write_maintenance(
+                            Some(Arc::new(stats_acc)),
+                            false,
+                            retention_requested,
+                            live_rows_delta,
+                            published_live_rows_delta,
+                        );
+                        table.schedule_inline_checkpoint_if_memtable_pressure_exceeded();
+                    })
+                    .await;
 
                 return Ok(InlineMutationOutcome::Inlined {
                     rows: u64::try_from(buffer.total_rows()).unwrap_or(u64::MAX),
@@ -1802,32 +2052,61 @@ impl<'a> AppendMutationWriter<'a> {
         })
     }
 
-    /// Write a batch into the current snapshot and publish it.
+    /// The size a plain append's data-file write is planned from, given
+    /// `buffered`: what the inline admission buffer held when its cap tripped.
     ///
-    /// The fourth element of the result is the sequence this append drew for its
-    /// primary-key OCC stamp, `None` when it wrote no rows. It is drawn here, in
-    /// the one place that knows the row count while the rows are still invisible:
-    /// `finalize_staged_write` below publishes them, and a stamp that does not
-    /// sit above every transaction begin token issued before that publish lets a
-    /// transaction commit over this append (#13685).
-    async fn write_staged_append(
+    /// An insert whose caller holds every row states their size
+    /// ([`datafusion_dml::InsertSizeBytes`]), and the write is planned from
+    /// that, as a flush of the inline tier is planned from the rows it holds:
+    /// a backlog of appends written as one group encodes as many files side by
+    /// side as its size fills. A stream of unknown size keeps `buffered`, a
+    /// lower bound, which holds a burst that just passed the cap to few files
+    /// (see `try_inline_or_restream`). The stated size never lowers the plan:
+    /// `buffered` counts an allocation once for each batch that points into
+    /// it, so it can exceed a stated size that counts it once.
+    ///
+    /// `None` (a table that never inlines) stays `None`: such a write fans out
+    /// across the table's write concurrency whatever its size.
+    fn plain_append_size(&self, buffered: Option<u64>) -> Option<u64> {
+        let stated = self
+            .task_context
+            .session_config()
+            .get_extension::<datafusion_dml::InsertSizeBytes>()
+            .map(|size| size.0);
+        buffered.map(|buffered| stated.map_or(buffered, |stated| stated.max(buffered)))
+    }
+
+    /// Write a batch into a private staging directory, invisible to readers.
+    /// [`Self::publish_staged_plain_append`] publishes it.
+    async fn stage_plain_append(
         &self,
         stream: SendableRecordBatchStream,
         target_size_bytes: usize,
         estimated_bytes: Option<u64>,
-    ) -> Result<(u64, usize, Arc<ColumnStatsAccumulator>, Option<i64>)> {
+    ) -> Result<StagedPlainAppend> {
         let staging_snapshot_id = CayenneTableProvider::new_staging_snapshot_id();
-        self.table
-            .clear_staging_snapshot_dir(&staging_snapshot_id)
-            .await?;
+        // It holds `write_lock` from here through its publish, which a
+        // compaction rewrite may commit without, so it may follow a rewrite: it
+        // then commits into the rewrite's snapshot rather than holding the pass
+        // off.
+        let (_, final_key_write) = self
+            .table
+            .begin_append_into_current_snapshot(
+                &staging_snapshot_id,
+                FinalKeyTarget::FollowsRewrites,
+            )
+            .await;
+        if final_key_write.is_none() {
+            self.table
+                .clear_new_staging_snapshot_dir(&staging_snapshot_id)
+                .await?;
 
-        // We are about to (or have started to) write Vortex files into the
-        // staging directory. Mark it "dirty" so recovery/root cleanup
-        // (on this or a future writer, or on recovery after a crash) will
-        // actually perform the cleanup instead of taking the fast path.
-        self.table
-            .staging_may_have_files()
-            .store(true, Ordering::Release);
+            // We are about to (or have started to) write Vortex files into the
+            // staging directory. Mark it "dirty" so recovery/root cleanup
+            // (on this or a future writer, or on recovery after a crash) will
+            // actually perform the cleanup instead of taking the fast path.
+            self.table.mark_staging_may_have_files(&staging_snapshot_id);
+        }
 
         let write_start = Instant::now();
         let (rows, writer_ops, stats_acc) = match self
@@ -1861,6 +2140,34 @@ impl<'a> AppendMutationWriter<'a> {
         // Fold the encode + object-store/disk upload latency into the adaptive
         // tuner's I/O-bound signal (CDC-apply path only; compaction is excluded).
         self.context.record_io_latency(write_start.elapsed());
+        Ok(StagedPlainAppend {
+            staging_snapshot_id,
+            rows,
+            writer_ops,
+            stats_acc,
+            final_key_write,
+        })
+    }
+
+    /// Publish a staged plain append into the current snapshot.
+    ///
+    /// The fourth element of the result is the sequence this append drew for its
+    /// primary-key OCC stamp, `None` when it wrote no rows. It is drawn here, in
+    /// the one place that knows the row count while the rows are still invisible:
+    /// `finalize_staged_write` below publishes them, and a stamp that does not
+    /// sit above every transaction begin token issued before that publish lets a
+    /// transaction commit over this append (#13685).
+    async fn publish_staged_plain_append(
+        &self,
+        staged: StagedPlainAppend,
+    ) -> Result<(u64, usize, Arc<ColumnStatsAccumulator>, Option<i64>)> {
+        let StagedPlainAppend {
+            staging_snapshot_id,
+            rows,
+            writer_ops,
+            stats_acc,
+            final_key_write,
+        } = staged;
 
         // Zero rows publishes nothing, so there is nothing for a transaction to
         // race and no sequence to draw (see the fn doc). A draw that fails on a
@@ -1892,7 +2199,8 @@ impl<'a> AppendMutationWriter<'a> {
             None,
             staging_snapshot_id,
             rows,
-        );
+        )
+        .holding_final_key_write(final_key_write);
         let publish_start = Instant::now();
         staged_append.finalize_staged_write().await?;
         record_cayenne_write_phase(self.table.table_name(), "publish", publish_start);
@@ -1916,8 +2224,7 @@ impl<'a> AppendMutationWriter<'a> {
         PreparedStagedAppend,
     )> {
         self.table
-            .staging_may_have_files()
-            .store(true, Ordering::Release);
+            .mark_staging_may_have_files(&target.staging_snapshot_id);
 
         // IVM staged capture (Edit B): when the table has a retraction-capable
         // maintained aggregate, buffer the insert batches and re-stream them into
@@ -1996,7 +2303,8 @@ impl<'a> AppendMutationWriter<'a> {
             target.target_snapshot_id,
             target.target_kind,
             rows,
-        );
+        )
+        .holding_final_key_write(target.final_key_write);
         let prepare_start = Instant::now();
         let mut prepared_append = match staged_append.prepare().await {
             Ok(prepared_append) => prepared_append,
@@ -2022,6 +2330,59 @@ impl<'a> AppendMutationWriter<'a> {
         prepared_append.set_ivm_feed_batches(ivm_captured);
 
         Ok((rows, writer_ops, stats_acc, prepared_append))
+    }
+}
+
+/// An inline write's column statistics (min / max / null count, no NDV),
+/// accumulated on rayon's pool while the write encodes and commits.
+struct InlineStats {
+    receiver: tokio::sync::oneshot::Receiver<Option<ColumnStatsAccumulator>>,
+    schema: SchemaRef,
+    table: String,
+}
+
+impl InlineStats {
+    fn new_accumulator(schema: &SchemaRef, table: &str) -> Result<ColumnStatsAccumulator> {
+        ColumnStatsAccumulator::new_with_ndv(schema, false).map_err(|e| super::Error::Vortex {
+            operation: "derive the column statistics types from the table schema",
+            table: table.to_string(),
+            source: Box::new(e),
+        })
+    }
+
+    /// Start accumulating the statistics of `batches` on rayon's pool.
+    fn spawn(schema: &SchemaRef, batches: &[RecordBatch], table: &str) -> Result<Self> {
+        let accumulator = Self::new_accumulator(schema, table)?;
+        let batches = batches.to_vec();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        rayon::spawn(move || {
+            let accumulated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for batch in &batches {
+                    accumulator.update(batch);
+                }
+                accumulator
+            }));
+            let _ = sender.send(accumulated.ok());
+        });
+        Ok(Self {
+            receiver,
+            schema: Arc::clone(schema),
+            table: table.to_string(),
+        })
+    }
+
+    /// The statistics of `batches`, the batches [`Self::spawn`] was given: from
+    /// the pool, or accumulated here when that work was lost (it panicked), so
+    /// the write's statistics are never missing.
+    async fn finish(self, batches: &[RecordBatch]) -> Result<ColumnStatsAccumulator> {
+        if let Ok(Some(accumulator)) = self.receiver.await {
+            return Ok(accumulator);
+        }
+        let accumulator = Self::new_accumulator(&self.schema, &self.table)?;
+        for batch in batches {
+            accumulator.update(batch);
+        }
+        Ok(accumulator)
     }
 }
 

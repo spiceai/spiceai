@@ -20,13 +20,15 @@ use async_openai::types::chat::{ChatCompletionTool, FunctionObject};
 use async_trait::async_trait;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use rmcp::{
-    ClientLifecycleMode, ClientServiceExt, RoleClient,
+    ClientLifecycleMode, ClientServiceExt, ErrorData, Peer, RoleClient, Service,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientRequest,
-        Implementation, InitializeRequestParams, ListToolsRequest, ListToolsResult,
-        PaginatedRequestParams, PingRequest, ProtocolVersion, ServerResult,
+        CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult,
+        CancelledNotification, CancelledNotificationParam, ClientCapabilities, ClientRequest,
+        DEFAULT_MRTR_MAX_ROUNDS, Implementation, InitializeRequestParams, InputRequest,
+        InputResponses, ListToolsRequest, ListToolsResult, NumberOrString, PaginatedRequestParams,
+        PingRequest, ProtocolVersion, RequestId, ServerRequest, ServerResult,
     },
-    service::{RunningService, ServiceError},
+    service::{PeerRequestOptions, RequestContext, RunningService, ServiceError},
     transport::{
         ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess,
         streamable_http_client::StreamableHttpClientTransportConfig,
@@ -49,12 +51,14 @@ use tokio::{
     sync::RwLock,
     time::{MissedTickBehavior, interval},
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::catalog::SpiceToolCatalog;
 use tools::SpiceModelTool;
 
 use super::{
-    Error, MAX_TOOL_RESULT_SIZE, MCPConfig, Result, UnderlyingTransportSnafu,
+    Error, MAX_TOOL_RESULT_SIZE, MCP_HANDSHAKE_TIMEOUT, MCP_REQUEST_TIMEOUT, MCPConfig,
+    McpCallTimeout, Result, UnderlyingTransportSnafu,
     http_client::BoundedHttpClient,
     server::{McpSchemaSnapshot, apply_listed_catalog_cache},
     tool::McpToolWrapper,
@@ -73,23 +77,7 @@ const DANGEROUS_PATH_PATTERNS: &[&str] = &[
 
 /// Parent variables a stdio MCP server inherits; Spicepod `env` adds to these.
 /// Matches the MCP Python SDK so secrets in the `spiced` environment do not leak.
-#[cfg(not(windows))]
 const INHERITED_STDIO_ENV_VARS: &[&str] = &["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"];
-#[cfg(windows)]
-const INHERITED_STDIO_ENV_VARS: &[&str] = &[
-    "APPDATA",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "LOCALAPPDATA",
-    "PATH",
-    "PATHEXT",
-    "PROCESSOR_ARCHITECTURE",
-    "SYSTEMDRIVE",
-    "SYSTEMROOT",
-    "TEMP",
-    "USERNAME",
-    "USERPROFILE",
-];
 
 /// Pre-compiled glob set for path validation
 static DANGEROUS_PATH_GLOB_SET: LazyLock<GlobSet> = LazyLock::new(|| {
@@ -115,16 +103,11 @@ fn forward_stderr(tool_name: String, stderr: ChildStderr) {
     });
 }
 
-/// Check if a hostname is localhost
-fn is_localhost(host: &str) -> bool {
-    matches!(
-        host,
-        "localhost" | "127.0.0.1" | "::1" | "[::1]" | "0.0.0.0"
-    )
-}
-
 pub(crate) struct McpToolCatalog {
     client: Arc<RwLock<McpClient>>,
+
+    /// Which of the server's tools only read (`access`, `read_only_tools` on its `tools:` entry).
+    access: super::access::McpToolAccess,
 
     /// Spicepod defined name & description, not from underlying MCP.
     name: String,
@@ -144,6 +127,7 @@ pub(crate) struct McpToolCatalog {
     /// `ttlMs` is 0 and every `all`/`get` refetches.
     refresh: Arc<ListRefresh>,
     reconnector: Arc<Reconnector>,
+    call_timeout: McpCallTimeout,
 }
 
 /// Replaces a dead client and republishes its tool list. Shared by the
@@ -398,7 +382,27 @@ impl Drop for McpToolCatalog {
 }
 
 impl McpToolCatalog {
-    pub async fn try_new(cfg: MCPConfig, name: &str, description: Option<String>) -> Result<Self> {
+    /// Declares which of the server's tools only read (see [`super::access::McpToolAccess`]);
+    /// every tool can write otherwise.
+    #[must_use]
+    pub(crate) fn with_access(mut self, access: super::access::McpToolAccess) -> Self {
+        self.access = access;
+        self
+    }
+
+    /// The names of the tools the server reported in its last `tools/list`.
+    pub(crate) fn listed_tool_names(&self) -> Vec<String> {
+        self.tool_cache
+            .read()
+            .map_or_default(|cache| cache.tools.keys().map(ToString::to_string).collect())
+    }
+
+    pub async fn try_new(
+        cfg: MCPConfig,
+        call_timeout: McpCallTimeout,
+        name: &str,
+        description: Option<String>,
+    ) -> Result<Self> {
         let client = Self::create_client(&cfg, name).await?;
         let client = Arc::new(RwLock::new(client));
 
@@ -443,7 +447,7 @@ impl McpToolCatalog {
                 // The read lock is held during the heartbeat call. The underlying
                 // McpClient wraps a RunningService which is not Clone, so we cannot
                 // clone the client to release the lock before the network call.
-                // This is acceptable because the call timeout is bounded.
+                // This is acceptable because `MCP_REQUEST_TIMEOUT` bounds each probe.
                 let heartbeat_result = {
                     let client_guard = client_clone.read().await;
                     client_guard.heartbeat().await
@@ -476,6 +480,7 @@ impl McpToolCatalog {
 
         let catalog = Self {
             client,
+            access: super::access::McpToolAccess::default(),
             name: name.to_string(),
             description,
             heartbeat_task,
@@ -483,6 +488,7 @@ impl McpToolCatalog {
             schemas,
             refresh,
             reconnector,
+            call_timeout,
         };
         // Fill the sync schema cache before the catalog is registered so
         // Streamable HTTP `get_tool` can validate `Mcp-Param-*` on the first
@@ -536,8 +542,7 @@ impl McpToolCatalog {
         self.tool_cache
             .read()
             .ok()
-            .map(|cache| cache.tools.values().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|cache| cache.tools.values().cloned().collect())
     }
 
     /// Prefixes the Spicepod description to the upstream tool description.
@@ -553,6 +558,20 @@ impl McpToolCatalog {
     }
 
     async fn create_client(cfg: &MCPConfig, tool_name: &str) -> Result<McpClient> {
+        // An attempt that ends without a client (its handshake timed out or failed, or the load
+        // was stopped) cancels `abandoned`, which ends the requests its handshake left open.
+        let abandoned = CancellationToken::new();
+        let release_on_drop = abandoned.clone().drop_guard();
+        let client = Self::connect_client(cfg, tool_name, &abandoned).await?;
+        release_on_drop.disarm();
+        Ok(client)
+    }
+
+    async fn connect_client(
+        cfg: &MCPConfig,
+        tool_name: &str,
+        abandoned: &CancellationToken,
+    ) -> Result<McpClient> {
         match cfg {
             MCPConfig::Stdio { command, args, env } => {
                 // Security constants
@@ -615,10 +634,13 @@ impl McpToolCatalog {
                 }
 
                 Ok(McpClient::Stdio(
-                    ().serve_with_lifecycle(transport, client_lifecycle())
-                        .await
-                        .boxed()
-                        .context(UnderlyingTransportSnafu)?,
+                    handshake(
+                        tool_name,
+                        ().serve_with_lifecycle(transport, client_lifecycle()),
+                    )
+                    .await?
+                    .boxed()
+                    .context(UnderlyingTransportSnafu)?,
                 ))
             }
             MCPConfig::StreamableHttp {
@@ -626,7 +648,8 @@ impl McpToolCatalog {
                 auth_token,
                 headers,
             } => {
-                // Security: Validate URL scheme (only https allowed, http for localhost testing)
+                // `MCPConfig::from_type` has already refused plaintext to a host that is not
+                // loopback unless the tool allows it; only the scheme is left to check.
                 if url.scheme() != "https" && url.scheme() != "http" {
                     return Err(Error::CouldNotConstructTool {
                         name: "mcp_streamable_http".to_string(),
@@ -637,22 +660,16 @@ impl McpToolCatalog {
                     });
                 }
 
-                // Security: Warn if using http (unencrypted) for non-localhost
-                let host = url.host_str().unwrap_or("<unknown>");
-                if url.scheme() == "http" && !is_localhost(host) {
-                    tracing::warn!(
-                        "MCP HTTPS client using unencrypted HTTP connection to non-localhost host '{}': {}. This is insecure.",
-                        host,
-                        url
-                    );
-                }
-
-                let http_client = BoundedHttpClient::new(tool_name).map_err(|e| {
-                    Error::CouldNotConstructTool {
-                        name: "mcp_streamable_http".to_string(),
-                        e: format!("Failed to create the HTTP client for '{url}': {e}"),
-                    }
-                })?;
+                let http_client =
+                    BoundedHttpClient::new(tool_name, abandoned.clone()).map_err(|e| {
+                        Error::CouldNotConstructTool {
+                            name: "mcp_streamable_http".to_string(),
+                            e: format!(
+                                "Failed to create the HTTP client for '{}': {e}",
+                                redact::redact_url_credentials(url.as_str())
+                            ),
+                        }
+                    })?;
                 let mut transport_config =
                     StreamableHttpClientTransportConfig::with_uri(url.to_string())
                         .custom_headers(headers.clone())
@@ -670,11 +687,13 @@ impl McpToolCatalog {
                 .with_protocol_version(ProtocolVersion::V_2026_07_28);
 
                 Ok(McpClient::Http(
-                    client_info
-                        .serve_with_lifecycle(transport, client_lifecycle())
-                        .await
-                        .boxed()
-                        .context(UnderlyingTransportSnafu)?,
+                    handshake(
+                        tool_name,
+                        client_info.serve_with_lifecycle(transport, client_lifecycle()),
+                    )
+                    .await?
+                    .boxed()
+                    .context(UnderlyingTransportSnafu)?,
                 ))
             }
         }
@@ -721,6 +740,7 @@ impl McpToolCatalog {
         });
         Self {
             client: Arc::clone(&client),
+            access: super::access::McpToolAccess::default(),
             name: name.to_string(),
             description: None,
             heartbeat_task: tokio::spawn(async {}),
@@ -739,6 +759,7 @@ impl McpToolCatalog {
                 schemas,
                 refresh,
             }),
+            call_timeout: McpCallTimeout::default(),
         }
     }
 }
@@ -954,6 +975,202 @@ fn client_lifecycle() -> ClientLifecycleMode {
     }
 }
 
+/// Waits at most `timeout` for an MCP request. On timeout the request future is dropped.
+async fn bounded<T>(
+    timeout: Duration,
+    request: impl Future<Output = std::result::Result<T, ServiceError>>,
+) -> std::result::Result<T, ServiceError> {
+    tokio::time::timeout(timeout, request)
+        .await
+        .unwrap_or(Err(ServiceError::Timeout { timeout }))
+}
+
+/// `reason` of the `notifications/cancelled` for a `tools/call` that timed out.
+const CALL_TIMEOUT_REASON: &str = "request timeout";
+/// `reason` of the `notifications/cancelled` for a `tools/call` whose caller stopped waiting.
+const CALLER_GONE_REASON: &str = "the caller stopped waiting for the result";
+
+/// One upstream `tools/call` request: one round of a multi-round (MRTR) call.
+///
+/// Sent as a cancellable request, so that the MCP server stops the tool when Spice stops
+/// waiting for it: on `timeout`, and when the caller drops this future (a `/v1/mcp` client
+/// cancels or disconnects, or a chat request ends). rmcp's `call_tool` / `call_tool_once` give
+/// no handle to cancel with.
+async fn call_tool_round(
+    peer: &Peer<RoleClient>,
+    params: CallToolRequestParams,
+    timeout: McpCallTimeout,
+) -> Result<CallToolResponse, ServiceError> {
+    let handle = peer
+        .send_cancellable_request(
+            ClientRequest::CallToolRequest(CallToolRequest::new(params)),
+            PeerRequestOptions::no_options(),
+        )
+        .await?;
+    let in_flight = InFlightCall::new(peer.clone(), handle.id.clone());
+    // Spice applies the timeout here, not through `PeerRequestOptions`: rmcp's own timeout
+    // awaits the cancel notification, which a stalled server can hold forever.
+    let Ok(response) = tokio::time::timeout(timeout.duration(), handle.await_response()).await
+    else {
+        in_flight.cancel(CALL_TIMEOUT_REASON);
+        return Err(ServiceError::Timeout {
+            timeout: timeout.duration(),
+        });
+    };
+    in_flight.finished();
+    let response = response?;
+    match response {
+        ServerResult::CallToolResult(result) => Ok(CallToolResponse::Complete(result)),
+        ServerResult::InputRequiredResult(result) => Ok(CallToolResponse::InputRequired(result)),
+        ServerResult::CreateTaskResult(result) => Ok(CallToolResponse::Task(result)),
+        _ => Err(ServiceError::UnexpectedResponse),
+    }
+}
+
+/// A `tools/call` request the MCP server may still be running.
+///
+/// Dropped before [`Self::finished`], it sends `notifications/cancelled` for the request.
+/// rmcp's `RequestHandle` has no drop hook, so without this a dropped call keeps running on the
+/// server.
+struct InFlightCall {
+    pending: Option<(Peer<RoleClient>, RequestId)>,
+}
+
+impl InFlightCall {
+    fn new(peer: Peer<RoleClient>, id: RequestId) -> Self {
+        Self {
+            pending: Some((peer, id)),
+        }
+    }
+
+    /// The server answered, so there is nothing to cancel.
+    fn finished(mut self) {
+        self.pending = None;
+    }
+
+    fn cancel(mut self, reason: &'static str) {
+        if let Some((peer, id)) = self.pending.take() {
+            send_cancel(peer, id, reason);
+        }
+    }
+}
+
+impl Drop for InFlightCall {
+    fn drop(&mut self) {
+        if let Some((peer, id)) = self.pending.take() {
+            send_cancel(peer, id, CALLER_GONE_REASON);
+        }
+    }
+}
+
+/// Best-effort `notifications/cancelled` for request `id`, sent from a new task so that it never
+/// blocks the caller (which may be in `Drop`). Without a runtime there is no transport to send on.
+fn send_cancel(peer: Peer<RoleClient>, id: RequestId, reason: &'static str) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        let notification = CancelledNotification::new(CancelledNotificationParam::new(
+            Some(id.clone()),
+            Some(reason.to_string()),
+        ));
+        match tokio::time::timeout(
+            MCP_REQUEST_TIMEOUT,
+            peer.send_notification(notification.into()),
+        )
+        .await
+        {
+            Ok(Ok(())) => tracing::debug!(%id, reason, "Cancelled MCP tool call on the server"),
+            Ok(Err(e)) => tracing::debug!(%id, "Could not cancel MCP tool call on the server: {e}"),
+            Err(_) => tracing::debug!(%id, "Timed out cancelling MCP tool call on the server"),
+        }
+    });
+}
+
+/// `tools/call` that fulfils SEP-2322 `input_required` rounds with the client's own handler,
+/// as rmcp's `call_tool` does, but sends each round through [`call_tool_round`] so that each
+/// round can be cancelled on the server.
+async fn call_tool_with_input_rounds<S: Service<RoleClient>>(
+    client: &RunningService<RoleClient, S>,
+    mut params: CallToolRequestParams,
+    timeout: McpCallTimeout,
+) -> Result<CallToolResult, ServiceError> {
+    let mut state_only_rounds = 0_u32;
+    for _round in 0..DEFAULT_MRTR_MAX_ROUNDS {
+        let input_required = match call_tool_round(client.peer(), params.clone(), timeout).await? {
+            CallToolResponse::Complete(result) => return Ok(result),
+            CallToolResponse::InputRequired(result) => result,
+            // A task needs `tasks/get` polling, which rmcp's `call_tool` does not do either.
+            _ => return Err(ServiceError::UnexpectedResponse),
+        };
+        let requests = input_required.input_requests.unwrap_or_default();
+        if requests.is_empty() {
+            if input_required.request_state.is_none() {
+                return Err(ServiceError::UnexpectedResponse);
+            }
+            // Back off like rmcp so a server that only returns state is not polled hot.
+            let millis = (50_u64 << state_only_rounds.min(3)).min(250);
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+            state_only_rounds += 1;
+        } else {
+            state_only_rounds = 0;
+        }
+        let mut responses = InputResponses::new();
+        for (key, request) in requests {
+            let response = fulfill_input_request(client, &key, request).await?;
+            responses.insert(key, response);
+        }
+        params.input_responses = (!responses.is_empty()).then_some(responses);
+        params.request_state = input_required.request_state;
+    }
+    Err(ServiceError::InputRequiredRoundsExceeded {
+        max_rounds: DEFAULT_MRTR_MAX_ROUNDS,
+    })
+}
+
+/// Answers one MRTR input request with the client's handler, keyed like rmcp's `call_tool`.
+async fn fulfill_input_request<S: Service<RoleClient>>(
+    client: &RunningService<RoleClient, S>,
+    key: &str,
+    request: InputRequest,
+) -> Result<serde_json::Value, ServiceError> {
+    let request = match request {
+        InputRequest::CreateMessage(request) => ServerRequest::CreateMessageRequest(request),
+        InputRequest::Elicitation(request) => ServerRequest::ElicitRequest(request),
+        InputRequest::ListRoots(request) => ServerRequest::ListRootsRequest(request),
+        _ => return Err(ServiceError::UnexpectedResponse),
+    };
+    let context = RequestContext::new(
+        NumberOrString::String(Arc::from(key)),
+        client.peer().clone(),
+    );
+    let result = client
+        .service()
+        .handle_request(request, context)
+        .await
+        .map_err(ServiceError::McpError)?;
+    serde_json::to_value(result).map_err(|e| {
+        ServiceError::McpError(ErrorData::internal_error(
+            format!("failed to serialize MRTR input response: {e}"),
+            None,
+        ))
+    })
+}
+
+/// Waits at most [`MCP_HANDSHAKE_TIMEOUT`] for an MCP client to start. Dropping the start
+/// future on timeout drops its transport, which stops a stdio server's child process.
+async fn handshake<T>(tool_name: &str, start: impl Future<Output = T>) -> Result<T> {
+    tokio::time::timeout(MCP_HANDSHAKE_TIMEOUT, start)
+        .await
+        .map_err(|_| Error::CouldNotConstructTool {
+            name: tool_name.to_string(),
+            e: format!(
+                "The MCP server did not complete its handshake within {} seconds",
+                MCP_HANDSHAKE_TIMEOUT.as_secs()
+            ),
+        })
+}
+
 pub enum McpClient {
     Stdio(RunningService<RoleClient, ()>),
     Http(RunningService<RoleClient, InitializeRequestParams>),
@@ -977,8 +1194,8 @@ impl McpClient {
         params: Option<PaginatedRequestParams>,
     ) -> Result<ListToolsResult, ServiceError> {
         match self {
-            McpClient::Stdio(s) => s.list_tools(params).await,
-            McpClient::Http(s) => s.list_tools(params).await,
+            McpClient::Stdio(s) => bounded(MCP_REQUEST_TIMEOUT, s.list_tools(params)).await,
+            McpClient::Http(s) => bounded(MCP_REQUEST_TIMEOUT, s.list_tools(params)).await,
             #[cfg(test)]
             McpClient::Scripted(scripted) => {
                 scripted.list_calls.fetch_add(1, Ordering::SeqCst);
@@ -990,13 +1207,28 @@ impl McpClient {
             }
         }
     }
+    /// `tools/call` that fulfils `input_required` rounds locally. `timeout` bounds the whole
+    /// call; a round still running when Spice stops waiting is cancelled on the server.
     pub async fn call_tool(
         &self,
         params: CallToolRequestParams,
+        timeout: McpCallTimeout,
     ) -> Result<CallToolResult, ServiceError> {
         match self {
-            McpClient::Stdio(s) => s.call_tool(params).await,
-            McpClient::Http(s) => s.call_tool(params).await,
+            McpClient::Stdio(s) => {
+                bounded(
+                    timeout.duration(),
+                    call_tool_with_input_rounds(s, params, timeout),
+                )
+                .await
+            }
+            McpClient::Http(s) => {
+                bounded(
+                    timeout.duration(),
+                    call_tool_with_input_rounds(s, params, timeout),
+                )
+                .await
+            }
             #[cfg(test)]
             McpClient::Scripted(_) => Err(ServiceError::UnexpectedResponse),
         }
@@ -1010,10 +1242,11 @@ impl McpClient {
     pub async fn call_tool_once(
         &self,
         params: CallToolRequestParams,
+        timeout: McpCallTimeout,
     ) -> Result<CallToolResponse, ServiceError> {
         match self {
-            McpClient::Stdio(s) => s.call_tool_once(params).await,
-            McpClient::Http(s) => s.call_tool_once(params).await,
+            McpClient::Stdio(s) => call_tool_round(s.peer(), params, timeout).await,
+            McpClient::Http(s) => call_tool_round(s.peer(), params, timeout).await,
             #[cfg(test)]
             McpClient::Scripted(_) => Err(ServiceError::UnexpectedResponse),
         }
@@ -1022,14 +1255,20 @@ impl McpClient {
     pub async fn ping(&self) -> Result<(), ServiceError> {
         let result = match self {
             McpClient::Stdio(s) => {
-                s.peer()
-                    .send_request(ClientRequest::PingRequest(PingRequest::default()))
-                    .await?
+                bounded(
+                    MCP_REQUEST_TIMEOUT,
+                    s.peer()
+                        .send_request(ClientRequest::PingRequest(PingRequest::default())),
+                )
+                .await?
             }
             McpClient::Http(s) => {
-                s.peer()
-                    .send_request(ClientRequest::PingRequest(PingRequest::default()))
-                    .await?
+                bounded(
+                    MCP_REQUEST_TIMEOUT,
+                    s.peer()
+                        .send_request(ClientRequest::PingRequest(PingRequest::default())),
+                )
+                .await?
             }
             #[cfg(test)]
             McpClient::Scripted(_) => return Err(ServiceError::UnexpectedResponse),
@@ -1065,14 +1304,20 @@ impl McpClient {
     async fn list_tools_uncached(&self) -> Result<ListToolsResult, ServiceError> {
         let result = match self {
             McpClient::Stdio(s) => {
-                s.peer()
-                    .send_request(ClientRequest::ListToolsRequest(ListToolsRequest::default()))
-                    .await?
+                bounded(
+                    MCP_REQUEST_TIMEOUT,
+                    s.peer()
+                        .send_request(ClientRequest::ListToolsRequest(ListToolsRequest::default())),
+                )
+                .await?
             }
             McpClient::Http(s) => {
-                s.peer()
-                    .send_request(ClientRequest::ListToolsRequest(ListToolsRequest::default()))
-                    .await?
+                bounded(
+                    MCP_REQUEST_TIMEOUT,
+                    s.peer()
+                        .send_request(ClientRequest::ListToolsRequest(ListToolsRequest::default())),
+                )
+                .await?
             }
             #[cfg(test)]
             McpClient::Scripted(scripted) => {
@@ -1113,11 +1358,14 @@ impl SpiceToolCatalog for McpToolCatalog {
         tools
             .into_iter()
             .map(|t| {
+                let access = self.access.of(&t.name);
                 Arc::new(McpToolWrapper::new(
                     Arc::clone(&self.client),
                     self.with_spicepod_description(t),
                     self.name.clone(),
                     Arc::clone(&self.reconnector),
+                    self.call_timeout,
+                    access,
                 )) as Arc<dyn SpiceModelTool>
             })
             .collect()
@@ -1152,11 +1400,14 @@ impl SpiceToolCatalog for McpToolCatalog {
             return None;
         };
 
+        let access = self.access.of(&tool.name);
         Some(Arc::new(McpToolWrapper::new(
             Arc::clone(&self.client),
             self.with_spicepod_description(tool),
             self.name.clone(),
             Arc::clone(&self.reconnector),
+            self.call_timeout,
+            access,
         )))
     }
 
@@ -1170,11 +1421,14 @@ impl SpiceToolCatalog for McpToolCatalog {
             let cache = self.tool_cache.read().ok()?;
             try_get_cached_spec(&cache, name, Instant::now())?.clone()
         };
+        let access = self.access.of(&spec.name);
         Some(Arc::new(McpToolWrapper::new(
             Arc::clone(&self.client),
             self.with_spicepod_description(spec),
             self.name.clone(),
             Arc::clone(&self.reconnector),
+            self.call_timeout,
+            access,
         )))
     }
 
@@ -1191,6 +1445,8 @@ impl SpiceToolCatalog for McpToolCatalog {
                     self.with_spicepod_description(spec.clone()),
                     self.name.clone(),
                     Arc::clone(&self.reconnector),
+                    self.call_timeout,
+                    self.access.of(&spec.name),
                 )) as Arc<dyn SpiceModelTool>
             })
             .collect()
@@ -1200,7 +1456,294 @@ impl SpiceToolCatalog for McpToolCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rmcp::{
+        RoleServer, ServerHandler, ServiceExt,
+        model::{ContentBlock, InputRequiredResult, ServerCapabilities, ServerConfig, Tool},
+        service::NotificationContext,
+    };
     use serde_json::{Value, json};
+
+    /// An in-process MCP server that records what a client cancels. `hang` never answers;
+    /// `fast` answers at once; `two_rounds` answers `input_required` and then, on the retry,
+    /// behaves like `hang`.
+    #[derive(Clone, Default)]
+    struct CancelRecordingServer {
+        /// Request id of each `hang`-like `tools/call` the server started, in order.
+        hang_ids: Arc<StdMutex<Vec<RequestId>>>,
+        hang_started: Arc<tokio::sync::Notify>,
+        /// `requestId` of each `notifications/cancelled` the server received, in order.
+        cancelled_ids: Arc<StdMutex<Vec<RequestId>>>,
+        cancel_received: Arc<tokio::sync::Notify>,
+    }
+
+    impl CancelRecordingServer {
+        fn last_hang_id(&self) -> RequestId {
+            self.hang_ids
+                .lock()
+                .expect("hang ids lock")
+                .last()
+                .cloned()
+                .expect("the server started a `hang` call")
+        }
+
+        fn cancelled_ids(&self) -> Vec<RequestId> {
+            self.cancelled_ids
+                .lock()
+                .expect("cancelled ids lock")
+                .clone()
+        }
+
+        async fn wait_for_hang(&self) {
+            tokio::time::timeout(Duration::from_secs(10), self.hang_started.notified())
+                .await
+                .expect("the server did not start the call within 10 s");
+        }
+
+        async fn wait_for_cancel_of(&self, id: &RequestId, what: &str) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !self.cancelled_ids().contains(id) {
+                    self.cancel_received.notified().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{what}: the server did not receive `notifications/cancelled` for request {id} within 10 s; it received {:?}",
+                    self.cancelled_ids()
+                )
+            });
+        }
+    }
+
+    impl ServerHandler for CancelRecordingServer {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = std::result::Result<ListToolsResult, ErrorData>> + Send + '_
+        {
+            let schema = Arc::new(serde_json::Map::new());
+            std::future::ready(Ok(ListToolsResult {
+                tools: ["hang", "fast", "two_rounds"]
+                    .into_iter()
+                    .map(|name| Tool::new(name, name, Arc::clone(&schema)))
+                    .collect(),
+                ..ListToolsResult::default()
+            }))
+        }
+
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> std::result::Result<CallToolResponse, ErrorData> {
+            let hangs = request.name == "hang"
+                || (request.name == "two_rounds"
+                    && request.request_state.as_deref() == Some("round-2"));
+            if request.name == "two_rounds" && !hangs {
+                return Ok(CallToolResponse::InputRequired(
+                    InputRequiredResult::from_request_state("round-2"),
+                ));
+            }
+            if !hangs {
+                return Ok(CallToolResult::success(vec![ContentBlock::text("ok")]).into());
+            }
+            self.hang_ids
+                .lock()
+                .expect("hang ids lock")
+                .push(context.id.clone());
+            self.hang_started.notify_one();
+            // rmcp cancels `ct` when `notifications/cancelled` for this request arrives.
+            context.ct.cancelled().await;
+            Err(ErrorData::internal_error("cancelled", None))
+        }
+
+        fn on_cancelled(
+            &self,
+            notification: CancelledNotificationParam,
+            _context: NotificationContext<RoleServer>,
+        ) -> impl Future<Output = ()> + Send + '_ {
+            if let Some(id) = notification.request_id {
+                self.cancelled_ids
+                    .lock()
+                    .expect("cancelled ids lock")
+                    .push(id);
+            }
+            self.cancel_received.notify_one();
+            std::future::ready(())
+        }
+    }
+
+    /// Connects an MCP client to `server` over an in-memory pipe. Like stdio, this transport
+    /// writes `notifications/cancelled` to the server.
+    async fn connect_in_process(server: CancelRecordingServer) -> McpClient {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let running = server.serve(server_io).await.expect("the server starts");
+            let _ = running.waiting().await;
+        });
+        McpClient::Stdio(
+            ().serve_with_lifecycle(client_io, client_lifecycle())
+                .await
+                .expect("the client connects"),
+        )
+    }
+
+    const SHORT_CALL_TIMEOUT: McpCallTimeout = McpCallTimeout(Duration::from_millis(300));
+
+    /// regression test: a `tools/call` that timed out failed in Spice, but the MCP server was
+    /// not told and kept running it. Covers the model path (`call_tool`, which drives MRTR
+    /// rounds, including a later round) and the gateway path (`call_tool_once`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn timed_out_tool_call_sends_cancelled_for_its_request_id() {
+        let server = CancelRecordingServer::default();
+        let client = connect_in_process(server.clone()).await;
+
+        for tool in ["hang", "two_rounds"] {
+            let error = client
+                .call_tool(CallToolRequestParams::new(tool), SHORT_CALL_TIMEOUT)
+                .await
+                .expect_err("a call that is never answered must time out");
+            assert!(
+                matches!(error, ServiceError::Timeout { .. }),
+                "call_tool({tool}): unexpected error: {error}"
+            );
+            server
+                .wait_for_cancel_of(&server.last_hang_id(), &format!("call_tool({tool})"))
+                .await;
+        }
+
+        let error = client
+            .call_tool_once(CallToolRequestParams::new("hang"), SHORT_CALL_TIMEOUT)
+            .await
+            .expect_err("a call that is never answered must time out");
+        assert!(
+            matches!(error, ServiceError::Timeout { .. }),
+            "call_tool_once: unexpected error: {error}"
+        );
+        server
+            .wait_for_cancel_of(&server.last_hang_id(), "call_tool_once")
+            .await;
+    }
+
+    /// regression test: dropping a call future (a chat request or a `/v1/mcp` request that
+    /// ends) left the call running on the MCP server. The default 10-minute timeout cannot fire
+    /// here, so the cancel can only come from the drop.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropped_tool_call_sends_cancelled_for_its_request_id() {
+        let server = CancelRecordingServer::default();
+        let client = Arc::new(connect_in_process(server.clone()).await);
+
+        for gateway in [false, true] {
+            let call = tokio::spawn({
+                let client = Arc::clone(&client);
+                async move {
+                    let params = CallToolRequestParams::new("hang");
+                    if gateway {
+                        client
+                            .call_tool_once(params, McpCallTimeout::default())
+                            .await
+                            .map(|_| ())
+                    } else {
+                        client
+                            .call_tool(params, McpCallTimeout::default())
+                            .await
+                            .map(|_| ())
+                    }
+                }
+            });
+            server.wait_for_hang().await;
+            call.abort();
+            assert!(
+                call.await.is_err_and(|e| e.is_cancelled()),
+                "gateway={gateway}: the call must still be running when it is dropped"
+            );
+            server
+                .wait_for_cancel_of(&server.last_hang_id(), &format!("gateway={gateway}"))
+                .await;
+        }
+    }
+
+    /// A call that completes is never cancelled afterwards, on either path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn completed_tool_call_sends_no_cancelled() {
+        let server = CancelRecordingServer::default();
+        let client = connect_in_process(server.clone()).await;
+
+        let result = client
+            .call_tool(CallToolRequestParams::new("fast"), SHORT_CALL_TIMEOUT)
+            .await
+            .expect("call_tool completes");
+        assert_eq!(result.is_error, Some(false));
+        let response = client
+            .call_tool_once(CallToolRequestParams::new("fast"), SHORT_CALL_TIMEOUT)
+            .await
+            .expect("call_tool_once completes");
+        assert!(matches!(response, CallToolResponse::Complete(_)));
+
+        // Past the call timeout, so a late timeout-driven cancel would also have arrived.
+        tokio::time::sleep(3 * SHORT_CALL_TIMEOUT.duration()).await;
+        assert_eq!(
+            server.cancelled_ids(),
+            Vec::<RequestId>::new(),
+            "a completed call must not be cancelled"
+        );
+    }
+
+    /// A connection attempt that is given up on closes its connection. `handshake()` gives up at
+    /// `MCP_HANDSHAKE_TIMEOUT` by dropping the attempt; this drops it the same way, once its first
+    /// request has reached the server. rmcp sends that request outside its own cancellation, so
+    /// without that each retry against a server that never answers would leave one more
+    /// connection, and the task waiting on it, open.
+    #[tokio::test]
+    async fn test_abandoned_handshake_closes_its_connection() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a listener");
+        let addr = listener.local_addr().expect("listener address");
+        let (requested_tx, requested_rx) = tokio::sync::oneshot::channel();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept the handshake");
+            // Read the request and never answer. A read of 0 bytes is the client closing.
+            let mut buf = [0_u8; 4096];
+            if socket.read(&mut buf).await.is_ok_and(|read| read > 0) {
+                let _ = requested_tx.send(());
+                while socket.read(&mut buf).await.is_ok_and(|read| read > 0) {}
+            }
+            let _ = closed_tx.send(());
+        });
+        let cfg = MCPConfig::StreamableHttp {
+            url: url::Url::parse(&format!("http://{addr}/mcp")).expect("valid url"),
+            auth_token: None,
+            headers: HashMap::new(),
+        };
+
+        // Give up only once the request is in flight, however long a loaded host takes to send
+        // it: an attempt given up before it connects has no connection to close.
+        let mut attempt = Box::pin(McpToolCatalog::create_client(&cfg, "silent"));
+        tokio::select! {
+            _ = &mut attempt => panic!("an unresponsive server must not connect"),
+            requested = tokio::time::timeout(Duration::from_secs(60), requested_rx) => assert!(
+                matches!(requested, Ok(Ok(()))),
+                "the handshake request never reached the server"
+            ),
+        }
+        drop(attempt);
+
+        let closed = tokio::time::timeout(Duration::from_secs(30), closed_rx).await;
+        server.abort();
+        assert!(
+            matches!(closed, Ok(Ok(()))),
+            "the abandoned handshake left its connection open"
+        );
+    }
 
     #[test]
     fn test_dangerous_patterns_reject_parent_traversal() {
@@ -1279,23 +1822,6 @@ mod tests {
             !DANGEROUS_PATH_GLOB_SET.is_match("./script.sh"),
             "./script.sh should be allowed"
         );
-    }
-
-    #[test]
-    fn test_is_localhost_ipv4() {
-        assert!(is_localhost("127.0.0.1"));
-        assert!(is_localhost("localhost"));
-        assert!(is_localhost("0.0.0.0"));
-        assert!(!is_localhost("192.168.1.1"));
-        assert!(!is_localhost("example.com"));
-    }
-
-    #[test]
-    fn test_is_localhost_ipv6() {
-        assert!(is_localhost("::1"));
-        assert!(is_localhost("[::1]"));
-        assert!(!is_localhost("::2"));
-        assert!(!is_localhost("2001:db8::1"));
     }
 
     fn sample_listed_tool(name: &'static str) -> rmcp::model::Tool {

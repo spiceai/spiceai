@@ -751,7 +751,7 @@ impl CayennePartitionedAppendSink {
             cayenne::provider::PreparedOnConflictDeletionPublish,
         >],
     ) -> datafusion::common::Result<()> {
-        let max_attempts = turso_shared::DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
+        let max_attempts = write_retry::DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
         // An overlay moves no pointer: its recorded sequence, written by its
         // on-conflict payload below, publishes it.
         let snapshots: Vec<(&str, &str)> = prepared
@@ -794,7 +794,7 @@ impl CayennePartitionedAppendSink {
                     );
                 }
                 if attempt < max_attempts && cayenne::is_retryable_write_conflict(&error) {
-                    tokio::time::sleep(turso_shared::retry_backoff_delay(attempt)).await;
+                    tokio::time::sleep(write_retry::retry_backoff_delay(attempt)).await;
                     continue;
                 }
                 return Err(DataFusionError::External(Box::new(error)));
@@ -816,14 +816,14 @@ impl CayennePartitionedAppendSink {
                         );
                     }
                     if attempt < max_attempts && cayenne::is_retryable_write_conflict(&error) {
-                        tokio::time::sleep(turso_shared::retry_backoff_delay(attempt)).await;
+                        tokio::time::sleep(write_retry::retry_backoff_delay(attempt)).await;
                         continue 'attempts;
                     }
                     return Err(DataFusionError::External(Box::new(error)));
                 }
             }
             for receipt in prepared {
-                let recorded = if let Some(manifest) = receipt.deferred_manifest() {
+                let mut recorded = if let Some(manifest) = receipt.deferred_manifest() {
                     catalog
                         .replace_snapshot_files_in_txn(
                             &mut *txn,
@@ -832,15 +832,16 @@ impl CayennePartitionedAppendSink {
                             manifest,
                         )
                         .await
-                } else if receipt.publishes_overlay() {
-                    // A pointer update deletes the exact statistics a replacement
-                    // snapshot no longer matches; an overlay adds rows too.
-                    catalog
-                        .clear_table_statistics_in_txn(&mut *txn, receipt.table_id())
-                        .await
                 } else {
                     Ok(())
                 };
+                if recorded.is_ok() && receipt.publishes_overlay() {
+                    // A pointer update deletes the exact statistics a replacement
+                    // snapshot no longer matches; an overlay adds rows too.
+                    recorded = catalog
+                        .clear_table_statistics_in_txn(&mut *txn, receipt.table_id())
+                        .await;
+                }
                 if let Err(error) = recorded {
                     // Roll back explicitly (not via the transaction's best-effort,
                     // possibly-detached Drop) so the metastore writer lock is released
@@ -854,7 +855,7 @@ impl CayennePartitionedAppendSink {
                         );
                     }
                     if attempt < max_attempts && cayenne::is_retryable_write_conflict(&error) {
-                        tokio::time::sleep(turso_shared::retry_backoff_delay(attempt)).await;
+                        tokio::time::sleep(write_retry::retry_backoff_delay(attempt)).await;
                         continue 'attempts;
                     }
                     return Err(DataFusionError::External(Box::new(error)));
@@ -870,7 +871,7 @@ impl CayennePartitionedAppendSink {
                 Err(error)
                     if attempt < max_attempts && cayenne::is_retryable_write_conflict(&error) =>
                 {
-                    tokio::time::sleep(turso_shared::retry_backoff_delay(attempt)).await;
+                    tokio::time::sleep(write_retry::retry_backoff_delay(attempt)).await;
                 }
                 Err(error) => return Err(DataFusionError::External(Box::new(error))),
             }

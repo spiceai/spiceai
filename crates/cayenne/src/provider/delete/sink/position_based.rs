@@ -20,26 +20,25 @@ limitations under the License.
 //! It uses file-local row positions tracked via `RoaringBitmap` for efficient
 //! row exclusion during Vortex scans.
 
-// `vortex::arrow::IntoArrowArray::into_arrow_preferred` is deprecated in favour of
-// `execute_arrow(ctx)`; migrating requires threading a Vortex session through the delete path,
-// which is deferred. Use `expect` (not `allow`) so it resurfaces once that migration lands.
-#![expect(deprecated)]
-
 use super::super::vector_io::{DeletionIdentifier, DeletionVectorWriteSpec, DeletionVectorWriter};
-use super::{CayenneDeletionSink, PreparedDeletionCache, PreparedDeletionPublish};
+use super::{
+    CayenneDeletionSink, CommittedManifest, DeleteScanTable, PreparedDeletionCache,
+    PreparedDeletionPublish,
+};
 use crate::provider::Error;
 use crate::provider::deletion_strategy::PositionDeletionVector;
 use crate::provider::utils::convert_to_u64_box;
 use crate::row_converter::{OwnedRow, RowConverter};
-use datafusion::datasource::listing::ListingTable;
+use arrow::array::{Array, RecordBatch, RecordBatchOptions, StructArray, UInt64Array};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::execution::context::SessionContext;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion_common::DFSchema;
 use datafusion_common::tree_node::TreeNode;
-use datafusion_expr::Expr;
 use datafusion_expr::execution_props::ExecutionProps;
-use datafusion_physical_expr::create_physical_expr;
+use datafusion_expr::utils::split_conjunction_owned;
 use datafusion_physical_expr::expressions as phys_expr;
+use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
 use futures::StreamExt;
 use object_store::ObjectStore;
 use roaring::RoaringBitmap;
@@ -48,7 +47,8 @@ use std::collections::HashMap;
 use object_store::path::Path as ObjectStorePath;
 use std::sync::{Arc, LazyLock};
 use vortex::VortexSessionDefault;
-use vortex::arrow::IntoArrowArray;
+use vortex::array::VortexSessionExecute;
+use vortex::arrow::ArrowSessionExt;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex_datafusion::DefaultExpressionConvertor;
@@ -57,6 +57,16 @@ use vortex_session::VortexSession;
 
 static MAX_CONCURRENT_FILE_SCANS: LazyLock<usize> =
     LazyLock::new(|| cpu_budget::cpu_budget().cayenne_max_concurrent_file_scans());
+
+/// Export a chunk of a Vortex file read to Arrow.
+fn chunk_to_arrow(
+    vortex_session: &VortexSession,
+    chunk: vortex::array::ArrayRef,
+) -> vortex::error::VortexResult<arrow::array::ArrayRef> {
+    vortex_session
+        .arrow()
+        .execute_arrow(chunk, None, &mut vortex_session.create_execution_ctx())
+}
 
 impl CayenneDeletionSink {
     /// Delete filtered rows using Vortex-native streaming scan with per-file deletion tracking.
@@ -78,10 +88,11 @@ impl CayenneDeletionSink {
     pub(super) async fn delete_filtered_rows_position_based(
         &self,
         ctx: &SessionContext,
-        tables: &[Arc<ListingTable>],
+        tables: &[DeleteScanTable],
     ) -> crate::provider::Result<u64> {
-        let row_ids = self.scan_filtered_rows_position_based(ctx, tables).await?;
-        self.persist_position_based_deletions(row_ids).await
+        let (row_ids, removable) = self.scan_filtered_rows_position_based(ctx, tables).await?;
+        self.persist_position_based_deletions_removing(row_ids, removable.as_ref())
+            .await
     }
 
     /// [`Self::delete_filtered_rows_position_based`] up to its catalog commit: the
@@ -90,19 +101,37 @@ impl CayenneDeletionSink {
     pub(super) async fn prepare_delete_filtered_rows_position_based(
         &self,
         ctx: &SessionContext,
-        tables: &[Arc<ListingTable>],
+        tables: &[DeleteScanTable],
     ) -> crate::provider::Result<Option<PreparedDeletionPublish>> {
-        let row_ids = self.scan_filtered_rows_position_based(ctx, tables).await?;
-        self.prepare_position_based_deletions(row_ids).await
+        let (row_ids, removable) = self.scan_filtered_rows_position_based(ctx, tables).await?;
+        self.prepare_position_based_deletions(row_ids, removable.as_ref())
+            .await
+    }
+
+    /// The current snapshot's manifest when a delete of `main`, the table's main
+    /// scan source, may take files out of it whole: the table has no primary key,
+    /// its catalog keeps the record that holds a removed file until no reader can
+    /// still use it, `main` reads the snapshot's committed files, the sink has
+    /// the table, whose scans the removal is published to, and the delete
+    /// commits its own change, so it can publish the removal under the fences it
+    /// took before that commit.
+    fn removable_manifest(&self, main: &DeleteScanTable) -> Option<Arc<CommittedManifest>> {
+        (self.pk_deletion_strategy.is_position_based()
+            && self.catalog.keeps_retirement_record()
+            && self.owner.is_some()
+            && !crate::catalog::commits_deferred())
+        .then(|| main.committed_manifest().map(Arc::clone))
+        .flatten()
     }
 
     /// The file-local positions of the rows the filter matches in `tables`, per
-    /// data file, leaving out rows a deletion vector already hides.
+    /// data file, leaving out rows a deletion vector already hides, with the
+    /// files of the current snapshot the delete may take out whole.
     async fn scan_filtered_rows_position_based(
         &self,
         ctx: &SessionContext,
-        tables: &[Arc<ListingTable>],
-    ) -> crate::provider::Result<HashMap<String, Vec<u64>>> {
+        tables: &[DeleteScanTable],
+    ) -> crate::provider::Result<(HashMap<String, Vec<u64>>, Option<RemovableFiles>)> {
         let table_name = &self.table_metadata.table_name;
 
         if self.filters.is_empty() {
@@ -114,42 +143,30 @@ impl CayenneDeletionSink {
         }
 
         let mut per_file_row_ids: HashMap<String, Vec<u64>> = HashMap::new();
+        // The main source comes first; only its snapshot is the current one.
+        let mut removable = tables
+            .first()
+            .and_then(|main| self.removable_manifest(main))
+            .map(|manifest| RemovableFiles {
+                manifest,
+                row_counts: HashMap::new(),
+            });
 
-        // Build Vortex filter once - all tables share the same schema
-        let df_schema = DFSchema::try_from(self.schema.as_ref().clone())?;
-        let vortex_filter = build_vortex_filter(&self.filters, &df_schema)
-            .map_err(datafusion_common::DataFusionError::External)?;
+        // Plan the filter once - all tables share the same schema.
+        let position_filter = self.position_filter()?;
 
-        tracing::debug!(
-            vortex_filter = ?vortex_filter,
-            "Converted filters to Vortex expression for position-based deletion"
-        );
-
-        for table in tables {
+        for (table_index, table) in tables.iter().enumerate() {
             let table_scan_start = std::time::Instant::now();
 
-            // Future optimization: extract partition-only filters from self.filters when partition
-            // pruning is supported for Cayenne. Pass them to list_files_for_scan for partition pruning,
-            // reducing the number of files to scan. Note: self.filters may contain non-partition column
-            // filters which would cause errors in pruned_partition_list, so filtering by partition
-            // column names would be required.
-            let partition_filters: &[Expr] = &[];
-
-            // List files for this table with partition pruning applied (if partitioned)
-            let list_result = table
-                .list_files_for_scan(&ctx.state(), partition_filters, None)
-                .await?;
-            let file_groups = list_result.file_groups;
+            // Future optimization: prune the files by the partition-only filters of
+            // self.filters once Cayenne supports partition pruning here.
+            let files = table.files(&ctx.state()).await?;
 
             // Get the object store URL for this table
-            let object_store_url = table
-                .table_paths()
-                .first()
-                .map(datafusion_datasource::ListingTableUrl::object_store)
-                .ok_or_else(|| Error::Internal {
-                    table: table_name.clone(),
-                    message: "Table has no paths".to_string(),
-                })?;
+            let object_store_url = table.object_store_url().ok_or_else(|| Error::Internal {
+                table: table_name.clone(),
+                message: "Table has no paths".to_string(),
+            })?;
 
             // Get the object store from the runtime env
             let object_store = ctx
@@ -160,28 +177,36 @@ impl CayenneDeletionSink {
             // Scan files in parallel with bounded concurrency using buffer_unordered
             let vortex_session = VortexSession::default();
 
-            // Build futures directly using a for loop to avoid iterator lifetime issues:
-            // 1. FileGroup::iter() returns `impl Iterator` (opaque type) - flat_map can't unify these
-            // 2. Async futures for buffer_unordered must be 'static, requiring owned data
+            // Each future owns its file path, session, store and filter.
             let mut scan_futures = Vec::new();
-            for fg in &file_groups {
-                for pf in fg.iter() {
-                    let file_path = pf.path().to_string();
-                    let vortex_session = vortex_session.clone();
-                    let object_store = Arc::clone(&object_store);
-                    let vortex_filter = vortex_filter.clone();
-                    scan_futures.push(async move {
-                        let result = self
-                            .scan_file_for_new_deletions(
+            for pf in &files {
+                let file_path = pf.path().to_string();
+                let vortex_session = vortex_session.clone();
+                let object_store = Arc::clone(&object_store);
+                let position_filter = &position_filter;
+                scan_futures.push(async move {
+                    let result = match position_filter {
+                        PositionFilter::Vortex(vortex_filter) => {
+                            self.scan_file_for_new_deletions(
                                 &file_path,
                                 &vortex_session,
                                 &object_store,
                                 vortex_filter.as_ref(),
                             )
-                            .await;
-                        (file_path, result)
-                    });
-                }
+                            .await
+                        }
+                        PositionFilter::DataFusion(filter) => {
+                            self.scan_file_for_filter_matches(
+                                &file_path,
+                                &vortex_session,
+                                &object_store,
+                                filter,
+                            )
+                            .await
+                        }
+                    };
+                    (file_path, result)
+                });
             }
 
             let mut stream =
@@ -191,7 +216,7 @@ impl CayenneDeletionSink {
             let mut table_files_scanned: usize = 0;
 
             while let Some((file_path, result)) = stream.next().await {
-                let row_ids = result?;
+                let (row_ids, row_count) = result?;
 
                 table_files_scanned += 1;
                 table_rows_matched += row_ids.len();
@@ -202,12 +227,17 @@ impl CayenneDeletionSink {
                         new_deletions = row_ids.len(),
                         "File has rows matching deletion filter"
                     );
+                    if table_index == 0
+                        && let Some(removable) = &mut removable
+                    {
+                        removable.row_counts.insert(file_path.clone(), row_count);
+                    }
                     per_file_row_ids.insert(file_path, row_ids);
                 }
             }
 
             tracing::debug!(
-                table_path = %table.table_paths().first().map_or("unknown", datafusion_datasource::ListingTableUrl::as_str),
+                table_path = %table.path(),
                 files_scanned = table_files_scanned,
                 rows_matched = table_rows_matched,
                 elapsed = ?table_scan_start.elapsed(),
@@ -217,7 +247,7 @@ impl CayenneDeletionSink {
 
         if per_file_row_ids.is_empty() {
             tracing::debug!("No new deletions to persist");
-            return Ok(per_file_row_ids);
+            return Ok((per_file_row_ids, None));
         }
 
         let total_new_deletions: usize = per_file_row_ids.values().map(std::vec::Vec::len).sum();
@@ -228,7 +258,7 @@ impl CayenneDeletionSink {
             "Position-based delete: persisting deletions"
         );
 
-        Ok(per_file_row_ids)
+        Ok((per_file_row_ids, removable))
     }
 
     /// Delete rows by hash-probing key columns against a set of matched keys.
@@ -250,7 +280,7 @@ impl CayenneDeletionSink {
     pub(crate) async fn delete_by_key_hash_probe(
         &self,
         ctx: &SessionContext,
-        tables: &[Arc<ListingTable>],
+        tables: &[DeleteScanTable],
         matched_keys: std::collections::HashSet<Vec<datafusion_common::ScalarValue>>,
         key_columns: &[String],
     ) -> crate::provider::Result<u64> {
@@ -265,20 +295,12 @@ impl CayenneDeletionSink {
         for table in tables {
             let table_scan_start = std::time::Instant::now();
 
-            let partition_filters: &[Expr] = &[];
-            let list_result = table
-                .list_files_for_scan(&ctx.state(), partition_filters, None)
-                .await?;
-            let file_groups = list_result.file_groups;
+            let files = table.files(&ctx.state()).await?;
 
-            let object_store_url = table
-                .table_paths()
-                .first()
-                .map(datafusion_datasource::ListingTableUrl::object_store)
-                .ok_or_else(|| Error::Internal {
-                    table: table_name.clone(),
-                    message: "Table has no paths".to_string(),
-                })?;
+            let object_store_url = table.object_store_url().ok_or_else(|| Error::Internal {
+                table: table_name.clone(),
+                message: "Table has no paths".to_string(),
+            })?;
 
             let object_store = ctx
                 .runtime_env()
@@ -287,28 +309,25 @@ impl CayenneDeletionSink {
 
             let vortex_session = VortexSession::default();
 
-            // Build futures with owned values to avoid lifetime issues from
-            // nested iterator adapters over `FileGroup::iter()`.
+            // Each future owns its file path, session and store.
             let mut scan_futures = Vec::new();
-            for fg in &file_groups {
-                for pf in fg.iter() {
-                    let file_path = pf.path().to_string();
-                    let vortex_session = vortex_session.clone();
-                    let object_store = Arc::clone(&object_store);
-                    let matched_keys = &matched_keys;
-                    scan_futures.push(async move {
-                        let result = self
-                            .scan_file_for_key_matches(
-                                &file_path,
-                                &vortex_session,
-                                &object_store,
-                                matched_keys,
-                                key_columns,
-                            )
-                            .await;
-                        (file_path, result)
-                    });
-                }
+            for pf in &files {
+                let file_path = pf.path().to_string();
+                let vortex_session = vortex_session.clone();
+                let object_store = Arc::clone(&object_store);
+                let matched_keys = &matched_keys;
+                scan_futures.push(async move {
+                    let result = self
+                        .scan_file_for_key_matches(
+                            &file_path,
+                            &vortex_session,
+                            &object_store,
+                            matched_keys,
+                            key_columns,
+                        )
+                        .await;
+                    (file_path, result)
+                });
             }
             let mut stream =
                 futures::stream::iter(scan_futures).buffer_unordered(*MAX_CONCURRENT_FILE_SCANS);
@@ -336,7 +355,7 @@ impl CayenneDeletionSink {
             }
 
             tracing::debug!(
-                table_path = %table.table_paths().first().map_or("unknown", datafusion_datasource::ListingTableUrl::as_str),
+                table_path = %table.path(),
                 files_scanned = table_files_scanned,
                 rows_matched = table_rows_matched,
                 elapsed = ?table_scan_start.elapsed(),
@@ -376,7 +395,7 @@ impl CayenneDeletionSink {
         vortex_session: &VortexSession,
         object_store: &Arc<dyn ObjectStore>,
         vortex_filter: Option<&vortex::expr::Expression>,
-    ) -> crate::provider::Result<Vec<u64>> {
+    ) -> crate::provider::Result<(Vec<u64>, u64)> {
         let table_name = &self.table_metadata.table_name;
 
         // Get existing deletions for this file to exclude from scan
@@ -406,6 +425,7 @@ impl CayenneDeletionSink {
                 table: table_name.clone(),
                 source: Box::new(e),
             })?;
+        let row_count = vxf.row_count();
 
         // Build the scan with row_idx() projection only - no data columns read.
         let mut scan_builder = vxf
@@ -453,7 +473,7 @@ impl CayenneDeletionSink {
 
             // The chunk contains row indices as U64 primitive array
             // Convert Vortex array directly to Arrow array (not RecordBatch)
-            let arrow_array = chunk.into_arrow_preferred().map_err(|e| Error::Vortex {
+            let arrow_array = chunk_to_arrow(vortex_session, chunk).map_err(|e| Error::Vortex {
                 operation: "convert vortex chunk to arrow array",
                 table: table_name.clone(),
                 source: Box::new(e),
@@ -475,7 +495,241 @@ impl CayenneDeletionSink {
             new_row_ids.extend_from_slice(row_indices.values());
         }
 
-        Ok(new_row_ids)
+        Ok((new_row_ids, row_count))
+    }
+
+    /// Splits the delete's filters on `AND` into the conjuncts each file's Vortex scan
+    /// evaluates and the rest, which `DataFusion` evaluates over the rows the scan
+    /// returns.
+    ///
+    /// A conjunct goes into the scan only when the read path's pushdown check accepts
+    /// it and Vortex can express it: Vortex evaluates some predicates it can express
+    /// differently from SQL, such as a comparison of two float columns, where it tells
+    /// `-0.0` from `0.0`. A row is deleted only when every conjunct is TRUE, so
+    /// filtering by the pushed conjuncts first selects the same rows, and lets the scan
+    /// skip files and chunks by their statistics: a retention filter on an ISO 8601 text
+    /// column pairs the instant comparison with a text bound Vortex can evaluate.
+    fn position_filter(&self) -> crate::provider::Result<PositionFilter> {
+        let table_name = &self.table_metadata.table_name;
+        let df_schema = DFSchema::try_from(self.schema.as_ref().clone())?;
+        let convertor = DefaultExpressionConvertor::default();
+        let execution_props = ExecutionProps::new();
+        let mut pushed = Vec::new();
+        let mut rest = Vec::new();
+        for conjunct in self
+            .filters
+            .iter()
+            .flat_map(|filter| split_conjunction_owned(filter.clone()))
+        {
+            let mut rewriter = TypeCoercionRewriter::new(&df_schema);
+            let conjunct = conjunct.rewrite(&mut rewriter)?.data;
+            let physical = create_physical_expr(
+                &conjunct,
+                &df_schema,
+                &execution_props,
+                &datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext::default(),
+            )?;
+            let expression = if convertor.can_be_pushed_down(&physical, self.schema.as_ref()) {
+                build_vortex_filter(std::slice::from_ref(&conjunct), &df_schema)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            match expression {
+                Some(expression) => pushed.push(expression),
+                None => rest.push(conjunct),
+            }
+        }
+        let pushed = pushed.into_iter().reduce(vortex::expr::and);
+        if rest.is_empty() {
+            tracing::debug!(
+                table = %table_name,
+                vortex_filter = ?pushed,
+                "Position-based delete filter evaluated by Vortex"
+            );
+            return Ok(PositionFilter::Vortex(pushed));
+        }
+        tracing::debug!(
+            table = %table_name,
+            vortex_filter = ?pushed,
+            datafusion_conjuncts = rest.len(),
+            "Position-based delete filter evaluated by Vortex and DataFusion"
+        );
+        let (_, schema) = self.filtered_delete_projection(&rest)?;
+        let filters = Self::build_physical_filters(&rest, &schema)?;
+        Ok(PositionFilter::DataFusion(DataFusionPositionFilter {
+            pushed,
+            schema,
+            filters,
+        }))
+    }
+
+    /// The file-local positions of the rows of one data file that `filter` matches,
+    /// leaving out rows a deletion vector already hides.
+    ///
+    /// The scan applies the pushed conjuncts and the existing deletion vector, and
+    /// returns each remaining row's `row_idx()` beside the columns `DataFusion` needs.
+    /// A row matches where every conjunct is TRUE, as with a Vortex filter: a conjunct
+    /// that is NULL for a row deletes nothing.
+    async fn scan_file_for_filter_matches(
+        &self,
+        file_path: &str,
+        vortex_session: &VortexSession,
+        object_store: &Arc<dyn ObjectStore>,
+        filter: &DataFusionPositionFilter,
+    ) -> crate::provider::Result<(Vec<u64>, u64)> {
+        use vortex::dtype::Nullability;
+        use vortex::expr::{get_item, pack, root};
+
+        let table_name = &self.table_metadata.table_name;
+
+        let already_deleted = {
+            let cache = self
+                .pk_deletion_strategy
+                .position_based_cache()
+                .ok_or_else(|| Error::Internal {
+                    table: table_name.clone(),
+                    message:
+                        "scan_file_for_filter_matches called with incompatible PkDeletionStrategy"
+                            .to_string(),
+                })?;
+            cache
+                .load()
+                .get(file_path)
+                .map(|deletion_vector| deletion_vector.access_plan())
+        };
+
+        let vxf = vortex_session
+            .open_options()
+            .open_object_store(object_store, ObjectStorePath::from(file_path))
+            .await
+            .map_err(|e| Error::Vortex {
+                operation: "open vortex file for filtered deletion scan",
+                table: table_name.clone(),
+                source: Box::new(e),
+            })?;
+        let row_count = vxf.row_count();
+
+        // The filter's columns, then each row's file-local position under a name no
+        // column of the table has.
+        let mut position_name = String::from("__position");
+        while filter.schema.column_with_name(&position_name).is_some() {
+            position_name.push('_');
+        }
+        let projection = pack(
+            filter
+                .schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    (
+                        field.name().clone(),
+                        get_item(field.name().as_str(), root()),
+                    )
+                })
+                .chain(std::iter::once((position_name.clone(), row_idx()))),
+            Nullability::NonNullable,
+        )
+        .bind(vxf.dtype())
+        .map_err(|e| Error::Vortex {
+            operation: "bind vortex filtered deletion scan projection",
+            table: table_name.clone(),
+            source: Box::new(e),
+        })?;
+        let mut scan_builder = vxf
+            .scan()
+            .map_err(|e| Error::Vortex {
+                operation: "build vortex scan for filtered deletion",
+                table: table_name.clone(),
+                source: Box::new(e),
+            })?
+            .with_projection(projection);
+        if let Some(access_plan) = already_deleted {
+            scan_builder = access_plan.apply_to_builder(scan_builder);
+        }
+        if let Some(pushed) = &filter.pushed {
+            let pushed = pushed.bind(vxf.dtype()).map_err(|e| Error::Vortex {
+                operation: "bind vortex filtered deletion scan filter",
+                table: table_name.clone(),
+                source: Box::new(e),
+            })?;
+            scan_builder = scan_builder.with_filter(pushed);
+        }
+
+        let mut stream = scan_builder.into_stream().map_err(|e| Error::Vortex {
+            operation: "start vortex scan stream for filtered deletion",
+            table: table_name.clone(),
+            source: Box::new(e),
+        })?;
+
+        // The filter's columns with their positions after them, so the rows the
+        // filters keep say where they are.
+        let mut fields = filter.schema.fields().to_vec();
+        fields.push(Arc::new(Field::new(
+            position_name.as_str(),
+            DataType::UInt64,
+            false,
+        )));
+        let batch_schema = Arc::new(Schema::new(fields));
+
+        let mut matching_positions: Vec<u64> = Vec::new();
+        while let Some(chunk_result) = stream.next().await {
+            let chunk = chunk_result.map_err(|e| Error::Vortex {
+                operation: "read vortex chunk for filtered deletion",
+                table: table_name.clone(),
+                source: Box::new(e),
+            })?;
+            let arrow_array = chunk_to_arrow(vortex_session, chunk).map_err(|e| Error::Vortex {
+                operation: "convert vortex chunk to arrow for filtered deletion",
+                table: table_name.clone(),
+                source: Box::new(e),
+            })?;
+            if arrow_array.is_empty() {
+                continue;
+            }
+            let rows = arrow_array
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| Error::Internal {
+                    table: table_name.clone(),
+                    message: "Vortex filtered deletion scan did not return StructArray".to_string(),
+                })?;
+
+            let mut columns = Vec::with_capacity(batch_schema.fields().len());
+            for field in batch_schema.fields() {
+                let column = rows
+                    .column_by_name(field.name())
+                    .ok_or_else(|| Error::Internal {
+                        table: table_name.clone(),
+                        message: format!(
+                            "Column '{}' not found in the filtered deletion scan of Vortex file '{file_path}'",
+                            field.name()
+                        ),
+                    })?;
+                // The file can hold a column in another Arrow type than the table's
+                // (a string as `Utf8View`, say); the filters were planned for the table's.
+                columns.push(arrow::compute::cast(column, field.data_type())?);
+            }
+            let batch = RecordBatch::try_new_with_options(
+                Arc::clone(&batch_schema),
+                columns,
+                &RecordBatchOptions::new().with_row_count(Some(rows.len())),
+            )?;
+
+            let matched = self.apply_physical_filters_to_batch(batch, &filter.filters)?;
+            let positions = matched
+                .columns()
+                .last()
+                .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+                .ok_or_else(|| Error::Internal {
+                    table: table_name.clone(),
+                    message: "Filtered deletion batch lost its position column".to_string(),
+                })?;
+            matching_positions.extend_from_slice(positions.values());
+        }
+
+        Ok((matching_positions, row_count))
     }
 
     /// Scan a single Vortex file and find rows whose key columns match `matched_keys`.
@@ -576,7 +830,7 @@ impl CayenneDeletionSink {
                 source: Box::new(e),
             })?;
 
-            let arrow_array = chunk.into_arrow_preferred().map_err(|e| Error::Vortex {
+            let arrow_array = chunk_to_arrow(vortex_session, chunk).map_err(|e| Error::Vortex {
                 operation: "convert vortex chunk to arrow for key-match",
                 table: table_name.clone(),
                 source: Box::new(e),
@@ -722,11 +976,12 @@ impl CayenneDeletionSink {
                 table: table_name.clone(),
                 source: Box::new(e),
             })?;
-            let arrow_array = chunk.into_arrow_preferred().map_err(|e| Error::Vortex {
-                operation: "convert vortex chunk to arrow for position read-back",
-                table: table_name.clone(),
-                source: Box::new(e),
-            })?;
+            let arrow_array =
+                chunk_to_arrow(&vortex_session, chunk).map_err(|e| Error::Vortex {
+                    operation: "convert vortex chunk to arrow for position read-back",
+                    table: table_name.clone(),
+                    source: Box::new(e),
+                })?;
             if arrow_array.is_empty() {
                 continue;
             }
@@ -800,35 +1055,97 @@ impl CayenneDeletionSink {
         &self,
         row_ids: HashMap<String, Vec<u64>>,
     ) -> crate::provider::Result<u64> {
-        let Some(mut prepared) = self.prepare_position_based_deletions(row_ids).await? else {
+        self.persist_position_based_deletions_removing(row_ids, None)
+            .await
+    }
+
+    /// [`Self::persist_position_based_deletions`], taking the files of
+    /// `removable` the delete leaves no row in out of the current snapshot
+    /// instead of writing their vectors.
+    async fn persist_position_based_deletions_removing(
+        &self,
+        row_ids: HashMap<String, Vec<u64>>,
+        removable: Option<&RemovableFiles>,
+    ) -> crate::provider::Result<u64> {
+        let Some(mut prepared) = self
+            .prepare_position_based_deletions(row_ids, removable)
+            .await?
+        else {
             return Ok(0);
         };
         let replaced = if prepared.replaces_earlier_deletion_vectors() {
-            self.position_deletion_vectors_replaced_by(prepared.delete_files())
+            self.position_deletion_vectors_replaced_by(&prepared)
                 .await?
         } else {
             Vec::new()
         };
         let delete_files = prepared.delete_files().to_vec();
-        if replaced.is_empty() {
-            self.catalog.add_delete_files(delete_files).await?;
-        } else {
-            self.catalog
-                .commit_delete_files_with_inlined_rewrite(
-                    delete_files,
-                    &self.table_metadata.table_id,
-                    Vec::new(),
-                    Vec::new(),
-                    replaced
-                        .iter()
-                        .map(|row| row.delete_file_id.clone())
-                        .collect(),
-                )
-                .await?;
-        }
+        let removed_files = prepared.removed_data_files().clone();
+        // Held from before the commit through the publish when the delete takes
+        // data files out of the snapshot (see `lock_delete_publish`).
+        let removal = match &self.owner {
+            Some(table) if !removed_files.is_empty() => {
+                Some((table, table.lock_delete_publish().await))
+            }
+            _ => None,
+        };
+        prepared.catalog_commit_started(
+            &self.catalog,
+            &self.table_metadata.table_id,
+            self.publication_outcome_unknown.as_ref(),
+        );
+        let commit = async {
+            if replaced.is_empty() && removed_files.is_empty() {
+                self.catalog.add_delete_files(delete_files).await
+            } else {
+                self.catalog
+                    .commit_delete_files_with_inlined_rewrite(
+                        delete_files,
+                        &self.table_metadata.table_id,
+                        Vec::new(),
+                        Vec::new(),
+                        replaced
+                            .iter()
+                            .map(|row| row.delete_file_id.clone())
+                            .collect(),
+                        removed_files,
+                    )
+                    .await
+            }
+        };
+        // Declared after the fences, so it drops before them.
+        let committed = match &removal {
+            Some((table, fences)) => table
+                .commit_file_removing_delete(fences, commit)
+                .await
+                .map(Some),
+            None => commit.await.map(|()| None).map_err(Into::into),
+        };
+        let outcome = match committed {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                prepared.catalog_commit_returned_error();
+                return Err(error);
+            }
+        };
         prepared.mark_catalog_committed();
+        #[cfg(test)]
+        if let Some(table) = &self.owner {
+            table.run_test_after_delete_commit_hook().await;
+        }
         let deleted = prepared.deleted_count();
-        prepared.publish()?;
+        match &removal {
+            Some((table, fences)) => table.publish_delete_under_fences(
+                fences,
+                Some(prepared),
+                &crate::provider::on_conflict::InlinedDataRewrite::default(),
+                &crate::provider::table::HeldInlinedEntries::default(),
+            ),
+            None => prepared.publish()?,
+        }
+        if let Some(outcome) = outcome {
+            outcome.disarm();
+        }
         self.remove_replaced_deletion_vector_files(replaced);
         Ok(deleted)
     }
@@ -839,9 +1156,14 @@ impl CayenneDeletionSink {
     ///
     /// The written files are removed if the returned publish is dropped before
     /// [`PreparedDeletionPublish::mark_catalog_committed`].
+    ///
+    /// A file of `removable` the delete leaves no row in gets no vector: the
+    /// publish names it as removed from the current snapshot, and the caller's
+    /// commit takes it out together with its earlier vectors.
     pub(super) async fn prepare_position_based_deletions(
         &self,
         row_ids: HashMap<String, Vec<u64>>,
+        removable: Option<&RemovableFiles>,
     ) -> crate::provider::Result<Option<PreparedDeletionPublish>> {
         let table_name = &self.table_metadata.table_name;
 
@@ -861,13 +1183,14 @@ impl CayenneDeletionSink {
         // deleted-position bitmap/access-plan data itself.
         let existing_deletions = cached_deleted_row_ids.load_full();
 
-        let writer = DeletionVectorWriter::new(&self.table_metadata);
+        let writer = DeletionVectorWriter::new(&self.table_metadata, self.dataset_storage.as_ref());
 
         // Build write specs and precompute cache updates while counting TRUE new deletions
         // (set difference between incoming row_ids and existing cache per file).
         let mut new_deletion_count: usize = 0;
         let mut specs: Vec<DeletionVectorWriteSpec> = Vec::new();
         let mut cache_updates: HashMap<String, Arc<PositionDeletionVector>> = HashMap::new();
+        let mut removed = RemovedFiles::default();
 
         for (file_path, incoming_row_ids) in row_ids.iter().filter(|(_, ids)| !ids.is_empty()) {
             // Take an immutable snapshot of the existing deletion vector so we
@@ -922,6 +1245,13 @@ impl CayenneDeletionSink {
                 });
             updated_bitmap.extend(unique_new_row_ids.iter().copied());
 
+            if let Some(removable) = removable
+                && let Some(manifest_path) = removable.emptied(file_path, updated_bitmap.len())
+            {
+                removed.add(removable, file_path, manifest_path);
+                continue;
+            }
+
             // RoaringBitmap::iter yields strictly-increasing values, so the writer
             // can skip its sort/dedup pass — see `position_delete_redundant_walks` bench.
             let combined_ids: Vec<u64> = updated_bitmap.iter().map(u64::from).collect();
@@ -936,11 +1266,15 @@ impl CayenneDeletionSink {
             );
         }
 
-        if specs.is_empty() {
+        if specs.is_empty() && removed.is_empty() {
             return Ok(None);
         }
 
-        let results = writer.write(specs).await?;
+        let results = if specs.is_empty() {
+            Vec::new()
+        } else {
+            writer.write(specs).await?
+        };
         let delete_files = results
             .iter()
             .map(|result| result.delete_file.clone())
@@ -952,15 +1286,20 @@ impl CayenneDeletionSink {
             delete_files,
             publish: PreparedDeletionCache::Positions {
                 vectors: cache_updates,
+                removed: removed.cache_keys,
             },
+            removed_data_files: removed.manifest,
             deleted_count: convert_to_u64_box(new_deletion_count, "new deletion count").map_err(
                 |e| Error::Internal {
                     table: table_name.clone(),
                     message: e.to_string(),
                 },
             )?,
+            names_every_filter_key: false,
             cleanup_armed: true,
+            commit_in_flight: None,
             scan_input_version: self.scan_input_version.as_ref().map(Arc::clone),
+            storage: self.dataset_storage.clone(),
         };
         if results
             .iter()
@@ -973,6 +1312,72 @@ impl CayenneDeletionSink {
         }
         Ok(Some(prepared))
     }
+}
+
+/// The files of the table's current snapshot a position delete may take out of
+/// it whole, instead of writing a vector that hides every row they hold.
+pub(super) struct RemovableFiles {
+    manifest: Arc<CommittedManifest>,
+    /// How many rows each file the delete matched holds, by its location.
+    row_counts: HashMap<String, u64>,
+}
+
+impl RemovableFiles {
+    /// The manifest path of the file at `location` when `deleted` positions,
+    /// the ones a delete leaves deleted, are all the rows it holds.
+    fn emptied(&self, location: &str, deleted: u64) -> Option<&str> {
+        let rows = *self.row_counts.get(location)?;
+        (rows > 0 && rows == deleted)
+            .then(|| self.manifest.paths.get(location).map(String::as_str))
+            .flatten()
+    }
+}
+
+/// The files a position delete takes out of the current snapshot.
+#[derive(Default)]
+struct RemovedFiles {
+    manifest: crate::catalog::RemovedDataFiles,
+    /// The files' locations, the keys of the position cache.
+    cache_keys: Vec<String>,
+}
+
+impl RemovedFiles {
+    fn add(&mut self, removable: &RemovableFiles, location: &str, manifest_path: &str) {
+        if self.manifest.snapshot_id.is_empty() {
+            self.manifest
+                .snapshot_id
+                .clone_from(&removable.manifest.snapshot_id);
+        }
+        self.manifest.paths.push(manifest_path.to_string());
+        self.cache_keys.push(location.to_string());
+    }
+
+    fn is_empty(&self) -> bool {
+        self.cache_keys.is_empty()
+    }
+}
+
+/// How a position-based delete finds the rows its filters match in one data file.
+enum PositionFilter {
+    /// Every conjunct is pushed into the file's Vortex scan, which then yields only
+    /// the positions of the rows it matches. `None` matches every row.
+    Vortex(Option<vortex::expr::Expression>),
+    /// Some conjunct is not pushed (Vortex cannot express it, as a cast from a string
+    /// column to a timestamp, or would evaluate it differently, as a comparison of two
+    /// float columns): the pushed conjuncts go into the scan, and `DataFusion`
+    /// evaluates the rest over the rows the scan returns.
+    DataFusion(DataFusionPositionFilter),
+}
+
+/// A delete's filters split for a file scan: the conjuncts Vortex can express go
+/// into the scan, and `DataFusion` evaluates the rest over the rows it returns.
+struct DataFusionPositionFilter {
+    /// The conjuncts Vortex can express, joined by `AND`; `None` when there are none.
+    pushed: Option<vortex::expr::Expression>,
+    /// The columns the remaining conjuncts read, with the table's types.
+    schema: SchemaRef,
+    /// The remaining conjuncts, planned against `schema`.
+    filters: Vec<Arc<dyn PhysicalExpr>>,
 }
 
 /// Build a combined Vortex filter expression from `DataFusion` logical filters.
@@ -1210,7 +1615,7 @@ fn try_decompose_struct_eq(
 /// Depth is O(log N) instead of O(N) from a linear fold, avoiding stack overflow.
 fn balanced_or(mut exprs: Vec<vortex::expr::Expression>) -> vortex::expr::Expression {
     use vortex::expr::or;
-    debug_assert!(!exprs.is_empty());
+    debug_assert_ne!(exprs, [] as [vortex::expr::Expression; 0]);
     while exprs.len() > 1 {
         let mut next = Vec::with_capacity(exprs.len().div_ceil(2));
         let mut i = 0;

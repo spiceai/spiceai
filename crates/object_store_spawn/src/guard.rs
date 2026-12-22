@@ -17,14 +17,26 @@ limitations under the License.
 //! Destination checks for [`SpawnedReqwestConnector`](crate::SpawnedReqwestConnector).
 //!
 //! `object_store` builds its `reqwest` client privately and follows up to ten redirects to any
-//! host. A guarded connector builds a minimal client itself and adds two checks:
+//! host. A guarded connector builds a minimal client itself and applies the shared egress policy
+//! of [`http_egress`] to it:
 //!
-//! - a redirect policy that refuses any hop whose URL the guard blocks, and
+//! - a redirect policy that refuses a downgrade from HTTPS to HTTP, and any hop that changes the
+//!   origin onto a destination the guard blocks, and
 //! - a DNS resolver that refuses a host when any address it resolves to is blocked, so a
 //!   hostname cannot be used to reach an address the redirect check would have refused.
 //!
 //! Hosts given as IP literals are not resolved, so callers check the first URL themselves;
-//! redirect targets are checked by the policy.
+//! redirect targets are checked by the policy. A guard made with
+//! [`DestinationGuard::redirects_only`] trusts the store's own host as its first answer leaves
+//! it: an internal first answer is a host the operator configured, and a public one is checked
+//! from then on. A redirect that changes the port or scheme on that host is a new destination.
+//!
+//! `reqwest` removes `Authorization` and the other standard credential headers when a redirect
+//! changes the host or port, which covers the only credential these stores send (`http_auth`'s
+//! `Authorization: Basic`); with downgrades refused, a scheme change is an upgrade. It removes
+//! them only from the hop that changes the host or port, so a client with default headers
+//! refuses a redirect chain that continues on the host it moved to
+//! ([`http_egress::OnOriginChange::FollowWithCredentials`]).
 //!
 //! The client applies only `allow_http`, `timeout`, `connect_timeout`, `http1_only`,
 //! `user_agent`, and default headers. Building fails if any other client option differs from
@@ -37,8 +49,10 @@ limitations under the License.
 //! blocked address is refused with the guard's reason. The guard cannot see the address a proxy
 //! resolves the destination to; the caller's first-URL check and the redirect policy still apply.
 
-use std::{error::Error as StdError, fmt, net::IpAddr, net::SocketAddr, sync::Arc};
+use std::{error::Error as StdError, sync::Arc};
 
+pub use http_egress::{DestinationGuard, DestinationRefused};
+use http_egress::{Egress, OnOriginChange, RedirectRefused};
 use object_store::{
     ClientConfigKey, ClientOptions,
     client::{HttpError, HttpErrorKind},
@@ -47,8 +61,6 @@ use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
     redirect,
 };
-use snafu::Snafu;
-use url::Url;
 
 /// Redirects followed before the request fails; the same limit `object_store`'s client uses.
 const MAX_REDIRECTS: usize = 10;
@@ -69,67 +81,24 @@ const UNAPPLIED: &[ClientConfigKey] = &[
     ClientConfigKey::RandomizeAddresses,
 ];
 
-type AddressCheck = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
-type UrlCheck = Arc<dyn Fn(&Url) -> bool + Send + Sync>;
-
-/// Which destinations a guarded connector refuses to reach.
-#[derive(Clone)]
-pub struct DestinationGuard {
-    blocks_address: AddressCheck,
-    blocks_redirect: UrlCheck,
-    reason: Arc<str>,
-}
-
-impl DestinationGuard {
-    /// `blocks_address` is asked about every address a hostname resolves to, and
-    /// `blocks_redirect` about every redirect target. `reason` completes the error a refused
-    /// request returns: "Refused to connect to {target}: {reason}".
-    #[must_use]
-    pub fn new(
-        blocks_address: impl Fn(IpAddr) -> bool + Send + Sync + 'static,
-        blocks_redirect: impl Fn(&Url) -> bool + Send + Sync + 'static,
-        reason: impl Into<Arc<str>>,
-    ) -> Self {
-        Self {
-            blocks_address: Arc::new(blocks_address),
-            blocks_redirect: Arc::new(blocks_redirect),
-            reason: reason.into(),
-        }
-    }
-
-    fn refused(&self, target: impl Into<String>) -> DestinationRefused {
-        DestinationRefused {
-            target: target.into(),
-            reason: Arc::clone(&self.reason),
-        }
-    }
-}
-
-impl fmt::Debug for DestinationGuard {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DestinationGuard")
-            .field("reason", &self.reason)
-            .finish_non_exhaustive()
-    }
-}
-
-/// A request refused by a [`DestinationGuard`].
-#[derive(Debug, Clone, Snafu)]
-#[snafu(display("Refused to connect to {target}: {reason}"))]
-pub struct DestinationRefused {
-    target: String,
-    reason: Arc<str>,
-}
-
 /// Returns the refusal behind `error`, if a guard caused it.
 ///
-/// `reqwest` reports a refused DNS lookup as a connect error, which `object_store` retries
-/// with backoff; the caller re-wraps the refusal so the request fails at once instead.
+/// `reqwest` reports a refused DNS lookup as a connect error, and a refused redirect as a
+/// redirect error, which `object_store` may retry with backoff; the caller re-wraps the refusal
+/// so the request fails at once instead.
 pub(crate) fn refusal(error: &HttpError) -> Option<HttpError> {
     let mut source: Option<&(dyn StdError + 'static)> = Some(error);
     while let Some(current) = source {
         if let Some(refused) = current.downcast_ref::<DestinationRefused>() {
             return Some(HttpError::new(HttpErrorKind::Unknown, refused.clone()));
+        }
+        if let Some(refused) = current.downcast_ref::<RedirectRefused>() {
+            return Some(match refused {
+                RedirectRefused::Destination { source } => {
+                    HttpError::new(HttpErrorKind::Unknown, source.clone())
+                }
+                other => HttpError::new(HttpErrorKind::Unknown, other.clone()),
+            });
         }
         source = current.source();
     }
@@ -154,26 +123,36 @@ pub(crate) fn build_client(
         )));
     }
 
-    let redirect_guard = guard.clone();
+    let egress = Egress::new(Some(guard.clone()), MAX_REDIRECTS);
+    let policy_egress = egress.clone();
+    // A default header is sent on every request, so a store that sets one (such as the Basic
+    // credentials from a URL's user name and password) carries credentials.
+    let on_origin_change = if options
+        .get_default_headers()
+        .is_some_and(|headers| !headers.is_empty())
+    {
+        OnOriginChange::FollowWithCredentials
+    } else {
+        OnOriginChange::Follow
+    };
     let mut builder = reqwest::Client::builder()
         // Compression changes `Content-Length`, which `object_store` reads as the object size.
         .no_gzip()
         .no_brotli()
         .no_zstd()
         .no_deflate()
-        .redirect(redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= MAX_REDIRECTS {
-                return attempt.error("too many redirects");
-            }
-            if (redirect_guard.blocks_redirect)(attempt.url()) {
-                let refused = redirect_guard.refused(attempt.url().as_str());
-                return attempt.error(refused);
-            }
-            attempt.follow()
-        }))
-        .dns_resolver(Arc::new(GuardedResolver {
-            guard: guard.clone(),
-        }))
+        .redirect(redirect::Policy::custom(
+            move |attempt| match http_egress::follow_redirect(
+                &policy_egress,
+                attempt.previous(),
+                attempt.url(),
+                on_origin_change,
+            ) {
+                Ok(_) => attempt.follow(),
+                Err(refused) => attempt.error(refused),
+            },
+        ))
+        .dns_resolver(Arc::new(GuardedResolver { egress }))
         .https_only(!flag(value(ClientConfigKey::AllowHttp))?);
 
     if let Some(user_agent) = value(ClientConfigKey::UserAgent) {
@@ -194,25 +173,17 @@ pub(crate) fn build_client(
     builder.build().map_err(generic)
 }
 
-/// Resolves with the system resolver and refuses a host if any of its addresses is blocked,
-/// so a name that resolves to both a public and a blocked address cannot be used either.
+/// Resolves every host through the client's [`Egress`].
 struct GuardedResolver {
-    guard: DestinationGuard,
+    egress: Egress,
 }
 
 impl Resolve for GuardedResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_ascii_lowercase();
-        let guard = self.guard.clone();
+        let egress = self.egress.clone();
+        let name = name.as_str().to_string();
         Box::pin(async move {
-            let addresses: Vec<SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            if addresses
-                .iter()
-                .any(|address| (guard.blocks_address)(address.ip()))
-            {
-                return Err(Box::new(guard.refused(host)) as Box<dyn StdError + Send + Sync>);
-            }
+            let addresses = egress.resolve(&name).await?;
             Ok(Box::new(addresses.into_iter()) as Addrs)
         })
     }

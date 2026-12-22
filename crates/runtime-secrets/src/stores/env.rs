@@ -24,7 +24,9 @@ limitations under the License.
 //!   `.env.local`, then `.env`. That is the dotenv convention: a variable
 //!   already in the environment is not overwritten by a file.
 //! * **`file_path` store**: only that file is loaded. Its values win over the
-//!   process environment. Project `.env` / `.env.local` are not read.
+//!   process environment. Project `.env` / `.env.local` are not read, and a
+//!   variable the export below took from them is not read from the process
+//!   environment either while it still holds the exported value.
 //!
 //! When several secret stores are configured, the store defined last in the
 //! spicepod wins for `${ secrets:KEY }` (the registry is searched last-to-first).
@@ -41,7 +43,9 @@ limitations under the License.
 //! `params:` does not export again; the prelude already did.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use runtime_parameters_derive::TypedParams;
@@ -189,9 +193,10 @@ fn load_filename_into_map(filename: &str, values: &mut HashMap<String, String>) 
 
 /// Iterates parsed entries from a [`dotenv`] iterator into `values`.
 /// Keys already present are preserved, so earlier-loaded files win.
-/// Malformed lines are logged with their line number and content so users
-/// can fix them. I/O-level errors (e.g. missing file) are reported at debug
-/// level because the file is optional.
+/// Malformed lines are logged by line number only: any part of the line,
+/// including text that looks like a key, can be secret. I/O-level errors
+/// (e.g. missing file) are reported at debug level because the file is
+/// optional.
 fn collect_iter<I>(iter: I, label: &str, values: &mut HashMap<String, String>)
 where
     I: Iterator<Item = Result<(String, String), dotenv::Error>>,
@@ -201,10 +206,8 @@ where
             Ok((key, val)) => {
                 values.entry(key).or_insert(val);
             }
-            Err(dotenv::Error::LineParse(line_num, content)) => {
-                tracing::warn!(
-                    "{label}: line {line_num} is malformed and was skipped: `{content}`"
-                );
+            Err(dotenv::Error::LineParse(line_num, _)) => {
+                tracing::warn!("{label}: line {line_num} is malformed and was skipped");
             }
             Err(err) => {
                 tracing::debug!("{label}: {err}");
@@ -230,20 +233,51 @@ pub(crate) fn export_default_dotenv_without_overwrite() {
 /// run, which keeps the writes confined to initialization; do not call this
 /// from steady-state code paths.
 fn export_without_overwrite(values: &HashMap<String, String>) {
+    let mut exported = exported_from_dotenv();
     for (key, val) in values {
         if std::env::var_os(key).is_none() {
             unsafe {
                 std::env::set_var(key, val);
             }
+            exported.insert(exported_name(key), value_hash(val));
         }
     }
+}
+
+/// The variables [`export_without_overwrite`] set from project `.env` /
+/// `.env.local`, each with a hash of the value it set. A `file_path` store
+/// does not read such a variable from the process environment while it still
+/// holds that value, so a key missing from its file is not answered by those
+/// files. The export and the `file_path` lookup hold the lock.
+static EXPORTED_FROM_DOTENV: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn exported_from_dotenv() -> MutexGuard<'static, HashMap<String, u64>> {
+    EXPORTED_FROM_DOTENV
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Windows looks environment names up without regard to case.
+fn exported_name(name: &str) -> String {
+    if cfg!(windows) {
+        name.to_ascii_uppercase()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn value_hash(value: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Iterates parsed entries from a [`dotenv`] iterator, setting each valid
 /// key-value pair into the environment. Variables already present in the
 /// environment are preserved, so earlier-loaded files take priority over later
-/// ones. Malformed lines are logged with their line number and content so users
-/// can fix them. I/O-level errors (e.g. missing file) are reported at debug
+/// ones. Malformed lines are logged with their line number so users can fix
+/// them. I/O-level errors (e.g. missing file) are reported at debug
 /// level because the file is optional.
 ///
 /// # Safety
@@ -259,15 +293,30 @@ where
     export_without_overwrite(&values);
 }
 
-fn lookup_process_env(variants: &[String]) -> crate::AnyErrorResult<Option<SecretString>> {
+fn lookup_process_env(
+    variants: &[String],
+    skip_dotenv_exports: bool,
+) -> crate::AnyErrorResult<Option<SecretString>> {
+    let exported = skip_dotenv_exports.then(exported_from_dotenv);
     variants
         .iter()
         .find_map(|variant| match std::env::var(variant) {
+            Ok(value)
+                if exported.as_ref().is_some_and(|exported| {
+                    exported.get(&exported_name(variant)) == Some(&value_hash(&value))
+                }) =>
+            {
+                None
+            }
             Ok(value) => Some(Ok(SecretString::from(value))),
             Err(std::env::VarError::NotPresent) => None,
-            Err(err) => Some(Err(
-                Box::new(err) as Box<dyn std::error::Error + Send + Sync>
-            )),
+            // `VarError::NotUnicode` displays the raw value, so report the
+            // failure without it: this error is logged and can reach dataset
+            // status and the cluster `ExpandSecret` response.
+            Err(std::env::VarError::NotUnicode(_)) => Some(Err(format!(
+                "environment variable `{variant}` is not valid Unicode (value not shown)"
+            )
+            .into())),
         })
         .transpose()
 }
@@ -284,9 +333,9 @@ impl SecretStore for EnvSecretStore {
             if let Some(value) = self.lookup_map(&variants) {
                 return Ok(Some(value));
             }
-            return lookup_process_env(&variants);
+            return lookup_process_env(&variants, true);
         }
-        if let Some(value) = lookup_process_env(&variants)? {
+        if let Some(value) = lookup_process_env(&variants, false)? {
             return Ok(Some(value));
         }
         Ok(self.lookup_map(&variants))
@@ -303,6 +352,27 @@ pub(crate) static ENV_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_unicode_env_value_is_not_echoed_in_the_error() {
+        use std::os::unix::ffi::OsStrExt;
+        let _env_guard = ENV_TEST_MUTEX.lock().await;
+        let key = format!("SPICE_NON_UNICODE_{}", rand::random::<u64>());
+        // SAFETY: serialized by ENV_TEST_MUTEX.
+        unsafe {
+            std::env::set_var(
+                &key,
+                std::ffi::OsStr::from_bytes(b"do-not-leak-this-value\xff"),
+            );
+        }
+        let err = lookup_process_env(std::slice::from_ref(&key), false)
+            .expect_err("a non-Unicode value is an error");
+        let message = err.to_string();
+        unsafe { std::env::remove_var(&key) };
+        assert!(!message.contains("do-not-leak-this-value"), "{message}");
+        assert!(message.contains(&key), "{message}");
+    }
     use std::io::Write;
 
     use secrecy::ExposeSecret;

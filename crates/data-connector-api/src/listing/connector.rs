@@ -17,7 +17,9 @@ limitations under the License.
 use crate::federated::FederatedTableProvider;
 use crate::parameters::ConnectorContext;
 use data_components::cdc::{AccelerationContents, ChangesStream};
+use data_components::csv_header_projection::HeaderProjectedCsvFormat;
 use data_components::file_schema_drift::{FileSchemaDriftGuard, FileSchemaDriftLayer};
+use data_components::fresh_file_listing::{FreshFileListingLayer, ScanSkipsListing};
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
@@ -49,7 +51,9 @@ use datafusion::execution::cache::cache_manager::{
 };
 use datafusion::execution::cache::default_cache::DefaultCache;
 use datafusion::execution::context::SessionContext;
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
@@ -59,7 +63,6 @@ use object_store::client::{HttpError, HttpErrorKind};
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, path::Path};
 use snafu::prelude::*;
 use url::Url;
-#[cfg(not(windows))]
 use {
     datafusion_datasource::file_format::FileFormatFactory, vortex_datafusion::VortexFormatFactory,
 };
@@ -67,7 +70,10 @@ use {
 use crate::accelerated::RegisteredAcceleratedTable;
 use crate::{
     ConnectorComponent, DataConnector, DataConnectorError, DataConnectorResult,
-    listing::infer::{infer_partitions_with_types_from_files, infer_partitions_with_types_prefix},
+    listing::infer::{
+        infer_partitions_with_types_from_files, infer_partitions_with_types_from_hive_file,
+        infer_partitions_with_types_prefix,
+    },
 };
 use app::App;
 use data_components::object::{
@@ -89,6 +95,9 @@ use runtime_object_store::registry::default_runtime_env;
 
 /// Maximum number of files to scan when validating that the schema source path contains objects with the expected extension.
 const SCHEMA_SOURCE_PATH_FILE_SCAN_LIMIT: usize = 10_000;
+
+/// Maximum data files whose directories are compared when inferring hive partition columns.
+const PARTITION_INFER_FILE_LIMIT: usize = 10;
 
 /// Maximum matching `ORC` objects whose footers are merged when inferring a
 /// collection schema. The default listing path otherwise passes only the
@@ -261,17 +270,27 @@ impl ListingTableTemplate {
         table: Arc<ListingTable>,
         table_path: ListingTableUrl,
     ) -> Arc<dyn TableProvider> {
-        let table: Arc<dyn TableProvider> = if has_location_metadata(table.options()) {
+        let pruning = has_location_metadata(table.options()).then(|| {
             Arc::new(LocationPruningListingTable::new(
-                table,
+                Arc::clone(&table),
                 Arc::clone(&self.object_store),
-                table_path,
+                table_path.clone(),
                 Arc::clone(&self.schema),
                 self.extension.as_str(),
             ))
-        } else {
-            table
-        };
+        });
+        // A file dataset is read as its files are at query time, not as they were
+        // listed at its first scan. A listing with no matching data file is an
+        // error (the path is missing, or every matching file was removed) rather
+        // than an empty table, so a full refresh cannot persist a wipe. A file
+        // that still exists and holds no rows still scans as zero rows.
+        let table = reject_empty_listing(
+            table,
+            pruning,
+            table_path,
+            self.dataset_name.clone(),
+            self.extension.clone(),
+        );
         match self.schema_drift_guard() {
             Some(guard) => FileSchemaDriftLayer::over(table, guard),
             None => table,
@@ -290,6 +309,61 @@ impl ListingTableTemplate {
                 Arc::clone(&self.options.format),
             )
         })
+    }
+}
+
+/// Stacks the empty-listing guard over a single-object table that does not go
+/// through [`ListingTableTemplate::wrap`] (the S3 single-file version cache). A
+/// deleted object (`404 NoSuchKey`) lists nothing, so the scan fails rather than
+/// refreshing the acceleration to zero rows.
+fn reject_empty_single_object(
+    below: Arc<dyn TableProvider>,
+    table_path: ListingTableUrl,
+    dataset_name: String,
+    extension: String,
+) -> Arc<dyn TableProvider> {
+    FreshFileListingLayer::over_rejecting_empty(
+        below,
+        vec![table_path],
+        dataset_name,
+        move |meta: &ObjectMeta| listed_object_is_data_file(meta, &extension),
+    )
+}
+
+/// Stacks the empty-listing guard over `table`, or over `pruning` when the dataset
+/// has `_location` metadata. A scan the pruning table answers by `head()`ing the
+/// named objects skips the guard's listing, so it needs no list call (or list
+/// permission) it did not need before.
+fn reject_empty_listing(
+    table: Arc<ListingTable>,
+    pruning: Option<Arc<LocationPruningListingTable>>,
+    table_path: ListingTableUrl,
+    dataset_name: String,
+    extension: String,
+) -> Arc<dyn TableProvider> {
+    let is_data_file = move |meta: &ObjectMeta| listed_object_is_data_file(meta, &extension);
+    match pruning {
+        Some(pruning) => {
+            let skips: ScanSkipsListing = {
+                let pruning = Arc::clone(&pruning);
+                Arc::new(move |filters: &[datafusion_expr::Expr]| {
+                    pruning.answers_without_listing(filters)
+                })
+            };
+            FreshFileListingLayer::over_rejecting_empty_unless(
+                pruning,
+                vec![table_path],
+                dataset_name,
+                is_data_file,
+                Some(skips),
+            )
+        }
+        None => FreshFileListingLayer::over_rejecting_empty(
+            table,
+            vec![table_path],
+            dataset_name,
+            is_data_file,
+        ),
     }
 }
 
@@ -338,6 +412,17 @@ impl LocationPruningListingTable {
     /// through to `inner`.
     fn has_location_column(&self) -> bool {
         self.inner.schema().field_with_name("_location").is_ok()
+    }
+
+    /// Whether [`TableProvider::scan`] answers `filters` without listing the prefix:
+    /// an unsatisfiable pushed-down filter, or `_location` predicates it `head()`s.
+    fn answers_without_listing(&self, filters: &[datafusion_expr::Expr]) -> bool {
+        filters.iter().any(|filter| {
+            matches!(
+                filter,
+                datafusion_expr::Expr::Literal(ScalarValue::Boolean(None | Some(false)), _)
+            )
+        }) || (self.has_location_column() && extract_location_predicates(filters).is_some())
     }
 
     fn partition_column_types(&self) -> &[(String, datafusion::arrow::datatypes::DataType)] {
@@ -1046,7 +1131,7 @@ pub trait ListingTableConnector: DataConnector {
     /// unstructured formats. It supports the following tabular formats:
     ///  - parquet
     ///  - orc
-    ///  - vortex (not available on Windows)
+    ///  - vortex
     ///  - csv
     ///
     /// For tabular formats, file options can also be specified in the [`Dataset`]'s `param`s.
@@ -1084,6 +1169,22 @@ pub trait ListingTableConnector: DataConnector {
             params,
             detected_extension.and_then(|ext| ext.compression),
         )?;
+
+        // An explicitly empty `file_format` (for example `""`, or a secret
+        // reference that resolved to nothing) is a configuration error. It
+        // used to fall through to the unknown-format text-table path and load
+        // a CSV as a one-row document table while the dataset reported Ready.
+        if file_format_param
+            .as_deref()
+            .is_some_and(|format| format.trim().is_empty())
+        {
+            return Err(crate::DataConnectorError::InvalidConfiguration {
+                dataconnector: format!("{self}"),
+                message: empty_file_format_message(dataset, params),
+                connector_component: ConnectorComponent::from(dataset),
+                source: "Empty file format".into(),
+            });
+        }
 
         // Annotate before `?` so rustc unifies each arm as `Arc<dyn FileFormat>`
         // instead of pinning the match to the first (`CsvFormat`) arm.
@@ -1176,7 +1277,6 @@ pub trait ListingTableConnector: DataConnector {
                     file_compression_type,
                 ),
             )),
-            #[cfg(not(windows))]
             (Some("vortex"), _) | (None, Some("vortex")) => Ok((
                 Some(
                     VortexFormatFactory::new()
@@ -1285,7 +1385,6 @@ pub trait ListingTableConnector: DataConnector {
                             FileCompressionType::UNCOMPRESSED,
                         ),
                     )),
-                    #[cfg(not(windows))]
                     Some("vortex") => Ok((
                         Some(
                             VortexFormatFactory::new()
@@ -1463,7 +1562,11 @@ pub trait ListingTableConnector: DataConnector {
     {
         let mut format = SpiceJsonFormat::default()
             .with_format(default_format)
-            .with_file_compression_type(file_compression_type);
+            .with_file_compression_type(file_compression_type)
+            .with_source(
+                dataset.name.to_string(),
+                connector_docs_page(&format!("{self}")),
+            );
 
         if let ExposedParamLookup::Present(infer_max_rec_str) =
             params.get("schema_infer_max_records").expose()
@@ -1674,7 +1777,7 @@ pub trait ListingTableConnector: DataConnector {
         crate::DataConnectorError::UnableToConnectInternal {
             dataconnector: format!("{self}"),
             connector_component: ConnectorComponent::from(dataset),
-            source: error.into(),
+            source: self.get_params().redact_error_source(error.into()),
         }
     }
 
@@ -1726,18 +1829,22 @@ pub trait ListingTableConnector: DataConnector {
         ))
     }
 
+    /// The listing table for `dataset`. Its schema is inferred from the source files under
+    /// `memory_pool`, the runtime's query memory pool, since inference can hold a file
+    /// whole (a JSON document is parsed whole).
     async fn create_listing_table(
         &self,
         dataset: &DatasetSpec,
         url: &Url,
         extension: &str,
         file_format: Arc<dyn FileFormat>,
+        memory_pool: &Arc<dyn MemoryPool>,
     ) -> DataConnectorResult<Arc<dyn TableProvider>>
     where
         Self: Display,
     {
         let template = self
-            .listing_table_template(dataset, url, extension, file_format)
+            .listing_table_template(dataset, url, extension, file_format, memory_pool)
             .await?;
 
         // This shouldn't error because `listing_table_template` already parsed the same URL.
@@ -1780,7 +1887,14 @@ pub trait ListingTableConnector: DataConnector {
                 Some(guard) => cached_table.with_schema_drift_guard(guard),
                 None => cached_table,
             };
-            return Ok(Arc::new(cached_table));
+            // This table skips `template.wrap`, so it needs the same guard: a deleted
+            // object must fail the refresh, not replace the acceleration with zero rows.
+            return Ok(reject_empty_single_object(
+                Arc::new(cached_table),
+                table_path,
+                dataset.name.to_string(),
+                template.extension.clone(),
+            ));
         }
 
         Ok(template.wrap(table_arc, table_path))
@@ -1799,6 +1913,7 @@ pub trait ListingTableConnector: DataConnector {
         url: &Url,
         extension: &str,
         file_format: Arc<dyn FileFormat>,
+        memory_pool: &Arc<dyn MemoryPool>,
     ) -> DataConnectorResult<ListingTableTemplate>
     where
         Self: Display,
@@ -1815,13 +1930,28 @@ pub trait ListingTableConnector: DataConnector {
 
         let object_store = self.get_object_store(dataset)?;
 
-        let ctx: SessionContext = self.get_session_context();
+        // Inference reads source files, holding a JSON document whole, so it is charged to
+        // the runtime's query memory pool rather than to an unbounded one of its own.
+        let ctx = self.get_session_context();
+        let runtime_env = RuntimeEnvBuilder::from_runtime_env(&ctx.runtime_env())
+            .with_memory_pool(Arc::clone(memory_pool))
+            .build_arc()
+            .boxed()
+            .context(crate::InternalSnafu {
+                dataconnector: format!("{self}"),
+                connector_component: ConnectorComponent::from(dataset),
+                code: "LTC-RP-RTE".to_string(), // ListingTableConnector-ReadProvider-RuntimeEnv
+            })?;
+        let ctx = SessionContext::new_with_config_rt(ctx.copied_config(), runtime_env);
         let params = self.get_params();
         let displayed_extension = if params.secret_source("file_extension").is_some() {
             params.display_value("file_extension", extension)
         } else {
             extension.to_string()
         };
+
+        // `table_path` can carry connector secrets in its fragment; use this for anything displayed.
+        let sensitive_table_path = SensitiveListingTableUrl::new(table_path.clone(), url.clone());
 
         let (schema_infer_url, schema_infer_meta) =
             if table_path.is_collection() && listing_extension_is_orc(extension) {
@@ -1833,37 +1963,34 @@ pub trait ListingTableConnector: DataConnector {
                     dataset,
                     extension,
                     &displayed_extension,
-                    table_path.clone(),
+                    &sensitive_table_path,
                     &ctx,
                     &object_store,
                 )
                 .await?;
-                (
-                    SensitiveListingTableUrl::new(table_path.clone(), url.clone()),
-                    None,
-                )
+                (sensitive_table_path.clone(), None)
             } else if let Some(url) = dataset.params.get("schema_source_path") {
                 let url = self.get_object_store_url(dataset, Some(url))?;
-                let schema_infer_url = ListingTableUrl::parse(&url).boxed().context(
-                    crate::UnableToGetSchemaInternalSnafu {
-                        dataconnector: format!("{self}"),
-                        connector_component: ConnectorComponent::from(dataset),
-                    },
-                )?;
+                let schema_infer_url = SensitiveListingTableUrl::new(
+                    ListingTableUrl::parse(&url).boxed().context(
+                        crate::UnableToGetSchemaInternalSnafu {
+                            dataconnector: format!("{self}"),
+                            connector_component: ConnectorComponent::from(dataset),
+                        },
+                    )?,
+                    url,
+                );
                 let schema_infer_meta = verify_schema_source_path(
                     format!("{self}"),
                     dataset,
                     extension,
                     &displayed_extension,
-                    schema_infer_url.clone(),
+                    &schema_infer_url,
                     &ctx,
                     &object_store,
                 )
                 .await?;
-                (
-                    SensitiveListingTableUrl::new(schema_infer_url, url),
-                    schema_infer_meta,
-                )
+                (schema_infer_url, schema_infer_meta)
             } else {
                 // Get the last modified object for the provided ObjectStore to infer the schema.
                 // Report an error if no files matching required extension are found.
@@ -1872,7 +1999,7 @@ pub trait ListingTableConnector: DataConnector {
                     dataset,
                     extension,
                     &displayed_extension,
-                    table_path.clone(),
+                    &sensitive_table_path,
                     &ctx,
                     &object_store,
                 )
@@ -1894,6 +2021,11 @@ pub trait ListingTableConnector: DataConnector {
             name = dataset.name,
             sanitized_url = schema_infer_url.sanitized_url(),
         );
+
+        // Headered CSV is read by column name. Wrap here, not in
+        // `get_file_format_and_extension`, so Hugging Face can still downcast
+        // the unwrapped `CsvFormat` for its positional commit check.
+        let file_format = HeaderProjectedCsvFormat::wrap(file_format);
 
         // `target_partitions` and `collect_statistics` are read from the scanning
         // session's config at scan time, so they are no longer copied onto the options.
@@ -1939,41 +2071,61 @@ pub trait ListingTableConnector: DataConnector {
                 },
             })?;
 
+        let resolved_schema = with_declared_types(
+            resolved_schema,
+            dataset.schema.as_deref(),
+            file_format.as_ref(),
+        );
         let expanded_schema = Arc::new(expand_views_schema(&resolved_schema));
 
         options = add_metadata_columns_if_required(options, url, &expanded_schema, dataset);
 
         // If we should infer partitions and the path is a folder, infer the partitions from the folder structure.
         if dataset.get_param("hive_partitioning_enabled", false) && table_path.is_collection() {
-            let inferred_partitions = match schema_infer_meta {
-                Some(meta) => infer_partitions_with_types_from_files(&table_path, &[meta]),
-                None if format_selected_data_suffix(extension).is_some() => {
-                    match list_matching_listing_files(
-                        &ctx.state(),
-                        &table_path,
-                        object_store.as_ref(),
-                        extension,
-                        10,
-                    )
-                    .await
-                    {
-                        Ok(files) => infer_partitions_with_types_from_files(&table_path, &files),
-                        Err(e) => {
-                            tracing::debug!(
-                                "Failed to list files for partition inference for {table_path:?}: {e}"
-                            );
-                            Ok(Vec::new())
+            let schema_source_partitions = schema_infer_meta
+                .as_ref()
+                .and_then(|meta| infer_partitions_with_types_from_hive_file(&table_path, meta));
+            let inferred_partitions = if let Some(partitions) = schema_source_partitions {
+                // The `schema_source_path` file sits in the partition layout under
+                // `table_path`, so its directories name the partitions without a listing.
+                Ok(partitions)
+            } else if schema_infer_meta.is_some()
+                || format_selected_data_suffix(extension).is_some()
+            {
+                // Infer from the data files under `table_path`. `schema_source_path` replaces
+                // only the file schema, so its file is skipped if it is under `table_path`.
+                match list_matching_listing_files(
+                    &ctx.state(),
+                    &table_path,
+                    object_store.as_ref(),
+                    extension,
+                    PARTITION_INFER_FILE_LIMIT + 1,
+                )
+                .await
+                {
+                    Ok(mut files) => {
+                        if let Some(schema_file) = &schema_infer_meta {
+                            files.retain(|file| file.location != schema_file.location);
                         }
+                        files.truncate(PARTITION_INFER_FILE_LIMIT);
+                        infer_partitions_with_types_from_files(&table_path, &files)
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "Failed to list files for partition inference for {}: {e}",
+                            sensitive_table_path.sanitized_url()
+                        );
+                        Ok(Vec::new())
                     }
                 }
-                None => {
-                    infer_partitions_with_types_prefix(&ctx.state(), &table_path, extension).await
-                }
+            } else {
+                infer_partitions_with_types_prefix(&ctx.state(), &table_path, extension).await
             };
             match inferred_partitions {
                 Ok(partitions) => {
                     tracing::debug!(
-                        "Inferred partitions for {table_path:?}: {:?}",
+                        "Inferred partitions for {}: {:?}",
+                        sensitive_table_path.sanitized_url(),
                         partitions
                             .iter()
                             .map(|(k, _)| k.as_str())
@@ -1983,7 +2135,10 @@ pub trait ListingTableConnector: DataConnector {
                 }
                 Err(e) => {
                     // This might not be an error, it could be that the table is not partitioned.
-                    tracing::debug!("Failed to infer partitions for {table_path:?}: {e}");
+                    tracing::debug!(
+                        "Failed to infer partitions for {}: {e}",
+                        sensitive_table_path.sanitized_url()
+                    );
                 }
             }
         }
@@ -2103,7 +2258,7 @@ impl<T: ListingTableConnector + Display> DataConnector for T {
 
     async fn read_provider(
         &self,
-        _context: &dyn ConnectorContext,
+        context: &dyn ConnectorContext,
         dataset: &DatasetSpec,
     ) -> DataConnectorResult<Arc<dyn TableProvider>> {
         ListingTableConnector::validate_dataset(self, dataset)?;
@@ -2119,10 +2274,28 @@ impl<T: ListingTableConnector + Display> DataConnector for T {
             }
             Some(file_format) => {
                 // Structured tabular data, use a [`ListingTable`].
-                self.create_listing_table(dataset, &url, &extension, file_format)
+                let memory_pool = Arc::clone(
+                    &context
+                        .datafusion_session_context()
+                        .runtime_env()
+                        .memory_pool,
+                );
+                self.create_listing_table(dataset, &url, &extension, file_format, &memory_pool)
                     .await
             }
         }
+    }
+
+    async fn object_store_scope(
+        &self,
+        dataset: &DatasetSpec,
+    ) -> DataConnectorResult<Option<crate::ObjectStoreScope>> {
+        let store_url = self.get_object_store_url(dataset, None)?;
+        let (_, listing_suffix) = self.get_file_format_and_extension(dataset).await?;
+        Ok(Some(crate::ObjectStoreScope {
+            store_url,
+            listing_suffix: listing_suffix.as_str().to_string(),
+        }))
     }
 
     async fn register_object_stores(
@@ -2405,6 +2578,67 @@ fn listing_suffix(
     }
 }
 
+/// `inferred` with each column that the dataset declares in `columns[].type` and that inference
+/// saw no value of given its declared type, for a format whose reader decodes text values into
+/// the file schema's types (JSON and CSV). Their inference reads only a sample of records, so a
+/// field that is empty in every sampled record is inferred as `Null`: the JSON reader then
+/// rejects the first later value and the CSV reader reads it as NULL. A column that inference
+/// typed from its values keeps that type, so a dataset that loads today reads the same types.
+/// Parquet, ORC and Vortex files store their own types.
+fn with_declared_types(
+    inferred: SchemaRef,
+    declared: Option<&Schema>,
+    format: &dyn FileFormat,
+) -> SchemaRef {
+    let decodes_text = format.downcast_ref::<HeaderProjectedCsvFormat>().is_some()
+        || format.downcast_ref::<CsvFormat>().is_some()
+        || format.downcast_ref::<JsonFormat>().is_some()
+        || format.downcast_ref::<SpiceJsonFormat>().is_some();
+    let Some(declared) = declared.filter(|_| decodes_text) else {
+        return inferred;
+    };
+    let fields: Vec<Field> = inferred
+        .fields()
+        .iter()
+        .map(|field| match declared.field_with_name(field.name()) {
+            Ok(declared) if inferred_from_no_values(field.data_type(), declared.data_type()) => {
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(declared.data_type().clone())
+            }
+            _ => field.as_ref().clone(),
+        })
+        .collect();
+    Arc::new(Schema::new_with_metadata(
+        fields,
+        inferred.metadata().clone(),
+    ))
+}
+
+/// Whether inference saw no value of a column it typed `inferred`, and `declared` has its shape:
+/// `inferred` is `Null`, or a list or struct made only of `Null` (an array that is empty in every
+/// sampled record infers a list of `Null`) and `declared` is a list or struct of the same names.
+fn inferred_from_no_values(inferred: &DataType, declared: &DataType) -> bool {
+    match (inferred, declared) {
+        (DataType::Null, _) => true,
+        (
+            DataType::List(inferred)
+            | DataType::LargeList(inferred)
+            | DataType::FixedSizeList(inferred, _),
+            DataType::List(declared)
+            | DataType::LargeList(declared)
+            | DataType::FixedSizeList(declared, _),
+        ) => inferred_from_no_values(inferred.data_type(), declared.data_type()),
+        (DataType::Struct(inferred), DataType::Struct(declared)) => inferred.iter().all(|field| {
+            declared.find(field.name()).is_some_and(|(_, declared)| {
+                inferred_from_no_values(field.data_type(), declared.data_type())
+            })
+        }),
+        _ => false,
+    }
+}
+
 fn default_jsonl_extension(
     file_format_param: Option<&str>,
     inferred_file_extension: Option<&str>,
@@ -2443,7 +2677,6 @@ fn structured_file_formats() -> Vec<&'static str> {
         "auto", "csv", "json", "jsonl", "ldjson", "ndjson", "orc", "parquet", "soda", "socrata",
         "tsv",
     ];
-    #[cfg(not(windows))]
     formats.push("vortex");
     formats
 }
@@ -2580,6 +2813,19 @@ fn adjacent_transposition_match(typo: &str, valid: &[&str]) -> Option<String> {
     None
 }
 
+/// Error message for an explicitly empty `file_format`, naming the secret
+/// reference when the value came from one.
+fn empty_file_format_message(dataset: &DatasetSpec, params: &Parameters) -> String {
+    let valid_list = valid_listing_file_formats().join(", ");
+    let dataset_name = dataset.name.to_string();
+    let source_clause = params
+        .secret_source("file_format")
+        .map_or_default(|source| format!(" (it came from {source})"));
+    format!(
+        "The `file_format` parameter for dataset '{dataset_name}' is empty{source_clause}. Set it to one of: {valid_list}, or remove it to infer the format from the file extension. See: https://spiceai.org/docs/components/data-connectors#object-store-file-formats"
+    )
+}
+
 fn unknown_file_format_message(dataset: &DatasetSpec, params: &Parameters, format: &str) -> String {
     let valid = valid_listing_file_formats();
     let valid_list = valid.join(", ");
@@ -2591,8 +2837,7 @@ fn unknown_file_format_message(dataset: &DatasetSpec, params: &Parameters, forma
     };
     let suggestion = if suggest {
         closest_file_format(format, &structured_file_formats())
-            .map(|hint| format!(" Did you mean `{hint}`?"))
-            .unwrap_or_default()
+            .map_or_default(|hint| format!(" Did you mean `{hint}`?"))
     } else {
         String::new()
     };
@@ -2616,8 +2861,7 @@ fn unknown_file_format_fallback_warning(
         None => (String::new(), false),
     };
     let suggestion = if suggest {
-        hint.map(|hint| format!(" Did you mean `{hint}`?"))
-            .unwrap_or_default()
+        hint.map_or_default(|hint| format!(" Did you mean `{hint}`?"))
     } else {
         String::new()
     };
@@ -2641,14 +2885,16 @@ async fn get_last_modified(
     dataset: &DatasetSpec,
     extension: &str,
     displayed_extension: &str,
-    table_path: ListingTableUrl,
+    table_path: &SensitiveListingTableUrl,
     ctx: &SessionContext,
     object_store: &Arc<dyn ObjectStore>,
 ) -> DataConnectorResult<ObjectMeta> {
-    tracing::debug!("Detecting the most recently modified object for the path: {table_path}");
+    let display_path = table_path.sanitized_url();
+    tracing::debug!("Detecting the most recently modified object for the path: {display_path}");
 
     let state = ctx.state();
     let mut file_stream = table_path
+        .expose_sensitive_url()
         .list_all_files(&state, object_store, "")
         .await
         .map_err(|err| DataConnectorError::UnableToConnectInternal {
@@ -2679,13 +2925,13 @@ async fn get_last_modified(
         #[expect(clippy::cast_precision_loss)]
         if file_count % 1_000_000 == 0 {
             tracing::debug!(
-                "Continuing to process {table_path} metadata... {file_count} objects processed so far, representing a total size of: {:.2} GiB",
+                "Continuing to process {display_path} metadata... {file_count} objects processed so far, representing a total size of: {:.2} GiB",
                 total_size as f64 / BYTES_PER_GIB
             );
         }
 
         if let Some(file_ext) = detect_file_extension_from_path(file.location.as_ref()) {
-            found_extensions.insert(file_ext.file_extension.clone());
+            found_extensions.insert(file_ext.file_extension);
         } else if !found_extensions.contains(NO_EXTENSION_SENTINEL) {
             // Hive `_committed_*` / `000000_0` objects share one sentinel so
             // the mismatch-error summary stays bounded on large tables.
@@ -2741,12 +2987,13 @@ async fn verify_schema_source_path(
     dataset: &DatasetSpec,
     extension: &str,
     displayed_extension: &str,
-    schema_source_path: ListingTableUrl,
+    schema_source_path: &SensitiveListingTableUrl,
     ctx: &SessionContext,
     object_store: &Arc<dyn ObjectStore>,
 ) -> DataConnectorResult<Option<ObjectMeta>> {
+    let display_path = schema_source_path.sanitized_url();
     tracing::debug!(
-        "Verifying dataset {table_name} schema source path is valid: {schema_source_path}",
+        "Verifying dataset {table_name} schema source path is valid: {display_path}",
         table_name = dataset.name
     );
 
@@ -2754,6 +3001,7 @@ async fn verify_schema_source_path(
     // Intentionally not passing the `file_extension` parameter to `list_all_files` because we want to
     // short-circuit the listing process if we need to iterate over too many files.
     let mut file_stream = schema_source_path
+        .expose_sensitive_url()
         .list_all_files(&state, object_store, "")
         .await
         .map_err(|err| DataConnectorError::UnableToConnectInternal {
@@ -2783,7 +3031,7 @@ async fn verify_schema_source_path(
             // We've reached the limit of files to scan, but have not found any with the expected extension.
             // We do warning, not an error, as the dataset might have a large number of files.
             tracing::warn!(
-                "Failed to find any files matching the extension '{displayed_extension}' at the specified path `{schema_source_path}` after scanning {SCHEMA_SOURCE_PATH_FILE_SCAN_LIMIT} files. Ensure the `schema_source_path` is correct."
+                "Failed to find any files matching the extension '{displayed_extension}' at the specified path `{display_path}` after scanning {SCHEMA_SOURCE_PATH_FILE_SCAN_LIMIT} files. Ensure the `schema_source_path` is correct."
             );
             return Ok(None);
         }
@@ -2793,7 +3041,7 @@ async fn verify_schema_source_path(
         dataconnector: dataconnector.clone(),
         connector_component: ConnectorComponent::from(dataset),
         message: format!(
-            "Failed to find any files matching the extension '{displayed_extension}' at the specified path `{schema_source_path}`. Verify that `schema_source_path` is correct and try again."
+            "Failed to find any files matching the extension '{displayed_extension}' at the specified path `{display_path}`. Verify that `schema_source_path` is correct and try again."
         ),
     })
 }
@@ -3069,9 +3317,19 @@ fn sanitize_url(mut url: Url) -> Url {
 
 /// Wrapper struct that contains a potentially sensitive URL with fragments containing secrets,
 /// and a sanitized URL without the fragments that can be used for logging and error messages.
+///
+/// `Display` shows only the sanitized URL. There is deliberately no `Debug`, because the
+/// sensitive URL would print with it.
+#[derive(Clone)]
 struct SensitiveListingTableUrl {
     sensitive_url: ListingTableUrl,
     sanitized_url: Url,
+}
+
+impl Display for SensitiveListingTableUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(&self.sanitized_url, f)
+    }
 }
 
 impl SensitiveListingTableUrl {
@@ -3160,6 +3418,16 @@ fn parquet_page_index_options(app: &Arc<App>) -> ParquetPageIndexOptions {
             );
             ParquetPageIndexOptions::default()
         }
+    }
+}
+
+/// The connector's documentation page under `components/data-connectors/`, which an
+/// error about one of its files links: the connector's name, except where its page is
+/// named for the scheme users write.
+fn connector_docs_page(connector: &str) -> String {
+    match connector {
+        "http_listing" => "https".to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -3307,6 +3575,11 @@ mod tests {
 
     const TEST_PARAMETERS: &[ParameterSpec] = LISTING_TABLE_PARAMETERS;
 
+    const HTTP_SECRET_PARAMETERS: &[ParameterSpec] = &[
+        ParameterSpec::component("password").secret(),
+        ParameterSpec::component("token").secret(),
+    ];
+
     fn setup_connector(
         path: String,
         params: HashMap<String, String>,
@@ -3327,6 +3600,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handle_object_store_error_redacts_http_401_secret() {
+        const TOKEN: &str = "tok-secret-1-CANARY";
+        const PASSWORD: &str = "hunter2-CANARY-PW";
+        let connector = TestConnector {
+            params: Parameters::new(
+                vec![
+                    ("password".to_string(), PASSWORD.to_string().into()),
+                    ("token".to_string(), TOKEN.to_string().into()),
+                ],
+                "http",
+                HTTP_SECRET_PARAMETERS,
+            )
+            .with_secret_sources(HashMap::from([
+                (
+                    "password".to_string(),
+                    "${secrets:HTTP_PASSWORD}".to_string(),
+                ),
+                ("token".to_string(), "${secrets:HTTP_TOKEN}".to_string()),
+            ])),
+        };
+        let dataset = DatasetSpec::new(
+            "https://httpbin.org/status/401",
+            TableReference::bare("http401"),
+        );
+        let body = format!(
+            "Server returned non-2xx status code: 401 Unauthorized: \
+             invalid token {TOKEN} for user (password={PASSWORD})"
+        );
+        let error = object_store::Error::Generic {
+            store: "HTTP",
+            source: body.into(),
+        };
+        let message = connector
+            .handle_object_store_error(&dataset, error)
+            .to_string();
+        assert!(
+            !message.contains(TOKEN),
+            "resolved HTTP token leaked in dataset error: {message}"
+        );
+        assert!(
+            !message.contains(PASSWORD),
+            "resolved HTTP password leaked in dataset error: {message}"
+        );
+        assert!(
+            message.contains("401") || message.contains("Unauthorized"),
+            "redacted error should still name the HTTP failure: {message}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_get_file_format_and_extension_require_file_format() {
         let (connector, dataset) = setup_connector("test:test/".to_string(), HashMap::new());
 
@@ -3337,6 +3660,72 @@ mod tests {
                 "Cannot setup the dataset test (TestConnector) with an invalid configuration. The required 'file_format' parameter is missing. Ensure the parameter is provided, and try again."
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn test_empty_file_format_is_rejected_not_loaded_as_text() {
+        // An empty `file_format` used to fall through to the text-table path,
+        // so a CSV loaded as a one-row `location`/`content` table.
+        for format in ["", "  "] {
+            let (connector, dataset, _dir) = setup_listed_connector(&["nation.csv"], format);
+            let err = connector
+                .get_file_format_and_extension(&dataset)
+                .await
+                .expect_err("an empty file_format must fail dataset setup");
+            let message = err.to_string();
+            assert!(
+                message.contains("The `file_format` parameter for dataset 'test' is empty"),
+                "{message}"
+            );
+            assert!(
+                message.contains("csv"),
+                "must list valid formats: {message}"
+            );
+        }
+
+        // The same CSV with an explicit `csv` format is unchanged.
+        let (connector, dataset, _dir) = setup_listed_connector(&["nation.csv"], "csv");
+        let (file_format, extension) = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .expect("csv resolves");
+        assert!(file_format.is_some(), "csv uses the structured reader");
+        assert_eq!(extension, ".csv");
+    }
+
+    #[tokio::test]
+    async fn test_empty_file_format_from_secret_names_the_reference() {
+        const REFERENCE: &str = "${ secrets:FMT }";
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("nation.csv"), "a\n1\n").expect("write csv");
+        let connector = TestConnector {
+            params: Parameters::new(
+                to_secret_map(HashMap::from([("file_format".to_string(), String::new())]))
+                    .into_iter()
+                    .collect(),
+                "test",
+                TEST_PARAMETERS,
+            )
+            .with_secret_sources(HashMap::from([(
+                "file_format".to_string(),
+                REFERENCE.to_string(),
+            )])),
+        };
+        let dataset = DatasetSpec::new(
+            format!("file://{}/nation.csv", dir.path().display()),
+            TableReference::bare("test"),
+        );
+
+        let err = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .expect_err("an empty secret-derived file_format must fail");
+        let message = err.to_string();
+        assert!(message.contains("is empty"), "{message}");
+        assert!(
+            message.contains(REFERENCE),
+            "must name the reference: {message}"
+        );
     }
 
     fn setup_listed_connector(
@@ -4215,7 +4604,14 @@ mod tests {
             .expect("csv plus file_extension must resolve");
         let file_format = file_format.expect("csv must use the listing-table path");
         let err = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect_err("secret-derived file_extension with no matching files must fail");
         assert_error_hides_canary(&err, "CANARYPGPW7731", REFERENCE);
@@ -4247,7 +4643,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_get_file_format_and_extension_detect_vortex_extension() {
         let (connector, dataset) = setup_connector("test:test.vortex".to_string(), HashMap::new());
@@ -4261,7 +4656,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_get_file_format_and_extension_auto_detects_vortex() {
         let mut params = HashMap::new();
@@ -4385,6 +4779,1023 @@ mod tests {
         } else {
             panic!("Unexpected error");
         }
+    }
+
+    #[tokio::test]
+    async fn get_file_format_and_extension_keeps_unwrapped_csv_format() {
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "csv".to_string());
+        let (connector, dataset) = setup_connector("test:test.csv".to_string(), params);
+        let (Some(file_format), _) = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .expect("csv format")
+        else {
+            panic!("expected a CSV file format");
+        };
+        assert!(
+            file_format.as_ref().downcast_ref::<CsvFormat>().is_some(),
+            "Hugging Face downcasts CsvFormat from get_file_format_and_extension"
+        );
+        assert!(
+            file_format
+                .as_ref()
+                .downcast_ref::<HeaderProjectedCsvFormat>()
+                .is_none()
+        );
+    }
+
+    fn write_events_csv(path: &std::path::Path, header: &str, rows: &[&str]) {
+        let mut text = String::from(header);
+        text.push('\n');
+        for row in rows {
+            text.push_str(row);
+            text.push('\n');
+        }
+        std::fs::write(path, text).expect("write csv");
+    }
+
+    async fn csv_listing_sums(
+        provider: Arc<dyn TableProvider>,
+        refresh: bool,
+    ) -> (Option<i64>, Option<i64>) {
+        let mut config = datafusion::prelude::SessionConfig::new();
+        if refresh {
+            data_components::file_schema_drift::mark_acceleration_refresh(&mut config);
+        }
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_table("events", provider)
+            .expect("register listing table");
+        let batches = ctx
+            .sql("SELECT sum(amount_cents), sum(user_id) FROM events")
+            .await
+            .expect("sql")
+            .collect()
+            .await
+            .expect("collect");
+        let batch = &batches[0];
+        let amounts = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("amount_cents");
+        let users = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("user_id");
+        (
+            (!amounts.is_null(0)).then(|| amounts.value(0)),
+            (!users.is_null(0)).then(|| users.value(0)),
+        )
+    }
+
+    /// `(event_id, "user.name")` for every row of a flattened JSON listing,
+    /// ordered by `event_id`.
+    async fn json_user_names(
+        provider: Arc<dyn TableProvider>,
+        refresh: bool,
+    ) -> Vec<(i64, Option<String>)> {
+        let mut config = datafusion::prelude::SessionConfig::new();
+        if refresh {
+            data_components::file_schema_drift::mark_acceleration_refresh(&mut config);
+        }
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_table("events", provider)
+            .expect("register listing table");
+        let batches = ctx
+            .sql(r#"SELECT event_id, "user.name" FROM events ORDER BY event_id"#)
+            .await
+            .expect("sql")
+            .collect()
+            .await
+            .expect("collect");
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let ids = arrow::compute::cast(batch.column(0), &DataType::Int64).expect("event_id");
+            let ids = ids
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .expect("event_id as Int64");
+            let names = arrow::compute::cast(batch.column(1), &DataType::Utf8).expect("user.name");
+            let names = names
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .expect("user.name as Utf8");
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    ids.value(row),
+                    (!names.is_null(row)).then(|| names.value(row).to_string()),
+                ));
+            }
+        }
+        rows
+    }
+
+    #[tokio::test]
+    async fn create_listing_table_binds_csv_columns_by_header_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.csv");
+        write_events_csv(
+            &path,
+            "event_id,user_id,region,amount_cents,ts",
+            &["1,10,us,100,t0", "2,20,eu,200,t1"],
+        );
+
+        let table_url = format!("file://{}/", dir.path().display());
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "csv".to_string());
+        let (connector, dataset) = setup_connector(table_url.clone(), params);
+        let url = Url::parse(&table_url).expect("url");
+        let (Some(file_format), extension) = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .expect("csv format")
+        else {
+            panic!("expected a CSV file format");
+        };
+
+        let template = connector
+            .listing_table_template(
+                &dataset,
+                &url,
+                &extension,
+                Arc::clone(&file_format),
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
+            .await
+            .expect("template");
+        assert!(
+            template
+                .options
+                .format
+                .as_ref()
+                .downcast_ref::<HeaderProjectedCsvFormat>()
+                .is_some(),
+            "listing options must wrap a headered CSV so columns bind by name"
+        );
+
+        let provider = connector
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
+            .await
+            .expect("listing table");
+
+        assert_eq!(
+            csv_listing_sums(Arc::clone(&provider), false).await,
+            (Some(300), Some(30))
+        );
+
+        write_events_csv(
+            &path,
+            "event_id,amount_cents,region,user_id,ts",
+            &["1,100,us,10,t0", "2,200,eu,20,t1"],
+        );
+        assert_eq!(
+            csv_listing_sums(Arc::clone(&provider), false).await,
+            (Some(300), Some(30)),
+            "values must follow the header names after a column reorder"
+        );
+
+        write_events_csv(
+            &path,
+            "event_id,user_id,region,amt,ts",
+            &["1,10,us,100,t0", "2,20,eu,200,t1"],
+        );
+        assert_eq!(
+            csv_listing_sums(Arc::clone(&provider), false).await,
+            (None, Some(30)),
+            "a renamed column is NULL on a federated read"
+        );
+
+        let mut config = datafusion::prelude::SessionConfig::new();
+        data_components::file_schema_drift::mark_acceleration_refresh(&mut config);
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_table("events", provider)
+            .expect("register listing table");
+        let message = ctx
+            .sql("SELECT * FROM events")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect_err("a refresh scan must not load NULLs for a renamed column")
+            .to_string();
+        assert!(message.contains("'amount_cents'"), "{message}");
+        assert!(message.contains("Dataset 'test'"), "{message}");
+    }
+
+    async fn gzip(plain: &[u8]) -> Vec<u8> {
+        let owned = bytes::Bytes::copy_from_slice(plain);
+        let stream = futures::stream::once(async move { Ok(owned) }).boxed();
+        let mut encoded = FileCompressionType::GZIP
+            .convert_to_compress_stream(stream)
+            .expect("gzip encoder");
+        let mut acc = Vec::new();
+        while let Some(chunk) = encoded.next().await {
+            acc.extend_from_slice(&chunk.expect("compress"));
+        }
+        acc
+    }
+
+    #[tokio::test]
+    async fn create_listing_table_refuses_a_csv_gz_header_longer_than_the_limit() {
+        // The header record and its `\n` must fit in 1 MiB of decoded bytes.
+        const HEADER_LIMIT: usize = 1024 * 1024;
+        let registered = ",event_id,user_id,region,amount_cents,ts";
+        let rows = "\nx,1,10,us,100,t0\nx,2,20,eu,200,t1\n";
+        let mut long = "n".repeat(HEADER_LIMIT - registered.len());
+        long.push_str(registered);
+        long.push_str(rows);
+        let short = format!("n{registered}{rows}");
+
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "csv".to_string());
+        let (connector, _) = setup_connector(String::new(), params);
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let mut dirs = Vec::new();
+        let mut results = Vec::new();
+        for (name, csv) in [("long_header", long), ("short_header", short)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("events.csv.gz");
+            std::fs::write(&path, gzip(csv.as_bytes()).await).expect("write csv.gz");
+            let table_url = format!("file://{}", path.display());
+            let dataset = DatasetSpec::new(table_url.clone(), TableReference::bare(name));
+            let url = Url::parse(&table_url).expect("url");
+            let (Some(file_format), extension) = connector
+                .get_file_format_and_extension(&dataset)
+                .await
+                .expect("csv format")
+            else {
+                panic!("expected a CSV file format");
+            };
+            assert_eq!(extension, ".csv.gz");
+            results.push(
+                connector
+                    .create_listing_table(&dataset, &url, &extension, file_format, &pool)
+                    .await,
+            );
+            dirs.push(dir);
+        }
+        let mut results = results.into_iter();
+
+        let message = results
+            .next()
+            .expect("long_header result")
+            .expect_err("a header longer than the limit must not load")
+            .to_string();
+        assert!(
+            message.contains(
+                "events.csv.gz': the header record does not end within the first 1048576 decoded bytes"
+            ),
+            "{message}"
+        );
+
+        let provider = results
+            .next()
+            .expect("short_header result")
+            .expect("the other dataset still loads");
+        assert_eq!(
+            csv_listing_sums(provider, false).await,
+            (Some(300), Some(30))
+        );
+    }
+
+    fn write_events_ndjson(path: &std::path::Path, lines: &[&str]) {
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        std::fs::write(path, text).expect("write ndjson");
+    }
+
+    #[tokio::test]
+    async fn create_listing_table_rejects_json_rename_on_refresh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        write_events_ndjson(
+            &path,
+            &[
+                r#"{"event_id":1,"user_id":10,"region":"us","amount_cents":100,"ts":"t0"}"#,
+                r#"{"event_id":2,"user_id":20,"region":"eu","amount_cents":200,"ts":"t1"}"#,
+            ],
+        );
+
+        let table_url = format!("file://{}/", dir.path().display());
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "jsonl".to_string());
+        let (connector, dataset) = setup_connector(table_url.clone(), params);
+        let url = Url::parse(&table_url).expect("url");
+        let (Some(file_format), extension) = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .expect("jsonl format")
+        else {
+            panic!("expected a JSONL file format");
+        };
+
+        let provider = connector
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
+            .await
+            .expect("listing table");
+
+        write_events_ndjson(
+            &path,
+            &[
+                r#"{"event_id":1,"amount_cents":100,"region":"us","user_id":10,"ts":"t0"}"#,
+                r#"{"event_id":2,"amount_cents":200,"region":"eu","user_id":20,"ts":"t1"}"#,
+            ],
+        );
+        assert_eq!(
+            csv_listing_sums(Arc::clone(&provider), false).await,
+            (Some(300), Some(30)),
+            "JSON object keys bind by name after a reorder"
+        );
+
+        write_events_ndjson(
+            &path,
+            &[
+                r#"{"event_id":1,"user_id":10,"region":"us","amt":100,"ts":"t0"}"#,
+                r#"{"event_id":2,"user_id":20,"region":"eu","amt":200,"ts":"t1"}"#,
+            ],
+        );
+        assert_eq!(
+            csv_listing_sums(Arc::clone(&provider), false).await,
+            (None, Some(30)),
+            "a renamed JSON column is NULL on a federated read"
+        );
+
+        let mut config = datafusion::prelude::SessionConfig::new();
+        data_components::file_schema_drift::mark_acceleration_refresh(&mut config);
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_table("events", provider)
+            .expect("register listing table");
+        let message = ctx
+            .sql("SELECT * FROM events")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect_err("a refresh scan must not overwrite accelerated JSON with NULLs")
+            .to_string();
+        assert!(message.contains("'amount_cents'"), "{message}");
+        assert!(message.contains("Dataset 'test'"), "{message}");
+    }
+
+    /// A column that is empty in every record schema inference samples is read with the type
+    /// the dataset declares for it, so a value after the sample loads instead of being decoded
+    /// as `Null`. A declared column that inference typed from its values keeps that type, and
+    /// an undeclared column keeps its inferred type.
+    #[tokio::test]
+    async fn create_listing_table_reads_a_declared_column_with_its_declared_type() {
+        // The default `schema_infer_max_records`: inference reads only these records.
+        const SAMPLED: usize = datafusion::datasource::file_format::DEFAULT_SCHEMA_INFER_MAX_RECORD;
+        let late = SAMPLED + 1;
+        let json: Vec<String> = (1..=late)
+            .map(|id| {
+                let (domain, tags, meta) = if id == late {
+                    ("\"d0.com\"", "[\"a\"]", "\"x\"")
+                } else {
+                    ("null", "[]", "null")
+                };
+                format!(
+                    "{{\"id\":{id},\"domain\":{domain},\"tags\":{tags},\"empty\":[],\
+                     \"meta\":{{\"a\":{meta}}},\"part\":{{\"a\":1,\"b\":null}},\"loose\":{{\"a\":null,\"c\":null}},\
+                     \"other\":null}}"
+                )
+            })
+            .collect();
+        let csv: Vec<String> = (1..=late)
+            .map(|id| format!("{id},{},", if id == late { "d0.com" } else { "" }))
+            .collect();
+        let headed_csv: Vec<String> = std::iter::once("id,domain,other".to_string())
+            .chain(csv.iter().cloned())
+            .collect();
+        let tags_type = DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)));
+        let meta_type = DataType::Struct(arrow_schema::Fields::from(vec![Field::new(
+            "a",
+            DataType::Utf8,
+            true,
+        )]));
+        // Format parameters, file, lines, the names of the `id`, `domain` and `other`
+        // columns, and whether the file has the nested `tags`, `empty`, `meta`, `part` and
+        // `loose` columns.
+        let cases = [
+            (
+                vec![("file_format", "ndjson")],
+                "list.ndjson",
+                json.clone(),
+                ["id", "domain", "other"],
+                true,
+            ),
+            (
+                vec![("file_format", "json")],
+                "list.json",
+                json,
+                ["id", "domain", "other"],
+                true,
+            ),
+            (
+                vec![("file_format", "csv")],
+                "list.csv",
+                headed_csv,
+                ["id", "domain", "other"],
+                false,
+            ),
+            (
+                vec![("file_format", "csv"), ("csv_has_header", "false")],
+                "list.csv",
+                csv,
+                ["column_1", "column_2", "column_3"],
+                false,
+            ),
+        ];
+        for (params, file_name, lines, [id, domain, other], nested) in cases {
+            let label = format!("{params:?}");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join(file_name);
+            std::fs::write(&path, lines.join("\n") + "\n").expect("write file");
+
+            let table_url = format!("file://{}", path.display());
+            let params = params
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect();
+            let (connector, mut dataset) = setup_connector(table_url.clone(), params);
+            let mut declared = vec![
+                Field::new(id, DataType::Utf8, true),
+                Field::new(domain, DataType::Utf8, true),
+            ];
+            if nested {
+                declared.push(Field::new("tags", tags_type.clone(), true));
+                declared.push(Field::new("empty", DataType::Utf8, true));
+                declared.push(Field::new("meta", meta_type.clone(), true));
+                declared.push(Field::new(
+                    "part",
+                    DataType::Struct(arrow_schema::Fields::from(vec![
+                        Field::new("a", DataType::Utf8, true),
+                        Field::new("b", DataType::Utf8, true),
+                    ])),
+                    true,
+                ));
+                declared.push(Field::new("loose", meta_type.clone(), true));
+            }
+            dataset.schema = Some(Arc::new(Schema::new(declared)));
+            let url = Url::parse(&table_url).expect("url");
+            let (Some(format), extension) = connector
+                .get_file_format_and_extension(&dataset)
+                .await
+                .expect("file format")
+            else {
+                panic!("{label}: expected a file format");
+            };
+            let provider = connector
+                .create_listing_table(
+                    &dataset,
+                    &url,
+                    &extension,
+                    format,
+                    &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                        as Arc<dyn MemoryPool>),
+                )
+                .await
+                .expect("listing table");
+
+            let schema = provider.schema();
+            let type_of = |name: &str| {
+                schema
+                    .field_with_name(name)
+                    .unwrap_or_else(|e| panic!("{label}: {e}"))
+                    .data_type()
+                    .clone()
+            };
+            assert_eq!(
+                type_of(domain),
+                DataType::Utf8,
+                "{label}: a declared column inferred as Null has its declared type"
+            );
+            assert_eq!(
+                type_of(id),
+                DataType::Int64,
+                "{label}: a declared column inferred from its values keeps its inferred type"
+            );
+            assert_eq!(
+                type_of(other),
+                DataType::Null,
+                "{label}: an undeclared column keeps its inferred type"
+            );
+            if nested {
+                assert_eq!(
+                    type_of("tags"),
+                    tags_type,
+                    "{label}: a declared list inferred from empty arrays has its declared type"
+                );
+                assert_eq!(
+                    type_of("empty"),
+                    DataType::List(Arc::new(Field::new_list_field(DataType::Null, true))),
+                    "{label}: an empty array keeps its inferred list type when the declared type is not a list"
+                );
+                assert_eq!(
+                    type_of("meta"),
+                    meta_type,
+                    "{label}: a declared struct inferred from null children has its declared type"
+                );
+                let DataType::Struct(part) = type_of("part") else {
+                    panic!("{label}: `part` is a struct");
+                };
+                assert_eq!(
+                    ["a", "b"]
+                        .map(|name| part.find(name).map(|(_, field)| field.data_type().clone())),
+                    [Some(DataType::Int64), Some(DataType::Null)],
+                    "{label}: a declared struct with a child inferred from its values keeps its inferred type"
+                );
+                let DataType::Struct(loose) = type_of("loose") else {
+                    panic!("{label}: `loose` is a struct");
+                };
+                assert_eq!(
+                    ["a", "c"]
+                        .map(|name| loose.find(name).map(|(_, field)| field.data_type().clone())),
+                    [Some(DataType::Null), Some(DataType::Null)],
+                    "{label}: a struct with a child the declared struct lacks keeps its inferred type"
+                );
+            }
+
+            let ctx = SessionContext::new();
+            ctx.register_table("list", provider)
+                .expect("register listing table");
+            let tag = if nested {
+                ", max(tags[1]), max(meta['a']), count(meta['a'])"
+            } else {
+                ""
+            };
+            let batches = ctx
+                .sql(&format!(
+                    "SELECT count(*), count({domain}), max({domain}){tag} FROM list"
+                ))
+                .await
+                .expect("plan")
+                .collect()
+                .await
+                .unwrap_or_else(|e| panic!("{label}: every row loads: {e}"));
+            let batch = &batches[0];
+            let count = |i: usize| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .expect("count")
+                    .value(0)
+            };
+            let string = |i: usize| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<arrow::array::StringArray>()
+                    .expect("max")
+                    .value(0)
+                    .to_string()
+            };
+            assert_eq!(
+                (
+                    count(0),
+                    count(1),
+                    string(2),
+                    nested.then(|| (string(3), string(4), count(5)))
+                ),
+                (
+                    i64::try_from(late).expect("row count"),
+                    1,
+                    "d0.com".to_string(),
+                    nested.then(|| ("a".to_string(), "x".to_string(), 1))
+                ),
+                "{label}"
+            );
+        }
+    }
+
+    const EVENTS_JSON_BASELINE: &[&str] = &[
+        r#"{"event_id":1,"user_id":10,"region":"us","amount_cents":100,"ts":"t0"}"#,
+        r#"{"event_id":2,"user_id":20,"region":"eu","amount_cents":200,"ts":"t1"}"#,
+    ];
+    const EVENTS_JSON_RENAMED: &[&str] = &[
+        r#"{"event_id":1,"user_id":10,"region":"us","amt":100,"ts":"t0"}"#,
+        r#"{"event_id":2,"user_id":20,"region":"eu","amt":200,"ts":"t1"}"#,
+    ];
+
+    fn write_events_json_array(path: &std::path::Path, objects: &[&str]) {
+        std::fs::write(path, format!("[{}]", objects.join(","))).expect("write json array");
+    }
+
+    fn write_events_json_pointer(path: &std::path::Path, objects: &[&str]) {
+        std::fs::write(path, format!(r#"{{"data":[{}]}}"#, objects.join(",")))
+            .expect("write json pointer");
+    }
+
+    async fn assert_listing_json_rename_fails_refresh(
+        label: &str,
+        from: String,
+        params: HashMap<String, String>,
+        file_path: &std::path::Path,
+        write: fn(&std::path::Path, &[&str]),
+    ) {
+        write(file_path, EVENTS_JSON_BASELINE);
+        let (connector, dataset) = setup_connector(from.clone(), params);
+        let url = Url::parse(&from).expect("url");
+        let (Some(file_format), extension) = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: format: {e}"))
+        else {
+            panic!("{label}: expected a JSON file format");
+        };
+
+        let provider = connector
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}: listing table: {e}"));
+
+        assert_eq!(
+            csv_listing_sums(Arc::clone(&provider), true).await,
+            (Some(300), Some(30)),
+            "{label}: last good accelerated read before rename"
+        );
+
+        write(file_path, EVENTS_JSON_RENAMED);
+        assert_eq!(
+            csv_listing_sums(Arc::clone(&provider), false).await,
+            (None, Some(30)),
+            "{label}: a renamed JSON column is NULL on a federated read"
+        );
+
+        let mut config = datafusion::prelude::SessionConfig::new();
+        data_components::file_schema_drift::mark_acceleration_refresh(&mut config);
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_table("events", provider)
+            .expect("register listing table");
+        let message = ctx
+            .sql("SELECT * FROM events")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect_err("a refresh scan must not overwrite accelerated JSON with NULLs")
+            .to_string();
+        assert!(message.contains("'amount_cents'"), "{label}: {message}");
+        assert!(message.contains("Dataset 'test'"), "{label}: {message}");
+        let file_name = file_path.file_name().expect("file name").to_string_lossy();
+        assert!(
+            message.contains(&format!(
+                "'{}/{}'",
+                file_path.parent().expect("parent").display(),
+                file_name
+            )) || message.contains(&format!("'{file_name}'")),
+            "{label}: example file path: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_listing_table_rejects_json_array_rename_on_refresh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.json");
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "json".to_string());
+        assert_listing_json_rename_fails_refresh(
+            "file_format json",
+            format!("file://{}/", dir.path().display()),
+            params,
+            &path,
+            write_events_json_array,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn create_listing_table_rejects_auto_json_rename_on_refresh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.json");
+        assert_listing_json_rename_fails_refresh(
+            "auto-detected json",
+            format!("file://{}", path.display()),
+            HashMap::new(),
+            &path,
+            write_events_json_array,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn create_listing_table_rejects_json_pointer_rename_on_refresh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "jsonl".to_string());
+        params.insert("json_pointer".to_string(), "/data".to_string());
+        assert_listing_json_rename_fails_refresh(
+            "jsonl json_pointer",
+            format!("file://{}/", dir.path().display()),
+            params,
+            &path,
+            write_events_json_pointer,
+        )
+        .await;
+    }
+
+    async fn assert_listing_json_empty_refresh_clears(
+        label: &str,
+        from: String,
+        params: HashMap<String, String>,
+        file_path: &std::path::Path,
+        write: fn(&std::path::Path, &[&str]),
+        write_empty: impl Fn(&std::path::Path),
+    ) {
+        write(file_path, EVENTS_JSON_BASELINE);
+        let (connector, dataset) = setup_connector(from.clone(), params);
+        let url = Url::parse(&from).expect("url");
+        let (Some(file_format), extension) = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: format: {e}"))
+        else {
+            panic!("{label}: expected a JSON file format");
+        };
+
+        let provider = connector
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}: listing table: {e}"));
+
+        assert_eq!(
+            csv_listing_sums(Arc::clone(&provider), true).await,
+            (Some(300), Some(30)),
+            "{label}: last good accelerated read before empty"
+        );
+
+        write_empty(file_path);
+        assert_eq!(
+            csv_listing_sums(Arc::clone(&provider), false).await,
+            (None, None),
+            "{label}: federated empty source has no values"
+        );
+        assert_eq!(
+            csv_listing_sums(Arc::clone(&provider), true).await,
+            (None, None),
+            "{label}: empty source must clear on refresh, not fail"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_listing_table_clears_jsonl_on_empty_refresh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "jsonl".to_string());
+        assert_listing_json_empty_refresh_clears(
+            "jsonl empty",
+            format!("file://{}/", dir.path().display()),
+            params,
+            &path,
+            write_events_ndjson,
+            |p| std::fs::write(p, "\n\n").expect("blank jsonl"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn create_listing_table_clears_json_array_on_empty_refresh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.json");
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "json".to_string());
+        assert_listing_json_empty_refresh_clears(
+            "file_format json empty",
+            format!("file://{}/", dir.path().display()),
+            params,
+            &path,
+            write_events_json_array,
+            |p| write_events_json_array(p, &[]),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn create_listing_table_clears_json_pointer_on_empty_refresh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "jsonl".to_string());
+        params.insert("json_pointer".to_string(), "/data".to_string());
+        assert_listing_json_empty_refresh_clears(
+            "jsonl json_pointer empty",
+            format!("file://{}/", dir.path().display()),
+            params,
+            &path,
+            write_events_json_pointer,
+            |p| write_events_json_pointer(p, &[]),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn create_listing_table_allows_json_sparse_nullable_refresh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        write_events_ndjson(&path, EVENTS_JSON_BASELINE);
+        let table_url = format!("file://{}/", dir.path().display());
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "jsonl".to_string());
+        let (connector, dataset) = setup_connector(table_url.clone(), params);
+        let url = Url::parse(&table_url).expect("url");
+        let (Some(file_format), extension) = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .expect("jsonl format")
+        else {
+            panic!("expected a JSONL file format");
+        };
+        let provider = connector
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
+            .await
+            .expect("listing table");
+
+        write_events_ndjson(
+            &path,
+            &[
+                r#"{"event_id":1,"user_id":10,"region":"us","ts":"t0"}"#,
+                r#"{"event_id":2,"user_id":20,"region":"eu","ts":"t1"}"#,
+            ],
+        );
+        assert_eq!(
+            csv_listing_sums(Arc::clone(&provider), false).await,
+            (None, Some(30)),
+            "omitted amount_cents is NULL on a federated read"
+        );
+        assert_eq!(
+            csv_listing_sums(provider, true).await,
+            (None, Some(30)),
+            "a sparse nullable key must not fail refresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_listing_table_allows_json_unregistered_field_type_change_on_refresh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        write_events_ndjson(&path, EVENTS_JSON_BASELINE);
+        let table_url = format!("file://{}/", dir.path().display());
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "jsonl".to_string());
+        let (connector, dataset) = setup_connector(table_url.clone(), params);
+        let url = Url::parse(&table_url).expect("url");
+        let (Some(file_format), extension) = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .expect("jsonl format")
+        else {
+            panic!("expected a JSONL file format");
+        };
+        let provider = connector
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
+            .await
+            .expect("listing table");
+
+        write_events_ndjson(
+            &path,
+            &[
+                r#"{"event_id":1,"user_id":10,"region":"us","amount_cents":100,"ts":"t0","extra":1}"#,
+                r#"{"event_id":2,"user_id":20,"region":"eu","amount_cents":200,"ts":"t1","extra":{}}"#,
+            ],
+        );
+        assert_eq!(
+            csv_listing_sums(Arc::clone(&provider), false).await,
+            (Some(300), Some(30)),
+            "unregistered extra is ignored on a federated read"
+        );
+        assert_eq!(
+            csv_listing_sums(provider, true).await,
+            (Some(300), Some(30)),
+            "an unregistered field that changes type must not fail refresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_listing_table_allows_json_flatten_null_parent_refresh() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.json");
+        write_events_ndjson(
+            &path,
+            &[
+                r#"{"event_id":1,"user_id":10,"user":{"name":"a"},"amount_cents":100,"ts":"t0"}"#,
+                r#"{"event_id":2,"user_id":20,"user":{"name":"b"},"amount_cents":200,"ts":"t1"}"#,
+            ],
+        );
+        let table_url = format!("file://{}/", dir.path().display());
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "json".to_string());
+        params.insert("flatten_json".to_string(), "true".to_string());
+        let (connector, dataset) = setup_connector(table_url.clone(), params);
+        let url = Url::parse(&table_url).expect("url");
+        let (Some(file_format), extension) = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .expect("flattened json format")
+        else {
+            panic!("expected a JSONL file format");
+        };
+        assert!(
+            file_format
+                .as_ref()
+                .downcast_ref::<SpiceJsonFormat>()
+                .is_some_and(|json| json.options().flatten_json.as_deref() == Some(".")),
+            "listing must enable flatten_json so user.name is a registered column"
+        );
+        let provider = connector
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
+            .await
+            .expect("listing table");
+        assert_eq!(
+            json_user_names(Arc::clone(&provider), false).await,
+            vec![(1, Some("a".to_string())), (2, Some("b".to_string()))],
+            "user.name reads the flattened child while the parent is an object"
+        );
+
+        write_events_ndjson(
+            &path,
+            &[
+                r#"{"event_id":1,"user_id":10,"user":null,"amount_cents":100,"ts":"t0"}"#,
+                r#"{"event_id":2,"user_id":20,"user":null,"amount_cents":200,"ts":"t1"}"#,
+            ],
+        );
+        assert_eq!(
+            json_user_names(Arc::clone(&provider), false).await,
+            vec![(1, None), (2, None)],
+            "a flattened null parent is NULL for user.name on a federated read"
+        );
+        assert_eq!(
+            csv_listing_sums(Arc::clone(&provider), false).await,
+            (Some(300), Some(30)),
+            "registered columns keep their values on a federated read"
+        );
+        assert_eq!(
+            json_user_names(Arc::clone(&provider), true).await,
+            vec![(1, None), (2, None)],
+            "user becoming null in every record is NULL for user.name on refresh"
+        );
+        assert_eq!(
+            csv_listing_sums(provider, true).await,
+            (Some(300), Some(30)),
+            "user becoming null in every record must not fail refresh"
+        );
     }
 
     #[tokio::test]
@@ -4668,7 +6079,7 @@ mod tests {
             &dataset,
             ".orc",
             ".orc",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &store,
         )
@@ -4702,7 +6113,14 @@ mod tests {
         );
 
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("create_listing_table production path");
 
@@ -4825,7 +6243,14 @@ mod tests {
         assert_eq!(extension, ".orc");
 
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("create_listing_table must not publish a schema_source_path prefix schema");
 
@@ -4833,6 +6258,138 @@ mod tests {
             .schema()
             .field_with_name("extra")
             .expect("scan-path merge must keep extra from table/data/id_extra.orc");
+    }
+
+    /// `schema_source_path` replaces only the file schema. The hive partition
+    /// columns still come from the data files under `from`, wherever the schema
+    /// file is.
+    #[tokio::test]
+    async fn create_listing_table_infers_hive_partitions_with_schema_source_path() {
+        use datafusion::parquet::arrow::ArrowWriter;
+
+        fn write_parquet(path: &std::path::Path, batch: &RecordBatch) {
+            std::fs::create_dir_all(path.parent().expect("parent directory"))
+                .expect("create directory");
+            let mut writer = ArrowWriter::try_new(
+                std::fs::File::create(path).expect("create parquet"),
+                batch.schema(),
+                None,
+            )
+            .expect("parquet writer");
+            writer.write(batch).expect("write parquet");
+            writer.close().expect("close parquet");
+        }
+
+        let data_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Float64, false),
+        ]));
+        let schema_with_year = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Float64, false),
+            Field::new("year", DataType::Utf8, true),
+        ]));
+
+        // (schema file path relative to the temp dir, schema of that file)
+        let cases = [
+            ("_schema/events.parquet", &data_schema),
+            ("_schema/events.parquet", &schema_with_year),
+            ("events/_schema/events.parquet", &data_schema),
+            ("events/year=2024/month=01/schema.parquet", &data_schema),
+        ];
+
+        for (schema_file, schema_file_schema) in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            for partition in ["year=2024/month=01", "year=2025/month=02"] {
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&data_schema),
+                    vec![
+                        Arc::new(arrow::array::Int64Array::from(vec![1, 2])),
+                        Arc::new(arrow::array::Float64Array::from(vec![1.5, 2.5])),
+                    ],
+                )
+                .expect("data batch");
+                write_parquet(
+                    &dir.path().join(format!("events/{partition}/part.parquet")),
+                    &batch,
+                );
+            }
+            write_parquet(
+                &dir.path().join(schema_file),
+                &RecordBatch::new_empty(Arc::clone(schema_file_schema)),
+            );
+
+            let table_url = format!("file://{}/events/", dir.path().display());
+            let mut params = HashMap::new();
+            params.insert("file_format".to_string(), "parquet".to_string());
+            let (connector, mut dataset) = setup_connector(table_url.clone(), params);
+            dataset
+                .params
+                .insert("hive_partitioning_enabled".to_string(), "true".to_string());
+            dataset.params.insert(
+                "schema_source_path".to_string(),
+                format!("file://{}/{schema_file}", dir.path().display()),
+            );
+
+            let url = Url::parse(&table_url).expect("table url");
+            let (Some(file_format), extension) = connector
+                .get_file_format_and_extension(&dataset)
+                .await
+                .expect("parquet listing format")
+            else {
+                panic!("expected a parquet file format");
+            };
+            let provider = connector
+                .create_listing_table(
+                    &dataset,
+                    &url,
+                    &extension,
+                    file_format,
+                    &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                        as Arc<dyn MemoryPool>),
+                )
+                .await
+                .expect("create_listing_table production path");
+
+            let schema = provider.schema();
+            for column in ["year", "month"] {
+                assert_eq!(
+                    schema
+                        .fields()
+                        .iter()
+                        .filter(|field| field.name() == column)
+                        .count(),
+                    1,
+                    "schema file {schema_file} must give exactly one {column} column: {schema:?}"
+                );
+            }
+
+            let ctx = SessionContext::new();
+            ctx.register_table("events", provider)
+                .expect("register listing table");
+            let batches = ctx
+                .sql("SELECT year, count(*) AS n FROM events GROUP BY year ORDER BY year")
+                .await
+                .expect("plan group by partition column")
+                .collect()
+                .await
+                .expect("run group by partition column");
+            let mut rows = Vec::new();
+            for batch in &batches {
+                for row in 0..batch.num_rows() {
+                    let year = arrow::util::display::array_value_to_string(batch.column(0), row)
+                        .expect("year renders");
+                    let n = arrow::util::display::array_value_to_string(batch.column(1), row)
+                        .expect("count renders");
+                    rows.push(format!("{year}:{n}"));
+                }
+            }
+            assert_eq!(
+                rows,
+                ["2024:2", "2025:2"],
+                "schema file {schema_file} must not change the partition values"
+            );
+        }
     }
 
     #[test]
@@ -5117,6 +6674,14 @@ mod tests {
         }
     }
 
+    /// Wraps a test URL that carries no secrets, so its sanitized form is the same URL.
+    fn sensitive_listing_url(url: &ListingTableUrl) -> SensitiveListingTableUrl {
+        SensitiveListingTableUrl::new(
+            url.clone(),
+            <ListingTableUrl as AsRef<Url>>::as_ref(url).clone(),
+        )
+    }
+
     fn create_meta(location: &str, last_modified_secs: i64, size: u64) -> ObjectMeta {
         ObjectMeta {
             location: Path::from(location),
@@ -5151,7 +6716,7 @@ mod tests {
             &dataset,
             ".parquet",
             ".parquet",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
         )
@@ -5371,7 +6936,14 @@ mod tests {
             panic!("expected a parquet file format");
         };
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("create_listing_table production path");
         ctx.register_table(name, provider)
@@ -5499,7 +7071,14 @@ mod tests {
             "the production listing path must wrap Parquet so float stats cannot be trusted"
         );
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("create_listing_table production path");
         let ctx = SessionContext::new();
@@ -6268,7 +7847,7 @@ mod tests {
             &dataset,
             "*.orc",
             "*.orc",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
         )
@@ -6296,7 +7875,7 @@ mod tests {
             &dataset,
             "*.orc",
             "*.orc",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
         )
@@ -6341,7 +7920,7 @@ mod tests {
             &dataset,
             ".parquet",
             ".parquet",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
         )
@@ -6392,7 +7971,7 @@ mod tests {
             &dataset,
             ".csv.gz",
             ".csv.gz",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
         )
@@ -6496,6 +8075,110 @@ mod tests {
         }
     }
 
+    /// The S3 single-object table (`S3SingleFileCached`) does not go through `wrap`,
+    /// so it gets the guard from `reject_empty_single_object`: a deleted key
+    /// (`404 NoSuchKey`, which lists nothing) fails the scan instead of answering
+    /// zero rows, and the refresh-skip check still reaches the cached table beneath.
+    #[tokio::test]
+    async fn reject_empty_single_object_errors_on_a_deleted_s3_key() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let ctx = SessionContext::new();
+        ctx.runtime_env().register_object_store(
+            &Url::parse("s3://bucket").expect("store url"),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let key = Path::from("one/orders.parquet");
+        let parquet = |ids: &[i64]| {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "id",
+                arrow_schema::DataType::Int64,
+                false,
+            )]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(arrow::array::Int64Array::from(ids.to_vec()))],
+            )
+            .expect("batch");
+            let mut buffer = Vec::new();
+            let mut writer =
+                datafusion::parquet::arrow::ArrowWriter::try_new(&mut buffer, schema, None)
+                    .expect("parquet writer");
+            writer.write(&batch).expect("write batch");
+            writer.close().expect("close parquet writer");
+            object_store::PutPayload::from(buffer)
+        };
+        let id_rows = |ctx: SessionContext| async move {
+            let batches = ctx.sql("SELECT id FROM facts").await?.collect().await?;
+            DFResult::Ok(batches.iter().map(RecordBatch::num_rows).sum::<usize>())
+        };
+        store
+            .put(&key, parquet(&[1, 2, 3]))
+            .await
+            .expect("put object");
+
+        let table_path =
+            ListingTableUrl::parse("s3://bucket/one/orders.parquet").expect("listing table url");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]));
+        let listing = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(table_path.clone())
+                    .with_listing_options(
+                        ListingOptions::new(Arc::new(ParquetFormat::default()))
+                            .with_file_extension(".parquet"),
+                    )
+                    .with_schema(schema),
+            )
+            .expect("create listing table"),
+        );
+        let cached = data_components::s3_single_file_cached::S3SingleFileCached::try_new(
+            listing,
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            "facts".to_string(),
+        )
+        .expect("a single object is cached");
+        let provider = reject_empty_single_object(
+            Arc::new(cached),
+            table_path,
+            "facts".to_string(),
+            ".parquet".to_string(),
+        );
+        assert!(
+            data_components::refresh_skip::should_skip_refresh_for_table_provider(
+                provider.as_ref()
+            )
+            .await
+            .expect("skip check")
+            .is_some(),
+            "the refresh-skip check must still reach the cached table under the guard"
+        );
+        ctx.register_table("facts", provider)
+            .expect("register table");
+        assert_eq!(id_rows(ctx.clone()).await.expect("initial scan"), 3);
+
+        store.delete(&key).await.expect("delete object");
+        let err: DataFusionError = id_rows(ctx.clone())
+            .await
+            .expect_err("a deleted key is an error, not zero rows");
+        let err = err.to_string();
+        assert!(
+            err.contains("No data files are yet available for dataset facts"),
+            "{err}"
+        );
+
+        store
+            .put(&key, parquet(&[1, 2, 3, 4]))
+            .await
+            .expect("restore object");
+        assert_eq!(
+            id_rows(ctx.clone()).await.expect("a restored key is read"),
+            4
+        );
+    }
+
     #[tokio::test]
     async fn test_location_pruning_skips_listing() {
         let ctx = SessionContext::new();
@@ -6529,17 +8212,27 @@ mod tests {
         )
         .expect("create listing table");
 
-        let provider = LocationPruningListingTable::new(
-            Arc::new(listing),
+        let listing = Arc::new(listing);
+        let pruning = Arc::new(LocationPruningListingTable::new(
+            Arc::clone(&listing),
             ctx.runtime_env()
                 .object_store(&table_path)
                 .expect("object store"),
             table_path.clone(),
             file_schema,
             ".parquet",
+        ));
+        // The stack `ListingTableTemplate::wrap` registers: the empty-listing guard
+        // over the pruning table must not list for a `_location`-pruned scan either.
+        let provider = reject_empty_listing(
+            listing,
+            Some(pruning),
+            table_path.clone(),
+            "test_table".to_string(),
+            ".parquet".to_string(),
         );
 
-        ctx.register_table("test_table", Arc::new(provider))
+        ctx.register_table("test_table", provider)
             .expect("register table");
 
         let df = ctx
@@ -6692,7 +8385,14 @@ mod tests {
             panic!("expected a parquet file format");
         };
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("create_listing_table production path");
 
@@ -6883,7 +8583,14 @@ mod tests {
             panic!("expected a parquet file format");
         };
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("create_listing_table production path");
 
@@ -7258,7 +8965,7 @@ mod tests {
             &dataset,
             ".csv",
             ".csv",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
         )
@@ -7305,7 +9012,7 @@ mod tests {
             &dataset,
             ".parquet",
             ".parquet",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
         )
@@ -7342,7 +9049,7 @@ mod tests {
             &dataset,
             ".parquet",
             ".parquet",
-            schema_source_path,
+            &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
         )
@@ -7370,7 +9077,7 @@ mod tests {
             &dataset,
             ".csv.gz",
             ".csv.gz",
-            schema_source_path,
+            &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
         )
@@ -7398,7 +9105,7 @@ mod tests {
             &dataset,
             ".parquet",
             ".parquet",
-            schema_source_path.clone(),
+            &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
         )
@@ -7413,6 +9120,109 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// Object-store connectors put credentials in the URL fragment. These fake values must
+    /// not appear in any error built from that URL.
+    const FAKE_CREDENTIAL_FRAGMENT: &str =
+        "key=AKIAFAKEKEYID&secret=fake-secret-value&session_token=fake-token";
+    const FAKE_CREDENTIALS: [&str; 3] = ["AKIAFAKEKEYID", "fake-secret-value", "fake-token"];
+
+    fn assert_error_hides_fake_credentials(err: &DataConnectorError) {
+        let chain = error_chain_text(err);
+        let debug = format!("{err:?}");
+        for credential in FAKE_CREDENTIALS {
+            assert!(
+                !chain.contains(credential),
+                "error Display/source must not contain a credential from the URL fragment: {chain}"
+            );
+            assert!(
+                !debug.contains(credential),
+                "error Debug must not contain a credential from the URL fragment: {debug}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_verify_schema_source_path_no_matching_files_hides_url_credentials() {
+        let url = Url::parse(&format!("s3://bucket/schema/#{FAKE_CREDENTIAL_FRAGMENT}"))
+            .expect("to parse url");
+        let schema_source_path = SensitiveListingTableUrl::new(
+            ListingTableUrl::parse(url.clone()).expect("to parse url"),
+            url,
+        );
+        let ctx = SessionContext::new();
+        let dataset = DatasetSpec::new("s3://bucket/schema/", TableReference::bare("test"));
+
+        let meta_files = vec![create_meta("schema/file1.csv", 100, 100)];
+        let test_store = Arc::new(TestObjectStore::new(meta_files)) as Arc<dyn ObjectStore>;
+
+        let err = verify_schema_source_path(
+            "TestListingConnector".to_string(),
+            &dataset,
+            ".parquet",
+            ".parquet",
+            &schema_source_path,
+            &ctx,
+            &test_store,
+        )
+        .await
+        .expect_err("no matching files must fail");
+
+        assert_error_hides_fake_credentials(&err);
+        assert!(
+            err.to_string()
+                .contains("at the specified path `s3://bucket/schema/`."),
+            "error must still name the path without its fragment: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_listing_table_schema_source_path_no_matching_files_hides_url_credentials()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let schema_dir = dir.path().join("schema");
+        std::fs::create_dir(&schema_dir).expect("create schema dir");
+        std::fs::write(schema_dir.join("notes.txt"), "hello").expect("write non-matching object");
+
+        let table_url = format!("file://{}/", dir.path().display());
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "csv".to_string());
+        let (connector, mut dataset) = setup_connector(table_url.clone(), params);
+        dataset.params.insert(
+            "schema_source_path".to_string(),
+            format!(
+                "file://{}/#{FAKE_CREDENTIAL_FRAGMENT}",
+                schema_dir.display()
+            ),
+        );
+
+        let url = Url::parse(&table_url).expect("table url");
+        let (Some(file_format), extension) = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .expect("csv listing format")
+        else {
+            panic!("expected a CSV file format");
+        };
+
+        let err = connector
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
+            .await
+            .expect_err("a schema_source_path with no matching files must fail");
+
+        assert_error_hides_fake_credentials(&err);
+        assert!(
+            err.to_string().contains("schema_source_path"),
+            "error must come from the schema_source_path check: {err}"
+        );
     }
 
     #[tokio::test]
@@ -7435,7 +9245,7 @@ mod tests {
             &dataset,
             ".parquet",
             ".parquet",
-            schema_source_path,
+            &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
         )
@@ -7941,6 +9751,70 @@ mod tests {
         );
     }
 
+    /// A Parquet footer whose schema nests deeper than 100 levels is refused, and one
+    /// at exactly 100 levels still opens.
+    ///
+    /// The footer's schema is a flat element list that the reader rebuilds into a tree by
+    /// recursing once per nesting level, so a file of a few KiB can declare enough levels to
+    /// exhaust the stack during schema inference at dataset initialization. A Spice patch to
+    /// the `spiceai/arrow-rs` fork bounds that depth.
+    #[test]
+    fn a_footer_schema_nested_past_the_depth_limit_is_a_parquet_error() {
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::arrow::arrow_writer::ArrowWriterOptions;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+
+        const MAX_DEPTH: usize = 100;
+
+        // A column whose leaf sits `depth` levels below the schema root.
+        fn file_with_leaf_at(depth: usize) -> bytes::Bytes {
+            let mut field =
+                arrow::datatypes::Field::new("leaf", arrow::datatypes::DataType::Int64, true);
+            for _ in 1..depth {
+                field = arrow::datatypes::Field::new_struct("s", vec![field], true);
+            }
+            let schema = Arc::new(arrow::datatypes::Schema::new(vec![field]));
+            let mut buffer = Vec::new();
+            ArrowWriter::try_new_with_options(
+                &mut buffer,
+                schema,
+                ArrowWriterOptions::new().with_skip_arrow_metadata(true),
+            )
+            .expect("parquet writer")
+            .close()
+            .expect("writes the footer");
+            bytes::Bytes::from(buffer)
+        }
+
+        let reader =
+            SerializedFileReader::new(file_with_leaf_at(MAX_DEPTH)).expect("reads the footer");
+        assert_eq!(
+            reader
+                .metadata()
+                .file_metadata()
+                .schema_descr()
+                .column(0)
+                .path()
+                .parts()
+                .len(),
+            MAX_DEPTH,
+            "the accepted file has to sit exactly at the limit"
+        );
+
+        let Err(error) = SerializedFileReader::new(file_with_leaf_at(MAX_DEPTH + 1)) else {
+            panic!(
+                "a footer schema nested {} levels deep was accepted",
+                MAX_DEPTH + 1
+            );
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("Parquet schema nesting depth exceeds the maximum of 100"),
+            "the footer was refused, but not on the depth limit: {error}"
+        );
+    }
+
     /// A Parquet page whose header declares more uncompressed bytes than its
     /// compressed body can back is a scan error, raised before the reader allocates
     /// the declared size.
@@ -8016,6 +9890,113 @@ mod tests {
         assert!(
             error.to_string().contains("exceeds the maximum allowed"),
             "the scan failed, but not on the page-size bound: {error}"
+        );
+    }
+
+    /// A Parquet dictionary page whose header declares more values than its body can
+    /// hold is a scan error, raised before the reader sizes the dictionary to that
+    /// count, and an honest dictionary page still reads.
+    ///
+    /// A Spice patch to `decode_page` in the `spiceai/arrow-rs` fork bounds a
+    /// dictionary page's declared value count by what its PLAIN-encoded body can
+    /// hold. Without it, the reader allocates the declared count before decoding a
+    /// value, so a small file whose dictionary pages declare far more values than
+    /// they carry makes every scan of it allocate that much. Driven through a
+    /// `DataFusion` Parquet scan, the reader path a file or object-store dataset takes.
+    #[tokio::test]
+    async fn a_dictionary_page_declaring_more_values_than_its_body_holds_is_an_error() {
+        use datafusion::execution::context::SessionContext;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::basic::Compression;
+        use datafusion::parquet::file::properties::WriterProperties;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+        use datafusion::prelude::ParquetReadOptions;
+
+        const VALUES: [i64; 5] = [10, 20, 10, 30, 20];
+
+        async fn scan(path: &std::path::Path) -> datafusion::error::Result<Vec<RecordBatch>> {
+            SessionContext::new()
+                .read_parquet(
+                    path.to_str().expect("a UTF-8 path"),
+                    ParquetReadOptions::default(),
+                )
+                .await?
+                .collect()
+                .await
+        }
+
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(arrow::array::Int64Array::from(VALUES.to_vec()))],
+        )
+        .expect("builds a batch");
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(true)
+            .build();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, Arc::clone(&schema), Some(properties))
+            .expect("parquet writer");
+        writer.write(&batch).expect("writes the batch");
+        writer.close().expect("closes the file");
+
+        // The dictionary holds the three distinct values: 24 bytes, room for exactly 3.
+        let reader =
+            SerializedFileReader::new(bytes::Bytes::from(file.clone())).expect("reads the footer");
+        let dictionary_offset = reader
+            .metadata()
+            .row_group(0)
+            .column(0)
+            .dictionary_page_offset()
+            .expect("the column is dictionary-encoded");
+        let dictionary_offset = usize::try_from(dictionary_offset).expect("a file offset");
+
+        // In the compact Thrift page header, the `dictionary_page_header` struct field
+        // opens with `num_values` (field 1, an i32: 0x15) and its zigzag varint, which
+        // is 0x06 for 3. 0x08 declares 4.
+        let num_values_at = file[dictionary_offset..]
+            .windows(3)
+            .position(|bytes| bytes[0] & 0x0F == 0x0C && bytes[1..] == [0x15, 0x06])
+            .map(|at| dictionary_offset + at + 2)
+            .expect("the dictionary page header declares 3 values");
+        let mut over_capacity = file.clone();
+        over_capacity[num_values_at] = 0x08;
+
+        let dir = tempfile::tempdir().expect("creates a temporary directory");
+        let honest_path = dir.path().join("honest.parquet");
+        let over_capacity_path = dir.path().join("over_capacity.parquet");
+        std::fs::write(&honest_path, &file).expect("writes the honest file");
+        std::fs::write(&over_capacity_path, &over_capacity).expect("writes the patched file");
+
+        let batches = scan(&honest_path).await.expect("scans the honest file");
+        let read: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .expect("an Int64 column")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(
+            read, VALUES,
+            "the honest dictionary page has to read back unchanged"
+        );
+
+        let Err(error) = scan(&over_capacity_path).await else {
+            panic!("a dictionary page declaring 4 values in 24 bytes was decoded");
+        };
+        assert!(
+            error.to_string().contains(
+                "Dictionary page declares 4 values but its 24 bytes can hold at most 3 INT64 values"
+            ),
+            "the scan failed, but not on the dictionary bound: {error}"
         );
     }
 

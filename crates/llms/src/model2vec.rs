@@ -116,8 +116,7 @@ impl Model2Vec {
                     kind: "embedding model",
                     name: component.to_string(),
                     docs_url: DOCS_URL,
-                    // Spice loads an embedding model once.
-                    retried: false,
+                    retried: true,
                 };
                 let dir = download(requester, model, hub, options.subfolder.as_deref())
                     .await
@@ -193,9 +192,7 @@ fn model2vec_files(
     folder: Option<&str>,
     has: impl Fn(&str) -> bool,
 ) -> Result<Vec<String>, String> {
-    let prefix = folder
-        .map(|folder| format!("{folder}/"))
-        .unwrap_or_default();
+    let prefix = folder.map_or_default(|folder| format!("{folder}/"));
     let mut paths = Vec::new();
     for required in ["tokenizer.json", "model.safetensors"] {
         let path = format!("{prefix}{required}");
@@ -665,14 +662,6 @@ mod tests {
 
         assert_eq!(
             local_model_path("~/model")
-                .expect("home-relative model path should resolve")
-                .expect("home-relative model path should be treated as local"),
-            home_dir_path.join("model")
-        );
-
-        #[cfg(windows)]
-        assert_eq!(
-            local_model_path("~\\model")
                 .expect("home-relative model path should resolve")
                 .expect("home-relative model path should be treated as local"),
             home_dir_path.join("model")

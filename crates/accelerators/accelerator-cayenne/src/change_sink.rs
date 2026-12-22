@@ -17,6 +17,8 @@ limitations under the License.
 //! Native CDC execution and storage durability fences for the table owner.
 
 #[cfg(test)]
+mod crash_tests;
+#[cfg(test)]
 mod tests;
 
 use std::sync::Arc;
@@ -50,8 +52,8 @@ use runtime_acceleration::change_sink::provider::{
     reject_unknown_operations,
 };
 use runtime_acceleration::change_sink::{
-    BackendWrite, ChangeBatch, ChangeCapabilities, ChangePayload, ChangeSinkBackend,
-    ChangeSinkContext, DurabilityObserver, Recovery, ReplacementSupport, SchemaEvolutionSupport,
+    BackendWrite, ChangeCapabilities, ChangeSinkBackend, ChangeSinkContext, ChangeWrite,
+    DurabilityObserver, PositionWrite, Recovery, ReplacementSupport, SchemaEvolutionSupport,
     StorageDurability, WriteOptions, replaced_scope_filters,
 };
 use runtime_table_partition::provider::PartitionTableProvider;
@@ -77,8 +79,9 @@ pub fn provider_schema_evolution(table: &Arc<dyn TableProvider>) -> SchemaEvolut
 /// Stop the background maintenance of every Cayenne instance `table` serves
 /// from — the provider itself, each partition of a partitioned table, and the
 /// table a poly or upsert-dedup wrapper writes to — and wait for maintenance
-/// they already started. See `CayenneTableProvider::quiesce`. The same walk as
-/// the runtime's generation drain (`quiesce_cayenne_maintenance`).
+/// they already started, but for a mem-tier checkpoint tick already past its
+/// check. See `CayenneTableProvider::quiesce`. The same walk as the runtime's
+/// generation drain (`quiesce_cayenne_maintenance`).
 pub async fn quiesce_table_maintenance(table: &Arc<dyn TableProvider>) {
     let mut instances = Vec::new();
     let mut pending = vec![Arc::clone(table)];
@@ -113,6 +116,13 @@ impl SlotAdvancer for StorageFenceObserver {
     async fn on_checkpoint_durable(&self, durable_epoch: u64) {
         self.observer.on_durable(durable_epoch).await;
     }
+
+    async fn record_position(&self, durable_epoch: u64) -> std::result::Result<(), String> {
+        self.observer
+            .record_position(durable_epoch)
+            .await
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// Bound only through write-transparent layers. Source acknowledgement is owned
@@ -126,6 +136,59 @@ pub struct CayenneChangeSinkBackend {
 }
 
 impl CayenneChangeSinkBackend {
+    /// Apply a row write within the admission the caller holds, so its
+    /// replaced scopes' deletes and its rows' insert run as one write of the
+    /// table.
+    async fn apply_rows_admitted(
+        &self,
+        write: runtime_acceleration::change_sink::RowsWrite,
+        options: WriteOptions,
+        ctx: &SessionContext,
+        replacement_filters: Option<&[datafusion::logical_expr::Expr]>,
+    ) -> Result<BackendWrite> {
+        let write = if self.table.is_memory_resident_mode() && write.num_rows() > 0 {
+            let write = write
+                .cast_to(&self.context.table.schema())
+                .map_err(before_mutation)?;
+            let incoming_bytes = write
+                .rows()
+                .batches()
+                .iter()
+                .map(|batch| u64::try_from(batch.get_array_memory_size()).unwrap_or(u64::MAX))
+                .fold(0_u64, u64::saturating_add);
+            self.table
+                .preflight_memory_append(incoming_bytes, replacement_filters)
+                .await
+                .map_err(|error| before_mutation(error.into()))?;
+            write
+        } else {
+            write
+        };
+        let rebuildable = options.recovery == Recovery::Rebuildable;
+        self.select_recovery_path(if rebuildable {
+            Recovery::Rebuildable
+        } else {
+            Recovery::Durable
+        })
+        .await?;
+        // Rows take the normal append path, not the RAM tier. Most coalesced
+        // cache bursts replace some scope, and a delete checkpoints the RAM
+        // tier first, so buffering them there writes a small file on nearly
+        // every burst, which every point lookup then has to read.
+        let changed = self
+            .provider
+            .apply_rows(write, options, ctx, Some(self))
+            .await?;
+        Ok(BackendWrite::complete(
+            changed,
+            if rebuildable {
+                StorageDurability::NotPromised
+            } else {
+                self.storage_durability(None)
+            },
+        ))
+    }
+
     #[must_use]
     pub fn try_new(context: ChangeSinkContext) -> Option<Arc<dyn ChangeSinkBackend>> {
         let table =
@@ -148,8 +211,7 @@ impl CayenneChangeSinkBackend {
     /// checkpoint's maintenance, such as a maintained-aggregate rebuild, on every
     /// durable write.
     async fn select_recovery_path(&self, recovery: Recovery) -> Result<()> {
-        let buffered = self.table.is_cdc_memory_mode() && !self.table.is_memory_resident_mode();
-        let observer = if recovery == Recovery::Replayable && buffered {
+        let observer = if recovery == Recovery::Replayable && self.buffers_cdc_in_memory() {
             self.observer.read().clone()
         } else {
             None
@@ -166,15 +228,24 @@ impl CayenneChangeSinkBackend {
         Ok(())
     }
 
-    async fn apply_cdc(
+    /// Whether this table keeps replayable CDC rows in its in-memory tier
+    /// (`cdc_durability: memory`), behind a source callback that a checkpoint
+    /// of the tier acknowledges.
+    fn buffers_cdc_in_memory(&self) -> bool {
+        self.table.is_cdc_memory_mode()
+            && !self.table.is_memory_resident_mode()
+            && self.observer.read().is_some()
+    }
+
+    /// Whether the source can replay every change of `batch`, so its rows may
+    /// wait in the in-memory tier: upserts, and deletes the tier can hold.
+    fn is_replayable(
         &self,
-        batch: CdcBatch,
+        batch: &CdcBatch,
+        groups: &[(ChangeOperationType, Vec<usize>)],
         options: WriteOptions,
-        ctx: &SessionContext,
-    ) -> Result<BackendWrite> {
-        let groups = group_into_sub_batches(&batch);
-        reject_unknown_operations(&groups)?;
-        let replayable = options.recovery == Recovery::Replayable
+    ) -> bool {
+        options.recovery == Recovery::Replayable
             && groups.iter().all(|(op, rows)| match op {
                 ChangeOperationType::Upsert => true,
                 ChangeOperationType::Delete => {
@@ -182,7 +253,111 @@ impl CayenneChangeSinkBackend {
                         && rows.iter().all(|&row| batch.has_primary_keys(row))
                 }
                 ChangeOperationType::Truncate | ChangeOperationType::Unknown => false,
-            });
+            })
+    }
+
+    /// Apply a CDC batch. With the object-native metastore, an upsert or delete
+    /// batch's metastore changes and its inputs' source positions commit as one
+    /// record, once the write is durable and before the source is acknowledged.
+    /// A truncate replaces files, so its batch keeps one commit per change, and
+    /// the committers save positions afterwards, as with every other metastore.
+    ///
+    /// So does a batch whose rows may wait in the in-memory tier. A checkpoint
+    /// of the tier, not the batch, makes those rows durable and records the
+    /// newest position it covers, and the tier's budget can send any group of
+    /// the batch down the durable path, after a checkpoint that may run between
+    /// two of its groups. Each such group commits before it becomes visible,
+    /// so a checkpoint never runs inside the batch while an earlier group's
+    /// change waits for the batch's record.
+    async fn apply_cdc(
+        &self,
+        batch: CdcBatch,
+        options: WriteOptions,
+        ctx: &SessionContext,
+        positions: Vec<PositionWrite>,
+    ) -> Result<BackendWrite> {
+        let groups = group_into_sub_batches(&batch);
+        let same_record = !positions.is_empty()
+            && self.table.catalog().commits_source_positions()
+            && !groups
+                .iter()
+                .any(|(op, _)| matches!(op, ChangeOperationType::Truncate))
+            && (!self.buffers_cdc_in_memory() || !self.is_replayable(&batch, &groups, options));
+        // The batch is one write of the table: its groups run within its
+        // permit, and a batch committed in one record holds the permit until
+        // that record has committed and its rows are published, so a table
+        // opened over this one's pins by a reload waits for all of it. Refused
+        // before anything changed once such a table has taken over.
+        let permit = self
+            .table
+            .admit_write()
+            .map_err(|error| before_mutation(error.into()))?;
+        if !same_record {
+            return permit
+                .within(self.apply_cdc_groups(batch, groups, options, ctx))
+                .await;
+        }
+        let (write, after_commit) = cayenne::catalog::with_same_record_commits(
+            permit.within(self.apply_cdc_groups(batch, groups, options, ctx)),
+        )
+        .await;
+        let mut write = write?;
+        let catalog = Arc::clone(self.table.catalog());
+        let table_id = self.table.table_id().to_string();
+        // A write kept in the in-memory tier is not durable yet; its checkpoint
+        // records the position instead.
+        let durable = write.durability == StorageDurability::Durable;
+        let finalizer = write.finalizer.take();
+        write.finalizer = Some(Box::pin(async move {
+            let _permit = permit;
+            // The write's data goes into the record first, then the positions,
+            // so a position never commits without the rows it covers.
+            // Part of the burst's scope, so the finalizer's write reads the
+            // burst's earlier, unpublished groups as its own.
+            let (finished, finalize_after_commit) = after_commit
+                .continue_scope(async move {
+                    if let Some(finalizer) = finalizer {
+                        finalizer.await?;
+                    }
+                    if durable {
+                        for position in positions {
+                            position.await.map_err(DataFusionError::External)?;
+                        }
+                    }
+                    Ok::<(), DataFusionError>(())
+                })
+                .await;
+            finished?;
+            after_commit.extend(finalize_after_commit);
+            #[cfg(test)]
+            record_commit_pause::at_record_commit(&table_id).await;
+            // Part of the burst's scope, so a catalog that dropped a change the
+            // burst buffered refuses the commit rather than commit the rest,
+            // positions among it, without that change.
+            after_commit
+                .commit_pending_for(catalog.as_ref(), &table_id)
+                .await
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            // Only now that the record has committed do the rows become visible,
+            // and do the staging objects the write no longer needs go. The
+            // source is acknowledged after this returns.
+            after_commit.run().await;
+            Ok(())
+        }));
+        Ok(write)
+    }
+
+    /// The caller groups the batch once, encoding every row's primary key,
+    /// and passes the result in.
+    async fn apply_cdc_groups(
+        &self,
+        batch: CdcBatch,
+        groups: Vec<(ChangeOperationType, Vec<usize>)>,
+        options: WriteOptions,
+        ctx: &SessionContext,
+    ) -> Result<BackendWrite> {
+        reject_unknown_operations(&groups)?;
+        let replayable = self.is_replayable(&batch, &groups, options);
         self.select_recovery_path(if replayable {
             Recovery::Replayable
         } else {
@@ -194,7 +369,11 @@ impl CayenneChangeSinkBackend {
         let mut finalizer: Option<BoxFuture<'static, Result<()>>> = None;
         let mut max_epoch: Option<u64> = None;
         for (op, rows) in groups {
-            // A later sub-operation can conflict with the previous append.
+            // A later group can conflict with the previous append, so that
+            // append is finished first. Inside the batch's same-record scope its
+            // changes are only buffered and its publish waits for the batch's
+            // one record: the later group reads them from the table's writer
+            // view, and no reader sees them before that record commits.
             if let Some(pending) = finalizer.take() {
                 pending.await?;
             }
@@ -223,7 +402,8 @@ impl CayenneChangeSinkBackend {
                         // The driver owns and polls this future even if the
                         // producer drops its receipt. No task is spawned here.
                         // Dropping an unpublished staged write retains its WAL;
-                        // it is recovery-required, not rolled back. A failed
+                        // it is recovery-required, not rolled back. One written
+                        // at final keys leaves only orphans. A failed
                         // predecessor must fence this owner before dropping it.
                         finalizer = Some(Box::pin(async move {
                             write
@@ -291,7 +471,7 @@ impl CayenneChangeSinkBackend {
                 .map_err(DataFusionError::from)?
             {
                 for chunk in rows.chunks(cap) {
-                    delete_index_keys(&self.context, batch, chunk, true).await?;
+                    delete_index_keys(&self.context, batch, chunk).await?;
                 }
                 self.metrics.path("inmem_delete");
                 return Ok(Some(epoch));
@@ -329,10 +509,11 @@ impl CayenneChangeSinkBackend {
                     .delete_from_cdc_fast(std::slice::from_ref(&filter))
                     .await?
                     .is_some();
-                if !native {
+                if native {
+                    delete_index_keys(&self.context, batch, chunk).await?;
+                } else {
                     self.provider.delete_filter(filter, ctx).await?;
                 }
-                delete_index_keys(&self.context, batch, chunk, native).await?;
             }
         }
         self.metrics.fixed_cost("durable_delete_apply", apply_start);
@@ -399,72 +580,41 @@ impl ChangeSinkBackend for CayenneChangeSinkBackend {
             deferred_deletes: self.table.supports_in_memory_cdc_deletes()
                 && !self.table.is_memory_resident_mode(),
             schema_evolution: SchemaEvolutionSupport::Live,
+            coalesces_while_publishing: self.table.commits_in_state_location(),
         }
     }
 
     async fn apply(
         &self,
-        batch: ChangeBatch,
+        write: ChangeWrite,
         options: WriteOptions,
         ctx: &SessionContext,
+        positions: Vec<PositionWrite>,
     ) -> Result<BackendWrite> {
-        let replacement_filters = replaced_scope_filters(batch.replaced_scopes());
-        match batch.into_payload() {
-            ChangePayload::Cdc(rows) => {
+        let replacement_filters = replaced_scope_filters(write.replaced_scopes());
+        match write {
+            ChangeWrite::Cdc(rows) => {
                 let batch = rows.into_built().map_err(before_mutation)?;
-                self.apply_cdc(batch, options, ctx).await
+                self.apply_cdc(batch, options, ctx, positions).await
             }
-            ChangePayload::Rows {
-                schema,
-                batches,
-                scoped_inputs,
-            } => {
-                let batches = if self.table.is_memory_resident_mode()
-                    && batches.iter().any(|batch| batch.num_rows() > 0)
-                {
-                    let target = self.context.table.schema();
-                    let batches = batches
-                        .into_iter()
-                        .map(|batch| try_cast_to(batch, Arc::clone(&target)).map_err(Into::into))
-                        .collect::<Result<Vec<_>>>()
-                        .map_err(before_mutation)?;
-                    let incoming_bytes = batches
-                        .iter()
-                        .map(|batch| {
-                            u64::try_from(batch.get_array_memory_size()).unwrap_or(u64::MAX)
-                        })
-                        .fold(0_u64, u64::saturating_add);
-                    self.table
-                        .preflight_memory_append(incoming_bytes, replacement_filters.as_deref())
-                        .await
-                        .map_err(|error| before_mutation(error.into()))?;
-                    batches
-                } else {
-                    batches
-                };
-                let rebuildable = options.recovery == Recovery::Rebuildable;
-                self.select_recovery_path(if rebuildable {
-                    Recovery::Rebuildable
-                } else {
-                    Recovery::Durable
-                })
-                .await?;
-                // Rows take the normal append path, not the RAM tier. Most coalesced
-                // cache bursts replace some scope, and a delete checkpoints the RAM
-                // tier first, so buffering them there writes a small file on nearly
-                // every burst, which every point lookup then has to read.
-                let changed = self
-                    .provider
-                    .apply_rows(schema, batches, scoped_inputs, options, ctx, Some(self))
-                    .await?;
-                Ok(BackendWrite::complete(
-                    changed,
-                    if rebuildable {
-                        StorageDurability::NotPromised
-                    } else {
-                        self.storage_durability(None)
-                    },
-                ))
+            ChangeWrite::Rows(write) => {
+                // A replaced scope's delete and the insert of its rows are one
+                // write of the table (`cayenne::provider::hand_over`): a table
+                // opened over this one's pins between them would load the
+                // scope without its rows, and refuse the insert. Refused before
+                // anything changed once such a table has taken over.
+                let permit = self
+                    .table
+                    .admit_write()
+                    .map_err(|error| before_mutation(error.into()))?;
+                permit
+                    .within(self.apply_rows_admitted(
+                        write,
+                        options,
+                        ctx,
+                        replacement_filters.as_deref(),
+                    ))
+                    .await
             }
         }
     }
@@ -489,5 +639,85 @@ impl ChangeSinkBackend for CayenneChangeSinkBackend {
             .evolve_schema_live(plan)
             .await
             .map_err(DataFusionError::from)
+    }
+}
+
+/// Test-only pause of a same-record CDC batch's finalizer once its data and
+/// positions are in the batch's record and before that record commits, so a
+/// test can act in the gap: the staged write has ended, and only the batch's
+/// own admission still holds a reload's replacement off.
+#[cfg(test)]
+pub(crate) mod record_commit_pause {
+    use tokio::sync::oneshot;
+
+    struct Armed {
+        table_id: String,
+        reached: oneshot::Sender<()>,
+        resume: oneshot::Receiver<()>,
+    }
+
+    static ARMED: parking_lot::Mutex<Vec<Armed>> = parking_lot::Mutex::new(Vec::new());
+
+    /// A pause armed for one table; dropped, it disarms what it has not used
+    /// and lets a finalizer it paused go on.
+    pub(crate) struct Pause {
+        table_id: String,
+        reached: Option<oneshot::Receiver<()>>,
+        resume: Option<oneshot::Sender<()>>,
+    }
+
+    impl Pause {
+        /// Whether a finalizer of the table reached the pause within 30 s.
+        pub(crate) async fn reached(&mut self) -> bool {
+            let Some(reached) = self.reached.take() else {
+                return false;
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), reached)
+                .await
+                .is_ok_and(|reached| reached.is_ok())
+        }
+
+        /// Lets the paused finalizer commit its record.
+        pub(crate) fn resume(&mut self) {
+            if let Some(resume) = self.resume.take() {
+                let _ = resume.send(());
+            }
+        }
+    }
+
+    impl Drop for Pause {
+        fn drop(&mut self) {
+            ARMED.lock().retain(|armed| armed.table_id != self.table_id);
+        }
+    }
+
+    /// Pause the next same-record finalizer of the table `table_id`.
+    pub(crate) fn arm(table_id: &str) -> Pause {
+        let (reached, reached_rx) = oneshot::channel();
+        let (resume_tx, resume) = oneshot::channel();
+        ARMED.lock().push(Armed {
+            table_id: table_id.to_string(),
+            reached,
+            resume,
+        });
+        Pause {
+            table_id: table_id.to_string(),
+            reached: Some(reached_rx),
+            resume: Some(resume_tx),
+        }
+    }
+
+    pub(super) async fn at_record_commit(table_id: &str) {
+        let armed = {
+            let mut armed = ARMED.lock();
+            armed
+                .iter()
+                .position(|armed| armed.table_id == table_id)
+                .map(|at| armed.swap_remove(at))
+        };
+        if let Some(armed) = armed {
+            let _ = armed.reached.send(());
+            let _ = armed.resume.await;
+        }
     }
 }

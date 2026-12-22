@@ -19,174 +19,32 @@ limitations under the License.
 //! iceberg-rust to the local filesystem, or to S3 in a `RustFS` container.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use app::AppBuilder;
 use arrow::array::AsArray as _;
 use arrow::datatypes::Int64Type;
-use aws_sdk_s3::config::{Credentials, Region};
-use bollard::secret::HealthConfig;
-use datafusion::prelude::SessionContext;
-use iceberg::io::{LocalFsStorageFactory, StorageFactory};
-use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
-use iceberg::spec::{NestedField, PrimitiveType, Type};
-use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
 use iceberg_datafusion::IcebergTableProvider;
 use iceberg_storage_opendal::OpenDalStorageFactory;
 use runtime::Runtime;
 use spicepod::{
     acceleration::{Acceleration, Mode, RefreshMode},
     component::{caching::SQLResultsCacheConfig, dataset::Dataset},
-    param::Params as DatasetParams,
 };
 
+use super::fixtures::{
+    NAMESPACE, TABLE, TableWriter, dataset_with_params, glue_metadata_location, glue_s3_params,
+    metadata_file_names, ordered_metadata_names, pinned_dataset, pinned_glue_dataset,
+    split_metadata_location, write_table, write_table_at,
+};
 use crate::{
-    configure_test_datafusion,
-    docker::{ContainerRunnerBuilder, RunningContainer, wait_for_tcp_port},
-    init_tracing,
+    configure_test_datafusion, init_tracing,
+    rustfs::{
+        S3_ACCESS_KEY, S3_BUCKET, S3_SECRET_KEY, create_bucket, s3_client, start_object_store,
+    },
     utils::{run_query, test_request_context, wait_until_true},
 };
-
-const NAMESPACE: &str = "db";
-const TABLE: &str = "events";
-
-/// Writes `db.events` (one `id BIGINT` column) under `warehouse`, one commit per
-/// entry of `appends`, and returns the table root. Table creation is commit 0, so
-/// after `n` appends the metadata files are versions `0..=n`, named the way a
-/// catalog-managed table names them (`<N>-<uuid>.metadata.json`), with no
-/// `version-hint.text`.
-pub(crate) async fn write_table(warehouse: &Path, appends: &[&[i64]]) -> anyhow::Result<PathBuf> {
-    write_table_at(
-        &format!("file://{}", warehouse.display()),
-        Arc::new(LocalFsStorageFactory),
-        HashMap::new(),
-        appends,
-    )
-    .await?;
-    Ok(warehouse.join(NAMESPACE).join(TABLE))
-}
-
-/// [`write_table`] against any warehouse URL the `factory` can write, with
-/// `props` (endpoint, credentials) passed to its file IO. The returned writer
-/// appends further commits.
-async fn write_table_at(
-    warehouse_url: &str,
-    factory: Arc<dyn StorageFactory>,
-    mut props: HashMap<String, String>,
-    appends: &[&[i64]],
-) -> anyhow::Result<TableWriter> {
-    props.insert(
-        MEMORY_CATALOG_WAREHOUSE.to_string(),
-        warehouse_url.to_string(),
-    );
-    let catalog = MemoryCatalogBuilder::default()
-        .with_storage_factory(factory)
-        .load("memory", props)
-        .await?;
-    let namespace = NamespaceIdent::new(NAMESPACE.to_string());
-    catalog.create_namespace(&namespace, HashMap::new()).await?;
-    let schema = iceberg::spec::Schema::builder()
-        .with_schema_id(0)
-        .with_fields(vec![
-            NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
-        ])
-        .build()?;
-    catalog
-        .create_table(
-            &namespace,
-            TableCreation::builder()
-                .name(TABLE.to_string())
-                .schema(schema)
-                .build(),
-        )
-        .await?;
-
-    let writer = TableWriter {
-        catalog: Arc::new(catalog),
-        namespace,
-    };
-    for rows in appends {
-        writer.append(rows).await?;
-    }
-    Ok(writer)
-}
-
-/// Commits appends to the table [`write_table_at`] created.
-struct TableWriter {
-    catalog: Arc<dyn Catalog>,
-    namespace: NamespaceIdent,
-}
-
-impl TableWriter {
-    /// Appends `rows` as one commit.
-    async fn append(&self, rows: &[i64]) -> anyhow::Result<()> {
-        let ctx = SessionContext::new();
-        let provider =
-            IcebergTableProvider::try_new(Arc::clone(&self.catalog), self.namespace.clone(), TABLE)
-                .await?;
-        ctx.register_table("t", Arc::new(provider))?;
-        let values = rows
-            .iter()
-            .map(|id| format!("({id})"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        ctx.sql(&format!("INSERT INTO t VALUES {values}"))
-            .await?
-            .collect()
-            .await?;
-        Ok(())
-    }
-}
-
-/// The metadata file name for each version of the table at `table_root`, indexed
-/// by version.
-pub(crate) fn metadata_file_names(table_root: &Path) -> anyhow::Result<Vec<String>> {
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(table_root.join("metadata"))? {
-        names.push(entry?.file_name().to_string_lossy().to_string());
-    }
-    ordered_metadata_names(names)
-}
-
-/// The `<N>-<uuid>.metadata.json` names among `names`, indexed by version `N`,
-/// which must run contiguously from 0.
-fn ordered_metadata_names(names: impl IntoIterator<Item = String>) -> anyhow::Result<Vec<String>> {
-    let mut files: Vec<(u64, String)> = names
-        .into_iter()
-        .filter_map(|name| {
-            let version = name
-                .strip_suffix(".metadata.json")?
-                .split('-')
-                .next()?
-                .parse()
-                .ok()?;
-            Some((version, name))
-        })
-        .collect();
-    files.sort();
-    anyhow::ensure!(
-        files.iter().enumerate().all(|(i, (v, _))| *v == i as u64),
-        "expected contiguous metadata versions from 0, found {files:?}"
-    );
-    Ok(files.into_iter().map(|(_, name)| name).collect())
-}
-
-/// A dataset reading the table at `from` with `params`.
-fn dataset_with_params(from: String, name: &str, params: HashMap<String, String>) -> Dataset {
-    let mut dataset = Dataset::new(from, name);
-    dataset.params = Some(DatasetParams::from_string_map(params));
-    dataset
-}
-
-pub(crate) fn pinned_dataset(table_root: &Path, name: &str, param: &str, value: &str) -> Dataset {
-    dataset_with_params(
-        format!("iceberg:file://{}", table_root.display()),
-        name,
-        HashMap::from([(param.to_string(), value.to_string())]),
-    )
-}
 
 /// Starts a runtime serving `datasets`, without the results cache, so every query
 /// reaches the table and sees its current commit.
@@ -520,73 +378,6 @@ async fn a_from_with_no_metadata_files_is_refused_with_what_a_table_root_holds()
         .await
 }
 
-pub(crate) const S3_ACCESS_KEY: &str = "spiceadmin";
-pub(crate) const S3_SECRET_KEY: &str = "spiceintegrationsecret";
-pub(crate) const S3_BUCKET: &str = "lake";
-
-/// A `RustFS` object store in a container, healthy and reachable on its published port.
-pub(crate) async fn start_object_store(name: &str) -> anyhow::Result<RunningContainer> {
-    let container = ContainerRunnerBuilder::new(name)
-        .image("rustfs/rustfs:latest".to_string())
-        .publish_port(9000)
-        .add_env_var("RUSTFS_ACCESS_KEY", S3_ACCESS_KEY)
-        .add_env_var("RUSTFS_SECRET_KEY", S3_SECRET_KEY)
-        .command(["/data"])
-        .healthcheck(HealthConfig {
-            test: Some(vec![
-                "CMD-SHELL".to_string(),
-                "netstat -tulpn | grep 9000 || exit 1".to_string(),
-            ]),
-            interval: Some(500_000_000),
-            timeout: Some(1_000_000_000),
-            retries: Some(20),
-            start_period: Some(2_000_000_000),
-            start_interval: None,
-        })
-        .build()?
-        .run(Some(Duration::from_mins(2)))
-        .await?;
-    wait_for_tcp_port(
-        "127.0.0.1",
-        container.host_port(9000)?,
-        Duration::from_mins(1),
-    )
-    .await?;
-    Ok(container)
-}
-
-fn s3_client(endpoint: &str) -> aws_sdk_s3::Client {
-    aws_sdk_s3::Client::from_conf(
-        aws_sdk_s3::Config::builder()
-            .credentials_provider(Credentials::new(
-                S3_ACCESS_KEY,
-                S3_SECRET_KEY,
-                None,
-                None,
-                "test",
-            ))
-            .region(Region::new("us-east-1"))
-            .endpoint_url(endpoint)
-            .force_path_style(true)
-            .behavior_version_latest()
-            .build(),
-    )
-}
-
-pub(crate) async fn create_bucket(endpoint: &str) -> anyhow::Result<()> {
-    let s3 = s3_client(endpoint);
-    // The store can accept connections a moment before it accepts requests.
-    let mut last_error = None;
-    for _ in 0..50 {
-        match s3.create_bucket().bucket(S3_BUCKET).send().await {
-            Ok(_) => return Ok(()),
-            Err(e) => last_error = Some(e.to_string()),
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    anyhow::bail!("could not create bucket {S3_BUCKET}: {last_error:?}")
-}
-
 const S3_METADATA_PREFIX: &str = "warehouse/db/events/metadata/";
 
 /// [`write_table`] into the bucket, at `s3://lake/warehouse/db/events`.
@@ -821,54 +612,6 @@ async fn iceberg_metadata_path_reads_a_pinned_table_from_s3() -> anyhow::Result<
         .await
 }
 
-/// The current metadata file Glue records for `namespace.table` in the shared
-/// Iceberg test fixture, read with the same `AWS_ICEBERG_*` credentials the Glue
-/// REST tests use. Looked up rather than written down, so a rewritten fixture moves
-/// the pin with it and both reads always see the same snapshot.
-pub(crate) async fn glue_metadata_location(namespace: &str, table: &str) -> anyhow::Result<String> {
-    use anyhow::Context as _;
-    let env = |name: &str| std::env::var(name).with_context(|| format!("{name} is not set"));
-    let config = aws_sdk_glue::Config::builder()
-        .credentials_provider(aws_sdk_glue::config::Credentials::new(
-            env("AWS_ICEBERG_ACCESS_KEY_ID")?,
-            env("AWS_ICEBERG_SECRET_ACCESS_KEY")?,
-            None,
-            None,
-            "iceberg-test",
-        ))
-        .region(aws_sdk_glue::config::Region::new(env(
-            "AWS_ICEBERG_REGION",
-        )?))
-        .behavior_version_latest()
-        .build();
-    let response = aws_sdk_glue::Client::from_conf(config)
-        .get_table()
-        .catalog_id(env("AWS_ICEBERG_ACCOUNT_ID")?)
-        .database_name(namespace)
-        .name(table)
-        .send()
-        .await?;
-    response
-        .table()
-        .and_then(|table| table.parameters())
-        .and_then(|parameters| parameters.get("metadata_location"))
-        .cloned()
-        .with_context(|| format!("Glue records no metadata_location for {namespace}.{table}"))
-}
-
-/// A dataset pinned to the Glue-recorded `metadata_location`, written the
-/// documented way: `from` is the table root and `iceberg_metadata_path` the file
-/// relative to it.
-pub(crate) fn pinned_glue_dataset(metadata_location: &str, name: &str) -> anyhow::Result<Dataset> {
-    let (root, file) = split_metadata_location(metadata_location)?;
-    let mut params = crate::iceberg::connector::glue_s3_params();
-    params.insert(
-        "iceberg_metadata_path".to_string(),
-        format!("/metadata/{file}"),
-    );
-    Ok(dataset_with_params(format!("iceberg:{root}"), name, params))
-}
-
 /// A dataset reading the Glue table rooted where `metadata_location` lives, with no
 /// pin, so each query finds the current metadata file by listing `metadata/`.
 fn unpinned_glue_dataset(metadata_location: &str, name: &str) -> anyhow::Result<Dataset> {
@@ -876,15 +619,8 @@ fn unpinned_glue_dataset(metadata_location: &str, name: &str) -> anyhow::Result<
     Ok(dataset_with_params(
         format!("iceberg:{root}"),
         name,
-        crate::iceberg::connector::glue_s3_params(),
+        glue_s3_params(),
     ))
-}
-
-/// Splits a metadata file URL into the table root and the file name.
-fn split_metadata_location(metadata_location: &str) -> anyhow::Result<(&str, &str)> {
-    metadata_location
-        .rsplit_once("/metadata/")
-        .ok_or_else(|| anyhow::anyhow!("'{metadata_location}' is not under a metadata/ directory"))
 }
 
 /// The metadata file `dataset` reads now: the location of the table its Iceberg

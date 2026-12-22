@@ -358,6 +358,7 @@ fn assistant_message(
         refusal: None,
         name: None,
         audio: None,
+        reasoning_content: None,
         tool_calls,
         function_call: None,
     })
@@ -535,6 +536,8 @@ fn encode_message(e: &mut impl Encoder, message: &ChatCompletionRequestMessage) 
             }
         }
         ChatCompletionRequestMessage::Assistant(m) => {
+            // `reasoning_content` is left out: a client may send it back or not, and the
+            // returned message a turn's steps are stored under carries none.
             e.tag(tag::ASSISTANT);
             encode_optional(e, m.name.as_deref());
             match &m.content {
@@ -740,6 +743,19 @@ mod tests {
                 "{content}"
             );
         }
+    }
+
+    /// A client that sends back the reasoning of the answer Spice returned continues the
+    /// conversation stored under that answer.
+    #[test]
+    fn an_answer_sent_back_with_its_reasoning_encodes_as_without() {
+        let with_reasoning = message(json!({
+            "role": "assistant", "content": "D", "reasoning_content": "The user asks for D.",
+        }));
+        assert_eq!(
+            anonymous_key(&[user("A"), with_reasoning]),
+            anonymous_key(&[user("A"), assistant("D")])
+        );
     }
 
     #[test]
@@ -987,6 +1003,32 @@ mod tests {
                     "function": { "name": "lookup", "arguments": "{}" },
                 }],
             })))
+        );
+    }
+
+    /// A worker's scheduled prompt runs as the runtime itself, whose tool steps are restored only
+    /// for it: an anonymous request that replays the same conversation is a different caller.
+    #[test]
+    fn scheduled_work_is_not_an_anonymous_caller() {
+        use runtime_auth::{AuthPrincipalRef, SystemPrincipal};
+        use runtime_request_context::Protocol;
+
+        let scheduled = RequestContext::builder(Protocol::Internal).build();
+        let principal: AuthPrincipalRef = Arc::new(SystemPrincipal);
+        scheduled
+            .set_auth_principal(principal)
+            .expect("a new context has no principal yet");
+        let anonymous = RequestContext::builder(Protocol::Http).build();
+
+        assert_eq!(
+            CallerScope::of(&scheduled),
+            CallerScope::Principal("system:spice".to_string())
+        );
+        assert_eq!(CallerScope::of(&anonymous), CallerScope::Anonymous);
+        let conversation = [user("Remember the alert state."), assistant("done")];
+        assert_ne!(
+            key(&CallerScope::of(&scheduled), &conversation),
+            anonymous_key(&conversation)
         );
     }
 }

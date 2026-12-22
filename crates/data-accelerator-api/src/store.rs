@@ -1,0 +1,302 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! Engine-owned handles to an accelerated table, so the runtime can drive the
+//! engine's write path (staged appends, durable write-back, snapshot holds)
+//! without naming the engine's concrete table type.
+
+use std::any::Any;
+use std::sync::Arc;
+
+use arrow::array::ArrayRef;
+use arrow_schema::SchemaRef;
+use arrow_tools::schema_evolution::WideningPlan;
+use async_trait::async_trait;
+use datafusion::catalog::TableProvider;
+use datafusion::common::Statistics;
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::runtime_env::RuntimeEnv;
+use runtime_acceleration::AccelerationSource;
+
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// A write in progress against one accelerated table: staged rows that are
+/// published by [`StagedAppend::commit`] or discarded by [`StagedAppend::rollback`].
+#[async_trait]
+pub trait StagedAppend: Send + Sync {
+    /// Rows to be published on commit.
+    fn row_count(&self) -> u64;
+
+    /// Publishes the staged rows, returning how many were published.
+    ///
+    /// # Errors
+    /// Returns an error if the engine cannot publish the staged rows.
+    async fn commit(self: Box<Self>) -> datafusion::error::Result<u64>;
+
+    /// Discards the staged rows.
+    ///
+    /// # Errors
+    /// Returns an error if the engine cannot discard the staged rows.
+    async fn rollback(self: Box<Self>) -> datafusion::error::Result<()>;
+
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// What the dataset's publisher did with a staged batch
+/// ([`AcceleratedStore::publish_staged_batch`]). Each is definite: the batch
+/// is committed now, was committed before, or was not committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// The batch committed now, adding `rows`.
+    Committed { rows: u64 },
+    /// The dataset already holds the batch: its slice has committed through
+    /// batch `position`. Nothing was added.
+    AlreadyCommitted { position: u64 },
+    /// The batch was not committed, for `reason`; sending it again as it is
+    /// does not commit it.
+    Refused { reason: String },
+    /// The batch was not committed, as its slice has committed only through
+    /// batch `position`, short of the batch before it; sent again once its
+    /// predecessors have committed, it commits.
+    OutOfOrder { position: u64, reason: String },
+    /// This instance does not write the dataset, so it committed nothing:
+    /// the batch is for the instance that does.
+    NotPublisher,
+    /// The batch was not committed, for `reason`: the dataset changed after
+    /// the batch was staged (its schema, or the files the batch was staged
+    /// against) in a way the batch does not fit. Staged again from its rows
+    /// against the dataset as it is now, it may commit.
+    Conflict { reason: String },
+}
+
+/// The engine operations the runtime needs on one accelerated table.
+#[async_trait]
+pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
+    /// The engine table this handle drives, as a `TableProvider`.
+    fn table_provider(&self) -> Arc<dyn TableProvider>;
+
+    /// A handle for an independent write against the same table.
+    fn clone_for_write(&self) -> Arc<dyn AcceleratedStore>;
+
+    /// Waits for the table's background maintenance to settle.
+    async fn quiesce(&self);
+
+    /// Whether the table refuses every write and query until it is reloaded
+    /// from what its catalog committed: a write could not learn whether its
+    /// change committed, so nothing it had not saved can be saved any more.
+    fn refuses_work_until_reload(&self) -> bool;
+
+    /// Asks for the table's dataset to be reloaded from what its catalog
+    /// committed, once that can be read, after a change the table could not
+    /// store stopped the dataset's change stream; the reloaded table resumes
+    /// the stream from the last change it committed. The table keeps serving
+    /// what committed until then. Returns whether a reload was asked for:
+    /// `false` where the engine cannot reload a dataset on its own, and for a
+    /// change that failed for a reason a reload would not change (the table
+    /// could still confirm it writes the dataset), which then stays stopped
+    /// until a restart. No default, so every wrapper forwards it.
+    fn reload_after_failed_change(&self) -> bool;
+
+    /// Settles every change of the table that is buffered or still in flight,
+    /// committed or failed, and reads back what its catalog committed, waiting
+    /// a bounded time while it cannot be read: afterwards nothing of this
+    /// table can still land, and a table that replaces it holds every change
+    /// that committed. Returns whether it did: `false` where the engine
+    /// cannot, where the table's failures are not its catalog's being out of
+    /// reach, or once the catalog stays unreadable, so a failure to drain the
+    /// table must keep its dataset fenced. No default, so every wrapper
+    /// forwards it.
+    async fn settle_before_replacement(&self) -> bool;
+
+    /// Stages `data` for an atomic append.
+    ///
+    /// # Errors
+    /// Returns an error if the table cannot take a staged append.
+    async fn begin_staged_append(
+        &self,
+        data: SendableRecordBatchStream,
+        target_partitions: usize,
+    ) -> datafusion::error::Result<Box<dyn StagedAppend>>;
+
+    /// Whether the table takes [`Self::stage_batch`] and
+    /// [`Self::publish_staged_batch`]; a table that does not is written
+    /// directly. No default, so every implementation answers for itself.
+    fn stages_batches(&self) -> bool;
+
+    /// Writes `data` as data files in the dataset's location for its
+    /// publisher to commit, as batch `number` (from 1) of the stager's
+    /// `slice`, and returns the batch, encoded for
+    /// [`Self::publish_staged_batch`] on whichever instance publishes the
+    /// dataset. Nothing is visible until it commits. Any instance may stage.
+    ///
+    /// # Errors
+    /// Returns an error if the table cannot stage appends or the write fails.
+    async fn stage_batch(
+        &self,
+        data: SendableRecordBatchStream,
+        slice: &str,
+        number: u64,
+    ) -> Result<Vec<u8>, BoxError>;
+
+    /// Commits the staged batch `batch` ([`Self::stage_batch`]) exactly once:
+    /// a resent batch is [`PublishOutcome::AlreadyCommitted`].
+    ///
+    /// # Errors
+    /// Returns an error when the commit failed in a way that may or may not
+    /// have committed the batch; sending it again is safe.
+    async fn publish_staged_batch(&self, batch: &[u8]) -> Result<PublishOutcome, BoxError>;
+
+    fn is_durable_write_back(&self) -> bool;
+
+    /// Refuses a write this table may not take now (another instance writes
+    /// its shared acceleration), before any of the write runs. A write path
+    /// calls it before it reads its input or writes a source.
+    ///
+    /// # Errors
+    /// The refusal, naming the instance that writes the dataset when known.
+    fn ensure_writes_allowed(&self) -> datafusion::error::Result<()>;
+
+    /// Whether `error` is this table's refusal of a write while the renewal of
+    /// this instance's writer lease is late: the write changed nothing, and
+    /// succeeds if sent again once the renewal lands.
+    fn refused_until_renewal(&self, error: &datafusion::error::DataFusionError) -> bool;
+
+    async fn takes_versioned_append(&self) -> bool;
+
+    async fn prepare_scan_view_for_reads(&self);
+
+    /// Confirms the table's committed head and returns the catalog revision the
+    /// table now holds. A replica calls it to learn when the writer committed, so
+    /// it can rebuild search indexes kept outside the table.
+    ///
+    /// # Errors
+    /// Returns an error if the head cannot be read or the table state cannot be
+    /// reloaded.
+    async fn follow_committed_revision(&self) -> Result<u64, BoxError>;
+
+    /// Whether a snapshot must call [`Self::checkpoint_in_memory_changes`] first: CDC
+    /// changes wait in an in-memory tier until a checkpoint writes them to data files,
+    /// and a snapshot archives only files. False when the table keeps no files.
+    fn snapshot_needs_in_memory_checkpoint(&self) -> bool;
+
+    /// Writes the changes held in memory to data files, so a snapshot taken after it
+    /// includes them.
+    async fn checkpoint_in_memory_changes(&self) -> Result<(), BoxError>;
+
+    /// Keeps the table's files from being deleted while the returned guard lives.
+    async fn hold_file_deletions(&self) -> Box<dyn Any + Send>;
+
+    /// Persists the lookup index for a snapshot; the returned guard keeps it valid.
+    async fn persist_lookup_index_for_snapshot(&self) -> Box<dyn Any + Send>;
+
+    fn pk_column_names(&self) -> Vec<String>;
+
+    fn table_schema(&self) -> SchemaRef;
+
+    /// Widens the table's schema in place to `plan`'s evolved schema while the table
+    /// keeps serving: the rows already stored read with the widened types, and later
+    /// writes carry them. Each new type is stored as the engine stores it when it
+    /// creates the table for `source`. The caller holds the dataset's write lock.
+    ///
+    /// # Errors
+    /// Returns an error if the plan is not a widening of the table's current schema, the
+    /// engine refuses a new type, or the table cannot change its schema in place.
+    async fn evolve_schema(
+        &self,
+        plan: &WideningPlan,
+        source: &dyn AccelerationSource,
+    ) -> Result<(), BoxError>;
+
+    fn runtime_env(&self) -> Arc<RuntimeEnv>;
+
+    /// Signalled each time a committed transaction leaves new undelivered
+    /// write-back markers, so the backlog gauge can be re-counted at commit time
+    /// rather than after the next delivery attempt returns.
+    ///
+    /// The signal carries no count; read it with [`Self::dirty_key_count`]. It is
+    /// signalled with `notify_one`, so a commit that lands while the watcher is
+    /// busy is never missed.
+    fn write_back_commit_signal(&self) -> Arc<tokio::sync::Notify>;
+
+    /// # Errors
+    /// Returns an error if the undelivered-marker backlog cannot be read.
+    async fn dirty_key_count(&self) -> Result<i64, BoxError>;
+
+    /// # Errors
+    /// Returns an error if the undelivered markers cannot be read.
+    async fn list_dirty_keys(
+        &self,
+        limit: usize,
+        after: Option<&(i64, Vec<u8>)>,
+    ) -> Result<Vec<(Vec<u8>, i64)>, BoxError>;
+
+    /// # Errors
+    /// Returns an error if the encoded keys cannot be decoded.
+    fn decode_pk_keys(&self, pk_bytes: &[Vec<u8>]) -> Result<Vec<ArrayRef>, BoxError>;
+
+    /// # Errors
+    /// Returns an error if the delivered markers cannot be cleared.
+    async fn clear_dirty_keys(&self, keys: &[(Vec<u8>, i64)]) -> Result<(), BoxError>;
+
+    fn optimizer_table_statistics(&self) -> Option<Statistics>;
+
+    fn as_any(&self) -> &dyn Any;
+
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
+}
+
+/// Why a transaction failed to commit.
+#[derive(Debug)]
+pub enum TransactionCommitError {
+    /// Another writer changed `table` after this transaction read or staged it.
+    WriteConflict { table: String },
+    /// The engine could not publish the transaction.
+    Publish(String),
+}
+
+/// A multi-statement transaction over engine tables.
+#[async_trait]
+pub trait EngineTransaction: Send + Sync {
+    /// Takes `store`'s begin token and registers it as a participant, returning
+    /// its table id.
+    ///
+    /// # Errors
+    /// Returns an error when `store` is not one of this engine's tables, so the
+    /// transaction cannot cover it.
+    async fn register(&self, store: Arc<dyn AcceleratedStore>)
+    -> datafusion::error::Result<String>;
+
+    /// Registers `store` as a read participant unless it already is one.
+    ///
+    /// # Errors
+    /// Returns an error when `store` is not one of this engine's tables.
+    async fn register_read(
+        &self,
+        store: Arc<dyn AcceleratedStore>,
+    ) -> datafusion::error::Result<()>;
+
+    /// Makes this transaction the current request's, so the engine's write path
+    /// stages against it.
+    fn install(&self, request_context: &runtime_request_context::RequestContext);
+
+    /// # Errors
+    /// Returns [`TransactionCommitError::WriteConflict`] when a participant
+    /// changed underneath the transaction, or `Publish` when publishing failed.
+    async fn commit(&self) -> Result<(), TransactionCommitError>;
+
+    /// Discards every staged write and drops the transaction state.
+    async fn abort(&self);
+}

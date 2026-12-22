@@ -544,6 +544,15 @@ mod adaptive_config_validation {
         )))
     }
 
+    /// A second component on the test origin, so a conflict is between two
+    /// components rather than one component's own registrations.
+    fn other_test_component() -> ConnectorComponent {
+        ConnectorComponent::Dataset(Arc::new(DatasetSpec::new(
+            TEST_ORIGIN,
+            "other_rate_control_test".into(),
+        )))
+    }
+
     fn config(
         adaptive: AdaptiveRateControl,
         requests_per_second: Option<u32>,
@@ -646,7 +655,7 @@ mod adaptive_config_validation {
                 &origin,
                 &config(other_tuning, Some(10)),
                 "spicepod",
-                &test_component(),
+                &other_test_component(),
                 "https",
             )
             .await
@@ -729,7 +738,7 @@ mod adaptive_config_validation {
                 &origin,
                 &explicit,
                 "spicepod",
-                &test_component(),
+                &other_test_component(),
                 "https",
             )
             .await

@@ -248,6 +248,10 @@ impl CompactionTrigger {
 pub(crate) enum MaintenanceOp {
     /// Reclaim of key-based deletion vectors that shadow nothing live.
     OrphanDvSweep,
+    /// Objects in a table's object-native location that no commit names, past
+    /// the orphan age floor: a pass retires them (`applied`), and the
+    /// retirement sweep's deletion of them is reclaimed under this operation.
+    OrphanFileSweep,
     /// Application of the table's retention filters.
     Retention,
     /// Physical deletion of retired snapshot directories past their grace.
@@ -258,12 +262,17 @@ impl MaintenanceOp {
     /// Every variant. Iterated by `register_all` as well as the tests, so this
     /// one is not `cfg(test)` — a new operation is registered at zero the moment
     /// it is added to the list.
-    pub(crate) const ALL: &'static [Self] =
-        &[Self::OrphanDvSweep, Self::Retention, Self::RetiredDirSweep];
+    pub(crate) const ALL: &'static [Self] = &[
+        Self::OrphanDvSweep,
+        Self::OrphanFileSweep,
+        Self::Retention,
+        Self::RetiredDirSweep,
+    ];
 
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::OrphanDvSweep => "orphan_dv_sweep",
+            Self::OrphanFileSweep => "orphan_file_sweep",
             Self::Retention => "retention",
             Self::RetiredDirSweep => "retired_dir_sweep",
         }
@@ -369,11 +378,42 @@ impl MaintenanceOutcome {
 
 /// Record how one compaction pass ended.
 pub(crate) fn track_compaction(table: &str, kind: CompactionKind, outcome: CompactionOutcome) {
+    #[cfg(test)]
+    recorded_compactions::record(table, kind, outcome);
     telemetry::cayenne::track_compaction_outcome(&[
         KeyValue::new("table", table.to_string()),
         KeyValue::new("kind", kind.as_str()),
         KeyValue::new("outcome", outcome.as_str()),
     ]);
+}
+
+/// Every compaction outcome this test process recorded, by table, so a test
+/// reads the outcomes of its own table's passes.
+#[cfg(test)]
+pub(crate) mod recorded_compactions {
+    use super::{CompactionKind, CompactionOutcome};
+
+    static RECORDED: parking_lot::Mutex<Vec<(String, CompactionKind, CompactionOutcome)>> =
+        parking_lot::Mutex::new(Vec::new());
+
+    pub(super) fn record(table: &str, kind: CompactionKind, outcome: CompactionOutcome) {
+        RECORDED.lock().push((table.to_string(), kind, outcome));
+    }
+
+    /// Removes and returns the outcomes recorded for `table`, oldest first.
+    pub(crate) fn take(table: &str) -> Vec<(CompactionKind, CompactionOutcome)> {
+        let mut recorded = RECORDED.lock();
+        let mut taken = Vec::new();
+        recorded.retain(|(name, kind, outcome)| {
+            if name == table {
+                taken.push((*kind, *outcome));
+                false
+            } else {
+                true
+            }
+        });
+        taken
+    }
 }
 
 /// Record which threshold asked for a compaction pass.

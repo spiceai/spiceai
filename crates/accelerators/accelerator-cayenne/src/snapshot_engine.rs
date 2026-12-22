@@ -16,7 +16,7 @@ limitations under the License.
 
 //! Cayenne-specific snapshot engine.
 //!
-//! Cayenne stores per-table metadata in a shared SQLite/libSQL database
+//! Cayenne stores per-table metadata in a shared SQLite database
 //! (`cayenne.db`). Shipping that file as part of a Cayenne snapshot is
 //! problematic for three reasons:
 //!
@@ -53,12 +53,14 @@ limitations under the License.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use cayenne::MetadataCatalog;
 use cayenne::metastore::EXPECTED_TABLES;
 use cayenne::metastore::snapshot::{DatasetMetastoreSlice, SliceValue};
+use datafusion::datasource::TableProvider;
+use runtime_acceleration::sidecar::{AcceleratorSidecar, SourcePositions};
 use runtime_acceleration::snapshot::engine::{
     DirectoryArchiveExtra, DirectoryArchiveFile, DirectorySnapshotPlan, SnapshotEngine,
     SnapshotEngineError,
@@ -80,18 +82,50 @@ fn slice_archive_path(dataset_name: &str) -> String {
     format!("metadata/{dataset_name}.slice.json")
 }
 
+/// Where a restore's slice for `dataset_name` lands: `<dir>/<dataset_name>.slice.json`
+/// for each directory the archive's `metadata/` prefix maps to, or for every directory
+/// when no prefix is `metadata/`.
+fn slice_file_candidates(dirs: &[(PathBuf, String)], dataset_name: &str) -> Vec<PathBuf> {
+    let slice_filename = format!("{dataset_name}.slice.json");
+    let metadata: Vec<PathBuf> = dirs
+        .iter()
+        .filter(|(_, prefix)| prefix.starts_with("metadata"))
+        .map(|(target_dir, _)| target_dir.join(&slice_filename))
+        .collect();
+    if metadata.is_empty() {
+        dirs.iter()
+            .map(|(target_dir, _)| target_dir.join(&slice_filename))
+            .collect()
+    } else {
+        metadata
+    }
+}
+
+/// The `*.slice.json` files directly in `dir`: slices left by restores of any
+/// dataset that share the directory. A snapshot never archives them; its own slice
+/// is exported from the metastore.
+async fn slice_files_in(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut entries = match fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut names = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let name = PathBuf::from(entry.file_name());
+        if name.to_string_lossy().ends_with(".slice.json") {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
 /// File names (relative to `metadata_dir`) that must be excluded from the
-/// archive: every file either metastore backend keeps beside `cayenne.db`.
-/// The `SQLite` metastore runs in WAL journal mode, so its `-wal` and `-shm`
-/// sidecars may be present; the Turso metastore keeps its MVCC log in
-/// `-log` (and may also leave a `-wal`). A reader holds its own copies of
-/// these files, so an archived one fails the restore's checksum check.
-const METASTORE_FILES: &[&str] = &[
-    "cayenne.db",
-    "cayenne.db-wal",
-    "cayenne.db-shm",
-    "cayenne.db-log",
-];
+/// archive: `cayenne.db` and the files the metastore keeps beside it. The
+/// `SQLite` metastore runs in WAL journal mode, so its `-wal` and `-shm`
+/// sidecars may be present. A reader holds its own copies of these files, so
+/// an archived one fails the restore's checksum check.
+const METASTORE_FILES: &[&str] = &["cayenne.db", "cayenne.db-wal", "cayenne.db-shm"];
 
 /// Errors raised by the Cayenne snapshot engine.
 #[derive(Debug, Snafu)]
@@ -110,6 +144,31 @@ pub enum CayenneSnapshotError {
 
     #[snafu(display("Failed to serialize Cayenne metastore slice for '{dataset}': {source}"))]
     Serialize {
+        dataset: String,
+        source: serde_json::Error,
+    },
+
+    #[snafu(display("Failed to read the source positions of dataset '{dataset}': {source}"))]
+    ExportPositions {
+        dataset: String,
+        source: runtime_checkpoint_api::CheckpointError,
+    },
+
+    #[snafu(display(
+        "Failed to restore the source positions of dataset '{dataset}' from its snapshot: {source}"
+    ))]
+    ImportPositions {
+        dataset: String,
+        source: runtime_checkpoint_api::CheckpointError,
+    },
+
+    #[snafu(display("{message}"))]
+    SidecarUnavailable { dataset: String, message: String },
+
+    #[snafu(display(
+        "The snapshot of dataset '{dataset}' carries source positions this build cannot read: {source}"
+    ))]
+    ParsePositions {
         dataset: String,
         source: serde_json::Error,
     },
@@ -133,6 +192,16 @@ pub enum CayenneSnapshotError {
         path.display()
     ))]
     ListDataDir {
+        dataset: String,
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    #[snafu(display(
+        "Failed to list the metadata directory {} of dataset '{dataset}' for its snapshot: {source}",
+        path.display()
+    ))]
+    ListMetadataDir {
         dataset: String,
         path: PathBuf,
         source: std::io::Error,
@@ -240,8 +309,7 @@ fn slice_tables(slice: &DatasetMetastoreSlice) -> (&[Vec<SliceValue>], Option<us
     let tables = slice
         .tables
         .get("cayenne_table")
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+        .map_or_default(Vec::as_slice);
     let name = slice_column("cayenne_table", "table_name");
     let parent = tables
         .iter()
@@ -469,13 +537,29 @@ fn is_file_name(value: &str) -> bool {
         && components.next().is_none()
 }
 
+/// The provider serving each dataset's restored snapshot, by dataset name. Held
+/// weakly so a replaced provider is not kept alive.
+#[derive(Default)]
+pub(crate) struct ServingProviders(parking_lot::Mutex<HashMap<String, Weak<dyn TableProvider>>>);
+
+impl ServingProviders {
+    /// Record `provider` as the one serving `dataset`'s restored snapshot.
+    pub(crate) fn record(&self, dataset: String, provider: &Arc<dyn TableProvider>) {
+        self.0.lock().insert(dataset, Arc::downgrade(provider));
+    }
+
+    fn get(&self, dataset: &str) -> Option<Arc<dyn TableProvider>> {
+        self.0.lock().get(dataset).and_then(Weak::upgrade)
+    }
+}
+
 /// Snapshot engine for Cayenne accelerators.
 ///
 /// Holds an [`Arc<dyn MetadataCatalog>`] so it can call
 /// [`MetadataCatalog::export_dataset_slice`] / `import_dataset_slice` against
 /// the same metastore the accelerator is using at runtime.
 pub struct CayenneSnapshotEngine {
-    /// Cayenne metastore (sqlite or libsql) the engine talks to.
+    /// Cayenne metastore the engine talks to.
     catalog: Arc<dyn MetadataCatalog>,
     /// Logical dataset name (the value of `cayenne_table.table_name`).
     dataset_name: String,
@@ -484,6 +568,14 @@ pub struct CayenneSnapshotEngine {
     /// the absolute paths stored in the metastore as a strict prefix; the
     /// import-side anchor is where the new paths will be re-rooted.
     data_dir_anchor: PathBuf,
+    /// The providers a restore quiesces before extracting.
+    serving: Arc<ServingProviders>,
+    /// Where the dataset's source positions are kept; a snapshot carries them with
+    /// its rows.
+    sidecar: Option<Arc<dyn AcceleratorSidecar>>,
+    /// Why the dataset's sidecar did not open. A snapshot is then neither created nor
+    /// restored: either would pair the rows with no source positions.
+    sidecar_error: Option<String>,
 }
 
 impl CayenneSnapshotEngine {
@@ -496,7 +588,46 @@ impl CayenneSnapshotEngine {
             catalog,
             dataset_name: dataset_name.into(),
             data_dir_anchor,
+            serving: Arc::default(),
+            sidecar: None,
+            sidecar_error: None,
         }
+    }
+
+    /// Carry the dataset's source positions in `sidecar` with each snapshot, and
+    /// replace them with a restored snapshot's.
+    #[must_use]
+    pub fn with_sidecar(mut self, sidecar: Arc<dyn AcceleratorSidecar>) -> Self {
+        self.sidecar = Some(sidecar);
+        self
+    }
+
+    /// Refuse to create or restore a snapshot, because the dataset's sidecar did not
+    /// open for the reason `error`.
+    #[must_use]
+    pub fn with_sidecar_error(mut self, error: impl Into<String>) -> Self {
+        self.sidecar_error = Some(error.into());
+        self
+    }
+
+    /// The error for a snapshot that the missing sidecar refuses, if it did not open.
+    fn refuse_without_sidecar(&self) -> Result<(), SnapshotEngineError> {
+        match &self.sidecar_error {
+            Some(message) => Err(Self::engine_err(
+                &CayenneSnapshotError::SidecarUnavailable {
+                    dataset: self.dataset_name.clone(),
+                    message: message.clone(),
+                },
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Quiesce the provider `serving` records for this dataset before a restore.
+    #[must_use]
+    pub(crate) fn with_serving_providers(mut self, serving: Arc<ServingProviders>) -> Self {
+        self.serving = serving;
+        self
     }
 
     /// Returns the dataset name this engine snapshots.
@@ -535,6 +666,16 @@ impl SnapshotEngine for CayenneSnapshotEngine {
         Ok(())
     }
 
+    /// Nothing to check: Cayenne snapshots are directory-layout, and only the
+    /// file-layout restore invokes this hook.
+    async fn verify_downloaded_file(
+        &self,
+        _downloaded: &std::path::Path,
+        _dataset_name: &str,
+    ) -> Result<(), SnapshotEngineError> {
+        Ok(())
+    }
+
     async fn prepare_for_upload(
         &self,
         source_path: &std::path::Path,
@@ -564,12 +705,33 @@ impl SnapshotEngine for CayenneSnapshotEngine {
             )));
         }
 
-        // 1. Export the per-dataset metastore slice.
-        let slice = self
+        self.refuse_without_sidecar()?;
+
+        // 1. Export the source positions, then the per-dataset metastore slice.
+        //    Positions read before the rows are never ahead of them, so a restore
+        //    may replay a change but never skips one.
+        let positions = match &self.sidecar {
+            Some(sidecar) => sidecar
+                .export_source_positions()
+                .await
+                .context(ExportPositionsSnafu {
+                    dataset: self.dataset_name.clone(),
+                })
+                .map_err(|e| Self::engine_err(&e))?,
+            None => None,
+        };
+        let mut slice = self
             .catalog
             .export_dataset_slice(&self.dataset_name, &self.data_dir_anchor)
             .await
             .context(ExportSnafu {
+                dataset: self.dataset_name.clone(),
+            })
+            .map_err(|e| Self::engine_err(&e))?;
+        slice.source_positions = positions
+            .map(|positions| serde_json::to_value(&positions))
+            .transpose()
+            .context(SerializeSnafu {
                 dataset: self.dataset_name.clone(),
             })
             .map_err(|e| Self::engine_err(&e))?;
@@ -585,6 +747,19 @@ impl SnapshotEngine for CayenneSnapshotEngine {
         // 3. Build a plan: skip the cayenne.db* files and every data entry
         //    the slice does not reference, add the slice as an extra.
         let mut skip: HashSet<PathBuf> = METASTORE_FILES.iter().map(PathBuf::from).collect();
+        for (dir, prefix) in dirs {
+            if prefix.starts_with("metadata") {
+                skip.extend(
+                    slice_files_in(dir)
+                        .await
+                        .context(ListMetadataDirSnafu {
+                            dataset: self.dataset_name.clone(),
+                            path: dir.clone(),
+                        })
+                        .map_err(|e| Self::engine_err(&e))?,
+                );
+            }
+        }
         skip.extend(
             unreferenced_data_entries(&self.data_dir_anchor, &slice)
                 .await
@@ -603,14 +778,53 @@ impl SnapshotEngine for CayenneSnapshotEngine {
         let optional_files = dirs
             .iter()
             .find(|(dir, _)| *dir == self.data_dir_anchor)
-            .map(|(_, prefix)| persisted_run_files(&self.data_dir_anchor, prefix, &slice))
-            .unwrap_or_default();
+            .map_or_default(|(_, prefix)| {
+                persisted_run_files(&self.data_dir_anchor, prefix, &slice)
+            });
 
         Ok(DirectorySnapshotPlan {
             skip_relative_paths: skip,
             extra_entries: extras,
             optional_files,
         })
+    }
+
+    /// Quiesce the serving instance. It may have retired the directory of the
+    /// snapshot being restored (a partial extraction left by a restart), and its
+    /// sweep would delete files extraction keeps or writes there. It keeps
+    /// serving queries until the reload swaps it out.
+    async fn prepare_directory_restore(
+        &self,
+        dirs: &[(PathBuf, String)],
+        dataset_name: &str,
+    ) -> Result<(), SnapshotEngineError> {
+        if dataset_name != self.dataset_name {
+            return Err(SnapshotEngineError::from_display(format!(
+                "CayenneSnapshotEngine constructed for dataset '{}' but asked to restore '{}'",
+                self.dataset_name, dataset_name
+            )));
+        }
+        // Before the restore quiesces the serving table or extracts a file.
+        self.refuse_without_sidecar()?;
+        if let Some(provider) = self.serving.get(dataset_name) {
+            crate::change_sink::quiesce_table_maintenance(&provider).await;
+        }
+        // A slice left by a restore that did not finish has the path this archive's
+        // slice extracts to, and extraction refuses to replace a file whose checksum
+        // differs.
+        for path in slice_file_candidates(dirs, dataset_name) {
+            match fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(SnapshotEngineError::from_display(format!(
+                        "CayenneSnapshotEngine: failed to remove the slice {} left by an earlier restore: {err}",
+                        path.display(),
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn finalize_directory_snapshot(
@@ -625,25 +839,13 @@ impl SnapshotEngine for CayenneSnapshotEngine {
             )));
         }
 
+        self.refuse_without_sidecar()?;
+
         // The archive was extracted via prefix mappings, so the slice
         // landed at `<metadata_dir>/<dataset_name>.slice.json` (its
         // archive path uses the same `metadata/` prefix that
         // `AccelerationLayout::cayenne` configures).
-        let slice_filename = format!("{dataset_name}.slice.json");
-        let metadata_candidates: Vec<PathBuf> = dirs
-            .iter()
-            .filter(|(_, prefix)| prefix.starts_with("metadata"))
-            .map(|(target_dir, _)| target_dir.join(&slice_filename))
-            .collect();
-        // Fallback: search every dir, in case the layout prefix list
-        // changes shape in the future.
-        let candidate_paths: Vec<PathBuf> = if metadata_candidates.is_empty() {
-            dirs.iter()
-                .map(|(target_dir, _)| target_dir.join(&slice_filename))
-                .collect()
-        } else {
-            metadata_candidates
-        };
+        let candidate_paths = slice_file_candidates(dirs, dataset_name);
 
         let mut slice_path: Option<PathBuf> = None;
         for cand in &candidate_paths {
@@ -669,14 +871,24 @@ impl SnapshotEngine for CayenneSnapshotEngine {
                 path: candidate_paths
                     .first()
                     .cloned()
-                    .unwrap_or_else(|| PathBuf::from(&slice_filename)),
+                    .unwrap_or_else(|| PathBuf::from(format!("{dataset_name}.slice.json"))),
             })
         })?;
 
-        let bytes = fs::read(&slice_path)
+        let imported = self.import_slice_file(&slice_path).await;
+        // Its information is in the local metastore now, or the import failed; a
+        // file left here would fail the next restore's extraction either way.
+        let _ = fs::remove_file(&slice_path).await;
+        imported
+    }
+}
+
+impl CayenneSnapshotEngine {
+    async fn import_slice_file(&self, slice_path: &Path) -> Result<(), SnapshotEngineError> {
+        let bytes = fs::read(slice_path)
             .await
             .context(ReadSliceSnafu {
-                path: slice_path.clone(),
+                path: slice_path.to_path_buf(),
             })
             .map_err(|e| Self::engine_err(&e))?;
         let slice = DatasetMetastoreSlice::from_json_bytes(&bytes).map_err(|e| {
@@ -686,6 +898,19 @@ impl SnapshotEngine for CayenneSnapshotEngine {
             })
         })?;
 
+        let positions = slice
+            .source_positions
+            .clone()
+            .map(serde_json::from_value::<SourcePositions>)
+            .transpose()
+            .context(ParsePositionsSnafu {
+                dataset: self.dataset_name.clone(),
+            })
+            .map_err(|e| Self::engine_err(&e))?;
+
+        // Rows before positions: positions without their rows would resume the
+        // connector past every row the snapshot held. A failed slice import leaves
+        // the local positions as they were.
         self.catalog
             .import_dataset_slice(&slice, &self.data_dir_anchor)
             .await
@@ -693,12 +918,15 @@ impl SnapshotEngine for CayenneSnapshotEngine {
                 dataset: self.dataset_name.clone(),
             })
             .map_err(|e| Self::engine_err(&e))?;
-
-        // Best-effort: remove the slice file so it doesn't sit in the data
-        // directory after import. Its information now lives in the local
-        // metastore.
-        let _ = fs::remove_file(&slice_path).await;
-
+        if let Some(sidecar) = &self.sidecar {
+            sidecar
+                .import_source_positions(positions.as_ref())
+                .await
+                .context(ImportPositionsSnafu {
+                    dataset: self.dataset_name.clone(),
+                })
+                .map_err(|e| Self::engine_err(&e))?;
+        }
         Ok(())
     }
 }
@@ -712,13 +940,7 @@ mod tests {
     use std::sync::Arc;
 
     async fn fresh_catalog(dir: &std::path::Path) -> Arc<CayenneCatalog> {
-        catalog_with_scheme(dir, "sqlite").await
-    }
-
-    /// A catalog on the metastore backend `scheme` selects: `sqlite` or
-    /// `libsql` (Turso).
-    async fn catalog_with_scheme(dir: &std::path::Path, scheme: &str) -> Arc<CayenneCatalog> {
-        let conn = format!("{scheme}://{}/cayenne.db", dir.display());
+        let conn = format!("sqlite://{}/cayenne.db", dir.display());
         let catalog = Arc::new(CayenneCatalog::new(conn).expect("catalog"));
         catalog.init().await.expect("init");
         catalog
@@ -872,6 +1094,7 @@ mod tests {
         );
         DatasetMetastoreSlice {
             format_version: SLICE_FORMAT_VERSION,
+            source_positions: None,
             engine: SLICE_ENGINE.to_string(),
             dataset_name: "trips".to_string(),
             exported_at_ms: 0,
@@ -1439,135 +1662,6 @@ mod tests {
         assert_eq!(rows, 50, "the archive restores the refreshed table");
     }
 
-    /// A writer's table `trips` holding ids `1..=100`, with its metastore on
-    /// the Turso backend. Returns the catalog and the snapshot directories.
-    async fn turso_writer(root: &Path) -> (Arc<CayenneCatalog>, Vec<(PathBuf, String)>) {
-        use arrow::array::{Int64Array, RecordBatch};
-        use cayenne::CayenneTableProviderBuilder;
-        use datafusion::datasource::TableProvider;
-        use datafusion::datasource::memory::MemorySourceConfig;
-        use datafusion::logical_expr::dml::InsertOp;
-        use datafusion::physical_plan::collect;
-        use datafusion::prelude::SessionContext;
-
-        let metadata_dir = root.join("metadata");
-        let data_dir = root.join("trips");
-        std::fs::create_dir_all(&metadata_dir).expect("mkdir metadata");
-        std::fs::create_dir_all(&data_dir).expect("mkdir data");
-        let catalog = catalog_with_scheme(&metadata_dir, "libsql").await;
-        let ctx = SessionContext::new();
-        let table = CayenneTableProviderBuilder::new(
-            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
-            ctx.runtime_env(),
-        )
-        .create(CreateTableOptions {
-            table_name: "trips".to_string(),
-            schema: schema(),
-            primary_key: vec![],
-            on_conflict: None,
-            base_path: data_dir.to_string_lossy().into_owned(),
-            partition_column: None,
-            vortex_config: cayenne::metadata::VortexConfig::default(),
-        })
-        .await
-        .expect("create table");
-        let batch = RecordBatch::try_new(
-            schema(),
-            vec![Arc::new(Int64Array::from((1..=100).collect::<Vec<i64>>()))],
-        )
-        .expect("batch");
-        let input = MemorySourceConfig::try_new_exec(&[vec![batch]], schema(), None).expect("exec");
-        let plan = table
-            .insert_into(&ctx.state(), input, InsertOp::Append)
-            .await
-            .expect("plan");
-        collect(plan, ctx.task_ctx()).await.expect("write");
-        let dirs = vec![
-            (metadata_dir, "metadata/".to_string()),
-            (data_dir, "data/".to_string()),
-        ];
-        (catalog, dirs)
-    }
-
-    /// The Turso metastore keeps an MVCC log, `cayenne.db-log`, beside
-    /// `cayenne.db`. Every metastore file the writer has on disk must be left
-    /// out of its snapshot, whichever backend wrote it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn turso_metastore_files_are_left_out_of_the_snapshot() {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let (catalog, dirs) = turso_writer(tmp.path()).await;
-        let (metadata_dir, data_dir) = (dirs[0].0.clone(), dirs[1].0.clone());
-        let plan =
-            CayenneSnapshotEngine::new(catalog as Arc<dyn MetadataCatalog>, "trips", data_dir)
-                .prepare_directory_snapshot(&dirs, "trips")
-                .await
-                .expect("prepare");
-
-        let mut on_disk: Vec<String> = std::fs::read_dir(&metadata_dir)
-            .expect("list metadata")
-            .map(|entry| {
-                entry
-                    .expect("entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .filter(|name| name.starts_with("cayenne.db"))
-            .collect();
-        on_disk.sort();
-        assert!(
-            on_disk.iter().any(|name| name == "cayenne.db-log"),
-            "the Turso metastore writes its MVCC log: {on_disk:?}"
-        );
-        let archived: Vec<&String> = on_disk
-            .iter()
-            .filter(|name| !plan.skip_relative_paths.contains(&PathBuf::from(name)))
-            .collect();
-        assert!(
-            archived.is_empty(),
-            "metastore files the snapshot would archive: {archived:?} (on disk: {on_disk:?})"
-        );
-    }
-
-    /// A reader restoring a snapshot opens its own Turso metastore first, so
-    /// its own `cayenne.db-log` already exists when the archive is extracted.
-    /// Extraction keeps existing files only if their checksum matches the
-    /// archive's copy, so a snapshot carrying the writer's log can never
-    /// restore. With the log left out, the reader restores every row.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn turso_metastore_snapshot_restores_into_a_reader_with_its_own_metastore() {
-        use runtime_acceleration::snapshot::directory_archive::archive_directories_to_file_with_plan;
-
-        let tmp = tempfile::tempdir().expect("tmp");
-        let (catalog, dirs) = turso_writer(&tmp.path().join("writer")).await;
-        let plan = CayenneSnapshotEngine::new(
-            catalog as Arc<dyn MetadataCatalog>,
-            "trips",
-            dirs[1].0.clone(),
-        )
-        .prepare_directory_snapshot(&dirs, "trips")
-        .await
-        .expect("prepare");
-        let skip: Vec<PathBuf> = plan.skip_relative_paths.into_iter().collect();
-        let extras: Vec<(String, Vec<u8>)> = plan
-            .extra_entries
-            .into_iter()
-            .map(|e| (e.archive_path, e.bytes))
-            .collect();
-        let tar = tmp.path().join("snapshot.tar");
-        archive_directories_to_file_with_plan(&dirs, &tar, &skip, &extras, &[])
-            .await
-            .expect("archive");
-
-        let reader = tmp.path().join("reader");
-        let (_, rows) = restore_with_scheme(&tar, &reader, "libsql").await;
-        assert!(
-            reader.join("metadata").join("cayenne.db-log").is_file(),
-            "the reader keeps its own Turso metastore log"
-        );
-        assert_eq!(rows, 100, "the reader restores every row of the snapshot");
-    }
-
     /// A partitioned acceleration round-trips through a real archive, partition
     /// data included. The parent is created the way the accelerator creates it,
     /// with `partition_column: None`, and its partitions through
@@ -1850,6 +1944,386 @@ mod tests {
             vec![("alpha".to_string(), 5), ("beta".to_string(), 20)],
             "every partition reads back its current rows"
         );
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_leaves_out_slices_restores_left_in_the_metadata_dir() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let metadata_dir = tmp.path().join("metadata");
+        std::fs::create_dir_all(&metadata_dir).expect("mkdir metadata");
+        let data_dir = tmp.path().join("data").join("trips");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        let catalog = fresh_catalog(&metadata_dir).await;
+        catalog
+            .create_table(CreateTableOptions {
+                table_name: "trips".to_string(),
+                schema: schema(),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: data_dir.to_string_lossy().into_owned(),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create_table");
+        std::fs::write(metadata_dir.join("trips.slice.json"), b"{}").expect("own leftover");
+        std::fs::write(metadata_dir.join("riders.slice.json"), b"{}").expect("other leftover");
+
+        let plan = CayenneSnapshotEngine::new(
+            catalog as Arc<dyn MetadataCatalog>,
+            "trips",
+            data_dir.clone(),
+        )
+        .prepare_directory_snapshot(
+            &[
+                (metadata_dir.clone(), "metadata/".to_string()),
+                (data_dir.clone(), "data/".to_string()),
+            ],
+            "trips",
+        )
+        .await
+        .expect("prepare_directory_snapshot");
+
+        for leftover in ["trips.slice.json", "riders.slice.json"] {
+            assert!(
+                plan.skip_relative_paths.contains(&PathBuf::from(leftover)),
+                "{leftover} must not be archived: {:?}",
+                plan.skip_relative_paths
+            );
+        }
+        assert_eq!(plan.extra_entries.len(), 1);
+        assert_eq!(
+            plan.extra_entries[0].archive_path,
+            "metadata/trips.slice.json"
+        );
+    }
+
+    async fn sqlite_sidecar(metadata_dir: &Path, dataset: &str) -> Arc<dyn AcceleratorSidecar> {
+        use datafusion_table_providers::sql::db_connection_pool::{
+            JoinPushDown, Mode, sqlitepool::SqliteConnectionPool,
+        };
+        let pool = SqliteConnectionPool::new(
+            &metadata_dir.join("cayenne.db").to_string_lossy(),
+            Mode::File,
+            JoinPushDown::Disallow,
+            Vec::new(),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("sidecar pool");
+        Arc::new(runtime_checkpoint_sqlite::SqliteSidecar::new(
+            Arc::new(pool),
+            dataset.to_string(),
+        ))
+    }
+
+    /// A node restored from a snapshot resumes its connector where the snapshot's
+    /// rows end, not from the start of the source.
+    #[tokio::test]
+    async fn a_snapshot_carries_the_source_positions_of_its_rows() {
+        use runtime_checkpoint_api::kafka::{KafkaCheckpoint, KafkaOffset};
+        let offsets = vec![KafkaOffset {
+            topic: "events".to_string(),
+            partition: 0,
+            offset: 999,
+        }];
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (meta, data) = (
+            tmp.path().join("w/metadata"),
+            tmp.path().join("w/data/trips"),
+        );
+        std::fs::create_dir_all(&meta).expect("mkdir metadata");
+        std::fs::create_dir_all(&data).expect("mkdir data");
+        let catalog = fresh_catalog(&meta).await;
+        catalog
+            .create_table(CreateTableOptions {
+                table_name: "trips".to_string(),
+                schema: schema(),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: data.to_string_lossy().into_owned(),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create_table");
+        let writer_sidecar = sqlite_sidecar(&meta, "trips").await;
+        writer_sidecar
+            .kafka_checkpoint_store()
+            .expect("kafka store")
+            .upsert(&KafkaCheckpoint {
+                consumer_group_id: "group-1".to_string(),
+                topic: "events".to_string(),
+                schema_json: "{}".to_string(),
+                offsets: offsets.clone(),
+            })
+            .await
+            .expect("kafka checkpoint");
+        let plan =
+            CayenneSnapshotEngine::new(catalog as Arc<dyn MetadataCatalog>, "trips", data.clone())
+                .with_sidecar(writer_sidecar)
+                .prepare_directory_snapshot(
+                    &[
+                        (meta.clone(), "metadata/".to_string()),
+                        (data.clone(), "data/".to_string()),
+                    ],
+                    "trips",
+                )
+                .await
+                .expect("prepare_directory_snapshot");
+
+        let (reader_meta, reader_data) = (
+            tmp.path().join("r/metadata"),
+            tmp.path().join("r/data/trips"),
+        );
+        std::fs::create_dir_all(&reader_meta).expect("mkdir metadata");
+        std::fs::create_dir_all(&reader_data).expect("mkdir data");
+        let reader_catalog = fresh_catalog(&reader_meta).await;
+        let reader_sidecar = sqlite_sidecar(&reader_meta, "trips").await;
+        std::fs::write(
+            reader_meta.join("trips.slice.json"),
+            &plan.extra_entries[0].bytes,
+        )
+        .expect("extract the slice");
+        CayenneSnapshotEngine::new(
+            reader_catalog as Arc<dyn MetadataCatalog>,
+            "trips",
+            reader_data.clone(),
+        )
+        .with_sidecar(Arc::clone(&reader_sidecar))
+        .finalize_directory_snapshot(
+            &[
+                (reader_meta.clone(), "metadata/".to_string()),
+                (reader_data.clone(), "data/".to_string()),
+            ],
+            "trips",
+        )
+        .await
+        .expect("restore");
+
+        let restored = reader_sidecar
+            .kafka_checkpoint_store()
+            .expect("kafka store")
+            .get()
+            .await
+            .expect("kafka get")
+            .expect("the restore brings the Kafka checkpoint with the rows");
+        assert_eq!(restored.offsets, offsets);
+    }
+
+    #[tokio::test]
+    async fn a_slice_that_fails_to_import_restores_no_source_positions() {
+        use runtime_checkpoint_api::kafka::{KafkaCheckpoint, KafkaOffset};
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (meta, data) = (
+            tmp.path().join("w/metadata"),
+            tmp.path().join("w/data/trips"),
+        );
+        std::fs::create_dir_all(&meta).expect("mkdir metadata");
+        std::fs::create_dir_all(&data).expect("mkdir data");
+        let catalog = fresh_catalog(&meta).await;
+        catalog
+            .create_table(CreateTableOptions {
+                table_name: "trips".to_string(),
+                schema: schema(),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: data.to_string_lossy().into_owned(),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create_table");
+        let writer_sidecar = sqlite_sidecar(&meta, "trips").await;
+        writer_sidecar
+            .kafka_checkpoint_store()
+            .expect("kafka store")
+            .upsert(&KafkaCheckpoint {
+                consumer_group_id: "group-1".to_string(),
+                topic: "events".to_string(),
+                schema_json: "{}".to_string(),
+                offsets: vec![KafkaOffset {
+                    topic: "events".to_string(),
+                    partition: 0,
+                    offset: 999,
+                }],
+            })
+            .await
+            .expect("kafka checkpoint");
+        let plan =
+            CayenneSnapshotEngine::new(catalog as Arc<dyn MetadataCatalog>, "trips", data.clone())
+                .with_sidecar(writer_sidecar)
+                .prepare_directory_snapshot(
+                    &[
+                        (meta.clone(), "metadata/".to_string()),
+                        (data.clone(), "data/".to_string()),
+                    ],
+                    "trips",
+                )
+                .await
+                .expect("prepare_directory_snapshot");
+        // A slice whose rows the metastore refuses, with its positions intact.
+        let mut slice: serde_json::Value =
+            serde_json::from_slice(&plan.extra_entries[0].bytes).expect("slice JSON");
+        assert!(slice["source_positions"].is_object(), "{slice}");
+        slice["tables"]["cayenne_table"] = serde_json::json!([]);
+
+        let (reader_meta, reader_data) = (
+            tmp.path().join("r/metadata"),
+            tmp.path().join("r/data/trips"),
+        );
+        std::fs::create_dir_all(&reader_meta).expect("mkdir metadata");
+        std::fs::create_dir_all(&reader_data).expect("mkdir data");
+        let reader_catalog = fresh_catalog(&reader_meta).await;
+        let reader_sidecar = sqlite_sidecar(&reader_meta, "trips").await;
+        std::fs::write(
+            reader_meta.join("trips.slice.json"),
+            serde_json::to_vec(&slice).expect("slice bytes"),
+        )
+        .expect("extract the slice");
+        CayenneSnapshotEngine::new(
+            reader_catalog as Arc<dyn MetadataCatalog>,
+            "trips",
+            reader_data.clone(),
+        )
+        .with_sidecar(Arc::clone(&reader_sidecar))
+        .finalize_directory_snapshot(
+            &[
+                (reader_meta.clone(), "metadata/".to_string()),
+                (reader_data.clone(), "data/".to_string()),
+            ],
+            "trips",
+        )
+        .await
+        .expect_err("the metastore refuses the slice");
+
+        assert!(
+            reader_sidecar
+                .kafka_checkpoint_store()
+                .expect("kafka store")
+                .get()
+                .await
+                .expect("kafka get")
+                .is_none(),
+            "positions without their rows would resume past every row the snapshot held"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dataset_whose_sidecar_did_not_open_neither_creates_nor_restores_a_snapshot() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (meta, data) = (
+            tmp.path().join("w/metadata"),
+            tmp.path().join("w/data/trips"),
+        );
+        std::fs::create_dir_all(&meta).expect("mkdir metadata");
+        std::fs::create_dir_all(&data).expect("mkdir data");
+        let catalog = fresh_catalog(&meta).await;
+        catalog
+            .create_table(CreateTableOptions {
+                table_name: "trips".to_string(),
+                schema: schema(),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: data.to_string_lossy().into_owned(),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create_table");
+        let dirs = [
+            (meta.clone(), "metadata/".to_string()),
+            (data.clone(), "data/".to_string()),
+        ];
+        let engine =
+            CayenneSnapshotEngine::new(catalog as Arc<dyn MetadataCatalog>, "trips", data.clone());
+        let plan = engine
+            .prepare_directory_snapshot(&dirs, "trips")
+            .await
+            .expect("prepare_directory_snapshot");
+        let err = engine
+            .with_sidecar_error(
+                "Snapshots of dataset 'trips' are not created or restored: database is locked",
+            )
+            .prepare_directory_snapshot(&dirs, "trips")
+            .await
+            .expect_err("no snapshot without the source positions of its rows");
+        assert!(
+            err.to_string().contains("are not created or restored"),
+            "{err}"
+        );
+
+        let (reader_meta, reader_data) = (
+            tmp.path().join("r/metadata"),
+            tmp.path().join("r/data/trips"),
+        );
+        std::fs::create_dir_all(&reader_meta).expect("mkdir metadata");
+        std::fs::create_dir_all(&reader_data).expect("mkdir data");
+        let reader_catalog = fresh_catalog(&reader_meta).await;
+        let reader_dirs = [
+            (reader_meta.clone(), "metadata/".to_string()),
+            (reader_data.clone(), "data/".to_string()),
+        ];
+        let reader = CayenneSnapshotEngine::new(
+            Arc::clone(&reader_catalog) as Arc<dyn MetadataCatalog>,
+            "trips",
+            reader_data.clone(),
+        )
+        .with_sidecar_error(
+            "Snapshots of dataset 'trips' are not created or restored: database is locked",
+        );
+        let leftover = reader_meta.join("trips.slice.json");
+        std::fs::write(&leftover, &plan.extra_entries[0].bytes)
+            .expect("a slice in the metadata dir");
+        let err = reader
+            .prepare_directory_restore(&reader_dirs, "trips")
+            .await
+            .expect_err("a refused restore extracts nothing");
+        assert!(
+            err.to_string().contains("are not created or restored"),
+            "{err}"
+        );
+        assert!(
+            leftover.exists(),
+            "the restore is refused before it removes or replaces any file"
+        );
+        let err = reader
+            .finalize_directory_snapshot(&reader_dirs, "trips")
+            .await
+            .expect_err("no restore without the source positions of its rows");
+        assert!(
+            err.to_string().contains("are not created or restored"),
+            "{err}"
+        );
+        assert!(
+            matches!(
+                reader_catalog.get_table("trips").await,
+                Err(cayenne::CatalogError::TableNotFound { .. })
+            ),
+            "the refused restore imports no rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_import_removes_its_slice() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let metadata_dir = tmp.path().join("metadata");
+        std::fs::create_dir_all(&metadata_dir).expect("mkdir metadata");
+        let catalog = fresh_catalog(&metadata_dir).await;
+        let slice = metadata_dir.join("trips.slice.json");
+        std::fs::write(&slice, b"not a slice").expect("write slice");
+
+        CayenneSnapshotEngine::new(
+            catalog as Arc<dyn MetadataCatalog>,
+            "trips",
+            tmp.path().to_path_buf(),
+        )
+        .finalize_directory_snapshot(&[(metadata_dir.clone(), "metadata/".to_string())], "trips")
+        .await
+        .expect_err("a slice that does not parse fails the import");
+        assert!(!slice.exists(), "the slice must not block the next restore");
     }
 
     #[tokio::test]
@@ -2852,6 +3326,7 @@ mod tests {
                     deletion_type: DeletionType::KeyBased,
                     sequence_number: 0,
                     reinsert_sequence: None,
+                    inline: None,
                 })
                 .await
                 .expect("add delete file");
@@ -2863,16 +3338,6 @@ mod tests {
     /// Extracts `tar` under `root` into a fresh metastore and opens the table;
     /// returns the reader's data directory and the restored row count.
     async fn restore(tar: &std::path::Path, root: &std::path::Path) -> (PathBuf, usize) {
-        restore_with_scheme(tar, root, "sqlite").await
-    }
-
-    /// [`restore`] into a reader whose metastore is on the backend `scheme`
-    /// selects.
-    async fn restore_with_scheme(
-        tar: &std::path::Path,
-        root: &std::path::Path,
-        scheme: &str,
-    ) -> (PathBuf, usize) {
         use arrow::array::RecordBatch;
         use cayenne::CayenneTableProviderBuilder;
         use datafusion::datasource::TableProvider;
@@ -2885,7 +3350,7 @@ mod tests {
         let data_dir = root.join("trips");
         std::fs::create_dir_all(&metadata_dir).expect("mkdir metadata");
         std::fs::create_dir_all(&data_dir).expect("mkdir data");
-        let catalog = catalog_with_scheme(&metadata_dir, scheme).await;
+        let catalog = fresh_catalog(&metadata_dir).await;
         extract_archive_file_with_options(
             tar,
             root,
@@ -3054,6 +3519,9 @@ mod tests {
             async fn set_schema(&self, _: &arrow_schema::SchemaRef) -> Result<()> {
                 Ok(())
             }
+            async fn record_schema(&self, _: &arrow_schema::SchemaRef) -> Result<()> {
+                Ok(())
+            }
             async fn delete(&self) -> Result<()> {
                 Ok(())
             }
@@ -3088,7 +3556,7 @@ mod tests {
             &checkpointer,
             None,
             &schema(),
-            &Arc::new(tokio::sync::Mutex::new(())),
+            &Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             &TableReference::bare("trips"),
             &Arc::new(std::sync::atomic::AtomicI64::new(0)),
             ForceCreate(false),

@@ -20,7 +20,7 @@ use arrow::{
     array::RecordBatch,
     datatypes::{Schema, SchemaRef},
 };
-use arrow_flight::error::FlightError;
+use arrow_flight::{decode::FlightRecordBatchStream, error::FlightError};
 use arrow_tools::map_entries::{self, StreamNormalizer};
 use async_stream::stream;
 use async_trait::async_trait;
@@ -31,6 +31,7 @@ use datafusion::{
     error::{DataFusionError, Result as DataFusionResult},
     execution::{SendableRecordBatchStream, TaskContext},
     logical_expr::{Expr, TableProviderFilterPushDown},
+    optimizer::AnalyzerRule,
     physical_expr::EquivalenceProperties,
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
@@ -50,10 +51,23 @@ use tonic::metadata::MetadataMap;
 
 use self::write::FlightTableWriter;
 
+mod delegated_search;
 #[cfg(test)]
 pub(crate) mod dictionary_id_fixture;
 pub mod federation;
 pub mod stream;
+mod substrait;
+pub mod substrait_parameters;
+
+pub use substrait::{
+    ParameterizedProbeIntervals, SpiceSubstraitRead, SubstraitTemplate,
+    parameterized_plans_refused, probe_takes_parameterized_plans_for_tests,
+    set_parameterized_probe_intervals_for_tests, spice_substrait_read,
+};
+
+pub use delegated_search::{
+    SEARCH_CALL_TYPE_URL, SEARCH_SCORE_COLUMN, delegated_search, delegated_search_schema,
+};
 pub mod write;
 
 #[derive(Debug, Snafu)]
@@ -90,6 +104,11 @@ pub enum Error {
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// The analyzer rules a sidecar runs on a plan it federates to another Spice
+/// runtime as Substrait, before checking and encoding it: the rules that settle
+/// the plan's types, which the runtime runs only after federation.
+pub type SubstraitCoercion = Arc<[Arc<dyn AnalyzerRule + Send + Sync>]>;
+
 #[derive(Clone)]
 pub struct FlightFactory {
     name: &'static str,
@@ -97,6 +116,7 @@ pub struct FlightFactory {
     dialect: Arc<dyn Dialect>,
     extra_compute_context: Option<Arc<str>>,
     function_support: Option<FunctionSupport>,
+    substrait: Option<SubstraitCoercion>,
 }
 
 impl std::fmt::Debug for FlightFactory {
@@ -118,12 +138,21 @@ impl FlightFactory {
             dialect,
             extra_compute_context: None,
             function_support: None,
+            substrait: None,
         }
     }
 
     #[must_use]
     pub fn client(&self) -> FlightClient {
         self.client.clone()
+    }
+
+    /// Use plan federation for reads from another Spice runtime, settling each
+    /// federated plan's types with `coercion` before it is checked and encoded.
+    #[must_use]
+    pub fn with_substrait(mut self, coercion: SubstraitCoercion) -> Self {
+        self.substrait = Some(coercion);
+        self
     }
 
     /// Install the federation function deny-list so Spice-only UDFs are evaluated
@@ -159,10 +188,15 @@ impl FlightFactory {
                 self.extra_compute_context.as_ref().map(Arc::clone),
             )
             .await?
-            .with_function_support(self.function_support.clone()),
+            .with_function_support(self.function_support.clone())
+            .with_substrait(self.substrait.clone()),
         );
 
-        let table_provider = Arc::new(table_provider.create_federated_table_provider());
+        let table_provider = if let Some(coercion) = self.substrait.clone() {
+            Arc::new(substrait::federated_provider(table_provider, coercion))
+        } else {
+            Arc::new(table_provider.create_federated_table_provider())
+        };
 
         Ok(table_provider)
     }
@@ -205,6 +239,8 @@ pub struct FlightTable {
     /// as `json_get_str`) are evaluated locally instead of pushed into the SQL
     /// sent to the Flight server. See issue #10703.
     function_support: Option<FunctionSupport>,
+    /// Set when reads go to another Spice runtime as Substrait plans.
+    substrait: Option<SubstraitCoercion>,
 }
 
 impl std::fmt::Debug for FlightTable {
@@ -246,6 +282,7 @@ impl FlightTable {
             dialect,
             table_reference,
             function_support: None,
+            substrait: None,
         })
     }
 
@@ -273,6 +310,7 @@ impl FlightTable {
             dialect,
             table_reference,
             function_support: None,
+            substrait: None,
         }
     }
 
@@ -280,6 +318,11 @@ impl FlightTable {
     #[must_use]
     pub fn with_function_support(mut self, function_support: Option<FunctionSupport>) -> Self {
         self.function_support = function_support;
+        self
+    }
+
+    fn with_substrait(mut self, substrait: Option<SubstraitCoercion>) -> Self {
+        self.substrait = substrait;
         self
     }
 
@@ -391,8 +434,26 @@ impl TableProvider for FlightTable {
         &self,
         filters: &[&Expr],
     ) -> DataFusionResult<Vec<TableProviderFilterPushDown>> {
+        if self.substrait.is_some() {
+            // Unsupported expressions remain local. Federation handles supported
+            // filters as part of a typed logical plan, including fallback scans.
+            return Ok(vec![
+                TableProviderFilterPushDown::Unsupported;
+                filters.len()
+            ]);
+        }
+        // A filter is written into the remote query only when the remote can
+        // evaluate every function in it, as the federated plan check requires.
+        // No scope is given: a check that needs an operand's type then refuses
+        // the call, which keeps the filter local.
         let mut filter_push_down = vec![];
         for filter in filters {
+            if let Some(function_support) = &self.function_support
+                && !function_support.supports(filter, None)
+            {
+                filter_push_down.push(TableProviderFilterPushDown::Unsupported);
+                continue;
+            }
             match to_sql_preserving_precedence(filter) {
                 Ok(_) => {
                     // Keep remote filtering for performance, but mark it inexact so
@@ -413,6 +474,9 @@ impl TableProvider for FlightTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        if self.substrait.is_some() {
+            return substrait::scan(self, projection, filters, limit);
+        }
         return self.create_physical_plan(projection, &self.schema(), filters, limit);
     }
 }
@@ -559,11 +623,27 @@ fn query_to_stream(
     sql: String,
     table: String,
 ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
+    normalized_batches(
+        async move {
+            client
+                .query(sql.as_str())
+                .await
+                .map_err(|source| to_execution_error(Error::Flight { source }))
+        },
+        table,
+    )
+}
+
+/// The batches of the Flight stream that `query` opens, with their map entries normalized.
+fn normalized_batches(
+    query: impl Future<Output = DataFusionResult<FlightRecordBatchStream>> + Send,
+    table: String,
+) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
     stream! {
         // The stream's schema is whatever its batches carry, so the normalizer is resolved from
         // the first one and reused for the rest.
         let mut normalizer = StreamNormalizer::new();
-        match client.query(sql.as_str()).await {
+        match query.await {
             Ok(mut stream) => {
                 while let Some(batch) = stream.next().await {
                     match batch {
@@ -576,7 +656,7 @@ fn query_to_stream(
                     }
                 }
             }
-            Err(error) => yield Err(to_execution_error(Error::Flight{ source: error}))
+            Err(error) => yield Err(error),
         }
     }
 }

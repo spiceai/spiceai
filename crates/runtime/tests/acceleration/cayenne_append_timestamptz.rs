@@ -37,7 +37,8 @@ use spicepod::{
     param::Params,
 };
 
-use crate::acceleration::{count, has_vortex_file, row_count, trigger_refresh};
+use crate::acceleration::{count, row_count, trigger_refresh};
+use crate::utils::has_vortex_file;
 use crate::utils::{runtime_ready_check, test_request_context, wait_until_true};
 
 /// The accelerated table under test.
@@ -105,7 +106,6 @@ async fn write_source(path: &std::path::Path, ids: &[i64]) -> Result<(), anyhow:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[cfg(not(target_os = "windows"))]
 async fn cayenne_append_refresh_advances_a_timezone_aware_time_column() -> Result<(), anyhow::Error>
 {
     let _tracing = crate::init_tracing(Some("integration=debug,info"));

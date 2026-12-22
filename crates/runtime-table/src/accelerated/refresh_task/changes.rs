@@ -15,6 +15,7 @@ limitations under the License.
 */
 mod ingress;
 mod policy;
+mod snapshot;
 
 use super::DatasetMetricLabels;
 use super::RefreshTask;
@@ -40,7 +41,6 @@ use data_components::kafka::{
     rdkafka::types::RDKafkaErrorCode,
 };
 use datafusion::common::TableReference;
-#[cfg(test)]
 use datafusion::error::DataFusionError;
 #[cfg(test)]
 use datafusion::execution::{SessionState, context::SessionContext};
@@ -51,10 +51,9 @@ use datafusion::logical_expr::lit;
 #[cfg(test)]
 use datafusion::physical_plan::collect;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-#[cfg(test)]
 use futures::StreamExt;
 use futures::stream;
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 use runtime_acceleration::change_sink::provider::partitioned_widening_refusal;
 #[cfg(test)]
 use runtime_acceleration::change_sink::provider::{
@@ -79,7 +78,7 @@ use runtime_datafusion::error::find_datafusion_root;
 use runtime_datafusion::error::format_datafusion_error;
 use runtime_metrics::acceleration as metrics;
 use runtime_status as status;
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 use runtime_table_partition::provider::PartitionTableProvider;
 #[cfg(test)]
 use snafu::OptionExt;
@@ -223,6 +222,27 @@ impl SourceDurabilityObserver {
 
 #[async_trait::async_trait]
 impl DurabilityObserver for SourceDurabilityObserver {
+    async fn record_position(
+        &self,
+        fence: u64,
+    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // The newest committer at or below the fence holds the furthest position
+        // it covers. Only its owned write is taken under the lock.
+        let record = {
+            let queue = self.queue.lock().await;
+            queue
+                .iter()
+                .take_while(|(epoch, _)| *epoch <= fence)
+                .filter_map(|(_, committers)| committers.last())
+                .last()
+                .and_then(|committer| committer.record_position())
+        };
+        match record {
+            Some(record) => record.await.map_err(Into::into),
+            None => Ok(()),
+        }
+    }
+
     async fn on_durable(&self, fence: u64) {
         self.durable_fence.fetch_max(fence, Ordering::AcqRel);
         self.durability_known.store(true, Ordering::Release);
@@ -1290,13 +1310,28 @@ impl RefreshTask {
             context.dataset_name,
         );
 
+        // The rows reach the indexes here, inside the replace window the overwrite opens on
+        // them, and not on the change stream ahead of it: the window clears each index
+        // first, because the source dropped rows without sending their deletes. The sink
+        // pulls this stream only once the window is open.
+        let indexes = super::indexes_from_federated(&self.federated);
+        let with_index_columns = stream::iter(batches).then(move |batch| {
+            let indexes = indexes.clone();
+            async move {
+                let mut batches = vec![batch];
+                for index in &indexes {
+                    batches = index.compute_index(batches).await?;
+                }
+                Ok::<_, DataFusionError>(stream::iter(batches.into_iter().map(Ok)))
+            }
+        });
         let stream = RecordBatchStreamAdapter::new(
             Arc::clone(&schema),
-            stream::iter(batches.into_iter().map(Ok)),
+            futures::TryStreamExt::try_flatten(with_index_columns),
         );
         let update = StreamingDataUpdate::new(Box::pin(stream), UpdateType::Overwrite);
         if let Err(e) = self
-            .write_streaming_data_update(Some(SystemTime::now()), update, context.refresh_sql, None)
+            .write_streaming_data_update(Some(SystemTime::now()), update, context.refresh_sql)
             .await
         {
             let error_message = format!(
@@ -1566,12 +1601,12 @@ impl RefreshTask {
         if history_unavailable {
             let listing_rebuild = parts
                 .iter()
-                .any(|(_, batch, _, _)| batch.rebuild_from_this_batch());
+                .any(|(_, batch, _, _, _)| batch.rebuild_from_this_batch());
             if listing_rebuild {
                 let rebuild_batches: Vec<RecordBatch> = parts
                     .iter()
-                    .filter(|(_, batch, _, _)| batch.rebuild_from_this_batch())
-                    .map(|(_, batch, _, _)| batch.data_batch())
+                    .filter(|(_, batch, _, _, _)| batch.rebuild_from_this_batch())
+                    .map(|(_, batch, _, _, _)| batch.data_batch())
                     .collect();
                 let schema = rebuild_batches
                     .first()
@@ -1594,7 +1629,7 @@ impl RefreshTask {
         let mut rebuild_committers: Vec<Box<dyn cdc::CommitChange + Send + Sync>> = Vec::new();
         let mut committers: Vec<Box<dyn cdc::CommitChange + Send + Sync>> = Vec::new();
         let mut batches: Vec<ChangeBatch> = Vec::new();
-        for (committer, batch, _is_ready, _history_unavailable) in parts {
+        for (committer, batch, _is_ready, _history_unavailable, _snapshot_rows) in parts {
             if batch.rebuild_from_this_batch() {
                 rebuild_committers.push(committer);
             } else {
@@ -2532,10 +2567,10 @@ mod tests {
     // The refusal stops a CDC dataset dead, so its wording is the operator's only account
     // of what happened and what to do. Assert the load-bearing parts rather than the shape:
     // the dataset name (quoted — it is the user's string), the reason, and BOTH recovery
-    // arms. Dropping the `file_update` arm was a real defect: `recreates_on_schema_mismatch`
-    // makes a restart rebuild the table in that mode, and telling those operators a restart
-    // will not help sends them to unnecessary manual recovery.
-    #[cfg(not(windows))]
+    // arms. A `file_update` restart recreates the table only when a dataset checkpoint
+    // records the schema to compare against, and a `refresh_mode: changes` dataset writes
+    // one only when it creates or loads an acceleration snapshot, so the message must name
+    // that condition rather than promise the rebuild.
     #[test]
     fn partitioned_widening_refusal_names_both_recovery_arms() {
         let msg = partitioned_widening_refusal("sales.orders", "column `total` widened i32 -> i64");
@@ -2566,14 +2601,33 @@ mod tests {
         assert!(
             msg.contains("`mode: file_update`")
                 && msg.contains("`mode: file_create`")
-                && msg.contains("`mode: memory`")
                 && msg.contains("restart Spice to apply it"),
-            "restart is the cheapest remedy in every mode that does not reopen a stored table, and \
-             all three must be offered it — `file_update` recreates, `file_create` starts from an \
-             empty directory, `memory` never persisted one: {msg}"
+            "restart is the cheapest remedy in every mode that does not reopen a stored table — \
+             `file_create` starts from an empty directory, and `file_update` recreates when it \
+             can: {msg}"
+        );
+        assert!(
+            msg.contains("unless the dataset bootstraps from an acceleration snapshot"),
+            "a `file_create` restart that bootstraps from a snapshot restores the old schema and \
+             refuses again, so the restart remedy must carve that case out: {msg}"
+        );
+        assert!(
+            !msg.contains("`mode: memory`"),
+            "Cayenne refuses `mode: memory` with `partition_by` at startup, so no dataset that \
+             reaches this refusal can switch to it: {msg}"
+        );
+        assert!(
+            msg.contains(
+                "only when a dataset checkpoint records the schema the restart compares against"
+            ) && msg.contains("writes one only when it creates or loads an acceleration snapshot")
+                && msg.contains("Without a checkpoint the restart reopens the stored table"),
+            "without a checkpoint schema, which a `refresh_mode: changes` dataset writes only from a \
+             snapshot, a `file_update` restart reopens the stored table instead of recreating it; promising the \
+             rebuild unconditionally sends the operator into a restart that does not apply the \
+             change: {msg}"
         );
         // The restart arm sits two sentences after "still holds every row it held before it".
-        // Under the two modes that are ephemeral to replication that promise and that remedy
+        // Under a mode that restarts the acceleration empty, that promise and that remedy
         // disagree whenever the source's initial snapshot is disabled: the acceleration boots
         // empty and no snapshot replays the history. Naming the cost is what keeps the
         // reassurance honest, so it is asserted rather than left to review.
@@ -2615,7 +2669,7 @@ mod tests {
         // resume snapshot for it while its recreate still empties the table (#13546) — and only
         // `connector-postgres` forces one for the ephemeral modes at all, so on MySQL and DynamoDB
         // `auto` leaves every mode holding later changes only. Asserting one arm alone let the
-        // message read as though `auto` were row-safe for `memory` and `file_create` everywhere.
+        // message read as though `auto` were row-safe for `file_create` everywhere.
         assert!(
             msg.contains("skips the snapshot under `mode: file_update` on PostgreSQL")
                 && msg.contains("skips it under every mode on MySQL and DynamoDB"),
@@ -2624,9 +2678,8 @@ mod tests {
         );
         assert!(
             msg.contains("Under `mode: file` a restart reopens the stored table and refuses again"),
-            "`mode: file` is the only mode a restart does not repair, and it must be told so or the \
-             operator loops; naming the others here instead would send them to a needless drop and \
-             recreate: {msg}"
+            "a restart does not repair `mode: file` (or `mode: file_update` without a checkpoint), and \
+             the operator must be told so or loops: {msg}"
         );
         assert!(
             msg.contains("drop and recreate the dataset"),
@@ -3275,7 +3328,6 @@ mod tests {
         use crate::accelerated::refresh_task::RefreshTaskBuilder;
         use crate::federated::FederatedTable;
         use tokio::runtime::Handle;
-        use tokio::sync::Mutex;
 
         let federated = Arc::new(FederatedTable::new_unchecked(Arc::clone(&accelerator)));
         RefreshTaskBuilder::new(
@@ -3285,7 +3337,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build()
     }
@@ -3298,7 +3350,6 @@ mod tests {
         use crate::accelerated::refresh_task::RefreshTaskBuilder;
         use crate::federated::FederatedTable;
         use tokio::runtime::Handle;
-        use tokio::sync::Mutex;
 
         let federated = Arc::new(FederatedTable::new_unchecked(federated));
         RefreshTaskBuilder::new(
@@ -3308,7 +3359,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .build()
     }
@@ -3360,7 +3411,6 @@ mod tests {
         use crate::accelerated::refresh_task::RefreshTaskBuilder;
         use crate::federated::FederatedTable;
         use tokio::runtime::Handle;
-        use tokio::sync::Mutex;
 
         let federated = Arc::new(FederatedTable::new_unchecked(Arc::clone(&accelerator)));
         RefreshTaskBuilder::new(
@@ -3370,7 +3420,7 @@ mod tests {
             None,
             accelerator,
             Handle::current(),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
         )
         .with_cdc_param_overrides(Some(Arc::new(cdc_params)))
         .build()
@@ -3433,7 +3483,7 @@ mod tests {
                 None,
                 accelerator,
                 tokio::runtime::Handle::current(),
-                Arc::new(tokio::sync::Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             )
             .with_engine_type_rewrites(rules)
             .build()
@@ -4611,7 +4661,6 @@ mod tests {
     /// The cross-epoch drain collapse: a coalescable dataset's whole
     /// `epoch <= durable` prefix folds to ONE commit carrying the max value —
     /// O(epochs) work becomes a single ack.
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn slot_advancer_collapses_coalescable_epochs_to_one_commit() {
         let log = Arc::new(TokioMutex::new(Vec::new()));
@@ -4646,7 +4695,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn test_memory_cdc_durable_path_required_for_delete_truncate_and_unknown() {
         let upsert = create_test_change_batch(
@@ -4672,7 +4720,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn test_memory_cdc_delete_burst_stays_on_mem_path_when_sink_absorbs() {
         // A keyed delete-bearing burst stays on the mem path when the sink
@@ -4717,7 +4764,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn test_memory_cdc_deferral_requires_every_committer_to_support_deferral() {
         let log = CommitLog::new();
@@ -4747,7 +4793,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_slot_advancer_requeues_failed_deferred_committers() {
         let log = CommitLog::new();
@@ -5093,8 +5138,12 @@ mod tests {
 
         // The write must land far inside the 60s linger window. A 5s deadline is
         // generous for the immediate write yet nowhere near the buggy 60s wait.
+        // Wait for the envelope's commit, not the write counter: `CountingExec`
+        // counts when the insert plan starts executing, and the commit follows
+        // only once that write has finished, so asserting the commit log as soon
+        // as the counter moves races the write.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while insert_execution_calls.load(AtomicOrdering::SeqCst) == 0 {
+        while log.ids().await.is_empty() {
             assert!(
                 std::time::Instant::now() <= deadline,
                 "over-budget burst was held by the linger window instead of writing immediately",
@@ -5521,7 +5570,7 @@ mod tests {
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
             if self
                 .failures_remaining
-                .fetch_update(
+                .try_update(
                     AtomicOrdering::SeqCst,
                     AtomicOrdering::SeqCst,
                     |remaining| remaining.checked_sub(1),
@@ -5632,6 +5681,29 @@ mod tests {
             log.ids().await,
             vec![1, 2],
             "both pre- and post-error envelopes must be committed"
+        );
+    }
+
+    /// A change the indexes could not take is not applied, so the stream stops before
+    /// a later change commits a source position past it.
+    #[tokio::test]
+    async fn an_index_error_stops_the_changes_stream_before_later_changes() {
+        let task = make_refresh_task(make_mem_table() as Arc<dyn TableProvider>);
+        let log = CommitLog::new();
+        let stream = make_changes_stream(vec![
+            Ok(make_tracked_envelope(1, Arc::clone(&log), false)),
+            Err(CdcStreamError::Index("synthetic index failure".into())),
+            Ok(make_tracked_envelope(2, Arc::clone(&log), false)),
+        ]);
+
+        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+            .await
+            .expect("the consumer stops without failing the refresh task");
+
+        assert_eq!(
+            log.ids().await,
+            vec![1],
+            "nothing after the change the indexes refused may commit"
         );
     }
 
@@ -6079,19 +6151,12 @@ mod tests {
 
     // -- Partitioned Cayenne: a widened CDC batch is refused, never acked -----
 
-    #[cfg(not(windows))]
     use data_accelerator_api::upsert_dedup::wrap_with_upsert_dedup_if_needed;
-    #[cfg(not(windows))]
     use data_components::poly::PolyTableProvider;
-    #[cfg(not(windows))]
     use datafusion::common::Constraints;
-    #[cfg(not(windows))]
     use datafusion::logical_expr::TableProviderFilterPushDown;
-    #[cfg(not(windows))]
     use datafusion::scalar::ScalarValue;
-    #[cfg(not(windows))]
     use runtime_table_partition::creator::{Error as PartitionCreatorError, PartitionCreator};
-    #[cfg(not(windows))]
     use runtime_table_partition::{Partition, expression::PartitionedBy};
 
     /// A [`PartitionCreator`] that starts empty and backs each new partition
@@ -6105,15 +6170,21 @@ mod tests {
     ///
     /// `direct_writes` selects the partition write behavior independently of the
     /// sink's schema-evolution capability.
-    #[cfg(not(windows))]
     #[derive(Debug)]
     struct MemPartitionCreator {
         direct_writes: bool,
     }
 
-    #[cfg(not(windows))]
     #[async_trait]
     impl PartitionCreator for MemPartitionCreator {
+        fn dataset_name(&self) -> &'static str {
+            "test"
+        }
+
+        fn primary_key(&self) -> &[String] {
+            &[]
+        }
+
         fn accepts_direct_partition_writes(&self) -> bool {
             self.direct_writes
         }
@@ -6149,7 +6220,6 @@ mod tests {
     ///
     /// Writes must pass through every layer, including deduplication. Schema
     /// policy comes from the sink bound to this composed target.
-    #[cfg(not(windows))]
     async fn partitioned_accelerator(dedup: bool, direct_writes: bool) -> Arc<dyn TableProvider> {
         let partitioned = Arc::new(
             PartitionTableProvider::new(
@@ -6184,7 +6254,6 @@ mod tests {
     ///
     /// Reads through the whole provider stack the CDC apply writes to, so it sees
     /// what a query against the dataset would see.
-    #[cfg(not(windows))]
     async fn accelerator_row_ids(accelerator: &Arc<dyn TableProvider>) -> Vec<i32> {
         let ctx = SessionContext::new();
         let scan = accelerator
@@ -6216,7 +6285,6 @@ mod tests {
     /// Apply one widened single-upsert CDC envelope under `on_schema_change:
     /// append_new_columns`, and report `(run applied, committed envelope ids,
     /// dataset status is error)`.
-    #[cfg(not(windows))]
     async fn apply_widened_envelope(
         name: &str,
         accelerator: Arc<dyn TableProvider>,
@@ -6239,7 +6307,6 @@ mod tests {
     /// `seed` is applied through the ordinary CDC write path rather than written
     /// behind it, so a test asserting the acceleration is unmutated is asserting
     /// against rows the apply loop itself put there.
-    #[cfg(not(windows))]
     async fn apply_widened_burst(
         name: &str,
         accelerator: Arc<dyn TableProvider>,
@@ -6356,7 +6423,6 @@ mod tests {
     ///
     /// Run for both stack shapes: the upsert-dedup wrapper must not hide the
     /// partition provider from the refusal.
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_widened_cdc_batch_on_partitioned_cayenne_is_never_acked() {
         for dedup in [false, true] {
@@ -6404,7 +6470,6 @@ mod tests {
     /// satisfied by the broken behavior, since a burst that refuses mid-way
     /// acknowledges nothing either. The row-level assertion is the one that fails
     /// without the preflight.
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_refused_widening_burst_leaves_the_partitioned_acceleration_intact() {
         for (case, ops) in [
@@ -6462,7 +6527,6 @@ mod tests {
     /// This is the boundary of the preflight above rather than incidental: the
     /// preflight is reached by every burst, so without the upsert gate a
     /// delete-only burst would start classifying, which no burst shape did before.
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_widened_delete_only_burst_still_applies_to_a_partitioned_cayenne() {
         for (case, ops) in [("delete_only", ["d"]), ("truncate_only", ["t"])] {
@@ -6505,7 +6569,6 @@ mod tests {
     /// partitions from any other engine's. Without these, the test above would
     /// also pass if the refusal fired for every dataset, or for every
     /// partitioned one.
-    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_widened_cdc_batch_outside_a_partitioned_cayenne_still_commits() {
         for (case, accelerator) in [
@@ -6550,7 +6613,7 @@ mod tests {
         .await
         .expect("must not hang on empty stream");
         res.expect("must return Ok on empty stream");
-        assert!(log.ids().await.is_empty());
+        assert_eq!(log.ids().await, [] as [i32; 0]);
     }
 
     #[tokio::test]
@@ -6804,6 +6867,7 @@ mod tests {
                 .with_rebuild_from_this_batch(true),
             false,
             true,
+            false,
         );
         assert!(
             task.apply_envelope_run(&mut context, vec![signal]).await,
@@ -6908,6 +6972,7 @@ mod tests {
                 .with_rebuild_from_this_batch(true),
             false,
             true,
+            false,
         );
         assert!(
             task.apply_envelope_run(&mut context, vec![signal]).await,
@@ -6924,6 +6989,388 @@ mod tests {
             refresh_duration_samples(&registry, dataset, "full"),
             1,
             "a listing-driven replace is still one full refresh of '{dataset}'"
+        );
+    }
+
+    /// Records the write windows an index sees and the rows each `compute_index` gets,
+    /// in order.
+    #[derive(Debug, Default)]
+    struct LifecycleIndex {
+        events: parking_lot::Mutex<Vec<String>>,
+        fail_compute: bool,
+    }
+
+    #[async_trait]
+    impl spice_table::Index for LifecycleIndex {
+        fn name(&self) -> &'static str {
+            "lifecycle"
+        }
+
+        fn required_columns(&self) -> Vec<String> {
+            vec!["id".to_string()]
+        }
+
+        async fn compute_index(
+            &self,
+            batches: Vec<RecordBatch>,
+        ) -> DataFusionResult<Vec<RecordBatch>> {
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            self.events.lock().push(format!("compute {rows}"));
+            if self.fail_compute {
+                return Err(DataFusionError::Execution("index write failed".to_string()));
+            }
+            Ok(batches)
+        }
+
+        async fn on_write_start(&self, window: spice_table::WriteWindow) -> DataFusionResult<()> {
+            self.events.lock().push(format!("start {window:?}"));
+            Ok(())
+        }
+
+        async fn on_write_complete(&self) -> DataFusionResult<()> {
+            self.events.lock().push("complete".to_string());
+            Ok(())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A listing rebuild replaces the table because the source lost the deletes, so the
+    /// indexes must get its rows inside the replace window, after they clear themselves.
+    #[tokio::test]
+    async fn a_listing_rebuild_indexes_its_rows_inside_the_replace_window() {
+        let dataset = "listing_rebuild_indexes";
+        let schema = Arc::new(create_test_data_schema());
+        let index = Arc::new(LifecycleIndex::default());
+        let federated = SpiceTable::over(
+            Arc::new(spice_table::IndexLayer::with_indexes(vec![
+                Arc::clone(&index) as Arc<dyn spice_table::Index + Send + Sync>,
+            ])),
+            Arc::new(
+                MemTable::try_new(Arc::clone(&schema), vec![vec![]]).expect("federated mem table"),
+            ) as Arc<dyn TableProvider>,
+        );
+        let accelerator = Arc::new(
+            MemTable::try_new(
+                Arc::clone(&schema),
+                vec![vec![id_name_batch(&[0], &["old"])]],
+            )
+            .expect("accelerator mem table"),
+        );
+        let task = make_refresh_task_with_source(
+            dataset,
+            federated as Arc<dyn TableProvider>,
+            Arc::clone(&accelerator) as Arc<dyn TableProvider>,
+        );
+
+        let dataset_name = TableReference::bare(dataset);
+        let metric_labels = DatasetMetricLabels::new(&dataset_name);
+        let initial_load_completed = Arc::new(AtomicBool::new(true));
+        let mut pending_finalize = None;
+        let mut pending_commit = None;
+        let write_ctx = SessionContext::new();
+        let write_session_state = write_ctx.state();
+        let refresh = Arc::new(RwLock::new(Refresh {
+            mode: RefreshMode::Changes,
+            ..Refresh::default()
+        }));
+        let mut context = ApplyContext {
+            refresh_sql: None,
+            refresh: &refresh,
+            dataset_name: &dataset_name,
+            metric_labels: &metric_labels,
+            caching: None,
+            refresh_completion: None,
+            initial_load_completed: &initial_load_completed,
+            write_ctx: &write_ctx,
+            write_session_state: &write_session_state,
+            commit_timeout: Duration::from_secs(5),
+            pending_finalize: &mut pending_finalize,
+            pending_commit: &mut pending_commit,
+            deferred_commits: None,
+        };
+        let listing = id_name_batch(&[1, 2], &["kept", "also kept"]);
+        let signal = cdc::ChangeEnvelope::from_parts(
+            Box::new(cdc::NoOpCommitter),
+            cdc::wrap_data_as_change_batch(&schema, &listing)
+                .expect("listing snapshot wraps")
+                .with_rebuild_from_this_batch(true),
+            false,
+            true,
+            false,
+        );
+
+        assert!(
+            task.apply_envelope_run(&mut context, vec![signal]).await,
+            "listing-driven rebuild must succeed"
+        );
+
+        assert_eq!(
+            *index.events.lock(),
+            vec![
+                "start ReplaceAll".to_string(),
+                "compute 2".to_string(),
+                "complete".to_string()
+            ],
+            "the rebuild rows reach the index inside its replace window"
+        );
+    }
+
+    /// A committer whose source delivers a dropped change again, as an S3 notification
+    /// left on its queue is.
+    struct RedeliveredCommitter;
+
+    #[async_trait]
+    impl CommitChange for RedeliveredCommitter {
+        async fn commit(&self) -> Result<(), CommitError> {
+            Ok(())
+        }
+
+        fn redelivered_when_dropped(&self) -> bool {
+            true
+        }
+    }
+
+    /// A failed rebuild stops the stream even when its source delivers it again: the
+    /// source's record of applied changes no longer describes the table.
+    #[tokio::test]
+    async fn a_failed_rebuild_stops_the_stream_even_when_its_source_delivers_it_again() {
+        let schema = Arc::new(create_test_data_schema());
+        let index = Arc::new(LifecycleIndex {
+            fail_compute: true,
+            ..LifecycleIndex::default()
+        });
+        let federated = SpiceTable::over(
+            Arc::new(spice_table::IndexLayer::with_indexes(vec![
+                Arc::clone(&index) as Arc<dyn spice_table::Index + Send + Sync>,
+            ])),
+            make_mem_table() as Arc<dyn TableProvider>,
+        );
+        let task = make_refresh_task_with_source(
+            "redelivered_rebuild",
+            federated as Arc<dyn TableProvider>,
+            make_mem_table() as Arc<dyn TableProvider>,
+        );
+        let log = CommitLog::new();
+        let rebuild = cdc::ChangeEnvelope::from_parts(
+            Box::new(RedeliveredCommitter),
+            cdc::wrap_data_as_change_batch(&schema, &id_name_batch(&[1], &["listed"]))
+                .expect("listing snapshot wraps")
+                .with_rebuild_from_this_batch(true),
+            false,
+            true,
+            false,
+        );
+        let stream = make_changes_stream(vec![
+            Ok(rebuild),
+            Ok(make_tracked_envelope(2, Arc::clone(&log), false)),
+        ]);
+
+        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+            .await
+            .expect("the consumer stops without failing the refresh task");
+
+        assert_eq!(
+            *index.events.lock(),
+            vec!["start ReplaceAll".to_string(), "compute 1".to_string()],
+            "control: the rebuild reached the index and failed there"
+        );
+        assert!(
+            log.ids().await.is_empty(),
+            "no later change applies onto the table the rebuild did not replace"
+        );
+    }
+
+    /// Stops before each write until the test has read the table, so a test can
+    /// query the accelerator between the writes of one apply.
+    #[derive(Debug)]
+    struct PausingWrites {
+        inner: Arc<dyn TableProvider>,
+        paused: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    #[async_trait]
+    impl TableProvider for PausingWrites {
+        fn schema(&self) -> arrow::datatypes::SchemaRef {
+            self.inner.schema()
+        }
+        fn table_type(&self) -> datafusion::datasource::TableType {
+            self.inner.table_type()
+        }
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+            self.inner.scan(state, projection, filters, limit).await
+        }
+        async fn insert_into(
+            &self,
+            state: &dyn Session,
+            input: Arc<dyn ExecutionPlan>,
+            insert_op: InsertOp,
+        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+            let (resume, resumed) = tokio::sync::oneshot::channel();
+            self.paused.send(resume).map_err(|_| {
+                DataFusionError::Execution("the test stopped reading the writes".to_string())
+            })?;
+            resumed.await.map_err(|_| {
+                DataFusionError::Execution("the test did not resume the write".to_string())
+            })?;
+            self.inner.insert_into(state, input, insert_op).await
+        }
+    }
+
+    /// The `(id, name)` rows of `table`, sorted.
+    async fn id_name_rows(table: Arc<dyn TableProvider>) -> Vec<(i32, String)> {
+        let batches = SessionContext::new()
+            .read_table(table)
+            .expect("read table")
+            .collect()
+            .await
+            .expect("collect table");
+        let mut rows: Vec<(i32, String)> = batches
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch
+                    .column_by_name("id")
+                    .expect("id")
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .expect("id is Int32")
+                    .clone();
+                let names = batch
+                    .column_by_name("name")
+                    .expect("name")
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("name is Utf8")
+                    .clone();
+                (0..ids.len()).map(move |i| (ids.value(i), names.value(i).to_string()))
+            })
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// A reload of a ready dataset arrives as one replacement envelope (the
+    /// `spice.ai` append stream stages it until its snapshot ends). A query
+    /// that runs before, between or after the writes that apply it sees the old
+    /// rows or the new ones, never anything in between. Applying the same
+    /// reload as a truncate and then its rows would show the empty table
+    /// between those two writes, so each write is held until the table has
+    /// been read.
+    #[tokio::test]
+    async fn a_staged_reload_is_seen_whole_or_not_at_all() {
+        let dataset = "staged_reload_swaps_atomically";
+        let schema = Arc::new(create_test_data_schema());
+        let old_ids = [1, 2, 3];
+        let new_ids = [1, 2, 3, 4, 5];
+        let old_names = ["old"; 3];
+        let new_names = ["new"; 5];
+        let federated = Arc::new(
+            MemTable::try_new(Arc::clone(&schema), vec![vec![]]).expect("federated mem table"),
+        );
+        let accelerator: Arc<dyn TableProvider> = Arc::new(
+            MemTable::try_new(
+                Arc::clone(&schema),
+                vec![vec![id_name_batch(&old_ids, &old_names)]],
+            )
+            .expect("accelerator mem table"),
+        );
+        let (paused, mut paused_writes) = tokio::sync::mpsc::unbounded_channel();
+        let task = make_refresh_task_with_source(
+            dataset,
+            Arc::clone(&federated) as Arc<dyn TableProvider>,
+            Arc::new(PausingWrites {
+                inner: Arc::clone(&accelerator),
+                paused,
+            }) as Arc<dyn TableProvider>,
+        );
+        let dataset_name = TableReference::bare(dataset);
+        let metric_labels = DatasetMetricLabels::new(&dataset_name);
+        let initial_load_completed = Arc::new(AtomicBool::new(true));
+        let mut pending_finalize = None;
+        let mut pending_commit = None;
+        let write_ctx = SessionContext::new();
+        let write_session_state = write_ctx.state();
+        let refresh = Arc::new(RwLock::new(Refresh {
+            mode: RefreshMode::Changes,
+            ..Refresh::default()
+        }));
+        let mut context = ApplyContext {
+            refresh_sql: None,
+            refresh: &refresh,
+            dataset_name: &dataset_name,
+            metric_labels: &metric_labels,
+            caching: None,
+            refresh_completion: None,
+            initial_load_completed: &initial_load_completed,
+            write_ctx: &write_ctx,
+            write_session_state: &write_session_state,
+            commit_timeout: Duration::from_secs(5),
+            pending_finalize: &mut pending_finalize,
+            pending_commit: &mut pending_commit,
+            deferred_commits: None,
+        };
+        let rows_of = |ids: &[i32], names: &[&str]| -> Vec<(i32, String)> {
+            ids.iter()
+                .zip(names)
+                .map(|(id, name)| (*id, (*name).to_string()))
+                .collect()
+        };
+        let old_rows = rows_of(&old_ids, &old_names);
+        let new_rows = rows_of(&new_ids, &new_names);
+        assert_eq!(
+            id_name_rows(Arc::clone(&accelerator)).await,
+            old_rows,
+            "the old snapshot before the reload"
+        );
+
+        let reload = cdc::ChangeEnvelope::from_parts(
+            Box::new(cdc::NoOpCommitter),
+            cdc::wrap_data_as_change_batch(&schema, &id_name_batch(&new_ids, &new_names))
+                .expect("reload wraps")
+                .with_rebuild_from_this_batch(true),
+            true,
+            true,
+            false,
+        );
+        let apply = task.apply_envelope_run(&mut context, vec![reload]);
+        tokio::pin!(apply);
+        let mut reads_before_writes = Vec::new();
+        let applied = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                tokio::select! {
+                    applied = &mut apply => break applied,
+                    Some(resume) = paused_writes.recv() => {
+                        reads_before_writes.push(id_name_rows(Arc::clone(&accelerator)).await);
+                        resume.send(()).expect("the write waits for the read");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the reload is applied");
+        assert!(applied, "the reload is applied");
+        assert!(
+            !reads_before_writes.is_empty(),
+            "the reload is written to the accelerator"
+        );
+        assert!(
+            reads_before_writes
+                .iter()
+                .all(|rows| *rows == old_rows || *rows == new_rows),
+            "a query between two writes of the reload saw a partly reloaded table: {reads_before_writes:?}"
+        );
+        assert_eq!(
+            id_name_rows(Arc::clone(&accelerator)).await,
+            new_rows,
+            "the new snapshot after the reload"
         );
     }
 
@@ -7001,6 +7448,7 @@ mod tests {
                 .with_rebuild_from_this_batch(true),
             false,
             true,
+            false,
         );
         let later = make_tracked_envelope(2, Arc::clone(&log), false);
 

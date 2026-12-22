@@ -63,7 +63,7 @@ use spicepod::param::Params;
 
 use crate::{
     RecordBatch, configure_test_datafusion, init_tracing,
-    utils::{register_test_connectors, run_query, runtime_ready_check},
+    utils::{local_operator_context, register_test_connectors, run_query, runtime_ready_check},
 };
 
 const METRIC: &str = "otel_query_duration_ms";
@@ -171,8 +171,8 @@ async fn ingest(rt: &Arc<Runtime>, req: ExportMetricsServiceRequest) -> Result<(
     let service =
         runtime::opentelemetry::build_metrics_service(rt.datafusion(), Some(Arc::downgrade(rt)));
 
-    let response = service
-        .export(tonic::Request::new(req))
+    let response = local_operator_context()
+        .scope(service.export(tonic::Request::new(req)))
         .await
         .map_err(|status| anyhow::anyhow!("OTLP export returned an error status: {status}"))?
         .into_inner();
@@ -217,7 +217,6 @@ async fn checkpoint_schema(rt: &Arc<Runtime>, ds: &Dataset) -> Option<Arc<Schema
     checkpoint.get_schema().await.ok().flatten()
 }
 
-#[cfg(not(windows))]
 #[tokio::test]
 async fn sink_accelerated_metric_survives_restart_without_schema_mismatch()
 -> Result<(), anyhow::Error> {
@@ -258,8 +257,7 @@ async fn sink_accelerated_metric_survives_restart_without_schema_mismatch()
         let cp = checkpoint_schema(&rt, &ds).await;
         let cp_cols: Vec<String> = cp
             .as_ref()
-            .map(|s| s.fields().iter().map(|f| f.name().clone()).collect())
-            .unwrap_or_default();
+            .map_or_default(|s| s.fields().iter().map(|f| f.name().clone()).collect());
         eprintln!("phase 1: checkpoint columns = {cp_cols:?}");
         let cp = cp.expect("phase 1 must persist an acceleration checkpoint");
         assert!(
@@ -300,7 +298,6 @@ async fn sink_accelerated_metric_survives_restart_without_schema_mismatch()
 /// startup. Registering it only on the first write leaves those rows unreachable — queries
 /// fail to plan against a table that does not exist — for however long it takes the next
 /// export to arrive, which on a low-rate metric can be minutes.
-#[cfg(not(windows))]
 #[tokio::test]
 async fn sink_accelerated_metric_is_queryable_before_its_first_write_after_restart()
 -> Result<(), anyhow::Error> {

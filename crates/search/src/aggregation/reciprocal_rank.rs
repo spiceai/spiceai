@@ -11,30 +11,35 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
 use crate::aggregation::from_single_input;
-use crate::{
-    SEARCH_SCORE_COLUMN_NAME, SEARCH_VALUE_COLUMN_NAME, VectorSearchGenerationResult,
-    collect_batches,
-};
+use crate::{SEARCH_SCORE_COLUMN_NAME, SEARCH_VALUE_COLUMN_NAME, VectorSearchGenerationResult};
 
 use super::{AggregationResult, CandidateAggregation, DatafusionSnafu};
 use super::{Error, Result};
 
+use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, SchemaRef};
 use async_trait::async_trait;
 use datafusion::common::Column;
 use datafusion::common::TableReference;
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::datasource::MemTable;
+use datafusion::error::DataFusionError;
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::{
     Expr as LogicalExpr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder,
 };
-use datafusion::logical_expr::{JoinType, Operator, binary_expr, col, lit};
+use datafusion::logical_expr::{Expr, JoinType, Operator, binary_expr, ident, lit};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::{SessionContext, coalesce};
+use futures::StreamExt;
 use snafu::ResultExt;
 
 /// Reciprocal Rank Fusion (RRF) is a method for combining multiple ranked sets of search results.
@@ -123,6 +128,7 @@ impl CandidateAggregation for ReciprocalRankFusion {
         mut data: Vec<VectorSearchGenerationResult>,
         primary_key: Vec<Column>,
         limit: usize,
+        runtime: Arc<RuntimeEnv>,
     ) -> Result<AggregationResult> {
         let num_inputs = data.len();
         // Handle 0, or 1 candidates.
@@ -140,13 +146,22 @@ impl CandidateAggregation for ReciprocalRankFusion {
         let schemas = data.iter().map(|d| d.data.schema()).collect::<Vec<_>>();
         let () = verify_schema_compatibility(schemas.as_slice())?;
 
-        let ctx = util::session_state::session_context();
+        // The fusion runs in the query engine's memory pool, and the candidates it collects are
+        // reserved from that pool until its result is consumed, so a search is held to
+        // `runtime.query.memory_limit` as a query is.
+        let mut reservation =
+            MemoryConsumer::new("SearchCandidates").register(&runtime.memory_pool);
+        let mut counter = RecordBatchMemoryCounter::new();
+        let ctx = SessionContext::new_with_config_rt(
+            util::session_state::session_config(),
+            Arc::clone(&runtime),
+        );
         let mut table_names: Vec<TableReference> = Vec::with_capacity(num_inputs);
 
         // Find all additional columns in the schema that are not part of the primary key or the expected
-        // search columns.
-        let mut additional_columns = HashSet::new();
-        let mut matches: HashMap<String, Vec<String>> = HashMap::new();
+        // search columns, each once, in the order the candidates' schemas list them.
+        let mut additional_columns: Vec<Column> = Vec::new();
+        let mut matches: Vec<(String, Vec<String>)> = Vec::new();
 
         // Inefficient, but collect each stream, convert to [`MemTable`].
         let mut i = 0;
@@ -156,13 +171,15 @@ impl CandidateAggregation for ReciprocalRankFusion {
         } in data
         {
             let schema = stream.schema();
-            additional_columns.extend(additional_columns_of_schema(
-                &schema,
-                primary_key.as_slice(),
-            ));
+            for column in additional_columns_of_schema(&schema, primary_key.as_slice()) {
+                if !additional_columns.contains(&column) {
+                    additional_columns.push(column);
+                }
+            }
 
-            let mut data = collect_batches(stream).await.context(DatafusionSnafu)?;
-            data.retain(|batch| batch.num_rows() > 0);
+            let data = collect_reserved_batches(stream, &mut reservation, &mut counter)
+                .await
+                .context(DatafusionSnafu)?;
 
             // If data is empty, don't use.
             if data.is_empty() {
@@ -170,13 +187,14 @@ impl CandidateAggregation for ReciprocalRankFusion {
             }
 
             // Since we know what the `SEARCH_VALUE_COLUMN_NAME` column for the i'th column will be in the final schema,
-            // we can add it to the `matches` map now.
-            matches
-                .get_mut(derived_from.as_str())
-                .map(|v| v.push(ith_search_value_column(i)))
-                .unwrap_or_else(|| {
-                    matches.insert(derived_from.clone(), vec![ith_search_value_column(i)]);
-                });
+            // we can add it to `matches` now.
+            match matches
+                .iter_mut()
+                .find(|(column, _)| *column == derived_from)
+            {
+                Some((_, derived)) => derived.push(ith_search_value_column(i)),
+                None => matches.push((derived_from.clone(), vec![ith_search_value_column(i)])),
+            }
 
             let table_name = TableReference::bare(format!("search_candidates_{i}"));
             table_names.push(table_name.clone());
@@ -196,18 +214,19 @@ impl CandidateAggregation for ReciprocalRankFusion {
         // Now that we've filtered empty generation data, again check for <=1 inputs.
         if table_names.len() <= 1 {
             let tbl = table_names.pop().ok_or(Error::NoCandidatesGenerated)?;
-            let match_keys: Vec<_> = matches.keys().cloned().collect();
-
-            return result_from_table(
+            let mut result = result_from_table(
                 &ctx,
                 &tbl,
-                match_keys.first().ok_or(Error::NoCandidatesGenerated)?,
+                matches
+                    .first()
+                    .map(|(column, _)| column)
+                    .ok_or(Error::NoCandidatesGenerated)?,
                 primary_key_str.as_slice(),
             )
-            .await;
+            .await?;
+            result.data = holding_reservation(result.data, reservation);
+            return Ok(result);
         }
-
-        let additional_columns = additional_columns.into_iter().collect::<Vec<_>>();
 
         let plan = reciprocal_rank_fusion_plan(
             &ctx,
@@ -230,7 +249,7 @@ impl CandidateAggregation for ReciprocalRankFusion {
             .context(DatafusionSnafu)?;
 
         Ok(AggregationResult {
-            data,
+            data: holding_reservation(data, reservation),
             primary_key: primary_key_str,
             data_columns: additional_columns
                 .iter()
@@ -239,6 +258,43 @@ impl CandidateAggregation for ReciprocalRankFusion {
             matches,
         })
     }
+}
+
+/// Collects the non-empty batches of `stream`, growing `reservation` by the memory of each
+/// batch's buffers that `counter` has not counted yet (batches sliced from one another share
+/// buffers, which are held once). Fails with the memory pool's error, and stops reading, once
+/// the pool cannot hold another batch.
+async fn collect_reserved_batches(
+    mut stream: SendableRecordBatchStream,
+    reservation: &mut MemoryReservation,
+    counter: &mut RecordBatchMemoryCounter,
+) -> std::result::Result<Vec<RecordBatch>, DataFusionError> {
+    let mut batches = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch?;
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        reservation.try_grow(counter.count_batch(&batch))?;
+        batches.push(batch);
+    }
+    Ok(batches)
+}
+
+/// `stream`, keeping `reservation` until the stream is dropped: its batches are read from the
+/// candidates the reservation accounts for.
+fn holding_reservation(
+    stream: SendableRecordBatchStream,
+    reservation: MemoryReservation,
+) -> SendableRecordBatchStream {
+    let schema = stream.schema();
+    Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream.map(move |batch| {
+            let _ = &reservation;
+            batch
+        }),
+    ))
 }
 
 // Construct a [`AggregationResult`] from a single table in a [`SessionContext`].
@@ -270,11 +326,10 @@ async fn result_from_table(
         data,
         primary_key: primary_key.to_vec(),
         data_columns,
-        matches: [(
+        matches: vec![(
             match_field.to_string(),
             vec![SEARCH_VALUE_COLUMN_NAME.to_string()],
-        )]
-        .into(),
+        )],
     })
 }
 
@@ -367,11 +422,7 @@ fn are_types_compatible(t1: &DataType, t2: &DataType) -> bool {
     let is_string_type =
         |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
 
-    if is_string_type(t1) && is_string_type(t2) {
-        return true;
-    }
-
-    false
+    is_string_type(t1) && is_string_type(t2)
 }
 
 /// Generates the LogicalPlan for the RRF aggregation using LogicalPlanBuilder API.
@@ -395,11 +446,16 @@ async fn reciprocal_rank_fusion_plan(
         let table = ctx.table(table_name.clone()).await?;
         let table_provider = table.into_unoptimized_plan();
 
-        // Build: SELECT *, ROW_NUMBER() OVER (ORDER BY score DESC) AS rank FROM table
-        let window_expr = row_number()
-            .order_by(vec![col(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])
-            .build()?
-            .alias("rank");
+        // Build: SELECT *, ROW_NUMBER() OVER (ORDER BY score DESC, pk ASC) AS rank FROM table
+        // Rows tied on score get their rank from the primary key, so the fused score of a row
+        // does not depend on the order its candidates arrived in.
+        let mut rank_order = vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)];
+        rank_order.extend(
+            primary_key.iter().map(|pk| {
+                Expr::Column(pk.clone().with_relation(table_name.clone())).sort(true, true)
+            }),
+        );
+        let window_expr = row_number().order_by(rank_order).build()?.alias("rank");
 
         let ranked = LogicalPlanBuilder::from(table_provider)
             .window(vec![window_expr])?
@@ -417,12 +473,14 @@ async fn reciprocal_rank_fusion_plan(
     let mut builder = LogicalPlanBuilder::from(first_plan.clone());
     let mut joined_table_names = vec![first_table_name.clone()];
 
-    // 3) FULL OUTER JOIN remaining tables on primary key columns
+    // 3) FULL OUTER JOIN remaining tables on primary key columns. A NULL key component is
+    //    part of the key, so the keys compare with IS NOT DISTINCT FROM: with `=`, a row whose
+    //    key has a NULL component would not join to itself and would come out once per search.
     for (table_name, plan) in ranked_plans.iter().skip(1) {
         let on_exprs = primary_key.iter().map(|pk| {
             let mut left_key_parts = joined_table_names
                 .iter()
-                .map(|joined_table| col(pk.clone().with_relation(joined_table.clone())))
+                .map(|joined_table| Expr::Column(pk.clone().with_relation(joined_table.clone())))
                 .collect::<Vec<_>>();
             let left_key = if left_key_parts.len() == 1 {
                 left_key_parts.swap_remove(0)
@@ -430,7 +488,11 @@ async fn reciprocal_rank_fusion_plan(
                 coalesce(left_key_parts)
             };
 
-            left_key.eq(col(pk.clone().with_relation(table_name.clone())))
+            binary_expr(
+                left_key,
+                Operator::IsNotDistinctFrom,
+                Expr::Column(pk.clone().with_relation(table_name.clone())),
+            )
         });
 
         builder = builder.join_on(plan.clone(), JoinType::Full, on_exprs)?;
@@ -441,7 +503,7 @@ async fn reciprocal_rank_fusion_plan(
     let rrf_score = ranked_plans
         .iter()
         .map(|(table_name, _)| {
-            let rank_col = col(Column::new(Some(table_name.clone()), "rank"));
+            let rank_col = Expr::Column(Column::new(Some(table_name.clone()), "rank"));
             let k_lit = lit(k);
             let score = binary_expr(
                 lit(1.0),
@@ -462,7 +524,7 @@ async fn reciprocal_rank_fusion_plan(
         .iter()
         .enumerate()
         .map(|(i, (table_name, _))| {
-            col(Column::new(
+            Expr::Column(Column::new(
                 Some(table_name.clone()),
                 SEARCH_VALUE_COLUMN_NAME,
             ))
@@ -477,7 +539,9 @@ async fn reciprocal_rank_fusion_plan(
         .map(|col_name| {
             let col_refs: Vec<LogicalExpr> = ranked_plans
                 .iter()
-                .map(|(table_name, _)| col(col_name.clone().with_relation(table_name.clone())))
+                .map(|(table_name, _)| {
+                    Expr::Column(col_name.clone().with_relation(table_name.clone()))
+                })
                 .collect();
             coalesce(col_refs).alias(col_name.to_string())
         })
@@ -489,11 +553,11 @@ async fn reciprocal_rank_fusion_plan(
     builder = builder.project(projection)?;
 
     // 8) Sort by score descending, then by primary key ascending for deterministic ordering on ties
-    let mut sort_exprs = vec![col(SEARCH_SCORE_COLUMN_NAME).sort(false, false)];
+    let mut sort_exprs = vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)];
     sort_exprs.extend(
         primary_key
             .iter()
-            .map(|pk| col(pk.clone()).sort(true, true)),
+            .map(|pk| Expr::Column(pk.clone()).sort(true, true)),
     );
     builder = builder.sort(sort_exprs)?.limit(0, Some(limit))?;
 
@@ -505,10 +569,12 @@ mod tests {
     use arrow::array::RecordBatch;
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::execution::SendableRecordBatchStream;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use futures::stream;
 
     use super::*;
+    use crate::collect_batches;
 
     // Note: The old SQL snapshot tests have been removed as we now use LogicalPlanBuilder.
     // The logical plan is tested through integration tests and runtime behavior verification.
@@ -712,6 +778,7 @@ mod tests {
                 vec![stream_0, stream_1, stream_2],
                 vec![Column::from_name("id")],
                 10,
+                Arc::new(RuntimeEnv::default()),
             )
             .await
             .expect("rrf aggregation should succeed");
@@ -781,7 +848,12 @@ mod tests {
         };
 
         let result = ReciprocalRankFusion
-            .aggregate(vec![stream_0, stream_1], vec![Column::from_name("id")], 10)
+            .aggregate(
+                vec![stream_0, stream_1],
+                vec![Column::from_name("id")],
+                10,
+                Arc::new(RuntimeEnv::default()),
+            )
             .await
             .expect("rrf aggregation should succeed");
 
@@ -854,5 +926,131 @@ mod tests {
             result.is_ok(),
             "Utf8 and LargeUtf8 should be considered semantically equivalent"
         );
+    }
+
+    /// The candidates fusion collects count against the query engine's memory pool: a pool too
+    /// small for them fails the search with the pool's error instead of holding them anyway.
+    #[tokio::test]
+    async fn reciprocal_rank_fusion_candidates_count_against_the_memory_pool() {
+        let candidates = |label: &str| {
+            let ids: Vec<String> = (0..10_000).map(|i| format!("{label}-{i}")).collect();
+            let batch = RecordBatch::try_from_iter(vec![
+                (
+                    SEARCH_SCORE_COLUMN_NAME,
+                    Arc::new(arrow::array::Float64Array::from(vec![1.0; 10_000])) as _,
+                ),
+                (
+                    SEARCH_VALUE_COLUMN_NAME,
+                    Arc::new(arrow::array::StringArray::from(ids.clone())) as _,
+                ),
+                ("id", Arc::new(arrow::array::StringArray::from(ids)) as _),
+            ])
+            .expect("valid record batch");
+            VectorSearchGenerationResult {
+                data: stream_from_batch(batch),
+                derived_from: "body".to_string(),
+            }
+        };
+
+        let small_pool = RuntimeEnvBuilder::new()
+            .with_memory_limit(64 * 1024, 1.0)
+            .build_arc()
+            .expect("runtime with a memory limit");
+        let Err(e) = ReciprocalRankFusion
+            .aggregate(
+                vec![candidates("a"), candidates("b")],
+                vec![Column::from_name("id")],
+                10,
+                small_pool,
+            )
+            .await
+        else {
+            panic!("fusion must not hold more candidates than the memory pool allows");
+        };
+        assert!(
+            e.to_string().contains("SearchCandidates"),
+            "expected the memory pool's error for the search candidates, got: {e}"
+        );
+
+        let result = ReciprocalRankFusion
+            .aggregate(
+                vec![candidates("a"), candidates("b")],
+                vec![Column::from_name("id")],
+                10,
+                Arc::new(RuntimeEnv::default()),
+            )
+            .await
+            .expect("fusion fits an unbounded pool");
+        let rows: usize = collect_batches(result.data)
+            .await
+            .expect("fused batches")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(rows, 10);
+    }
+
+    /// Candidates tied on score are ranked by primary key before fusion, so the fused top-N does
+    /// not depend on the order a generator returned its tied rows in (which, for full-text
+    /// search, changed between index builds of the same data).
+    #[tokio::test]
+    async fn reciprocal_rank_fusion_ranks_tied_candidates_by_primary_key() {
+        use arrow::array::Array;
+
+        let candidates = |ids: &[&str]| {
+            let batch = RecordBatch::try_from_iter(vec![
+                (
+                    SEARCH_SCORE_COLUMN_NAME,
+                    Arc::new(arrow::array::Float64Array::from(vec![1.0; ids.len()])) as _,
+                ),
+                (
+                    SEARCH_VALUE_COLUMN_NAME,
+                    Arc::new(arrow::array::StringArray::from(ids.to_vec())) as _,
+                ),
+                (
+                    "id",
+                    Arc::new(arrow::array::StringArray::from(ids.to_vec())) as _,
+                ),
+            ])
+            .expect("valid record batch");
+            VectorSearchGenerationResult {
+                data: stream_from_batch(batch),
+                derived_from: "body".to_string(),
+            }
+        };
+
+        for arrival in [
+            vec!["h", "g", "f", "e", "d", "c", "b", "a"],
+            vec!["a", "b", "c", "d", "e", "f", "g", "h"],
+            vec!["e", "a", "g", "c", "h", "b", "f", "d"],
+        ] {
+            let result = ReciprocalRankFusion
+                .aggregate(
+                    vec![candidates(&arrival), candidates(&["z"])],
+                    vec![Column::from_name("id")],
+                    3,
+                    Arc::new(RuntimeEnv::default()),
+                )
+                .await
+                .expect("fusion");
+            let ids: Vec<String> = collect_batches(result.data)
+                .await
+                .expect("fused batches")
+                .iter()
+                .flat_map(|b| {
+                    let col = b
+                        .column_by_name("id")
+                        .expect("id column")
+                        .as_any()
+                        .downcast_ref::<arrow::array::StringArray>()
+                        .expect("utf8 id")
+                        .clone();
+                    (0..col.len()).map(move |i| col.value(i).to_string())
+                })
+                .collect();
+            // `a` (by primary key among the tied rows) and `z` each rank first in their candidate
+            // set, so both fuse to 1/(k+1) and are ordered by primary key; `b` ranks second.
+            assert_eq!(ids, vec!["a", "z", "b"], "arrival order {arrival:?}");
+        }
     }
 }

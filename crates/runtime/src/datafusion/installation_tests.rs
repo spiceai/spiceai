@@ -136,7 +136,7 @@ impl DataConnector for FlakySetup {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if self
             .failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
             return Err("controlled transient setup failure".into());
@@ -306,7 +306,6 @@ async fn change_sink_installation_publishes_a_live_owner() {
     installation(Outcome::Complete).await;
 }
 
-#[cfg(not(windows))]
 #[tokio::test]
 async fn change_sink_initialization_refusal_keeps_installed_generation_live() {
     use crate::component::dataset::acceleration::Mode;
@@ -414,7 +413,6 @@ async fn change_sink_initialization_refusal_keeps_installed_generation_live() {
     .expect("initialization validation must finish");
 }
 
-#[cfg(not(windows))]
 struct InitializationCase {
     engine: crate::component::dataset::acceleration::Engine,
     accelerator: Arc<dyn data_accelerator_api::DataAccelerator>,
@@ -422,54 +420,28 @@ struct InitializationCase {
     expected_error: &'static str,
 }
 
-#[cfg(not(windows))]
-fn invalid_initializations(storage: &std::path::Path) -> [InitializationCase; 4] {
+fn invalid_initializations(storage: &std::path::Path) -> [InitializationCase; 1] {
     use crate::component::dataset::acceleration::Engine;
 
-    let invalid_file = storage
-        .join("invalid.extension")
-        .to_string_lossy()
-        .into_owned();
-    [
-        InitializationCase {
-            engine: Engine::Cayenne,
-            accelerator: Arc::new(accelerator_cayenne::CayenneAccelerator::new()),
-            params: vec![
-                ("cayenne_file_path", storage.to_string_lossy().into_owned()),
-                (
-                    "cayenne_metadata_dir",
-                    storage
-                        .join("initialization_test/catalog")
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-            ],
-            expected_error: "contains the Cayenne metastore directory",
-        },
-        InitializationCase {
-            engine: Engine::DuckDB,
-            accelerator: Arc::new(accelerator_duckdb::DuckDBAccelerator::new()),
-            params: vec![("duckdb_file", invalid_file.clone())],
-            expected_error: "extension",
-        },
-        InitializationCase {
-            engine: Engine::Sqlite,
-            accelerator: Arc::new(accelerator_sqlite::SqliteAccelerator::new()),
-            params: vec![("sqlite_file", invalid_file.clone())],
-            expected_error: "extension",
-        },
-        InitializationCase {
-            engine: Engine::Turso,
-            accelerator: Arc::new(accelerator_turso::TursoAccelerator::new()),
-            params: vec![("turso_file", invalid_file)],
-            expected_error: "extension",
-        },
-    ]
+    [InitializationCase {
+        engine: Engine::Cayenne,
+        accelerator: Arc::new(accelerator_cayenne::CayenneAccelerator::new()),
+        params: vec![
+            ("cayenne_file_path", storage.to_string_lossy().into_owned()),
+            (
+                "cayenne_metadata_dir",
+                storage
+                    .join("initialization_test/catalog")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        ],
+        expected_error: "contains the Cayenne metastore directory",
+    }]
 }
 
 /// A Cayenne build that rejects its settings releases the dataset's generation: a
 /// retry reports the same cause, and a corrected configuration loads without a restart.
-#[cfg(not(windows))]
 #[tokio::test]
 async fn rejected_build_releases_the_generation() {
     use crate::component::dataset::acceleration::{Engine, Mode};
