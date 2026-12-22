@@ -1119,44 +1119,6 @@ impl PreparedStagedAppend {
         // holds `listing_fence.read()` across DataFusion's listing call) can
         // interleave with the move and observe a torn directory snapshot.
         let _fence = self.table.lock_listing_fence_write_owned().await;
-        self.commit_under_held_fence().await?;
-        Ok(self.publish_under_held_fence())
-    }
-
-    /// The commit half of [`Self::apply_under_barrier`], for an append into the
-    /// current snapshot inside a same-record scope: its catalog change is only
-    /// buffered, so [`Self::publish_committed`] makes the files visible once
-    /// the scope's owner has committed the record that names them.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::apply_under_barrier`].
-    pub(crate) async fn commit_under_barrier(&self) -> Result<()> {
-        let _write_guard = self.lock_current_snapshot_for_apply().await;
-        let _visibility_guard = self.table.visibility_lock_arc().lock_owned().await;
-        let _fence = self.table.lock_listing_fence_write_owned().await;
-        self.commit_under_held_fence().await?;
-        // Another append can move files before this one publishes, and the
-        // table keeps one move's files at a time: this publish evicts the
-        // cached listing instead of adding to it.
-        self.table.forget_last_moved_snapshot_files();
-        Ok(())
-    }
-
-    /// The publish half of [`Self::apply_under_barrier`], after
-    /// [`Self::commit_under_barrier`] and the commit of the record it buffered.
-    /// Takes no `write_lock`: a writer can hold that while it waits for this
-    /// append to publish. Returns the statistics epoch the files were published
-    /// under.
-    pub(crate) async fn publish_committed(&self) -> u64 {
-        let _visibility_guard = self.table.visibility_lock_arc().lock_owned().await;
-        let _fence = self.table.lock_listing_fence_write_owned().await;
-        self.publish_under_held_fence()
-    }
-
-    /// Move the staged files into the snapshot this append commits into, and
-    /// remove the staging WAL of a current-snapshot append.
-    async fn commit_under_held_fence(&self) -> Result<()> {
         let target_snapshot_id = self.snapshot_to_commit_into()?;
         self.table
             .move_staged_files_to_snapshot(
@@ -1170,14 +1132,6 @@ impl PreparedStagedAppend {
             self.table
                 .remove_staging_wal_for(&self.staging_snapshot_id)
                 .await?;
-        }
-        Ok(())
-    }
-
-    /// Make the committed files visible to scans. Returns the statistics epoch
-    /// they were published under.
-    fn publish_under_held_fence(&self) -> u64 {
-        if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
             self.table
                 .publish_current_snapshot_files_changed_under_held_fence();
         }
@@ -1189,7 +1143,7 @@ impl PreparedStagedAppend {
             .feed_staged_ivm_under_fence(self.ivm_feed_batches.as_ref());
         let epoch = self.table.statistics_epoch();
         *self.published_epoch.lock() = Some(epoch);
-        epoch
+        Ok(epoch)
     }
 
     /// Apply the staged write ASSUMING the caller already holds this
@@ -1212,8 +1166,29 @@ impl PreparedStagedAppend {
     /// Returns an error if moving the staged files or removing the WAL fails.
     pub async fn apply_under_held_barrier(&self) -> Result<()> {
         let _write_guard = self.try_lock_current_snapshot_for_held_barrier()?;
-        self.commit_under_held_fence().await?;
-        self.publish_under_held_fence();
+        let target_snapshot_id = self.snapshot_to_commit_into()?;
+        self.table
+            .move_staged_files_to_snapshot(
+                &self.staging_snapshot_id,
+                &target_snapshot_id,
+                self.target_kind,
+                &self.lookup_runs,
+            )
+            .await?;
+        if self.target_kind == StagingWalTargetKind::CurrentSnapshot {
+            self.table
+                .remove_staging_wal_for(&self.staging_snapshot_id)
+                .await?;
+            self.table
+                .publish_current_snapshot_files_changed_under_held_fence();
+        }
+        // IVM: feed the maintained-aggregate registry from this staged publish,
+        // atomically with the held listing fence (the serializer for concurrent
+        // finish() tasks) so applier-enqueue order == epoch order. `None` feed
+        // (non-IVM table, or a non-incremental write) marks stale instead.
+        self.table
+            .feed_staged_ivm_under_fence(self.ivm_feed_batches.as_ref());
+        *self.published_epoch.lock() = Some(self.table.statistics_epoch());
         Ok(())
     }
 

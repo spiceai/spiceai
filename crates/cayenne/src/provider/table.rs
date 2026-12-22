@@ -801,10 +801,10 @@ impl CayenneCdcWrite {
         }
         if self.prepared_append.is_some()
             && self.prepared_on_conflict.is_none()
-            && let Some(scope) = crate::catalog::same_record_scope_id()
-                .filter(|_| crate::catalog::commit_left_to_scope_owner())
+            && crate::catalog::same_record_scope_id().is_some()
+            && crate::catalog::commit_left_to_scope_owner()
         {
-            return self.finish_append_in_scope(scope).await;
+            return self.finish_append_in_scope().await;
         }
         if let Some(prepared_append) = self.prepared_append {
             // Taken before the publish below, because the rows it makes visible
@@ -1009,35 +1009,50 @@ impl CayenneCdcWrite {
     }
 
     /// [`Self::finish`] for an append into the current snapshot inside a
-    /// same-record scope. Readers see only committed state, so the append
-    /// publishes after the scope's owner commits the record that names its
-    /// files: a scan between an earlier publish and that commit would cache the
-    /// file list without them as the current one, and hide the rows until the
-    /// table next changes.
-    async fn finish_append_in_scope(mut self, scope: u64) -> Result<u64> {
-        let Some(prepared_append) = self.prepared_append.take() else {
+    /// same-record scope, whose files are only buffered until the scope's owner
+    /// commits the record that names them.
+    ///
+    /// What scans assume of the snapshot's files is withdrawn now, since they
+    /// can list the files from that commit on: the sorted run, the exact row
+    /// count and the maintained aggregates. Until the commit they list the
+    /// snapshot without the files, and cache that listing. So once it lands, the
+    /// append expires the listing, and only then hands its row count on.
+    async fn finish_append_in_scope(mut self) -> Result<u64> {
+        let Some(mut prepared_append) = self.prepared_append.take() else {
             return Ok(self.rows);
         };
         let table = self.table.clone_for_write_operations();
-        prepared_append.commit_under_barrier().await?;
-        // Buffered: nothing below suspends before the publish is left for the
-        // scope's owner. Until it runs, the append stays registered in flight,
-        // so another scope's delete waits for it, and one of this scope, which
-        // reads the buffered files, does not.
-        let rows = prepared_append.row_count();
-        let held = table.hold_unpublished(
-            scope,
-            UnpublishedKind::Staged {
-                staging: prepared_append.staging_snapshot_id().to_string(),
-                tombstone: false,
-            },
-        );
-        let publish = AppendPublish {
-            table: table.clone_for_write_operations(),
-            prepared_append,
-            stats: self.stats.take(),
-            validated_file_keys: std::mem::take(&mut self.validated_file_keys),
-            held,
+        // Read before the files are buffered: from there until the step is left
+        // for the scope's owner, nothing may suspend, or a cancelled caller
+        // would drop it.
+        let record_seq = table.sequence_high_water().await;
+        let reserved_live_rows_delta = table.reserve_live_rows_delta();
+        let publish_start = Instant::now();
+        // Aggregates fed now would count rows no scan returns yet.
+        prepared_append.set_ivm_feed_batches(None);
+        let published_live_rows_delta =
+            reserved_live_rows_delta.published(prepared_append.apply_under_barrier().await?);
+        let rows = prepared_append.finish().await?;
+        record_cayenne_write_phase(table.table_name(), "publish", publish_start);
+        let retention_requested = table.has_retention_delete_filters();
+        if retention_requested {
+            table.clear_cached_pk_keyset();
+        } else {
+            table.record_file_pk_keys(&self.validated_file_keys, record_seq);
+        }
+        let stats = self.stats.take();
+        let run = {
+            let table = table.clone_for_write_operations();
+            Box::pin(async move {
+                table.expire_listing_after_commit();
+                table.schedule_post_write_maintenance(
+                    stats,
+                    false,
+                    retention_requested,
+                    i64::try_from(rows).unwrap_or(i64::MAX),
+                    published_live_rows_delta,
+                );
+            })
         };
         let abandon = Box::new(move || {
             // The record may still commit, or may have: its fate is unknown
@@ -1046,7 +1061,7 @@ impl CayenneCdcWrite {
             table.mark_publication_outcome_unknown();
             table.clear_cached_pk_keyset();
         });
-        if let Some(run) = crate::catalog::publish_after_commit(Box::pin(publish.run()), abandon) {
+        if let Some(run) = crate::catalog::publish_after_commit(run, abandon) {
             run.await;
         }
         Ok(rows)
@@ -1334,56 +1349,32 @@ impl OneRecordPublish {
             );
             reserved_live_rows_delta.published(table.statistics_epoch())
         };
-        table
-            .finish_published_append(
-                prepared_append,
-                stats,
-                &validated_file_keys,
-                superseded,
-                published_live_rows_delta,
-                publish_start,
-            )
-            .await;
-        drop(held);
-    }
-}
-
-/// The in-memory half of [`CayenneCdcWrite::finish_append_in_scope`]: what makes
-/// a committed append's rows visible.
-struct AppendPublish {
-    table: CayenneTableProvider,
-    prepared_append: PreparedStagedAppend,
-    stats: Option<Arc<ColumnStatsAccumulator>>,
-    validated_file_keys: PkDigestSet,
-    /// The append counted as its scope's unpublished change, until the publish.
-    held: HeldPublish,
-}
-
-impl AppendPublish {
-    /// Publish the append whose record has committed. Infallible, as
-    /// [`OneRecordPublish::run`] is.
-    async fn run(self) {
-        let Self {
-            table,
-            prepared_append,
+        let rows = prepared_append.row_count();
+        if let Err(error) = prepared_append.finish().await {
+            tracing::debug!(
+                table = table.table_name(),
+                %error,
+                "Ending a published keyed write failed"
+            );
+        }
+        record_cayenne_write_phase(table.table_name(), "publish", publish_start);
+        let retention_requested = table.has_retention_delete_filters();
+        if retention_requested {
+            table.clear_cached_pk_keyset();
+        } else {
+            let record_seq = table.sequence_high_water().await;
+            table.record_file_pk_keys(&validated_file_keys, record_seq);
+        }
+        let live_rows_delta = i64::try_from(rows)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(i64::try_from(superseded).unwrap_or(i64::MAX));
+        table.schedule_post_write_maintenance(
             stats,
-            validated_file_keys,
-            held,
-        } = self;
-        let reserved_live_rows_delta = table.reserve_live_rows_delta();
-        let publish_start = Instant::now();
-        let published_live_rows_delta =
-            reserved_live_rows_delta.published(prepared_append.publish_committed().await);
-        table
-            .finish_published_append(
-                prepared_append,
-                stats,
-                &validated_file_keys,
-                0,
-                published_live_rows_delta,
-                publish_start,
-            )
-            .await;
+            false,
+            retention_requested,
+            live_rows_delta,
+            published_live_rows_delta,
+        );
         drop(held);
     }
 }
@@ -21795,6 +21786,19 @@ impl CayenneTableProvider {
     /// [`Self::current_dir_generation`] (that aborts compaction).
     fn expire_cached_snapshot_listing(&self) {
         self.listing_cache_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Stop scans from answering out of what they captured before a commit that
+    /// added files to the current snapshot: the cached listing, the scan views,
+    /// and maintained aggregates rebuilt since the append withdrew them. Needs
+    /// no fence: a scan samples both versions before it lists the snapshot, so
+    /// what it captured without the files is not reused. Leaves
+    /// [`Self::current_dir_generation`] alone, so a rewrite that read the files
+    /// is not aborted.
+    fn expire_listing_after_commit(&self) {
+        self.expire_cached_snapshot_listing();
+        self.notify_scan_input_change();
+        self.mark_maintained_aggregates_stale();
     }
 
     /// The cached snapshot listing unless a refresh expired it: an expired one
@@ -47742,7 +47746,7 @@ impl CayenneTableProvider {
     pub(crate) fn publish_current_snapshot_files_removed_under_held_fence(&self) {
         self.invalidate_scan_views_before_file_removal();
         // A removal evicts the cached listing rather than adding to it.
-        self.forget_last_moved_snapshot_files();
+        drop(self.last_moved_snapshot_files.lock().take());
         // Files taken out of a sorted, non-overlapping run leave it one.
         let sorted = self.current_sorted_snapshot.load_full();
         self.publish_current_snapshot_files_changed_under_held_fence();
@@ -47903,13 +47907,6 @@ impl CayenneTableProvider {
 
         cache.put(&key, CachedFileList::new(files));
         true
-    }
-
-    /// Drop the files the last move recorded for the list-files cache, so the
-    /// next publish evicts the current snapshot's cached listing. The caller
-    /// holds `listing_fence.write()`, as the move did.
-    pub(crate) fn forget_last_moved_snapshot_files(&self) {
-        drop(self.last_moved_snapshot_files.lock().take());
     }
 
     /// Acquire the listing fence and publish current-snapshot file changes.
@@ -49315,47 +49312,6 @@ impl CayenneTableProvider {
         if let Some(run) = crate::catalog::publish_after_commit(run, abandon) {
             run.await;
         }
-    }
-
-    /// End a change-stream append its publish has just made visible: its
-    /// in-flight registration, the keys later writes validate against, and the
-    /// row count and statistics its rows change, less the `superseded` rows it
-    /// replaced.
-    async fn finish_published_append(
-        &self,
-        prepared_append: PreparedStagedAppend,
-        stats: Option<Arc<ColumnStatsAccumulator>>,
-        validated_file_keys: &PkDigestSet,
-        superseded: usize,
-        published_live_rows_delta: PublishedLiveRowsDelta,
-        publish_start: Instant,
-    ) {
-        let rows = prepared_append.row_count();
-        if let Err(error) = prepared_append.finish().await {
-            tracing::debug!(
-                table = self.table_name(),
-                %error,
-                "Ending a published change-stream append failed"
-            );
-        }
-        record_cayenne_write_phase(self.table_name(), "publish", publish_start);
-        let retention_requested = self.has_retention_delete_filters();
-        if retention_requested {
-            self.clear_cached_pk_keyset();
-        } else {
-            let record_seq = self.sequence_high_water().await;
-            self.record_file_pk_keys(validated_file_keys, record_seq);
-        }
-        let live_rows_delta = i64::try_from(rows)
-            .unwrap_or(i64::MAX)
-            .saturating_sub(i64::try_from(superseded).unwrap_or(i64::MAX));
-        self.schedule_post_write_maintenance(
-            stats,
-            false,
-            retention_requested,
-            live_rows_delta,
-            published_live_rows_delta,
-        );
     }
 
     /// Count a change of `scope` whose publish waits for the scope's commit,
@@ -65202,8 +65158,9 @@ static NEXT_UNPUBLISHED_HOLD: AtomicU64 = AtomicU64::new(1);
 pub(crate) enum UnpublishedKind {
     /// An inline upsert or a key delete, published after the commit.
     Publish,
-    /// A staged append, by its staging id, and whether it wrote an inline
-    /// tombstone (counted in `pending_inline_tombstones` until its publish).
+    /// An append into a new protected snapshot, by its staging id, and whether
+    /// it wrote an inline tombstone (counted in `pending_inline_tombstones`
+    /// until its publish).
     Staged { staging: String, tombstone: bool },
 }
 
