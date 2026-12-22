@@ -951,9 +951,39 @@
     {
       "run": "memory-limit-spill",
       "who": "object-native",
+      "key": "query: SELECT count(*) AS n, sum(k) AS sk FROM big",
+      "kind": "error",
+      "signature": "code: 'Some resource has been exhausted'",
+      "pattern": "code: 'Some resource has been exhausted'",
+      "group": "cayenne",
+      "may-pass": true
+    },
+    {
+      "run": "memory-limit-spill",
+      "who": "object-native",
+      "key": "query: SELECT id, s FROM big ORDER BY s DESC, id LIMIT 20",
+      "kind": "error",
+      "signature": "code: 'Some resource has been exhausted'",
+      "pattern": "code: 'Some resource has been exhausted'",
+      "group": "cayenne",
+      "may-pass": true
+    },
+    {
+      "run": "memory-limit-spill",
+      "who": "object-native",
       "key": "query: SELECT s, id FROM (SELECT s, id, row_number() OVER (ORDER BY s, id) AS r FROM big) t WHERE r % 200000 = 0 ORDER BY r",
       "kind": "error",
       "signature": "Spice rejected the query: Tonic error: code: 'Some resource has been exhausted', message: \"Additional allocation failed for ExternalSorterMerge[<n>]",
+      "pattern": "code: 'Some resource has been exhausted'",
+      "group": "cayenne",
+      "may-pass": true
+    },
+    {
+      "run": "memory-limit-spill",
+      "who": "object-native",
+      "key": "query: SELECT count(*) AS groups, sum(c) AS rows FROM (SELECT k, count(*) AS c FROM big GROUP BY k) t",
+      "kind": "error",
+      "signature": "code: 'Some resource has been exhausted'",
       "pattern": "code: 'Some resource has been exhausted'",
       "group": "cayenne",
       "may-pass": true
@@ -1007,6 +1037,27 @@
       "pattern": "code: 'Some resource has been exhausted'",
       "group": "cayenne",
       "may-pass": true
+    }
+  ],
+  "object-native-otlp-rename-same-table": [
+    {
+      "run": "object-native-otlp-rename-same-table",
+      "who": "default",
+      "key": "assert-status: {\"dataset\":\"public.otel_logs\",\"status\":\"Ready\"}",
+      "kind": "error",
+      "signature": "expected status Ready, saw status=Error ready=false message=Failed to setup the dataset public.otel_logs (otlp). Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution e…",
+      "pattern": "^uncut: expected status Ready, saw status=Error ready=false message=Failed to setup the dataset public\\.otel_logs \\(otlp\\)\\. Failed to drain changes for dataset 'public\\.otel_logs', so its acceleration cannot be replaced: Execution error: Bootstrap generation was consumed or superseded",
+      "group": "cayenne"
+    }
+  ],
+  "object-native-otlp-staged-file-create": [
+    {
+      "run": "object-native-otlp-staged-file-create",
+      "who": "held",
+      "key": "query: SELECT trace_id, CAST(timestamp AS BIGINT) AS ts FROM spans",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Tonic error: code: 'Client specified an invalid argument', message: \"Failed to open Vortex file Object at location state/cayenne/v1/datasets/spans-<id>/data/<id>/<id>_00000.vortex not found: Failed to query dataset 'spans' (",
+      "group": "cayenne"
     }
   ],
   "postgres-cdc-kill-during-compaction": [
@@ -1268,44 +1319,6 @@
       "key": "query: SELECT * FROM facts #2",
       "kind": "error",
       "signature": "the query succeeded, but the script expected an error:",
-      "group": "cayenne"
-    }
-  ],
-  "object-native-cdc-short-outage-stops-changes": [
-    {
-      "run": "object-native-cdc-short-outage-stops-changes",
-      "who": "a",
-      "key": "query: SELECT count(DISTINCT id) AS loaded FROM orders WHERE id <= 20000",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"loaded\", row_number: 1, expected: \"\\\"20000\\\"\", actual: \"\\\"19890\\\"\" }",
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"loaded\", row_number: 1, expected: \"\\\\\"20000\\\\\"\", actual: \"\\\\\"19[0-9]{3}\\\\\"\"",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-short-outage-stops-changes",
-      "who": "a",
-      "key": "query: SELECT count(DISTINCT id) AS loaded FROM lines WHERE id <= 50000",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"loaded\", row_number: 1, expected: \"\\\"50000\\\"\", actual: \"\\\"49890\\\"\" }",
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"loaded\", row_number: 1, expected: \"\\\\\"50000\\\\\"\", actual: \"\\\\\"49[0-9]{3}\\\\\"\"",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "object-native-cdc-short-outage-stops-changes",
-      "who": "a",
-      "key": "query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, amount, status FROM orders_source EXCEPT ALL SELECT id, amount, status FROM orders)",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"caught_up\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"\\\"false\\\"\" }",
-      "group": "cayenne"
-    },
-    {
-      "run": "object-native-cdc-short-outage-stops-changes",
-      "who": "a",
-      "key": "query: SELECT count(*) = 0 AS caught_up FROM (SELECT id, order_id, qty FROM lines_source EXCEPT ALL SELECT id, order_id, qty FROM lines)",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"caught_up\", row_number: 1, expected: \"\\\"true\\\"\", actual: \"\\\"false\\\"\" }",
       "group": "cayenne"
     }
   ]

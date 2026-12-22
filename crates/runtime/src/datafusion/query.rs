@@ -7982,15 +7982,15 @@ mod placeholder_type_inference {
             state
                 .analyzer()
                 .execute_and_check(plan, state.config_options(), |_, _| {})?;
-        Ok(parameter_schema_for_plan(&analyzed)?
-            .map(|schema| {
+        Ok(
+            parameter_schema_for_plan(&analyzed)?.map_or_default(|schema| {
                 schema
                     .fields()
                     .iter()
                     .map(|field| (field.name().clone(), field.data_type().clone()))
                     .collect()
-            })
-            .unwrap_or_default())
+            }),
+        )
     }
 
     /// The parameter types of `sql` as planned, before the analyzer runs.

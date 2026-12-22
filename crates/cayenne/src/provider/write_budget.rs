@@ -153,6 +153,30 @@ pub(crate) fn maintenance_main_cap(total: usize) -> usize {
     maintenance_gate_cap(total).min(total.saturating_sub(1))
 }
 
+/// The encode permits [`acquire_from`] grants a `Maintenance` write that asks
+/// for `shards` from a budget of `total`: its slice of the gate, and as many
+/// main permits as that slice, unless the budget is too small to spare one and
+/// the write encodes on its gate permits alone.
+fn maintenance_grant(total: usize, shards: usize) -> usize {
+    let gate = shards.clamp(1, maintenance_gate_cap(total));
+    match gate.min(maintenance_main_cap(total)) {
+        0 => gate,
+        main => main,
+    }
+}
+
+/// The encode permits a `Maintenance` write that asks for `shards` is granted
+/// under the installed budget, or `shards` when none is installed and the write
+/// is ungated.
+pub(crate) fn maintenance_encode_grant(shards: usize) -> usize {
+    GLOBAL_ENCODE_BUDGET
+        .read()
+        .as_ref()
+        .map_or(shards.max(1), |budget| {
+            maintenance_grant(budget.total.load(Ordering::Acquire), shards)
+        })
+}
+
 #[derive(Clone, Debug)]
 struct EncodeBudget {
     semaphore: Arc<Semaphore>,
@@ -734,6 +758,24 @@ mod tests {
             pending_forget: Arc::new(AtomicUsize::new(0)),
             pending_gate_forget: Arc::new(AtomicUsize::new(0)),
             retired: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The grant a maintenance write is planned for is the one it acquires, at
+    /// every budget size and width.
+    #[tokio::test]
+    async fn a_maintenance_write_acquires_the_grant_it_is_planned_for() {
+        for total in 1..=12 {
+            for shards in 1..=8 {
+                let permits = acquire_from(&budget(total), shards, WriteClass::Maintenance)
+                    .await
+                    .expect("a live budget grants permits");
+                assert_eq!(
+                    maintenance_grant(total, shards),
+                    permits.granted(),
+                    "a budget of {total} asked for {shards}"
+                );
+            }
         }
     }
 

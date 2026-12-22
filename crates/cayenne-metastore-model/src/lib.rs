@@ -35,6 +35,7 @@ mod seq_order;
 mod snapshot_deltas;
 mod source_positions;
 mod staged_files;
+mod staged_stamps;
 mod standby;
 mod state_rules;
 mod transactions;
@@ -124,8 +125,10 @@ const RULE_NOT_REQUIRED: [&str; 17] = [
 ];
 
 /// Runs that check a property stronger than the design guarantees, and fail it.
-const STRONGER_PROPERTIES: [&str; 2] = [
+const STRONGER_PROPERTIES: [&str; 4] = [
     "replicas-readers-adoption-all-present",
+    "replicated-copy-adoption-all-present",
+    "replicated-copy-every-final-head",
     "retention-deadline-all-present",
 ];
 
@@ -696,7 +699,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             name: "reads-linearizable",
             family: "reads",
-            mode: "reads",
+            mode: "reads-index-load",
             bound: 0,
             seed: None,
             failure: "",
@@ -704,7 +707,7 @@ pub fn runs() -> Vec<Run> {
         Run {
             name: "reads-bounded",
             family: "reads",
-            mode: "reads",
+            mode: "reads-index-load",
             bound: 1,
             seed: None,
             failure: "",
@@ -809,6 +812,22 @@ pub fn runs() -> Vec<Run> {
             name: "standby-no-renew",
             family: "standby",
             mode: "standby-no-renew",
+            bound: 0,
+            seed: None,
+            failure: "healthy holder keeps its lease",
+        },
+        Run {
+            name: "standby-slow-load",
+            family: "standby",
+            mode: "standby-slow-load",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-slow-load-renew-after-load",
+            family: "standby",
+            mode: "standby-slow-load-renew-after-load",
             bound: 0,
             seed: None,
             failure: "healthy holder keeps its lease",
@@ -1353,6 +1372,70 @@ pub fn runs() -> Vec<Run> {
             family: "state-rules",
             mode: "identity-design",
             bound: 3,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "replicated-copy",
+            family: "replicas",
+            mode: "replicated-copy",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "replicated-copy-no-frontier",
+            family: "replicas",
+            mode: "replicated-copy-no-frontier",
+            bound: 0,
+            seed: None,
+            failure: replicas::COPY_ADOPTION,
+        },
+        Run {
+            name: "replicated-copy-adopt-lower",
+            family: "replicas",
+            mode: "replicated-copy-adopt-lower",
+            bound: 0,
+            seed: None,
+            failure: replicas::COPY_MONOTONE,
+        },
+        Run {
+            name: "replicated-copy-missing-as-empty",
+            family: "replicas",
+            mode: "replicated-copy-missing-as-empty",
+            bound: 0,
+            seed: None,
+            failure: replicas::COPY_ROWS,
+        },
+        Run {
+            name: "replicated-copy-unchecked-checkpoint",
+            family: "replicas",
+            mode: "replicated-copy-unchecked-checkpoint",
+            bound: 0,
+            seed: None,
+            failure: replicas::COPY_COLD,
+        },
+        Run {
+            name: "replicated-copy-adoption-all-present",
+            family: "replicas",
+            mode: "replicated-copy-adoption-all-present",
+            bound: 0,
+            seed: None,
+            failure: replicas::COPY_FULL_STATE,
+        },
+        Run {
+            name: "replicated-copy-every-final-head",
+            family: "replicas",
+            mode: "replicated-copy-every-final-head",
+            bound: 0,
+            seed: None,
+            failure: replicas::COPY_CATCH_UP,
+        },
+        Run {
+            name: "replicated-copy-retired-tail",
+            family: "replicas",
+            mode: "replicated-copy-retired-tail",
+            bound: 0,
             seed: None,
             failure: "",
         },
@@ -2280,6 +2363,46 @@ pub fn runs() -> Vec<Run> {
             name: "staged-files-unfenced-sweep-2-exhaust",
             family: "staged-files",
             mode: "unfenced-sweep",
+            bound: 2,
+            seed: None,
+            failure: "a named file is never retired or deleted",
+        },
+        Run {
+            name: "staged-stamps-reservation-gate-only-2-exhaust",
+            family: "staged-stamps",
+            mode: "reservation-gate-only",
+            bound: 2,
+            seed: None,
+            failure: "a named file is never retired or deleted",
+        },
+        Run {
+            name: "staged-stamps-gate-2-exhaust",
+            family: "staged-stamps",
+            mode: "gate",
+            bound: 2,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "staged-stamps-gate-unbound-2-exhaust",
+            family: "staged-stamps",
+            mode: "gate-unbound",
+            bound: 2,
+            seed: None,
+            failure: "a named file is never retired or deleted",
+        },
+        Run {
+            name: "staged-stamps-gate-ignores-generation-2-exhaust",
+            family: "staged-stamps",
+            mode: "gate-ignores-generation",
+            bound: 2,
+            seed: None,
+            failure: "a named file is never retired or deleted",
+        },
+        Run {
+            name: "staged-stamps-takeover-keeps-buffer-2-exhaust",
+            family: "staged-stamps",
+            mode: "takeover-keeps-buffer",
             bound: 2,
             seed: None,
             failure: "a named file is never retired or deleted",
@@ -3653,6 +3776,22 @@ fn additional_runs() -> Vec<Run> {
             2,
             "committed files exist",
         ),
+        // A carried file chosen before the commit is prepared, from an older
+        // head, as Cayenne stages the blobs of table statistics before it
+        // takes the log's state: the choice is checked against the head the
+        // commit is sent on. The control carries it unchecked.
+        (
+            "data-files-retire-lean-staged-carry",
+            "data-files-intent-retire-lean-staged-carry",
+            2,
+            "",
+        ),
+        (
+            "data-files-retire-lean-staged-carry-unchecked",
+            "data-files-intent-retire-lean-staged-carry-carry-unchecked",
+            2,
+            "committed files exist",
+        ),
         // Not a control: the retirement sweep's reservation check is not
         // needed for these properties (see the README).
         (
@@ -3721,6 +3860,10 @@ fn additional_runs() -> Vec<Run> {
     // Persisted lookup-index runs, named for the data files they cover.
     for (name, failure) in [
         ("index-runs", ""),
+        (
+            "index-runs-register-before-files-live",
+            "a data commit's run covers live files",
+        ),
         (
             "index-runs-delete-while-live",
             "registered run's file exists",
@@ -4300,6 +4443,8 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 | "source-positions-idle"
                 | "retention"
                 | "replicas"
+                | "replicated-copy"
+                | "replicated-copy-retired-tail"
                 | "replicas-readers"
                 | "replicas-readers-source-404-only"
                 | "replicas-orphan-head-age"
@@ -4573,6 +4718,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "group-commit" => v.visit(group_commit::Protocol::new(r.mode, r.bound), r, None),
         "publisher" => v.visit(publisher::Protocol::new(r.mode, r.bound), r, None),
         "staged-files" => v.visit(staged_files::Protocol::new(r.mode, r.bound), r, None),
+        "staged-stamps" => v.visit(staged_stamps::Protocol::new(r.mode, r.bound), r, None),
         "publisher-conflicts" => {
             v.visit(publisher_conflicts::Protocol::new(r.mode, r.bound), r, None)
         }
@@ -4916,7 +5062,7 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 14] = [
+    const TEXT_ONLY: [&str; 15] = [
         "action-compatibility",
         "checkpoint-pages",
         "group-commit",
@@ -4924,6 +5070,7 @@ mod explorer_tests {
         "publisher-conflicts",
         "publisher-retirement",
         "staged-files",
+        "staged-stamps",
         "index-runs",
         "position-deletes",
         "predicate-progress",
@@ -5029,7 +5176,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 40, "{:?}", render.families);
+        assert_eq!(render.families.len(), 41, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

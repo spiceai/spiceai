@@ -1083,12 +1083,14 @@ pub struct VortexConfig {
     /// When unset, writes use the current `DataFusion` session target partition count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_concurrency: Option<usize>,
-    /// Minimum number of "small" Vortex files that must accumulate in the current
-    /// snapshot before tiered compaction is eligible to run. Files are classified
-    /// as "small" when their size is below `target_vortex_file_size_mb / 4`. The
-    /// compactor also requires that the eligible tier's total size meets the
-    /// per-tier target before rewriting the current snapshot (see
-    /// [`crate::provider::compaction`]).
+    /// Minimum number of files a compaction tier must hold before tiered
+    /// compaction rewrites it: the Small tier holds files below
+    /// `target_vortex_file_size_mb / 4`, the Mid tier files below half the
+    /// target. On a partitioned table only files that can merge within their
+    /// partition count. The tier's total size must also reach its byte target
+    /// (see [`crate::provider::compaction`]), except that a table with no
+    /// primary key also qualifies its Small tier by file count alone when
+    /// it meets both the trigger and the effective pick size.
     ///
     /// Defaults to 8.
     #[serde(default = "default_compaction_trigger_files")]
@@ -2468,6 +2470,10 @@ pub struct SnapshotFile {
     /// when the file's rows were not split by partition, so a scan must treat
     /// it as holding any partition; always `None` in the SQLite metastore.
     pub partition_values: Option<Vec<String>>,
+    /// Its rows are in no published NDV sketch yet: its commit adds it to the
+    /// table's unsketched files. Set only on a file the commit adds; a row
+    /// read back from the metastore never has it.
+    pub sketch_pending: bool,
 }
 
 /// A data file's footer statistics as the writer that wrote it computed them.
@@ -2579,6 +2585,11 @@ pub struct TableStatistics {
     /// joins and group-bys on integer, string, and temporal (date/time/timestamp)
     /// keys. See [`crate::hll`].
     pub ndv_sketches: Option<Vec<u8>>,
+    /// Keys of the data files whose rows `ndv_sketches` holds and no record
+    /// published before: a record that names them takes them out of the
+    /// table's unsketched files. Empty when read back, and in a record that
+    /// republishes the sketches it read.
+    pub sketched_files: Vec<String>,
 }
 
 /// A persisted secondary index run of a table, recorded in the metastore.

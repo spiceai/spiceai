@@ -926,8 +926,7 @@ async fn exchange(
             status,
             reason: refusal_reason(&String::from_utf8_lossy(&body)),
             claims: IdentityTokenClaims::read(subject_token.expose_secret())
-                .map(|claims| claims.sentence(&source.describe()))
-                .unwrap_or_default(),
+                .map_or_default(|claims| claims.sentence(&source.describe())),
             hint: exchange.refusal_hint(),
         }
         .fail();
@@ -1354,8 +1353,7 @@ impl SharedProvider {
             let label = || {
                 named
                     .upgrade()
-                    .map(|provider| components_label(&provider.components.lock()))
-                    .unwrap_or_default()
+                    .map_or_default(|provider| components_label(&provider.components.lock()))
             };
             let mut backoff = FibonacciBackoffBuilder::new()
                 .max_duration(Some(MAX_RETRY_WAIT))

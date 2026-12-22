@@ -1,5 +1,5 @@
 name: federation-matrix
-duration: 57s
+duration: 49s
 description: >
   The pushdown and SQL-semantics corpora answer the same through Spice
   whichever database a table federates to, PostgreSQL, MySQL, ClickHouse,
