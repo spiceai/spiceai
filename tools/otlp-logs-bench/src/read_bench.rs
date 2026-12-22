@@ -379,7 +379,7 @@ struct TenantInventory {
     raw_bytes_sent: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct FileStats {
     count: usize,
     bytes: u64,
@@ -1469,7 +1469,7 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
     let objects = backend.list_objects()?;
     let (vortex, other): (Vec<_>, Vec<_>) =
         objects.iter().partition(|(k, _)| k.ends_with(".vortex"));
-    inventory.vortex_files = file_stats(vortex.iter().map(|(_, s)| *s).collect());
+    inventory.vortex_files = data_file_stats(&objects);
     inventory.other_objects = other.len();
     inventory.other_bytes = other.iter().map(|(_, s)| *s).sum();
     let mut by_part: BTreeMap<String, Vec<u64>> = BTreeMap::new();
@@ -1591,6 +1591,35 @@ fn partition_of(key: &str) -> String {
     dir.split_once("/data/")
         .map_or(dir, |(_, rest)| rest)
         .to_string()
+}
+
+/// The stats of the bucket's data files, as the inventory records them.
+fn data_file_stats(objects: &[(String, u64)]) -> FileStats {
+    file_stats(
+        objects
+            .iter()
+            .filter(|(key, _)| key.ends_with(".vortex"))
+            .map(|(_, size)| *size)
+            .collect(),
+    )
+}
+
+/// An arm measures the data files `populate` left in the bucket. With other files, or none, it
+/// would measure something else under the snapshot's name.
+fn ensure_bucket_holds_snapshot(found: &FileStats, left: &FileStats) -> Result<()> {
+    ensure!(
+        found == left,
+        "the bucket does not hold the data files `populate` left: it has {} of {} bytes (sizes {} to {}), the snapshot {} of {} bytes (sizes {} to {}). `populate` a new snapshot",
+        found.count,
+        found.bytes,
+        found.min,
+        found.max,
+        left.count,
+        left.bytes,
+        left.min,
+        left.max
+    );
+    Ok(())
 }
 
 fn file_stats(mut sizes: Vec<u64>) -> FileStats {
@@ -1955,7 +1984,9 @@ async fn measure(
     })
 }
 
-const ROTATING_TENANT_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
+/// Salt of the rotating phase's tenant draws. It is not `INGEST_TENANT_SALT`, so the queries do
+/// not replay the order the tenants were written in.
+const ROTATING_TENANT_SALT: u64 = 0x2545_f491_4f6c_dd1d;
 
 /// Most Zipf draws to spend on one request before giving up on finding a tenant with rows.
 const ROTATING_MAX_DRAWS: u64 = 100_000;
@@ -2176,6 +2207,10 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let backend = start_backend(&data_dir, latency).await?;
+    ensure_bucket_holds_snapshot(
+        &data_file_stats(&backend.list_objects()?),
+        &manifest.inventory.vortex_files,
+    )?;
     let s3_start = backend.counters.class_snapshot();
 
     let node_dir = data_dir.join("nodes").join(args.arm.as_str());
@@ -2231,8 +2266,7 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
         node.stop();
         node.start().await?;
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let s = scrape(&ctx.metrics_client, node.handle()?).await?;
-        let (after, capacity) = warm_tier_bytes(&s).context("after the restart")?;
+        let (after, capacity) = warm_tier_after_restart(&ctx, node.handle()?).await?;
         eprintln!(
             "[read-bench] warm tier resident: {} MiB before restart, {} MiB after",
             fmt_mib(Some(resident)),
@@ -2247,14 +2281,12 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
 
     // First runs: each on a freshly started process (empty memory caches).
     if !args.cold_restart_each {
-        node.start().await?;
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        start_for_timed_phase(&mut node, &ctx, args.arm).await?;
     }
     for (tenant, qs) in &plan {
         for q in qs {
             if args.cold_restart_each {
-                node.start().await?;
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                start_for_timed_phase(&mut node, &ctx, args.arm).await?;
             }
             let m = measure(&ctx, node.handle()?, "first", tenant, q, 1, 0, 1).await?;
             log_measurement(&m);
@@ -2263,8 +2295,7 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
     }
 
     // Repeated runs on one process.
-    node.start().await?;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    start_for_timed_phase(&mut node, &ctx, args.arm).await?;
     for (tenant, qs) in &plan {
         for q in qs {
             let m = measure(
@@ -2285,8 +2316,7 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
 
     // Optional rotating multi-tenant / multi-term phase on a fresh process (no warm-up).
     let rotating = if args.rotating_runs > 0 {
-        node.start().await?;
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        start_for_timed_phase(&mut node, &ctx, args.arm).await?;
         let rot = measure_rotating(
             &ctx,
             node.handle()?,
@@ -2497,6 +2527,41 @@ fn warm_tier_bytes(s: &Scrape) -> Result<(f64, f64)> {
         "`spiced` reports a warm tier of 0 bytes: it is off, or its directory could not be opened"
     );
     Ok((resident, capacity))
+}
+
+/// What a `spiced` that restarted after the pre-warm pass kept in its warm tier: the (resident,
+/// capacity) bytes once the tier holds something.
+fn warm_tier_kept(s: &Scrape) -> Result<Option<(f64, f64)>> {
+    let (resident, capacity) = warm_tier_bytes(s)?;
+    Ok((resident > 0.0).then_some((resident, capacity)))
+}
+
+/// The warm tier's (resident, capacity) bytes of a `spiced` that restarted after the pre-warm
+/// pass. Fails when the tier is not in use, and when it is still empty 60 s after the restart.
+async fn warm_tier_after_restart(ctx: &Ctx<'_>, node: &NodeHandle) -> Result<(f64, f64)> {
+    let start = Instant::now();
+    loop {
+        let s = scrape(&ctx.metrics_client, node).await?;
+        if let Some(bytes) = warm_tier_kept(&s).context("after a restart")? {
+            return Ok(bytes);
+        }
+        ensure!(
+            start.elapsed() < Duration::from_mins(1),
+            "the warm tier is empty 60 s after `spiced` restarted: it kept nothing of what the pre-warm pass cached, so the arm would measure cold reads"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Starts a fresh `spiced` for a timed phase. In the warm arm it must come up with the warm tier
+/// in use and holding bytes; without them the phase would measure cold reads.
+async fn start_for_timed_phase(node: &mut Node, ctx: &Ctx<'_>, arm: Arm) -> Result<()> {
+    node.start().await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if arm == Arm::WarmNvme {
+        warm_tier_after_restart(ctx, node.handle()?).await?;
+    }
+    Ok(())
 }
 
 /// Waits until the warm tier's resident bytes have not changed for 10 s, and returns them.
@@ -3613,6 +3678,94 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "no tenant with rows in the snapshot among 100000 picks from its 100 tenants"
+        );
+    }
+
+    #[test]
+    fn the_rotating_phase_does_not_replay_the_order_tenants_were_written_in() {
+        // A sparse snapshot: 10,000 tenants and 1,243 frames, each stamped with an ingest draw.
+        let pool = TenantPool::new(10_000, TenantDistribution::Zipf);
+        let written: Vec<String> = (0..1243)
+            .map(|frame| pool.pick(frame, INGEST_TENANT_SALT).to_string())
+            .collect();
+        let rows: BTreeMap<String, u64> = written.iter().map(|t| (t.clone(), 500)).collect();
+        let schedule = rotating_schedule(&vocabulary(), ANCHOR, 10_000, &rows, 1243, &[])
+            .expect("the schedule");
+        let queried: Vec<String> = schedule
+            .iter()
+            .map(|(_, sql)| {
+                sql.split("scope_name = '")
+                    .nth(1)
+                    .and_then(|rest| rest.split('\'').next())
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert!(queried.iter().all(|tenant| rows.contains_key(tenant)));
+        assert_ne!(queried, written);
+        // Replaying the frames would query every tenant that has rows, most of them once.
+        // Zipf draws among those tenants repeat the large ones and reach fewer.
+        let distinct: std::collections::BTreeSet<&String> = queried.iter().collect();
+        assert!(
+            distinct.len() * 3 < rows.len() * 2,
+            "{} of {} tenants queried",
+            distinct.len(),
+            rows.len()
+        );
+    }
+
+    #[test]
+    fn a_restarted_warm_tier_that_holds_nothing_is_not_warm() {
+        let scrape_of = |resident: f64, capacity: f64| {
+            Scrape(BTreeMap::from([
+                (
+                    "cayenne_resident_bytes{tier=\"warm\"}".to_string(),
+                    resident,
+                ),
+                (
+                    "cayenne_capacity_bytes{tier=\"warm\"}".to_string(),
+                    capacity,
+                ),
+            ]))
+        };
+        let kept = |s: &Scrape| warm_tier_kept(s).map_err(|err| err.to_string());
+        assert_eq!(kept(&scrape_of(6.0, 7.0)), Ok(Some((6.0, 7.0))));
+        assert_eq!(kept(&scrape_of(0.0, 7.0)), Ok(None));
+        assert_eq!(
+            kept(&scrape_of(0.0, 0.0)),
+            Err("`spiced` reports a warm tier of 0 bytes: it is off, or its directory could not be opened".to_string())
+        );
+    }
+
+    #[test]
+    fn an_arm_needs_the_data_files_populate_left() {
+        let objects = |sizes: &[u64]| -> Vec<(String, u64)> {
+            let mut objects: Vec<(String, u64)> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, size)| (format!("state/data/{i}.vortex"), *size))
+                .collect();
+            objects.push(("state/meta/head".to_string(), 5));
+            objects
+        };
+        let left = data_file_stats(&objects(&[10, 30]));
+        assert_eq!(
+            (left.count, left.bytes, left.min, left.max),
+            (2, 40, 10, 30)
+        );
+        let check = |sizes: &[u64]| {
+            ensure_bucket_holds_snapshot(&data_file_stats(&objects(sizes)), &left)
+                .map_err(|err| err.to_string())
+        };
+        assert_eq!(check(&[30, 10]), Ok(()));
+        assert_eq!(
+            check(&[]),
+            Err("the bucket does not hold the data files `populate` left: it has 0 of 0 bytes (sizes 0 to 0), the snapshot 2 of 40 bytes (sizes 10 to 30). `populate` a new snapshot".to_string())
+        );
+        // As many files and bytes, but not the same files.
+        assert_eq!(
+            check(&[20, 20]),
+            Err("the bucket does not hold the data files `populate` left: it has 2 of 40 bytes (sizes 20 to 20), the snapshot 2 of 40 bytes (sizes 10 to 30). `populate` a new snapshot".to_string())
         );
     }
 
