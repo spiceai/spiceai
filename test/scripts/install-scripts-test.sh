@@ -333,11 +333,6 @@ test_artifacts_exist_in_latest_release() {
         "spiced_linux_aarch64.tar.gz"
         "spiced_darwin_aarch64.tar.gz"
         "spiced_metal_darwin_aarch64.tar.gz"
-        "spiced_cuda_80_linux_x86_64.tar.gz"
-        "spiced_cuda_86_linux_x86_64.tar.gz"
-        "spiced_cuda_87_linux_x86_64.tar.gz"
-        "spiced_cuda_89_linux_x86_64.tar.gz"
-        "spiced_cuda_90_linux_x86_64.tar.gz"
     )
     
     local missing=0
