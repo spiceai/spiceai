@@ -792,22 +792,31 @@ async fn openai_test_chat_beta_requirements() -> Result<(), anyhow::Error> {
                         assert!(usage[tokens].as_u64() > Some(0), "{case}: usage {usage}");
                     }
 
-                    let _ = trace_provider.force_flush();
-                    let tasks = sql_to_single_json_value(
-                        &rt,
-                        &format!(
-                            "SELECT arrow_cast(concat('[', \
-                                count(*) FILTER (WHERE c.task = 'ai_completion'), ',', \
-                                count(*) FILTER (WHERE c.task = 'ai_completion' AND p.task = 'ai_chat'), ',', \
-                                count(*) FILTER (WHERE c.task LIKE 'tool_use::%'), ']'), 'Utf8') \
-                             FROM runtime.task_history c LEFT JOIN runtime.task_history p \
-                                ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id \
-                             WHERE c.start_time >= '{since}'"
-                        ),
-                    )
-                    .await;
-                    let [completions, under_the_request, tool_uses] =
-                        [0, 1, 2].map(|i| tasks[i].as_u64().unwrap_or_default());
+                    // The request's own task ends just after its reply does, so wait until each
+                    // completion's parent is recorded.
+                    let mut waited = 0;
+                    let [completions, under_the_request, tool_uses] = loop {
+                        let _ = trace_provider.force_flush();
+                        let tasks = sql_to_single_json_value(
+                            &rt,
+                            &format!(
+                                "SELECT arrow_cast(concat('[', \
+                                    count(*) FILTER (WHERE c.task = 'ai_completion'), ',', \
+                                    count(*) FILTER (WHERE c.task = 'ai_completion' AND p.task = 'ai_chat'), ',', \
+                                    count(*) FILTER (WHERE c.task LIKE 'tool_use::%'), ']'), 'Utf8') \
+                                 FROM runtime.task_history c LEFT JOIN runtime.task_history p \
+                                    ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id \
+                                 WHERE c.start_time >= '{since}'"
+                            ),
+                        )
+                        .await;
+                        let counts = [0, 1, 2].map(|i| tasks[i].as_u64().unwrap_or_default());
+                        if (counts[0] > 0 && counts[0] == counts[1]) || waited == 20 {
+                            break counts;
+                        }
+                        waited += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    };
                     assert!(completions > 0, "{case}: no `ai_completion` task");
                     assert_eq!(under_the_request, completions, "{case}: a completion's parent");
                     assert_eq!(tool_uses > 0, uses_spice_tool, "{case}: Spice tool calls");
