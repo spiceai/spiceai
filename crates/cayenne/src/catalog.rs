@@ -1525,20 +1525,7 @@ impl AfterCommit {
         // scope read.
         let commit = HELD_CHANGES.scope(Arc::clone(held), async {
             match held.take() {
-                Some((_, actions)) => {
-                    // Before the hand-over: applying the change buffers it,
-                    // and a buffer may start the record's upload and head
-                    // write before `commit_held` returns. Only a stale base,
-                    // refused before anything applies, leaves it unsent.
-                    held.reached_log
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    let applied = catalog.commit_held(table_id, base, actions).await;
-                    if matches!(applied, Ok(false)) {
-                        held.reached_log
-                            .store(false, std::sync::atomic::Ordering::Release);
-                    }
-                    applied
-                }
+                Some((_, actions)) => catalog.commit_held(table_id, base, actions).await,
                 None => Ok(true),
             }
         });
@@ -1652,39 +1639,11 @@ pub(crate) fn delete_after_commit(
 ) -> Option<futures::future::BoxFuture<'static, Result<(), String>>> {
     match AFTER_COMMIT.try_with(Arc::clone) {
         Ok(after) => {
-            let abandon = abandon_as_uncommitted_until_handed(abandon);
             after.deletes.lock().push(LeftForCommit { run, abandon });
             None
         }
         Err(_) => Some(run),
     }
-}
-
-tokio::task_local! {
-    static ABANDONED_UNCOMMITTED: ();
-}
-
-/// In a [`with_one_change_commits`] scope, run `abandon` knowing the scope's
-/// change never committed when it was dropped before reaching the log: no
-/// outcome is unknown then ([`abandoned_before_commit`]).
-fn abandon_as_uncommitted_until_handed(
-    abandon: Box<dyn FnOnce() + Send>,
-) -> Box<dyn FnOnce() + Send> {
-    match held_changes() {
-        Some(held) => Box::new(move || {
-            if held.reached_log() {
-                abandon();
-            } else {
-                ABANDONED_UNCOMMITTED.sync_scope((), abandon);
-            }
-        }),
-        None => abandon,
-    }
-}
-
-/// Whether the current abandon is of a change known not to have committed.
-pub(crate) fn abandoned_before_commit() -> bool {
-    ABANDONED_UNCOMMITTED.try_with(|()| ()).is_ok()
 }
 
 /// Leave `run`, which makes a write's rows visible to queries, for the owner of
@@ -1697,7 +1656,6 @@ pub(crate) fn publish_after_commit(
 ) -> Option<futures::future::BoxFuture<'static, ()>> {
     match AFTER_COMMIT.try_with(Arc::clone) {
         Ok(after) => {
-            let abandon = abandon_as_uncommitted_until_handed(abandon);
             after.publishes.lock().push(LeftForCommit { run, abandon });
             None
         }
@@ -1748,7 +1706,6 @@ pub struct HeldChanges {
     held: parking_lot::Mutex<Option<(String, Vec<cayenne_metastore_actions::Action>)>>,
     view: parking_lot::Mutex<Option<HeldView>>,
     stale: std::sync::atomic::AtomicBool,
-    reached_log: std::sync::atomic::AtomicBool,
 }
 
 /// A catalog's state before and after the held changes apply, kept opaque so
@@ -1834,12 +1791,6 @@ impl HeldChanges {
 
     fn is_stale(&self) -> bool {
         self.stale.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Whether the held change was applied to the log's state for commit, so
-    /// its outcome is not known from here on.
-    fn reached_log(&self) -> bool {
-        self.reached_log.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 

@@ -10889,11 +10889,6 @@ impl CayenneTableProvider {
     /// one elsewhere waits for a restart. A caller outside this crate that
     /// knows the table's view may differ from its catalog marks it the same way.
     pub fn mark_publication_outcome_unknown(&self) {
-        // A held change dropped before it reached the log is known not to
-        // have committed.
-        if crate::catalog::abandoned_before_commit() {
-            return;
-        }
         self.publication_outcome_unknown
             .store(true, Ordering::Release);
         self.request_reopen(false);

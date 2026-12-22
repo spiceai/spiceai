@@ -602,10 +602,22 @@ async fn reopen_in(
     SessionContext,
 ) {
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(open_catalog(store).await);
+    let (table, ctx) = open_on(&catalog, store, data_url, name).await;
+    (catalog, table, ctx)
+}
+
+/// A table over `store`'s objects opened on `catalog`, as the runtime reopens
+/// a dataset whose table asked for it.
+async fn open_on(
+    catalog: &Arc<dyn MetadataCatalog>,
+    store: &Arc<dyn ObjectStore>,
+    data_url: &str,
+    name: &str,
+) -> (Arc<CayenneTableProvider>, SessionContext) {
     let ctx = SessionContext::new();
     let table = Arc::new(
         crate::common::table_builder_on_store(
-            Arc::clone(&catalog),
+            Arc::clone(catalog),
             ctx.runtime_env(),
             ObjectStoreConfig {
                 url: url::Url::parse(data_url).expect("data url"),
@@ -621,7 +633,7 @@ async fn reopen_in(
     table.wait_for_orphan_sweep().await;
     ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
         .expect("register");
-    (catalog, table, ctx)
+    (table, ctx)
 }
 
 /// The exact text of a query over a committed file the store lost.
@@ -6568,10 +6580,12 @@ async fn log_action_kinds(store: &Arc<dyn ObjectStore>, dataset: &str) -> Vec<Ve
 }
 
 /// A keyless UPDATE whose replacement rows cannot be uploaded changes no row:
-/// its tombstones and its replacements commit together or not at all.
+/// its tombstones and its replacements commit together or not at all. The
+/// table may refuse until its dataset reloads, which then serves the rows as
+/// they were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_keyless_update_whose_upload_fails_changes_no_row() {
-    let (setup, _catalog, _table, ctx) = create("ledger").await;
+    let (setup, catalog, _table, ctx) = create("ledger").await;
     run(
         &ctx,
         "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
@@ -6602,10 +6616,22 @@ async fn a_keyless_update_whose_upload_fails_changes_no_row() {
     );
     assert!(failed.is_err(), "the UPDATE whose upload failed reports an error");
     setup.faults.clear_rules();
+    let before = (100, expected_sum(1, 100));
+    let read = try_count_and_sum(&ctx, "ledger").await;
+    eprintln!("read after the failed UPDATE: {read:?}");
+    match read {
+        Ok(read) => assert_eq!(read, before, "a failed UPDATE changes no row"),
+        Err(error) => assert!(
+            error.contains("could not confirm whether it committed"),
+            "the table serves the rows as they were or refuses until a reload: {error}"
+        ),
+    }
+    // The reload the runtime runs for a refusing table.
+    let (_reloaded, reloaded_ctx) = open_on(&catalog, &setup.store, &setup.data_url, "ledger").await;
     assert_eq!(
-        count_and_sum(&ctx, "ledger").await,
-        (100, expected_sum(1, 100)),
-        "a failed UPDATE changes no row"
+        try_count_and_sum(&reloaded_ctx, "ledger").await,
+        Ok(before),
+        "the reloaded dataset holds the rows as they were"
     );
 }
 
@@ -6799,9 +6825,13 @@ fn next_random(state: &mut u64) -> u64 {
 /// that disconnects), readers in other tasks only ever see the table before
 /// or after a whole UPDATE: 100 rows, whose sum moves by 10 per UPDATE that
 /// committed. An UPDATE's held change served to another task, or half of one
-/// committed, shows as 90 or 110 rows.
+/// committed, shows as 90 or 110 rows. A cancellation may leave the table
+/// refusing until its dataset reloads; the test reloads it on the same
+/// catalog, as the runtime does, and the dataset reloaded from the store at
+/// the end holds what readers last saw.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn readers_never_see_part_of_a_keyless_update_even_when_updates_are_cancelled() {
+    const REFUSED: &str = "could not confirm whether it committed";
     let seed = std::env::var("KEYLESS_UPDATE_SEED")
         .ok()
         .and_then(|seed| seed.parse().ok())
@@ -6825,7 +6855,7 @@ async fn readers_never_see_part_of_a_keyless_update_even_when_updates_are_cancel
         ("keyless inline", VortexConfig::default()),
         ("keyless files", vortex_config()),
     ] {
-        let (_setup, _catalog, _table, ctx) =
+        let (setup, catalog, _table, ctx) =
             create_keyed_with_config("ledger", &[], None, config).await;
         run(
             &ctx,
@@ -6833,31 +6863,46 @@ async fn readers_never_see_part_of_a_keyless_update_even_when_updates_are_cancel
         )
         .await;
         let base = expected_sum(1, 100);
+        // The dataset as the runtime serves it: replaced when it reloads.
+        let current = Arc::new(std::sync::Mutex::new(ctx));
+        let serving = |current: &Arc<std::sync::Mutex<SessionContext>>| {
+            current.lock().expect("serving context").clone()
+        };
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let readers: Vec<_> = (0..4)
             .map(|_| {
-                let ctx = ctx.clone();
+                let current = Arc::clone(&current);
                 let stop = Arc::clone(&stop);
                 tokio::spawn(async move {
-                    let mut polls = 0_u64;
+                    let (mut polls, mut refused) = (0_u64, 0_u64);
                     let mut bad = Vec::new();
                     let mut last = base;
                     while !stop.load(std::sync::atomic::Ordering::Acquire) {
-                        let (count, sum) = count_and_sum(&ctx, "ledger").await;
+                        let ctx = serving(&current);
                         polls += 1;
-                        if count != 100 || (sum - base) % 10 != 0 || sum < last {
-                            bad.push((count, sum));
+                        match try_count_and_sum(&ctx, "ledger").await {
+                            Ok((count, sum)) => {
+                                if count != 100 || (sum - base) % 10 != 0 || sum < last {
+                                    bad.push(format!("({count}, {sum})"));
+                                }
+                                last = sum;
+                            }
+                            Err(error) if error.contains(REFUSED) => {
+                                refused += 1;
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
+                            Err(error) => bad.push(error),
                         }
-                        last = sum;
                     }
-                    (polls, bad)
+                    (polls, refused, bad)
                 })
             })
             .collect();
-        let (mut succeeded, mut cancelled, mut failed) = (0_i64, 0_u64, Vec::new());
+        let (mut succeeded, mut cancelled, mut refused_updates, mut reloads) = (0_i64, 0_u64, 0_u64, 0_u64);
+        let mut failed = Vec::new();
         for _ in 0..iterations {
             let update = tokio::spawn({
-                let ctx = ctx.clone();
+                let ctx = serving(&current);
                 async move {
                     ctx.sql("UPDATE ledger SET v = v + 1 WHERE id <= 10")
                         .await?
@@ -6865,41 +6910,70 @@ async fn readers_never_see_part_of_a_keyless_update_even_when_updates_are_cancel
                         .await
                 }
             });
-            if next_random(&mut random) % 3 == 0 {
-                succeeded_or_failed(update.await.expect("update task"), &mut succeeded, &mut failed);
-                continue;
-            }
-            let delay = next_random(&mut random) % 40;
-            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-            if update.is_finished() {
-                succeeded_or_failed(update.await.expect("update task"), &mut succeeded, &mut failed);
+            let result = if next_random(&mut random) % 3 == 0 {
+                Some(update.await.expect("update task"))
             } else {
-                update.abort();
-                let _ = update.await;
-                cancelled += 1;
+                let delay = next_random(&mut random) % 40;
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                if update.is_finished() {
+                    Some(update.await.expect("update task"))
+                } else {
+                    update.abort();
+                    let _ = update.await;
+                    cancelled += 1;
+                    None
+                }
+            };
+            match result {
+                Some(Ok(_)) => succeeded += 1,
+                Some(Err(error)) if error.to_string().contains(REFUSED) => refused_updates += 1,
+                Some(Err(error)) => failed.push(error.to_string()),
+                None => {}
+            }
+            // The runtime reloads a dataset whose table refuses.
+            if try_count_and_sum(&serving(&current), "ledger")
+                .await
+                .is_err_and(|error| error.contains(REFUSED))
+            {
+                let (_table, reloaded) =
+                    open_on(&catalog, &setup.store, &setup.data_url, "ledger").await;
+                *current.lock().expect("serving context") = reloaded;
+                reloads += 1;
             }
         }
         // Let cancelled UPDATEs' detached work settle before the last reads.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         stop.store(true, std::sync::atomic::Ordering::Release);
-        let mut polls = 0;
+        let (mut polls, mut refused_reads) = (0, 0);
         let mut bad = Vec::new();
         for reader in readers {
-            let (reader_polls, reader_bad) = reader.await.expect("reader task");
+            let (reader_polls, reader_refused, reader_bad) = reader.await.expect("reader task");
             polls += reader_polls;
+            refused_reads += reader_refused;
             bad.extend(reader_bad);
         }
-        let (count, sum) = count_and_sum(&ctx, "ledger").await;
-        let committed = (sum - base) / 10;
+        let ctx = serving(&current);
+        let last_read = try_count_and_sum(&ctx, "ledger").await;
         eprintln!(
-            "{label}: seed {seed}, {iterations} UPDATEs: {succeeded} succeeded, {cancelled} cancelled, {} failed {failed:?}; {committed} committed; {polls} reader polls, {} bad {bad:?}",
+            "{label}: seed {seed}, {iterations} UPDATEs: {succeeded} succeeded, {cancelled} cancelled, {refused_updates} refused, {} failed {failed:?}; {reloads} reloads; {polls} reader polls, {refused_reads} refused, {} bad {bad:?}; last read {last_read:?}",
             failed.len(),
             bad.len()
         );
+        if !bad.is_empty() || last_read.as_ref().is_ok_and(|(count, _)| *count != 100) {
+            // Whether the store holds it too, or only this process's view.
+            let (_reopened_catalog, _reopened, reopened_ctx) =
+                reopen_in(&setup.store, &setup.data_url, "ledger").await;
+            eprintln!(
+                "{label}: reopened from the store: {:?}",
+                try_count_and_sum(&reopened_ctx, "ledger").await
+            );
+        }
         assert!(bad.is_empty(), "{label}: readers saw part of an UPDATE: {bad:?} (seed {seed})");
         assert!(failed.is_empty(), "{label}: UPDATEs failed: {failed:?} (seed {seed})");
+        let (count, sum) = last_read.expect("the reloaded dataset serves reads");
         assert_eq!(count, 100, "{label}: final row count (seed {seed})");
         assert_eq!((sum - base) % 10, 0, "{label}: final sum (seed {seed})");
+        let committed = (sum - base) / 10;
         assert!(
             committed >= succeeded && committed <= i64::try_from(iterations).expect("fits"),
             "{label}: {committed} committed, {succeeded} succeeded (seed {seed})"
@@ -6908,17 +6982,14 @@ async fn readers_never_see_part_of_a_keyless_update_even_when_updates_are_cancel
         // The log still accepts changes after the cancellations.
         run(&ctx, "UPDATE ledger SET v = v + 1 WHERE id <= 10").await;
         assert_eq!(count_and_sum(&ctx, "ledger").await, (100, sum + 10), "{label}: an UPDATE after the cancellations (seed {seed})");
-    }
-}
-
-fn succeeded_or_failed(
-    result: datafusion::error::Result<Vec<arrow::record_batch::RecordBatch>>,
-    succeeded: &mut i64,
-    failed: &mut Vec<String>,
-) {
-    match result {
-        Ok(_) => *succeeded += 1,
-        Err(error) => failed.push(error.to_string()),
+        // What committed, independent of this process's view.
+        let (_reopened_catalog, _reopened, reopened_ctx) =
+            reopen_in(&setup.store, &setup.data_url, "ledger").await;
+        assert_eq!(
+            try_count_and_sum(&reopened_ctx, "ledger").await,
+            Ok((100, sum + 10)),
+            "{label}: the store holds what readers see (seed {seed})"
+        );
     }
 }
 
@@ -6945,24 +7016,31 @@ async fn try_count_and_sum(ctx: &SessionContext, name: &str) -> Result<(i64, i64
 
 /// A keyless UPDATE cancelled after its record's head write landed, but
 /// before it learned so, has an unknown outcome from its own point of view:
-/// the table reads its state back and serves the UPDATE's rows, never the
-/// state before it with the committed record's rows unpublished.
+/// the table serves the UPDATE's rows or refuses until its dataset reloads,
+/// never the state before the committed record or part of it, and the
+/// reloaded dataset serves the UPDATE, one record in the log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_keyless_update_cancelled_with_its_landed_head_write_unanswered_is_read_back() {
     for (label, config) in [
         ("keyless files", vortex_config()),
         ("keyless inline", VortexConfig::default()),
     ] {
-        let (setup, _catalog, _table, ctx) =
+        let (setup, catalog, _table, ctx) =
             create_keyed_with_config("ledger", &[], None, config).await;
         run(
             &ctx,
             "INSERT INTO ledger SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
         )
         .await;
-        let before = (100, expected_sum(1, 100));
         let after = (100, expected_sum(1, 100) + 10);
         let records_before = log_action_kinds(&setup.store, "ledger").await.len();
+        let mut reopens = catalog
+            .as_any()
+            .downcast_ref::<ObjectNativeCatalog>()
+            .expect("an object-native catalog")
+            .reopen_watch("ledger")
+            .expect("the dataset's log follows reload requests");
+        reopens.borrow_and_update();
         let dataset = setup
             .data_prefix
             .strip_suffix("/data")
@@ -7009,15 +7087,13 @@ async fn a_keyless_update_cancelled_with_its_landed_head_write_unanswered_is_rea
         setup.faults.clear_rules();
         assert!(cancelled_unanswered, "{label}: the UPDATE's record landed while its head write was held");
         let _ = update.await;
-        let deadline = Instant::now() + Duration::from_secs(20);
+        // The table either serves the UPDATE or, as on trunk, refuses reads
+        // until its dataset reloads: never the state before a record that
+        // committed, never part of it.
+        let deadline = Instant::now() + Duration::from_secs(3);
         let mut reads = Vec::new();
-        loop {
-            let read = try_count_and_sum(&ctx, "ledger").await;
-            let done = read == Ok(after);
-            reads.push(read);
-            if done || Instant::now() > deadline {
-                break;
-            }
+        while Instant::now() < deadline {
+            reads.push(try_count_and_sum(&ctx, "ledger").await);
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         eprintln!(
@@ -7026,10 +7102,33 @@ async fn a_keyless_update_cancelled_with_its_landed_head_write_unanswered_is_rea
             reads.first(),
             reads.last()
         );
-        assert_eq!(reads.last(), Some(&Ok(after)), "{label}: the landed UPDATE is read back");
         assert!(
-            !reads.iter().any(|read| read.as_ref().is_ok_and(|read| *read != before && *read != after)),
-            "{label}: a read saw part of the UPDATE: {reads:?}"
+            reads.iter().all(|read| match read {
+                Ok(read) => *read == after,
+                Err(error) => error.contains("could not confirm whether it committed"),
+            }),
+            "{label}: every read serves the UPDATE or refuses until a reload: {reads:?}"
         );
+        if reads.iter().any(Result::is_err) {
+            tokio::time::timeout(Duration::from_secs(10), reopens.changed())
+                .await
+                .expect("the refusing table asks for its dataset to reload")
+                .expect("the dataset's log is open");
+        }
+        // The reload the runtime runs on that request: the dataset reopened
+        // on its catalog from what committed.
+        let (_reopened, reopened_ctx) =
+            open_on(&catalog, &setup.store, &setup.data_url, "ledger").await;
+        assert_eq!(
+            try_count_and_sum(&reopened_ctx, "ledger").await,
+            Ok(after),
+            "{label}: the reloaded dataset serves the landed UPDATE"
+        );
+        let data_records: Vec<_> = log_action_kinds(&setup.store, "ledger").await[records_before..]
+            .iter()
+            .filter(|record| record.iter().any(|kind| kind != "SetTableStats" && kind != "AdvanceSeq"))
+            .cloned()
+            .collect();
+        assert_eq!(data_records.len(), 1, "{label}: the UPDATE is one record in the log: {data_records:?}");
     }
 }
