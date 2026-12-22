@@ -1525,7 +1525,20 @@ impl AfterCommit {
         // scope read.
         let commit = HELD_CHANGES.scope(Arc::clone(held), async {
             match held.take() {
-                Some((_, actions)) => catalog.commit_held(table_id, base, actions).await,
+                Some((_, actions)) => {
+                    // Before the hand-over: applying the change buffers it,
+                    // and a buffer may start the record's upload and head
+                    // write before `commit_held` returns. Only a stale base,
+                    // refused before anything applies, leaves it unsent.
+                    held.reached_log
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    let applied = catalog.commit_held(table_id, base, actions).await;
+                    if matches!(applied, Ok(false)) {
+                        held.reached_log
+                            .store(false, std::sync::atomic::Ordering::Release);
+                    }
+                    applied
+                }
                 None => Ok(true),
             }
         });
@@ -1610,13 +1623,86 @@ impl AfterCommit {
 
 impl Drop for AfterCommit {
     fn drop(&mut self) {
-        for publish in std::mem::take(&mut *self.publishes.lock()) {
-            (publish.abandon)();
-        }
-        for delete in std::mem::take(&mut *self.deletes.lock()) {
-            (delete.abandon)();
+        let publishes = std::mem::take(&mut *self.publishes.lock());
+        let deletes = std::mem::take(&mut *self.deletes.lock());
+        // Each step's `run`, and whatever its `abandon` owns, is dropped by
+        // the time the abandons return, so the holds they kept are released
+        // before the deferred marks are settled.
+        let deferred = ABANDONING.sync_scope(std::cell::RefCell::default(), || {
+            for publish in publishes {
+                (publish.abandon)();
+            }
+            for delete in deletes {
+                (delete.abandon)();
+            }
+            ABANDONING.with(|abandoning| std::mem::take(&mut abandoning.borrow_mut().deferred))
+        });
+        for (held, mark) in deferred {
+            if held.reached_log() || held.outstanding_holds() > 0 {
+                mark();
+            }
         }
     }
+}
+
+/// What the abandons of one dropped [`AfterCommit`] are doing.
+#[derive(Default)]
+struct Abandoning {
+    /// The held change whose step is being abandoned, while its change has
+    /// not reached the log.
+    current: Option<Arc<HeldChanges>>,
+    /// Marks of an unknown outcome the abandons asked for, each with the held
+    /// change it is about, settled once every abandon has run.
+    deferred: Vec<(Arc<HeldChanges>, Box<dyn FnOnce() + Send>)>,
+}
+
+tokio::task_local! {
+    static ABANDONING: std::cell::RefCell<Abandoning>;
+}
+
+/// In a [`with_one_change_commits`] scope, wrap `abandon` so that, while the
+/// scope's change has not reached the log, a mark of an unknown outcome it
+/// asks for ([`defer_outcome_mark`]) waits until every step of the scope is
+/// abandoned. The change never committed then; the mark is still made if a
+/// hold of the scope ([`HeldChanges::count_hold`]) is still outstanding, since
+/// that hold keeps the table's in-memory view from matching its catalog.
+fn abandon_in_held_scope(abandon: Box<dyn FnOnce() + Send>) -> Box<dyn FnOnce() + Send> {
+    match held_changes() {
+        Some(held) => Box::new(move || {
+            if held.reached_log() {
+                return abandon();
+            }
+            let set = |current: Option<Arc<HeldChanges>>| {
+                ABANDONING
+                    .try_with(|abandoning| abandoning.borrow_mut().current = current)
+                    .is_ok()
+            };
+            if set(Some(held)) {
+                abandon();
+                set(None);
+            } else {
+                abandon();
+            }
+        }),
+        None => abandon,
+    }
+}
+
+/// Leave `mark`, a mark of an unknown outcome, for the dropped
+/// [`AfterCommit`] whose held change is being abandoned before it reached the
+/// log ([`abandon_in_held_scope`]); `false`, with `mark` not made, outside
+/// such an abandon, where the caller marks now.
+pub(crate) fn defer_outcome_mark(mark: impl FnOnce() -> Box<dyn FnOnce() + Send>) -> bool {
+    ABANDONING
+        .try_with(|abandoning| {
+            let mut abandoning = abandoning.borrow_mut();
+            let Some(held) = abandoning.current.clone() else {
+                return false;
+            };
+            abandoning.deferred.push((held, mark()));
+            true
+        })
+        .unwrap_or(false)
 }
 
 /// Whether the current task is inside [`with_same_record_commits`], whose owner
@@ -1639,6 +1725,7 @@ pub(crate) fn delete_after_commit(
 ) -> Option<futures::future::BoxFuture<'static, Result<(), String>>> {
     match AFTER_COMMIT.try_with(Arc::clone) {
         Ok(after) => {
+            let abandon = abandon_in_held_scope(abandon);
             after.deletes.lock().push(LeftForCommit { run, abandon });
             None
         }
@@ -1656,6 +1743,7 @@ pub(crate) fn publish_after_commit(
 ) -> Option<futures::future::BoxFuture<'static, ()>> {
     match AFTER_COMMIT.try_with(Arc::clone) {
         Ok(after) => {
+            let abandon = abandon_in_held_scope(abandon);
             after.publishes.lock().push(LeftForCommit { run, abandon });
             None
         }
@@ -1706,6 +1794,26 @@ pub struct HeldChanges {
     held: parking_lot::Mutex<Option<(String, Vec<cayenne_metastore_actions::Action>)>>,
     view: parking_lot::Mutex<Option<HeldView>>,
     stale: std::sync::atomic::AtomicBool,
+    /// Set when the held change is handed to the log, after which its outcome
+    /// is not known here until the commit answers.
+    reached_log: std::sync::atomic::AtomicBool,
+    /// In-memory holds the scope's writes took and have not released
+    /// ([`Self::count_hold`]).
+    outstanding_holds: std::sync::atomic::AtomicUsize,
+}
+
+/// One in-memory hold of a [`with_one_change_commits`] scope, counted in its
+/// [`HeldChanges`] until this drops. The hold carrying it releases itself on
+/// drop too, so a count left above zero means a hold leaked.
+#[derive(Debug)]
+pub(crate) struct CountedHold(Arc<HeldChanges>);
+
+impl Drop for CountedHold {
+    fn drop(&mut self) {
+        self.0
+            .outstanding_holds
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// A catalog's state before and after the held changes apply, kept opaque so
@@ -1756,7 +1864,10 @@ impl HeldChanges {
 
     /// The actions held for `dataset`, oldest first, or `None` when the scope
     /// holds no change to it.
-    pub(crate) fn actions_for(&self, dataset: &str) -> Option<Vec<cayenne_metastore_actions::Action>> {
+    pub(crate) fn actions_for(
+        &self,
+        dataset: &str,
+    ) -> Option<Vec<cayenne_metastore_actions::Action>> {
         self.held
             .lock()
             .as_ref()
@@ -1792,6 +1903,25 @@ impl HeldChanges {
     fn is_stale(&self) -> bool {
         self.stale.load(std::sync::atomic::Ordering::Acquire)
     }
+
+    fn reached_log(&self) -> bool {
+        self.reached_log.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn outstanding_holds(&self) -> usize {
+        self.outstanding_holds
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Count an in-memory hold a write of the current task's
+    /// [`with_one_change_commits`] scope takes, until the returned token
+    /// drops; `None` outside such a scope.
+    pub(crate) fn count_hold() -> Option<CountedHold> {
+        let held = held_changes()?;
+        held.outstanding_holds
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Some(CountedHold(held))
+    }
 }
 
 /// The [`HeldChanges`] of the [`with_one_change_commits`] scope the current
@@ -1810,9 +1940,11 @@ pub async fn with_one_change_commits<F: std::future::Future>(
     work: F,
 ) -> (F::Output, AfterCommit, Arc<HeldChanges>) {
     let held = Arc::new(HeldChanges::default());
-    let (output, after) =
-        same_record_scope(Arc::new(AfterCommit::default()), HELD_CHANGES.scope(Arc::clone(&held), work))
-            .await;
+    let (output, after) = same_record_scope(
+        Arc::new(AfterCommit::default()),
+        HELD_CHANGES.scope(Arc::clone(&held), work),
+    )
+    .await;
     (output, after, held)
 }
 

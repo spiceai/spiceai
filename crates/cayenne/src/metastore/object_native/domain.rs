@@ -1385,7 +1385,11 @@ impl Inner {
     }
 
     /// Serve `overlay` to the scope holding `held` until the lease drops.
-    fn serve_held_view(&mut self, held: &crate::catalog::HeldChanges, overlay: Arc<DatasetStateReader>) {
+    fn serve_held_view(
+        &mut self,
+        held: &crate::catalog::HeldChanges,
+        overlay: Arc<DatasetStateReader>,
+    ) {
         held.set_view(Some(crate::catalog::HeldView {
             base: Arc::clone(&self.reader) as _,
             overlay: Arc::clone(&overlay) as _,
@@ -1557,7 +1561,10 @@ impl Inner {
         &self,
         actions: Vec<Action>,
         carry: bool,
-    ) -> CatalogResult<(Vec<Action>, cayenne_metastore_actions::state::Result<DatasetState>)> {
+    ) -> CatalogResult<(
+        Vec<Action>,
+        cayenne_metastore_actions::state::Result<DatasetState>,
+    )> {
         Ok(if self.apply_bytes(&actions) < OFFLOAD_BYTES {
             let mut actions = actions;
             let applied = self.reader.state.applied(&mut actions, carry);
@@ -1618,7 +1625,10 @@ impl Inner {
     /// writes from. The state readers see stays as it is until the change
     /// commits (see [`Self::committed_record`]).
     fn advance_state(&mut self, state: DatasetState) {
-        debug_assert!(self.held_base.is_none(), "a change applies to the log's state, never a scope's view");
+        debug_assert!(
+            self.held_base.is_none(),
+            "a change applies to the log's state, never a scope's view"
+        );
         if self.committed.is_none() {
             self.committed = Some(Arc::clone(&self.reader));
         }

@@ -409,7 +409,6 @@ impl CayenneStagedAppend {
         Ok(())
     }
 
-
     /// Commits the staged append, making the new rows visible to readers.
     ///
     /// Equivalent to [`Self::prepare`] → [`PreparedStagedAppend::apply_under_barrier`]

@@ -96,7 +96,14 @@ async fn catalog_with_one_row() -> (Arc<ObjectNativeCatalog>, String) {
         .await
         .expect("create the table");
     catalog
-        .commit_inlined_mutation(&table_id, vec![], vec![], vec![inline_row(&table_id)], 1, vec![])
+        .commit_inlined_mutation(
+            &table_id,
+            vec![],
+            vec![],
+            vec![inline_row(&table_id)],
+            1,
+            vec![],
+        )
         .await
         .expect("commit the first row");
     catalog
@@ -142,12 +149,11 @@ async fn no_task_outside_a_scope_is_served_its_held_change() {
                 let mut seen = Vec::new();
                 while !stop.load(Ordering::Acquire) {
                     let leased = leased_inline_rows(&catalog, &table_id).await;
-                    let buffered = crate::catalog::read_buffered(
-                        catalog.get_inlined_data_stats(&table_id),
-                    )
-                    .await
-                    .expect("buffered read")
-                    .record_count;
+                    let buffered =
+                        crate::catalog::read_buffered(catalog.get_inlined_data_stats(&table_id))
+                            .await
+                            .expect("buffered read")
+                            .record_count;
                     let committed = catalog
                         .get_inlined_data_stats(&table_id)
                         .await
@@ -228,7 +234,9 @@ async fn no_task_outside_a_scope_is_served_its_held_change() {
         scope.abort();
         let ended = scope.await;
         assert!(
-            ended.as_ref().is_err_and(tokio::task::JoinError::is_cancelled),
+            ended
+                .as_ref()
+                .is_err_and(tokio::task::JoinError::is_cancelled),
             "the scope task ends only by its cancellation: {ended:?} (seed {seed})"
         );
         holding.store(false, Ordering::Release);
@@ -245,12 +253,29 @@ async fn no_task_outside_a_scope_is_served_its_held_change() {
         seen.len(),
         seen.iter().take(10).collect::<Vec<_>>()
     );
-    assert!(seen.is_empty(), "observers saw a held row (leased, buffered, committed, published): {seen:?} (seed {seed})");
-    assert!(served > 0 && observed > 0 && cancelled_holding > 0, "the run cancelled scopes holding the lease while observers read (seed {seed})");
-    assert_eq!(leased_inline_rows(&catalog, &table_id).await, 1, "no held row reached the log");
+    assert!(
+        seen.is_empty(),
+        "observers saw a held row (leased, buffered, committed, published): {seen:?} (seed {seed})"
+    );
+    assert!(
+        served > 0 && observed > 0 && cancelled_holding > 0,
+        "the run cancelled scopes holding the lease while observers read (seed {seed})"
+    );
+    assert_eq!(
+        leased_inline_rows(&catalog, &table_id).await,
+        1,
+        "no held row reached the log"
+    );
     // The log still takes a change once the scopes are gone.
     catalog
-        .commit_inlined_mutation(&table_id, vec![], vec![], vec![inline_row(&table_id)], 3, vec![])
+        .commit_inlined_mutation(
+            &table_id,
+            vec![],
+            vec![],
+            vec![inline_row(&table_id)],
+            3,
+            vec![],
+        )
         .await
         .expect("commit after the cancellations");
     catalog
@@ -273,10 +298,21 @@ async fn hold_then_commit<F: std::future::Future<Output = ()>>(
         .expect("the object-native catalog holds changes back");
     let ((), after, held) = crate::catalog::with_one_change_commits(async {
         catalog
-            .commit_inlined_mutation(table_id, vec![], vec![], vec![inline_row(table_id)], 2, vec![])
+            .commit_inlined_mutation(
+                table_id,
+                vec![],
+                vec![],
+                vec![inline_row(table_id)],
+                2,
+                vec![],
+            )
             .await
             .expect("hold the second row");
-        assert_eq!(leased_inline_rows(catalog, table_id).await, 2, "the scope reads its held row");
+        assert_eq!(
+            leased_inline_rows(catalog, table_id).await,
+            2,
+            "the scope reads its held row"
+        );
         assert_eq!(
             crate::catalog::read_buffered(catalog.get_inlined_data_stats(table_id))
                 .await
@@ -327,7 +363,14 @@ async fn a_held_change_over_a_changed_table_commits_nothing() {
     let (catalog, table_id) = catalog_with_one_row().await;
     let committed = hold_then_commit(&catalog, &table_id, async {
         catalog
-            .commit_inlined_mutation(&table_id, vec![], vec![], vec![inline_row(&table_id)], 3, vec![])
+            .commit_inlined_mutation(
+                &table_id,
+                vec![],
+                vec![],
+                vec![inline_row(&table_id)],
+                3,
+                vec![],
+            )
             .await
             .expect("another writer's row");
         catalog
@@ -337,9 +380,20 @@ async fn a_held_change_over_a_changed_table_commits_nothing() {
     })
     .await;
     assert!(matches!(committed, Ok(false)), "{committed:?}");
-    assert_eq!(leased_inline_rows(&catalog, &table_id).await, 2, "the first row and the other writer's");
+    assert_eq!(
+        leased_inline_rows(&catalog, &table_id).await,
+        2,
+        "the first row and the other writer's"
+    );
     catalog
-        .commit_inlined_mutation(&table_id, vec![], vec![], vec![inline_row(&table_id)], 4, vec![])
+        .commit_inlined_mutation(
+            &table_id,
+            vec![],
+            vec![],
+            vec![inline_row(&table_id)],
+            4,
+            vec![],
+        )
         .await
         .expect("a later row");
     catalog
@@ -377,7 +431,10 @@ async fn a_scope_that_rewrites_one_inline_row_twice_is_refused() {
     .await;
     let error = second.expect_err("the second rewrite of the row is refused");
     assert!(
-        error.to_string().contains(&format!("two writes of one statement rewrote inline row {}", stored[0].inlined_id)),
+        error.to_string().contains(&format!(
+            "two writes of one statement rewrote inline row {}",
+            stored[0].inlined_id
+        )),
         "{error}"
     );
     drop(held);

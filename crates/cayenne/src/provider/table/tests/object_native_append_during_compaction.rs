@@ -2796,3 +2796,120 @@ async fn cancelled_delete_commit_then_writes(
         "the rows after a reopen, without the deleted ones"
     );
 }
+
+/// Run `UPDATE <placed> SET v = -1 WHERE id < 10` on `placed`'s provider.
+async fn update_first_ten(placed: &Placed) -> datafusion::error::Result<Vec<RecordBatch>> {
+    let ctx = SessionContext::new();
+    let plan = placed
+        .provider
+        .update(
+            &ctx.state(),
+            vec![("v".to_string(), datafusion::prelude::lit(-1_i64))],
+            vec![datafusion::prelude::col("id").lt(datafusion::prelude::lit(10_i64))],
+        )
+        .await?;
+    collect(plan, ctx.task_ctx()).await
+}
+
+/// An UPDATE that writes back fewer rows than it matched fails, and since its
+/// change is held until then, the table keeps every row as it was and serves
+/// without a reload. The replacements are forced through the table's own
+/// writer, whose keep-first key check drops each one: the key is still stored
+/// until the delete leg commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_update_that_writes_back_fewer_rows_than_it_matched_changes_nothing() {
+    use crate::provider::update_exec::{REPLACEMENT_FAULTS, ReplacementFault};
+    let placed = Placed::seeded("held_update_written_check").await;
+    let seeded = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    assert_eq!(
+        sorted_rows(&placed.provider).await,
+        seeded,
+        "precondition: the seed"
+    );
+    REPLACEMENT_FAULTS
+        .lock()
+        .insert(placed.name.to_string(), ReplacementFault::OwnWriter);
+    let update = update_first_ten(&placed).await;
+    REPLACEMENT_FAULTS.lock().remove(placed.name);
+    let error = update
+        .expect_err("the UPDATE that lost its replacements fails")
+        .to_string();
+    assert!(
+        error.contains("Failed to update dataset 'held_update_written_check': the UPDATE matched 10 rows but wrote 0 of them back."),
+        "the written check's error: {error}"
+    );
+    placed
+        .provider
+        .ensure_publication_outcome_known()
+        .expect("the failed UPDATE committed nothing, so the table serves without a reload");
+    assert_eq!(
+        sorted_rows(&placed.provider).await,
+        seeded,
+        "the failed UPDATE changed no row"
+    );
+    assert_eq!(
+        sorted_rows(&placed.reopen().await).await,
+        seeded,
+        "nothing of it is in the store"
+    );
+}
+
+/// An UPDATE that commits its rows as it writes them (the insert leg alone, on
+/// an upsert table) has no written check: its insert has committed by then, so
+/// an error would invite a retry. One replacement row is left out, and the
+/// UPDATE reports the rows it matched, as on trunk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_outside_a_held_change_has_no_written_check() {
+    use crate::provider::update_exec::{REPLACEMENT_FAULTS, ReplacementFault};
+    let placed = Placed::seeded_with(
+        "unheld_update_written_check",
+        Shape {
+            upsert: true,
+            ..Shape::default()
+        },
+    )
+    .await;
+    REPLACEMENT_FAULTS
+        .lock()
+        .insert(placed.name.to_string(), ReplacementFault::DropLast);
+    let update = update_first_ten(&placed).await;
+    REPLACEMENT_FAULTS.lock().remove(placed.name);
+    let counts = update.expect("the UPDATE has no written check");
+    let reported: Vec<u64> = counts
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt64Array>()
+                .expect("a UInt64 count")
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(reported, vec![10], "the UPDATE reports the rows it matched");
+    // Nine of ids 0 through 9 take the new value; the one whose replacement
+    // was left out keeps its row, since the upsert never superseded it. Every
+    // other row is as seeded.
+    let rows = sorted_rows(&placed.provider).await;
+    let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+    assert_eq!(
+        ids,
+        (0..SEEDED_WRITES * ROWS_PER_WRITE).collect::<Vec<_>>(),
+        "every id once"
+    );
+    let kept: Vec<(i64, i64)> = rows[..10]
+        .iter()
+        .copied()
+        .filter(|(_, v)| *v != -1)
+        .collect();
+    assert!(
+        matches!(kept.as_slice(), [(id, v)] if *v == id * 10),
+        "exactly one matched row keeps its seeded value: {kept:?}"
+    );
+    assert_eq!(
+        rows[10..],
+        rows_in(10..SEEDED_WRITES * ROWS_PER_WRITE),
+        "the unmatched rows"
+    );
+}

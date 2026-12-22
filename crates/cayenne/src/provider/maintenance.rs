@@ -507,6 +507,7 @@ impl PostWriteMaintenance {
             .fetch_add(1, Ordering::AcqRel);
         OutstandingLiveRowsDelta {
             outstanding: Some(Arc::clone(&self.outstanding_live_rows_deltas)),
+            _counted: crate::catalog::HeldChanges::count_hold(),
         }
     }
 
@@ -551,6 +552,7 @@ pub(crate) struct OutstandingLiveRowsDelta {
     /// `None` once the reservation has been handed to the maintenance queue,
     /// which is what stops the drop from releasing a delta that is still owed.
     outstanding: Option<Arc<AtomicU64>>,
+    _counted: Option<crate::catalog::CountedHold>,
 }
 
 impl OutstandingLiveRowsDelta {

@@ -10889,6 +10889,18 @@ impl CayenneTableProvider {
     /// one elsewhere waits for a restart. A caller outside this crate that
     /// knows the table's view may differ from its catalog marks it the same way.
     pub fn mark_publication_outcome_unknown(&self) {
+        // An UPDATE dropped before its change reached the log leaves the mark
+        // to its scope, which makes it only if a hold is still outstanding.
+        if crate::catalog::defer_outcome_mark(|| {
+            let table = self.clone_for_write();
+            Box::new(move || table.mark_publication_outcome_unknown_now())
+        }) {
+            return;
+        }
+        self.mark_publication_outcome_unknown_now();
+    }
+
+    fn mark_publication_outcome_unknown_now(&self) {
         self.publication_outcome_unknown
             .store(true, Ordering::Release);
         self.request_reopen(false);
@@ -26956,9 +26968,7 @@ impl CayenneTableProvider {
 
     /// The visibility lock for a publish, or `None` when the publish runs
     /// under its owner's fences ([`Self::run_under_publish_fences`]).
-    pub(crate) async fn visibility_for_publish(
-        &self,
-    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    pub(crate) async fn visibility_for_publish(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         if self.publish_fences_held() {
             return None;
         }
@@ -27956,6 +27966,11 @@ impl CayenneTableProvider {
     /// the replacement is not in the scanned snapshots, so applying it would
     /// drop the key. The publish removes it ([`TombstoneActivation::Committed`]).
     pub(crate) fn hold_tombstone_until_publish(&self, inlined_id: &str) {
+        // Nothing releases this hold when its write is dropped, so a held
+        // UPDATE that takes it keeps the unknown-outcome mark if abandoned.
+        if let Some(count) = crate::catalog::HeldChanges::count_hold() {
+            std::mem::forget(count);
+        }
         self.inlined_tombstones_awaiting_publish
             .lock()
             .insert(inlined_id.to_string());
@@ -49221,6 +49236,7 @@ impl CayenneTableProvider {
             scopes: Arc::clone(&self.held_publishes),
             scope,
             kind: ParkingMutex::new(Some(kind)),
+            _counted: crate::catalog::HeldChanges::count_hold(),
         }
     }
 
@@ -49365,6 +49381,7 @@ impl CayenneTableProvider {
         Some(UnpublishedKeyDeletesHold {
             holds: Arc::clone(&self.unpublished_key_deletes),
             id,
+            _counted: crate::catalog::HeldChanges::count_hold(),
         })
     }
 
@@ -49404,22 +49421,16 @@ impl CayenneTableProvider {
                 entry.inlined_id.clone()
             })
             .collect();
-        HeldInlinedEntries { holder, ids }
+        HeldInlinedEntries {
+            holder,
+            ids,
+            awaiting: Some(Arc::clone(&self.inlined_entries_awaiting_publish)),
+            _counted: crate::catalog::HeldChanges::count_hold(),
+        }
     }
 
     pub(crate) fn release_replaced_inlined_entries(&self, held: &HeldInlinedEntries) {
-        if held.ids.is_empty() {
-            return;
-        }
-        let mut awaiting = self.inlined_entries_awaiting_publish.lock();
-        for id in &held.ids {
-            if let Some(versions) = awaiting.get_mut(id) {
-                versions.retain(|(holder, _)| *holder != held.holder);
-                if versions.is_empty() {
-                    awaiting.remove(id);
-                }
-            }
-        }
+        held.release();
     }
 
     /// `entries`, read from the catalog, as readers see them: an entry an
@@ -65201,6 +65212,7 @@ impl OwnerPublishTurn {
 struct PublishTurn {
     order: Arc<PublishOrder>,
     turn: u64,
+    _counted: Option<crate::catalog::CountedHold>,
 }
 
 impl PublishTurn {
@@ -65208,6 +65220,7 @@ impl PublishTurn {
         Self {
             order: Arc::clone(order),
             turn: order.next.fetch_add(1, Ordering::AcqRel),
+            _counted: crate::catalog::HeldChanges::count_hold(),
         }
     }
 
@@ -65239,6 +65252,7 @@ pub(crate) struct HeldPublish {
     scopes: Arc<tokio::sync::watch::Sender<UnpublishedScopes>>,
     scope: u64,
     kind: ParkingMutex<Option<UnpublishedKind>>,
+    _counted: Option<crate::catalog::CountedHold>,
 }
 
 impl HeldPublish {
@@ -65305,6 +65319,7 @@ impl UnpublishedKeyDeletes {
 pub(crate) struct UnpublishedKeyDeletesHold {
     holds: Arc<ParkingMutex<UnpublishedKeyDeleteHolds>>,
     id: u64,
+    _counted: Option<crate::catalog::CountedHold>,
 }
 
 impl Drop for UnpublishedKeyDeletesHold {
@@ -65319,6 +65334,33 @@ impl Drop for UnpublishedKeyDeletesHold {
 pub(crate) struct HeldInlinedEntries {
     holder: u64,
     ids: Vec<String>,
+    /// Where the entries are held; released from there when this drops, so a
+    /// write dropped before its publish does not keep readers on them.
+    awaiting: Option<Arc<ParkingMutex<AwaitingInlinedEntries>>>,
+    _counted: Option<crate::catalog::CountedHold>,
+}
+
+impl HeldInlinedEntries {
+    fn release(&self) {
+        let Some(awaiting) = &self.awaiting else {
+            return;
+        };
+        let mut awaiting = awaiting.lock();
+        for id in &self.ids {
+            if let Some(versions) = awaiting.get_mut(id) {
+                versions.retain(|(holder, _)| *holder != self.holder);
+                if versions.is_empty() {
+                    awaiting.remove(id);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HeldInlinedEntries {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// Whose view of the inline tombstones a read builds.

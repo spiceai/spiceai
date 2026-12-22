@@ -386,7 +386,10 @@ async fn apply_legs(
         // Inside the one change, the replacements are appended without a key
         // lookup, which would still find the rows the delete leg removes.
         let held = !upsert_only && crate::catalog::held_changes().is_some();
-        let insert_provider: Arc<dyn TableProvider> = if held {
+        let replacement_writer = held;
+        #[cfg(test)]
+        let (replacement_writer, rows) = test_replacement_fault(table, replacement_writer, rows);
+        let insert_provider: Arc<dyn TableProvider> = if replacement_writer {
             Arc::new(table.for_update_replacements())
         } else {
             Arc::clone(&provider)
@@ -398,26 +401,89 @@ async fn apply_legs(
             .await?;
         let insert_stream = execute_stream(insert_plan, context)?;
         let insert_batches: Vec<RecordBatch> = insert_stream.try_collect().await?;
-        // Every matched row is written back: a replacement dropped on the way
-        // (as a duplicate of the row it replaces) would lose the row.
-        let written: u64 = insert_batches
-            .iter()
-            .filter_map(|batch| batch.column(0).as_any().downcast_ref::<UInt64Array>())
-            .flat_map(|counts| counts.iter().flatten())
-            .sum();
-        if written != matched {
-            return Err(DataFusionError::Execution(format!(
-                "Failed to update dataset '{}': the UPDATE matched {matched} rows but wrote {written} of them back. Report this at https://github.com/spiceai/spiceai/issues",
-                table.table_name()
-            )));
-        }
         if held {
+            // Every matched row is written back: a replacement dropped on the
+            // way (as a duplicate of the row it replaces) would lose the row.
+            // Checked only inside the one change, where failing drops the
+            // change and nothing commits; elsewhere the insert has committed
+            // by now, and an error would invite a retry that applies the
+            // UPDATE twice.
+            let written = written_rows(table, &insert_batches)?;
+            if written != matched {
+                return Err(DataFusionError::Execution(format!(
+                    "Failed to update dataset '{}': the UPDATE matched {matched} rows but wrote {written} of them back. Report this at https://github.com/spiceai/spiceai/issues",
+                    table.table_name()
+                )));
+            }
             // The cached keys were not told of the replacements; the next
             // write rebuilds them from the table.
             table.clear_cached_pk_keyset();
         }
     }
     Ok(matched)
+}
+
+/// A fault a test injects into an UPDATE's replacement rows, by table name.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReplacementFault {
+    /// Write them through the table's own writer, whose key check drops a
+    /// replacement whose key the table still holds.
+    OwnWriter,
+    /// Leave the last replacement row out.
+    DropLast,
+}
+
+#[cfg(test)]
+pub(crate) static REPLACEMENT_FAULTS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, ReplacementFault>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn test_replacement_fault(
+    table: &CayenneTableProvider,
+    replacement_writer: bool,
+    mut rows: Vec<RecordBatch>,
+) -> (bool, Vec<RecordBatch>) {
+    match REPLACEMENT_FAULTS.lock().get(table.table_name()) {
+        Some(ReplacementFault::OwnWriter) => (false, rows),
+        Some(ReplacementFault::DropLast) => {
+            if let Some(last) = rows.pop()
+                && last.num_rows() > 1
+            {
+                rows.push(last.slice(0, last.num_rows() - 1));
+            }
+            (replacement_writer, rows)
+        }
+        None => (replacement_writer, rows),
+    }
+}
+
+/// The rows an insert reports it wrote: one `UInt64` count column, which every
+/// insert sink returns. Any other shape is an error, never read as 0 rows.
+fn written_rows(
+    table: &CayenneTableProvider,
+    batches: &[RecordBatch],
+) -> Result<u64, DataFusionError> {
+    let mut written: u64 = 0;
+    for batch in batches {
+        let counts = (batch.num_columns() == 1)
+            .then(|| batch.column(0).as_any().downcast_ref::<UInt64Array>())
+            .flatten()
+            .filter(|counts| arrow::array::Array::null_count(*counts) == 0)
+            .ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "Failed to update dataset '{}': the write reported its row count as {:?}, not one UInt64 column. Report this at https://github.com/spiceai/spiceai/issues",
+                    table.table_name(),
+                    batch.schema().fields().iter().map(|field| field.data_type()).collect::<Vec<_>>()
+                ))
+            })?;
+        written = counts
+            .values()
+            .iter()
+            .fold(written, |sum, count| sum.saturating_add(*count));
+    }
+    Ok(written)
 }
 
 async fn materialize_from_logical(

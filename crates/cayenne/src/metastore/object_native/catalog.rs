@@ -187,7 +187,9 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
 
     async fn table_change_revision(&self, table_id: &str) -> Option<u64> {
-        self.for_table(table_id).table_change_revision(table_id).await
+        self.for_table(table_id)
+            .table_change_revision(table_id)
+            .await
     }
 
     async fn commit_held(
