@@ -236,6 +236,9 @@ impl Placed {
         let table = self.provider.clone_for_write();
         let source = table.get_current_snapshot_id();
         let generation = table.current_dir_generation.load(Ordering::Relaxed);
+        let credits = table
+            .new_files_since_last_compaction
+            .load(Ordering::Acquire);
         let files = table
             .list_snapshot_files_with_sizes(&source)
             .await
@@ -252,7 +255,9 @@ impl Placed {
                 total_bytes: files.iter().take(2).map(|(_, size)| *size).sum(),
             };
             table
-                .rewrite_current_snapshot_small_file_subset(&candidate, &files, &source, generation)
+                .rewrite_current_snapshot_small_file_subset(
+                    &candidate, &files, &source, generation, credits,
+                )
                 .await
         })
     }
@@ -930,9 +935,12 @@ async fn replacement_with_a_followed_insert_open(
                 total_bytes: files.iter().take(2).map(|(_, size)| *size).sum(),
             };
             let generation = replacement.current_dir_generation.load(Ordering::Relaxed);
+            let credits = replacement
+                .new_files_since_last_compaction
+                .load(Ordering::Acquire);
             replacement
                 .rewrite_current_snapshot_small_file_subset(
-                    &candidate, &files, &rewritten, generation,
+                    &candidate, &files, &rewritten, generation, credits,
                 )
                 .await
         }
@@ -1271,8 +1279,13 @@ async fn pass_with_an_insert_committed_meanwhile(
                 total_bytes: files.iter().take(2).map(|(_, size)| *size).sum(),
             };
             let generation = passing.current_dir_generation.load(Ordering::Relaxed);
+            let credits = passing
+                .new_files_since_last_compaction
+                .load(Ordering::Acquire);
             passing
-                .rewrite_current_snapshot_small_file_subset(&candidate, &files, &source, generation)
+                .rewrite_current_snapshot_small_file_subset(
+                    &candidate, &files, &source, generation, credits,
+                )
                 .await
         }
         ReplacementPass::Datalake => passing.promote_warm_to_cold().await,
@@ -1618,8 +1631,13 @@ async fn delete_on_the_replaced_provider_during_a_replacements_pass(
                 total_bytes: files.iter().take(2).map(|(_, size)| *size).sum(),
             };
             let generation = replacement.current_dir_generation.load(Ordering::Relaxed);
+            let credits = replacement
+                .new_files_since_last_compaction
+                .load(Ordering::Acquire);
             replacement
-                .rewrite_current_snapshot_small_file_subset(&candidate, &files, &source, generation)
+                .rewrite_current_snapshot_small_file_subset(
+                    &candidate, &files, &source, generation, credits,
+                )
                 .await
         }
         ReplacementPass::Datalake => replacement.promote_warm_to_cold().await,

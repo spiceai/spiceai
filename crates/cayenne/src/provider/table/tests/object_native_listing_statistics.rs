@@ -199,6 +199,9 @@ async fn a_listing_rebuilt_after_an_append_or_a_compaction_collects_only_new_fil
     // into its new snapshot under their keys.
     let snapshot_id = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Relaxed);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
     let files = provider
         .list_snapshot_files_with_sizes(&snapshot_id)
         .await
@@ -216,7 +219,8 @@ async fn a_listing_rebuilt_after_an_append_or_a_compaction_collects_only_new_fil
                 &candidate,
                 &files,
                 &snapshot_id,
-                generation
+                generation,
+                credits
             )
             .await
             .expect("the subset rewrite runs"),

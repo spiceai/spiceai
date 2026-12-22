@@ -6484,6 +6484,9 @@ async fn a_scan_between_a_compaction_in_place_and_its_publish_keeps_order_by_cor
         .expect("drain the writes' maintenance");
     let snapshot = provider.get_current_snapshot_id();
     let generation = provider.current_dir_generation.load(Ordering::Acquire);
+    let credits = provider
+        .new_files_since_last_compaction
+        .load(Ordering::Acquire);
     // Named by UUIDv7, so in the order they were written.
     let mut files = provider
         .list_snapshot_files_with_sizes(&snapshot)
@@ -6516,8 +6519,9 @@ async fn a_scan_between_a_compaction_in_place_and_its_publish_keeps_order_by_cor
     }));
     let committed = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        provider
-            .rewrite_current_snapshot_small_file_subset(&candidate, &files, &snapshot, generation),
+        provider.rewrite_current_snapshot_small_file_subset(
+            &candidate, &files, &snapshot, generation, credits,
+        ),
     )
     .await
     .expect("the pass commits within a minute while a scan reads in its window")
