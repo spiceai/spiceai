@@ -1087,7 +1087,9 @@ impl DatasetState {
             let gone = applied.difference(&on_inputs).next();
             return Err(lost(match (unapplied, gone) {
                 (Some(id), _) => {
-                    format!("deletion vector {id} was added to an input after the compaction read it")
+                    format!(
+                        "deletion vector {id} was added to an input after the compaction read it"
+                    )
                 }
                 (None, Some(id)) => {
                     format!("applied deletion vector {id} is no longer on an input")
