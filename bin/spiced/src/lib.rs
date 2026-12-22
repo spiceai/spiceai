@@ -725,15 +725,15 @@ pub async fn run(
             // analytics take the CPU they leave, and compaction and refresh (nice 10) still
             // yield to analytics.
             let ingests_otlp_records = runtime::builder::ingests_otlp_records(app.as_ref());
-            let cpu_runtime =
-                if runtime::builder::streams_cdc_changes(app.as_ref()) || ingests_otlp_records {
-                    if ingests_otlp_records {
-                        runtime::builder::warm_global_rayon_pool();
-                    }
-                    ManagedTokioRuntime::builder().with_nice(5).build()
-                } else {
-                    ManagedTokioRuntime::try_new()
-                }
+            if ingests_otlp_records {
+                runtime::builder::warm_global_rayon_pool();
+            }
+            let mut cpu = ManagedTokioRuntime::builder().with_thread_name("spice-cpu");
+            if runtime::builder::streams_cdc_changes(app.as_ref()) || ingests_otlp_records {
+                cpu = cpu.with_nice(5);
+            }
+            let cpu_runtime = cpu
+                .build()
                 .boxed()
                 .context(UnableToInitializeDatafusionTokioRuntimeSnafu)?;
 

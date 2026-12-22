@@ -1339,7 +1339,13 @@ pub fn ingests_otlp_records(app: Option<&Arc<app::App>>) -> bool {
 /// threads inherit its OS scheduling priority rather than a lowered priority
 /// from an analytical query runtime.
 pub fn warm_global_rayon_pool() {
-    let _ = rayon::current_num_threads();
+    // A library may already own the global pool. Rayon cannot rename it in place.
+    if let Err(error) = rayon::ThreadPoolBuilder::new()
+        .thread_name(|_| "spice-rayon".to_owned())
+        .build_global()
+    {
+        tracing::debug!("Could not name global Rayon workers: {error}");
+    }
 }
 
 /// Classify the Cayenne accelerations `app` configures (see [`CayenneWorkload`]).

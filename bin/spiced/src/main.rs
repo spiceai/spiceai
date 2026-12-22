@@ -237,6 +237,7 @@ fn load_and_run(
     let main_worker_threads = cpu_budget::cpu_budget().main_runtime_worker_threads();
     #[cfg(not(feature = "dial9"))]
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("spice-main")
         .worker_threads(main_worker_threads)
         .enable_all()
         .build()?;

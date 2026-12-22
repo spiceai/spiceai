@@ -2872,12 +2872,16 @@ impl DataFusion {
         debug_assert!(installed.is_ok(), "OTLP ingest runtime already set");
     }
 
+    /// Only the installed pool, so runtime metrics never count a fallback twice.
+    #[must_use]
+    pub fn dedicated_ingest_runtime(&self) -> Option<&tokio::runtime::Handle> {
+        self.ingest_runtime.get().map(ManagedTokioRuntime::handle)
+    }
+
     /// Staging and publishing share a pool. A pod without one uses the query
     /// pool, or the main runtime when dedicated pools are disabled.
     pub(crate) fn ingest_runtime(&self) -> &tokio::runtime::Handle {
-        self.ingest_runtime
-            .get()
-            .map(ManagedTokioRuntime::handle)
+        self.dedicated_ingest_runtime()
             .or_else(|| self.cpu_runtime())
             .unwrap_or(&self.io_runtime)
     }
