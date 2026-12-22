@@ -119,6 +119,8 @@ use datafusion::logical_expr::AggregateUDF;
 use datafusion_physical_expr::{PhysicalExprRef, PhysicalSortExpr};
 use object_store::path::Path;
 use parking_lot::Mutex;
+use tokio::sync::watch;
+use tokio::time::{Instant, timeout_at};
 
 use super::scan_cache_store::{Store, StoreKey};
 
@@ -621,9 +623,8 @@ pub(crate) struct FileAggregateCache {
     id: u64,
     store: &'static Mutex<Store<EntryKey, Arc<[RecordBatch]>>>,
     seen: Mutex<SeenShapes>,
-    /// Entries a run is computing now. Another run that needs one of them
-    /// reads the file itself rather than waiting.
-    fills: Mutex<HashSet<EntryKey>>,
+    /// Entries a run is computing now, each with where its state will appear.
+    fills: Mutex<HashMap<EntryKey, FilledState>>,
     counters: Counters,
 }
 
@@ -659,8 +660,40 @@ pub(crate) enum Lookup {
     Hit(Arc<[RecordBatch]>),
     /// The file is computed on its own; its state fills the entry.
     Fill(Arc<Fill>),
-    /// Another run is filling the entry; this run reads the file itself.
-    Busy,
+    /// Another run is computing the state.
+    Busy(Awaited),
+}
+
+/// Where a fill leaves its state for the runs that wait for it: `None` until it
+/// has one, and closed without one when it fails or its run is dropped.
+type FilledState = watch::Receiver<Option<Arc<[RecordBatch]>>>;
+
+/// A file's state that another run is computing.
+pub(crate) struct Awaited {
+    cache: Arc<FileAggregateCache>,
+    state: FilledState,
+    /// For a total that awaits another shape's counts, the total's schema and
+    /// the column of the counts.
+    counts: Option<(SchemaRef, usize)>,
+}
+
+impl Awaited {
+    /// The state, once the other run has it; `None` when that run ends without
+    /// one, or has none by `deadline`.
+    pub(crate) async fn state(mut self, deadline: Instant) -> Option<Arc<[RecordBatch]>> {
+        let filled = timeout_at(deadline, self.state.wait_for(Option::is_some));
+        let state = filled.await.ok().and_then(|state| state.ok()?.clone());
+        let state = match &self.counts {
+            Some((schema, column)) => state.and_then(|state| total(schema, &state, *column)),
+            None => state,
+        };
+        if state.is_some() {
+            self.cache.counters.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.cache.record_fresh(1, 0);
+        }
+        state
+    }
 }
 
 impl FileAggregateCache {
@@ -781,7 +814,7 @@ impl FileAggregateCache {
     /// The entry of the file named `name` of `size` bytes with position
     /// deletes digested to `deletions`, under `tracked`: its cached state, or
     /// for a total the sum of another shape's counts of the same rows, or a fill
-    /// the caller runs, or `Busy` when another run is filling it.
+    /// the caller runs, or `Busy` when another run is computing any of these.
     pub(crate) fn lookup(
         self: &Arc<Self>,
         name: &str,
@@ -801,15 +834,16 @@ impl FileAggregateCache {
             return Lookup::Hit(batches);
         }
         let mut fills = self.fills.lock();
-        if fills.contains(&key) {
-            return Lookup::Busy;
+        if let Some(awaited) = self.awaited(&fills, &key, tracked) {
+            return Lookup::Busy(awaited);
         }
         // Published between the lookup above and taking the lock.
-        if let Some(batches) = self.store.lock().get(&key) {
+        if let Some(batches) = self.held(&key, tracked) {
             self.counters.hits.fetch_add(1, Ordering::Relaxed);
             return Lookup::Hit(batches);
         }
-        fills.insert(key.clone());
+        let (sender, state) = watch::channel(None);
+        fills.insert(key.clone(), state);
         self.counters.fills.fetch_add(1, Ordering::Relaxed);
         Lookup::Fill(Arc::new(Fill {
             cache: Arc::clone(self),
@@ -817,8 +851,36 @@ impl FileAggregateCache {
             shape: Arc::clone(&tracked.shape),
             schema: Arc::clone(&tracked.schema),
             first_run: tracked.first_run,
-            state: Mutex::new(FillState::default()),
+            state: Mutex::new(FillState {
+                filled: Some(sender),
+                ..FillState::default()
+            }),
         }))
+    }
+
+    /// The state among `fills` that [`Self::held`] would find once it is kept.
+    fn awaited(
+        self: &Arc<Self>,
+        fills: &HashMap<EntryKey, FilledState>,
+        key: &EntryKey,
+        tracked: &Tracked,
+    ) -> Option<Awaited> {
+        let awaited = |state: &FilledState, counts| Awaited {
+            cache: Arc::clone(self),
+            state: state.clone(),
+            counts,
+        };
+        if let Some(state) = fills.get(key) {
+            return Some(awaited(state, None));
+        }
+        tracked.counted_by.iter().find_map(|&(shape, column)| {
+            let key = EntryKey {
+                shape,
+                ..key.clone()
+            };
+            let counts = Some((Arc::clone(&tracked.schema), column));
+            fills.get(&key).map(|state| awaited(state, counts))
+        })
     }
 
     /// The state the store holds under `key` for the shape `tracked`, or the one
@@ -842,7 +904,12 @@ impl FileAggregateCache {
 
     /// Keeps a finished fill's state, or gives up its shape when the state is
     /// too large to keep.
-    fn publish(&self, fill: &Fill, batches: Vec<RecordBatch>) {
+    fn publish(
+        &self,
+        fill: &Fill,
+        batches: Vec<RecordBatch>,
+        filled: &watch::Sender<Option<Arc<[RecordBatch]>>>,
+    ) {
         let compacted = match compact(&fill.schema, batches) {
             Ok(compacted) => compacted,
             Err(error) => {
@@ -853,6 +920,8 @@ impl FileAggregateCache {
                 return;
             }
         };
+        let compacted: Arc<[RecordBatch]> = Arc::from(compacted);
+        filled.send_replace(Some(Arc::clone(&compacted)));
         let bytes = compacted
             .iter()
             .map(RecordBatch::get_array_memory_size)
@@ -866,8 +935,7 @@ impl FileAggregateCache {
         if fill.first_run && bytes > MAX_FIRST_RUN_ENTRY_BYTES {
             return;
         }
-        let mut fills = self.fills.lock();
-        let (key, state) = (fill.key.clone(), Arc::from(compacted));
+        let (key, state) = (fill.key.clone(), compacted);
         let mut store = self.store.lock();
         let kept = if fill.first_run {
             store.insert_unused(key, state, bytes)
@@ -878,7 +946,6 @@ impl FileAggregateCache {
         if kept {
             self.counters.inserts.fetch_add(1, Ordering::Relaxed);
         }
-        fills.remove(&fill.key);
     }
 
     /// Stops caching `shape`: one of its files' states is too large.
@@ -926,8 +993,10 @@ struct FillState {
     bytes: usize,
     /// Partitions of the file's plan that finished reading.
     finished: usize,
-    /// A partition failed, or the state grew too large: nothing is kept.
-    abandoned: bool,
+    /// Gives the state to the runs that wait for it. Taken once, when every
+    /// partition finished, one failed or was dropped, or the state grew too
+    /// large; nothing is recorded after that.
+    filled: Option<watch::Sender<Option<Arc<[RecordBatch]>>>>,
 }
 
 /// A file being computed on its own: the states its plan's partitions emitted
@@ -955,47 +1024,66 @@ impl Fill {
     /// Keeps a batch one of the file's partitions emitted.
     pub(crate) fn record(&self, batch: &RecordBatch) {
         let mut state = self.state.lock();
-        if state.abandoned {
+        if state.filled.is_none() {
             return;
         }
         state.bytes += batch.get_array_memory_size();
         if state.bytes > MAX_FILL_BUFFER_BYTES {
-            state.abandoned = true;
-            state.batches = Vec::new();
             drop(state);
-            self.cache.give_up(&self.shape);
+            if self.abandon() {
+                self.cache.give_up(&self.shape);
+            }
             return;
         }
         state.batches.push(batch.clone());
     }
 
-    /// A partition of the file's plan failed: the entry is not kept.
-    pub(crate) fn abandon(&self) {
-        let mut state = self.state.lock();
-        state.abandoned = true;
-        state.batches = Vec::new();
+    /// The file's state will not be whole, as when a partition of its plan
+    /// failed: the entry is not kept, and the runs that wait for it are told.
+    /// Returns whether the fill had not ended before.
+    pub(crate) fn abandon(&self) -> bool {
+        let filled = {
+            let mut state = self.state.lock();
+            state.batches = Vec::new();
+            state.filled.take()
+        };
+        let Some(filled) = filled else {
+            return false;
+        };
+        self.end(filled);
+        true
+    }
+
+    /// Lets another run fill the entry, and ends the wait of those that wait on
+    /// `filled`. Whoever took it calls this, so it cannot end a later fill of
+    /// the same entry.
+    fn end(&self, filled: watch::Sender<Option<Arc<[RecordBatch]>>>) {
+        self.cache.fills.lock().remove(&self.key);
+        drop(filled);
     }
 
     /// One of the file's `partitions` partitions read to its end; after the
     /// last one the file's state is kept.
     pub(crate) fn partition_finished(&self, partitions: usize) {
-        let batches = {
+        let (batches, filled) = {
             let mut state = self.state.lock();
             state.finished += 1;
-            if state.abandoned || state.finished < partitions {
+            if state.finished < partitions {
                 return;
             }
-            // Only the last partition to finish gets here, once.
-            state.abandoned = true;
-            std::mem::take(&mut state.batches)
+            let Some(filled) = state.filled.take() else {
+                return;
+            };
+            (std::mem::take(&mut state.batches), filled)
         };
-        self.cache.publish(self, batches);
+        self.cache.publish(self, batches, &filled);
+        self.end(filled);
     }
 }
 
 impl Drop for Fill {
     fn drop(&mut self) {
-        self.cache.fills.lock().remove(&self.key);
+        self.abandon();
     }
 }
 
@@ -1124,6 +1212,83 @@ mod tests {
             5,
             "one-off states use the spare room"
         );
+    }
+
+    /// A total started while a chart fills the same files gets their counts
+    /// when the chart has them, and learns at once that the chart gave up or was
+    /// dropped. A chart started after a total computes its own states.
+    #[tokio::test]
+    async fn a_total_awaits_the_counts_a_chart_is_computing() {
+        let cache = Arc::new(FileAggregateCache::default());
+        let counting = |tag, total| {
+            let rows = RowCount {
+                rows: shape("rows"),
+                column: 0,
+                total,
+            };
+            let key = ShapeKey::new(Arc::from(vec![Part::Tag(tag)]), Vec::new());
+            Arc::new(key.with_state(true, Some(rows)))
+        };
+        let schema = schema();
+        let consult = |shape| {
+            cache
+                .consult(shape, &schema, &[], |_| false)
+                .expect("a small shape consults the cache")
+        };
+        let (chart, total) = (counting("chart", false), counting("total", true));
+        let (chart, total) = (consult(&chart), consult(&total));
+        let far = Instant::now() + std::time::Duration::from_secs(60);
+        let pair = |file: &str| match (
+            cache.lookup(file, 1, None, &chart),
+            cache.lookup(file, 1, None, &total),
+        ) {
+            (Lookup::Fill(fill), Lookup::Busy(awaited)) => (fill, awaited),
+            _ => panic!("the chart fills {file} and its total awaits it"),
+        };
+
+        let (fill, awaited) = pair("finished");
+        let finish = async {
+            fill.record(&batch(5)[0]);
+            fill.partition_finished(1);
+        };
+        let (state, ()) = tokio::join!(awaited.state(far), finish);
+        let state = state.expect("the chart's counts");
+        assert_eq!(
+            state[0].column(0).as_primitive::<Int64Type>().values(),
+            &[10],
+            "the sum of 0..5"
+        );
+
+        let (fill, awaited) = pair("abandoned");
+        let (state, ended) = tokio::join!(awaited.state(far), async { fill.abandon() });
+        assert!(state.is_none() && ended);
+        assert!(!fill.abandon(), "a fill ends once");
+
+        let (fill, awaited) = pair("dropped");
+        let (state, ()) = tokio::join!(awaited.state(far), async { drop(fill) });
+        assert!(state.is_none());
+
+        let (_fill, awaited) = pair("stalled");
+        assert!(awaited.state(Instant::now()).await.is_none());
+
+        // A state too large for a first run is not kept, so the next run fills
+        // the entry again, and the first fill's drop leaves that fill alone.
+        let Lookup::Fill(first) = cache.lookup("refilled", 1, None, &chart) else {
+            panic!("nothing holds the entry");
+        };
+        first.record(&batch(1000)[0]);
+        first.partition_finished(1);
+        let Lookup::Fill(_second) = cache.lookup("refilled", 1, None, &chart) else {
+            panic!("the finished fill no longer claims the entry");
+        };
+        drop(first);
+        let third = cache.lookup("refilled", 1, None, &chart);
+        assert!(matches!(third, Lookup::Busy(_)));
+
+        let first = cache.lookup("total first", 1, None, &total);
+        assert!(matches!(first, Lookup::Fill(_)));
+        let second = cache.lookup("total first", 1, None, &chart);
+        assert!(matches!(second, Lookup::Fill(_)));
     }
 
     /// A plan revisited after 4,095 other shapes still earns admission. Inserting

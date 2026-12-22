@@ -43,6 +43,8 @@ use crate::common;
 
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
+use std::task::Poll;
+use std::time::Duration;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
@@ -59,10 +61,12 @@ use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::{Accumulator, Volatility, create_udaf};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use datafusion::scalar::ScalarValue;
 use datafusion_table_providers::util::column_reference::ColumnReference;
 use datafusion_table_providers::util::on_conflict::OnConflict;
+use futures::StreamExt;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1814,4 +1818,73 @@ fn null_times_and_upserts_keep_a_shared_total_exact_sqlite() -> Result<(), Strin
         BackendType::Sqlite,
         null_times_and_upserts_keep_a_shared_total_exact,
     )
+}
+
+/// The node of `plan` that serves its partial aggregate from the cache.
+fn cache_node(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+    if plan.name() == "CayenneFileAggregateExec" {
+        return Some(Arc::clone(plan));
+    }
+    plan.children().into_iter().find_map(cache_node)
+}
+
+/// A total sent while its chart is still reading takes the chart's counts
+/// instead of reading the files again, and reads them itself when the chart
+/// stops. A cancelled chart gives up its files at once, even while something
+/// holds its plan.
+async fn a_total_waits_for_the_chart_beside_it(fixture: TestFixture) -> TestResult {
+    let mut table = Fixture::new(&fixture).await?;
+    for k in 0..4 {
+        table.insert(file_rows(k)?).await?;
+    }
+    let oracle = table.oracle()?;
+    let now = at(25, 0);
+    // A filter of its own for each outcome, so no state is there before.
+    for (filter, outcome, expected) in [
+        ("body LIKE '%timeout%'", "finishes", (0, 2, 2)),
+        ("body LIKE '%time%'", "was cancelled", (2, 2, 0)),
+        ("body LIKE '%out%'", "stops", (0, 0, 0)),
+    ] {
+        let frame = table
+            .ctx
+            .sql(&chart(MINUTE, "count(*)", filter, &now))
+            .await?;
+        let node = cache_node(&frame.create_physical_plan().await?).ok_or("no cache node")?;
+        let before = table.table.file_aggregate_cache_counters().fills;
+        let mut streams = (0..node.output_partitioning().partition_count())
+            .map(|partition| node.execute(partition, table.ctx.task_ctx()))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Drives one partition only until the chart has claimed its files.
+        futures::future::poll_fn(|cx| {
+            let polled = streams[0].poll_next_unpin(cx);
+            if table.table.file_aggregate_cache_counters().fills == before + 2 {
+                return Poll::Ready(Ok(()));
+            }
+            match polled {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(_) => Poll::Ready(Err("the chart ended without claiming its files")),
+            }
+        })
+        .await?;
+        if outcome == "was cancelled" {
+            streams.clear();
+        }
+        let sql = total(filter, &now);
+        let run = counted_run(&table.table, &table.ctx, &oracle, outcome, &sql);
+        let rest = async {
+            if outcome == "finishes" {
+                // Long enough for the total to find the files claimed.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                futures::future::join_all(streams.drain(..).map(StreamExt::count)).await;
+            }
+        };
+        let (counts, ()) = tokio::join!(run, rest);
+        assert_eq!(counts?, expected, "the total beside a chart that {outcome}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_total_waits_for_the_chart_beside_it_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, a_total_waits_for_the_chart_beside_it)
 }

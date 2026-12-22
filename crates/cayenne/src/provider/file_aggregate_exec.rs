@@ -28,7 +28,7 @@ limitations under the License.
 //! neither the file split below nor a wait for it.
 //!
 //! A run that consults the cache has the first partition read the plan
-//! beneath the aggregate once more and split the scan's data files three
+//! beneath the aggregate once more and split the scan's data files four
 //! ways:
 //!
 //! * Files with a cached state for this plan shape: their states are emitted
@@ -36,6 +36,8 @@ limitations under the License.
 //! * Files without one: each is aggregated by a copy of the plan that scans
 //!   only that file (one partition per byte range the scan had split it
 //!   into), and its state is kept once every range has finished.
+//! * Files whose state another run is computing: that state, once the run has
+//!   it, or the file's own aggregate when it does not come in time.
 //! * Every other file, and the table's in-memory rows: read by a copy of the
 //!   plan whose scan lists only those files.
 //!
@@ -51,6 +53,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -91,11 +94,13 @@ use parking_lot::Mutex;
 use runtime_datafusion::execution_plan::schema_cast::SchemaCastScanExec;
 use runtime_datafusion::extension::bytes_processed::BytesProcessedExec;
 use tokio::sync::OnceCell;
+use tokio::time::Instant;
 use vortex_datafusion::{ScanConcurrency, VortexAccessPlan, VortexSource};
 use vortex_scan::selection::Selection;
 
 use super::file_aggregate_cache::{
-    FileAggregateCache, Fill, Lookup, Part, RowCount, ShapeKey, Tracked, Unprovable, file_name,
+    Awaited, FileAggregateCache, Fill, Lookup, Part, RowCount, ShapeKey, Tracked, Unprovable,
+    file_name,
 };
 use super::predicate_cache::is_deterministic;
 use super::runtime_restricted_scan::RuntimeRestrictedScanExec;
@@ -151,6 +156,11 @@ const TIME_BUCKET_FUNCTIONS: &[&str] = &["date_trunc", "date_bin"];
 /// Files whose footers a run reads at once to prove its filter on them, when
 /// the statistics they were listed with do not decide it.
 const PROOF_CONCURRENCY: usize = 16;
+
+/// How long after it planned its files a run still waits for states other runs
+/// are computing. It bounds what a run can lose to one whose client has stopped
+/// reading.
+const MAX_AWAIT: Duration = Duration::from_secs(2);
 
 /// `plan` wrapped so it may answer data files from the per-file aggregate
 /// cache, when `plan` is a partial aggregate over a Cayenne scan whose shape
@@ -446,6 +456,18 @@ enum Item {
         partitions: usize,
         fill: Arc<Fill>,
     },
+    /// A file whose state another run is computing, and the plan that
+    /// aggregates the file when the state does not come before `deadline`.
+    Await {
+        awaited: Awaited,
+        deadline: Instant,
+        plan: Arc<dyn ExecutionPlan>,
+    },
+    /// One partition of a plan whose states are not kept.
+    Compute {
+        plan: Arc<dyn ExecutionPlan>,
+        partition: usize,
+    },
 }
 
 impl CachedRun {
@@ -455,12 +477,12 @@ impl CachedRun {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let schema = self.ordinary.schema();
-        let ordinary = self.ordinary.execute(partition, Arc::clone(&context))?;
         let queued = QueueStream {
-            run: self,
-            context,
+            run: Arc::clone(&self),
+            context: Arc::clone(&context),
             current: Current::Idle,
         };
+        let ordinary = self.ordinary.execute(partition, context)?;
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             schema,
             ordinary.chain(queued),
@@ -476,6 +498,13 @@ enum Current {
         partitions: usize,
         fill: Arc<Fill>,
     },
+    Await {
+        state: BoxFuture<'static, Option<Arc<[RecordBatch]>>>,
+        plan: Arc<dyn ExecutionPlan>,
+    },
+    Compute(SendableRecordBatchStream),
+    /// The queue was empty.
+    Done,
 }
 
 /// Takes items from a run's queue until it is empty, emitting each one's
@@ -486,6 +515,27 @@ struct QueueStream {
     current: Current,
 }
 
+impl Drop for QueueStream {
+    /// A stream dropped before its end belongs to a run that failed or was
+    /// cancelled, which may never compute the files it claimed. Its plan, and
+    /// the queue with it, can outlive it, so the runs that wait for those files
+    /// are told here.
+    fn drop(&mut self) {
+        match &self.current {
+            Current::Done => return,
+            Current::Fill { fill, .. } => {
+                fill.abandon();
+            }
+            _ => {}
+        }
+        for item in self.run.queue.lock().iter() {
+            if let Item::Fill { fill, .. } = item {
+                fill.abandon();
+            }
+        }
+    }
+}
+
 impl Stream for QueueStream {
     type Item = Result<RecordBatch>;
 
@@ -493,10 +543,11 @@ impl Stream for QueueStream {
         let this = self.get_mut();
         loop {
             match &mut this.current {
+                Current::Done => return Poll::Ready(None),
                 Current::Idle => {
                     let next = this.run.queue.lock().pop_front();
                     match next {
-                        None => return Poll::Ready(None),
+                        None => this.current = Current::Done,
                         Some(Item::Hit(batches)) => this.current = Current::Hit(batches.into()),
                         Some(Item::Fill {
                             plan,
@@ -516,8 +567,47 @@ impl Stream for QueueStream {
                                 return Poll::Ready(Some(Err(error)));
                             }
                         },
+                        Some(Item::Await {
+                            awaited,
+                            deadline,
+                            plan,
+                        }) => {
+                            this.current = Current::Await {
+                                state: awaited.state(deadline).boxed(),
+                                plan,
+                            };
+                        }
+                        Some(Item::Compute { plan, partition }) => {
+                            match plan.execute(partition, Arc::clone(&this.context)) {
+                                Ok(stream) => this.current = Current::Compute(stream),
+                                Err(error) => return Poll::Ready(Some(Err(error))),
+                            }
+                        }
                     }
                 }
+                Current::Await { state, plan } => match state.poll_unpin(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(state) => {
+                        let schema = plan.schema();
+                        let batches = state.and_then(|batches| with_schema(&batches, &schema));
+                        if let Some(batches) = batches {
+                            this.current = Current::Hit(batches.into());
+                        } else {
+                            let partitions = plan.output_partitioning().partition_count();
+                            let mut queue = this.run.queue.lock();
+                            for partition in 0..partitions {
+                                let plan = Arc::clone(plan);
+                                queue.push_front(Item::Compute { plan, partition });
+                            }
+                            drop(queue);
+                            this.current = Current::Idle;
+                        }
+                    }
+                },
+                Current::Compute(stream) => match stream.poll_next_unpin(cx) {
+                    Poll::Ready(None) => this.current = Current::Idle,
+                    polled => return polled,
+                },
                 Current::Hit(batches) => match batches.pop_front() {
                     Some(batch) => return Poll::Ready(Some(Ok(batch))),
                     None => this.current = Current::Idle,
@@ -1220,6 +1310,8 @@ fn take_from_cache(
     let concurrency = matched.source.resolved_scan_concurrency(&matched.config);
     let mut fills: Vec<Item> = Vec::new();
     let mut hits: Vec<Item> = Vec::new();
+    let mut awaits: Vec<Item> = Vec::new();
+    let deadline = Instant::now() + MAX_AWAIT;
     let mut taken: HashSet<Path> = HashSet::new();
     let mut unproven_files = 0_u64;
     for (file, plan) in files.iter().zip(plans) {
@@ -1238,11 +1330,7 @@ fn take_from_cache(
         );
         match lookup {
             Lookup::Hit(batches) => {
-                let Ok(batches) = batches
-                    .iter()
-                    .map(|batch| batch.clone().with_schema(Arc::clone(&schema)))
-                    .collect::<Result<Vec<_>, _>>()
-                else {
+                let Some(batches) = with_schema(&batches, &schema) else {
                     continue;
                 };
                 hits.push(Item::Hit(batches));
@@ -1264,7 +1352,20 @@ fn take_from_cache(
                 }));
                 taken.insert(file.location.clone());
             }
-            Lookup::Busy => {}
+            Lookup::Busy(awaited) => {
+                let Ok(plan) = file_plan(input, matched, &file.splits, concurrency) else {
+                    continue;
+                };
+                if plan.schema() != schema {
+                    continue;
+                }
+                awaits.push(Item::Await {
+                    awaited,
+                    deadline,
+                    plan,
+                });
+                taken.insert(file.location.clone());
+            }
         }
     }
     let ordinary_files = (files.len() - taken.len()) as u64;
@@ -1281,13 +1382,23 @@ fn take_from_cache(
         return Ok(None);
     }
     // Per-file work first, so the files that need reading start while the
-    // partitions without ordinary work have nothing else to do.
+    // partitions without ordinary work have nothing else to do. Waiting comes
+    // last, so a run whose files another awaits computes them before it waits.
     let mut queue: VecDeque<Item> = fills.into();
     queue.extend(hits);
+    queue.extend(awaits);
     Ok(Some(CachedRun {
         ordinary,
         queue: Mutex::new(queue),
     }))
+}
+
+/// `batches` under `schema`, or `None` when they do not fit it.
+fn with_schema(batches: &[RecordBatch], schema: &SchemaRef) -> Option<Vec<RecordBatch>> {
+    batches
+        .iter()
+        .map(|batch| batch.clone().with_schema(Arc::clone(schema)).ok())
+        .collect()
 }
 
 /// `input` with its file scan listing only `splits`, one per partition, and its
