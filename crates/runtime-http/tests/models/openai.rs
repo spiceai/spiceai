@@ -753,11 +753,26 @@ async fn openai_test_chat_beta_requirements() -> Result<(), anyhow::Error> {
                 {"role": "tool", "tool_call_id": "call_1", "content": "-37"},
             ]);
 
+            // A client that sends a tool's result also declares the tool. Without it the model can
+            // answer that it has no weather data.
+            let client_tools = json!([{
+                "type": "function",
+                "function": {
+                    "name": "get_temperature",
+                    "description": "Get the current temperature of a city, in degrees Celsius.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }]);
+
             // Spice itself runs `list_datasets` for every request, so only `sql` shows that the model
             // called a tool.
-            for (messages, expected, uses_sql_tool) in [
-                (needs_a_tool, count.as_str(), true),
-                (has_a_tool_result, "37", false),
+            for (messages, tools, expected, uses_sql_tool) in [
+                (needs_a_tool, None, count.as_str(), true),
+                (has_a_tool_result, Some(client_tools), "37", false),
             ] {
                 for stream in [false, true] {
                     let case = format!("expected {expected}, stream={stream}");
@@ -778,6 +793,9 @@ async fn openai_test_chat_beta_requirements() -> Result<(), anyhow::Error> {
                         "messages": messages,
                         "stream": stream,
                     });
+                    if let Some(tools) = &tools {
+                        request["tools"] = tools.clone();
+                    }
                     if stream {
                         request["stream_options"] = json!({"include_usage": true});
                     }
