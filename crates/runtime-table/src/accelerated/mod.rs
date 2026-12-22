@@ -65,8 +65,10 @@ use snafu::prelude::*;
 use spicepod::metric::Metrics;
 use synchronized_table::SynchronizedTable;
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
+use tokio::sync::{RwLock, Semaphore, mpsc};
 use tokio::task::JoinHandle;
+use util::tracers::SpacedTracer;
+use util::warn_spaced;
 
 pub mod caching;
 pub mod caching_eviction;
@@ -107,6 +109,35 @@ pub use snapshots::SnapshotCreationConfig;
 /// The `federated_source` of an accelerated view, whose status is reported as a
 /// view's even before its plan is built.
 pub const VIEW_FEDERATED_SOURCE: &str = "view";
+
+/// The kind of component an acceleration serves, which decides where its status is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComponentKind {
+    Dataset,
+    View,
+}
+
+impl ComponentKind {
+    fn of_source(federated_source: &str) -> Self {
+        if federated_source == VIEW_FEDERATED_SOURCE {
+            Self::View
+        } else {
+            Self::Dataset
+        }
+    }
+
+    fn update_status(
+        self,
+        runtime_status: &status::RuntimeStatus,
+        name: &TableReference,
+        component_status: status::ComponentStatus,
+    ) {
+        match self {
+            Self::Dataset => runtime_status.update_dataset(name, component_status),
+            Self::View => runtime_status.update_view(name, component_status),
+        }
+    }
+}
 
 #[derive(Debug, Snafu)]
 pub enum Error {
@@ -187,6 +218,12 @@ pub enum Error {
     ))]
     ManualRefreshIsNotSupported {},
 
+    #[snafu(display("{}", replica_refresh_message(writer.as_deref(), own_instance)))]
+    RefreshOnReplica {
+        writer: Option<Arc<str>>,
+        own_instance: String,
+    },
+
     #[snafu(display(
         "Failed to refresh dataset {dataset_name}: a refresh cannot run in refresh_mode '{mode}'. Valid modes are 'full' or 'append'."
     ))]
@@ -227,6 +264,12 @@ pub enum Error {
         format_datafusion_error(source)
     ))]
     FailedToWriteData { source: DataFusionError },
+
+    #[snafu(display("{}", status::read_replica_refresh_message(dataset, recorded_address)))]
+    RefreshOnReadReplica {
+        dataset: String,
+        recorded_address: Arc<str>,
+    },
 
     #[snafu(display(
         "The accelerated table does not support delete operations. Use a different acceleration engine which supports delete operations. For details, visit: https://spiceai.org/docs/components/data-accelerators"
@@ -283,6 +326,15 @@ pub enum Error {
         format_datafusion_error(source)
     ))]
     FailedToRebuildIndex {
+        dataset_name: String,
+        source: DataFusionError,
+    },
+
+    #[snafu(display(
+        "Failed to rebuild the search index of dataset '{dataset_name}' from the committed acceleration, so `text_search` and `/v1/search` on this replica still miss rows the table holds. Retrying. For details, visit: https://spiceai.org/docs/features/search/full-text-search. Cause: {}",
+        format_datafusion_error(source)
+    ))]
+    FailedToFollowReplicaIndex {
         dataset_name: String,
         source: DataFusionError,
     },
@@ -363,6 +415,17 @@ impl AcceleratedTableBuilderError {
     }
 }
 
+/// Whether a table's source holds its rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SourceRows {
+    /// The source holds the table's rows, so a refresh may replace the table's with them.
+    #[default]
+    Held,
+    /// The source reads no rows: every row arrives by a write (`sink`, `otlp`), so a refresh
+    /// that replaces the table's rows with the source's would delete them all.
+    None,
+}
+
 // An accelerated table consists of a federated table and a local accelerator.
 //
 // The accelerator must support inserts.
@@ -383,6 +446,10 @@ pub struct AcceleratedTable {
     /// For an acceleration shared through one location: `true` while this
     /// instance may write it, which a table built as a replica never may.
     shared_writes: Option<tokio::sync::watch::Receiver<bool>>,
+    /// For a table built as a replica of a dataset its writer refreshes on
+    /// request: the instance that writes the acceleration, by instance ID.
+    replica_writer: Option<tokio::sync::watch::Receiver<Option<Arc<str>>>>,
+    read_replica_of: Option<Arc<str>>,
     initial_snapshot: parking_lot::Mutex<Option<refresh::InitialSnapshot>>,
     changes_drain: std::sync::OnceLock<runtime_acceleration::change_sink::Publication>,
     zero_results_action: ZeroResultsAction,
@@ -393,6 +460,8 @@ pub struct AcceleratedTable {
     disable_federation: bool,
     /// Controls where writes (INSERT INTO) are directed.
     write_mode: WriteMode,
+    /// Whether the source holds the table's rows.
+    source_rows: SourceRows,
     synchronized_with: Option<SynchronizedTable>,
     /// Child accelerators that should receive cached data when this parent stores new cache entries (caching mode only)
     synchronized_children: caching::SynchronizedChildren,
@@ -402,7 +471,11 @@ pub struct AcceleratedTable {
     cache_stale_if_error: StaleIfError,
     io_runtime: Handle,
     /// Mutex to protect concurrent access to the accelerator during cache/snapshot operations
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    /// Set when post-write external index synchronization fails after a base
+    /// table commit, forcing the next direct write to replay indexes from the
+    /// committed accelerator state.
+    needs_index_repair: Arc<AtomicBool>,
     /// Tracks in-flight revalidation requests to avoid duplicate upstream requests during SWR window
     in_flight_revalidations: caching::InFlightRevalidations,
     /// Timestamp (milliseconds since epoch) of the last `insert_into` operation.
@@ -411,6 +484,9 @@ pub struct AcceleratedTable {
     last_updated_at: Arc<AtomicI64>,
     /// Sender for batched cache writes. Only used in caching refresh mode.
     batch_write_tx: Option<caching::CacheWriteSender>,
+    /// What the connector this table was built from holds, as the runtime describes it
+    /// ([`Builder::source_contract`]).
+    source_contract: Option<Arc<dyn std::any::Any + Send + Sync>>,
     cluster_role: Option<ClusterRole>,
     /// Schema exposed to user-facing query planning when it differs from the
     /// underlying accelerator's storage schema. Currently set only in caching
@@ -424,6 +500,8 @@ pub struct AcceleratedTable {
     node_local: bool,
     /// See [`Builder::groups_appends_by`].
     append_grouping: Option<Arc<AppendGrouping>>,
+    /// See [`Builder::orders_concurrent_direct_writes`].
+    concurrent_direct_writes: bool,
 }
 
 /// How concurrent appends to an accelerated table may be written together (see
@@ -433,10 +511,17 @@ pub struct AppendGrouping {
     /// The columns the accelerator keeps one row per value of; empty when it
     /// keeps every row. No two appends written together share a value of them.
     pub key: Arc<[String]>,
-    /// Every column the accelerator may refuse a null in, `key` among them. An
-    /// append with a null in one is written alone: in a group, the accelerator
-    /// refusing it would fail every member.
+    /// Every column the accelerator may refuse a null in although its schema
+    /// allows one: the columns of `key`, and of the other keys it may resolve.
+    /// An append with a null in one is written alone: in a group, the
+    /// accelerator refusing it would fail every member.
     pub non_null: Arc<[String]>,
+    /// The partition key the accelerator computes for every row it writes,
+    /// one expression per `partition_by` entry; empty when it is not
+    /// partitioned. An append whose rows one of them fails on, as a cast of a
+    /// value that does not convert does, is written alone: in a group, the
+    /// write failing on it would fail every member.
+    pub partition_key: Arc<[datafusion::logical_expr::Expr]>,
 }
 
 impl std::fmt::Debug for AcceleratedTable {
@@ -502,12 +587,36 @@ pub enum SharedAcceleration {
         /// back to this instance before the change of role is seen.
         reload: Arc<dyn Fn() + Send + Sync>,
     },
+    /// Serve a replicated location without a source or writer on this location.
+    ReadReplica { recorded_address: Arc<str> },
     /// Another instance writes it: this one serves what that instance
     /// committed, starts no refresh, and is ready once `initial_load` holds the
     /// writer's record.
     Replica {
         initial_load: Arc<dyn runtime_checkpoint_api::BlobCheckpointStore>,
+        /// The instance that writes it, by instance ID; `None` while unknown.
+        writer: tokio::sync::watch::Receiver<Option<Arc<str>>>,
     },
+}
+
+/// Why a refresh is refused on a dataset this instance serves as a replica.
+/// `writer` is the instance that writes it and `own_instance` this one, by
+/// instance ID; `writer` is `None` while no writer is known. The writer is this
+/// instance's own ID while writing under that ID has not started here, for
+/// example while a writer lease a previous run left has not lapsed.
+fn replica_refresh_message(writer: Option<&str>, own_instance: &str) -> String {
+    const DOCS: &str = "https://spiceai.org/docs/components/data-accelerators/cayenne";
+    match writer {
+        Some(writer) if writer == own_instance => format!(
+            "This instance does not write the dataset yet under its instance ID '{own_instance}', for example while a writer lease a previous run left has not lapsed. Retry the refresh once this instance writes the dataset; it logs when it does. See: {DOCS}"
+        ),
+        Some(writer) => format!(
+            "Instance '{writer}' writes the dataset, and this instance only serves what it commits. Refresh the dataset on instance '{writer}'. See: {DOCS}"
+        ),
+        None => format!(
+            "This instance does not write the dataset; it only serves what the instance that writes it commits. Refresh the dataset on the instance that writes it. See: {DOCS}"
+        ),
+    }
 }
 
 /// Abort the refresh of a shared acceleration this instance writes as soon as
@@ -547,22 +656,130 @@ const STOPPED_REFRESH_RELOAD_RETRY: Duration = Duration::from_secs(5);
 /// completed.
 const SHARED_LOAD_POLL: Duration = Duration::from_secs(1);
 
+/// How often a replica repeats the same warning about following its writer's
+/// committed state, while the problem persists.
+const REPLICA_FOLLOW_WARNING_INTERVAL: Duration = Duration::from_mins(1);
+
 /// Mark a replica's dataset ready once the instance that writes its
 /// acceleration has recorded its completed initial load in the shared
-/// location. Until then the replica's scans are refused (`ready_state:
-/// on_load`) or served by the source, as during any initial load, rather than
-/// answered from a partial acceleration.
+/// location, then keep sidecar search indexes in step with that committed
+/// state. Until the writer load is recorded the replica's scans are refused
+/// (`ready_state: on_load`) or served by the source, as during any initial
+/// load, rather than answered from a partial acceleration. Ready waits for
+/// the first successful index replay so `text_search` and `/v1/search` never
+/// answer empty while `count(*)` is full.
 async fn wait_for_writer_load(
     initial_load: Arc<dyn runtime_checkpoint_api::BlobCheckpointStore>,
     refresher: Arc<refresh::Refresher>,
     runtime_status: Arc<status::RuntimeStatus>,
     dataset_name: TableReference,
+    kind: ComponentKind,
 ) {
     while !matches!(initial_load.get().await, Ok(Some(_))) {
         tokio::time::sleep(SHARED_LOAD_POLL).await;
     }
-    refresher.set_initial_load_completed(true);
-    runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
+
+    // One problem that persists (an unreachable location, a failing index) is
+    // retried every poll; report it once per interval rather than per retry.
+    let warnings = SpacedTracer::new(REPLICA_FOLLOW_WARNING_INTERVAL);
+
+    // Read before the first look at the indexes: a deferred source (an embedding
+    // connector's) that resolves after this read attaches indexes the first look
+    // misses, so the loop below re-prepares and replays once it sees the source
+    // resolved, even when that happens during the catch-up.
+    let mut source_pending = refresher.source_pending();
+    refresher.prepare_replica_indexes();
+    let mark_ready = || {
+        refresher.set_initial_load_completed(true);
+        kind.update_status(
+            &runtime_status,
+            &dataset_name,
+            status::ComponentStatus::Ready,
+        );
+    };
+    let mut last_revision = if refresher.has_replica_following_indexes() {
+        let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
+        mark_ready();
+        revision
+    } else {
+        // Nothing outside the acceleration to keep in step yet: Cayenne's own
+        // replica view refresh follows the head, at its idle cadence when no
+        // query runs. Readiness does not wait on the source.
+        mark_ready();
+        // Only indexes layered over a deferred source can attach later; follow
+        // them once that source resolves to a real provider.
+        if !source_pending || !refresher.resolve_deferred_source().await {
+            return;
+        }
+        source_pending = false;
+        refresher.prepare_replica_indexes();
+        if !refresher.has_replica_following_indexes() {
+            return;
+        }
+        catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await
+    };
+
+    // Set when a source that was pending resolves, and kept until a replay
+    // succeeds, so the indexes it attached are filled even if the follow or the
+    // replay on that tick fails.
+    let mut replay_due = false;
+    loop {
+        tokio::time::sleep(SHARED_LOAD_POLL).await;
+        if source_pending && !refresher.source_pending() {
+            source_pending = false;
+            replay_due = true;
+            refresher.prepare_replica_indexes();
+        }
+        match refresher.follow_committed_revision().await {
+            Ok(next_revision) if next_revision == last_revision && !replay_due => {}
+            Ok(next_revision) => match refresher.replace_sidecar_indexes_from_accelerator().await {
+                Ok(()) => {
+                    last_revision = next_revision;
+                    replay_due = false;
+                }
+                Err(error) => warn_spaced!(warnings, key = "replay", "{error}"),
+            },
+            // The head is unreadable, so a replay would scan it and roll back. Keep
+            // `last_revision` and `replay_due`: the next follow that succeeds replays.
+            Err(error) => warn_spaced!(
+                warnings,
+                key = "follow",
+                "Failed to follow the committed state of dataset '{dataset_name}', so this replica's search index may lag the table. Retrying. Cause: {error}"
+            ),
+        }
+    }
+}
+
+/// Replay sidecar search indexes from the committed acceleration until one
+/// replay succeeds, returning the revision confirmed before that replay.
+///
+/// The replay reads at least that revision, so a writer commit that lands
+/// during or after it reads as a newer revision on the next follow and is
+/// replayed then. Readiness never waits for the writer to stop committing.
+async fn catch_up_replica_indexes(
+    refresher: &refresh::Refresher,
+    dataset_name: &TableReference,
+    warnings: &SpacedTracer,
+) -> Option<u64> {
+    loop {
+        let before = match refresher.follow_committed_revision().await {
+            Ok(revision) => revision,
+            Err(error) => {
+                warn_spaced!(
+                    warnings,
+                    key = "follow",
+                    "Failed to follow the committed state of dataset '{dataset_name}', so this replica's search index may lag the table. Retrying. Cause: {error}"
+                );
+                tokio::time::sleep(SHARED_LOAD_POLL).await;
+                continue;
+            }
+        };
+        match refresher.replace_sidecar_indexes_from_accelerator().await {
+            Ok(()) => return before,
+            Err(error) => warn_spaced!(warnings, key = "replay", "{error}"),
+        }
+        tokio::time::sleep(SHARED_LOAD_POLL).await;
+    }
 }
 
 /// Record, once this instance has loaded an acceleration other instances
@@ -654,6 +871,7 @@ pub struct Builder {
     append_stream: Option<ChangesStream>,
     disable_federation: bool,
     write_to_accelerator_only: bool,
+    source_rows: SourceRows,
     dual_write: bool,
     write_back: bool,
     /// Connector-owned durable write-back delivery, when the source provides it.
@@ -689,13 +907,16 @@ pub struct Builder {
     is_s3_express_acceleration: bool,
     /// The acceleration engine's own type rewrites, forwarded to the refresh sink.
     engine_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
+    /// Lets a full refresh take a source schema change the dataset's
+    /// `on_schema_change` policy evolves.
+    source_schema_evolution: Option<refresh_task::SourceSchemaEvolution>,
     acceleration_layout: Option<runtime_acceleration::snapshot::AccelerationLayout>,
     cluster_role: Option<ClusterRole>,
     /// The acceleration is shared with other instances through one location;
     /// see [`SharedAcceleration`].
     shared: Option<SharedAcceleration>,
     user_facing_schema: Option<SchemaRef>,
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     /// Per-dataset `cdc_*` overrides drawn from `dataset.acceleration.params`.
     /// Layered over the process-global CDC config.
     cdc_param_overrides: Option<Arc<HashMap<String, String>>>,
@@ -704,6 +925,8 @@ pub struct Builder {
     append_cursor_store: Option<refresh_task::append_cursor::AppendCursorStore>,
     node_local: bool,
     append_grouping: Option<Arc<AppendGrouping>>,
+    concurrent_direct_writes: bool,
+    source_contract: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// Forwards committed append refreshes to the dataset's `DoExchange`
     /// subscribers.
     data_update_publisher: Option<runtime_acceleration::dataupdate::DataUpdatePublisher>,
@@ -740,6 +963,7 @@ impl Builder {
             synchronize_with: None,
             disable_federation: false,
             write_to_accelerator_only: false,
+            source_rows: SourceRows::default(),
             dual_write: false,
             write_back: false,
             write_back_deliverer: None,
@@ -763,9 +987,12 @@ impl Builder {
             acceleration_layout: None,
             is_s3_express_acceleration: false,
             engine_type_rewrites: &[],
+            source_schema_evolution: None,
             cluster_role: None,
             shared: None,
-            accelerator_write_mutex: Arc::new(Mutex::new(())), // can be overridden
+            accelerator_write_mutex: Arc::new(
+                runtime_acceleration::write_lock::AcceleratorWriteLock::new(),
+            ), // can be overridden
             user_facing_schema: None,
             cdc_param_overrides: None,
             data_update_publisher: None,
@@ -773,7 +1000,18 @@ impl Builder {
             append_cursor_store: None,
             node_local: false,
             append_grouping: None,
+            concurrent_direct_writes: false,
+            source_contract: None,
         }
+    }
+
+    /// Records what the connector the table is built from holds, in the runtime's own
+    /// terms, for the runtime to read back from the table ([`AcceleratedTable::source_contract`]).
+    /// It belongs to the table, so it holds whatever state the table's federated source is
+    /// in, including one a schema change left unresolved.
+    pub fn source_contract(&mut self, contract: Arc<dyn std::any::Any + Send + Sync>) -> &mut Self {
+        self.source_contract = Some(contract);
+        self
     }
 
     /// Override the schema reported by the resulting [`AcceleratedTable`] to
@@ -832,7 +1070,10 @@ impl Builder {
     }
 
     fn is_replica(&self) -> bool {
-        matches!(self.shared, Some(SharedAcceleration::Replica { .. }))
+        matches!(
+            self.shared,
+            Some(SharedAcceleration::Replica { .. } | SharedAcceleration::ReadReplica { .. })
+        )
     }
 
     pub fn acceleration_layout(
@@ -902,6 +1143,14 @@ impl Builder {
         self
     }
 
+    /// Marks the source as reading no rows: every row of the table arrives by a write
+    /// (`sink`, `otlp`). An on-demand refresh that would replace the table's rows with
+    /// the source's is then refused ([`AcceleratedTable::validate_refresh_overrides`]).
+    pub fn source_reads_no_rows(&mut self) -> &mut Self {
+        self.source_rows = SourceRows::None;
+        self
+    }
+
     /// Marks the table as holding only this node's own data, such as its task history.
     /// A cluster scheduler reads such a table itself; executors do not have its rows.
     pub fn node_local(&mut self) -> &mut Self {
@@ -917,6 +1166,16 @@ impl Builder {
     /// would store one after another, and counts the same superseded rows.
     pub fn groups_appends_by(&mut self, grouping: AppendGrouping) -> &mut Self {
         self.append_grouping = Some(Arc::new(grouping));
+        self
+    }
+
+    /// Let direct writes (`INSERT`, `UPDATE`, `DELETE`) run alongside each
+    /// other, holding the accelerator write lock shared rather than one at a
+    /// time; refresh, CDC, the cache writer and snapshots still exclude them.
+    /// Only for an accelerator that orders concurrent writes to one table
+    /// itself, as it would if they ran one after another.
+    pub fn orders_concurrent_direct_writes(&mut self) -> &mut Self {
+        self.concurrent_direct_writes = true;
         self
     }
 
@@ -1162,11 +1421,21 @@ impl Builder {
         self
     }
 
+    /// Lets each full refresh read the source's schema again and take a change the
+    /// dataset's `on_schema_change` policy evolves, as a restart would.
+    pub fn source_schema_evolution(
+        &mut self,
+        evolution: refresh_task::SourceSchemaEvolution,
+    ) -> &mut Self {
+        self.source_schema_evolution = Some(evolution);
+        self
+    }
+
     /// Mutex to protect concurrent access to the accelerator during insert/update/delete/cache/snapshot operations
     /// Shared with `DataConnector`, `Refresher` and `CachingAccelerationScanExec`.
     pub fn accelerator_write_mutex(
         &mut self,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     ) -> &mut Self {
         self.accelerator_write_mutex = accelerator_write_mutex;
         self
@@ -1410,6 +1679,7 @@ impl Builder {
                 .last_updated_at()
                 .map_or(AtomicI64::new(0), AtomicI64::new),
         );
+        let kind = ComponentKind::of_source(&self.federated_source);
         let mut refresher = refresh::Refresher::new(
             Arc::clone(&self.runtime_status),
             self.dataset_name.clone(),
@@ -1455,6 +1725,7 @@ impl Builder {
 
         refresher.with_s3_express_acceleration(self.is_s3_express_acceleration);
         refresher.with_engine_type_rewrites(self.engine_type_rewrites);
+        refresher.with_source_schema_evolution(self.source_schema_evolution);
         refresher.with_cdc_param_overrides(self.cdc_param_overrides);
         refresher.with_data_update_publisher(self.data_update_publisher);
 
@@ -1539,6 +1810,9 @@ impl Builder {
             None
         };
 
+        // Whether the writer of this dataset takes manual refreshes, which a
+        // replica then refuses by naming that writer.
+        let manually_refreshed = refresh_trigger.is_some();
         let (refresh_handle, refresh_trigger) = if replica || loaded_by_executors {
             // A replica starts no refresh: the instance that writes the
             // acceleration refreshes it, and the replica is ready once that
@@ -1547,11 +1821,13 @@ impl Builder {
             // Accelerated tables aren't loaded locally on the scheduler —
             // executors do. Don't start a refresh task, and leave the
             // dataset status as `Refreshing` (set by the caller before
-            // this point). The scheduler flips the dataset to `Ready`
-            // only after executors confirm via `PartitionsLoaded` acks
-            // that every assigned partition is loaded; see
-            // `runtime_cluster::PartitionLoadTracker` and the
-            // `PartitionsLoaded` handler in `cluster::service`.
+            // this point). For a partitioned acceleration the scheduler
+            // flips the dataset to `Ready` only after executors confirm via
+            // `PartitionsLoaded` acks that every assigned partition is
+            // loaded; see `runtime_cluster::PartitionLoadTracker` and the
+            // `PartitionsLoaded` handler in `cluster::service`. An
+            // unpartitioned acceleration gets no acks: each executor loads
+            // all of it, and the scheduler marks it `Ready` on registration.
             // Previously this branch flipped the dataset to `Ready`
             // immediately, which made `/v1/ready` claim the cluster was
             // queryable before any data had been loaded on executors.
@@ -1590,12 +1866,13 @@ impl Builder {
             handlers.push(refresh_handle);
         }
         match &self.shared {
-            Some(SharedAcceleration::Replica { initial_load }) => {
+            Some(SharedAcceleration::Replica { initial_load, .. }) => {
                 handlers.push(tokio::spawn(wait_for_writer_load(
                     Arc::clone(initial_load),
                     Arc::clone(&refresher),
                     Arc::clone(&self.runtime_status),
                     self.dataset_name.clone(),
+                    kind,
                 )));
             }
             Some(SharedAcceleration::Writer { initial_load, .. }) => {
@@ -1605,7 +1882,7 @@ impl Builder {
                     self.dataset_name.clone(),
                 )));
             }
-            None => {}
+            Some(SharedAcceleration::ReadReplica { .. }) | None => {}
         }
 
         // In caching mode, `on_zero_results` is effectively a no-op: the
@@ -1782,10 +2059,27 @@ impl Builder {
             shared_writes: match &self.shared {
                 Some(SharedAcceleration::Writer { writes, .. }) => Some(writes.clone()),
                 // A replica never writes the acceleration.
-                Some(SharedAcceleration::Replica { .. }) => {
-                    Some(tokio::sync::watch::channel(false).1)
-                }
+                Some(
+                    SharedAcceleration::Replica { .. } | SharedAcceleration::ReadReplica { .. },
+                ) => Some(tokio::sync::watch::channel(false).1),
                 None => None,
+            },
+            replica_writer: match &self.shared {
+                Some(SharedAcceleration::Replica { writer, .. }) if manually_refreshed => {
+                    Some(writer.clone())
+                }
+                Some(
+                    SharedAcceleration::Replica { .. }
+                    | SharedAcceleration::Writer { .. }
+                    | SharedAcceleration::ReadReplica { .. },
+                )
+                | None => None,
+            },
+            read_replica_of: match &self.shared {
+                Some(SharedAcceleration::ReadReplica { recorded_address }) => {
+                    Some(Arc::clone(recorded_address))
+                }
+                _ => None,
             },
             initial_snapshot: parking_lot::Mutex::new(initial_snapshot),
             changes_drain: std::sync::OnceLock::new(),
@@ -1796,6 +2090,7 @@ impl Builder {
             refresher,
             disable_federation: self.disable_federation,
             write_mode,
+            source_rows: self.source_rows,
             synchronized_with: self.synchronize_with,
             synchronized_children: Arc::new(RwLock::new(Vec::new())),
             cache_children_closed: Arc::new(AtomicBool::new(false)),
@@ -1804,6 +2099,7 @@ impl Builder {
             cache_stale_if_error: self.caching_stale_if_error,
             io_runtime: self.io_runtime,
             accelerator_write_mutex: self.accelerator_write_mutex,
+            needs_index_repair: Arc::new(AtomicBool::new(false)),
             in_flight_revalidations,
             last_updated_at,
             batch_write_tx,
@@ -1812,6 +2108,8 @@ impl Builder {
             fallback_retention_keep,
             node_local: self.node_local,
             append_grouping: self.append_grouping,
+            concurrent_direct_writes: self.concurrent_direct_writes,
+            source_contract: self.source_contract,
         };
         if let Some(prepared_child) = prepared_child {
             let rows = prepared_child.publish().map_err(|source| {
@@ -1884,6 +2182,7 @@ impl AcceleratedTable {
                 let claims = Arc::clone(&self.in_flight_revalidations);
                 let shared_writes = self.shared_writes.clone();
                 let accelerator = Arc::clone(&self.accelerator);
+                let runtime_status = Arc::clone(self.refresher.runtime_status());
                 let (sender, receiver) = tokio::sync::watch::channel(None);
                 self.io_runtime.spawn(async move {
                     let mut producer_failure = None;
@@ -1929,6 +2228,57 @@ impl AcceleratedTable {
                             Ok(())
                         }
                         (result, _) => result,
+                    };
+                    // A write's outcome could not be learned, so the table
+                    // refuses every write and query until it is reloaded, and
+                    // nothing it had not saved can be saved any more: its close
+                    // fails, whatever the error. None of those changes was
+                    // acknowledged to its source or its writer, and the table
+                    // that replaces this one reads what its catalog committed,
+                    // so the failure is expected, and failing the drain would
+                    // keep the dataset fenced until a restart. A close that
+                    // fails while every table still serves keeps the failure.
+                    let storage_result = match storage_result {
+                        Err(error)
+                            if write::dual_write::cayenne_refuses_work_until_reload(
+                                &accelerator,
+                            )
+                            .await =>
+                        {
+                            tracing::debug!(
+                                "Dataset '{dataset}' is reopened from what its location committed, so the changes it had not saved are dropped: {error}"
+                            );
+                            Ok(())
+                        }
+                        result => result,
+                    };
+                    // A change this table could not store, while its lease
+                    // could not be confirmed, failed its change stream: the
+                    // close returns that failure without saving what the
+                    // table buffered. In the object-native location those
+                    // changes settle, committed or failed, and the
+                    // location's state is read back, so none can land after
+                    // the table that replaces this one opens, and that table
+                    // holds every change that committed. Its source resumes
+                    // from the position committed with them: nothing it had
+                    // not saved was acknowledged. Elsewhere, for a failure
+                    // while the lease stayed confirmed, or while the state
+                    // stays unreadable, the failure keeps the dataset fenced.
+                    // At shutdown nothing replaces it, so it does not wait.
+                    let storage_result = match storage_result {
+                        Err(error)
+                            if !runtime_status.is_shutdown()
+                                && write::dual_write::cayenne_settle_before_replacement(
+                                &accelerator,
+                            )
+                            .await =>
+                        {
+                            tracing::debug!(
+                                "Dataset '{dataset}' is replaced by a table that reads what its location committed, so the changes it could not save are dropped: {error}"
+                            );
+                            Ok(())
+                        }
+                        result => result,
                     };
                     // The accelerator's own background maintenance — compaction,
                     // sweeps, checkpoints — is not a change producer, so nothing
@@ -2024,14 +2374,21 @@ impl AcceleratedTable {
     }
 
     /// Checks one-off refresh overrides against this dataset: the mode must be one an
-    /// on-demand refresh can run, and a `refresh_sql` must parse and select the
-    /// dataset's `time_column`, as the spicepod's `refresh_sql` must at startup.
+    /// on-demand refresh can run, and one that keeps the written rows of a table whose
+    /// source reads none, and a `refresh_sql` must parse and select the dataset's
+    /// `time_column`, as the spicepod's `refresh_sql` must at startup.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidRefreshOverrides`] describing the first problem found.
     pub async fn validate_refresh_overrides(&self, overrides: &RefreshOverrides) -> Result<()> {
+        self.refuse_read_replica_refresh()?;
         let refresh = self.refresh_params.read().await.clone();
+        if self.source_rows == SourceRows::None {
+            overrides
+                .validate_keeps_written_rows(&self.dataset_name, &refresh)
+                .context(InvalidRefreshOverridesSnafu)?;
+        }
         let has_primary_key = self.accelerator.constraints().is_some_and(|constraints| {
             !get_primary_keys_from_constraints(constraints, &self.accelerator.schema()).is_empty()
         });
@@ -2048,6 +2405,7 @@ impl AcceleratedTable {
     /// Returns an error if the table has no refresh trigger (it is not configured
     /// for refreshes) or the refresh task has already stopped.
     pub async fn trigger_refresh(&self, overrides: Option<RefreshOverrides>) -> Result<()> {
+        self.refuse_read_replica_refresh()?;
         if let Some(refresh_trigger) = self.refresh_trigger() {
             // Rejected here, before anything is queued, so the caller learns of it: the
             // worker would otherwise fail the refresh after the request was accepted.
@@ -2065,9 +2423,44 @@ impl AcceleratedTable {
                 }
                 .fail()?;
             }
+            if let Some(writer) = &self.replica_writer {
+                RefreshOnReplicaSnafu {
+                    writer: writer.borrow().clone(),
+                    own_instance: util::instance_id::instance_id(),
+                }
+                .fail()?;
+            }
             ManualRefreshIsNotSupportedSnafu.fail()?;
         }
 
+        Ok(())
+    }
+
+    /// Address of the original state location when this table serves a copy.
+    #[must_use]
+    pub fn read_replica_of(&self) -> Option<&Arc<str>> {
+        self.read_replica_of.as_ref()
+    }
+
+    fn refuse_read_replica_refresh(&self) -> Result<()> {
+        if let Some(recorded_address) = &self.read_replica_of {
+            return Err(Error::RefreshOnReadReplica {
+                dataset: self.dataset_name.to_string(),
+                recorded_address: Arc::clone(recorded_address),
+            });
+        }
+        Ok(())
+    }
+
+    fn refuse_read_replica_write(&self) -> DataFusionResult<()> {
+        if let Some(recorded_address) = &self.read_replica_of {
+            return Err(DataFusionError::Execution(
+                status::read_replica_write_message(
+                    &self.dataset_name.to_string(),
+                    recorded_address,
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -2082,6 +2475,7 @@ impl AcceleratedTable {
     ///
     /// Returns an error if the change stream has stopped.
     pub async fn trigger_reload(&self) -> Result<Option<RefreshCompletionWaiter>> {
+        self.refuse_read_replica_refresh()?;
         let (Some(trigger), Some(completion)) =
             (&self.reload_trigger, self.refresher.refresh_completion())
         else {
@@ -2104,6 +2498,19 @@ impl AcceleratedTable {
     #[must_use]
     pub fn get_federated_table_ref(&self) -> &Arc<FederatedTable> {
         &self.federated
+    }
+
+    /// The name of the dataset this table was built for, as the dataset loaded with it.
+    #[must_use]
+    pub fn dataset_name(&self) -> &TableReference {
+        &self.dataset_name
+    }
+
+    /// What the connector this table was built from holds ([`Builder::source_contract`]), when
+    /// the runtime recorded one of type `T`.
+    #[must_use]
+    pub fn source_contract<T: 'static>(&self) -> Option<&T> {
+        self.source_contract.as_deref()?.downcast_ref()
     }
 
     /// How a scan of this table must be served, given how far the initial
@@ -2161,7 +2568,9 @@ impl AcceleratedTable {
     /// behind it; not a stable API.
     #[doc(hidden)]
     #[must_use]
-    pub fn accelerator_write_lock(&self) -> Arc<Mutex<()>> {
+    pub fn accelerator_write_lock(
+        &self,
+    ) -> Arc<runtime_acceleration::write_lock::AcceleratorWriteLock> {
         Arc::clone(&self.accelerator_write_mutex)
     }
 
@@ -2259,6 +2668,15 @@ impl AcceleratedTable {
         &self.accelerator
     }
 
+    /// The storage provider when this scan can only be served directly from it.
+    #[must_use]
+    pub fn direct_scan_provider(&self) -> Option<&Arc<dyn TableProvider>> {
+        (self.refresh_mode != RefreshMode::Caching
+            && matches!(self.zero_results_action, ZeroResultsAction::ReturnEmpty)
+            && self.scan_readiness() == ScanReadiness::Accelerated)
+            .then_some(self.get_accelerator_ref())
+    }
+
     /// Get the list of synchronized child accelerators for caching mode.
     #[must_use]
     pub fn synchronized_children(&self) -> caching::SynchronizedChildren {
@@ -2270,6 +2688,7 @@ impl AcceleratedTable {
     /// Returns an error if `refresh_sql` does not plan against the dataset's schema,
     /// or the refresh task cannot be notified of the change.
     pub async fn update_refresh_sql(&self, mut refresh_sql: refresh::RefreshSQL) -> Result<()> {
+        self.refuse_read_replica_refresh()?;
         let dataset_name = &self.dataset_name;
 
         let mut refresh = self.refresh_params.write().await;
@@ -2308,6 +2727,7 @@ impl AcceleratedTable {
         &self,
         filters: Option<Vec<datafusion_expr::Expr>>,
     ) -> Result<()> {
+        self.refuse_read_replica_refresh()?;
         if let Some(scope) = &self.partition_scope {
             scope.set(
                 filters
@@ -2375,7 +2795,8 @@ impl AcceleratedTable {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        last_updated_at.store(now_ms, Ordering::Release);
+        // Concurrent direct writes stamp it too, so it only moves forward.
+        last_updated_at.fetch_max(now_ms, Ordering::AcqRel);
     }
 }
 
@@ -2570,9 +2991,11 @@ impl AcceleratedTable {
             None
         };
         let federated = Arc::clone(&self.federated);
+        // Bounded while the source has not been reached, so a fallback fails with why
+        // instead of waiting for the source to come back.
         let fallback_fn: FallbackAsyncTableProvider = Arc::new(move || {
             let federated = Arc::clone(&federated);
-            Box::pin(async move { federated.table_provider().await })
+            Box::pin(async move { federated.fallback_table_provider().await })
         });
 
         let plan: Arc<dyn ExecutionPlan> = match (is_caching_mode, &self.zero_results_action) {
@@ -2765,6 +3188,26 @@ impl AcceleratedTable {
     }
 }
 
+/// A scan of an accelerated table reads its acceleration in its place while the
+/// acceleration has loaded, is not a cache, and answers an empty result itself;
+/// while it reads the source (before the first load, on a scheduler) or may fall
+/// back to it, it does not.
+impl data_accelerator_api::AccelerationRead for AcceleratedTable {
+    fn acceleration_read_in_place(&self) -> Option<&Arc<dyn TableProvider>> {
+        if self.refresh_mode == RefreshMode::Caching
+            || !matches!(self.zero_results_action, ZeroResultsAction::ReturnEmpty)
+            || self.scan_readiness() != ScanReadiness::Accelerated
+        {
+            return None;
+        }
+        Some(&self.accelerator)
+    }
+
+    fn scan_output_schema(&self, projection: &[usize]) -> SchemaRef {
+        AcceleratedTable::scan_output_schema(self, Some(&projection.to_vec()))
+    }
+}
+
 impl AcceleratedTable {
     /// Hold `accelerator_write_mutex` for the whole of a direct user write, so
     /// it serializes against acceleration snapshot creation the way refresh,
@@ -2783,6 +3226,19 @@ impl AcceleratedTable {
     ///
     /// `superseded` holds the rows the write does not keep, recorded with the
     /// timestamp.
+    fn direct_write_indexes(&self) -> Vec<Arc<dyn spice_table::Index + Send + Sync>> {
+        // WriteBack requires explicit transactions whose staging is published at
+        // COMMIT; leave WriteBack on its existing transaction path.
+        if !self.write_mode.reaches_accelerator() || matches!(self.write_mode, WriteMode::WriteBack)
+        {
+            return Vec::new();
+        }
+        refresh_task::collect_all_indexes(&self.accelerator, &self.federated)
+            .into_iter()
+            .filter(|idx| idx.requires_external_sync())
+            .collect()
+    }
+
     fn guard_accelerator_write(
         &self,
         plan: Arc<dyn ExecutionPlan>,
@@ -2800,8 +3256,40 @@ impl AcceleratedTable {
         Arc::new(write::lock::AcceleratorWriteLockExec::new(
             plan,
             Arc::clone(&self.accelerator_write_mutex),
+            self.concurrent_direct_writes,
             last_updated_at,
             superseded,
+            self.dataset_name.clone(),
+        ))
+    }
+
+    fn guard_indexed_accelerator_write(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        state: &dyn Session,
+        indexes: Vec<Arc<dyn spice_table::Index + Send + Sync>>,
+        op: write::index_sync::DirectWriteIndexOp,
+        superseded: Option<Arc<util::session_state::SupersededRows>>,
+    ) -> Arc<dyn ExecutionPlan> {
+        if !self.write_mode.reaches_accelerator() || indexes.is_empty() {
+            return self.guard_accelerator_write(plan, superseded);
+        }
+
+        let last_updated_at = match self.write_mode {
+            WriteMode::WriteBack => None,
+            _ => Some(Arc::clone(&self.last_updated_at)),
+        };
+
+        Arc::new(write::index_sync::DirectWriteIndexSyncExec::new(
+            plan,
+            Arc::clone(&self.accelerator),
+            Arc::clone(&self.accelerator_write_mutex),
+            last_updated_at,
+            superseded,
+            Arc::clone(&self.needs_index_repair),
+            indexes,
+            op,
+            write::index_sync::capture_session_state(state),
             self.dataset_name.clone(),
         ))
     }
@@ -2951,6 +3439,7 @@ impl TableLayer for AcceleratedTable {
         input: Arc<dyn ExecutionPlan>,
         overwrite: InsertOp,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        self.refuse_read_replica_write()?;
         // In `refresh_mode: snapshot`, the accelerator is a read-only mirror
         // of the snapshot store. Accepting writes here would either be
         // silently overwritten by the next snapshot reload (data loss) or
@@ -2966,6 +3455,21 @@ impl TableLayer for AcceleratedTable {
         self.refuse_accelerator_only_write_on_scheduler("INSERT")?;
 
         self.stamp_unguarded_write();
+
+        let indexes = self.direct_write_indexes();
+        let captured = if indexes.is_empty() {
+            None
+        } else {
+            Some(Arc::new(write::index_sync::CapturedInsertBatches::new()))
+        };
+        let input: Arc<dyn ExecutionPlan> = match captured.as_ref() {
+            Some(captured) => Arc::new(write::index_sync::CaptureInputBatchesExec::new(
+                input,
+                Arc::clone(captured),
+                &indexes,
+            )),
+            None => input,
+        };
 
         let mut superseded = None;
         let plan = match &self.write_mode {
@@ -3024,7 +3528,20 @@ impl TableLayer for AcceleratedTable {
             )?,
         };
 
-        Ok(self.guard_accelerator_write(plan, superseded))
+        match captured {
+            Some(captured) if !indexes.is_empty() => Ok(self.guard_indexed_accelerator_write(
+                plan,
+                state,
+                indexes,
+                write::index_sync::DirectWriteIndexOp::Insert {
+                    op: overwrite,
+                    captured,
+                    superseded: superseded.as_ref().map(Arc::clone),
+                },
+                superseded,
+            )),
+            _ => Ok(self.guard_accelerator_write(plan, superseded)),
+        }
     }
 
     async fn delete_from(
@@ -3033,6 +3550,7 @@ impl TableLayer for AcceleratedTable {
         state: &dyn Session,
         filters: Vec<Expr>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        self.refuse_read_replica_write()?;
         if self.refresh_mode == RefreshMode::Snapshot {
             return Err(datafusion::error::DataFusionError::Execution(format!(
                 "deletes on accelerated table {} are not permitted when refresh_mode is 'snapshot'; the accelerator is driven exclusively from the snapshot store",
@@ -3050,6 +3568,13 @@ impl TableLayer for AcceleratedTable {
         }
 
         self.stamp_unguarded_write();
+
+        let indexes = self.direct_write_indexes();
+        let sync_filters = if indexes.is_empty() {
+            Vec::new()
+        } else {
+            filters.clone()
+        };
 
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => self.accelerator.delete_from(state, filters).await?,
@@ -3072,7 +3597,15 @@ impl TableLayer for AcceleratedTable {
             }
         };
 
-        Ok(self.guard_accelerator_write(plan, None))
+        Ok(self.guard_indexed_accelerator_write(
+            plan,
+            state,
+            indexes,
+            write::index_sync::DirectWriteIndexOp::Delete {
+                filters: sync_filters,
+            },
+            None,
+        ))
     }
 
     async fn update(
@@ -3082,6 +3615,7 @@ impl TableLayer for AcceleratedTable {
         assignments: Vec<(String, Expr)>,
         filters: Vec<Expr>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        self.refuse_read_replica_write()?;
         if self.refresh_mode == RefreshMode::Snapshot {
             return Err(datafusion::error::DataFusionError::Execution(format!(
                 "updates on accelerated table {} are not permitted when refresh_mode is 'snapshot'; the accelerator is driven exclusively from the snapshot store",
@@ -3091,6 +3625,13 @@ impl TableLayer for AcceleratedTable {
         self.refuse_accelerator_only_write_on_scheduler("UPDATE")?;
 
         self.stamp_unguarded_write();
+
+        let indexes = self.direct_write_indexes();
+        let (sync_assignments, sync_filters) = if indexes.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            (assignments.clone(), filters.clone())
+        };
 
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => {
@@ -3126,7 +3667,16 @@ impl TableLayer for AcceleratedTable {
             }
         };
 
-        Ok(self.guard_accelerator_write(plan, None))
+        Ok(self.guard_indexed_accelerator_write(
+            plan,
+            state,
+            indexes,
+            write::index_sync::DirectWriteIndexOp::Update {
+                assignments: sync_assignments,
+                filters: sync_filters,
+            },
+            None,
+        ))
     }
 
     async fn truncate(
@@ -3134,6 +3684,7 @@ impl TableLayer for AcceleratedTable {
         _below: &Arc<dyn TableProvider>,
         state: &dyn Session,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        self.refuse_read_replica_write()?;
         if self.refresh_mode == RefreshMode::Snapshot {
             return Err(datafusion::error::DataFusionError::Execution(format!(
                 "truncate on accelerated table {} is not permitted when refresh_mode is 'snapshot'; the accelerator is driven exclusively from the snapshot store",
@@ -3156,6 +3707,7 @@ impl TableLayer for AcceleratedTable {
 
         self.stamp_unguarded_write();
 
+        let indexes = self.direct_write_indexes();
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => self.accelerator.truncate(state).await?,
             WriteMode::WriteThrough => {
@@ -3167,7 +3719,13 @@ impl TableLayer for AcceleratedTable {
             }
         };
 
-        Ok(self.guard_accelerator_write(plan, None))
+        Ok(self.guard_indexed_accelerator_write(
+            plan,
+            state,
+            indexes,
+            write::index_sync::DirectWriteIndexOp::Truncate,
+            None,
+        ))
     }
 
     async fn scan_with_args<'a>(
@@ -3545,6 +4103,35 @@ impl Retention {
 mod construction_tests;
 #[cfg(test)]
 mod drain_tests;
+
+#[cfg(test)]
+mod replica_refresh_message_tests {
+    use super::replica_refresh_message;
+
+    #[test]
+    fn our_own_id_as_writer_names_the_wait_and_when_to_retry() {
+        assert_eq!(
+            replica_refresh_message(Some("spice-0"), "spice-0"),
+            "This instance does not write the dataset yet under its instance ID 'spice-0', for example while a writer lease a previous run left has not lapsed. Retry the refresh once this instance writes the dataset; it logs when it does. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    #[test]
+    fn another_writer_is_named_as_where_to_refresh() {
+        assert_eq!(
+            replica_refresh_message(Some("spice-1"), "spice-0"),
+            "Instance 'spice-1' writes the dataset, and this instance only serves what it commits. Refresh the dataset on instance 'spice-1'. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
+    #[test]
+    fn an_unknown_writer_is_not_named() {
+        assert_eq!(
+            replica_refresh_message(None, "spice-0"),
+            "This instance does not write the dataset; it only serves what the instance that writes it commits. Refresh the dataset on the instance that writes it. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -4164,7 +4751,11 @@ mod tests {
     /// does beside it.
     async fn table_with_write_lock(
         write_mode: WriteMode,
-    ) -> (AcceleratedTable, Arc<dyn TableProvider>, Arc<Mutex<()>>) {
+    ) -> (
+        AcceleratedTable,
+        Arc<dyn TableProvider>,
+        Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    ) {
         let schema = write_lock_test_schema();
         let source = Arc::new(
             data_components::arrow::write::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
@@ -4175,7 +4766,7 @@ mod tests {
                 .expect("accelerator table builds"),
         ) as Arc<dyn TableProvider>;
 
-        let write_mutex = Arc::new(Mutex::new(()));
+        let write_mutex = Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new());
 
         let mut builder = Builder::new(
             status::RuntimeStatus::new(),

@@ -92,7 +92,7 @@ this run's other combinations have reserved does not count toward that.
 | `--executor-image IMAGE` | The image a script's `cluster: { containers: true }` runs each executor in, with the `spiced` under test mounted in (default `ubuntu:26.04`; also `SPICESCRIPT_EXECUTOR_IMAGE`). The default has only the base libraries a Linux `spiced` built with the default features needs; a build that links more, such as unixODBC with the `odbc` feature, needs an image that has them, or every executor exits at start with `error while loading shared libraries`. A local image is used as is; another is pulled. |
 | `--jobs N` | Run up to N `spiced` processes at once (default 1). Every instance of every matrix combination is a job of its own, taking a slot per process, executors and sidecar included, and freeing it when it finishes. A combination that stops and starts a source its instances share, or whose variants work together (`run-variants: side-by-side`), runs its instances a step at a time as one job; a script with `defaults.exclusive` runs alone. Scripts ask for slots longest first, from recorded durations. Each script's output is printed when it finishes, with progress lines and the slowest scripts at the end. |
 | `--only-tag TAG` | Select only scripts with any of these tags (see [`tags:`](#scripts)); repeat for several. Applies to explicit files too, before `--partition`. |
-| `--exclude-tag TAG` | Exclude scripts with any of these tags; repeat for several. Exclusion wins over `--only-tag`. Tag flags print the selected and total counts; selecting zero scripts is an error, but an empty partition share is allowed. |
+| `--exclude-tag TAG` | Exclude scripts with any of these tags, and variants tagged with them (see [variants](#instances-variants-and-the-matrix)); repeat for several. Exclusion wins over `--only-tag`. Tag flags print the selected and total counts; selecting zero scripts is an error, but an empty partition share is allowed. |
 | `--runs-per-script N` | Run each selected script N times (default 1, at least 1), with fresh sources, namespaces, ports and work directories. Repetitions share the `--jobs` budget; exclusive scripts still run alone. Matrix combinations and selected variants run normally within each repetition, including comparisons and side-by-side execution. `--partition` selects scripts before repeating them. For N > 1, output identifies every repetition and ends with per-script pass rates and failure groups (including expected failures); pass rates and exit status use the expected-failures ledger independently for each repetition. `--log-capture` keeps each failing repetition separately, and `--results` adds repetition indices and script summaries. Cannot combine N > 1 with `--record-durations` or `--record-failures`, which would overwrite recordings. |
 | `--partition I/N` | Run only share I of N (1-based), for splitting a suite across CI jobs. Scripts go longest first, by recorded duration, to the share with the least work so far, so every job computes the same split and the shares take about as long. |
 | `--record-durations` | Write each script's run time, in whole seconds, to its `duration:` line. A script without a recorded duration is refused unless this is set, so a new script gets one when it's added. Record from a `--jobs 1` run. CI shards by these times, so refresh them from CI's own runs with `python3 test/spicescript/update_durations.py`, which writes each script's median over the newest merge-queue and `trunk_tests.yml` runs. |
@@ -215,14 +215,14 @@ as changing the script.
 | `kafka` | Redpanda (`v26.1.6`), with a topic prefix per instance. Tables are `<namespace>_<table>`, created with three partitions on first write. Connector params include bootstrap servers and PLAINTEXT security. |
 | `mongodb` | MongoDB (`9.0`) single-node replica set, with a database per instance. Connector params include its connection string. |
 | `dynamodb` | LocalStack (`4.9`), with a table-name prefix per instance. Tables are `<namespace>_<table>`, created on first write with a numeric or string HASH key and `NEW_AND_OLD_IMAGES` streams. Connector params include endpoint, region and test credentials. |
-| `rustfs` | An S3-compatible store with conditional writes, with a bucket per instance, managed with the `aws` CLI. `${sources.<name>.params}` holds the `s3_*` parameters. `.bucket`, `.endpoint`, `.key` and `.secret` serve other uses, such as a Cayenne data tier or a state location. `.shared_bucket` is one bucket every instance shares, for two variants that act as replicas over one state location. `latency: 20ms` puts a toxiproxy in front of the store that delays every response by that long; `.endpoint` and `.params` then go through it, while the harness's own requests (`assert-objects`) go to the store directly, as does `.direct_endpoint`. `source-exec` lines `proxy-disable` and `proxy-enable` cut every connection through the toxiproxy and refuse new ones, then allow them again, so an instance given `.endpoint` loses the store while one given `.direct_endpoint` keeps it. `latency: s3-standard` puts an Envoy there instead that delays each request as S3 Standard does: GET and HEAD by 10-30 ms, every other method (PUT, conditional PUT, POST, DELETE) by 40-80 ms. Every delay is inside those ranges, with no tail, so the profile models typical S3 latency, not its worst case; it cannot cut connections. |
+| `rustfs` | An S3-compatible store with conditional writes, with a bucket per instance, managed with the `aws` CLI. `${sources.<name>.params}` holds the `s3_*` parameters. `.bucket`, `.endpoint`, `.key` and `.secret` serve other uses, such as a Cayenne data tier or a state location. `.shared_bucket` is one bucket every instance shares, for two variants that act as replicas over one state location. `latency: 20ms` puts a toxiproxy in front of the store that delays every response by that long; `.endpoint` and `.params` then go through it, while the harness's own requests (`assert-objects`) go to the store directly, as does `.direct_endpoint`. `source-exec` lines `proxy-disable` and `proxy-enable` cut every connection through the toxiproxy and refuse new ones, then allow them again, so an instance given `.endpoint` loses the store while one given `.direct_endpoint` keeps it. `latency: s3-standard` puts an Envoy there instead that delays each request as S3 Standard does: GET and HEAD by 10-30 ms, every other method (PUT, conditional PUT, POST, DELETE) by 40-80 ms. Every delay is inside those ranges, with no tail, so the profile models typical S3 latency, not its worst case; it cannot cut connections. The Envoy writes one JSON line per request to its stdout (the proxy container's log: `t` start time in seconds, `m` method, `p` path, `r` Range, `c` status, `in` and `out` bytes, `d` duration in ms), flushed every second, so the last second of requests can be missing when the container stops. |
 | `files` | A directory per instance (`${sources.<name>.path}`) holding generated Parquet or CSV part files and literal text fixtures written by `source-exec`. |
-| `iceberg` | An Iceberg REST catalog over rustfs. `source-exec` and oracle queries run through the `duckdb` CLI attached to the catalog, so a script writes Iceberg with plain SQL and checks Spice against DuckDB reading the same tables. |
+| `iceberg` | An Iceberg REST catalog over rustfs. `source-exec` and oracle queries run through the `duckdb` CLI attached to the catalog, so a script writes Iceberg with plain SQL and checks Spice against DuckDB reading the same tables. `stop-source`, `start-source`, `pause-source` and `unpause-source` act on the S3 store while the REST catalog stays running. |
 | `sqlite` | A SQLite file per instance, seeded with `source-exec` and queried by the independent `sqlite3` CLI (`-json`, SQLite 3.35+). Install `adbc-driver-sqlite` and set `SPICESCRIPT_SQLITE_DRIVER` to its shared library. `.path` is the file and `.params` / `.adbc_params` hold the SQLite ADBC parameters. The oracle encodes values positionally with SQLite `typeof()` and `hex()`, preserving duplicate aliases, embedded NULs and BLOB bytes. |
 | `duckdb` | A DuckDB file per instance, written before `start` or while Spice is stopped. `${sources.<name>.params}` holds `duckdb_open`; `.path` is the file path and `.adbc_params` holds the DuckDB ADBC parameters. CLI and library are one DuckDB release (see **DuckDB releases**). |
 | `ducklake` | A DuckLake lake with its catalog in PostgreSQL, written with the CLI of one DuckDB release (see **DuckDB releases**). `version` is that release; the catalog runs the default PostgreSQL image. |
-| `docker` | Any image: `image`, `ports`, `env` (`${port.N}` is the host port of container port N), `command`, and `ready` (a shell command that succeeds once the container is ready). `source-exec` runs a shell command inside it and `source-query` returns the lines it prints. `host-network: true` lets the container reach `spiced` and the other sources on the host: on Linux it shares the host's network, elsewhere Docker routes to the host, and `${sources.<name>.host_from_container}` is the host's address from inside the container either way. Its `ports` are then free host ports: elsewhere each is published to the container port as usual, while on Linux nothing is published and the container must listen on `${port.N}` itself, so a container that listens on both N and `${port.N}` is reachable at `${sources.<name>.port.N}` on every platform, except from `spiced` under a rootless daemon, whose host network is its own namespace (a container `spiced` must reach stays on the bridge; see `container_ip` below). Useful for services such as Debezium Server. |
-| `mock-http` | An HTTP server whose routes the script sets with `source-exec`: `path`, and optionally `method`, `query`, `headers-match`, `status`, `headers`, `body`, `delay-ms`, `times`, `repeat` (the body is `body` that many times over, with any `{i}` in it replaced by each copy's index, so the copies differ as real records do) and `encoding: gzip` or `encoding: zstd` (the body is sent compressed, gzip at its best level or zstd at level 3, with `Content-Encoding`, for a response small on the wire that decodes to many times its size); `reset` removes them all. `source-query` reads what it received: `count <path>`, `log <path>`, `header <path> <name>`. `${sources.<name>.url}` is the instance's base URL; `.port` and `.prefix` build one that names the server another way (`http://localhost:${sources.api.port}${sources.api.prefix}`). |
+| `docker` | Any image: `image`, `ports`, `env` (`${port.N}` is the host port of container port N), `command`, and `ready` (a shell command that succeeds once the container is ready). `source-exec` runs a shell command inside it and `source-query` returns the lines it prints. `host-network: true` lets the container reach `spiced` and the other sources on the host: on Linux it shares the host's network, elsewhere Docker routes to the host, and `${sources.<name>.host_from_container}` is the host's address from inside the container either way. Its `ports` are then free host ports, probed on every interface when the container shares the host network: elsewhere each is published to the container port as usual, while on Linux nothing is published and the container must listen on `${port.N}` itself, so a container that listens on both N and `${port.N}` is reachable at `${sources.<name>.port.N}` on every platform, except from `spiced` under a rootless daemon, whose host network is its own namespace (a container `spiced` must reach stays on the bridge; see `container_ip` below). Useful for services such as Debezium Server. |
+| `mock-http` | An HTTP server whose routes the script sets with `source-exec`: `path`, and optionally `method`, `query`, `headers-match`, `status`, `headers`, `body`, `delay-ms`, `times`, `repeat` (the body is `body` that many times over, with any `{i}` in it replaced by each copy's index, so the copies differ as real records do) and `encoding: gzip` or `encoding: zstd` (the body is sent compressed, gzip at its best level or zstd at level 3, with `Content-Encoding`, for a response small on the wire that decodes to many times its size); `reset` removes them all. `source-query` reads what it received: `count <path>`, `log <path>`, `header <path> <name>`, and `json <path> <pointer>`: per request, the values a JSON Pointer (`*` fans out) reaches in its body, as one JSON array (`[]` when none; no value when the body is not JSON); `json <path> <pointer> last` for the last request only. `${sources.<name>.url}` is the instance's base URL; `.port` and `.prefix` build one that names the server another way (`http://localhost:${sources.api.port}${sources.api.prefix}`). |
 
 `partitionable: true` on a `mysql` source puts only `spiced`'s connector path through an in-process TCP proxy; harness traffic remains direct.
 During a partition, the proxy holds bytes in both directions, delays new upstream connections, and loses a source close.
@@ -298,11 +298,23 @@ with each other, and each ran the writes separately.
 **Variants** are [JSON merge patches](https://www.rfc-editor.org/rfc/rfc7386).
 `spicepod:` patches the whole spicepod, and `datasets:` patches datasets by name
 (`*` for all), since a merge patch replaces a list wholesale. A variant may also
-set `env:` for `spiced`, whose values take the same placeholders,
-`http-bind: every-interface` to serve HTTP on `0.0.0.0` rather than
-`127.0.0.1` (the runner still reaches it at `127.0.0.1`), and `when: { <matrix key>: <value> }` to exist only in some
-combinations. Variants run in alphabetical order, and the first is the one the
-others are compared with.
+set `env:` for `spiced`, whose values take the same placeholders, `listen: every-interface` to
+bind its HTTP, Flight, metrics and OpenTelemetry listeners to `0.0.0.0` instead of loopback (for
+what a listener beyond loopback serves; the runner still reaches it at loopback, and adds no
+`runtime.auth`), and `when: { <matrix key>: <value> }` to exist only in some
+combinations. A variant may also run differently from the others: `cluster:`
+(the shape of `defaults.cluster`) runs its instance as a scheduler with
+executors, and `sidecar:` (the shape of the script's; see
+[Sidecars](#sidecars)) puts a `spiced` of its own in front of it, so one
+script compares a single node with a cluster read through a sidecar. A
+step's `cluster:` then matches each instance on its own. `tags: [long]` on a
+variant leaves that variant out under `--exclude-tag long` (the merge queue)
+while the script's other variants run, and `--only-tag long` runs only the
+`long` variants of a script that is not itself `long`; a script with every
+variant left out does not run. `manual` works the same way, and `macos-smoke`
+selects whole scripts only. A `patch:` or `edit-spicepod`, which has a
+variant's shape, cannot set `cluster:`, `sidecar:` or `tags:`. Variants run
+in alphabetical order, and the first is the one the others are compared with.
 
 A variant may name a shared variant instead of writing the patch:
 `cayenne: cayenne-file`. Shared variants are defined, each as its full patch, in
@@ -333,8 +345,22 @@ deprecated `runtime.mcp.allowed_hosts`, when only that is set), or starts it. A 
 lets it in, or whose `Host` policy a `--set-runtime` override decides, is given as written, and so
 is every `spiced` whose `--version` is before 2.5, which has no such policy and refuses
 `runtime.allowed_hosts`, whether it is a `--spiced` target or the release `from:` or `--from` names),
-`${script.dir}`, `${pki.dir}` (this run's node mTLS CA and certificates: `ca.crt`, `scheduler.crt`/`.key`, `executor.crt`/`.key`, generated when the run starts).
+`${instance.api_key}` (a read-write API key of the instance's own, for a client the runner cannot
+hand the script's key, such as a CDC sink in a container), `${script.dir}`, `${pki.dir}` (this run's node mTLS CA and certificates: `ca.crt`, `scheduler.crt`/`.key`, `executor.crt`/`.key`, generated when the run starts).
 Spice's own `${secrets:…}` and `${env:…}` pass through to `spiced`.
+
+When the runner itself binds `spiced` beyond loopback (for a rootless Docker daemon, or in a
+bridge container), `spiced` serves a caller without credentials read-only there, so a spicepod
+without `runtime.auth` gets one: `${instance.api_key}` as its only, read-write, key, which every
+step that names no other key sends. Elsewhere the key is unused, and a spicepod without
+`runtime.auth` stays without it. A client in a container must send the key too. Debezium Server
+3.1's HTTP sink cannot (a header set with the `InsertHeader` transform arrives JSON-encoded, and
+its JWT option sends `Bearer: <token>`), so the scripts that run it (`debezium-direct.yaml`,
+`debezium-offset-recovery.yaml`, `feed-chaos.yaml`) start a small relay in the Debezium container
+(`ApiKeyRelay.java`, which the container's `command` writes): Debezium posts to the relay on the
+container's loopback, and the relay forwards to `spiced` with `X-API-Key` added, as a sidecar
+proxy adding a credential would. A request the relay cannot forward is dropped, so Debezium sees
+the connection fail, as it would posting to `spiced` directly.
 
 ### Steps
 
@@ -348,19 +374,19 @@ Spice's own `${secrets:…}` and `${env:…}` pass through to `spiced`.
 | `downgrade: {}` | Like `restart`, but starts the binary the instance started on, the release `from:` or `--from` names: a rollback after an `upgrade`. |
 | `wait-ready: { timeout }` | Wait for `/v1/ready`. |
 | `edit-spicepod: <patch>` | Rewrite the running instance's spicepod (for `--pods-watcher-enabled`). |
-| `start-source`, `stop-source`, `pause-source`, `unpause-source: <name>` | Control a source container; it keeps its host port across a stop. |
+| `start-source`, `stop-source`, `pause-source`, `unpause-source: <name>` | Control a source container; it keeps its host port across a stop. On a `rustfs` source with `latency:`, a stop and start take its proxy with it, configured again; a pause freezes the store alone, so connections through the proxy open and get no answer. Each may also be a `load` fault. |
 | `partition-source`, `heal-source: <name>` | Partition or restore a `partitionable` source's connector path; see the MySQL source description above. |
 | `stall-source: <name>`, `throttle-source: { <name>: <bytes per second> }`, `unthrottle-source: <name>` | Stall the open connections, or cap or uncap the bandwidth, of a `partitionable` source's connector path. |
-| `source-exec: { <name>: <sql, list, or { file }> }` | Run statements on a source, in this instance's database. On an object store (`rustfs`), one command per line in the instance's bucket: `delete-first <prefix> <contains>` and `truncate-first <prefix> <contains>` delete, or keep the first half of, the first key in key order under the prefix that contains the text; `copy <from-prefix> <to-prefix>` copies every object under a prefix, and `delete-prefix <prefix>` deletes them; `proxy-disable` and `proxy-enable` control a `latency:` store's proxy. `source-query` on an object store answers `lease-holders <bucket> <prefix>`: how many Cayenne writer leases each instance holds in the state location at that prefix of that bucket (pass `${sources.<name>.shared_bucket}`), one `writes` row per holder, largest first. |
+| `source-exec: { <name>: <sql, list, or { file }> }` | Run statements on a source, in this instance's database. On an object store (`rustfs`), one command per line in the instance's bucket: `delete-first <prefix> <contains>` and `truncate-first <prefix> <contains>` delete, or keep the first half of, the first key in key order under the prefix that contains the text (add `shared` after the arguments to make `delete-first` use the shared bucket); `copy <from-prefix> <to-prefix>` copies every object under a prefix, and `delete-prefix <prefix>` deletes them. `replicate <from-prefix> <to-prefix> [exclude=<substring>]…` runs one synchronous pass between two disjoint prefixes in the shared bucket. It copies missing objects and objects with different ETags, and deletes destination-only objects. An excluded substring protects matching relative keys from copies and deletes; `proxy-disable` and `proxy-enable` control a `latency:` store's proxy. `source-query` on an object store answers `lease-holders <bucket> <prefix> [<dataset>,<dataset>...]...`: how many Cayenne write units each instance holds in the state location at that prefix of that bucket (pass `${sources.<name>.shared_bucket}`), one `writes` row per holder, largest first. After the prefix, name each change source's consumer that several datasets share (such as one replication slot) and its datasets as `<consumer>=<dataset>,<dataset>...`, where `<consumer>` is the slug in its lease's file name (`postgres-slot-<slot>`, with `_` as `-`): the consumer's lease is their one unit while one instance holds it and every member's own lease, and otherwise each of those leases counts as a unit, so a split, half-handed or incomplete consumer never looks balanced. |
 | `write: { <source>: <sql or list> }` | Execute PostgreSQL DML on the required `mirror: <postgres source>` and apply its row images to the target. `key: <column>` defaults to `id`. |
-| `source-query: { <name>: <sql> }` | Ask a source directly and check `expect: { rows }`. |
+| `source-query: { <name>: <sql> }` | Ask a source directly and check `expect: { rows }` or `expect: { count }` (an exact number, `'>=N'`, or `'<=N'`). On `rustfs`, `keys-only-in <prefix> <other-prefix> [contains=<substring>] [instance]` returns the sorted relative keys present under the first prefix and absent under the second. It compares prefixes in the shared bucket by default. Add `instance` to compare prefixes in the instance's own bucket. Swap the prefixes to check the reverse direction. |
 | `generate: { <source>: <table spec> }` | Create a table of seeded generated rows (see below); `mirror: <source>` loads the same rows into a database. |
 | `dbgen: { scale, into: [<source>…] }` | Load TPC-H, generated with the `duckdb` CLI and cached. |
 | `query: <sql>` | Run SQL over Flight and check the answer (see Checking answers). |
 | `spice-exec: <sql>` | Run a statement through `/v1/sql` (accepts `BEGIN; …; COMMIT;`); `expect-error`. `times: n` runs it n times in a row, `${i}` in it the run's number from 1, and prints the [latency](#latency). |
 | `flight-put: { dataset, rows \| from-source }` | Write rows with Flight `DoPut`; `times: n` repeats it. |
 | `flight-exec: <sql>` | Flight SQL `ExecuteUpdate`; `count: n` affected rows. `times: n` as for `spice-exec`, with `count` checked on each run. |
-| `http: { path, method, query, headers, body, api-key }` | One request; `query:` maps URL parameters, which are encoded and appended to `path`. `expect: { status, headers, lacks-headers, body-contains, body-matches, body-lacks, json }`; `json` checks the body as JSON (see [JSON responses](#json-responses)). `expect: { refused: true }` requires that nothing accepts the connection. `capture: { <name>: <JSON Pointer> }` keeps one value of the JSON body, once the expectations hold, for later steps to use as `${captured.<name>}` in a path, query, header or body: `capture: { id: /queries/0/query_id }`, then `path: '/v1/queries/${captured.id}/cancel'`. |
+| `http: { path, method, query, headers, body, api-key }` | One request; `query:` maps URL parameters, which are encoded and appended to `path`. `expect: { status, headers, headers-match, lacks-headers, body-contains, body-matches, body-lacks, json }`; an expected header holds when a value of it contains the text given (placeholders expanded), so `''` requires only that it is sent; `headers-match: { <name>: <pattern> }` requires a value matching the pattern (`'^1$'` for an exact value); `json` checks the body as JSON (see [JSON responses](#json-responses)). `expect: { refused: true }` requires that nothing accepts the connection. `capture: { <name>: <JSON Pointer> }` keeps one value of the JSON body, once the expectations hold, for later steps to use as `${captured.<name>}` in a path, query, header or body: `capture: { id: /queries/0/query_id }`, then `path: '/v1/queries/${captured.id}/cancel'`. `background: <id>` sends the request once and goes on without waiting for the response, so later steps can act while it is outstanding (kill the instance it waits on, for one); `stop-background: <id>` then waits for the response (up to 10 min) and checks `expect` (no `eventually`, `consistently`, `refused` or `capture`). |
 | `spice: [args…]` | Run the `spice` CLI against the instance, in the instance's directory (so `spice dataset configure` edits its `spicepod.yaml`); `input` is written to its standard input, for an interactive command's prompts; `output-contains`, `expect-error`. A spicepod the command changes becomes that of the tier the step reaches (the upstream's, or the sidecar's on `on: sidecar`), so a later `start` or `restart` keeps the change. |
 | `refresh: <dataset>` | Trigger a refresh and wait for it to finish; `expect-error`; `wait: false` only triggers it. `times: n` refreshes n times in a row and prints the [latency](#latency) of each, from the trigger until it is seen finished (polled every 10 ms); `drive: { <source>: <sql> }` beside it runs a statement on the source before each, untimed, `${i}` in it the refresh's number, so each refresh has new rows to load. |
 | `explain: <sql>` | `EXPLAIN` (`analyze: true`), requiring `contains:` fragments or the absence of `omits:` ones. |
@@ -368,13 +394,13 @@ Spice's own `${secrets:…}` and `${env:…}` pass through to `spiced`.
 | `assert-log: { contains, lacks, count, clean, allow }` | Check the instance's `spiced.log` with regular expressions; `count: { <pattern>: N \| '>=N' }`. |
 | `assert-files: { contains, lacks, lacks-dirs, unchanged-since }` | Check files under the instance's directory, by path relative to it (files only, not empty directories); `lacks-dirs` checks directories, empty ones included, as `<path>/`; `unchanged-since: <id>` requires every file a `mark-files: <id>` recorded to still be there with the same contents (files added since are allowed). |
 | `wipe-instance-dir: { keep }` | Delete everything `spiced` wrote in the instance's directory (`.spice/`, data and metastore files), as if the instance had lost its disk, keeping the spicepod, `spiced.log` and the `keep` paths (relative to the directory, such as a local state location). Refused while `spiced` or an executor runs; put `stop` or `kill-spiced` before it. |
-| `assert-objects: { source, prefix, contains, min, max }` | Require objects under a prefix of an object store or files source; `contains` counts only keys containing that text. `min` defaults to 1, or to 0 when `max` is given (`max: 0` requires none). |
+| `assert-objects: { source, prefix, contains, min, max, last-max-bytes }` | Require objects under a prefix of an object store or files source; `contains` counts only keys containing that text. `min` defaults to 1, or to 0 when `max` is given (`max: 0` requires none). `last-max-bytes` also requires the last matching key in key order to be at most that many bytes: the newest of objects named by a zero-padded number, such as a Cayenne log's `checkpoints/<commit>`. |
 | `sample-objects: { source, prefix, contains, every, for, max-objects, max-bytes }` | Sample the count and total bytes of the objects under a prefix every `every` for `for` (at least six samples), as a series printed with the step. Fails when a sample is over `max-objects` or `max-bytes`, or when the series trends upward: the peak of its last third is more than a quarter (and at least one) above the peak of its middle third. Pair it with a `background` writer for a fixed-rate run. |
-| `mark-metrics: <id>` | Keep a `/metrics` scrape for a later `wait-metric … since:`. |
+| `mark-metrics: <id>` | Keep a `/metrics` scrape for a later `wait-metric … since:`. `spiced` allows 1,200 scrapes a minute, and `wait-metric` scrapes every 50 ms. A scrape `spiced` refuses (`429`) waits out `Retry-After` and scrapes again, for up to 90 s, even past a shorter `timeout:`; any other failure status fails the step rather than reading as a scrape with no series. |
 | `mark-files: <id>` or `{ id, matching }` | Record the size and contents of every file under the instance's directory (but `spicepod.yaml` and `spiced.log`), or of those whose relative path matches a `matching` pattern, for a later `assert-files: { unchanged-since: <id> }`. Fails when it records nothing. |
-| `wait-metric: { name, labels, above \| below \| increases \| increased-by \| absent, since, timeout, drive }` | Wait for a series to meet a condition; `absent: true` waits until no series with that name and labels is published. `drive` writes new data each round while waiting, for conditions (such as a compaction) that need new data rather than time. |
-| `background: { id, query \| source-exec \| lag, concurrency, every, expect, measure }` | Loop a query or a source write until `stop-background: <id>`. `expect: { column: value }` is an invariant every answer must keep. `measure: <column>` (or `{ column, below }`) samples a numeric column of every answer of a `query`; `stop-background` prints the samples' count, P99, P99.9 (each `n/a` below 1,000 and 10,000 samples, as for latencies) and maximum, and fails when one reached `below`. `${round}` counts iterations, and `${now_us}` is the host's time in microseconds as each starts, for a writer to stamp rows with. `lag: <sql>` polls Spice every `every` for [change lag](#change-lag). |
-| `stop-background: { id, allow, expect-samples, writer }` | Stop it; fails on any error not matching `allow`. Prints the iteration count, the [latency](#latency) of every iteration and the commonest allowed errors. For a `lag` sampler, `expect-samples: { <source>: <sql> }` is the number of changes it must have sampled, and `writer: <id>` a background stopped before it whose iteration latencies it prints. |
+| `wait-metric: { name, labels, above \| below \| increases \| increased-by \| increased-at-most \| absent, since, timeout, drive }` | Wait for a series to meet a condition. `increases: true` waits for the series to rise above its value at `mark-metrics: since`, an absent series there counting as 0 (or above its value when the step started); `increased-by: n` waits for a rise of exactly `n` since `mark-metrics: since` (or since the step started); `increased-at-most: n` checks once that the series rose by at most `n` since its required `since` mark, an absent series counting as 0 at either end; `absent: true` waits until no matching series is published. Rise conditions print the rise beside the value (`reads = 14 (+4 since \`mark-metrics: before\`)`). `drive` writes new data each round while waiting, for conditions (such as a compaction) that need new data rather than time; `increased-at-most` takes none. |
+| `background: { id, query \| source-exec \| lag \| otlp-logs \| otlp-metrics, concurrency, every, expect, measure }` | Loop a query or a source write until `stop-background: <id>`. `otlp-logs: { exports, records }` instead sends `exports` OTLP/HTTP log exports (JSON, to `/v1/logs`) of `records` records each, shared out among the `concurrency` loops; each record's body is `<variant>/<id>/<export>/<record>`, unique in the script. Its `stop-background` waits for all of them (up to 10 min) instead of stopping them, and fails on any export not accepted unless `allow` or `known` matches its error (a `known` match still fails the step, with the known-failure message), so without them a passing one means the instance acknowledged exactly `exports` x `records` records. It then sets `${captured.<id>_acked_records}` (records acknowledged) and `${captured.<id>_acked_exports}` (the acknowledged exports' numbers, comma-separated, `-1` for none) for later checks. `otlp-metrics: { exports, points }` sends OTLP/HTTP metric exports (JSON, to `/v1/metrics`) the same way, each one gauge named `<variant>/<id>/<export>` with `points` data points numbered by their `point` attribute, and sets `${captured.<id>_acked_points}` instead of `_acked_records`. `expect: { column: value }` is an invariant every answer must keep. `measure: <column>` (or `{ column, below }`) samples a numeric column of every answer of a `query`; `stop-background` prints the samples' count, P99, P99.9 (each `n/a` below 1,000 and 10,000 samples, as for latencies) and maximum, and fails when one reached `below`. `${round}` counts iterations, and `${now_us}` is the host's time in microseconds as each starts, for a writer to stamp rows with. `lag: <sql>` polls Spice every `every` for [change lag](#change-lag). |
+| `stop-background: { id, allow, known, expect-samples, writer }` | For an `http` step's `background`, wait for its response and check it. Otherwise stop it; fails on any error not matching `allow`. `known` patterns name a known defect, for a known-failing script: an error matching one is set aside like an allowed one, so any other error still fails the step first, and when there is no other, the step fails once with `<n> of <m> iterations failed with the known failure; first: …`, which its ledger entry records. Prints the iteration count, the [latency](#latency) of every iteration and the commonest allowed errors. For a `lag` sampler, `expect-samples: { <source>: <sql> }` is the number of changes it must have sampled, and `writer: <id>` a background stopped before it whose iteration latencies it prints. |
 | `load: { queries \| corpus, clients, duration \| count, expect, faults, recover-within, … }` | Queries from many clients at once, every answer checked, with faults applied while they run (see [Load](#load)). |
 | `kill-executor: n`, `start-executors: {}`, `add-executor: {}` | Cluster: kill executor n, restart the stopped ones, or start a spare (`defaults.cluster.spare`). |
 | `corpus: <file.sql>` | One `query` per statement in the file (see Corpora). |
@@ -513,12 +539,13 @@ spicepod:                            # the upstream: a server, or with --cluster
   datasets:
     - { from: 'postgres:public.orders', name: orders, params: '${sources.src.params}' }
 sidecar:
-  spicepod:                          # the application's sidecar
+  spicepod:                          # the application's sidecar; omitted, it reads each upstream dataset
     datasets:
       - from: spice.ai:orders
         name: orders
         params: { spiceai_endpoint: 'http://127.0.0.1:${instance.flight_port}' }
-  args: []                           # after --role sidecar
+  role: sidecar                      # or server
+  args: []                           # after --role
   env: {}
   api-key: ~                         # what the runner presents to the sidecar
 steps:
@@ -529,9 +556,19 @@ steps:
 ```
 
 `sidecar:` runs a second `spiced` beside every instance, with `--role sidecar`
-and its own spicepod, whose datasets read the instance (the *upstream*):
+and its own spicepod, whose datasets read the instance (the *upstream*).
+`role: server` runs it with `--role server` instead: an ordinary runtime in
+front of the upstream, whose `spice.ai:` datasets federate each query to it
+as SQL over Flight SQL rather than as a Substrait plan. A variant's own
+`sidecar:` replaces the script's for that variant, and the rest of this
+section holds for it too. Without a `spicepod`, the sidecar reads every
+dataset of the upstream's spicepod by the same name, as a `spice.ai:`
+dataset presenting the key the upstream requires; it is made once, from the
+spicepod the instance starts with, so a dataset a later `patch:` adds is not
+in it. A shared variant can then name the sidecar alone (`cluster-flight`
+and `cluster-sidecar` in `variants.yaml`). In the sidecar's spicepod,
 `${instance.flight_port}` is the port the upstream serves Flight on (the
-scheduler's under `--cluster`), and every other placeholder resolves as in
+scheduler's on a cluster), and every other placeholder resolves as in
 the upstream's spicepod. The sidecar always runs the binary under test, also
 before an `upgrade`, since a release may have no sidecar role. It keeps its
 directory, log (`<instance>/sidecar/spiced.log`) and ports across restarts,
@@ -551,7 +588,11 @@ meaning there:
 | `restart`, `upgrade` | Restart the upstream under the running sidecar, then start the sidecar if a `stop` stopped it. |
 | `kill-executor`, `start-executors`, `add-executor` | Act on the upstream's executors. |
 
-`on: upstream` sends any other step to the upstream instead: a query there is
+A query's `sends`, `keeps` and `plan-*` checks read the plan of the
+`spiced` the query reaches: through a sidecar, the sidecar's, which sends its
+reads to the upstream rather than SQL to a source. Name the variants a
+`sends` or `keeps` check is for (`-- sends backend=postgres&default: …`)
+when others read through a sidecar. `on: upstream` sends any other step to the upstream instead: a query there is
 an oracle for the same query through the sidecar (`id:` on one, `expect: {
 same-as }` on the other). `on: sidecar` makes `start`, `stop`, `kill-spiced`,
 `restart` and `wait-ready` act on the sidecar alone. A step that reaches no
@@ -612,9 +653,14 @@ instance (`on:` chooses).
   connection, which reconnects by itself.
 - **Faults** are steps (`start`, `stop`, `kill-spiced`, `restart`,
   `upgrade`, `wait-ready`, `kill-executor`, `start-executors`,
-  `add-executor`) with an `at:` offset, run in order of `at` (or once the
+  `add-executor`, `start-source`, `stop-source`, `pause-source`,
+  `unpause-source`) with an `at:` offset, run in order of `at` (or once the
   one before finishes), on the instance as the steps around the load see it;
-  each takes `on:`, `cluster:`, `when:`, `only:` and `except:`. Faults need a
+  each takes `cluster:`, `when:`, `only:` and `except:`, and those that reach
+  a `spiced` take `on:`. A source fault acts on the source the instances
+  share, as its step does, so a script with one runs its instances in
+  lockstep; when several instances run the load at once, the first to reach
+  the fault changes the source and the rest find it changed. Faults need a
   `duration` and `recover-within`. A fault that fails stops the load and
   fails the step.
 - **Output.** The step reports its queries, right answers per second, and
@@ -838,7 +884,7 @@ top-level `ORDER BY … LIMIT`, with ties at the cutoff allowed and floats withi
   `corpus`, `eventually` is one limit for all its queries, counted from the
   first: each retries until then, and one reached after it gets one attempt.
 - **Empty answers.** `expect-empty: true` is required for an empty answer.
-- **Errors.** `expect-error: true` or `"<text>"` expects a rejection.
+- **Errors.** `expect-error: true` or `"<text>"` expects a rejection. Placeholders (`${instances.b.id}`, …) in the text are expanded as in the SQL, as they are in an `http` step's `body-contains` and expected `headers`.
 - **Prepared statements.** `parameters: [...]` (including `{binary: "00ff"}` for bytes in hexadecimal) runs the query as a Flight SQL
   prepared statement; `flight-session: <name>` keeps a Flight SQL session.
 
@@ -900,6 +946,11 @@ that matches nothing fails instead of passing vacuously. `count: N`, `'>=N'` or
 `count: '>=1'` is "some row", `count: 0` is "no row". Like the other
 expectations, `json` retries under `eventually` and `consistently`.
 
+Strings in `equals` expand `${…}` placeholders, as a path or body does:
+`{ pointer: /0/writer, equals: '${instances.b.id}' }`. When any assertion
+fails, the failure ends with the whole body, pretty-printed and cut at 16,000
+characters, so it shows everything the assertions saw.
+
 ### Structural plan checks
 
 A `query` or `corpus` step can require every source to read Cayenne or the
@@ -958,15 +1009,18 @@ Spice's own readers. For example:
       table: orders
       rows: 2000000
       seed: 7
-      primary-key: o_id
+      primary-key: OrderId
       columns:                                     # a list: the table keeps this order
-        - { name: o_id,   sequence: 1 }
+        - { name: OrderId, sequence: 1 }
         - { name: cust,   int: [1, 50000] }
         - { name: status, choice: [O, F, P] }
         - { name: total,  decimal: { range: [0, 10000], scale: 2 }, nulls: 0.01 }
         - { name: placed, timestamp: ['2024-01-01', '2025-01-01'] }
         - { name: note,   text: [5, 40], nulls: 0.1 }
 ```
+
+The generator quotes column names in each source's dialect (double quotes,
+backticks for MySQL and ClickHouse), so `OrderId` keeps its case.
 
 Kinds: `sequence`, `int`, `bigint`, `float`, `decimal`, `choice`, `text`,
 `bool` (probability of true), `date`, `timestamp`; any column takes `nulls`.
@@ -981,6 +1035,9 @@ runner loads them in bulk (`COPY` on PostgreSQL, multi-row `INSERT` elsewhere).
 - Name what the script shows in `description`, as a sentence a reader can
   check against the steps.
 - Prefer an oracle to literal rows, and a corpus to many `query` steps.
+- Give key, time, partition, and searched columns mixed-case names, quoted in
+  each source's dialect, with `oracle-sql:` where the oracle quotes differently
+  (MySQL's backticks); see *Mixed-case names* in `docs/dev/testing.md`.
 - Show that the path under test ran: an `explain` fragment, a `wait-metric`, an
   `assert-log`, or `expect-empty: false` where the feature might fall back.
 - Wait on conditions (`eventually`, `wait-metric`, `drive`), never on `sleep`,
@@ -1031,7 +1088,12 @@ handle failures that depend on timing:
   signature to `also`, and any listed one is expected.
 - `pattern: <regex>`: the signature must match it, for a failure whose
   details vary too much to list around a stable core (which reader saw a
-  torn read, which operator ran out of memory).
+  torn read, which operator ran out of memory). It sees the failure's first
+  line whole, normalized as a signature is, and nothing after it but the
+  line on which `assert-status` repeats its first line with a long status
+  message uncut (`uncut: expected status Ready, saw status=Error ready=false
+  message=…`), so a pattern can pin the cause a dataset error ends with
+  together with the status and readiness the step saw.
 
 A fourth ties a failure to the one that causes it, which a signature alone
 cannot do:

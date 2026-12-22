@@ -29,6 +29,7 @@ pub struct ListUDFTableFunc {
 }
 
 impl ListUDFTableFunc {
+    #[must_use]
     pub fn new(context: Arc<SessionContext>) -> Self {
         Self { context }
     }
@@ -75,6 +76,7 @@ pub struct ListUDFTable {
 }
 
 impl ListUDFTable {
+    #[must_use]
     pub fn new(udf_names: Vec<String>, user_infos: Vec<UserFunctionInfo>) -> Self {
         let user_infos_by_name = user_infos
             .into_iter()

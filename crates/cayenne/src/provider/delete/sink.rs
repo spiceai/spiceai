@@ -97,7 +97,7 @@ use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
 use futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::Mutex as TokioMutex;
 
 // Position-based deletion methods implemented in sink/position_based.rs
@@ -173,11 +173,82 @@ pub(crate) struct PreparedDeletionPublish {
     table_memory: Arc<CayenneMemoryAccount>,
     delete_files: Vec<DeleteFile>,
     publish: PreparedDeletionCache,
+    /// The data files the delete leaves no row in, which its commit takes out
+    /// of the current snapshot instead of naming them in `delete_files`.
+    removed_data_files: crate::catalog::RemovedDataFiles,
     deleted_count: u64,
+    /// Whether this delete's key vectors name every key its filter names: the
+    /// keys came from the filter itself (a `pk IN (...)` list), not from the rows
+    /// a scan of the data files found. Such vectors hide the table's inline rows
+    /// of those keys too, which a scan-built delete never sees.
+    names_every_filter_key: bool,
     cleanup_armed: bool,
+    /// Set once the catalog commit that names the files is asked for, until
+    /// [`Self::mark_catalog_committed`]: dropped meanwhile, the publish cannot
+    /// tell whether that commit lands, so it removes only files no commit can
+    /// still name.
+    commit_in_flight: Option<DeleteCommitInFlight>,
     scan_input_version: Option<Arc<AtomicU64>>,
     /// The table's storage, which uncommitted vector files are removed through.
     storage: Option<Arc<DatasetStorage>>,
+}
+
+/// A delete's catalog commit that was asked for and whose outcome its caller
+/// has not seen. It can land after the caller stopped waiting: a `SQLite`
+/// transaction whose `COMMIT` is already on the writer thread commits there, and
+/// an object store may apply a conditional write its caller gave up on.
+pub(crate) struct DeleteCommitInFlight {
+    catalog: Arc<dyn MetadataCatalog>,
+    table_id: String,
+    /// The table's mark that the catalog may hold a change its memory does not
+    /// ([`crate::CayenneTableProvider::mark_publication_outcome_unknown`]), set
+    /// when the delete is dropped before its commit returned: a commit that
+    /// lands then is in the catalog but was never published, and the table
+    /// would go on serving and rewriting the rows it deleted. `None` once the
+    /// commit returned an error, which its caller reports.
+    outcome_unknown: Option<Arc<AtomicBool>>,
+}
+
+impl DeleteCommitInFlight {
+    /// The files of `paths` no commit can still name, which are safe to remove.
+    /// A local file is one the catalog does not name once every change it has
+    /// begun has landed or been abandoned. An object-store file is left for the
+    /// orphan sweep, which retires it only once no commit names it. When the
+    /// catalog cannot tell, every file stays.
+    async fn unnamed(&self, paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+        let local: Vec<std::path::PathBuf> = paths
+            .into_iter()
+            .filter(|path| !crate::is_object_store_path(&path.to_string_lossy()))
+            .collect();
+        if local.is_empty() {
+            return local;
+        }
+        if let Err(error) = self.catalog.settle_changes().await {
+            tracing::debug!(
+                %error,
+                table_id = %self.table_id,
+                "Kept the deletion vectors of a delete whose commit outcome is unknown"
+            );
+            return Vec::new();
+        }
+        match self.catalog.get_table_delete_files(&self.table_id).await {
+            Ok(named) => {
+                let named: HashSet<String> = named.into_iter().map(|file| file.path).collect();
+                local
+                    .into_iter()
+                    .filter(|path| !named.contains(path.to_string_lossy().as_ref()))
+                    .collect()
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    table_id = %self.table_id,
+                    "Kept the deletion vectors of a delete whose commit outcome is unknown"
+                );
+                Vec::new()
+            }
+        }
+    }
 }
 
 enum PreparedDeletionCache {
@@ -191,9 +262,22 @@ enum PreparedDeletionCache {
     },
     /// Each data file's complete deletion vector after this delete, keyed by the
     /// file's path: the positions it already held plus the ones this delete adds.
+    /// `removed` are the paths of the files the delete took out of the snapshot,
+    /// whose vectors go with them.
     Positions {
         vectors: HashMap<String, Arc<PositionDeletionVector>>,
+        removed: Vec<String>,
     },
+}
+
+/// The keys a key-list delete removes from the inline rows, and the sequence
+/// that hides them: an inline row with this key and a sequence at or below
+/// `delete_sequence` is deleted.
+#[derive(Debug)]
+pub(crate) struct InlineRemoval {
+    pub(crate) delete_sequence: i64,
+    pub(crate) int64_pk: Vec<i64>,
+    pub(crate) row_keys: Vec<Box<[u8]>>,
 }
 
 impl PreparedDeletionPublish {
@@ -215,18 +299,45 @@ impl PreparedDeletionPublish {
         self.deleted_count
     }
 
+    /// The data files the delete's commit takes out of the current snapshot.
+    pub(crate) fn removed_data_files(&self) -> &crate::catalog::RemovedDataFiles {
+        &self.removed_data_files
+    }
+
+    /// Whether the delete takes data files out of the current snapshot, which
+    /// its publish must make every new scan of the table see.
+    pub(crate) fn removes_data_files(&self) -> bool {
+        !self.removed_data_files.is_empty()
+    }
+
+    /// The data files whose earlier vectors this delete replaces: the files it
+    /// writes a vector for and the files it removes.
+    fn data_files_with_replaced_vectors(&self) -> HashSet<&str> {
+        let removed = match &self.publish {
+            PreparedDeletionCache::Positions { removed, .. } => removed.as_slice(),
+            _ => &[],
+        };
+        self.delete_files
+            .iter()
+            .filter_map(|file| file.source_data_file_path.as_deref())
+            .chain(removed.iter().map(String::as_str))
+            .collect()
+    }
+
     /// The keys this delete tombstones; none for a position delete.
     pub(crate) fn tombstoned_keys(&self) -> crate::provider::table::UnpublishedKeyDeletes {
         match &self.publish {
-            PreparedDeletionCache::Int64 { pks, .. } => {
+            PreparedDeletionCache::Int64 { pks, sequence } => {
                 crate::provider::table::UnpublishedKeyDeletes {
                     pk_i64: pks.clone(),
+                    delete_sequence: *sequence,
                     ..Default::default()
                 }
             }
-            PreparedDeletionCache::RowKeys { keys, .. } => {
+            PreparedDeletionCache::RowKeys { keys, sequence } => {
                 crate::provider::table::UnpublishedKeyDeletes {
                     row_keys: keys.clone(),
+                    delete_sequence: *sequence,
                     ..Default::default()
                 }
             }
@@ -243,7 +354,37 @@ impl PreparedDeletionPublish {
     #[must_use]
     pub(crate) fn with_sentinel_count(mut self) -> Self {
         self.deleted_count = 0;
+        self.names_every_filter_key = true;
         self
+    }
+
+    /// The removal this delete makes from the inline rows, when its key vectors
+    /// name every key its filter names (see `names_every_filter_key`): the delete
+    /// sequence, and the keys as Int64 primary keys or as row keys. `None` for a
+    /// delete built from a scan of the data files, or a position delete.
+    pub(crate) fn inline_removal(&self) -> Option<InlineRemoval> {
+        if !self.names_every_filter_key {
+            return None;
+        }
+        match &self.publish {
+            PreparedDeletionCache::Int64 {
+                pks,
+                sequence: Some(sequence),
+            } => Some(InlineRemoval {
+                delete_sequence: *sequence,
+                int64_pk: pks.iter().copied().collect(),
+                row_keys: Vec::new(),
+            }),
+            PreparedDeletionCache::RowKeys {
+                keys,
+                sequence: Some(sequence),
+            } => Some(InlineRemoval {
+                delete_sequence: *sequence,
+                int64_pk: Vec::new(),
+                row_keys: keys.iter().cloned().collect(),
+            }),
+            _ => None,
+        }
     }
 
     fn cleanup_paths(&self) -> Vec<std::path::PathBuf> {
@@ -300,7 +441,7 @@ impl PreparedDeletionPublish {
                     });
                 }
             }
-            PreparedDeletionCache::Positions { vectors } => {
+            PreparedDeletionCache::Positions { vectors, removed } => {
                 // Unchanged files keep sharing their vectors with the previous
                 // snapshot through the inner `Arc`s; only the outer map is copied.
                 self.strategy.position_cache().rcu(|current| {
@@ -310,6 +451,9 @@ impl PreparedDeletionPublish {
                             .iter()
                             .map(|(path, vector)| (path.clone(), Arc::clone(vector))),
                     );
+                    for path in &removed {
+                        next.remove(path);
+                    }
                     Arc::new(next)
                 });
             }
@@ -322,21 +466,63 @@ impl PreparedDeletionPublish {
 
     pub(crate) fn mark_catalog_committed(&mut self) {
         self.cleanup_armed = false;
+        self.commit_in_flight = None;
+    }
+
+    /// Record that the catalog commit naming the files is about to be asked
+    /// for on `catalog`: from here until [`Self::mark_catalog_committed`], a
+    /// drop removes only the files that commit did not name, and a drop before
+    /// the commit returned sets `outcome_unknown`, the table's mark that it must
+    /// reload from its catalog before it works again.
+    pub(crate) fn catalog_commit_started(
+        &mut self,
+        catalog: &Arc<dyn MetadataCatalog>,
+        table_id: &str,
+        outcome_unknown: Option<&Arc<AtomicBool>>,
+    ) {
+        self.commit_in_flight = Some(DeleteCommitInFlight {
+            catalog: Arc::clone(catalog),
+            table_id: table_id.to_string(),
+            outcome_unknown: outcome_unknown.map(Arc::clone),
+        });
+    }
+
+    /// Record that the catalog commit returned an error, which the caller
+    /// reports: the table's mark is not set, and a drop still removes only the
+    /// files the catalog does not name.
+    pub(crate) fn catalog_commit_returned_error(&mut self) {
+        if let Some(commit) = &mut self.commit_in_flight {
+            commit.outcome_unknown = None;
+        }
     }
 }
 
 impl Drop for PreparedDeletionPublish {
     fn drop(&mut self) {
+        if let Some(commit) = &self.commit_in_flight
+            && let Some(outcome_unknown) = &commit.outcome_unknown
+        {
+            tracing::debug!(
+                table_id = %commit.table_id,
+                "A delete was cancelled before its commit returned, so the table reloads from its catalog"
+            );
+            outcome_unknown.store(true, Ordering::Release);
+        }
         if !self.cleanup_armed {
             return;
         }
         let paths = self.cleanup_paths();
         let storage = self.storage.take();
+        let commit_in_flight = self.commit_in_flight.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
+                let paths = match commit_in_flight {
+                    Some(commit) => commit.unnamed(paths).await,
+                    None => paths,
+                };
                 cleanup_uncommitted_delete_paths(&paths, storage.as_deref()).await;
             });
-        } else {
+        } else if commit_in_flight.is_none() {
             cleanup_uncommitted_delete_paths_blocking(paths);
         }
     }
@@ -347,7 +533,11 @@ fn cleanup_uncommitted_delete_paths_blocking(paths: Vec<std::path::PathBuf>) {
         for path in paths {
             // Object-store files are removed through the store, never as a local
             // path; without a runtime they are left for the sweep.
-            if crate::is_object_store_path(&path.to_string_lossy()) {
+            // An inline vector has no file.
+            let name = path.to_string_lossy();
+            if crate::is_object_store_path(&name)
+                || super::vector_io::is_inline_deletion_path(&name)
+            {
                 continue;
             }
             match std::fs::remove_file(path) {
@@ -413,6 +603,17 @@ pub(crate) struct DeleteScanTable {
     listing: Arc<ListingTable>,
     /// The snapshot's committed files; `None` lists the directory.
     committed_files: Option<Arc<[PartitionedFile]>>,
+    /// The snapshot the committed files are of, and each file's path in its
+    /// manifest by the file's location; `None` lists the directory, or reads
+    /// the committed files for a delete that takes none out.
+    committed_manifest: Option<Arc<CommittedManifest>>,
+}
+
+/// The snapshot a [`DeleteScanTable`] reads the committed files of, with the
+/// path each file has in the snapshot's manifest, by the file's location.
+pub(crate) struct CommittedManifest {
+    pub(crate) snapshot_id: String,
+    pub(crate) paths: HashMap<String, String>,
 }
 
 impl DeleteScanTable {
@@ -421,6 +622,7 @@ impl DeleteScanTable {
         Self {
             listing,
             committed_files: None,
+            committed_manifest: None,
         }
     }
 
@@ -433,11 +635,15 @@ impl DeleteScanTable {
     /// A partitioned table keeps the listing, as its scans do: the committed
     /// state does not record partition values, which the listing derives from
     /// each path.
+    ///
+    /// `manifest_paths` keeps each file's manifest path for a delete that may
+    /// take files out of the snapshot ([`Self::committed_manifest`]).
     pub(crate) async fn committed(
         listing: Arc<ListingTable>,
         snapshot_id: &str,
         catalog: &dyn MetadataCatalog,
         table_id: &str,
+        manifest_paths: bool,
     ) -> datafusion_common::Result<Self> {
         if !listing.options().table_partition_cols.is_empty() {
             return Ok(Self::listed(listing));
@@ -457,13 +663,38 @@ impl DeleteScanTable {
             .get_snapshot_files(table_id, snapshot_id)
             .await
             .map_err(|error| datafusion_common::DataFusionError::External(Box::new(error)))?;
+        let committed_manifest = manifest_paths.then(|| {
+            Arc::new(CommittedManifest {
+                snapshot_id: snapshot_id.to_string(),
+                paths: manifest
+                    .iter()
+                    .map(|file| {
+                        (
+                            super::super::table::CayenneTableProvider::manifest_file_location(
+                                prefix,
+                                &file.file_path,
+                            )
+                            .to_string(),
+                            file.file_path.clone(),
+                        )
+                    })
+                    .collect(),
+            })
+        });
         let files = super::super::table::CayenneTableProvider::manifest_files_as_partitioned_files(
             prefix, manifest,
         );
         Ok(Self {
             listing,
             committed_files: Some(files.into()),
+            committed_manifest,
         })
+    }
+
+    /// The snapshot whose committed files this reads, with each file's manifest
+    /// path; `None` when it lists a directory or reads them without the paths.
+    pub(crate) fn committed_manifest(&self) -> Option<&Arc<CommittedManifest>> {
+        self.committed_manifest.as_ref()
     }
 
     /// The snapshot directory, for logs.
@@ -832,9 +1063,10 @@ impl CayenneDeletionSink {
     }
 
     /// The table's catalog rows for the position deletion vectors that
-    /// `delete_files` replace: every earlier row naming one of their data files.
+    /// `prepared` replaces: every earlier row naming a data file it writes a
+    /// vector for or removes.
     ///
-    /// Only for a table with no primary key. Each vector in `delete_files` holds
+    /// Only for a table with no primary key. Each vector `prepared` writes holds
     /// every position deleted from its data file, because it was built from the
     /// position cache, which every committed vector of the table updates. The
     /// caller holds the table's write lock, which every writer of such a table's
@@ -844,16 +1076,17 @@ impl CayenneDeletionSink {
     /// positions and does not take the write lock, so its rows are never replaced.
     pub(crate) async fn position_deletion_vectors_replaced_by(
         &self,
-        delete_files: &[DeleteFile],
+        prepared: &PreparedDeletionPublish,
     ) -> super::super::Result<Vec<DeleteFile>> {
-        let data_files: HashSet<&str> = delete_files
-            .iter()
-            .filter_map(|file| file.source_data_file_path.as_deref())
-            .collect();
+        let data_files = prepared.data_files_with_replaced_vectors();
         if data_files.is_empty() {
             return Ok(Vec::new());
         }
-        let new_paths: HashSet<&str> = delete_files.iter().map(|file| file.path.as_str()).collect();
+        let new_paths: HashSet<&str> = prepared
+            .delete_files()
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
         Ok(self
             .catalog
             .get_table_delete_files(&self.table_metadata.table_id)
@@ -916,6 +1149,8 @@ impl CayenneDeletionSink {
                 &snapshot_id,
                 self.catalog.as_ref(),
                 &self.table_metadata.table_id,
+                self.pk_deletion_strategy.is_position_based()
+                    && self.catalog.keeps_retirement_record(),
             )
             .await?
         } else {
@@ -1628,8 +1863,11 @@ impl CayenneDeletionSink {
             table_memory: Arc::clone(&self.table_memory),
             delete_files,
             publish,
+            removed_data_files: crate::catalog::RemovedDataFiles::default(),
             deleted_count,
+            names_every_filter_key: false,
             cleanup_armed: true,
+            commit_in_flight: None,
             scan_input_version: self.scan_input_version.as_ref().map(Arc::clone),
             storage: self.dataset_storage.clone(),
         })
@@ -1691,11 +1929,17 @@ impl DeletionSink for CayenneDeletionSink {
         let Some(mut prepared) = prepared else {
             return Ok(0);
         };
+        prepared.catalog_commit_started(
+            &self.catalog,
+            &self.table_metadata.table_id,
+            self.publication_outcome_unknown.as_ref(),
+        );
         if let Err(error) = self
             .catalog
             .add_delete_files(prepared.delete_files().to_vec())
             .await
         {
+            prepared.catalog_commit_returned_error();
             return Err(Box::new(error));
         }
         let deleted = prepared.deleted_count();

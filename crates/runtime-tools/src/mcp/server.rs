@@ -41,9 +41,10 @@ use std::{
     },
 };
 use tokio::sync::RwLock;
-use tools::SpiceModelTool;
+use tokio_util::sync::CancellationToken;
 use tools::naming::{decode_tool_name, encode_tool_name};
 use tools::rename::with_name;
+use tools::{SpiceModelTool, ToolAccess};
 use tracing_futures::Instrument;
 use util::security::{MAX_SAFE_JSON_DEPTH, get_json_depth};
 
@@ -535,6 +536,39 @@ impl RuntimeServer {
         tools
     }
 
+    /// The access of the listed tool exposed as `name`; `None` when no tool resolves under it.
+    /// A catalog's listed page answers without a request to its server; a catalog that lists
+    /// only asynchronously (an empty `try_get`) is asked with `get`, as the listing asked it.
+    async fn listed_tool_access(&self, name: &str) -> Option<ToolAccess> {
+        // Clone what is needed under the read lock and drop it before `catalog.get`, which can
+        // wait on the server (see `get_tool`).
+        let (catalog_entry, direct) = {
+            let tools = self.tools.read().await;
+            let catalog_entry = decode_tool_name(name).and_then(|(catalog_name, tool_name)| {
+                match tools.get(&catalog_name) {
+                    Some(Tooling::Catalog { tools: catalog, .. }) => {
+                        Some((Arc::clone(catalog), tool_name))
+                    }
+                    _ => None,
+                }
+            });
+            let direct = match tools.get(name) {
+                Some(Tooling::Tool(tool) | Tooling::FunctionTool(tool)) => Some(tool.access()),
+                _ => None,
+            };
+            (catalog_entry, direct)
+        };
+        if let Some((catalog, tool_name)) = catalog_entry {
+            if let Some(tool) = listed_gateway_spec(catalog.as_ref(), &tool_name) {
+                return Some(tool.access());
+            }
+            if let Some(tool) = catalog.get(&tool_name).await {
+                return Some(tool.access());
+            }
+        }
+        direct
+    }
+
     fn snapshot_tool(&self, name: &str) -> Option<Tool> {
         // `decode_tool_name` accepts `srv__tool__name` as an alias of
         // canonical `srv__tool_-_name`. Prefer the canonical snapshot
@@ -669,11 +703,14 @@ fn missing_principal_refusal(tool_name: &str) -> String {
 }
 
 impl RuntimeServer {
+    /// `request_ct` is the `/v1/mcp` request's token. rmcp cancels it when the client sends
+    /// `notifications/cancelled`, disconnects before a per-request response, or ends its session.
     async fn call_tool_with_auth(
         &self,
         request: CallToolRequestParams,
         tool_name: String,
         arguments: Option<Map<String, Value>>,
+        request_ct: CancellationToken,
     ) -> Result<CallToolResponse, McpError> {
         const MAX_TOOL_NAME_LENGTH: usize = 256;
 
@@ -756,11 +793,19 @@ impl RuntimeServer {
                 tracing::info!(target: "task_history", parent: &span, mcp_server = %mcp_server, "labels");
             }
 
-            return match mcp_proxy
-                .call_tool_once(request)
-                .instrument(span.clone())
-                .await
-            {
+            // rmcp only cancels the token; the handler keeps running unless it stops itself.
+            // Dropping the proxied call makes the MCP client cancel it on the upstream server.
+            let call = mcp_proxy.call_tool_once(request).instrument(span.clone());
+            let result = tokio::select! {
+                biased;
+                result = call => result,
+                () = request_ct.cancelled() => {
+                    let message = format!("The MCP client cancelled the call to '{exposed_name}'");
+                    tracing::error!(target: "task_history", parent: &span, "{message}");
+                    return Err(McpError::internal_error(message, None));
+                }
+            };
+            return match result {
                 Ok(response) => {
                     if let CallToolResponse::Complete(result) = &response
                         && let Ok(captured_output) = serde_json::to_string(&result.content)
@@ -841,6 +886,7 @@ impl ServerHandler for RuntimeServer {
     ) -> impl Future<Output = Result<CallToolResponse, McpError>> + Send + '_ {
         let tool_name = request.name.clone().into_owned();
         let arguments = request.arguments.clone();
+        let request_ct = context.ct.clone();
         Box::pin(async move {
             let spice_ctx = spice_request_context_from_mcp(&context)
                 .filter(|ctx| AuthRequestContext::auth_principal(ctx.as_ref()).is_some());
@@ -853,7 +899,7 @@ impl ServerHandler for RuntimeServer {
                 return Err(McpError::internal_error(message, None));
             };
             spice_ctx
-                .scope(self.call_tool_with_auth(request, tool_name, arguments))
+                .scope(self.call_tool_with_auth(request, tool_name, arguments, request_ct))
                 .await
         })
     }
@@ -861,9 +907,27 @@ impl ServerHandler for RuntimeServer {
     fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, McpError>> + Send + '_ {
-        Box::pin(async move { Ok(listed_tools_result(self.publish_listed_tools().await)) })
+        Box::pin(async move {
+            let listed = self.publish_listed_tools().await;
+            // Only the tools this caller may call are listed, by the decision `tools/call`
+            // makes; a call is still authorized on its own.
+            let can_write = match spice_request_context_from_mcp(&context) {
+                Some(spice_ctx) => spice_ctx.scope(tools::caller_can_write()).await,
+                None => false,
+            };
+            if can_write {
+                return Ok(listed_tools_result(listed));
+            }
+            let mut offered = Vec::with_capacity(listed.len());
+            for tool in listed {
+                if self.listed_tool_access(&tool.name).await == Some(ToolAccess::ReadOnly) {
+                    offered.push(tool);
+                }
+            }
+            Ok(listed_tools_result(offered))
+        })
     }
 
     // The resources capability is not advertised, so reject these rather than
@@ -2307,13 +2371,12 @@ mod tests {
         let names: Vec<&str> = json
             .pointer("/result/tools")
             .and_then(Value::as_array)
-            .map(|tools| {
+            .map_or_default(|tools| {
                 tools
                     .iter()
                     .filter_map(|tool| tool.get("name").and_then(Value::as_str))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         assert!(
             names.contains(&exposed.as_str()),
             "Streamable HTTP tools/list must include the async-only catalog tool {exposed}, got {names:?} from {json}"
@@ -3818,6 +3881,139 @@ mod tests {
             0,
             "oversized requestState must not reach call_tool_once"
         );
+    }
+
+    /// Notifies `dropped` when the proxied call that holds it is dropped.
+    struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    /// A proxied tool whose upstream call never answers.
+    struct HangingProxyTool {
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl SpiceModelTool for HangingProxyTool {
+        fn name(&self) -> Cow<'_, str> {
+            Cow::Borrowed("ask")
+        }
+        fn description(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed("never answers"))
+        }
+        fn parameters(&self) -> Option<Value> {
+            Some(json!({ "type": "object", "properties": {} }))
+        }
+        fn access(&self) -> ::tools::ToolAccess {
+            ::tools::ToolAccess::ReadOnly
+        }
+        async fn as_mcp_proxy(&self) -> Option<&dyn McpProxy> {
+            Some(self)
+        }
+        async fn run(&self, _arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl McpProxy for HangingProxyTool {
+        async fn call_tool(
+            &self,
+            _arguments: Option<rmcp::model::JsonObject>,
+        ) -> Result<CallToolResult, ServiceError> {
+            std::future::pending().await
+        }
+
+        async fn call_tool_once(
+            &self,
+            _request: CallToolRequestParams,
+        ) -> Result<CallToolResponse, ServiceError> {
+            let _dropped = NotifyOnDrop(Arc::clone(&self.dropped));
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    /// regression test: rmcp only cancels the request's token when a `/v1/mcp` client
+    /// disconnects (or sends `notifications/cancelled`); it does not stop the handler. The
+    /// gateway kept awaiting the proxied call, so the upstream MCP server was never told to
+    /// stop. The gateway must drop the proxied call, which cancels it upstream.
+    #[tokio::test]
+    async fn proxied_call_is_dropped_when_the_mcp_client_disconnects() {
+        let tool = Arc::new(HangingProxyTool {
+            started: Arc::new(tokio::sync::Notify::new()),
+            dropped: Arc::new(tokio::sync::Notify::new()),
+        });
+        let mut tools = HashMap::new();
+        tools.insert(
+            "ask".to_string(),
+            Tooling::Tool(Arc::clone(&tool) as Arc<dyn SpiceModelTool>),
+        );
+        let server = RuntimeServer::new(Arc::new(RwLock::new(tools)));
+        let service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
+            move || Ok(server.clone()),
+            Arc::new(
+                rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
+            ),
+            rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
+                .with_legacy_session_mode(true)
+                .disable_allowed_hosts()
+                .with_json_response(true),
+        );
+
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "ask",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": {
+                        "name": "runtime-tools-test",
+                        "version": "0.0.0"
+                    },
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", "ask")
+            .body(http_body_util::Full::new(bytes::Bytes::from(
+                body.to_string(),
+            )))
+            .expect("valid tools/call request");
+
+        // Leaving the `select!` drops the request future, which is what rmcp sees when the
+        // client disconnects before the response.
+        let started = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                response = service.handle(authenticated(request)) => {
+                    panic!("the hanging tool must not answer, got {}", response.status());
+                }
+                () = tool.started.notified() => {}
+            }
+        })
+        .await;
+        started.expect("the gateway did not start the proxied call within 10 s");
+
+        let dropped =
+            tokio::time::timeout(std::time::Duration::from_secs(10), tool.dropped.notified()).await;
+        dropped
+            .expect("the gateway must drop the proxied call when its `/v1/mcp` client disconnects");
     }
 
     /// A proxied catalog TTL refresh publishes the catalog cache into the

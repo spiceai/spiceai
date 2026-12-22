@@ -31,6 +31,20 @@
 //! control serves that buffer from the writer's table too, the visibility
 //! #16238 removed; `keeps-buffer` also keeps it after demotion.
 //!
+//! In the `slow-load` runs a new holder loads its logs between acquiring the
+//! lease and taking the head over, for as many ticks as that takes, and renews
+//! its lease meanwhile. The `slow-load-renew-after-load` control renews only
+//! once it has taken the head over, so a load that outlasts the lease lets it
+//! lapse.
+//!
+//! In the `restart` runs an instance that restarts takes over, at once, a live
+//! lease that names its own identity, the first time it sees it, rather than
+//! wait for the lease to lapse (#17298). Each instance has its own identity, so
+//! only a restarted holder does; in the `dup` runs every instance shares one,
+//! as two live processes misconfigured with one instance ID would, so a
+//! restarted instance takes a live holder's lease over too. The
+//! `dup-no-generation` control fences by the lease object only.
+//!
 //! The `partition` modes cut one instance off from the location but not from
 //! the source: it cannot renew or commit, and it keeps the source's single
 //! exclusive consumer (a replication slot is active for one connection), which
@@ -83,6 +97,10 @@ enum Status {
     Crashed,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent finite-state facts about one instance"
+)]
 struct Instance {
     status: Status,
     /// Lease epoch this instance believes it holds; 0 means none.
@@ -105,6 +123,9 @@ struct Instance {
     partitioned: bool,
     /// Generation at partition time, only if it held the source consumer.
     partitioned_consumer_generation: Option<usize>,
+    /// Restarted and not yet taken a lease: its first sight of a lease under
+    /// its own identity, in the `restart` runs.
+    restarted: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Lease {
@@ -189,6 +210,8 @@ pub(crate) struct State {
     self_fenced: bool,
     /// A new writer committed while the old one was partitioned.
     partition_commit: bool,
+    /// A restarted instance took a live lease under its identity over.
+    restart_takeover: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -232,7 +255,16 @@ impl Protocol {
     /// Lease exclusivity, churn and availability depend on lease timing; the
     /// early-acquisition safety run checks that safety does not.
     fn timed(&self) -> bool {
-        !self.has("early-safety")
+        !self.has("early-safety") && !self.has("dup")
+    }
+    /// Whether instance `i` takes the live lease over at its first sight of
+    /// it after a restart: the lease names `i`'s identity (every instance's,
+    /// in the `dup` runs) and was not handed to another instance.
+    fn restart_takeover(&self, s: &State, i: usize) -> bool {
+        self.has("restart")
+            && s.instances[i].restarted
+            && (s.lease.holder == i || self.has("dup"))
+            && s.lease.handoff.is_none_or(|to| to == i)
     }
     fn ingester(s: &State, i: usize) -> bool {
         let n = &s.instances[i];
@@ -245,6 +277,11 @@ impl Protocol {
         (0..s.instances.len()).any(|i| {
             Self::ingester(s, i) && !s.instances[i].partitioned && s.consumer.is_none_or(|c| c == i)
         })
+    }
+    /// Whether instance `n` renews its lease only once it has taken the head
+    /// over, in the `slow-load-renew-after-load` control.
+    fn renews_after_load(&self, n: &Instance) -> bool {
+        self.has("renew-after-load") && n.generation == 0
     }
     /// Whether instance `i` releases the consumer at its own lease expiry.
     fn self_fences(&self, s: &State, i: usize) -> bool {
@@ -272,7 +309,8 @@ impl Protocol {
         v
     }
     /// An action no tick may overtake: a due renewal, an acquisition of an
-    /// expired lease, or a takeover commit after acquisition.
+    /// expired lease, or a takeover commit after acquisition, unless the
+    /// holder loads its logs first (`slow-load`).
     /// A partitioned instance can do none of these; under the design rule its
     /// self-fencing at expiry is urgent instead.
     fn urgent(&self, s: &State) -> bool {
@@ -280,8 +318,11 @@ impl Protocol {
             self.self_fences(s, i)
                 || n.status == Status::Running
                     && !n.partitioned
-                    && (n.epoch > 0 && n.left <= 1 && !self.has("no-renew")
-                        || n.epoch > 0 && n.generation == 0
+                    && (n.epoch > 0
+                        && n.left <= 1
+                        && !self.has("no-renew")
+                        && !self.renews_after_load(n)
+                        || n.epoch > 0 && n.generation == 0 && !self.has("slow-load")
                         || s.lease.handoff == Some(i) && n.epoch != s.lease.epoch
                         || s.lease.left == 0 && n.epoch != s.lease.epoch && s.lease.epoch < EPOCHS)
         })
@@ -394,7 +435,16 @@ impl Model for Protocol {
             generation: 1,
             pos: 0,
         };
-        let mut instances = vec![Instance::default(); self.instances];
+        // In the `dup` runs every other instance starts as a new process of
+        // the holder's identity, whose first sight of the live lease lets it
+        // take the lease over, as a duplicate started beside it does.
+        let mut instances = vec![
+            Instance {
+                restarted: self.has("restart-dup"),
+                ..Instance::default()
+            };
+            self.instances
+        ];
         instances[0] = Instance {
             epoch: 1,
             left: DURATION,
@@ -447,6 +497,7 @@ impl Model for Protocol {
             partitions: 0,
             self_fenced: false,
             partition_commit: false,
+            restart_takeover: false,
         }]
     }
     fn actions(&self, s: &State, a: &mut Vec<Action>) {
@@ -523,10 +574,14 @@ impl Model for Protocol {
                     || n.partitioned
                     || n.epoch == s.lease.epoch
                     || s.lease.epoch >= EPOCHS
-                    || s.lease.left > 0 && !self.has("early") && !handed
+                    || s.lease.left > 0
+                        && !self.has("early")
+                        && !handed
+                        && !self.restart_takeover(s, i)
                 {
                     return None;
                 }
+                next.restart_takeover |= s.lease.left > 0 && self.restart_takeover(s, i);
                 // A lease handed over, or let go on purpose, is not churn.
                 next.churn |= s.lease.lost == 0 && !handed;
                 next.handed_over |= handed;
@@ -544,6 +599,7 @@ impl Model for Protocol {
                 m.epoch = s.lease.epoch + 1;
                 m.left = DURATION;
                 m.resumed = false;
+                m.restarted = false;
             }
             Action::Renew(i) => {
                 let n = &s.instances[i];
@@ -552,6 +608,7 @@ impl Model for Protocol {
                     || n.epoch == 0
                     || n.left >= DURATION
                     || self.has("no-renew")
+                    || self.renews_after_load(n)
                 {
                     return None;
                 }
@@ -792,6 +849,7 @@ impl Model for Protocol {
                     return None;
                 }
                 next.instances[i].status = Status::Running;
+                next.instances[i].restarted = true;
             }
             Action::Pause(i) => {
                 // A paused process cannot release the consumer; the partition
@@ -1191,6 +1249,12 @@ impl Model for Protocol {
                 ),
             ]);
         }
+        if self.has("restart") {
+            p.push(Property::sometimes(
+                "a restarted instance takes its live lease over and commits",
+                |_, s: &State| s.restart_takeover && s.committers.iter().any(|&(g, _)| g >= 2),
+            ));
+        }
         if self.has("retake") {
             p.push(Property::sometimes(
                 "a holder takes its head over again and commits",
@@ -1234,14 +1298,18 @@ impl Model for Protocol {
                         <= 1
                 }),
                 Property::always("healthy holder keeps its lease", |_, s: &State| !s.churn),
-                Property::always(
-                    "ingesting again within the lease duration",
-                    |_, s: &State| s.waiting <= DURATION,
-                ),
                 Property::sometimes("outage lasts the full lease duration", |_, s: &State| {
                     s.waiting == DURATION
                 }),
             ]);
+            // A holder that loads its logs ingests once they load, however
+            // long that takes.
+            if !self.has("slow-load") {
+                p.push(Property::always(
+                    "ingesting again within the lease duration",
+                    |_, s: &State| s.waiting <= DURATION,
+                ));
+            }
         } else {
             p.push(Property::sometimes(
                 "two instances ingest on unexpired leases",

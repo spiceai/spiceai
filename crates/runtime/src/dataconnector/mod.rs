@@ -63,6 +63,7 @@ pub mod reconnecting;
 pub mod glue;
 pub mod iceberg;
 pub mod iceberg_cluster;
+pub mod otlp;
 pub mod parameters;
 pub mod refresh_source;
 pub mod s3;

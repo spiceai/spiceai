@@ -261,8 +261,7 @@ fn mint_trace_id() -> Arc<str> {
 /// knows needs no attribute to carry it across.
 ///
 /// The exporter drops it from the `parent_span_id` column — left in place it
-/// would point at a row that is never written, and `spice trace` roots its
-/// tree on a null parent, so the query would not appear at all.
+/// would point at a row that is never written.
 pub const TRACE_JOIN_ANCHOR: SpanId = SpanId::from_bytes(*b"spictrac");
 
 /// Puts `task_span` in the trace whose id an earlier RPC of this exchange

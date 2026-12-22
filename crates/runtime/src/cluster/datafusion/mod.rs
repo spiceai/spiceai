@@ -308,6 +308,156 @@ mod null_aware_anti_join {
     }
 }
 
+/// Guards the fork's single-task rule for joins that emit build-side rows
+/// (spiceai/datafusion-ballista#79, a backport of apache/datafusion-ballista#2848
+/// and #2898).
+///
+/// A nested-loop join whose join type emits build rows, such as LEFT and FULL,
+/// and a null-aware anti join both decide a build row's output from
+/// every probe row. Run as one task per probe partition, each task decides it from
+/// its own slice and emits it on its own, so a cluster returns those rows once per
+/// task: `a LEFT JOIN b ON a.x < b.y` counted 6 rows where a single node counts 3.
+/// The scheduler's static planner gives such a join a one-partition probe side.
+/// These tests plan a query with a two-partition probe side into stages and check
+/// the join's probe side in them.
+#[cfg(test)]
+mod build_row_joins_run_in_one_task {
+    use std::sync::Arc;
+
+    use arrow::array::{Int32Array, RecordBatch};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use ballista_scheduler::planner::{DefaultDistributedPlanner, DistributedPlanner};
+    use datafusion::datasource::MemTable;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
+    use datafusion::prelude::SessionContext;
+
+    use crate::datafusion::builder::get_df_default_config;
+
+    /// A Spice session with a one-partition table `small` and a two-partition
+    /// table `big`, so the probe side has partitions for a task each. The
+    /// scheduler plans with round-robin repartitioning off.
+    fn small_and_big() -> SessionContext {
+        let config = get_df_default_config()
+            .with_target_partitions(2)
+            .with_round_robin_repartition(false);
+        let ctx = SessionContext::new_with_config(config);
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, true)]));
+        let batch = |keys: Vec<i32>| {
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int32Array::from(keys))])
+                .expect("batch matches schema")
+        };
+        ctx.register_batch("small", batch(vec![1, 2]))
+            .expect("register small");
+        let big = MemTable::try_new(
+            Arc::clone(&schema),
+            vec![
+                vec![batch((0..100).collect())],
+                vec![batch((100..200).collect())],
+            ],
+        )
+        .expect("two-partition table");
+        ctx.register_table("big", Arc::new(big))
+            .expect("register big");
+        ctx
+    }
+
+    /// The probe-side partition count of every join `probe_partitions` reports in
+    /// the stages `sql` plans into.
+    async fn probe_partitions_in_stages(
+        sql: &str,
+        probe_partitions: impl Fn(&dyn ExecutionPlan) -> Option<usize>,
+    ) -> Vec<usize> {
+        let ctx = small_and_big();
+        let logical = ctx
+            .sql(sql)
+            .await
+            .expect("query plans")
+            .into_optimized_plan()
+            .expect("logical plan optimizes");
+        let physical = ctx
+            .state()
+            .create_physical_plan(&logical)
+            .await
+            .expect("physical plan");
+        let options = Arc::clone(ctx.state().config().options());
+        let stages = DefaultDistributedPlanner::new()
+            .plan_query_stages(&"build-row-joins".to_string().into(), physical, &options)
+            .expect("the query plans into stages");
+
+        let mut found = Vec::new();
+        let mut pending: Vec<Arc<dyn ExecutionPlan>> = stages
+            .iter()
+            .map(|stage| Arc::clone(stage) as Arc<dyn ExecutionPlan>)
+            .collect();
+        while let Some(node) = pending.pop() {
+            pending.extend(node.children().into_iter().cloned());
+            if let Some(partitions) = probe_partitions(node.as_ref()) {
+                found.push(partitions);
+            }
+        }
+        found
+    }
+
+    fn nested_loop_probe_partitions(node: &dyn ExecutionPlan) -> Option<usize> {
+        node.downcast_ref::<NestedLoopJoinExec>().map(|join| {
+            join.right()
+                .properties()
+                .output_partitioning()
+                .partition_count()
+        })
+    }
+
+    fn null_aware_probe_partitions(node: &dyn ExecutionPlan) -> Option<usize> {
+        node.downcast_ref::<HashJoinExec>()
+            .filter(|join| join.null_aware)
+            .map(|join| {
+                join.right()
+                    .properties()
+                    .output_partitioning()
+                    .partition_count()
+            })
+    }
+
+    #[tokio::test]
+    async fn a_nested_loop_join_that_emits_build_rows_has_one_probe_partition() {
+        for sql in [
+            "SELECT * FROM small LEFT JOIN big ON small.k < big.k",
+            "SELECT * FROM small FULL JOIN big ON small.k < big.k",
+            "SELECT count(*) FROM small LEFT JOIN big ON small.k < big.k",
+        ] {
+            assert_eq!(
+                probe_partitions_in_stages(sql, nested_loop_probe_partitions).await,
+                vec![1],
+                "{sql}: each probe task would emit the build rows it saw no match for"
+            );
+        }
+        // An inner join emits no build rows, so it keeps the probe's partitions:
+        // the fixture does reach the join with more than one.
+        assert_eq!(
+            probe_partitions_in_stages(
+                "SELECT * FROM small JOIN big ON small.k < big.k",
+                nested_loop_probe_partitions
+            )
+            .await,
+            vec![2]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_null_aware_anti_join_under_an_aggregate_has_one_probe_partition() {
+        assert_eq!(
+            probe_partitions_in_stages(
+                "SELECT count(*) FROM small WHERE k NOT IN (SELECT k FROM big)",
+                null_aware_probe_partitions
+            )
+            .await,
+            vec![1],
+            "each probe task would keep a build row the NULL or match in another slice rules out"
+        );
+    }
+}
+
 /// Guards the late-status handling for a task whose executor was lost.
 ///
 /// An executor that is lost — or merely heartbeat-timed-out — has its stages reset:

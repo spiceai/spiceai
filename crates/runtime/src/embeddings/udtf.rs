@@ -219,6 +219,21 @@ fn parse_non_negative_limit(scalar: &ScalarValue) -> Result<u64, DataFusionError
 }
 
 impl VectorSearchTableFunc {
+    /// The columns that order rows tied on `_score`: the table's primary key, else the configured
+    /// `row_id` (`explicit_pks`). This is the order `/v1/search` uses for the same table, so a
+    /// tie at a generator's cutoff and at the response's cutoff is broken by the same key.
+    fn tie_break_keys(
+        &self,
+        tbl: &datafusion::common::TableReference,
+        table_provider: &Arc<dyn TableProvider>,
+    ) -> Vec<String> {
+        get_primary_keys(table_provider)
+            .ok()
+            .filter(|keys| !keys.is_empty())
+            .or_else(|| self.explicit_pks.get(tbl))
+            .unwrap_or_default()
+    }
+
     #[must_use]
     pub fn new(df: Weak<DataFusion>, explicit_pks: ExplicitPrimaryKeys) -> Self {
         let ptr = df.as_ptr().addr() as u64;
@@ -316,13 +331,17 @@ impl VectorSearchTableFunc {
         let (positional, named) = split_named_args(args);
 
         // Extract distance_metric from named args (vector_search-specific).
-        let distance_metric = named
-            .get("distance_metric")
-            .and_then(|e| match e {
-                Expr::Literal(ScalarValue::Utf8(Some(s)), _) => Some(DistanceMetric::parse(s)),
-                _ => None,
-            })
-            .transpose()?;
+        // A non-string value is an error, so the search never silently runs
+        // with the default metric instead of the requested one.
+        let distance_metric = match named.get("distance_metric") {
+            None => None,
+            Some(Expr::Literal(ScalarValue::Utf8(Some(s)), _)) => Some(DistanceMetric::parse(s)?),
+            Some(other) => {
+                return Err(DataFusionError::Plan(format!(
+                    "Named 'distance_metric' argument must be a string literal, got {other}."
+                )));
+            }
+        };
 
         let mut pos = positional.into_iter();
 
@@ -615,6 +634,7 @@ impl TableFunctionImpl for VectorSearchTableFunc {
                 .get_embedding_model_used_by(&col)
                 .unwrap_or_default();
             let pks_vec = pks.unwrap_or_default();
+            let tie_break_columns = self.tie_break_keys(&args.tbl, &table_provider);
 
             let table = if is_multi_vector {
                 if args.queries.len() > 1 {
@@ -629,7 +649,7 @@ impl TableFunctionImpl for VectorSearchTableFunc {
                         &col,
                         args.queries.clone(),
                     )
-                    .search(args.query)?
+                    .search(args.query, None)?
                 } else {
                     let aggregation = embedding_table_provider
                         .multi_vector_aggregation(col.as_str())
@@ -643,7 +663,7 @@ impl TableFunctionImpl for VectorSearchTableFunc {
                         &col,
                         aggregation,
                     )
-                    .search(args.query)?
+                    .search(args.query, None)?
                 }
             } else {
                 if args.queries.len() > 1 {
@@ -659,9 +679,10 @@ impl TableFunctionImpl for VectorSearchTableFunc {
                     pks_vec,
                     &col,
                 )
-                .search(args.query)?
+                .search(args.query, None)?
             };
             return Ok(Arc::new(TopKByScoreProvider {
+                searched_table: args.tbl.clone(),
                 candidates: alias_value_to_match(table)?,
                 base_columns: table_provider
                     .schema()
@@ -670,12 +691,15 @@ impl TableFunctionImpl for VectorSearchTableFunc {
                     .map(|f| f.name().clone())
                     .collect(),
                 limit: args.limit,
+                tie_break_columns,
             }));
         }
 
+        let primary_keys = self.tie_break_keys(&args.tbl, &table_provider);
         Ok(Arc::new(VectorSearchUDTFProvider {
             args,
             underlying: Arc::clone(&table_provider),
+            primary_keys,
             embedded_columns: embedding_table_provider.embedded_columns.clone(),
             embedding_models: Arc::clone(&embedding_table_provider.embedding_models),
         }))
@@ -718,6 +742,9 @@ impl ScalarUDFImpl for VectorSearchTableFunc {
 pub struct VectorSearchUDTFProvider {
     args: VectorSearchTableFuncArgs,
     underlying: Arc<dyn TableProvider>,
+    /// Columns that order rows tied on `_score`: the table's primary key, else the configured
+    /// `row_id`. Empty when the table has neither.
+    primary_keys: Vec<String>,
     embedded_columns: HashMap<String, EmbeddingColumnConfig>,
     embedding_models: Arc<RwLock<EmbeddingModelStore>>,
 }
@@ -975,6 +1002,27 @@ impl TableProvider for VectorSearchUDTFProvider {
 
         base_expr.push(score_expr.clone().alias(SEARCH_SCORE_COLUMN_NAME));
 
+        // Rows tied on `_score` (duplicate or identical embeddings) are ordered by primary key so
+        // `limit` keeps the same rows on every run; without a primary key, by the embedded column.
+        let mut tie_break = self.primary_keys.clone();
+        if tie_break.is_empty() {
+            tie_break.push(embed_col.clone());
+        }
+        for name in &tie_break {
+            if !base_expr
+                .iter()
+                .any(|expr| expr.qualified_name().1 == *name)
+            {
+                base_expr.push(ident(name));
+            }
+        }
+        let mut sort_exprs = vec![SortExpr::new(score_expr.clone(), false, false)];
+        sort_exprs.extend(
+            tie_break
+                .iter()
+                .map(|name| SortExpr::new(ident(name), true, true)),
+        );
+
         // Only project `_score` into the output when the caller asked for it
         // AND either asked for all columns or explicitly projected that index.
         if let Some(idx) = search_field_index
@@ -985,7 +1033,7 @@ impl TableProvider for VectorSearchUDTFProvider {
 
         let final_plan = scan
             .project(base_expr)?
-            .sort(vec![SortExpr::new(score_expr, false, false)])?
+            .sort(sort_exprs)?
             .limit(0, Some(resolve_limit(self.args.limit, limit)))?
             // Keep the score calculation and helper columns in a subquery,
             // then project the user-visible output schema.
@@ -1035,6 +1083,20 @@ fn alias_value_to_match(
     Ok(Arc::new(ViewTable::new(bldr.project(cols)?.build()?, None)))
 }
 
+/// The table a provider built by [`VectorSearchTableFunc`] searches, or `None` for any
+/// other provider. The index-backed providers are [`search::provider::SearchQueryProvider`]s,
+/// which carry the table in their `udtf_source`.
+pub(crate) fn searched_table(
+    provider: &dyn TableProvider,
+) -> Option<datafusion::common::TableReference> {
+    if let Some(provider) = provider.downcast_ref::<VectorSearchUDTFProvider>() {
+        return Some(provider.args.tbl.clone());
+    }
+    provider
+        .downcast_ref::<TopKByScoreProvider>()
+        .map(|provider| provider.searched_table.clone())
+}
+
 /// A [`TableProvider`] that returns a candidate table's best `limit` rows by `_score`.
 ///
 /// The chunked and multi-vector `vector_search` paths take their candidates from
@@ -1046,9 +1108,14 @@ fn alias_value_to_match(
 /// (`_score`, `_match`, `_value`, ...) is left above the limit.
 #[derive(Debug)]
 struct TopKByScoreProvider {
+    /// The table `vector_search` was called on.
+    searched_table: datafusion::common::TableReference,
     candidates: Arc<dyn TableProvider>,
     base_columns: HashSet<String>,
     limit: Option<usize>,
+    /// Columns that order rows tied on `_score` (the primary key), so `limit` keeps the same rows
+    /// on every run. A column the candidates do not carry is skipped.
+    tie_break_columns: Vec<String>,
 }
 
 #[async_trait::async_trait]
@@ -1096,8 +1163,16 @@ impl TableProvider for TopKByScoreProvider {
         if let Some(f) = filters.iter().cloned().reduce(Expr::and) {
             plan = plan.filter(f)?;
         }
+        let candidate_schema = self.candidates.schema();
+        let mut sort_exprs = vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)];
+        sort_exprs.extend(
+            self.tie_break_columns
+                .iter()
+                .filter(|name| candidate_schema.field_with_name(name).is_ok())
+                .map(|name| ident(name).sort(true, true)),
+        );
         plan = plan
-            .sort(vec![ident(SEARCH_SCORE_COLUMN_NAME).sort(false, false)])?
+            .sort(sort_exprs)?
             .limit(0, Some(resolve_limit(self.limit, limit)))?;
         if let Some(projection) = projection {
             let schema = self.schema();
@@ -1428,6 +1503,7 @@ mod tests {
                 distance_metric: None,
             },
             underlying,
+            primary_keys: Vec::new(),
             embedded_columns: HashMap::new(),
             embedding_models: Arc::new(RwLock::new(EmbeddingModelStore::default())),
         }
@@ -1584,6 +1660,30 @@ mod tests {
     }
 
     #[test]
+    fn parse_args_named_non_literal_arguments_are_rejected() {
+        // `limit => k` or `distance_metric => m` where the value did not
+        // plan to a literal must fail, not silently fall back to a default.
+        for name in ["limit", "include_score", "distance_metric"] {
+            let meta = FieldMetadata::new(BTreeMap::from([(
+                "spice.parameter_name".to_string(),
+                name.to_string(),
+            )]));
+            let exprs = vec![
+                Expr::Column(datafusion::common::Column::new_unqualified("docs")),
+                lit_utf8("hello"),
+                Expr::Column(datafusion::common::Column::new_unqualified("k"))
+                    .alias_with_metadata(name, Some(meta)),
+            ];
+            let err = VectorSearchTableFunc::parse_args(&exprs)
+                .expect_err("Non-literal named argument should be rejected");
+            assert!(
+                matches!(&err, DataFusionError::Plan(message) if message.contains(&format!("Named '{name}' argument must be"))),
+                "unexpected error for {name}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_args_positional_limit_still_works() {
         let exprs = vec![
             Expr::Column(datafusion::common::Column::new_unqualified("docs")),
@@ -1736,6 +1836,7 @@ mod tests {
                 distance_metric,
             },
             underlying,
+            primary_keys: Vec::new(),
             embedded_columns: HashMap::from([(
                 "content".to_string(),
                 EmbeddingColumnConfig {

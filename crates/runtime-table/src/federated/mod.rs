@@ -31,6 +31,7 @@ use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 
 use crate::table_provider_with_spicepod_metadata;
 use arrow::datatypes::SchemaRef;
@@ -38,9 +39,9 @@ use arrow_tools::schema::schema_difference;
 use arrow_tools::schema_evolution::{self, EvolutionContext, SchemaEvolution};
 use datafusion::catalog::TableProvider;
 use datafusion::common::{Constraints, DataFusionError};
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
-use util::{RetryError, fibonacci_backoff::FibonacciBackoffBuilder, retry};
+use util::fibonacci_backoff::{Backoff, FibonacciBackoffBuilder};
 
 use crate::refresh_source::RefreshSource;
 use async_trait::async_trait;
@@ -62,14 +63,33 @@ use util::warn_once;
 /// explicitly rather than silently returning zero rows.
 struct UnavailableTableProvider {
     schema: SchemaRef,
-    dataset_name: String,
+    constraints: Option<Constraints>,
+    /// The error every scan returns.
+    message: String,
 }
 
 impl UnavailableTableProvider {
-    fn new(schema: SchemaRef, dataset_name: String) -> Self {
+    fn new(schema: SchemaRef, dataset_name: &str) -> Self {
         Self {
             schema,
-            dataset_name,
+            constraints: None,
+            message: format!(
+                "Data source unavailable for '{dataset_name}': the connection to the federated source could not be established. The runtime may be shutting down or the source is unreachable."
+            ),
+        }
+    }
+
+    /// The provider an `on_zero_results: use_source` fallback scans while the source
+    /// has not been reached: the scan fails with `cause` at once instead of waiting for
+    /// the connection to come back.
+    fn fallback_source_unavailable(schema: SchemaRef, dataset_name: &str, cause: &str) -> Self {
+        let cause = cause.trim_end_matches('.');
+        Self {
+            schema,
+            constraints: None,
+            message: format!(
+                "Dataset {dataset_name} has no matching rows in its acceleration, and the `on_zero_results: use_source` fallback could not query the source: {cause}. Queries the existing acceleration can answer are still served from it; retry this query once the source is reachable."
+            ),
         }
     }
 }
@@ -90,6 +110,10 @@ impl TableProvider for UnavailableTableProvider {
         datafusion::datasource::TableType::Base
     }
 
+    fn constraints(&self) -> Option<&Constraints> {
+        self.constraints.as_ref()
+    }
+
     async fn scan(
         &self,
         _state: &dyn datafusion::catalog::Session,
@@ -97,10 +121,7 @@ impl TableProvider for UnavailableTableProvider {
         _filters: &[datafusion::prelude::Expr],
         _limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        Err(DataFusionError::Execution(format!(
-            "Data source unavailable for '{}': the connection to the federated source could not be established. The runtime may be shutting down or the source is unreachable.",
-            self.dataset_name
-        )))
+        Err(DataFusionError::Execution(self.message.clone()))
     }
 }
 
@@ -143,7 +164,33 @@ pub struct DeferredTableProvider {
     /// not the schema it reports matches the acceleration's; see
     /// [`FederatedTable::wait_for_source_reached`].
     source_reached: watch::Receiver<bool>,
+    /// The background task's failed attempts to get a provider from the source; see
+    /// [`FederatedTable::fallback_table_provider`].
+    failed_attempts: watch::Receiver<FailedAttempts>,
+    /// Wakes the background task from its backoff to try the source again now.
+    retry_now: Arc<Notify>,
 }
+
+/// The failed attempts of a [`DeferredTableProvider`]'s background task to get a
+/// provider from its source.
+#[derive(Debug, Clone, Default)]
+struct FailedAttempts {
+    /// How many attempts have failed.
+    count: u64,
+    /// When the last one failed, and why.
+    last: Option<(Instant, String)>,
+}
+
+/// How long an `on_zero_results: use_source` fallback waits for an attempt to reach a
+/// source that has not been reached yet. It matches the 30 second connection timeout
+/// of the connection pools, which bounds the same fallback once the source has been
+/// reached and then goes down.
+const FALLBACK_SOURCE_WAIT: Duration = Duration::from_secs(30);
+
+/// An attempt that failed this recently answers an `on_zero_results: use_source`
+/// fallback without another, so a burst of fallbacks does not become a burst of
+/// connection attempts.
+const FALLBACK_RECENT_FAILURE: Duration = Duration::from_secs(1);
 
 /// A resolved federated provider, or the fallback that errors on scan when the
 /// deferred task finished without producing one; see
@@ -178,9 +225,34 @@ impl DeferredTableProvider {
     pub fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
+
+    fn fallback_source_unavailable(&self, cause: &str) -> Arc<dyn TableProvider> {
+        Arc::new(UnavailableTableProvider::fallback_source_unavailable(
+            self.schema(),
+            &self.dataset_name,
+            cause,
+        ))
+    }
 }
 
 impl FederatedTable {
+    /// Schema and constraints for a replicated acceleration, with no source provider.
+    #[must_use]
+    pub fn read_replica(
+        schema: SchemaRef,
+        constraints: Constraints,
+        dataset_name: &str,
+        recorded_address: &str,
+    ) -> Self {
+        Self::Immediate(Arc::new(UnavailableTableProvider {
+            schema,
+            constraints: Some(constraints),
+            message: format!(
+                "Failed to read the source for dataset '{dataset_name}' (cayenne): this instance is a read replica of '{recorded_address}' and does not read the source."
+            ),
+        }))
+    }
+
     /// Creates a federated table without checking if the schema matches the existing acceleration checkpoint.
     pub fn new_unchecked(table_provider: Arc<dyn TableProvider>) -> Self {
         Self::Immediate(table_provider)
@@ -342,7 +414,7 @@ impl FederatedTable {
                     tracing::warn!(
                         dataset = %dataset.name,
                         "Schema change detected ({change}), but the '{engine}' acceleration engine does not support in-place schema evolution. Serving the existing acceleration and retrying the source until its schema matches",
-                        engine = engine.map(|e| e.to_string()).unwrap_or_default(),
+                        engine = engine.map_or_default(|e| e.to_string()),
                     );
                     return Self::Deferred(Self::new_deferred_with_schema(
                         Arc::clone(&dataset),
@@ -517,6 +589,69 @@ impl FederatedTable {
         }
     }
 
+    /// The provider an `on_zero_results: use_source` fallback scans.
+    ///
+    /// [`Self::table_provider`] waits for a deferred provider for as long as its source
+    /// stays unreachable, so a fallback through it would hang the query until the
+    /// source came back. This instead asks the background task to try the source now
+    /// and waits for that attempt only, at most [`FALLBACK_SOURCE_WAIT`]: when the
+    /// source answers the fallback scans it, and otherwise the returned provider fails
+    /// the scan with why the source could not be reached. A fallback right after a
+    /// failed attempt fails at once with that attempt's cause.
+    pub async fn fallback_table_provider(&self) -> Arc<dyn TableProvider> {
+        self.fallback_table_provider_within(FALLBACK_SOURCE_WAIT)
+            .await
+    }
+
+    async fn fallback_table_provider_within(&self, wait: Duration) -> Arc<dyn TableProvider> {
+        let deferred = match self {
+            Self::Immediate(table_provider) => return Arc::clone(table_provider),
+            Self::Deferred(deferred) => deferred,
+        };
+        if let Some(Ok(table_provider) | Err((_, table_provider))) = deferred.resolved() {
+            return table_provider;
+        }
+
+        let mut failed_attempts = deferred.failed_attempts.clone();
+        let seen = failed_attempts.borrow_and_update().clone();
+        if let Some((failed_at, cause)) = &seen.last
+            && failed_at.elapsed() < FALLBACK_RECENT_FAILURE
+        {
+            return deferred.fallback_source_unavailable(cause);
+        }
+
+        deferred.retry_now.notify_one();
+        let next_failure = async {
+            let cause = failed_attempts
+                .wait_for(|attempts| attempts.count > seen.count)
+                .await
+                .ok()
+                .and_then(|attempts| attempts.last.as_ref().map(|(_, cause)| cause.clone()));
+            match cause {
+                Some(cause) => cause,
+                // The task ended: it sent a provider or was cancelled, and the
+                // resolution below answers either way.
+                None => std::future::pending().await,
+            }
+        };
+        let outcome = tokio::time::timeout(wait, async {
+            tokio::select! {
+                biased;
+                resolution = self.try_wait_table_provider() => Ok(resolution),
+                cause = next_failure => Err(cause),
+            }
+        })
+        .await;
+        match outcome {
+            Ok(Ok(Ok(table_provider) | Err((_, table_provider)))) => table_provider,
+            Ok(Err(cause)) => deferred.fallback_source_unavailable(&cause),
+            Err(_) => deferred.fallback_source_unavailable(&format!(
+                "the source did not answer within {}s",
+                wait.as_secs()
+            )),
+        }
+    }
+
     /// Resolves the federated [`TableProvider`], distinguishing successful
     /// resolution from the fallback case where the deferred task did not
     /// produce a real provider.
@@ -573,7 +708,7 @@ impl FederatedTable {
             // so queries fail explicitly instead of silently returning zero rows.
             let unavailable: Arc<dyn TableProvider> = Arc::new(UnavailableTableProvider::new(
                 deferred_table_provider.schema(),
-                deferred_table_provider.dataset_name.clone(),
+                &deferred_table_provider.dataset_name,
             ));
             let _ = deferred_table_provider.table.set(Arc::clone(&unavailable));
             deferred_table_provider
@@ -609,12 +744,14 @@ impl FederatedTable {
 
         let (tx, rx) = oneshot::channel();
         let (source_reached_tx, source_reached) = watch::channel(false);
+        let (failed_attempts_tx, failed_attempts) = watch::channel(FailedAttempts::default());
+        let retry_now = Arc::new(Notify::new());
+        let task_retry_now = Arc::clone(&retry_now);
         tokio::spawn(async move {
-            let retry_strategy = FibonacciBackoffBuilder::new().max_retries(None).build();
-
+            let mut backoff = FibonacciBackoffBuilder::new().max_retries(None).build();
             let tracer = OnceTracer::new();
             let source = Arc::clone(&source);
-            let retry_fut = retry(retry_strategy, || async {
+            let attempt = || async {
                 match source.read_provider().await {
                     Ok(table_provider) => {
                         source_reached_tx.send_replace(true);
@@ -628,49 +765,58 @@ impl FederatedTable {
                                 differences,
                             };
                             warn_once!(tracer, "{}", error);
-                            return Err(RetryError::transient(
-                                Box::new(error) as crate::refresh_source::RefreshSourceError
-                            ));
+                            return Err(error.to_string());
                         }
 
                         Ok(table_provider)
                     }
-                    Err(e) => Err(RetryError::transient(e)),
+                    Err(e) => Err(e.to_string()),
                 }
-            });
+            };
+            // Retries with a Fibonacci backoff, and at once when a fallback query asks
+            // for the source through `retry_now`.
+            let retry_fut = async {
+                loop {
+                    match attempt().await {
+                        Ok(table_provider) => return table_provider,
+                        Err(cause) => {
+                            failed_attempts_tx.send_modify(|attempts| {
+                                attempts.count += 1;
+                                attempts.last =
+                                    Some((Instant::now(), util::single_line(&cause).into_owned()));
+                            });
+                            let delay = backoff.next_backoff().unwrap_or(Duration::from_secs(300));
+                            tokio::select! {
+                                () = tokio::time::sleep(delay) => {}
+                                () = task_retry_now.notified() => {}
+                            }
+                        }
+                    }
+                }
+            };
 
             // Use tokio::select! so that the retry loop is interrupted immediately
             // when the runtime begins shutting down (e.g. on Ctrl-C).
-            let table_provider_result = tokio::select! {
-                result = retry_fut => result,
+            let table_provider = tokio::select! {
+                table_provider = retry_fut => table_provider,
                 () = shutdown_token.cancelled() => {
                     tracing::debug!("Deferred table provider for '{}' cancelled due to shutdown.", dataset.name);
                     return;
                 }
             };
 
-            match table_provider_result {
-                Ok(table_provider) => {
-                    let table_provider = table_provider_with_spicepod_metadata(
-                        table_provider,
-                        &dataset.metadata,
-                        &dataset.columns,
-                    );
-                    if tx.send(table_provider).is_err() {
-                        tracing::error!(
-                            "Failed to send deferred table provider for dataset '{}': Channel closed.",
-                            dataset.name,
-                        );
-                    }
-                    tracing::info!("Connection to source re-established for {dataset_name}.");
-                }
-                Err(e) => {
-                    tracing::error!(
-                        "Failed to connect to table provider for dataset '{}': {e}",
-                        dataset.name,
-                    );
-                }
+            let table_provider = table_provider_with_spicepod_metadata(
+                table_provider,
+                &dataset.metadata,
+                &dataset.columns,
+            );
+            if tx.send(table_provider).is_err() {
+                tracing::error!(
+                    "Failed to send deferred table provider for dataset '{}': Channel closed.",
+                    dataset.name,
+                );
             }
+            tracing::info!("Connection to source re-established for {dataset_name}.");
         });
 
         DeferredTableProvider {
@@ -683,6 +829,8 @@ impl FederatedTable {
             schema_change_failure: None,
             awaits_source: false,
             source_reached,
+            failed_attempts,
+            retry_now,
         }
     }
 }
@@ -701,13 +849,14 @@ impl FederatedTableProvider for FederatedTable {
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, OnceLock, atomic::AtomicBool};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::datasource::{TableProvider, empty::EmptyTable};
-    use tokio::sync::{Mutex, oneshot, watch};
+    use datafusion::prelude::SessionContext;
+    use tokio::sync::{Mutex, Notify, oneshot, watch};
 
-    use super::{DeferredTableProvider, FederatedTable};
+    use super::{DeferredTableProvider, FailedAttempts, FederatedTable};
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]))
@@ -715,7 +864,39 @@ mod tests {
 
     /// A deferred table whose resolution the test controls through the returned sender.
     fn deferred() -> (FederatedTable, oneshot::Sender<Arc<dyn TableProvider>>) {
+        let (table, tx, _attempts) = deferred_with_attempts();
+        (table, tx)
+    }
+
+    /// The background task's side of a deferred table: the sender of its failed
+    /// attempts, and the notification a fallback wakes it with.
+    struct Task {
+        failed_attempts: watch::Sender<FailedAttempts>,
+        retry_now: Arc<Notify>,
+    }
+
+    impl Task {
+        fn fail(&self, cause: &str) {
+            self.failed_attempts.send_modify(|attempts| {
+                attempts.count += 1;
+                attempts.last = Some((Instant::now(), cause.to_string()));
+            });
+        }
+    }
+
+    /// [`deferred`] whose failed attempts the test also controls.
+    fn deferred_with_attempts() -> (
+        FederatedTable,
+        oneshot::Sender<Arc<dyn TableProvider>>,
+        Task,
+    ) {
         let (tx, rx) = oneshot::channel();
+        let (failed_attempts_tx, failed_attempts) = watch::channel(FailedAttempts::default());
+        let retry_now = Arc::new(Notify::new());
+        let task = Task {
+            failed_attempts: failed_attempts_tx,
+            retry_now: Arc::clone(&retry_now),
+        };
         let table = FederatedTable::Deferred(DeferredTableProvider {
             receiver: Mutex::new(rx),
             table: OnceLock::new(),
@@ -726,8 +907,20 @@ mod tests {
             schema_change_failure: None,
             awaits_source: false,
             source_reached: watch::channel(false).1,
+            failed_attempts,
+            retry_now,
         });
-        (table, tx)
+        (table, tx, task)
+    }
+
+    /// The error a scan of `provider` returns, or `None` when the scan plans.
+    async fn scan_error(provider: &Arc<dyn TableProvider>) -> Option<String> {
+        let ctx = SessionContext::new();
+        provider
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .err()
+            .map(|error| error.to_string())
     }
 
     fn provider() -> Arc<dyn TableProvider> {
@@ -772,6 +965,115 @@ mod tests {
         assert!(
             table.try_wait_table_provider().await.is_ok(),
             "the provider sent after the cancelled wait must still resolve"
+        );
+    }
+
+    /// While the source has not been reached, a fallback asks the background task to
+    /// try it now and fails with that attempt's cause, instead of waiting for the
+    /// source to come back.
+    #[tokio::test]
+    async fn a_fallback_fails_with_the_cause_of_the_attempt_it_asks_for() {
+        let (table, _tx, task) = deferred_with_attempts();
+        let table = Arc::new(table);
+
+        let fallback = tokio::spawn({
+            let table = Arc::clone(&table);
+            async move { table.fallback_table_provider().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), task.retry_now.notified())
+            .await
+            .expect("the fallback must wake the background task");
+        task.fail("Cannot connect to the dataset deferred_ds (postgres) on db:5432.");
+
+        let provider = tokio::time::timeout(Duration::from_secs(5), fallback)
+            .await
+            .expect("the fallback must answer once the attempt fails")
+            .expect("the fallback must not panic");
+        let error = scan_error(&provider)
+            .await
+            .expect("scanning an unreachable source must fail");
+        assert!(
+            error.contains("on_zero_results: use_source")
+                && error
+                    .contains("Cannot connect to the dataset deferred_ds (postgres) on db:5432."),
+            "the error must say the fallback could not reach the source and why: {error}"
+        );
+    }
+
+    /// A fallback right after a failed attempt answers with that attempt's cause
+    /// without asking for another.
+    #[tokio::test]
+    async fn a_fallback_right_after_a_failed_attempt_fails_at_once() {
+        let (table, _tx, task) = deferred_with_attempts();
+        task.fail("connection refused");
+
+        let provider =
+            tokio::time::timeout(Duration::from_millis(500), table.fallback_table_provider())
+                .await
+                .expect("a recent failure must answer without waiting");
+        let error = scan_error(&provider).await.expect("the scan must fail");
+        assert!(error.contains("connection refused"), "{error}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), task.retry_now.notified())
+                .await
+                .is_err(),
+            "a recent failure must not ask for another attempt"
+        );
+    }
+
+    /// A fallback whose attempt reaches the source scans the provider it produced.
+    #[tokio::test]
+    async fn a_fallback_scans_the_source_once_its_attempt_reaches_it() {
+        let (table, tx, task) = deferred_with_attempts();
+        let table = Arc::new(table);
+
+        let fallback = tokio::spawn({
+            let table = Arc::clone(&table);
+            async move { table.fallback_table_provider().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), task.retry_now.notified())
+            .await
+            .expect("the fallback must wake the background task");
+        tx.send(provider()).expect("the receiver is still waiting");
+
+        let provider = tokio::time::timeout(Duration::from_secs(5), fallback)
+            .await
+            .expect("the fallback must answer once the source is reached")
+            .expect("the fallback must not panic");
+        assert_eq!(
+            scan_error(&provider).await,
+            None,
+            "the source's provider must scan"
+        );
+        assert!(
+            table.try_table_provider_sync().is_some(),
+            "the provider the fallback received is kept for later queries"
+        );
+    }
+
+    /// An attempt that neither fails nor succeeds in time does not hold the query
+    /// past the wait.
+    #[tokio::test]
+    async fn a_fallback_gives_up_after_its_wait() {
+        let (table, _tx, _task) = deferred_with_attempts();
+
+        let provider = tokio::time::timeout(
+            Duration::from_secs(5),
+            table.fallback_table_provider_within(Duration::from_millis(50)),
+        )
+        .await
+        .expect("the fallback must give up after its wait");
+        let error = scan_error(&provider).await.expect("the scan must fail");
+        assert!(error.contains("did not answer within"), "{error}");
+    }
+
+    /// An immediate table is scanned as is.
+    #[tokio::test]
+    async fn an_immediate_table_falls_back_to_its_provider() {
+        let table = FederatedTable::new_unchecked(provider());
+        assert_eq!(
+            scan_error(&table.fallback_table_provider().await).await,
+            None
         );
     }
 }

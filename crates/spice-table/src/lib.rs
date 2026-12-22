@@ -121,6 +121,33 @@ pub trait Index: Debug + Send + Sync + 'static {
     /// Columns that are required for the index to be computed.
     fn required_columns(&self) -> Vec<String>;
 
+    /// Primary-key column names this index addresses its entries by, when known
+    /// separately from [`Index::required_columns`] (which also includes indexed
+    /// content columns).
+    ///
+    /// Used by direct DML index synchronization (`UPDATE`, `INSERT` with
+    /// conflict drops) to re-read committed rows by key after the base table
+    /// write completes. `None` falls back to the table's primary-key constraint
+    /// or a full index replay when no key is known.
+    ///
+    /// Wrapper implementations MUST forward this to the index they wrap.
+    fn primary_key_columns(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Returns `true` when this index maintains an external store (such as a
+    /// Tantivy full-text index) that must be synchronized after direct SQL DML
+    /// (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`) commits to the base table.
+    ///
+    /// Co-located / native indexes whose data lives inside the accelerator
+    /// table itself return `false` (the default) so direct DML and explicit
+    /// transactions are unaffected.
+    ///
+    /// Wrapper implementations MUST forward this to the index they wrap.
+    fn requires_external_sync(&self) -> bool {
+        false
+    }
+
     /// (Re)index a batch of rows: if the index data lives in the batch itself (e.g. a vector
     /// `*_embedding` column) modify the batch to include the computed column, and write the rows
     /// into any store the index keeps of its own.
@@ -371,6 +398,36 @@ pub trait Index: Debug + Send + Sync + 'static {
         false
     }
 
+    /// Whether this index's entries live outside the accelerated table, so a replica that never
+    /// runs the refresh or change stream must replay the committed acceleration through
+    /// [`Index::compute_index`] to answer search — and again whenever that committed state
+    /// changes.
+    ///
+    /// Defaults to `false`: correct for an index whose entries live in the accelerated table
+    /// row itself, or in a store that is already shared with the writer (Elasticsearch, S3
+    /// Vectors).
+    ///
+    /// Wrapper implementations MUST forward this to the index they wrap — inheriting the default
+    /// silently leaves a replica's inner index empty while `count(*)` is correct.
+    fn follows_committed_accelerator(&self) -> bool {
+        false
+    }
+
+    /// A replica never starts this dataset's change stream. Indexes that skip a replacing
+    /// window while a stream is attached (so they would not drop the stream's documents) must
+    /// clear that attachment here, so a replay of the committed acceleration can wipe and
+    /// rebuild. Other indexes use it to learn they serve a replica: a compound then writes only
+    /// the tiers that [`Self::follows_committed_accelerator`], leaving a store shared with the
+    /// writer to the writer, and an in-memory vector index reuses the vectors saved in the
+    /// committed rows instead of calling the embedding model again.
+    ///
+    /// Defaults to a no-op. Called once when the replica table is built, before the first
+    /// replay.
+    ///
+    /// Wrapper implementations MUST forward this to the index they wrap — inheriting the default
+    /// silently leaves a stream-attached inner index uncleared on every replica replay.
+    fn replica_has_no_stream(&self) {}
+
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -402,6 +459,13 @@ mod tests {
     #[test]
     fn group_pruning_defaults_to_unsupported() {
         assert_eq!(UnknownIndex.group_pruning(), GroupPruning::Unsupported);
+    }
+
+    /// A replica only replays indexes that opt in; the default must not pull a co-located
+    /// or remote store through that path.
+    #[test]
+    fn follows_committed_accelerator_defaults_to_false() {
+        assert!(!UnknownIndex.follows_committed_accelerator());
     }
 
     /// The mapping decides whether an index clears itself, so each arm is spelled out. The

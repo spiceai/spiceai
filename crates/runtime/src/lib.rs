@@ -75,9 +75,6 @@ use futures::{
     Stream, TryFutureExt,
     future::{join_all, try_join_all},
 };
-use governor::RateLimiter;
-#[cfg(feature = "openapi")]
-pub use http::get_api_doc;
 use llms::rerank::RerankerModelStore;
 use model::{EmbeddingModelStore, LLMChatCompletionsModelStore};
 
@@ -107,22 +104,18 @@ pub mod config;
 pub mod dataaccelerator;
 pub mod dataconnector;
 pub mod datafusion;
+pub mod dataset_info;
 pub mod datasets_health_monitor;
 pub(crate) mod drasi;
 pub use runtime_acceleration::dataupdate;
-pub(crate) mod egress;
+pub mod egress;
 pub mod embeddings;
 pub mod executor_table;
 pub mod extension;
 pub use runtime_table::federated;
 pub mod flight;
-mod http;
-pub use http::host_policy::no_authentication_message as http_no_authentication_message;
-pub use http::v1::datasets::dataset_infos_with_status;
-
-pub mod http_types {
-    pub use crate::http::v1::queries::SubmitQueryRequest;
-}
+pub mod http_server;
+pub mod otlp_receiver;
 
 mod init;
 #[doc(hidden)]
@@ -135,6 +128,9 @@ pub mod model;
 pub mod opentelemetry;
 pub mod opentelemetry_logs;
 pub mod opentelemetry_store;
+pub mod opentelemetry_traces;
+pub mod otlp_datasets;
+mod otlp_staging;
 // Moved to `runtime-otel-push`; re-exported so `runtime::otel_push_exporter` still resolves.
 pub use runtime_otel_push as otel_push_exporter;
 // Host/container resource introspection lives in `runtime-resources`; it names
@@ -160,8 +156,10 @@ pub(crate) mod secrets {
     pub use runtime_secrets::*;
 }
 pub mod cluster;
-mod server_timing;
+pub mod server_timing;
 pub mod spice_metrics;
+#[doc(hidden)]
+pub mod staged_ingest;
 // The status tracker lives in `runtime-status`. Aliased so `runtime::status::…`
 // (used by tests, `spiced` and grouped `crate::{status, …}` imports) still resolves.
 pub use runtime_status as status;
@@ -170,9 +168,9 @@ pub mod task_history;
 pub mod token_providers;
 pub mod tools;
 mod tracing_util;
-mod udtfs;
+pub mod udtfs;
 mod view;
-mod worker;
+pub mod worker;
 
 pub type PartitionAssignments =
     HashMap<ResolvedTableReference, Vec<::datafusion::logical_expr::Expr>>;
@@ -181,7 +179,12 @@ pub type SharedPartitionAssignments = Arc<RwLock<PartitionAssignments>>;
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(display("Unable to start HTTP server: {source}"))]
-    UnableToStartHttpServer { source: http::Error },
+    UnableToStartHttpServer { source: http_server::Error },
+
+    #[snafu(display(
+        "Failed to start the HTTP server: no HTTP API was configured. Build the runtime with `RuntimeBuilder::with_http_api`. Report a bug on GitHub: https://github.com/spiceai/spiceai/issues"
+    ))]
+    HttpApiNotConfigured,
 
     #[snafu(display(
         "Task execution failed: {source} Report a bug on GitHub: https://github.com/spiceai/spiceai/issues"
@@ -196,6 +199,11 @@ pub enum Error {
 
     #[snafu(display("Unable to start internal cluster server: {source}"))]
     UnableToStartClusterServer { source: flight::Error },
+
+    #[snafu(display(
+        "Failed to start the internal publisher server, so other instances cannot send this instance staged batches: {source}"
+    ))]
+    UnableToStartPublisherServer { source: flight::Error },
 
     #[snafu(display("Failed to start cluster scheduler: executor registry missing"))]
     MissingSchedulerExecutorRegistry,
@@ -252,7 +260,7 @@ pub enum Error {
 
     #[snafu(display(
         "Unknown data connector '{data_connector}'.{}{} For details, visit: https://spiceai.org/docs/components/data-connectors",
-        suggestion.as_ref().map(|s| format!(" Did you mean '{s}'?")).unwrap_or_default(),
+        suggestion.as_ref().map_or_default(|s| format!(" Did you mean '{s}'?")),
         if available.is_empty() { String::new() } else { format!(" Available: {}.", available.join(", ")) },
     ))]
     UnknownDataConnector {
@@ -263,7 +271,7 @@ pub enum Error {
 
     #[snafu(display(
         "Unknown catalog connector '{catalog_connector}'.{}{} For details, visit: https://spiceai.org/docs/components/catalogs",
-        suggestion.as_ref().map(|s| format!(" Did you mean '{s}'?")).unwrap_or_default(),
+        suggestion.as_ref().map_or_default(|s| format!(" Did you mean '{s}'?")),
         if available.is_empty() { String::new() } else { format!(" Available: {}.", available.join(", ")) },
     ))]
     UnknownCatalogConnector {
@@ -504,10 +512,7 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Dataset names should not include a catalog. Unexpected '{}' in '{}'. Remove '{}' from the dataset name and try again.",
-        catalog,
-        name,
-        catalog,
+        "Dataset names should not include a catalog. Unexpected '{catalog}' in '{name}'. Remove '{catalog}' from the dataset name and try again."
     ))]
     DatasetNameIncludesCatalog { catalog: Arc<str>, name: Arc<str> },
 
@@ -518,6 +523,18 @@ pub enum Error {
     PermanentDatasetFailure {
         dataset: TableReference,
         reason: String,
+    },
+
+    #[snafu(display("{}", status::dataset_waiting_for_arrival_message(&dataset.to_string(), configured_address)))]
+    ReplicaTableNotArrived {
+        dataset: TableReference,
+        configured_address: String,
+    },
+
+    #[snafu(display("Failed to load dataset '{dataset}' (cayenne): {source}"))]
+    StoredReplicaTable {
+        dataset: TableReference,
+        source: data_accelerator_api::StoredReplicaTableError,
     },
 
     #[snafu(display(
@@ -707,6 +724,7 @@ pub enum Error {
 
 const CLUSTER_EXECUTOR: &str = "cluster_executor";
 const CLUSTER_INTERNAL_SERVER: &str = "cluster_internal_server";
+const PUBLISHER_SERVER: &str = "publisher_server";
 const CLUSTER_SCHEDULER_REGISTRY: &str = "cluster_scheduler_registry";
 const CLUSTER_PARTITION_ASSIGNMENT_TASK: &str = "cluster_partition_assignment_task";
 const HTTP_SERVER: &str = "http_server";
@@ -850,12 +868,21 @@ pub struct Runtime {
     /// the runtime starts.
     telemetry_config: Option<Arc<tokio::sync::SetOnce<TelemetryConfig>>>,
 
+    /// The HTTP API [`Runtime::start_servers`] serves. See [`http_server::HttpApi`].
+    http_api: Option<Arc<dyn http_server::HttpApi>>,
+
     /// The engines found to have created the snapshots of datasets that read snapshots
     /// (`file_format: snapshot`), which building those datasets needs.
     snapshot_sources: Arc<component::dataset::snapshot_source::SnapshotSourceRegistry>,
 
     /// The startup check of `runtime.state.location`, when it is set.
     state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
+
+    /// Whether `runtime.params.cayenne_vnext` is `enabled`: shared
+    /// accelerations then keep their state in `runtime.state.location`, and
+    /// an instance that does not write such a dataset stages its writes for
+    /// the instance that does.
+    cayenne_vnext: bool,
 }
 
 impl Debug for Runtime {
@@ -920,6 +947,33 @@ impl Runtime {
     #[must_use]
     pub fn embeds(&self) -> Arc<RwLock<EmbeddingModelStore>> {
         Arc::clone(&self.embeds)
+    }
+
+    #[must_use]
+    pub fn workers(&self) -> WorkerRegistry {
+        Arc::clone(&self.workers)
+    }
+
+    #[must_use]
+    pub fn tools(&self) -> Arc<RwLock<HashMap<String, Tooling>>> {
+        Arc::clone(&self.tools)
+    }
+
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn mcp_schemas(&self) -> Arc<runtime_tools::mcp::server::McpSchemaSnapshot> {
+        Arc::clone(&self.mcp_schemas)
+    }
+
+    /// The address the metrics endpoint listens on, when one is configured.
+    #[must_use]
+    pub fn metrics_endpoint(&self) -> Option<SocketAddr> {
+        self.metrics_endpoint
+    }
+
+    #[must_use]
+    pub fn search_primary_keys(&self) -> runtime_search::search_engine::ExplicitPrimaryKeys {
+        self.search_primary_keys.clone()
     }
 
     #[must_use]
@@ -1046,6 +1100,33 @@ impl Runtime {
     #[must_use]
     pub fn accelerator_engine_registry(&self) -> Arc<AcceleratorEngineRegistry> {
         Arc::clone(&self.accelerator_engine_registry)
+    }
+
+    /// Whether this instance serves `PublisherService` on its internal port,
+    /// so other instances can send it staged batches of the datasets it
+    /// writes. Only with `runtime.params.cayenne_vnext: enabled`, then see
+    /// [`staged_ingest::serves_publisher`]: only an instance that shares
+    /// state through `runtime.state.location` is sent batches. Staging and
+    /// committing its own batches does not depend on it.
+    pub(crate) fn serves_publisher(&self) -> bool {
+        self.cayenne_vnext
+            && staged_ingest::serves_publisher(
+                &self.df.cluster_config,
+                self.state_location_check.is_some(),
+            )
+    }
+
+    /// The internal address other instances send this one staged batches at,
+    /// when it serves `PublisherService` ([`Self::serves_publisher`]).
+    #[must_use]
+    pub fn publisher_endpoint(&self) -> Option<String> {
+        if !self.cayenne_vnext {
+            return None;
+        }
+        staged_ingest::internal_endpoint(
+            &self.df.cluster_config,
+            self.state_location_check.is_some(),
+        )
     }
 
     /// The startup check of `runtime.state.location`, when it is set.
@@ -1225,7 +1306,7 @@ impl Runtime {
         for (table_name, partitions) in &new_partitions {
             let table_ref = TableReference::parse_str(table_name)
                 .resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA);
-            let current_partitions = prospective.entry(table_ref.clone()).or_default();
+            let current_partitions = prospective.entry(table_ref).or_default();
             for partition_bytes in partitions {
                 let partition_expr = ::datafusion_expr::Expr::from_bytes_with_ctx(
                     partition_bytes,
@@ -1304,8 +1385,7 @@ impl Runtime {
         };
         let assigned: HashSet<Vec<u8>> = assignments
             .get(&table)
-            .map(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name))
-            .unwrap_or_default()
+            .map_or_default(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name))
             .into_iter()
             .collect();
         if loaded.into_iter().collect::<HashSet<_>>() == assigned {
@@ -1337,8 +1417,7 @@ impl Runtime {
         let loaded: HashSet<&Expr> = loaded.iter().collect();
         let assigned: HashSet<&Expr> = current
             .get(&table)
-            .map(|exprs| exprs.iter().collect())
-            .unwrap_or_default();
+            .map_or_default(|exprs| exprs.iter().collect());
         if loaded == assigned {
             return Ok(());
         }
@@ -1426,8 +1505,7 @@ impl Runtime {
         // key so the encoding is deterministic across re-serialization.
         let partition_expr_bytes: Vec<Vec<u8>> = assignments
             .get(&table)
-            .map(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name))
-            .unwrap_or_default();
+            .map_or_default(|exprs| runtime_cluster::encode_partition_exprs(exprs, &table_name));
 
         if let (Some(broadcaster), Some(load)) = (broadcaster, load) {
             // Send the ack even when `partition_expr_bytes` is empty — a
@@ -1785,14 +1863,12 @@ impl Runtime {
         tls_config: Option<Arc<TlsConfig>>,
         endpoint_auth: EndpointAuth,
     ) -> Result<()> {
-        // A request with no principal may call read-write tools only when the runtime
-        // authenticates no caller, as it may then write through `/v1/sql`.
-        ::tools::set_runtime_authenticates_callers(
-            endpoint_auth.http_auth.is_some()
-                || !matches!(
-                    endpoint_auth.identity_source,
-                    runtime_auth::IdentitySource::Anonymous
-                ),
+        // Fail before any server starts when there is no HTTP API to serve. A cluster
+        // executor serves only `/health`, which needs none.
+        ensure!(
+            self.http_api.is_some()
+                || self.df.cluster_config.effective_role() == Some(ClusterRole::Executor),
+            HttpApiNotConfiguredSnafu
         );
 
         // Executors: mark cluster status Initializing before any await so a
@@ -1857,8 +1933,7 @@ impl Runtime {
                     Arc::new(move || {
                         metrics_reader_for_collector
                             .as_ref()
-                            .map(telemetry::metrics_reader::MetricsReader::collect_otlp)
-                            .unwrap_or_default()
+                            .map_or_default(telemetry::metrics_reader::MetricsReader::collect_otlp)
                     });
                 (
                     fut,
@@ -1978,7 +2053,7 @@ impl Runtime {
                 .start_runtime_task(
                     HTTP_SERVER,
                     Some(http_shutdown.clone()),
-                    http::start_health_only(config.http_bind_address, Some(http_shutdown))
+                    http_server::start_health_only(config.http_bind_address, Some(http_shutdown))
                         .map_err(Error::from),
                 )
                 .await;
@@ -1993,29 +2068,48 @@ impl Runtime {
             .map(|_| ());
         }
 
+        // Serve the staged batches other instances send the datasets this
+        // instance publishes, on the internal port, when allowed.
+        let publisher_future: std::pin::Pin<Box<dyn Future<Output = Result<(), Error>> + Send>> =
+            if self.serves_publisher() {
+                let publisher_shutdown = CancellationToken::new();
+                let self_ref = Arc::clone(&self);
+                Box::pin(
+                    self.start_runtime_task(
+                        PUBLISHER_SERVER,
+                        Some(publisher_shutdown.clone()),
+                        async move {
+                            cluster::start_internal_publisher_server(self_ref, publisher_shutdown)
+                                .await
+                                .context(UnableToStartPublisherServerSnafu)
+                        },
+                    )
+                    .await,
+                )
+            } else {
+                Box::pin(std::future::ready(Ok(())))
+            };
+
         // Start Http server
-        let cloned_tls_config = tls_config.clone();
-        let cloned_config = config.clone();
-        let auth = endpoint_auth.http_auth.clone();
-        let identity_source = endpoint_auth.identity_source;
-        let self_ref = Arc::clone(&self);
+        let http_api = self.http_api.clone().context(HttpApiNotConfiguredSnafu)?;
         let http_shutdown = CancellationToken::new();
+        let http_options = http_server::HttpServeOptions {
+            bind_address: config.http_bind_address,
+            config: Arc::new(config.clone()),
+            tls_config: tls_config.clone(),
+            auth_provider: endpoint_auth.http_auth.clone(),
+            identity_source: endpoint_auth.identity_source,
+            shutdown_signal: Some(http_shutdown.clone()),
+        };
+        let self_ref = Arc::clone(&self);
 
         let http_future = self
-            .start_runtime_task(
-                HTTP_SERVER,
-                Some(http_shutdown.clone()),
-                http::start(
-                    cloned_config.http_bind_address,
-                    self_ref,
-                    cloned_config.into(),
-                    cloned_tls_config,
-                    auth,
-                    identity_source,
-                    Some(http_shutdown),
-                )
-                .map_err(Error::from),
-            )
+            .start_runtime_task(HTTP_SERVER, Some(http_shutdown), async move {
+                http_api
+                    .serve(self_ref, http_options)
+                    .await
+                    .map_err(Error::from)
+            })
             .await;
 
         // Start Metrics server
@@ -2023,7 +2117,7 @@ impl Runtime {
         let prometheus_registry = self.prometheus_registry.clone();
         let cloned_tls_config = tls_config.clone();
         let metrics_rate_limiter =
-            Arc::new(RateLimiter::direct(self.rate_limits.metrics_endpoint_limit));
+            Arc::new(metrics_server::MetricsRateLimiter::new(&self.rate_limits));
 
         let metrics_future = self
             .start_runtime_task(METRICS_SERVER, None, async move {
@@ -2080,6 +2174,7 @@ impl Runtime {
                 pods_watcher_future,
                 cache_maintenance_future,
                 cluster_future,
+                publisher_future,
                 shutdown_signal_future,
                 self.state_location_refusal()
             ) {
@@ -2094,6 +2189,7 @@ impl Runtime {
             metrics_future,
             pods_watcher_future,
             cache_maintenance_future,
+            publisher_future,
             shutdown_signal_future,
             self.state_location_refusal()
         ) {
@@ -2642,7 +2738,7 @@ impl Runtime {
     /// Tools from default catalogs are also loaded individually, so the default catalogs must be ignored.
     ///
     /// For tools from catalog, the name is prefixed with the catalog name. e.g. `catalog_name/tool_name`.
-    fn list_all_tools(self: &Arc<Self>) -> impl Stream<Item = Arc<dyn SpiceModelTool>> {
+    pub fn list_all_tools(self: &Arc<Self>) -> impl Stream<Item = Arc<dyn SpiceModelTool>> {
         let default_catalogs = default_available_catalogs(self);
         let stream_self = Arc::clone(self);
         stream! {
@@ -2704,8 +2800,8 @@ pub(crate) fn make_spice_data_sub_directory(directory: &[String]) -> Result<Path
     Ok(base_folder)
 }
 
-impl From<http::Error> for Error {
-    fn from(err: http::Error) -> Self {
+impl From<http_server::Error> for Error {
+    fn from(err: http_server::Error) -> Self {
         Error::UnableToStartHttpServer { source: err }
     }
 }

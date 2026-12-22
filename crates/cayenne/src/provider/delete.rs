@@ -41,13 +41,14 @@ limitations under the License.
 //! - [`sink`]: Deletion orchestration - scans for matching rows, persists deletion vectors, updates caches
 
 mod filter_exec;
+pub(crate) mod inline_deletes;
 mod sink;
 pub(crate) mod vector_io;
 
 // Public API - re-exported in provider/mod.rs
 pub use sink::CayenneDeletionSink;
 pub(crate) use sink::{
-    CaptureLocks, DeleteScanSource, DeleteScanTable, PreparedDeletionPublish,
+    CaptureLocks, DeleteScanSource, DeleteScanTable, InlineRemoval, PreparedDeletionPublish,
     file_based::FileBasedDeletionSink,
 };
 

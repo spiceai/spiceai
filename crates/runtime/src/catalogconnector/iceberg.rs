@@ -17,9 +17,9 @@ limitations under the License.
 use super::{CatalogConnector, ConnectorComponent, ParameterSpec, Parameters};
 use crate::{
     Runtime,
+    catalogconnector::iceberg_namespace::Namespace as HttpNamespace,
     component::catalog::{Catalog, table_selector},
     dataconnector::parameters::{ConnectorParams, aws::initiate_config_with_credentials},
-    http::v1::iceberg::namespace::Namespace as HttpNamespace,
 };
 use async_trait::async_trait;
 use aws_sdk_credential_bridge::S3CredentialProvider;
@@ -126,6 +126,12 @@ pub enum Error {
     #[snafu(display("Failed to build catalog client: {source}"))]
     #[snafu(visibility(pub(crate)))]
     UnableToBuildCatalogClient { source: reqwest::Error },
+}
+
+impl Error {
+    pub(crate) fn is_unreachable_endpoint(&self) -> bool {
+        matches!(self, Self::FailedToConnectS3Endpoint { .. })
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -367,21 +373,16 @@ impl CatalogConnector for IcebergCatalog {
         for (key, value) in &self.params {
             if let Some(prop_vec) = map_param_name_to_iceberg_prop(key.as_str()) {
                 for prop in prop_vec {
-                    props.insert(prop.clone(), value.expose_secret().to_string());
+                    props.insert(prop, value.expose_secret().to_string());
                 }
             }
         }
 
         let s3_credential_loader: Option<CustomAwsCredentialLoader> =
             if let Some(endpoint) = props.get("s3.endpoint") {
-                verify_s3_endpoint(endpoint).await.map_err(|e| {
-                    super::Error::InvalidConfiguration {
-                        connector: "iceberg".into(),
-                        message: e.to_string(),
-                        connector_component: ConnectorComponent::from(catalog),
-                        source: Box::new(e),
-                    }
-                })?;
+                verify_s3_endpoint(endpoint)
+                    .await
+                    .map_err(|error| s3_endpoint_error(error, ConnectorComponent::from(catalog)))?;
 
                 let aws_sdk_config = initiate_config_with_credentials(
                     "IcebergCatalogConnector",
@@ -472,6 +473,23 @@ impl CatalogConnector for IcebergCatalog {
         })?;
 
         Ok(Arc::new(catalog_provider) as Arc<dyn RefreshableCatalogProvider>)
+    }
+}
+
+fn s3_endpoint_error(error: Error, connector_component: ConnectorComponent) -> super::Error {
+    if error.is_unreachable_endpoint() {
+        return super::Error::UnableToGetCatalogProvider {
+            connector: "iceberg".into(),
+            connector_component,
+            source: Box::new(error),
+        };
+    }
+
+    super::Error::InvalidConfiguration {
+        connector: "iceberg".into(),
+        message: error.to_string(),
+        connector_component,
+        source: Box::new(error),
     }
 }
 
@@ -582,8 +600,7 @@ fn parse_iceberg_url(url: &str) -> Result<(String, HashMap<String, String>, Iceb
     // Extract path segments
     let segments: Vec<_> = parsed
         .path_segments()
-        .map(|s| s.filter(|seg| !seg.is_empty()).collect::<Vec<_>>())
-        .unwrap_or_default();
+        .map_or_default(|s| s.filter(|seg| !seg.is_empty()).collect::<Vec<_>>());
 
     // Find the "v1" segment
     let v1_idx = segments
@@ -1330,10 +1347,7 @@ fn get_warehouse(url: &Url) -> Option<String> {
         && host_str.starts_with("glue.")
         && host_str.ends_with(".amazonaws.com")
     {
-        let path_segments: Vec<_> = url
-            .path_segments()
-            .map(Iterator::collect)
-            .unwrap_or_default();
+        let path_segments: Vec<_> = url.path_segments().map_or_default(Iterator::collect);
 
         if path_segments.len() >= 4
             && path_segments[0] == "iceberg"
@@ -1428,6 +1442,48 @@ pub(crate) fn build_opendal_operator(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn s3_endpoint_errors_distinguish_outages_from_invalid_configuration() {
+        let catalog = crate::component::catalog::CatalogBuilder::try_new("iceberg".into(), "ice")
+            .expect("create an Iceberg catalog spec")
+            .into_spec();
+        let component = ConnectorComponent::from(&Arc::new(catalog));
+
+        for endpoint in ["not a url", "file:///warehouse"] {
+            let error = verify_s3_endpoint(endpoint)
+                .await
+                .expect_err("an invalid S3 endpoint should fail validation");
+            let error = s3_endpoint_error(error, component.clone());
+            assert!(matches!(
+                error,
+                super::super::Error::InvalidConfiguration { .. }
+            ));
+            assert!(error.is_configuration_error());
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let endpoint = format!(
+            "http://{}",
+            listener.local_addr().expect("get the bound address")
+        );
+        drop(listener);
+        let error = verify_s3_endpoint(&endpoint)
+            .await
+            .expect_err("nothing should listen on the released port");
+        let error = s3_endpoint_error(error, component);
+        assert!(!error.is_configuration_error(), "{error}");
+        assert!(matches!(
+            error,
+            super::super::Error::UnableToGetCatalogProvider { .. }
+        ));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Failed to setup the catalog ice (iceberg). Failed to connect to the S3 endpoint at '{endpoint}'. Verify the S3 endpoint is accessible and try again."
+            )
+        );
+    }
 
     #[test]
     fn test_parse_catalog_url_no_prefix() {
@@ -2038,6 +2094,119 @@ mod tests {
                     .await
                     .unwrap_or_else(|err| panic!("{endpoint} must pass the check: {err}"));
             }
+        }
+    }
+
+    mod oauth2_token_renewal {
+        use super::super::get_rest_catalog;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode},
+            routing::{get, post},
+        };
+        use iceberg::{Catalog, NamespaceIdent};
+        use parking_lot::Mutex;
+        use serde_json::json;
+
+        const TOKEN_LIFETIME: Duration = Duration::from_secs(1);
+
+        /// Serves an Iceberg REST catalog that issues `OAuth2` tokens valid for
+        /// [`TOKEN_LIFETIME`] and answers `403 Forbidden` to a request carrying
+        /// an expired one.
+        async fn start_rest_catalog() -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind the REST catalog listener");
+            let uri = format!(
+                "http://{}",
+                listener
+                    .local_addr()
+                    .expect("read the REST catalog address")
+            );
+            let issued: Arc<Mutex<HashMap<String, Instant>>> = Arc::default();
+            let issue = Arc::clone(&issued);
+            let app = Router::new()
+                .route(
+                    "/v1/config",
+                    get(|| async { Json(json!({"defaults": {}, "overrides": {}})) }),
+                )
+                .route(
+                    "/v1/oauth/tokens",
+                    post(move || {
+                        let issue = Arc::clone(&issue);
+                        async move {
+                            let mut issued = issue.lock();
+                            let token = format!("token-{}", issued.len() + 1);
+                            issued.insert(token.clone(), Instant::now());
+                            Json(json!({
+                                "access_token": token,
+                                "token_type": "bearer",
+                                "expires_in": TOKEN_LIFETIME.as_secs(),
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/namespaces",
+                    get(move |headers: HeaderMap| {
+                        let issued = Arc::clone(&issued);
+                        async move {
+                            let unexpired = headers
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok())
+                                .and_then(|value| value.strip_prefix("Bearer "))
+                                .and_then(|token| issued.lock().get(token).copied())
+                                .is_some_and(|at| at.elapsed() < TOKEN_LIFETIME);
+                            if unexpired {
+                                (StatusCode::OK, Json(json!({"namespaces": [["db"]]})))
+                            } else {
+                                (
+                                    StatusCode::FORBIDDEN,
+                                    Json(json!({"error": {
+                                        "message": "Invalid Token",
+                                        "type": "PermissionDeniedException",
+                                        "code": 403,
+                                    }})),
+                                )
+                            }
+                        }
+                    }),
+                );
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            uri
+        }
+
+        #[tokio::test]
+        async fn a_catalog_keeps_working_after_its_oauth2_token_expires() {
+            let catalog = get_rest_catalog(
+                start_rest_catalog().await,
+                HashMap::from([("credential".to_string(), "client:secret".to_string())]),
+                None,
+                "catalog 'ice'".to_string(),
+            )
+            .await
+            .expect("build the REST catalog");
+
+            let listed = vec![NamespaceIdent::new("db".to_string())];
+            assert_eq!(
+                catalog
+                    .list_namespaces(None)
+                    .await
+                    .expect("list namespaces with the first token"),
+                listed
+            );
+            tokio::time::sleep(TOKEN_LIFETIME + Duration::from_millis(100)).await;
+            assert_eq!(
+                catalog
+                    .list_namespaces(None)
+                    .await
+                    .expect("list namespaces after the first token expired"),
+                listed
+            );
         }
     }
 

@@ -577,8 +577,10 @@ async fn assert_float_primary_key_delete_rejected(values: ArrayRef) {
     let Err(DataFusionError::External(error)) = result else {
         panic!("unsupported primary key must return a typed error");
     };
-    let Some(data_components::pk_filter_expr::Error::PrimaryKeyTypeNotYetSupported { data_type }) =
-        error.downcast_ref::<data_components::pk_filter_expr::Error>()
+    let Some(data_components::pk_filter_expr::Error::PrimaryKeyTypeNotYetSupported {
+        data_type,
+        ..
+    }) = error.downcast_ref::<data_components::pk_filter_expr::Error>()
     else {
         panic!("unexpected primary key error: {error}");
     };

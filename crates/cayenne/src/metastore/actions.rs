@@ -17,11 +17,11 @@ limitations under the License.
 //! Builds storage-independent catalog actions from Cayenne metadata types.
 
 use cayenne_metastore_actions::proto::{
-    self, Action, ColdEntry, DvEntry, FileEntry, FileStat, Select, TableRef, action::Kind,
+    self, Action, ColdEntry, DvEntry, FileEntry, Select, TableRef, action::Kind,
 };
 
 use crate::metadata::{
-    ColdTierFile, DeleteFile, InlinedData, SnapshotFile, SnapshotFileStatistics,
+    ColdTierFile, DeleteFile, InlineDeletes, InlineDeletesEncoding, InlinedData, SnapshotFile,
 };
 
 pub(crate) fn table(table_id: &str) -> TableRef {
@@ -54,7 +54,25 @@ pub(crate) fn add_files(
                     .map(|recorded| proto::RecordedStats {
                         blob: recorded.blob.clone(),
                         schema: recorded.schema,
+                        dictionary_columns: recorded.dictionary_columns.as_deref().map(|columns| {
+                            proto::DictionaryColumns {
+                                columns: columns
+                                    .iter()
+                                    .map(|column| proto::DictionaryColumn {
+                                        name: column.name.clone(),
+                                        max_values: column.max_values,
+                                    })
+                                    .collect(),
+                            }
+                        }),
                     }),
+                partition: f
+                    .partition_values
+                    .as_ref()
+                    .map(|values| proto::PartitionValues {
+                        values: values.clone(),
+                    }),
+                sketch_pending: f.sketch_pending,
             })
             .collect(),
         upsert,
@@ -83,27 +101,11 @@ pub(crate) fn forget_retired(table_id: &str, keys: &[String]) -> Action {
     }))
 }
 
-pub(crate) fn remove_file_stats(table_id: &str, select: Select, snapshot_ids: &[String]) -> Action {
-    Action::new(Kind::RemoveFileStats(proto::RemoveBySnapshot {
+pub(crate) fn forget_snapshots(table_id: &str, snapshot_ids: &[String]) -> Action {
+    Action::new(Kind::ForgetSnapshots(proto::RemoveBySnapshot {
         table_id: table_id.to_string(),
-        select: select as i32,
+        select: Select::Listed as i32,
         snapshot_ids: snapshot_ids.to_vec(),
-    }))
-}
-
-pub(crate) fn set_file_stats(
-    blob: impl Fn(&[u8]) -> proto::ObjRef,
-    stats: &SnapshotFileStatistics,
-) -> Action {
-    Action::new(Kind::SetFileStats(proto::SetFileStats {
-        table_id: stats.table_id.clone(),
-        stat: Some(FileStat {
-            snapshot_id: stats.snapshot_id.clone(),
-            path: stats.file_path.clone(),
-            size: stats.file_size_bytes,
-            rows: stats.num_rows,
-            blob: Some(blob(&stats.statistics_blob)),
-        }),
     }))
 }
 
@@ -140,14 +142,58 @@ pub(crate) fn dv(file: &DeleteFile) -> DvEntry {
         source: file.source_data_file_path.clone(),
         seq: file.sequence_number,
         reinsert: file.reinsert_sequence,
+        inline: file.inline.as_ref().map(inline_deletes),
     }
 }
 
-pub(crate) fn add_delete_files(table_id: &str, files: &[DeleteFile]) -> Action {
-    Action::new(Kind::AddDeleteFiles(proto::AddDeleteFiles {
-        table_id: table_id.to_string(),
-        files: files.iter().map(dv).collect(),
-    }))
+pub(crate) fn inline_deletes(deletes: &InlineDeletes) -> proto::InlineDeletes {
+    proto::InlineDeletes {
+        encoding: match deletes.encoding {
+            InlineDeletesEncoding::SortedKeys => proto::InlineDeletesEncoding::SortedKeys,
+            InlineDeletesEncoding::SortedPositions => proto::InlineDeletesEncoding::SortedPositions,
+        } as i32,
+        payload: deletes.payload.clone(),
+    }
+}
+
+/// The deletes of a recorded inline vector, or `None` for an encoding this
+/// build does not know (applying the record refuses one).
+pub(crate) fn inline_deletes_from(deletes: &proto::InlineDeletes) -> Option<InlineDeletes> {
+    let encoding = match proto::InlineDeletesEncoding::try_from(deletes.encoding).ok()? {
+        proto::InlineDeletesEncoding::SortedKeys => InlineDeletesEncoding::SortedKeys,
+        proto::InlineDeletesEncoding::SortedPositions => InlineDeletesEncoding::SortedPositions,
+        proto::InlineDeletesEncoding::Unspecified => return None,
+    };
+    Some(InlineDeletes {
+        encoding,
+        payload: deletes.payload.clone(),
+    })
+}
+
+/// The actions that add `files`: those in objects with `AddDeleteFiles`, and
+/// those carried inline with `AddInlineDeleteFiles`, which a build that does
+/// not know inline vectors refuses.
+pub(crate) fn add_delete_files(table_id: &str, files: &[DeleteFile]) -> Vec<Action> {
+    let (inline, in_objects): (Vec<&DeleteFile>, Vec<&DeleteFile>) =
+        files.iter().partition(|file| file.is_inline());
+    let mut actions = Vec::with_capacity(2);
+    // An empty list yields one empty `AddDeleteFiles`, the action every
+    // caller's record expects whether or not it carries a file.
+    if !in_objects.is_empty() || inline.is_empty() {
+        actions.push(cayenne_metastore_actions::state::add_delete_files_action(
+            table_id,
+            in_objects.into_iter().map(dv).collect(),
+            false,
+        ));
+    }
+    if !inline.is_empty() {
+        actions.push(cayenne_metastore_actions::state::add_delete_files_action(
+            table_id,
+            inline.into_iter().map(dv).collect(),
+            true,
+        ));
+    }
+    actions
 }
 
 pub(crate) fn remove_delete_files(
@@ -187,23 +233,26 @@ pub(crate) fn clear_table_stats(table_id: &str) -> Action {
     Action::new(Kind::ClearTableStats(table(table_id)))
 }
 
+/// The action that adds `files`, whose statistics and bloom filters are stored
+/// as `blobs`, one pair per file in order.
 pub(crate) fn add_cold(
-    blob: impl Fn(&[u8]) -> proto::ObjRef,
     table_id: &str,
     files: &[ColdTierFile],
+    blobs: Vec<(proto::ObjRef, Option<proto::ObjRef>)>,
 ) -> Action {
     Action::new(Kind::AddColdFiles(proto::AddColdFiles {
         table_id: table_id.to_string(),
         files: files
             .iter()
-            .map(|f| ColdEntry {
+            .zip(blobs)
+            .map(|(f, (stats, bloom))| ColdEntry {
                 url: f.file_url.clone(),
                 rows: f.row_count,
                 size: f.file_size_bytes,
                 min_seq: f.min_sequence,
                 max_seq: f.max_sequence,
-                stats: Some(blob(&f.statistics_blob)),
-                bloom: f.pk_bloom.as_deref().map(&blob),
+                stats: Some(stats),
+                bloom,
             })
             .collect(),
     }))
@@ -215,6 +264,7 @@ pub(crate) fn add_inlined(table_id: &str, data: &InlinedData, id: &str, seq: i64
         id: id.to_string(),
         partition_key: data.partition_key.clone(),
         payload: data.data_ipc.clone(),
+        encoding: data.encoding.to_recorded(),
         count: data.record_count,
         seq,
         created_at: String::new(),
@@ -294,7 +344,6 @@ fn overwrite_clear_with(
         remove_inlined(table_id, Select::All, &[]),
         remove_inlined_deletes(table_id, Select::All, &[]),
         clear_table_stats(table_id),
-        remove_file_stats(table_id, Select::All, &[]),
         Action::new(Kind::ClearPkIndex(table(table_id))),
         Action::new(Kind::ClearColdFiles(table(table_id))),
         set_current(table_id, new_snapshot_id, None),

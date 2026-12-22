@@ -43,7 +43,7 @@ use runtime_tools::options::SpiceToolsOptions;
 const TOOL_SEARCH_NAME: &str = "tool_search";
 const TOOL_INVOKE_NAME: &str = "tool_invoke";
 const LIST_DATASETS_TOOL_NAME: &str = "list_datasets";
-pub(crate) const TOOL_EMBEDDING_MODEL_PARAM: &str = "tool_embedding_model";
+pub const TOOL_EMBEDDING_MODEL_PARAM: &str = "tool_embedding_model";
 const DEFAULT_SEARCH_LIMIT: usize = 5;
 const MAX_SEARCH_LIMIT: usize = 20;
 const AUTO_SEARCH_TOOL_THRESHOLD: usize = 20;
@@ -90,7 +90,7 @@ enum ToolRegistryPreparationMode {
     Auto,
 }
 
-pub(crate) async fn prepare_model_tools(
+pub async fn prepare_model_tools(
     rt: Arc<Runtime>,
     opts: &SpiceToolsOptions,
     tools: Vec<Arc<dyn SpiceModelTool>>,
@@ -233,7 +233,7 @@ fn tool_registry_tools_with_search_tool(
     advertised_tools
 }
 
-pub(crate) async fn tool_registry_prompt_tools(
+pub async fn tool_registry_prompt_tools(
     rt: Arc<Runtime>,
     embedding_model_name: Option<&str>,
 ) -> Result<Vec<Arc<dyn SpiceModelTool>>, Box<dyn std::error::Error + Send + Sync>> {
@@ -253,7 +253,7 @@ pub(crate) async fn tool_registry_prompt_tools(
     Ok(tool_registry_tools_with_search_tool(&tools, search_tool))
 }
 
-pub(crate) async fn get_tool_registry_tool(
+pub async fn get_tool_registry_tool(
     rt: Arc<Runtime>,
     tool_name: &str,
     embedding_model_name: Option<&str>,
@@ -292,7 +292,7 @@ pub(crate) async fn get_tool_registry_tool(
     }
 }
 
-pub(crate) async fn resolve_tool_registry_embedding_model(
+pub async fn resolve_tool_registry_embedding_model(
     rt: Arc<Runtime>,
     model_name: Option<&str>,
 ) -> Result<Arc<dyn Embed>, Box<dyn std::error::Error + Send + Sync>> {
@@ -349,11 +349,15 @@ async fn cached_tool_registry_search_tool(
     Arc::clone(tool)
 }
 
+/// The part of [`ToolRegistrySearchCacheKey`] that identifies `tools`: everything a
+/// [`ToolDocument`] records from a tool, so a reload that changes any of it, its access included,
+/// builds a new search tool rather than reusing one that offers tools by the old.
 fn tool_registry_tools_hash(tools: &[Arc<dyn SpiceModelTool>]) -> u64 {
     let mut hasher = DefaultHasher::new();
     tools.len().hash(&mut hasher);
     for tool in tools {
         tool.name().hash(&mut hasher);
+        tool.access().hash(&mut hasher);
         tool.description().hash(&mut hasher);
         tool.parameters()
             .map(|parameters| parameters.to_string())
@@ -363,16 +367,12 @@ fn tool_registry_tools_hash(tools: &[Arc<dyn SpiceModelTool>]) -> u64 {
 }
 
 async fn configured_embedding_model_names(rt: &Arc<Runtime>) -> Vec<String> {
-    let mut names = rt
-        .read_app()
-        .await
-        .map(|app| {
-            app.embeddings
-                .iter()
-                .map(|embedding| embedding.name.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let mut names = rt.read_app().await.map_or_default(|app| {
+        app.embeddings
+            .iter()
+            .map(|embedding| embedding.name.clone())
+            .collect::<Vec<_>>()
+    });
     names.sort();
     names
 }
@@ -462,6 +462,11 @@ impl SpiceModelTool for ToolRegistrySearchTool {
                 &self.tool_embeddings,
             )
             .await?;
+            // Only the tools this caller may call are offered; `tool_invoke` still authorizes
+            // the call.
+            let can_write = ::tools::caller_can_write().await;
+            ranked_tools
+                .retain(|ranked_tool| can_write || ranked_tool.access == ToolAccess::ReadOnly);
             ranked_tools.sort_by(|left, right| {
                 right
                     .score
@@ -630,6 +635,8 @@ struct ToolInvokeParams {
 #[derive(Debug)]
 struct RankedTool {
     tool_id: String,
+    /// Who may call the tool, which decides who it is offered to.
+    access: ToolAccess,
     description: Option<String>,
     parameters: Option<Value>,
     score: f64,
@@ -670,6 +677,7 @@ struct MatchSource {
 #[derive(Debug)]
 struct ToolDocument {
     tool_id: String,
+    access: ToolAccess,
     description: Option<String>,
     parameters: Option<Value>,
     name_text: String,
@@ -691,14 +699,12 @@ struct ToolDocument {
 impl ToolDocument {
     fn new(tool: &Arc<dyn SpiceModelTool>) -> Self {
         let tool_id = tool.name().to_string();
+        let access = tool.access();
         let description = tool
             .description()
             .map(|description| description.to_string());
         let parameters = tool.parameters();
-        let parameter_text = parameters
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default();
+        let parameter_text = parameters.as_ref().map_or_default(ToString::to_string);
         let mut parameter_key_tokens = HashSet::new();
         if let Some(parameters) = parameters.as_ref() {
             collect_json_key_tokens(parameters, &mut parameter_key_tokens);
@@ -735,6 +741,7 @@ impl ToolDocument {
             parameter_token_counts,
             parameter_key_tokens,
             tool_id,
+            access,
             description,
             parameters,
         }
@@ -824,6 +831,7 @@ async fn hybrid_rank_tools(
 
             RankedTool {
                 tool_id: document.tool_id.clone(),
+                access: document.access,
                 description: document.description.clone(),
                 parameters: document.parameters.clone(),
                 score: if max_score > 0.0 {
@@ -952,16 +960,16 @@ fn keyword_channel_matches(
 
                 if document.name_text == normalized_phrase {
                     score += 10.0;
-                    matched_terms.push(normalized_phrase.clone());
+                    matched_terms.push(normalized_phrase);
                 } else if document.name_text.contains(&normalized_phrase) {
                     score += 6.0;
-                    matched_terms.push(normalized_phrase.clone());
+                    matched_terms.push(normalized_phrase);
                 } else if document.description_text.contains(&normalized_phrase) {
                     score += 4.0;
-                    matched_terms.push(normalized_phrase.clone());
+                    matched_terms.push(normalized_phrase);
                 } else if document.parameter_text.contains(&normalized_phrase) {
                     score += 2.0;
-                    matched_terms.push(normalized_phrase.clone());
+                    matched_terms.push(normalized_phrase);
                 }
             }
 
@@ -1512,6 +1520,88 @@ mod tests {
             .expect_err("reserved registry tool names should be rejected");
 
         assert!(error.to_string().contains("reserved"));
+    }
+
+    /// A tool whose access is set by the test, as a Spicepod's `access` or `read_only_tools`
+    /// sets an MCP tool's.
+    struct AccessTool {
+        access: ::tools::ToolAccess,
+    }
+
+    #[async_trait]
+    impl SpiceModelTool for AccessTool {
+        fn name(&self) -> Cow<'_, str> {
+            Cow::Borrowed("tickets__get_ticket")
+        }
+
+        fn description(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed("Read a ticket"))
+        }
+
+        fn parameters(&self) -> Option<Value> {
+            Some(json!({"type": "object"}))
+        }
+
+        fn access(&self) -> ::tools::ToolAccess {
+            self.access
+        }
+
+        async fn run(&self, _arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(json!("ticket"))
+        }
+    }
+
+    /// `tool_search` offers each tool by the access its search tool recorded when built, and the
+    /// search tool is cached per runtime and embedding model. A reload that changes only a
+    /// tool's access (`access`, `read_only_tools`) gets a search tool that records the new access,
+    /// in both directions, rather than the one cached for the old.
+    #[tokio::test]
+    async fn the_cached_search_tool_records_a_reloaded_tools_access() {
+        use ::tools::ToolAccess::{ReadOnly, ReadWrite};
+
+        let embedding_model = mock_embed();
+        let mut recorded = Vec::new();
+        // A runtime of its own for each direction, so each starts from an empty cache entry. Both
+        // are kept alive: the cache is keyed by the runtime's address, which a runtime allocated
+        // after another is dropped can reuse.
+        let runtimes = [
+            Arc::new(crate::Runtime::builder().build().await),
+            Arc::new(crate::Runtime::builder().build().await),
+        ];
+        for (rt, reloads) in runtimes
+            .iter()
+            .zip([[ReadWrite, ReadOnly], [ReadOnly, ReadWrite]])
+        {
+            for access in reloads {
+                let tools = Arc::new(vec![
+                    Arc::new(AccessTool { access }) as Arc<dyn SpiceModelTool>
+                ]);
+                let search_tool = cached_tool_registry_search_tool(
+                    rt,
+                    tools,
+                    "embed",
+                    Arc::clone(&embedding_model),
+                )
+                .await;
+                recorded.push((
+                    access,
+                    search_tool
+                        .documents
+                        .iter()
+                        .map(|document| document.access)
+                        .collect::<Vec<_>>(),
+                ));
+            }
+        }
+        assert_eq!(
+            recorded,
+            vec![
+                (ReadWrite, vec![ReadWrite]),
+                (ReadOnly, vec![ReadOnly]),
+                (ReadOnly, vec![ReadOnly]),
+                (ReadWrite, vec![ReadWrite]),
+            ]
+        );
     }
 
     #[tokio::test]

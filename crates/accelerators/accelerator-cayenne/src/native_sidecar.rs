@@ -712,6 +712,64 @@ mod tests {
     const REFUSED_DEBEZIUM: &str =
         "Checkpoint store operation failed: a recorded Debezium checkpoint starts with no offsets";
 
+    /// Offsets written before metadata survive recording the first proposal.
+    #[tokio::test]
+    async fn kafka_get_or_record_reads_offsets_written_before_metadata() {
+        let (native, pool, _directory) = sidecars().await;
+        let sqlite = SqliteKafkaCheckpointStore::new(pool, "orders".to_string());
+        let native = native.kafka_checkpoint_store().expect("native kafka store");
+        let stores: [&dyn KafkaCheckpointStore; 2] = [&sqlite, native.as_ref()];
+        let mut answers = Vec::new();
+        for store in stores {
+            store
+                .upsert_offsets(&[offset("orders", 0, 42)])
+                .await
+                .expect("offsets precede metadata");
+            assert!(store.get().await.expect("read without metadata").is_none());
+            let got = store
+                .get_or_record(&kafka_proposal("first"))
+                .await
+                .expect("record metadata")
+                .expect("a writer records");
+            answers.push((got.consumer_group_id, sorted(got.offsets)));
+        }
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(
+            answers[1],
+            ("first".to_string(), vec![("orders".to_string(), 0, 42)])
+        );
+    }
+
+    #[tokio::test]
+    async fn debezium_get_or_record_reads_offsets_written_before_metadata() {
+        let (native, pool, _directory) = sidecars().await;
+        let sqlite = SqliteDebeziumCheckpointStore::new(pool, "orders".to_string());
+        let native = native
+            .debezium_checkpoint_store()
+            .expect("native debezium store");
+        let stores: [&dyn DebeziumCheckpointStore; 2] = [&sqlite, native.as_ref()];
+        let topic = "server.public.orders";
+        let mut answers = Vec::new();
+        for store in stores {
+            store
+                .upsert_offsets(&[offset(topic, 0, 42)])
+                .await
+                .expect("offsets precede metadata");
+            assert!(store.get().await.expect("read without metadata").is_none());
+            let got = store
+                .get_or_record(&debezium_proposal("first"))
+                .await
+                .expect("record metadata")
+                .expect("a writer records");
+            answers.push((got.consumer_group_id, sorted(got.offsets)));
+        }
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(
+            answers[1],
+            ("first".to_string(), vec![(topic.to_string(), 0, 42)])
+        );
+    }
+
     /// `get_or_record` through the `SQLite` store and the native one gives the
     /// same answers: the first proposal recorded wins, a later proposal reads it
     /// back with the offsets advanced since, and a proposal that carries

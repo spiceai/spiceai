@@ -180,6 +180,16 @@ where
                     // turned a handler's `Status` into a response — so failures carry
                     // the id too.
                     runtime_request_context::attach_trace_id(&mut parts.headers, &request_context);
+                    // A call authentication refused is answered trailers-only, with
+                    // `grpc-status` in the headers; it names no instance.
+                    if parts
+                        .headers
+                        .get("grpc-status")
+                        .map(http::HeaderValue::as_bytes)
+                        != Some(b"16".as_slice())
+                    {
+                        runtime_request_context::attach_instance_id(&mut parts.headers);
+                    }
                     let body = util::cancel_guard_body::CancelGuardBody::new(body, cancel_guard);
                     // The trailers frame comes after the stream ends, so this is
                     // where a query `DoGet` can report its server time.
@@ -483,6 +493,12 @@ mod tests {
                     handle_cancel_async_query, handle_get_async_query_result,
                     handle_get_async_query_status, handle_submit_async_query,
                 };
+                // Stands in for the listener's auth layer on a loopback listener
+                // without `runtime.auth`, which serves the local operator.
+                RequestContext::current(AsyncMarker::new().await)
+                    .set_auth_principal(Arc::new(runtime_auth::anonymous::LocalPrincipal)
+                        as runtime_auth::AuthPrincipalRef)
+                    .expect("each request gets a fresh context with no principal");
                 let body = b"not json";
                 let observed = [
                     handle_submit_async_query(body)

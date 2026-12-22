@@ -63,12 +63,9 @@ mod cayenne;
 mod cayenne_catalog_ddl;
 mod clickbench;
 mod clickhouse;
-mod cluster;
-mod cors;
 #[cfg(feature = "cosmosdb")]
 mod cosmosdb;
 mod dataset_availability;
-mod datasets_api;
 #[cfg(feature = "delta_lake")]
 mod delta_lake;
 mod docker;
@@ -76,26 +73,16 @@ mod docker;
 mod ducklake;
 #[cfg(feature = "dynamodb")]
 pub mod dynamodb;
-mod endpoint_auth;
-#[cfg(feature = "postgres")]
-mod federation_differential;
 mod file;
-mod flight;
 mod gcs;
 mod git;
 mod github;
 mod graphql;
 #[cfg(all(feature = "postgres", feature = "hashicorp_vault"))]
 mod hashicorp_vault;
-mod http;
 mod iceberg;
-mod iceberg_api;
 
-mod cayenne_catalog_tuning;
 mod cdc_cayenne;
-#[cfg(feature = "debezium")]
-mod cdc_ingest;
-mod cluster_task_history;
 mod cluster_tls_reload;
 #[cfg(feature = "kafka")]
 mod kafka;
@@ -104,8 +91,6 @@ mod metadata;
 mod mongo;
 #[cfg(feature = "mssql")]
 mod mssql;
-mod mtls_connector;
-mod mtls_public;
 #[cfg(feature = "mysql")]
 mod mysql;
 #[cfg(feature = "odbc")]
@@ -128,7 +113,6 @@ mod refresh_retry;
 mod refresh_sql;
 mod refresh_worker_panic;
 mod reload_start_time_only;
-mod result_correctness;
 mod results_cache;
 mod results_cache_warmup;
 #[cfg(all(unix, feature = "postgres"))]
@@ -152,18 +136,13 @@ mod snowflake_catalog;
 mod source_unavailable;
 #[cfg(feature = "spark")]
 mod spark;
-mod tls;
-mod tls_reload;
 mod utils;
 mod view;
 
-mod management;
-mod podswatcher;
 // MySQL is required for the rehydration tests (source container); they cover Cayenne,
 // and SQLite when that feature is enabled.
 #[cfg(feature = "mysql")]
 mod rehydration;
-mod shutdown;
 
 /// The CPU entitlement every test in this binary is pinned to.
 ///

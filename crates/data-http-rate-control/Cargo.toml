@@ -12,6 +12,7 @@ version.workspace = true
 [dependencies]
 data-connector-types = { path = "../data-connector-types" }
 data_components = { path = "../data_components" }
+datafusion-common.workspace = true
 fundu = { workspace = true }
 governor.workspace = true
 object_store = { workspace = true }
@@ -29,7 +30,10 @@ util = { path = "../util" }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+object_store_sim = { path = "../object_store_sim" }
+runtime-component = { path = "../runtime-component" }
 serde_json.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

@@ -484,10 +484,14 @@ fn report_deferred_failure(
     dataset: &Dataset,
     err: RuntimeError,
 ) -> RuntimeError {
-    runtime.status.update_dataset(
-        &dataset.name,
-        runtime_status::ComponentStatus::error_with_message(err.to_string()),
-    );
+    if is_permanent_load_failure(&err) {
+        runtime.refuse_dataset(dataset, err.to_string());
+    } else {
+        runtime.status.update_dataset(
+            &dataset.name,
+            runtime_status::ComponentStatus::error_with_message(err.to_string()),
+        );
+    }
     runtime_metrics::datasets::LOAD_ERROR.add(1, &[]);
     tracing::error!(
         dataset = %dataset.name,
@@ -508,7 +512,7 @@ fn arrow_schemas_equal(a: &SchemaRef, b: &SchemaRef) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::component::dataset::Dataset;
     use crate::component::dataset::DatasetSpec;
     use crate::component::dataset::acceleration::{Acceleration, Engine};
@@ -519,6 +523,7 @@ mod tests {
 
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use async_trait::async_trait;
+    use data_accelerator_api::{StoredReplicaTable, StoredReplicaTableError};
     use data_components::arrow::write::MemTable;
     use datafusion::datasource::TableProvider;
 
@@ -925,14 +930,14 @@ mod tests {
     /// An accelerator whose `init` fails a configured number of times after
     /// `generation_lock` has already revoked the previous owner, delegating
     /// everything else to the engine it wraps.
-    struct FlakyInitAccelerator {
+    pub(in crate::init) struct FlakyInitAccelerator {
         inner: Arc<dyn DataAccelerator>,
         remaining_init_failures: AtomicUsize,
         init_calls: AtomicUsize,
     }
 
     impl FlakyInitAccelerator {
-        fn new(inner: Arc<dyn DataAccelerator>) -> Self {
+        pub(in crate::init) fn new(inner: Arc<dyn DataAccelerator>) -> Self {
             Self {
                 inner,
                 remaining_init_failures: AtomicUsize::new(0),
@@ -968,6 +973,21 @@ mod tests {
 
     #[async_trait]
     impl DataAccelerator for FlakyInitAccelerator {
+        async fn stored_replica_table(
+            &self,
+            source: &dyn runtime_acceleration::AccelerationSource,
+            declared_from: &str,
+        ) -> std::result::Result<StoredReplicaTable, StoredReplicaTableError> {
+            self.inner.stored_replica_table(source, declared_from).await
+        }
+
+        fn supports_scan_replanning(
+            &self,
+            _provider: &dyn datafusion::catalog::TableProvider,
+        ) -> bool {
+            false
+        }
+
         fn ddl_handler(&self) -> Arc<dyn datafusion_ddl::CatalogDdlHandler> {
             data_accelerator_api::DataAccelerator::ddl_handler(
                 &accelerator_cayenne::CayenneAccelerator::default(),
@@ -1008,6 +1028,7 @@ mod tests {
             _is_engine_table: Arc<
                 dyn Fn(&dyn datafusion::catalog::TableProvider) -> bool + Send + Sync,
             >,
+            _acceleration_read: data_accelerator_api::AccelerationReadLookup,
         ) {
         }
         fn install_physical_rules(
@@ -1028,6 +1049,7 @@ mod tests {
                 &accelerator_cayenne::CayenneAccelerator::default(),
             )
         }
+        fn prepare_append(&self, _batches: &[arrow::array::RecordBatch]) {}
         fn begin_transaction(&self) -> Arc<dyn data_accelerator_api::EngineTransaction> {
             data_accelerator_api::DataAccelerator::begin_transaction(
                 &accelerator_cayenne::CayenneAccelerator::default(),
@@ -1081,11 +1103,10 @@ mod tests {
             config
         }
 
-        fn configure(&self, _: &std::collections::HashMap<String, String>) {}
-        fn install_budgets(&self, _: &data_accelerator_api::EngineBudgets) {}
-        fn inline_buffer_defaults(&self) -> (u64, u64) {
-            (0, 0)
+        fn configure(&self, config: &data_accelerator_api::EngineConfig<'_>) {
+            self.inner.configure(config);
         }
+        fn install_budgets(&self, _: &data_accelerator_api::EngineBudgets) {}
         fn set_compaction_runtime(
             &self,
             _: tokio::runtime::Handle,
@@ -1107,6 +1128,9 @@ mod tests {
             0
         }
         fn reset_shutdown(&self) {}
+        async fn shutdown(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            self.inner.shutdown().await
+        }
         fn record_query(
             &self,
             _: &mut dyn Iterator<Item = &datafusion::common::TableReference>,
@@ -1187,6 +1211,10 @@ mod tests {
             self.inner.writer_role(source).await
         }
 
+        fn recreate_awaits_writer(&self, source: &dyn AccelerationSource) -> bool {
+            self.inner.recreate_awaits_writer(source)
+        }
+
         async fn shared_location_id(
             &self,
             source: &dyn AccelerationSource,
@@ -1196,6 +1224,10 @@ mod tests {
 
         async fn release_writer_leases(&self) {
             self.inner.release_writer_leases().await;
+        }
+
+        fn dataset_will_not_open(&self, dataset: &datafusion::common::TableReference) {
+            self.inner.dataset_will_not_open(dataset);
         }
 
         async fn declare_change_consumer(

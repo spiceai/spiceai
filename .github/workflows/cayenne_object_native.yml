@@ -52,7 +52,7 @@ env:
     test(/^deletion_vector/) | test(/^orphan_dv_compaction_test::/) |
     test(/^object_store_reclaim_test::/) | test(/^per_dataset_store_test::/) |
     test(/^object_native_data_test::/) | test(/^snapshot_cleanup_convergence_test::/) |
-    test(/^uncommitted_file_adoption_test::/)
+    test(/^uncommitted_file_adoption_test::/) | test(/^disk_cache_test::/)
 
 jobs:
   changes:
@@ -92,6 +92,7 @@ jobs:
               - 'crates/cayenne-metastore-actions/**'
               - 'crates/object_store_occ/**'
               - 'crates/object_store_sim/**'
+              - 'crates/object-store-cache/**'
               - '.github/workflows/cayenne_object_native.yml'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -160,7 +161,9 @@ jobs:
 
   # The data-path suites on each store: `rustfs` is a RustFS container standing
   # in for S3 (real HTTP, conditional writes and ranged reads), `memory` an
-  # in-process store, and `local-location` a local directory.
+  # in-process store, and `local-location` a local directory in the store the
+  # runtime builds for a `file://` location, keyed by absolute paths. The merge
+  # queue runs all three: only `local-location` writes through that store.
   data-path:
     needs: changes
     name: Object-native (${{ matrix.store }})
@@ -170,7 +173,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        store: ${{ fromJSON(inputs.set == 'all' && '["memory", "local-location", "rustfs"]' || '["rustfs", "memory"]') }}
+        store: ["rustfs", "memory", "local-location"]
     # At 0.25 the build takes about 25 min and the suites about 8. Full depth
     # has 4x the seeds and 4x the ops; it is not yet timed, so allow 16x.
     timeout-minutes: ${{ inputs.set == 'all' && 180 || 120 }}

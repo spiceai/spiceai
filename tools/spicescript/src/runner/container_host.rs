@@ -23,7 +23,7 @@ limitations under the License.
 //! name is in `runtime.allowed_hosts` (or in the deprecated
 //! `runtime.mcp.allowed_hosts`, when only that is set), or when it requires
 //! authentication and neither list is set
-//! (`crates/runtime/src/http/host_policy.rs`). A container that posts to
+//! (`crates/runtime-http/src/host_policy.rs`). A container that posts to
 //! `spiced` by that name, as Debezium Server's HTTP sink does, is refused
 //! unless the spicepod lets it in.
 //!
@@ -671,7 +671,7 @@ mod tests {
             assert_eq!(spicepod, expected, "{case}");
             if let Some(joined) = joined {
                 assert!(host().forget(&mut spicepod, joined), "{case}");
-                let mut runtime_as_given = given.clone();
+                let mut runtime_as_given = given;
                 runtime_as_given
                     .as_object_mut()
                     .expect("a mapping")

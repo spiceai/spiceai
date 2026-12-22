@@ -990,8 +990,8 @@ mod add {
             "dependencies should be added"
         );
         assert!(
-            updated_manifest.contains("- spicepods/localpod"),
-            "dependency should reference the installed path"
+            updated_manifest.contains("- localpod\n"),
+            "the dependency is listed by its directory under spicepods/, where the runtime loads it: {updated_manifest}"
         );
         assert!(
             !temp_dir.path().join("spicepod.yaml").exists(),
@@ -1036,11 +1036,11 @@ mod add {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}");
         assert!(
-            stdout.contains("Note: 'spicepods/localpod' declares tool 'fetch', which starts the program 'docker' on this host. It is not loaded until you trust this dependency: replace `- spicepods/localpod` under `dependencies:` with `- { from: spicepods/localpod, trust: full }`."),
+            stdout.contains("Note: 'localpod' declares tool 'fetch', which starts the program 'docker' on this host. It is not loaded until you trust this dependency: replace `- localpod` under `dependencies:` with `- { from: localpod, trust: full }`."),
             "{stdout}"
         );
 
-        let trusted = "version: v2\nkind: Spicepod\nname: app\ndependencies:\n  - from: spicepods/localpod\n    trust: full\n";
+        let trusted = "version: v2\nkind: Spicepod\nname: app\ndependencies:\n  - from: localpod\n    trust: full\n";
         fs::write(temp_dir.path().join("spicepod.yaml"), trusted).expect("trust the dependency");
         let output = spice_cmd()
             .current_dir(temp_dir.path())
@@ -1354,6 +1354,41 @@ mod add {
             project.path(),
             &output,
             "the archive is larger than the 256 MiB a Spicepod package may be",
+        );
+    }
+
+    /// A pinned registry Spicepod is installed in `spicepods/evil/pod` and listed
+    /// by that directory, which is where the runtime loads a dependency from.
+    #[test]
+    fn test_add_lists_a_pinned_registry_package_by_its_install_directory() {
+        let project = TempDir::new().expect("create the project");
+        fs::write(
+            project.path().join("spicepod.yaml"),
+            "version: v2\nkind: Spicepod\nname: app\n",
+        )
+        .expect("write spicepod.yaml");
+        let registry = stub_registry(RegistryReply::Archive(archive(&[(
+            "spicepod.yaml",
+            POD_MANIFEST,
+        )])));
+        let output = spice_cmd()
+            .current_dir(project.path())
+            .env("SPICERACK_BASE_URL", &registry)
+            .args(["add", "evil/pod@1.0.0"])
+            .timeout(std::time::Duration::from_mins(2))
+            .output()
+            .expect("run spice add");
+        assert!(output.status.success(), "{}", printed(&output));
+
+        let manifest =
+            fs::read_to_string(project.path().join("spicepod.yaml")).expect("read spicepod.yaml");
+        assert!(manifest.contains("- evil/pod\n"), "{manifest}");
+        assert!(
+            project
+                .path()
+                .join("spicepods/evil/pod/spicepod.yaml")
+                .exists(),
+            "the pod is installed where its entry points"
         );
     }
 
@@ -3710,18 +3745,16 @@ Server((host, int(port)), Handler).serve_forever()
 
         /// The runtimes the sessions have recorded as theirs to stop.
         fn records(&self) -> Vec<String> {
-            fs::read_dir(self.home.join(".spice/run"))
-                .map(|entries| {
-                    entries
-                        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-                        .filter(|name| {
-                            Path::new(name)
-                                .extension()
-                                .is_some_and(|extension| extension == "json")
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+            fs::read_dir(self.home.join(".spice/run")).map_or_default(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                    .filter(|name| {
+                        Path::new(name)
+                            .extension()
+                            .is_some_and(|extension| extension == "json")
+                    })
+                    .collect()
+            })
         }
     }
 

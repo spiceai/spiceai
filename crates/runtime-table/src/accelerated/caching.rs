@@ -37,7 +37,7 @@ use datafusion::execution::context::SessionState;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::{Expr, Operator, dml::InsertOp, not};
-use datafusion::logical_expr::{col, lit};
+use datafusion::logical_expr::{col, ident, lit};
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::{
@@ -51,7 +51,7 @@ use datafusion_expr::expr::ExprListDisplay;
 use futures::{StreamExt, TryStreamExt};
 use std::collections::{HashMap, HashSet};
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, RwLock, mpsc, watch};
+use tokio::sync::{RwLock, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use runtime_acceleration::acceleration::StaleIfError;
@@ -608,7 +608,7 @@ fn request_entry_key(filters: &[Expr]) -> Option<String> {
         .flat_map(Expr::column_refs)
         .any(|c| c.name == REQUEST_BODY_COLUMN)
     {
-        canonical.push(col(REQUEST_BODY_COLUMN).eq(lit("")));
+        canonical.push(ident(REQUEST_BODY_COLUMN).eq(lit("")));
     }
     encode_request_key(&canonical)
 }
@@ -786,9 +786,9 @@ impl RequestEntryRestriction {
         let mut keys: Vec<_> = keys.iter().collect();
         keys.sort_unstable();
         Some(if keys.len() == 1 {
-            col(CACHE_REQUEST_COLUMN).eq(lit(keys[0].as_str()))
+            ident(CACHE_REQUEST_COLUMN).eq(lit(keys[0].as_str()))
         } else {
-            col(CACHE_REQUEST_COLUMN).in_list(
+            ident(CACHE_REQUEST_COLUMN).in_list(
                 keys.into_iter().map(|key| lit(key.as_str())).collect(),
                 false,
             )
@@ -849,8 +849,8 @@ pub fn decode_request_key(encoded: &str) -> Option<Vec<Expr>> {
                 .into_iter()
                 .find(|known| *known == name)?;
             Some(match value {
-                Some(value) => col(name).eq(lit(value)),
-                None => col(name).is_null(),
+                Some(value) => ident(name).eq(lit(value)),
+                None => ident(name).is_null(),
             })
         })
         .collect()
@@ -948,7 +948,7 @@ pub fn stamp_namespace_column(
 /// belonging to other principals are not visible to this request.
 #[must_use]
 pub fn namespace_filter_expr(namespace_id: &str) -> Expr {
-    col(CACHE_NAMESPACE_COLUMN).eq(lit(namespace_id))
+    ident(CACHE_NAMESPACE_COLUMN).eq(lit(namespace_id))
 }
 
 /// Extends a federated/source schema with [`CACHE_NAMESPACE_COLUMN`] so the
@@ -1049,7 +1049,7 @@ pub fn request_identity_filters(
         && cache_schema.column_with_name(REQUEST_BODY_COLUMN).is_some()
         && HttpTableProvider::request_filter_values(filters, REQUEST_BODY_COLUMN).is_empty()
     {
-        vec![col(REQUEST_BODY_COLUMN).eq(lit(""))]
+        vec![ident(REQUEST_BODY_COLUMN).eq(lit(""))]
     } else {
         Vec::new()
     }
@@ -1407,8 +1407,8 @@ fn equality_or_in(column: &str, values: &[Option<String>]) -> Option<Expr> {
     present.sort();
     match present.as_slice() {
         [] => None,
-        [one] => Some(col(column).eq(lit(one.as_str()))),
-        many => Some(col(column).in_list(
+        [one] => Some(ident(column).eq(lit(one.as_str()))),
+        many => Some(ident(column).in_list(
             many.iter().map(|value| lit(value.as_str())).collect(),
             false,
         )),
@@ -1859,7 +1859,7 @@ pub fn spawn_batched_cache_write_task(
     mut rx: CacheWriteReceiver,
     accelerator: Arc<dyn TableProvider>,
     dataset: TableReference,
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     in_flight_revalidations: InFlightRevalidations,
     last_updated_at: Arc<AtomicI64>,
     runtime_status: Arc<RuntimeStatus>,
@@ -1931,7 +1931,7 @@ async fn flush_cache_writes(
     buffer: &mut Vec<CacheWriteRequest>,
     accelerator: &Arc<dyn TableProvider>,
     dataset_name: &str,
-    accelerator_write_mutex: &Arc<Mutex<()>>,
+    accelerator_write_mutex: &Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     in_flight_revalidations: &InFlightRevalidations,
     last_updated_at: &Arc<AtomicI64>,
     health: &mut CacheWriteHealth,
@@ -2605,7 +2605,7 @@ impl CacheRefreshHelper {
         session_state: Arc<SessionState>,
         dataset_name: &str,
         ttl: Duration,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
         in_flight_revalidations: InFlightRevalidations,
         cache_write_tx: CacheWriteSender,
     ) -> DataFusionResult<usize> {
@@ -2625,7 +2625,7 @@ impl CacheRefreshHelper {
         // WHERE fetched_at <= threshold (data is at least TTL old)
         let filters =
             vec![
-                col(CACHE_REFRESHED_AT_COLUMN).lt_eq(lit(ScalarValue::TimestampNanosecond(
+                ident(CACHE_REFRESHED_AT_COLUMN).lt_eq(lit(ScalarValue::TimestampNanosecond(
                     Some(stale_threshold),
                     None,
                 ))),
@@ -2911,9 +2911,9 @@ impl CacheRefreshHelper {
             if let Some((idx, _)) = schema.column_with_name(column_name) {
                 let value = ScalarValue::try_from_array(batch.column(idx), row_idx)?;
                 if value.is_null() {
-                    filters.push(col(column_name).is_null());
+                    filters.push(ident(column_name).is_null());
                 } else {
-                    filters.push(col(column_name).eq(lit(value)));
+                    filters.push(ident(column_name).eq(lit(value)));
                 }
             }
         }
@@ -3597,7 +3597,7 @@ impl CacheRefreshHelper {
                         .column_with_name(CACHE_REQUEST_COLUMN)
                         .is_some()
                 {
-                    filters.push(col(CACHE_REQUEST_COLUMN).eq(lit(key.as_str())));
+                    filters.push(ident(CACHE_REQUEST_COLUMN).eq(lit(key.as_str())));
                 }
                 let predicate = combine_exprs_balanced(filters, Expr::and).ok_or_else(|| {
                     DataFusionError::Plan("A cached group requires a replacement predicate".into())
@@ -3629,6 +3629,29 @@ impl CacheRefreshHelper {
         Ok(())
     }
 
+    /// A scan, planned now, of the accelerator's rows for `request` in
+    /// `namespace_id`. Callers apply the entry restriction to its rows.
+    async fn plan_stored_rows(
+        accelerator: &Arc<dyn TableProvider>,
+        session_state: &SessionState,
+        request: &[Expr],
+        namespace_id: &str,
+        restriction: &RequestEntryRestriction,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let schema = accelerator.schema();
+        let mut filters = request.to_vec();
+        filters.extend(request_identity_filters(request, &schema));
+        if schema.column_with_name(CACHE_NAMESPACE_COLUMN).is_some() {
+            filters.push(namespace_filter_expr(namespace_id));
+        }
+        filters.extend(restriction.scan_filter(&schema));
+        // A candidate from another entry must not consume a scan limit before
+        // the entry restriction can see the remaining rows.
+        TableScanParams::new(session_state, None, &filters, None)
+            .scan_and_optimize(accelerator.as_ref(), &filters)
+            .await
+    }
+
     /// Whether the accelerator holds no row for `request` in `namespace_id`.
     async fn holds_no_rows(
         accelerator: &Arc<dyn TableProvider>,
@@ -3638,20 +3661,14 @@ impl CacheRefreshHelper {
         context: Arc<TaskContext>,
         restriction: &Arc<RequestEntryRestriction>,
     ) -> DataFusionResult<bool> {
-        let mut filters = request.to_vec();
-        filters.extend(request_identity_filters(request, &accelerator.schema()));
-        if accelerator
-            .schema()
-            .column_with_name(CACHE_NAMESPACE_COLUMN)
-            .is_some()
-        {
-            filters.push(namespace_filter_expr(namespace_id));
-        }
-        // A candidate from another entry must not consume a scan limit before
-        // the entry restriction can see the remaining rows.
-        let plan = TableScanParams::new(session_state, None, &filters, None)
-            .scan_and_optimize(accelerator.as_ref(), &filters)
-            .await?;
+        let plan = Self::plan_stored_rows(
+            accelerator,
+            session_state,
+            request,
+            namespace_id,
+            restriction,
+        )
+        .await?;
         let mut stream = restriction.restrict_stream(plan.execute(0, context)?);
         while let Some(batch) = stream.try_next().await? {
             if batch.num_rows() > 0 {
@@ -3659,6 +3676,40 @@ impl CacheRefreshHelper {
             }
         }
         Ok(true)
+    }
+
+    /// The stored response for `request` in `namespace_id`, owned and charged to
+    /// `writer`'s memory pool, when it holds every request key `request` names
+    /// and all of it is within `max_age`.
+    async fn fresh_stored_response(
+        accelerator: &Arc<dyn TableProvider>,
+        session_state: &SessionState,
+        request: &[Expr],
+        namespace_id: &str,
+        writer: &CacheWriteSender,
+        restriction: &RequestEntryRestriction,
+        max_age: Duration,
+    ) -> DataFusionResult<Option<(Vec<RecordBatch>, Option<Arc<RetainedBufferCharge>>)>> {
+        let plan = Self::plan_stored_rows(
+            accelerator,
+            session_state,
+            request,
+            namespace_id,
+            restriction,
+        )
+        .await?;
+        let (batches, charge) = writer.collect_snapshot(plan).await?;
+        let mut stored = Vec::with_capacity(batches.len());
+        for batch in batches {
+            let batch = restriction.apply(batch)?;
+            if batch.num_rows() > 0 {
+                stored.push(batch);
+            }
+        }
+        let fresh = !stored.is_empty()
+            && !names_uncached_request_key(request, &stored, restriction)
+            && check_cache_freshness(&stored, max_age, None)? == CacheFreshness::Fresh;
+        Ok(fresh.then_some((stored, charge)))
     }
 
     /// Fetch data from federated source for given filters
@@ -3837,6 +3888,11 @@ impl CacheRefreshHelper {
     /// * `lookup_started_at` - When the lookup this miss serves began. With
     ///   `max_age`, it bounds which already-published fetch the miss may replay
     ///   ([`InFlightFetch::replayable_for`]).
+    /// * `stored` - The accelerator an empty read came from. A write that lands
+    ///   after that read was planned releases its key, so a miss on the same
+    ///   key then finds no fetch to follow. When a write for the miss's key has
+    ///   landed since, the miss reads the accelerator again under its claim and
+    ///   serves a fresh stored response instead of asking the origin.
     #[expect(clippy::too_many_arguments)]
     async fn handle_cache_miss(
         federated: Arc<dyn TableProvider>,
@@ -3857,6 +3913,7 @@ impl CacheRefreshHelper {
         in_flight_revalidations: InFlightRevalidations,
         lookup_started_at: tokio::time::Instant,
         restriction: Option<&RequestEntryRestriction>,
+        stored: Option<&Arc<dyn TableProvider>>,
     ) -> SendableRecordBatchStream {
         // Claimed before the origin is asked, not after: see [`CacheKeyClaim`]
         // for why the window this covers has to include the fetch. A caller that
@@ -3927,6 +3984,36 @@ impl CacheRefreshHelper {
 
         if !is_expired {
             batch_write_tx.confirm_empty_scan(&mut claim);
+            if let (Some(accelerator), Some(restriction)) = (stored, restriction)
+                && batch_write_tx.key_published_since_scan(&claim)
+            {
+                match Self::fresh_stored_response(
+                    accelerator,
+                    session_state,
+                    filters,
+                    namespace.storage_id(),
+                    &batch_write_tx,
+                    restriction,
+                    max_age,
+                )
+                .await
+                {
+                    Ok(Some((response, charge))) => {
+                        tracing::debug!(
+                            "Cache miss for dataset {dataset_name} found its entry stored after its read was planned; serving it without asking the origin"
+                        );
+                        // Followers that queued behind this claim replay the
+                        // stored response rather than each asking the origin.
+                        claim.publish_charged(Arc::new(response.clone()), charge.clone());
+                        drop(claim);
+                        return charged_response_stream(response[0].schema(), response, charge);
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::debug!(
+                        "Cache miss for dataset {dataset_name} could not read the accelerator again, so it asks the origin: {error}"
+                    ),
+                }
+            }
         }
 
         // Capture time before the origin fetch while leaving the cached rows
@@ -4520,7 +4607,7 @@ pub struct CachingAccelerationScanExec {
     projection: Option<Vec<usize>>,
     limit: Option<usize>,
     /// Mutex to protect concurrent access to the accelerator during cache/snapshot operations
-    accelerator_write_mutex: Arc<Mutex<()>>,
+    accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
     /// Tracks in-flight revalidation requests to avoid duplicate upstream requests during SWR window
     in_flight_revalidations: InFlightRevalidations,
     /// Child accelerators that should receive cached data when this parent stores new cache entries
@@ -4546,7 +4633,7 @@ impl CachingAccelerationScanExec {
         filters: Vec<Expr>,
         projection: Option<Vec<usize>>,
         limit: Option<usize>,
-        accelerator_write_mutex: Arc<Mutex<()>>,
+        accelerator_write_mutex: Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
         in_flight_revalidations: InFlightRevalidations,
         synchronized_children: SynchronizedChildren,
         batch_write_tx: CacheWriteSender,
@@ -4825,6 +4912,7 @@ impl ExecutionPlan for CachingAccelerationScanExec {
                     in_flight_revalidations,
                     lookup_started_at,
                     Some(&restriction),
+                    None,
                 )
                 .await
             })
@@ -4958,6 +5046,7 @@ impl ExecutionPlan for CachingAccelerationScanExec {
                             Arc::clone(&in_flight_revalidations),
                             lookup_started_at,
                             Some(&restriction),
+                            None,
                         )
                         .await;
                     }
@@ -5049,6 +5138,7 @@ impl ExecutionPlan for CachingAccelerationScanExec {
                             Arc::clone(&in_flight_revalidations),
                             lookup_started_at,
                             Some(&restriction),
+                            None,
                         )
                         .await;
                         combined = Box::pin(RecordBatchStreamAdapter::new(
@@ -5127,6 +5217,7 @@ impl ExecutionPlan for CachingAccelerationScanExec {
                     Arc::clone(&in_flight_revalidations),
                     lookup_started_at,
                     Some(&restriction),
+                    Some(&accelerator),
                 )
                 .await
             }
@@ -5156,7 +5247,7 @@ mod cache_namespace_column_tests {
         ] {
             let key = request_entry_key(&filters).expect("entry key");
             let decoded = decode_request_key(&key).expect("decode");
-            assert_eq!(request_entry_key(&decoded), Some(key.clone()));
+            assert_eq!(request_entry_key(&decoded), Some(key));
             assert_eq!(
                 compute_cache_key_from_filters_and_namespace(&filters, "public"),
                 compute_cache_key_from_filters_and_namespace(&decoded, "public"),
@@ -5484,8 +5575,22 @@ mod pool_tests {
     fn target(
         pool: &Arc<dyn MemoryPool>,
         stored: Vec<RecordBatch>,
-    ) -> (SynchronizedCacheTarget, ChangeSink, Arc<Mutex<()>>) {
-        let accelerator = table(stored);
+    ) -> (
+        SynchronizedCacheTarget,
+        ChangeSink,
+        Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    ) {
+        target_over(pool, table(stored))
+    }
+
+    fn target_over(
+        pool: &Arc<dyn MemoryPool>,
+        accelerator: Arc<dyn TableProvider>,
+    ) -> (
+        SynchronizedCacheTarget,
+        ChangeSink,
+        Arc<runtime_acceleration::write_lock::AcceleratorWriteLock>,
+    ) {
         let dataset = TableReference::bare("pool_test");
         let backend = ChangeSinkContext::new(dataset.clone(), Arc::clone(&accelerator));
         let lock = Arc::clone(&backend.write_lock);
@@ -5675,6 +5780,223 @@ mod pool_tests {
         })
         .await
         .expect("failed cache drains must settle");
+    }
+
+    /// A storage layer whose next scan, once armed, waits until it is released.
+    #[derive(Debug, Default)]
+    struct GatedScans {
+        armed: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl spice_table::TableLayer for GatedScans {
+        async fn scan_with_args<'a>(
+            &self,
+            below: &Arc<dyn TableProvider>,
+            state: &dyn datafusion::catalog::Session,
+            args: datafusion::catalog::ScanArgs<'a>,
+        ) -> DataFusionResult<datafusion::catalog::ScanResult> {
+            if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            below.scan_with_args(state, args).await
+        }
+    }
+
+    /// An earlier fetch's write lands after a miss planned its empty read, and
+    /// releases the key before the miss claims it, so the miss has no fetch to
+    /// follow. It serves its own stored entry, not another principal's or
+    /// another request's, to itself and to the lookups queued behind its claim,
+    /// instead of asking the origin again.
+    #[tokio::test]
+    async fn miss_serves_an_entry_stored_after_its_empty_read() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("request_path", DataType::Utf8, false),
+            Field::new("request_query", DataType::Utf8, true),
+            Field::new("request_body", DataType::Utf8, true),
+            Field::new("content", DataType::Utf8, false),
+            Field::new(
+                CACHE_REFRESHED_AT_COLUMN,
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                true,
+            ),
+        ]));
+        let fetched = |query: Option<&str>, content: &str| {
+            let now = i64::try_from(
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .expect("clock after the epoch")
+                    .as_nanos(),
+            )
+            .expect("nanoseconds fit i64");
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec!["/items"])),
+                    Arc::new(StringArray::from(vec![query])),
+                    // A GET's response is stored under an empty request body.
+                    Arc::new(StringArray::from(vec![""])),
+                    Arc::new(StringArray::from(vec![content])),
+                    Arc::new(TimestampNanosecondArray::from(vec![now])),
+                ],
+            )
+            .expect("fetched row")
+        };
+        let memory_table =
+            |schema: SchemaRef, batches: Vec<RecordBatch>| -> Arc<dyn TableProvider> {
+                Arc::new(
+                    data_components::arrow::write::MemTable::try_new(schema, vec![batches])
+                        .expect("real memory table"),
+                )
+            };
+        let contents = |batches: &[RecordBatch]| -> Vec<String> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column_by_name("content")
+                        .expect("content")
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .expect("Utf8")
+                        .iter()
+                        .map(|value| value.expect("non-null content").to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let gate = Arc::new(GatedScans::default());
+        let storage = spice_table::SpiceTable::over(
+            Arc::clone(&gate) as Arc<dyn spice_table::TableLayer>,
+            memory_table(
+                Arc::new(
+                    extend_schema_with_cache_request(
+                        "pool_test",
+                        &extend_schema_with_cache_namespace("pool_test", &schema)
+                            .expect("namespaced storage"),
+                    )
+                    .expect("entry-tagged storage"),
+                ),
+                Vec::new(),
+            ),
+        );
+        let (target, _sink, _) = target_over(&pool, storage);
+        let filters = vec![col("request_path").eq(lit("/items"))];
+        let namespace = CacheNamespace::Public;
+        let key = compute_cache_key_from_filters_and_namespace(&filters, namespace.storage_id());
+
+        // The miss plans its read of storage before the earlier writes land.
+        let lookup = target.writer.observe_cache_scan();
+        let lookup_started_at = tokio::time::Instant::now();
+
+        // Another principal stores the same request and this namespace stores
+        // another request for the same path, then this namespace's earlier
+        // fetch stores its entry.
+        let another = CacheNamespace::Principal("another principal".into());
+        let page_two = vec![
+            col("request_path").eq(lit("/items")),
+            col("request_query").eq(lit("page=2")),
+        ];
+        for (namespace, filters, query, content) in [
+            (&another, &filters, None, "another principal's"),
+            (&namespace, &page_two, Some("page=2"), "another request's"),
+            (&namespace, &filters, None, "stored"),
+        ] {
+            let key = compute_cache_key_from_filters_and_namespace(filters, namespace.storage_id());
+            let ClaimOutcome::Leader(claim) =
+                CacheKeyClaim::acquire(&target.in_flight, key.clone(), None)
+            else {
+                panic!("the earlier fetch claims the key first");
+            };
+            let batches = vec![fetched(query, content)];
+            let charge = RetainedBufferCharge::for_batches(&pool, &batches).expect("input charge");
+            NativeCacheWrite::new(
+                target.writer.clone(),
+                CacheWriteRequest {
+                    batches,
+                    filters: filters.clone(),
+                    cache_key: key,
+                    namespace_id: namespace.storage_id().into(),
+                    replaces_existing: false,
+                    pages: RequestPages::Single,
+                },
+                claim,
+                Arc::new(tokio::sync::RwLock::new(Vec::new())),
+                "pool_test".into(),
+                charge,
+            )
+            .expect("owned cache input")
+            .run()
+            .await
+            .expect("the earlier write lands");
+        }
+        assert!(
+            target.in_flight.lock().is_empty(),
+            "a landed write releases its key"
+        );
+
+        let restriction = RequestEntryRestriction::new(&filters);
+        let state = context(&pool).state();
+        let answered = tokio::sync::Notify::new();
+        let miss = async {
+            let response = CacheRefreshHelper::handle_cache_miss(
+                memory_table(Arc::clone(&schema), vec![fetched(None, "fetched again")]),
+                &state,
+                "pool_test",
+                &filters,
+                None,
+                Arc::clone(&schema),
+                false,
+                false,
+                StaleIfError::Disabled,
+                Duration::from_secs(3600),
+                None,
+                &Handle::current(),
+                Arc::new(tokio::sync::RwLock::new(Vec::new())),
+                lookup,
+                namespace,
+                Arc::clone(&target.in_flight),
+                lookup_started_at,
+                Some(&restriction),
+                Some(&target.accelerator),
+            )
+            .await
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("miss response");
+            answered.notify_one();
+            response
+        };
+        // A lookup queues behind the miss's claim while the miss reads storage.
+        let follower = async {
+            tokio::select! {
+                () = gate.entered.notified() => {}
+                () = answered.notified() => return None,
+            }
+            let ClaimOutcome::Follower(fetch) =
+                CacheKeyClaim::acquire(&target.in_flight, key.clone(), None)
+            else {
+                panic!("the miss holds its key while it reads storage");
+            };
+            gate.release.notify_one();
+            Some(fetch)
+        };
+        gate.armed.store(true, std::sync::atomic::Ordering::Release);
+        let (response, follower) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(miss, follower)
+        })
+        .await
+        .expect("the miss and the queued lookup finish");
+        assert_eq!(contents(&response), vec!["stored"]);
+        let follower = follower.expect("a lookup queues behind the miss while it reads storage");
+        let FetchState::Ready(replayed, Some(_)) = &*follower.state.borrow() else {
+            panic!("the queued lookup replays the stored entry with its memory charge");
+        };
+        assert_eq!(contents(replayed), vec!["stored"]);
     }
 
     #[tokio::test]
@@ -7272,7 +7594,7 @@ mod tests {
             filters,
             None,
             None,
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             in_flight,
             Arc::new(tokio::sync::RwLock::new(Vec::new())),
             tx,
@@ -7524,7 +7846,8 @@ mod tests {
         in_flight_revalidations: &InFlightRevalidations,
     ) -> (CacheWriteSender, tokio::task::JoinHandle<()>) {
         let (tx, rx) = create_cache_write_channel();
-        let accelerator_write_mutex = Arc::new(Mutex::new(()));
+        let accelerator_write_mutex =
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new());
         let last_updated_at = Arc::new(AtomicI64::new(0));
         let handle = spawn_batched_cache_write_task(
             rx,
@@ -8875,6 +9198,7 @@ mod tests {
             Arc::clone(&in_flight),
             tokio::time::Instant::now(),
             None,
+            None,
         )
         .await;
 
@@ -8918,6 +9242,7 @@ mod tests {
             CacheNamespace::Public,
             Arc::clone(&in_flight),
             tokio::time::Instant::now(),
+            None,
             None,
         )
         .await;
@@ -9015,6 +9340,7 @@ mod tests {
             Arc::clone(&in_flight),
             tokio::time::Instant::now(),
             None,
+            None,
         )
         .await;
 
@@ -9065,6 +9391,7 @@ mod tests {
             CacheNamespace::Public,
             Arc::clone(&in_flight),
             tokio::time::Instant::now(),
+            None,
             None,
         )
         .await;
@@ -9181,6 +9508,7 @@ mod tests {
             CacheNamespace::Public,
             Arc::clone(&in_flight),
             tokio::time::Instant::now(),
+            None,
             None,
         )
         .await;
@@ -9355,6 +9683,7 @@ mod tests {
             CacheNamespace::Public,
             Arc::clone(&in_flight),
             tokio::time::Instant::now(),
+            None,
             None,
         )
         .await;
@@ -9587,6 +9916,7 @@ mod tests {
             Arc::clone(&in_flight),
             tokio::time::Instant::now(),
             None,
+            None,
         )
         .await;
 
@@ -9684,6 +10014,7 @@ mod tests {
                 CacheNamespace::Public,
                 Arc::clone(&in_flight),
                 tokio::time::Instant::now(),
+                None,
                 None,
             ),
         )
@@ -9816,6 +10147,7 @@ mod tests {
             Arc::clone(&in_flight),
             tokio::time::Instant::now(),
             None,
+            None,
         )
         .await;
         let served: Vec<RecordBatch> = stream.map(|batch| batch.expect("stream")).collect().await;
@@ -9896,6 +10228,7 @@ mod tests {
                 CacheNamespace::Public,
                 Arc::clone(&in_flight),
                 tokio::time::Instant::now(),
+                None,
                 None,
             )
         };
@@ -9984,6 +10317,7 @@ mod tests {
                 Arc::clone(&in_flight),
                 tokio::time::Instant::now(),
                 None,
+                None,
             )
         };
 
@@ -10059,6 +10393,7 @@ mod tests {
                 CacheNamespace::Public,
                 Arc::clone(&in_flight),
                 tokio::time::Instant::now(),
+                None,
                 None,
             )
         };
@@ -10162,6 +10497,7 @@ mod tests {
                 Arc::clone(&in_flight),
                 tokio::time::Instant::now(),
                 None,
+                None,
             )
             .await,
         )
@@ -10253,7 +10589,7 @@ mod tests {
                     test_session_state(),
                     "test_dataset",
                     Duration::from_secs(1),
-                    Arc::new(Mutex::new(())),
+                    Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
                     in_flight,
                     create_cache_write_channel().0,
                 )
@@ -10286,6 +10622,7 @@ mod tests {
                 CacheNamespace::Public,
                 Arc::clone(&in_flight),
                 tokio::time::Instant::now(),
+                None,
                 None,
             )
             .await,
@@ -10477,7 +10814,7 @@ mod tests {
             test_session_state(),
             "test_dataset",
             Duration::from_secs(1),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             Arc::clone(&in_flight),
             create_cache_write_channel().0,
         )
@@ -10528,6 +10865,7 @@ mod tests {
             CacheNamespace::Public,
             Arc::clone(&in_flight),
             tokio::time::Instant::now(),
+            None,
             None,
         )
         .await;
@@ -10588,7 +10926,7 @@ mod tests {
             test_session_state(),
             "test_dataset",
             Duration::from_secs(1),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             create_cache_write_channel().0,
         )
@@ -10667,6 +11005,7 @@ mod tests {
             CacheNamespace::Public,
             Arc::clone(&in_flight),
             tokio::time::Instant::now(),
+            None,
             None,
         )
         .await;
@@ -10876,7 +11215,7 @@ mod tests {
             filters,
             None,
             None,
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             in_flight,
             Arc::new(tokio::sync::RwLock::new(Vec::new())),
             tx,
@@ -11348,7 +11687,7 @@ mod tests {
                 filters.clone(),
                 None,
                 None,
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
                 in_flight,
                 Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 tx,
@@ -11555,7 +11894,7 @@ mod tests {
                 filters,
                 None,
                 None,
-                Arc::new(Mutex::new(())),
+                Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
                 Arc::clone(&in_flight_revalidations),
                 Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 batch_write_tx.clone(),
@@ -12059,7 +12398,7 @@ mod write_path_tests {
             rx,
             Arc::clone(accelerator),
             TableReference::bare("test_dataset"),
-            Arc::new(Mutex::new(())),
+            Arc::new(runtime_acceleration::write_lock::AcceleratorWriteLock::new()),
             Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             Arc::new(AtomicI64::new(0)),
             RuntimeStatus::new(),

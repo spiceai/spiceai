@@ -56,14 +56,22 @@ case "${1:-}" in --json) shift ;; --human) mode=human; shift ;; esac
 json() { jq -cn "$@"; }
 case "$1 ${2:-}" in
   "template ls")
-    if [[ -n "${STUB_NO_BUILD_TEMPLATE:-}" ]]; then json '{ok:true,data:{templates:[{name:"claude-code"}]}}'
+    # A fleet reached through Amber's site has no templates: boxes are sized.
+    if [[ -n "${STUB_SIZED_FLEET:-}" ]]; then
+      json '{ok:false,error:{code:"usage",message:"`listTemplates` is not a Level 0 fleet command"}}'; exit 2
+    elif [[ -n "${STUB_NO_BUILD_TEMPLATE:-}" ]]; then json '{ok:true,data:{templates:[{name:"claude-code"}]}}'
     else json '{ok:true,data:{templates:[{name:"claude-code"},{name:"claude-code-build-128"}]}}'; fi ;;
   # The account's boxes: the pool (labeled) in $W/boxes.list, plus
   # STUB_OTHER_BOXES unlabeled ones, out of STUB_BOX_LIMIT.
   "status ")
     n=$(grep -c . "$W/boxes.list" 2>/dev/null || true)
-    json --argjson c "$(( ${n:-0} + ${STUB_OTHER_BOXES:-0} ))" --argjson l "${STUB_BOX_LIMIT:-6}" \
-      '{ok:true,data:{service:"up",boxes:{count:$c,limit:$l}}}' ;;
+    if [[ -n "${STUB_SIZED_FLEET:-}" ]]; then
+      # The limit under .limits, and no count: the driver counts the listing.
+      json --argjson l "${STUB_BOX_LIMIT:-6}" '{ok:true,data:{service:"up",mode:"level0",limits:{boxes:$l}}}'
+    else
+      json --argjson c "$(( ${n:-0} + ${STUB_OTHER_BOXES:-0} ))" --argjson l "${STUB_BOX_LIMIT:-6}" \
+        '{ok:true,data:{service:"up",boxes:{count:$c,limit:$l}}}'
+    fi ;;
   # Names come from $W/names ("ID NAME"; default: the id); creation times
   # follow the order of $W/boxes.list, listed newest first as a check that the
   # driver orders them itself.
@@ -231,10 +239,21 @@ chmod +x "$W/bin/amber-cli" "$W/bin/gh"
 # `cargo metadata` goes to the real cargo: the runner's target/ upkeep
 # resolves the stub workspace's features with it (the runner half requires one).
 real_cargo=$(command -v cargo || true)
-printf '#!/bin/sh\n[ "$1 $2" = "nextest --version" ] && { echo "cargo-nextest 0.9.89"; exit 0; }\n[ "$1" = metadata ] && exec "%s" "$@"\nexit 0\n' \
-  "${real_cargo:-false}" >"$W/bin/cargo"
-printf '#!/bin/sh\necho "\tlibodbc.so (libc6,x86-64) => /usr/lib/libodbc.so"\n' >"$W/bin/ldconfig"
+# The nextest signoff-amber pins: the stubs and checks below follow its version.
+read -r nextest_pin _ nextest_sha nextest_url < <(grep -m 1 '^nextest-' "$subject")
+nextest_version=${nextest_pin#nextest-}
+printf '#!/bin/sh\n[ "$1 $2" = "nextest --version" ] && { [ -z "${STUB_NO_NEXTEST:-}" ] || exit 101; echo "cargo-nextest %s"; exit 0; }\n[ "$1" = metadata ] && exec "%s" "$@"\n[ "$1" = fetch ] && { echo "$* CARGO_HOME=${CARGO_HOME:-} LD_PRELOAD=${LD_PRELOAD:-} PWD=$PWD" >>"$STUB_W/cargo.log"; [ -z "${STUB_FETCH_FAILS:-}" ] || exit 101; }\nexit 0\n' \
+  "$nextest_version" "${real_cargo:-false}" >"$W/bin/cargo"
 printf '#!/bin/sh\nexit 0\n' >"$W/bin/getent"
+# The box image's own protoc. A download (curl) gets bytes that match no pin,
+# and is logged: the runner must refuse them.
+printf '#!/bin/sh\necho "libprotoc 36.2"\n' >"$W/bin/protoc"
+cat >"$W/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"${STUB_W:?}/curl.log"
+out=""; while [[ $# -gt 0 ]]; do [[ "$1" != -o ]] || out="$2"; shift; done
+[[ -z "$out" ]] || echo tampered >"$out"
+STUB
 # The box's disk: 256 GiB, STUB_FREE_GIB (default 200) of it free, so the
 # runner's free-space floor sees a known disk rather than this machine's.
 cat >"$W/bin/df" <<'STUB'
@@ -245,7 +264,7 @@ case "$*" in
   *) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nstub 268435456 %s %s 1%% /\n' "$(((256 - f) * 1048576))" "$((f * 1048576))" ;;
 esac
 STUB
-chmod +x "$W/bin/cargo" "$W/bin/ldconfig" "$W/bin/getent" "$W/bin/df"
+chmod +x "$W/bin/cargo" "$W/bin/getent" "$W/bin/df" "$W/bin/protoc" "$W/bin/curl"
 # rustup's proxies find their toolchains through HOME, which the suite replaces.
 [ -n "${RUSTUP_HOME:-}" ] || [ ! -d "$HOME/.rustup" ] || export RUSTUP_HOME="$HOME/.rustup"
 [ -n "${CARGO_HOME:-}" ] || [ ! -d "$HOME/.cargo" ] || export CARGO_HOME="$HOME/.cargo"
@@ -267,9 +286,11 @@ for home in "$W/home" "$W/box"; do
   HOME="$home" git config --global user.email tester@example.invalid
 done
 git clone -q "$url" "$W/repo" 2>/dev/null
-mkdir -p "$W/repo/scripts" "$W/repo/.github/actions/setup-nextest"
+mkdir -p "$W/repo/scripts" "$W/repo/.github/actions/setup-nextest" "$W/repo/.github/actions/setup-cc"
 cp "$subject" "$signoff" "$W/repo/scripts/"
-echo 'curl -LsSf https://get.nexte.st/0.9.89/linux | tar zxf -' >"$W/repo/.github/actions/setup-nextest/action.yml"
+echo "curl -LsSf https://get.nexte.st/${nextest_version}/linux | tar zxf -" >"$W/repo/.github/actions/setup-nextest/action.yml"
+# setup-cc: a package every Debian system has installed, so none is unpacked.
+printf '      run: |\n        sudo apt-get install -y bash\n' >"$W/repo/.github/actions/setup-cc/action.yml"
 # A one-crate workspace, so the runner's target/ upkeep reads real cargo
 # profiles, a lockfile and resolved features, as in the repository.
 mkdir -p "$W/repo/src"; : >"$W/repo/src/lib.rs"
@@ -301,6 +322,24 @@ fake_run() {
   echo "$id" >"$XDG_STATE_HOME/spiceai-signoff-amber/last"
 }
 driver() { (cd "${DIR:-$W/repo}" && bash "$subject" "$@") >"$W/out" 2>&1; }
+
+echo "pins:"
+
+# An Amber box installs the toolchain rust-toolchain.toml names from the pins
+# in signoff-amber, read the same way; a toolchain bump that leaves them behind
+# stops every Amber sign-off before its checks.
+channel=$(awk -F '"' '/^[[:space:]]*channel[[:space:]]*=/ { print $2; exit }' "$script_dir/../rust-toolchain.toml" 2>/dev/null)
+missing=""
+for component in rustc rust-std cargo clippy rustfmt; do
+  grep -Eq "^rust-${channel//./\\.} ${component} [0-9a-f]{64} https://static\.rust-lang\.org/dist/[0-9-]+/${component}-${channel//./\\.}-x86_64-unknown-linux-gnu\.tar\.xz$" "$subject" \
+    || missing+=" ${component}"
+done
+check "pins() has each component of the toolchain rust-toolchain.toml names ('${channel}')" \
+  "$(holds [ -n "$channel" -a -z "$missing" ])" "channel '${channel}' in rust-toolchain.toml; no pin for:${missing}"
+# The runner installs the nextest CI's setup-nextest installs, read the same way.
+want_nextest=$(sed -n 's#.*get\.nexte\.st/\([0-9][0-9.]*\)/linux.*#\1#p' "$script_dir/../.github/actions/setup-nextest/action.yml" 2>/dev/null | head -n 1)
+check "pins() has the nextest .github/actions/setup-nextest installs ('${want_nextest}')" \
+  "$(holds [ -n "$want_nextest" -a "$want_nextest" = "$nextest_version" ])" "setup-nextest installs '${want_nextest}'; pins() has '${nextest_version}'"
 
 echo "driver:"
 
@@ -354,6 +393,38 @@ done
 check "…and neither got past the disk preflight" \
   "$(holds_not grep -qs "Checked out" "$W/box/.spiceai-signoff/runs/$id1/log" "$W/box/.spiceai-signoff/runs/$id2/log")" \
   "$(cat "$W/box/.spiceai-signoff/runs/$id1/log" 2>&1)"
+
+# SIGNOFF_AMBER_CARGO_JOBS reaches the box (the stub's box inherits this
+# machine's environment, so the launch's own --env is what is checked). The
+# local CARGO_BUILD_JOBS, sized for this machine, is not sent. A count that
+# is not a positive whole number is refused before a box is chosen.
+reset_logs
+(export SIGNOFF_AMBER_MIN_DISK_GIB=999999 SIGNOFF_AMBER_CARGO_JOBS=2; cd "$W/repo" && bash "$subject" --detach >"$W/out" 2>&1); rc=$?
+check "SIGNOFF_AMBER_CARGO_JOBS is forwarded to the box" \
+  "$(holds grep -q 'box exec .*--env SIGNOFF_AMBER_CARGO_JOBS=2 --' "$W/amber.log")" "rc=$rc $(grep 'box exec' "$W/amber.log")"
+reset_logs
+(export SIGNOFF_AMBER_MIN_DISK_GIB=999999 CARGO_BUILD_JOBS=16; unset SIGNOFF_AMBER_CARGO_JOBS; cd "$W/repo" && bash "$subject" --detach >"$W/out" 2>&1); rc=$?
+check "…and this machine's CARGO_BUILD_JOBS is not" \
+  "$(if [ "$rc" -eq 0 ] && grep -q 'box exec .*--detach' "$W/amber.log" && ! grep -q 'CARGO' "$W/amber.log"; then echo 0; else echo 1; fi)" "rc=$rc $(grep 'box exec' "$W/amber.log")"
+reset_logs
+(export SIGNOFF_AMBER_CARGO_JOBS=0; cd "$W/repo" && bash "$subject" --detach >"$W/out" 2>&1); rc=$?
+check "…and SIGNOFF_AMBER_CARGO_JOBS=0 is refused before a box is chosen" \
+  "$(if [ "$rc" -ne 0 ] && grep -q 'must be a positive whole number' "$W/out" && ! grep -q '^--json box\|^--human box' "$W/amber.log"; then echo 0; else echo 1; fi)" "rc=$rc $(cat "$W/out"; cat "$W/amber.log")"
+
+# Every pin is KIND NAME SHA256 URL, the hash 64 hex digits, the URL https.
+bash -c "source '$subject'; runner_script" | awk '/^pins\(\) \{/,/^PINS$/' | sed '1,2d;$d' >"$W/pins"
+bad=$(awk 'NF != 4 || length($3) != 64 || $3 ~ /[^0-9a-f]/ || $4 !~ /^https:\/\// || $1 !~ /^(rust-|protoc-|nextest-|deb-)/' "$W/pins")
+check "every pinned download has a SHA-256 and an https URL ($(grep -c . "$W/pins") pins)" \
+  "$(holds [ -z "$bad" -a "$(grep -c . "$W/pins")" -gt 10 ])" "${bad:-too few pins: $(cat "$W/pins")}"
+
+# A door that names the service by AMBER_SITE_URL (a fleet reached through
+# Amber's site), with no AMBER_URL: amber-cli reads the door itself.
+mkdir -p "$W/home/.amber"; printf 'AMBER_FLEET=1\nAMBER_SITE_URL=https://site.invalid\n' >"$W/home/.amber/door"
+reset_logs
+(unset AMBER_URL; cd "$W/repo" && bash "$subject" status) >"$W/out" 2>&1; rc=$?
+check "a door with AMBER_SITE_URL and no AMBER_URL is accepted" "$(holds [ "$rc" -eq 0 ])" "rc=$rc $(cat "$W/out")"
+(unset AMBER_URL; rm -f "$W/home/.amber/door"; cd "$W/repo" && bash "$subject" status) >"$W/out" 2>&1; rc=$?
+check "…and no door at all is refused" "$(if [ "$rc" -ne 0 ] && grep -q "no Amber door" "$W/out"; then echo 0; else echo 1; fi)" "rc=$rc $(cat "$W/out")"
 
 # status where the service has no build template and there is no box.
 : >"$W/boxes.list"; : >"$W/keys"; reset_logs
@@ -418,6 +489,10 @@ echo "runner:"
 # them), so probing for tools would let macOS in.
 if [[ "$(uname -s)" != Linux ]] || ! command -v flock >/dev/null; then
   echo "  skipped: needs Linux (flock, GNU tail and stat)"
+elif [[ "$(uname -m)" != x86_64 ]] || ! command -v dpkg-query >/dev/null; then
+  # As the boxes are: the runner checks package status with dpkg, and its
+  # pinned downloads are for x86_64.
+  echo "  skipped: needs an x86_64 Debian-family host (dpkg-query)"
 else
   export SIGNOFF_AMBER_MIN_DISK_GIB=0
   # The runner reads the toolchain and resolves features with real rustc and
@@ -474,6 +549,60 @@ else
   s=$(commit_signoff 'exit 1'); runner R4 "$s"
   check "fallback: anything else is a failure" "$(holds [ "$(verdict_of R4 verdict)" = failure ])" "$(cat "$W/box/.spiceai-signoff/runs/R4/verdict" 2>&1)"
 
+  # The provisioned tools are build inputs: a change in them (here, which
+  # protoc the box has) clears target/, and the same tools again keep it.
+  # target/ is ignored, as in the repository, so the checkout keeps it.
+  mkdir -p "$W/box/spiceai-signoff/target" "$W/bin2"; cp "$W/bin/protoc" "$W/bin2/protoc"
+  printf 'target/\n' >"$W/repo/.gitignore"
+  s=$(commit_signoff 'exit 0'); runner R13 "$s"
+  mkdir -p "$W/box/spiceai-signoff/target"
+  PATH="$W/bin2:$PATH" runner R14 "$s"
+  check "a change in the provisioned build tools clears target/" \
+    "$(holds grep -q "Clearing target/: the toolchain, the provisioned build tools" "$W/box/.spiceai-signoff/runs/R14/log")" "$(tail -n 15 "$W/box/.spiceai-signoff/runs/R14/log")"
+  mkdir -p "$W/box/spiceai-signoff/target"
+  echo kept >"$W/box/spiceai-signoff/target/sentinel"
+  PATH="$W/bin2:$PATH" runner R15 "$s"; rc=$?
+  # Past the upkeep to the checks, with the sentinel kept: an early failure
+  # would also print no "Clearing".
+  if [ "$rc" -eq 0 ] && [ "$(cat "$W/box/spiceai-signoff/target/sentinel" 2>/dev/null)" = kept ] \
+    && grep -q "verify exited 0" "$W/box/.spiceai-signoff/runs/R15/log" \
+    && ! grep -q "Clearing target/" "$W/box/.spiceai-signoff/runs/R15/log"; then ok=0; else ok=1; fi
+  check "…and the same tools again keep it" "$ok" "rc=$rc; $(tail -n 8 "$W/box/.spiceai-signoff/runs/R15/log")"
+  # …and the box's C compiler updated in place (same name, new version) is a
+  # change too.
+  mkdir -p "$W/bin3"; printf '#!/bin/sh\necho "gcc (stub) 99.0"\n' >"$W/bin3/gcc"; chmod +x "$W/bin3/gcc"
+  PATH="$W/bin3:$W/bin2:$PATH" runner R17 "$s"
+  check "…as is a tool updated in place (same path, new version)" \
+    "$(holds grep -q "Clearing target/: the toolchain, the provisioned build tools" "$W/box/.spiceai-signoff/runs/R17/log")" "$(tail -n 8 "$W/box/.spiceai-signoff/runs/R17/log")"
+  # Back to the suite's own tools, as the tests below were built with.
+  runner R16 "$s"
+
+  # The checks start with every crate fetched, once, in their checkout, into
+  # their CARGO_HOME and outside nss_wrapper: cargo crashed at its first
+  # download under it, which the checks run in.
+  : >"$W/cargo.log"
+  s=$(commit_signoff '[ "$(grep -c . "$STUB_W/cargo.log")" = 1 ] && grep -Fqx "fetch --locked -q CARGO_HOME=$CARGO_HOME LD_PRELOAD= PWD=$PWD" "$STUB_W/cargo.log" && echo "checks found the crates fetched"; exit 0')
+  runner R21 "$s"
+  check "the crates in Cargo.lock are fetched once, in the checks' checkout and CARGO_HOME, before the checks" \
+    "$(holds grep -q "checks found the crates fetched" "$W/box/.spiceai-signoff/runs/R21/log")" "$(cat "$W/cargo.log"; tail -n 5 "$W/box/.spiceai-signoff/runs/R21/log")"
+  : >"$W/cargo.log"
+  STUB_FETCH_FAILS=1 runner R22 "$s"
+  if [ "$(grep -c '^fetch ' "$W/cargo.log")" -eq 3 ] && grep -q "Going on: the checks will download" "$W/box/.spiceai-signoff/runs/R22/log" \
+    && grep -q "verify exited 0" "$W/box/.spiceai-signoff/runs/R22/log"; then ok=0; else ok=1; fi
+  check "…and a fetch that keeps failing is tried three times, then left to the checks" "$ok" "$(cat "$W/cargo.log"; tail -n 6 "$W/box/.spiceai-signoff/runs/R22/log")"
+
+  # The checks build with SIGNOFF_AMBER_CARGO_JOBS when the launcher sent
+  # one, and otherwise one job per 4 GiB of the box's memory (at most one per
+  # CPU), whatever CARGO_BUILD_JOBS the box's own environment holds.
+  s=$(commit_signoff 'echo "checks ran with jobs=${CARGO_BUILD_JOBS:-unset}"; exit 0')
+  SIGNOFF_AMBER_CARGO_JOBS=5 CARGO_BUILD_JOBS=64 runner R19 "$s"
+  check "the checks build with the launcher's SIGNOFF_AMBER_CARGO_JOBS" \
+    "$(holds grep -q "checks ran with jobs=5$" "$W/box/.spiceai-signoff/runs/R19/log")" "$(grep -i jobs "$W/box/.spiceai-signoff/runs/R19/log")"
+  want=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 4194304 )); (( want <= $(nproc) )) || want=$(nproc); (( want >= 1 )) || want=1
+  CARGO_BUILD_JOBS=64 runner R20 "$s"
+  check "…and otherwise one job per 4 GiB of memory (${want} here), not the box's CARGO_BUILD_JOBS" \
+    "$(holds grep -q "checks ran with jobs=${want}$" "$W/box/.spiceai-signoff/runs/R20/log")" "$(grep -i jobs "$W/box/.spiceai-signoff/runs/R20/log")"
+
   SIGNOFF_AMBER_MIN_DISK_GIB=999999 runner R8 "$s"; rc=$?
   if [ "$rc" -ne 0 ] && [ ! -e "$W/box/.spiceai-signoff/runs/R8/verdict" ]; then ok=0; else ok=1; fi
   check "a box with too small a disk is refused before the checks, with no verdict" "$ok" \
@@ -488,6 +617,29 @@ else
     && grep -q "only 40 GiB free on the box with target/ cleared, and a cold sign-off needs 85 GiB" "$W/box/.spiceai-signoff/runs/R11/log"; then ok=0; else ok=1; fi
   check "a disk without room for a cold build is refused before the checks, with no verdict" "$ok" \
     "rc=$rc; $(tail -2 "$W/box/.spiceai-signoff/runs/R11/log" 2>&1)"
+
+  # A cargo subcommand in the gate's CARGO_HOME would run before the pinned
+  # one (cargo looks there before PATH): refused before the checks.
+  mkdir -p "$W/box/.local/signoff-cargo/bin"; printf '#!/bin/sh\necho hijacked\n' >"$W/box/.local/signoff-cargo/bin/cargo-clippy"
+  runner R18 "$s"; rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -e "$W/box/.spiceai-signoff/runs/R18/verdict" ] \
+    && grep -q "signoff-cargo/bin/cargo-clippy would run instead of the pinned one" "$W/box/.spiceai-signoff/runs/R18/log"; then ok=0; else ok=1; fi
+  check "a cargo subcommand in the gate's CARGO_HOME is refused, with no verdict" "$ok" "rc=$rc; $(tail -n 3 "$W/box/.spiceai-signoff/runs/R18/log")"
+  mv "$W/box/.local/signoff-cargo/bin/cargo-clippy" "$W/box/.local/signoff-cargo/cargo-clippy.removed"
+
+  # A download whose bytes match no pin is refused: the run ends before the
+  # checks with no verdict, and leaves no install a later run would trust.
+  nx="$W/box/.local/nextest/${nextest_version}"; mkdir -p "$nx"; echo stale >"$nx/cargo-nextest"; echo stale >"$nx/.pinned"
+  : >"$W/curl.log"
+  STUB_NO_NEXTEST=1 runner R12 "$s"; rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -e "$W/box/.spiceai-signoff/runs/R12/verdict" ] \
+    && grep -q "has SHA-256 .*, not the pinned ${nextest_sha} — not using it" "$W/box/.spiceai-signoff/runs/R12/log"; then ok=0; else ok=1; fi
+  check "a download that does not match its pinned SHA-256 is refused, with no verdict" "$ok" \
+    "rc=$rc; $(tail -3 "$W/box/.spiceai-signoff/runs/R12/log" 2>&1)"
+  check "…fetched from its pinned URL only" \
+    "$(if [ "$(grep -c . "$W/curl.log")" -eq 1 ] && grep -qF "$nextest_url" "$W/curl.log"; then echo 0; else echo 1; fi)" "$(cat "$W/curl.log")"
+  check "…and leaves nothing behind for a later run to trust" \
+    "$(if [ ! -e "$nx/.pinned" ] && [ ! -e "$nx/cargo-nextest" ] && ! ls "$W/box/.spiceai-signoff/downloads/" 2>/dev/null | grep -q .; then echo 0; else echo 1; fi)" "$(ls -la "$nx" "$W/box/.spiceai-signoff/downloads" 2>&1)"
 
   mkdir -p "$W/box/.spiceai-signoff/runs/R5"; runner R5 "$s"; rc=$?
   check "an existing run directory is refused" "$(( rc == 0 ))" "rc=$rc"
@@ -513,16 +665,44 @@ else
   fp="$W/box/spiceai-signoff/target/debug/.fingerprint"
   mkdir -p "$fp/old-unit" "$fp/new-unit"
   touch -d '-2 hours' "$fp/old-unit/lib-old"; touch "$fp/new-unit/lib-new"
+  # The same in the layout cargo writes from Rust 1.100: a unit is
+  # build/<package>/<hash>/, its fingerprint in fingerprint/ beside its outputs
+  # in out/. Each fingerprint holds its 16-hex-digit hash, as cargo's do, so the
+  # upkeep sees whole units: the older one stays, outputs and all, and the one
+  # the unfinished build wrote loses its fingerprint, which leaves it a unit
+  # without a hash that the upkeep then evicts whole.
+  nb="$W/box/spiceai-signoff/target/debug/build"
+  old_unit="$nb/old-pkg/0123456789abcdef" new_unit="$nb/new-pkg/fedcba9876543210"
+  new_layout_unit() { # new_layout_unit DIR HASH PACKAGE: a unit as cargo 1.100 leaves it
+    mkdir -p "$1/fingerprint" "$1/out"
+    echo "$2" >"$1/fingerprint/lib-$3"
+    : >"$1/out/lib$3-$2.rlib"
+  }
+  new_layout_unit "$old_unit" 0123456789abcdef old_pkg
+  new_layout_unit "$new_unit" fedcba9876543210 new_pkg
+  touch -d '-2 hours' "$old_unit/fingerprint/lib-old_pkg" "$old_unit/out/libold_pkg-0123456789abcdef.rlib"
+  # A unit directory with outputs and no fingerprint at all: cargo rebuilds it,
+  # so it goes whole too, with its package's directory once that is empty.
+  bare_unit="$nb/bare-pkg/00112233445566aa"
+  mkdir -p "$bare_unit/out"; : >"$bare_unit/out/libbare_pkg-00112233445566aa.rlib"
+  touch -d '-2 hours' "$bare_unit/out/libbare_pkg-00112233445566aa.rlib"
   date -u -d '-30 minutes' +%FT%TZ >"$W/box/.spiceai-signoff/building-since"
   # As in the repository: target/ is ignored, so the runner's clean keeps it.
   printf 'target/\n' >"$W/repo/.gitignore"
   s=$(commit_signoff 'exit 0'); runner R9 "$s"
   if [ -e "$fp/old-unit/lib-old" ] && [ ! -e "$fp/new-unit/lib-new" ]; then ok=0; else ok=1; fi
   check "an unfinished build's fingerprints are dropped, older ones kept" "$ok" "$(find "$fp" -type f | tr '\n' ' '); $(grep -i 'did not finish' "$W/box/.spiceai-signoff/runs/R9/log")"
+  if [ -e "$old_unit/fingerprint/lib-old_pkg" ] && [ -e "$old_unit/out/libold_pkg-0123456789abcdef.rlib" ] \
+    && [ ! -e "$new_unit/fingerprint/lib-new_pkg" ] && [ ! -e "$new_unit/out/libnew_pkg-fedcba9876543210.rlib" ]; then ok=0; else ok=1; fi
+  check "…in cargo's 1.100 layout too" "$ok" "$(find "$nb" -type f | tr '\n' ' ')"
+  check "…and a unit directory with no fingerprint goes whole" "$(holds_not test -e "$nb/bare-pkg")" "$(find "$nb" | tr '\n' ' ')"
   check "…and a build that finished leaves no mark" "$(holds_not test -e "$W/box/.spiceai-signoff/building-since")" ""
   touch "$fp/new-unit/lib-new"
+  new_layout_unit "$new_unit" fedcba9876543210 new_pkg
   runner R10 "$s"
-  check "after a finished build, the next run drops nothing" "$(holds test -e "$fp/new-unit/lib-new")" "$(grep -i 'did not finish' "$W/box/.spiceai-signoff/runs/R10/log")"
+  check "after a finished build, the next run drops nothing" \
+    "$(holds test -e "$fp/new-unit/lib-new" -a -e "$new_unit/fingerprint/lib-new_pkg" -a -e "$new_unit/out/libnew_pkg-fedcba9876543210.rlib")" \
+    "$(find "$nb" -type f | tr '\n' ' '); $(grep -i 'did not finish' "$W/box/.spiceai-signoff/runs/R10/log")"
 
   # --- following: drops, silence, hangs, and a second follower -------------
   # live_run ID LINES DELAY [PAUSE_AFTER PAUSE]: a run in the box that appends
@@ -757,6 +937,18 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
   got=$(STUB_NO_BUILD_TEMPLATE=1 STUB_FORK_FAIL=1 launch t1)
   if [ -z "$got" ] && grep -q "no claude-code-build-\* template" "$W/launch.out" && ! grep -q queueing "$W/launch.out"; then ok=0; else ok=1; fi
   check "a service with no build template (and no fork) ends the launch instead of queueing" "$ok" "got '$got'; $(cat "$W/launch.out")"
+  release
+
+  # A fleet with no templates: the first box is made by size, the largest.
+  pool_setup; reset_logs
+  got=$(STUB_SIZED_FLEET=1 launch z1)
+  if [ "$got" = box_test ] && grep -q -- "box create --size l " "$W/amber.log"; then ok=0; else ok=1; fi
+  check "a fleet with no templates makes a box of size l" "$ok" "got '$got'; $(grep 'box create' "$W/amber.log"); $(cat "$W/launch.out")"
+  # …and the pool grows there: the box limit from .limits, the count from the listing.
+  pool_setup box_a; hold box_a; reset_logs
+  got=$(STUB_SIZED_FLEET=1 STUB_FORK_FAIL=1 launch z2)
+  if [ "$got" = box_2 ] && grep -q -- "box create --size l " "$W/amber.log"; then ok=0; else ok=1; fi
+  check "…and grows there when its box is busy" "$ok" "got '$got'; $(cat "$W/launch.out")"
   release
 
   # Growing by forking: the new box is a copy of the pool's oldest box.

@@ -98,8 +98,12 @@ impl Storage {
     ) -> CayenneTableProviderBuilder {
         match self {
             Self::Local(_) => CayenneTableProviderBuilder::new(catalog, runtime_env),
+            // The deletion vectors are objects, never inline in the record,
+            // so the merge leaves vector objects to reclaim as it does on a
+            // local directory.
             Self::Store { config, .. } => {
                 common::table_builder_on_store(catalog, runtime_env, config.clone())
+                    .with_inline_deletion_vectors(cayenne::provider::InlineDeletionVectors::Never)
             }
         }
     }
@@ -117,7 +121,13 @@ impl Storage {
                     };
                     for entry in entries {
                         let entry = entry?;
-                        let meta = entry.metadata()?;
+                        // Reclamation can delete an entry between the
+                        // directory read and this call; it is then not stored.
+                        let meta = match entry.metadata() {
+                            Ok(meta) => meta,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e.into()),
+                        };
                         if meta.is_dir() {
                             pending.push(entry.path());
                         } else {
@@ -204,8 +214,7 @@ fn counter(reader: &telemetry::metrics_reader::MetricsReader, name: &str, op: &s
                     point
                         .attributes()
                         .find(|attribute| attribute.key.as_str() == key)
-                        .map(|attribute| attribute.value.as_str().to_string())
-                        .unwrap_or_default()
+                        .map_or_default(|attribute| attribute.value.as_str().to_string())
                 };
                 if label("table") == TABLE && label("op") == op {
                     total += point.value();
@@ -333,6 +342,11 @@ async fn merge_upserts(fixture: &TestFixture, storage: &Storage) -> TestResult<M
     for value in 0..UPSERTS {
         upsert(&table, 1, i64::try_from(value)?).await?;
         common::poll_inlined_data_count_zero(&fixture.catalog, table.table_id()).await?;
+        // The first upsert's statistics are recorded on their own, so on the
+        // object-native metastore the record for the rest replaces its blob.
+        if value == 0 {
+            table.flush_pending_maintenance().await?;
+        }
     }
     table.flush_pending_maintenance().await?;
     table.drain_in_flight_maintenance().await?;
@@ -493,14 +507,33 @@ async fn compaction_leftovers_are_reclaimed_placed(fixture: TestFixture) -> Test
     } = merge_upserts(&fixture, &storage).await?;
     let table_id = table.table_id().to_string();
 
-    let after_merge = reclaimable(&storage.files().await?);
-    let retired: BTreeSet<String> = catalog
+    let stored = storage.files().await?;
+    let after_merge = reclaimable(&stored);
+    let retired_keys = catalog
         .retired_files(&table_id)
         .await?
-        .ok_or("the object-native catalog keeps a retirement record")?
+        .ok_or("the object-native catalog keeps a retirement record")?;
+    // The statistics blobs the upserts' records replaced are retired with the
+    // merge's inputs, and the same sweep deletes them.
+    let (retired_blobs, retired_files): (Vec<String>, Vec<String>) = retired_keys
+        .into_iter()
+        .partition(|key| key.starts_with("blobs/"));
+    let retired_blobs: BTreeSet<String> = retired_blobs
+        .iter()
+        .map(|key| format!("{table_id}/{key}"))
+        .collect();
+    let retired: BTreeSet<String> = retired_files
         .iter()
         .map(|key| retired_path(&table_id, key))
         .collect();
+    assert!(
+        !retired_blobs.is_empty(),
+        "the upserts' statistics records retired the blobs they replaced"
+    );
+    assert!(
+        retired_blobs.iter().all(|path| stored.contains_key(path)),
+        "the retired blobs are kept inside their retention: {retired_blobs:?}"
+    );
     let has_extension = |path: &str, wanted: &str| {
         std::path::Path::new(path)
             .extension()
@@ -532,7 +565,12 @@ async fn compaction_leftovers_are_reclaimed_placed(fixture: TestFixture) -> Test
         Some(vec![]),
         "the sweep deleted and forgot every retired file"
     );
-    let after_sweep = reclaimable(&storage.files().await?);
+    let stored = storage.files().await?;
+    assert!(
+        retired_blobs.iter().all(|path| !stored.contains_key(path)),
+        "the sweep deleted the retired blobs"
+    );
+    let after_sweep = reclaimable(&stored);
     assert_eq!(
         after_sweep.keys().cloned().collect::<BTreeSet<_>>(),
         named_by_catalog(&catalog, &table, &storage).await?,
@@ -567,16 +605,17 @@ async fn compaction_leftovers_are_reclaimed_placed(fixture: TestFixture) -> Test
             ),
         ),
         (
-            u64::try_from(removed.len())?,
+            u64::try_from(removed.len() + retired_blobs.len())?,
             // The sweep takes sizes from the manifest entries retired data files
-            // keep; a deletion vector has none by then, so its bytes are not counted.
+            // keep; a deletion vector or a blob has none, so its bytes are not
+            // counted.
             removed
                 .iter()
                 .filter(|(path, _)| has_extension(path, "vortex"))
                 .map(|(_, size)| size)
                 .sum::<u64>()
         ),
-        "the retirement sweep counts the files it deleted, and the bytes of its data files"
+        "the retirement sweep counts the files and blobs it deleted, and the bytes of its data files"
     );
     Ok(())
 }
@@ -633,15 +672,28 @@ async fn unnamed_files(
 /// its manifest from the post-write maintenance pass, which skips that step
 /// when another pass holds the compaction lock. The manifest must still name
 /// the write's files once the lock is free, without another write to prompt it.
+///
+/// With `record_digests` (the default for a local table) the write's commit
+/// names its files with their digests itself, so no file waits for the
+/// maintenance pass; without it, naming is left to that pass.
 async fn a_skipped_manifest_rebuild_names_the_files_once_the_lock_is_free(
     fixture: TestFixture,
     storage: Storage,
+    record_digests: bool,
 ) -> TestResult {
     let catalog: Arc<dyn MetadataCatalog> = Arc::clone(&fixture.catalog);
     let ctx = SessionContext::new();
+    let vortex_config = VortexConfig {
+        data_file_digests: record_digests,
+        ..parked_config()
+    };
+    // `data_file_digests` is not persisted with the table, so the context
+    // carries it, as the accelerator's does from the spicepod params.
+    let context = CayenneContext::new(&vortex_config, ctx.runtime_env(), TABLE);
     let table = Arc::new(
         storage
             .builder(Arc::clone(&catalog), ctx.runtime_env())
+            .with_context(context)
             .create(CreateTableOptions {
                 table_name: TABLE.to_string(),
                 schema: schema(),
@@ -651,7 +703,7 @@ async fn a_skipped_manifest_rebuild_names_the_files_once_the_lock_is_free(
                 ]))),
                 base_path: storage.base_path(),
                 partition_column: None,
-                vortex_config: parked_config(),
+                vortex_config,
             })
             .await?,
     );
@@ -673,14 +725,21 @@ async fn a_skipped_manifest_rebuild_names_the_files_once_the_lock_is_free(
     common::poll_inlined_data_count_zero(&fixture.catalog, table.table_id()).await?;
     table.flush_pending_maintenance().await?;
     let unnamed = unnamed_files(&catalog, &table, &storage).await?;
-    assert!(
-        unnamed.iter().any(|path| {
-            std::path::Path::new(path)
-                .extension()
-                .is_some_and(|extension| extension == "vortex")
-        }),
-        "while the lock is held the write's data file is not named yet: {unnamed:?}"
-    );
+    if record_digests {
+        assert!(
+            unnamed.is_empty(),
+            "the write's commit names its data file even while the lock is held: {unnamed:?}"
+        );
+    } else {
+        assert!(
+            unnamed.iter().any(|path| {
+                std::path::Path::new(path)
+                    .extension()
+                    .is_some_and(|extension| extension == "vortex")
+            }),
+            "while the lock is held the write's data file is not named yet: {unnamed:?}"
+        );
+    }
 
     drop(held);
     let deadline = Instant::now() + MANIFEST_DEADLINE;
@@ -709,6 +768,18 @@ async fn a_skipped_manifest_rebuild_names_the_files_once_the_lock_is_free_on_a_l
     a_skipped_manifest_rebuild_names_the_files_once_the_lock_is_free(
         TestFixture::new(common::BackendType::Sqlite).await?,
         Storage::Local(dir.path().to_path_buf()),
+        false,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_keyed_write_names_its_files_in_its_commit_with_digests() -> TestResult {
+    let dir = tempfile::TempDir::new()?;
+    a_skipped_manifest_rebuild_names_the_files_once_the_lock_is_free(
+        TestFixture::new(common::BackendType::Sqlite).await?,
+        Storage::Local(dir.path().to_path_buf()),
+        true,
     )
     .await
 }

@@ -166,12 +166,10 @@ fn information_schema_probe_sql(table_reference: &TableReference) -> String {
     let table = literal(table_reference.table());
     let schema_filter = table_reference
         .schema()
-        .map(|s| format!(" AND c.table_schema = {}", literal(s)))
-        .unwrap_or_default();
+        .map_or_default(|s| format!(" AND c.table_schema = {}", literal(s)));
     let catalog_filter = table_reference
         .catalog()
-        .map(|c| format!(" AND c.table_catalog = {}", literal(c)))
-        .unwrap_or_default();
+        .map_or_default(|c| format!(" AND c.table_catalog = {}", literal(c)));
 
     // When a catalog (database) is specified, qualify `information_schema` with it so
     // Snowflake can resolve the view even when the session has no current database set
@@ -1087,7 +1085,7 @@ mod tests {
     #[test]
     fn snowflake_dialect_unparses_at_time_zone_as_convert_timezone() {
         use datafusion::logical_expr::expr::Cast;
-        use datafusion::logical_expr::{Expr, col};
+        use datafusion::logical_expr::{Expr, ident};
         use datafusion::sql::unparser::Unparser;
 
         let dialect = snowflake_dialect();
@@ -1095,7 +1093,7 @@ mod tests {
 
         // MQL_AT AT TIME ZONE 'UTC' AT TIME ZONE 'America/Los_Angeles'
         let inner = Expr::Cast(Cast::new(
-            Box::new(col("MQL_AT")),
+            Box::new(ident("MQL_AT")),
             DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
         ));
         let outer = Expr::Cast(Cast::new(

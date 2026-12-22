@@ -622,15 +622,13 @@ fn parse_distributed_config(
             })?,
     };
 
-    let nodes: Vec<String> = nodes
-        .map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let nodes: Vec<String> = nodes.map_or_default(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    });
     if nodes.is_empty() {
         return Err(LlmError::InvalidParamValueError {
             param: "nodes".to_string(),
@@ -731,7 +729,6 @@ async fn databricks(
             &format!("model '{model_name}' (databricks)"),
             endpoint,
             identity,
-            &token_provider_registry,
         )
         .await
         .map_err(model_error)?;
@@ -865,10 +862,11 @@ fn spiceai(
         });
     }
 
-    Ok(Arc::new(
-        llms::spiceai::new_spiceai_client(model_id, Some(endpoint), api_key)
-            .map_err(client_error)?,
-    ) as Arc<dyn Chat>)
+    Ok(Arc::new(llms::spiceai::new_spiceai_chat_client(
+        model_id,
+        Some(endpoint),
+        api_key,
+    )) as Arc<dyn Chat>)
 }
 
 async fn openai(

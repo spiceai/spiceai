@@ -49,11 +49,11 @@ slow-timeout = {{ period = "120s", terminate-after = 5 }}
 """
 
 # The ceiling for the Hugging Face NSQL test, one test of the
-# `runtime::integration_models` binary named exactly.
+# `runtime-http::integration_models` binary named exactly.
 HF_NSQL_TEST = "models::hf::nsql::huggingface_test_nsql"
 HF_NSQL_OVERRIDE = f"""
 [[profile.default.overrides]]
-filter = '(binary_id(=runtime::integration_models) & test(={HF_NSQL_TEST}))'
+filter = '(binary_id(=runtime-http::integration_models) & test(={HF_NSQL_TEST}))'
 slow-timeout = {{ period = "120s", terminate-after = 16 }}
 """
 
@@ -73,7 +73,7 @@ filter = '(binary_id(=cayenne::integration) & test(/^mutation_model_test::/))'
 slow-timeout = { period = "120s", terminate-after = 8 }
 
 [[profile.default.overrides]]
-filter = '(binary_id(=cayenne::integration) & test(/^result_correctness_vs_duckdb_test::/)) | (binary_id(=cayenne::integration) & test(/^result_correctness_vs_sqlite_test::/)) | (binary_id(=runtime::integration) & test(/^result_correctness::/))'
+filter = '(binary_id(=cayenne::integration) & test(/^result_correctness_vs_duckdb_test::/)) | (binary_id(=cayenne::integration) & test(/^result_correctness_vs_sqlite_test::/)) | (binary_id(=runtime-http::integration) & test(/^result_correctness::/))'
 retries = 0
 slow-timeout = { period = "120s", terminate-after = 12 }
 """ + SLOW_SIGN_OFF_TESTS + HF_NSQL_OVERRIDE
@@ -529,7 +529,7 @@ class CheckConfigTest(unittest.TestCase):
             problems = check_nextest_config.check_config(write(tmp, without))
         self.assertEqual(len(problems), 1, problems)
         self.assertIn(
-            f"runtime::integration_models#{HF_NSQL_TEST} is killed after 360s", problems[0]
+            f"runtime-http::integration_models#{HF_NSQL_TEST} is killed after 360s", problems[0]
         )
 
     def test_rejects_an_hf_nsql_ceiling_one_period_short(self):
@@ -542,7 +542,7 @@ class CheckConfigTest(unittest.TestCase):
             problems = check_nextest_config.check_config(write(tmp, undersized))
         self.assertEqual(len(problems), 1, problems)
         self.assertIn(
-            f"runtime::integration_models#{HF_NSQL_TEST} is killed after 1800s", problems[0]
+            f"runtime-http::integration_models#{HF_NSQL_TEST} is killed after 1800s", problems[0]
         )
         self.assertIn("needs at least 1879s", problems[0])
 
@@ -618,7 +618,7 @@ class CheckConfigTest(unittest.TestCase):
         mismatch is retried until a run happens to pass.
         """
         config = FIXED_CONFIG.replace(
-            " | (binary_id(=runtime::integration) & test(/^result_correctness::/))", ""
+            " | (binary_id(=runtime-http::integration) & test(/^result_correctness::/))", ""
         )
         self.assertNotEqual(config, FIXED_CONFIG)
         with tempfile.TemporaryDirectory() as tmp:
@@ -626,7 +626,7 @@ class CheckConfigTest(unittest.TestCase):
         self.assertEqual(
             [p for p in problems if "no longer has retries = 0" in p],
             [
-                "nextest.toml: runtime::integration::result_correctness no longer has "
+                "nextest.toml: runtime-http::integration::result_correctness no longer has "
                 "retries = 0. These tests assert the accelerated table converges to a "
                 "reference model; a retry that passes hides a real race instead of "
                 "working around flakiness."

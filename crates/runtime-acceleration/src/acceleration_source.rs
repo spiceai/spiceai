@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use crate::acceleration::Acceleration;
+use crate::acceleration::{Acceleration, is_sink_connector};
 use crate::schema_change::OnSchemaChange;
 use datafusion::common::TableReference;
 use runtime_secrets::Secrets;
@@ -75,6 +75,9 @@ pub trait AccelerationSource: Send + Sync {
 
     /// Returns the application associated with this source
     fn app(&self) -> Arc<app::App>;
+
+    /// The runtime's check of its configured shared state location.
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>>;
 
     /// Returns the secrets store associated with this source
     fn secrets(&self) -> Arc<RwLock<Secrets>>;
@@ -179,8 +182,8 @@ pub trait AccelerationSource: Send + Sync {
 /// settings it was built with.
 ///
 /// [`Acceleration::rebuilds_on_settings_change`] for the mode `source` actually runs
-/// with, except for a `sink:` dataset: its rows arrive only by writes to the
-/// acceleration, so whatever its refresh mode, nothing reloads them.
+/// with, except for a `sink` or `otlp` dataset ([`is_sink_connector`]): its rows arrive
+/// only by writes to the acceleration, so whatever its refresh mode, nothing reloads them.
 #[must_use]
 pub fn rebuilds_on_settings_change(source: &dyn AccelerationSource) -> bool {
     source
@@ -191,7 +194,7 @@ pub fn rebuilds_on_settings_change(source: &dyn AccelerationSource) -> bool {
 /// [`rebuilds_on_settings_change`] for `acceleration` read from the connector named
 /// `connector_name`.
 fn rebuilds_for_connector(acceleration: &Acceleration, connector_name: Option<&str>) -> bool {
-    connector_name != Some("sink")
+    !connector_name.is_some_and(is_sink_connector)
         && acceleration
             .rebuilds_on_settings_change(refresh_mode_for_connector(acceleration, connector_name))
 }
@@ -250,6 +253,7 @@ mod tests {
         assert!(rebuilds_for_connector(&full, Some("postgres")));
         assert!(rebuilds_for_connector(&full, None));
         assert!(!rebuilds_for_connector(&full, Some("sink")));
+        assert!(!rebuilds_for_connector(&full, Some("otlp")));
     }
 
     /// An unset refresh mode is the connector's: `full` for most, `changes` for a CDC
@@ -262,5 +266,6 @@ mod tests {
         assert!(!rebuilds_for_connector(&unset, Some("debezium")));
         assert!(!rebuilds_for_connector(&unset, Some("cdc")));
         assert!(!rebuilds_for_connector(&unset, Some("sink")));
+        assert!(!rebuilds_for_connector(&unset, Some("otlp")));
     }
 }

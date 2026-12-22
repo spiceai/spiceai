@@ -19,7 +19,9 @@ limitations under the License.
 //!
 //! The table's data is flat: its data files sit directly under the table's
 //! directory (`<write_id>_<n>.vortex`), its deletion vectors under
-//! `deletions/`, a staged write in `_staging/<id>/`, and the lookup index in
+//! `deletions/`, its metastore blobs (schema, statistics, NDV sketches, PK
+//! index, cold files' statistics and bloom filters) under `blobs/`, a staged
+//! write in `_staging/<id>/`, and the lookup index in
 //! `_lookup_index/`, whose run files follow their own rule: the sweep retires
 //! a run file no run is registered for only once a data file it covers is
 //! gone, since a run's name is derived from the files it covers and the same
@@ -39,13 +41,15 @@ limitations under the License.
 //! A listed object is retired only when all of these hold:
 //!
 //! - no committed entry of the table names it, live or retired: a flat data
-//!   file by its key (the manifest rows of every snapshot, and the retirement
-//!   record, whose files belong to the retirement sweep until it forgets them),
-//!   a deletion vector by its name;
-//! - no write of this process still holds it ([`super::uncommitted_files`]),
-//!   whatever its age, so an upload or a commit still in flight keeps its files
-//!   (a deletion vector is held from before its upload until a commit names it,
-//!   its writer deletes it, or a commit drops it);
+//!   file or a blob by its key (the manifest rows of every snapshot, the
+//!   state's blob references, and the retirement record, whose files belong to
+//!   the retirement sweep until it forgets them), a deletion vector by its
+//!   name;
+//! - no write of this process still holds it ([`super::uncommitted_files`],
+//!   and the blobs the metastore uploaded without its state and has not
+//!   committed yet), whatever its age, so an upload or a commit still in flight
+//!   keeps its files (a deletion vector is held from before its upload until a
+//!   commit names it, its writer deletes it, or a commit drops it);
 //! - it is older than the age floor, measured on the store's clock: its
 //!   `last_modified` against the time the store stamped on the dataset's head
 //!   when it was last written, never the writer's clock or the time in its
@@ -65,6 +69,23 @@ limitations under the License.
 //! again, and then at most every [`ORPHAN_SWEEP_INTERVAL`], after a commit or on
 //! the background maintenance tick. The retirement sweep deletes what it
 //! retired in batched requests and counts it under `op="orphan_file_sweep"`.
+//!
+//! **Unfinished multipart uploads.** A write that stops mid-upload (a crash, a
+//! kill, or a graceful shutdown whose bounded wait for the aborts of its
+//! stopped writes runs out, see [`crate::dataset_storage::wait_for_open_uploads`])
+//! leaves the parts it sent. They never become an object, so the
+//! listing above does not show them, but they take storage. When the
+//! location's store can list them ([`object_store_occ::UnfinishedUploads`]),
+//! the sweep also aborts each unfinished upload under the table's directory
+//! that the store dates older than the same floor and no write of this process
+//! holds. It aborts them at once, with no commit: an abort can only make an
+//! upload fail to complete, and a write commits a file only after its upload
+//! has completed, so no committed file is ever lost to one. An abort that
+//! reaches an upload a live writer will still complete makes that write fail
+//! and retry, so only the instance that writes the table aborts, the floor
+//! keeps a write's own uploads (which stay open until its commit) out of reach
+//! of another instance for an hour, and this process's own writes are never
+//! touched.
 
 use std::time::Duration;
 
@@ -97,6 +118,18 @@ pub struct OrphanSweep {
     pub kept_young: usize,
     /// Unnamed objects kept because a write in this process holds them.
     pub kept_in_flight: usize,
+    /// Unfinished multipart uploads aborted. A count, not their keys: a sweep
+    /// of a large backlog holds one page of the listing, not a key per abort.
+    pub aborted_uploads: usize,
+    /// Unfinished uploads kept because the store dates them younger than the
+    /// floor.
+    pub uploads_kept_young: usize,
+    /// Unfinished uploads kept because a write in this process holds their key.
+    pub uploads_kept_in_flight: usize,
+    /// Why the unfinished uploads were not looked at, when they were not: the
+    /// store cannot list them, this instance does not write the table, or the
+    /// store refused the listing.
+    pub uploads_skipped: Option<String>,
 }
 
 /// Where a listed object sits, relative to the table's prefix.
@@ -107,6 +140,8 @@ pub(crate) enum Placement<'a> {
     Flat { file: &'a str },
     /// `deletions/<file>.arrow`: a deletion vector of a flat table.
     Deletion { file: &'a str },
+    /// `blobs/<file>`: a metastore blob of the table, keyed by `blobs/<file>`.
+    Blob { file: &'a str },
     /// `_staging/<id>/<file>`: `snapshot` is `_staging/<id>`.
     Staging { snapshot: String, file: &'a str },
     /// Anything else: the lookup index's, another sweep's, or not a data file.
@@ -125,6 +160,11 @@ pub(crate) fn placement(relative: &str) -> Placement<'_> {
         }
         (Some(dir), Some(file), None, None) if is_deletion_vector_file(dir, file) => {
             Placement::Deletion { file }
+        }
+        (Some(dir), Some(file), None, None)
+            if dir == crate::metastore::BLOB_DIR && !file.is_empty() =>
+        {
+            Placement::Blob { file }
         }
         (Some(staging), Some(id), Some(file), None)
             if staging == super::constants::STAGING_DIR_NAME =>
@@ -152,6 +192,46 @@ pub(crate) fn deletion_vector_name(relative: &str) -> Option<&str> {
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some(_), Some(dir), Some(file), None) if is_deletion_vector_file(dir, file) => Some(file),
         _ => None,
+    }
+}
+
+/// How much of a table's storage the unfinished uploads of writes that stopped
+/// mid-upload keep, and what to change: the message of the warning a failed
+/// listing or abort logs.
+pub(crate) fn unfinished_uploads_failure(
+    table: &str,
+    action: &str,
+    error: &dyn std::fmt::Display,
+) -> String {
+    format!(
+        "Failed to {action} the unfinished multipart uploads of dataset '{table}' in its state location, \
+         so the parts of writes that stopped mid-upload keep using storage. \
+         Allow this instance to list and abort multipart uploads in the location \
+         (`s3:ListBucketMultipartUploads` and `s3:AbortMultipartUpload` on S3), or add a lifecycle rule \
+         that aborts incomplete multipart uploads \
+         (https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html). \
+         Cause: {error}"
+    )
+}
+
+/// Tables whose failed listing or abort was already logged at `warn` in this
+/// process: a refusal (a missing permission) repeats on every sweep, and is
+/// logged at `debug` after the first.
+static WARNED_UNFINISHED_UPLOADS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Logs a failed listing or abort of `table`'s unfinished uploads.
+pub(crate) fn warn_unfinished_uploads_failed(
+    table: &str,
+    action: &str,
+    error: &dyn std::fmt::Display,
+) {
+    let message = unfinished_uploads_failure(table, action, error);
+    if WARNED_UNFINISHED_UPLOADS.lock().insert(table.to_string()) {
+        tracing::warn!("{message}");
+    } else {
+        tracing::debug!("{message}");
     }
 }
 
@@ -198,6 +278,13 @@ mod tests {
                 file: "delete_01a1.arrow"
             }
         );
+        assert_eq!(
+            placement("blobs/0193c0de-0000-7000-8000-000000000000"),
+            Placement::Blob {
+                file: "0193c0de-0000-7000-8000-000000000000"
+            }
+        );
+        assert_eq!(placement("blobs/x/y"), Placement::Other);
         // The lookup index, a deeper key, another file under `deletions/`, and
         // a reserved name at the top are ignored.
         assert_eq!(placement("_lookup_index/k/run.arrow"), Placement::Other);
@@ -220,6 +307,20 @@ mod tests {
         assert_eq!(deletion_vector_name("snap/other/d.arrow"), None);
         assert_eq!(deletion_vector_name("snap/deletions/d.vortex"), None);
         assert_eq!(deletion_vector_name("_store_clock"), None);
+    }
+
+    #[test]
+    fn a_failed_upload_listing_names_the_dataset_its_cost_and_both_fixes() {
+        assert_eq!(
+            unfinished_uploads_failure("sales.orders", "list", &"Access Denied"),
+            "Failed to list the unfinished multipart uploads of dataset 'sales.orders' in its state location, \
+             so the parts of writes that stopped mid-upload keep using storage. \
+             Allow this instance to list and abort multipart uploads in the location \
+             (`s3:ListBucketMultipartUploads` and `s3:AbortMultipartUpload` on S3), or add a lifecycle rule \
+             that aborts incomplete multipart uploads \
+             (https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html). \
+             Cause: Access Denied"
+        );
     }
 
     #[test]

@@ -87,7 +87,7 @@ forbid = [
 # contract, so editing `cayenne` recompiles just the accelerator and the binaries,
 # not `runtime`. `runtime` and `runtime-table` keep it as a dev-dependency for
 # their tests; a normal edge from either would put it back on their build path.
-cayenne = ["accelerator-cayenne", "cayenne-flightsql"]
+cayenne = ["accelerator-cayenne", "cayenne-flightsql", "warm-tier-bench", "otlp-logs-bench"]
 
 # clickhouse-rs now lives only in connector-clickhouse (provider + pool + block
 # decoder all moved out of data_components / db_connection_pool / arrow_sql_gen).
@@ -163,6 +163,7 @@ tier = "foundation"
 [override]
 cayenne-metastore-actions = "foundation"
 cayenne-metastore-model = "foundation"
+cayenne-text-search = "foundation"
 # Local model engines register through `llms::register_local_chat_engine!` and only the
 # binaries link them, as with connectors and accelerators: `runtime` must not depend on one.
 llms-llamacpp = "model-engine"
@@ -207,6 +208,9 @@ data-http-rate-control = "shared-utility"
 # orchestrator back in.
 runtime-table = "runtime"
 # Extensions that sit above the runtime crate (depend on `runtime`).
+# The HTTP API sits above `runtime` so editing a handler rebuilds only it and the
+# binary. `runtime` serves it through the `HttpApi` trait `spiced` hands it.
+runtime-http = "extension"
 spice-cloud = "extension"
 tpc-extension = "extension"
 # The three connectors that still depend on `runtime`, and why:
@@ -274,10 +278,12 @@ key-index = "foundation"
 libnfs = "foundation"
 llama-cpp = "foundation"
 ns_lookup = "foundation"
+"object-store-cache" = "foundation"
 object_store_occ = "foundation"
 object_store_sim = "foundation"
 object_store_spawn = "foundation"
 otel-arrow = "foundation"
+otlp-logs-decode = "foundation"
 duckdb-oracle = "foundation"
 podswatcher = "foundation"
 repl = "foundation"

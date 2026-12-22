@@ -22,7 +22,7 @@ use std::sync::Arc;
 use crate::{Runtime, dataaccelerator::AccelerationSource};
 
 pub mod builder;
-pub(crate) mod snapshot_source;
+pub mod snapshot_source;
 
 #[cfg(test)]
 mod moved_tests;
@@ -184,6 +184,10 @@ impl AccelerationSource for Dataset {
 
     fn app(&self) -> Arc<app::App> {
         self.app()
+    }
+
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>> {
+        self.runtime.state_location_check()
     }
 
     fn secrets(&self) -> Arc<tokio::sync::RwLock<crate::secrets::Secrets>> {
