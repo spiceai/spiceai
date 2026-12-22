@@ -257,12 +257,15 @@ mod tests {
         }))
         .expect("burn CPU on query worker");
         let after = reader.sample();
+        // A second read of the idle worker must not add its lifetime CPU again.
+        let again = reader.sample();
         drop(runtime);
 
         let query = cpu(&after, "cpu") - cpu(&before, "cpu");
         let other = cpu(&after, "other") - cpu(&before, "other");
         eprintln!("cpu={query:.3}s other={other:.3}s");
         assert!(query >= 0.150 && other < 0.150);
-        assert!(cpu(&reader.sample(), "cpu") >= cpu(&after, "cpu"));
+        assert!(cpu(&again, "cpu") - cpu(&after, "cpu") < 0.150);
+        assert!(cpu(&reader.sample(), "cpu") >= cpu(&again, "cpu"));
     }
 }
