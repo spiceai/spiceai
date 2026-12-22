@@ -7,7 +7,8 @@ name: Trunk tests
 # when its failures go unaddressed. Add a job here, and to `needs` of the
 # `Trunk tests` job at the end, to move a test out of the merge queue.
 #
-# It runs the model integration tests (integration_llms.yml), the Cayenne
+# It runs the model integration tests (integration_llms.yml), the tests that
+# call the live GitHub API (integration_github.yml), the Cayenne
 # object-native set (cayenne_object_native.yml), the nextest tests the gate
 # leaves to after merge (`make nextest-post-merge`, NEXTEST_POST_MERGE_FILTER
 # in the Makefile), and spicescript
@@ -78,6 +79,7 @@ jobs:
     outputs:
       sha: ${{ steps.build.outputs.sha }}
       build_run: ${{ steps.build.outputs.run }}
+      github_tests: ${{ steps.github_tests.outputs.run }}
     steps:
       # Before anything of a run is downloaded or checked out; see the action for the rules.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -172,6 +174,30 @@ jobs:
         with:
           run-id: ${{ steps.build.outputs.run }}
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      # A commit from before integration_github.yml (an older trunk commit, or a release
+      # branch the fan-out below dispatches with this file) ran the live GitHub tests in
+      # its own merge queue, and may lack the files they read, so they are not run here.
+      - name: Check the commit has the GitHub tests
+        id: github_tests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ steps.build.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # The commit first, so the 404 below can only mean the file is absent.
+          gh api "repos/$GITHUB_REPOSITORY/commits/$SHA" --silent
+          status=0
+          out=$(gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/integration_github.yml?ref=$SHA" --silent 2>&1) || status=$?
+          if [ "$status" = 0 ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif grep -q 'HTTP 404' <<<"$out"; then
+            echo "::notice::${SHA:0:12} predates integration_github.yml; its merge queue ran the live GitHub tests, so they are not run here."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Could not check whether ${SHA:0:12} has integration_github.yml: $out"
+            exit 1
+          fi
 
       - name: Record the commit range
         env:
@@ -545,6 +571,44 @@ jobs:
       id-token: write
     secrets: inherit
 
+  # The tests that call the live GitHub API (integration_github.yml), which the merge
+  # queue runs only for a change to the GitHub connector: the Rust `github::` tests,
+  # from an archive built here, and the live smoke test, on the build above. Two calls,
+  # so the archive build does not wait for that build.
+  github:
+    name: GitHub connector
+    needs: resolve
+    if: needs.resolve.outputs.github_tests == 'true'
+    uses: ./.github/workflows/integration_github.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+      integration: build
+      live_smoke: false
+    # The called jobs' own permissions, which a caller must grant.
+    permissions:
+      actions: read
+      # GitHub's GraphQL stargazers connection rejects contents: read.
+      contents: write
+      id-token: write
+    secrets: inherit
+
+  github-live:
+    name: GitHub connector live
+    needs: [resolve, build]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.build.result != 'failure' && needs.resolve.outputs.github_tests == 'true' }}
+    uses: ./.github/workflows/integration_github.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+      integration: skip
+      live_smoke: true
+      build_run: ${{ needs.resolve.outputs.build_run }}
+    # As above: GitHub checks the skipped `build` and `integration` jobs too.
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+    secrets: inherit
+
   # The metastore model's `all` set with its controls, and the object-native
   # data-path suites on every store at full depth (cayenne_object_native.yml).
   # The merge queue runs its quick set.
@@ -717,7 +781,7 @@ jobs:
     environment: secret-free
     name: Trunk tests
     if: ${{ !cancelled() }}
-    needs: [resolve, build, spicescript, models, cayenne-object-native, nextest, default-features]
+    needs: [resolve, build, spicescript, models, github, github-live, cayenne-object-native, nextest, default-features]
     runs-on: spiceai-dev-runners
     timeout-minutes: 5
     permissions:
