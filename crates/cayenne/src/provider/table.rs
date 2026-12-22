@@ -19133,7 +19133,6 @@ impl CayenneTableProvider {
             fan_out,
             encode_budget,
             routing,
-            observe_full_text,
             lookup_runs,
             max_shards,
             sorted_input,
@@ -19514,7 +19513,7 @@ impl CayenneTableProvider {
                 },
             ));
         }
-        if observe_full_text && let Some(config) = &self.full_text_write {
+        if let Some(config) = &self.full_text_write {
             observers.push(config.observer(
                 snapshot_id.to_owned(),
                 Arc::clone(&self.uncommitted_files),
@@ -32013,6 +32012,10 @@ impl CayenneTableProvider {
         #[cfg(test)]
         self.run_test_pre_rewrite_commit_hook().await;
 
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
+
         // 4. Atomic publish: generation fence + pointer flip. Key tombstones
         //    stay — unpicked files may still need merge-on-read. The picked
         //    files' position deletes are retired with the flip; the rest stay
@@ -32143,7 +32146,7 @@ impl CayenneTableProvider {
                 .as_deref()
                 .map(|files| crate::catalog::SnapshotManifest {
                     files,
-                    full_text_runs: &[],
+                    full_text_runs: &full_text_runs,
                     lookup_runs: &lookup_runs,
                 });
 
@@ -38801,13 +38804,16 @@ impl CayenneTableProvider {
             }
         };
 
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
         let lookup_runs = self.stage_rewrite_lookup_runs(&new_snapshot_id).await?;
         let native_manifest =
             native_manifest
                 .as_deref()
                 .map(|files| crate::catalog::SnapshotManifest {
                     files,
-                    full_text_runs: &[],
+                    full_text_runs: &full_text_runs,
                     lookup_runs: &lookup_runs,
                 });
 
@@ -42190,6 +42196,9 @@ impl CayenneTableProvider {
         // --- Phase 3: CAS commit. ---
         let phase2_rewrite_ms = phase2_start.elapsed().as_millis();
         let phase3_start = std::time::Instant::now();
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
         let swapped = match self
             .catalog
             .swap_protected_snapshots(
@@ -42201,7 +42210,7 @@ impl CayenneTableProvider {
                     .as_deref()
                     .map(|files| crate::catalog::SnapshotManifest {
                         files,
-                        full_text_runs: &[],
+                        full_text_runs: &full_text_runs,
                         lookup_runs: &lookup_runs,
                     }),
             )
@@ -43219,6 +43228,9 @@ impl CayenneTableProvider {
         let lookup_runs = self.stage_rewrite_lookup_runs(&new_snapshot_id).await?;
 
         // --- Phase 3: CAS commit (atomically deactivate inputs, activate M). ---
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
         let swapped = match self
             .catalog
             .swap_protected_snapshots(
@@ -43230,7 +43242,7 @@ impl CayenneTableProvider {
                     .as_deref()
                     .map(|files| crate::catalog::SnapshotManifest {
                         files,
-                        full_text_runs: &[],
+                        full_text_runs: &full_text_runs,
                         lookup_runs: &lookup_runs,
                     }),
             )
@@ -43799,6 +43811,31 @@ impl CayenneTableProvider {
             .collect();
         if !paths.is_empty() {
             super::fadvise_tier::evict_clean_files(paths).await;
+        }
+    }
+
+    async fn stage_compaction_full_text_runs(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Vec<crate::metadata::IndexRunRecord>> {
+        let Some(config) = &self.full_text_write else {
+            return Ok(Vec::new());
+        };
+        // Carried files are absent from the writer's record. Their physical
+        // addresses are unchanged and remain covered by their existing runs.
+        let files = self.uncommitted_files.files(snapshot_id);
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self
+            .stage_observed_full_text_runs(config, snapshot_id, snapshot_id, &files)
+            .await
+        {
+            Ok(runs) => Ok(runs),
+            Err(error) => {
+                self.cleanup_failed_compaction_snapshot(snapshot_id).await;
+                Err(error)
+            }
         }
     }
 

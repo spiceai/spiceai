@@ -203,6 +203,15 @@ pub(crate) fn demo_analyzer() -> tantivy::tokenizer::TextAnalyzer {
         .build()
 }
 
+pub(crate) const SIMPLE_ANALYZER: &str = "tantivy-simple-lowercase-v1";
+
+pub(crate) fn demo_analyzer() -> tantivy::tokenizer::TextAnalyzer {
+    use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer};
+    TextAnalyzer::builder(SimpleTokenizer::default())
+        .filter(LowerCaser)
+        .build()
+}
+
 impl FullTextWrite {
     /// Index text with the analyzer used by the local native search demo.
     #[must_use]
