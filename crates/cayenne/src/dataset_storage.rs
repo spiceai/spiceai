@@ -56,7 +56,7 @@ pub const DATASET_STORE_SCHEME: &str = "cayenne";
 
 const STORE_NAME: &str = "cayenne";
 
-/// On an S3-compatible store, `DeleteObjects` took up to 49 s for 1,000 keys (30 s client timeout) and 7.3 s for 250.
+/// Keys per `DeleteObjects` request: small enough that a slow S3-compatible store answers within the client timeout.
 pub(crate) const DELETE_BATCH: usize = 250;
 
 /// Which of a dataset's files a [`DataFileError`] is about.
