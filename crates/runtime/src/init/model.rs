@@ -137,18 +137,17 @@ impl HostedProvider {
                 .map(|refusal| self.refusal(model_id, refusal)),
             _ => None,
         }
-        .unwrap_or_else(|| err.to_string());
+        .unwrap_or_else(|| redacted(err));
         let message = format!(
             "Failed to load model '{name}' ({}): {}",
             self.name,
             cause.trim_end_matches('.')
         );
-        let message = if message.contains("https://spiceai.org/docs/") {
+        if message.contains("https://spiceai.org/docs/") {
             message
         } else {
             format!("{message}. See: {}", self.docs)
-        };
-        redact::redact_message_credentials(&message)
+        }
     }
 
     /// Why the endpoint refused, or did not answer, the request a model sends when it loads, and
@@ -164,7 +163,7 @@ impl HostedProvider {
         );
         let (reason, fix) = match err {
             OpenAIError::ApiError(api) => {
-                let detail = api_error_detail(api);
+                let detail = redacted(&api_error_detail(api));
                 let kind = if api.code.as_deref() == Some("model_not_found") {
                     Some(ApiErrorKind::NotFound)
                 } else {
@@ -205,20 +204,30 @@ impl HostedProvider {
                 }
             }
             OpenAIError::Reqwest(e) => (
-                format!("Spice could not reach the endpoint: {e}"),
+                format!("Spice could not reach the endpoint: {}", redacted(e)),
                 format!("{}. {RETRIED}", self.endpoint_fix),
             ),
             OpenAIError::JSONDeserialize(e, body) => (
                 format!(
-                    "Spice could not read the endpoint's answer ({e}): {}",
+                    "Spice could not read the endpoint's answer ({}): {}",
+                    redacted(e),
                     excerpt(body)
                 ),
                 format!("{}. {RETRIED}", self.endpoint_fix),
             ),
-            other => (format!("the endpoint returned an error: {other}"), persists),
+            other => (
+                format!("the endpoint returned an error: {}", redacted(other)),
+                persists,
+            ),
         };
         format!("{}. {fix}", reason.trim_end_matches('.'))
     }
+}
+
+/// `error` without the credentials of the URLs it quotes. It is applied before the text joins a
+/// sentence, because punctuation after a URL would be redacted as a part of it.
+fn redacted(error: &impl std::fmt::Display) -> String {
+    redact::redact_message_credentials(&error.to_string())
 }
 
 /// The start of `body`, on one line. Credentials are removed first: a URL cut short no longer
@@ -1047,13 +1056,15 @@ mod hosted_load_failure_tests {
     #[test]
     fn a_quoted_url_loses_its_credentials() {
         let err = refused(
-            "bad gateway for http://127.0.0.1:1/v1?api_key=abc123",
+            "bad gateway (http://127.0.0.1:1/v1?api_key=abc123)",
             None,
             None,
         );
         let message = OPENAI.load_failure_message("m", "gpt-4o", &err);
-        assert!(!message.contains("abc123"), "{message}");
-        assert!(message.contains("api_key=***"), "{message}");
+        assert_eq!(
+            message,
+            "Failed to load model 'm' (openai): the endpoint returned an error: bad gateway (http://127.0.0.1:1/v1?api_key=***). Spice retries the load until the endpoint accepts it. If the error persists, check the endpoint and the model's `params`. See: https://spiceai.org/docs/components/models/openai"
+        );
     }
 
     /// The answer is cut inside the URL's credentials, before the `@` that marks them.
@@ -1067,6 +1078,17 @@ mod hosted_load_failure_tests {
         let message = SPICEAI.load_failure_message("m", "nope", &unreadable(&body));
         assert!(!message.contains("SECRET"), "{message}");
         assert!(message.contains("https://gateway"), "{message}");
+    }
+
+    /// The JSON error quotes the value it could not read, which can be a URL with credentials.
+    #[test]
+    fn a_json_error_loses_its_credentials() {
+        let body = r#""https://alice:SECRET@gateway.test/""#;
+        let err = unreadable(body);
+        assert!(err.to_string().contains("gateway"), "{err}");
+        let message = SPICEAI.load_failure_message("m", "nope", &err);
+        assert_eq!(message.matches("gateway.test").count(), 2, "{message}");
+        assert!(!message.contains("SECRET"), "{message}");
     }
 
     #[test]

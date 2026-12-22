@@ -852,16 +852,14 @@ fn spiceai(
     // The spec default guarantees `endpoint` is always set (the Spice.ai Cloud
     // Platform when the user leaves it unset).
     let endpoint = params.endpoint.as_str();
-    // A blank key is what a reference to an unset variable leaves, so it is a missing one.
-    let api_key = params
-        .api_key
-        .as_ref()
-        .map(ExposeSecret::expose_secret)
-        .filter(|key| !key.trim().is_empty());
+    let api_key = params.api_key.as_ref().map(ExposeSecret::expose_secret);
 
     // A self-hosted Spice runtime may not require authentication, but the Spice.ai Cloud Platform
     // always does — so an unset key there is a misconfiguration, not a valid anonymous setup.
-    if api_key.is_none() && llms::spiceai::is_cloud_platform(Some(endpoint)) {
+    // A blank key is what a reference to an unset variable leaves, so there it is an unset one.
+    if api_key.is_none_or(|key| key.trim().is_empty())
+        && llms::spiceai::is_cloud_platform(Some(endpoint))
+    {
         return Err(LlmError::FailedToAuthenticate {
             source: "Missing `spiceai_api_key`. Models served by the Spice.ai Cloud Platform require an API key. Set `spiceai_api_key`, or set `spiceai_endpoint` to the Spice runtime serving the model. See: https://spiceai.org/docs/components/models/spiceai".into(),
         });
