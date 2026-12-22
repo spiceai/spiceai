@@ -1849,9 +1849,7 @@ impl HeldChanges {
         match held.as_mut() {
             Some((held_dataset, _)) if held_dataset != dataset => {
                 Err(CatalogError::InvalidOperationNoSource {
-                    message: format!(
-                        "Failed to update dataset '{held_dataset}': the statement also changed dataset '{dataset}', and one commit holds changes to one dataset only, so nothing was changed. Report this at https://github.com/spiceai/spiceai/issues"
-                    ),
+                    message: second_dataset_message(held_dataset, dataset),
                 })
             }
             Some((_, held_actions)) => {
@@ -3481,12 +3479,28 @@ pub trait CatalogFactory: Send + Sync {
     fn create(&self, connection_string: &str) -> CatalogResult<Arc<dyn MetadataCatalog>>;
 }
 
+/// What a held change refuses a change to `dataset` with while it holds one
+/// to `held_dataset`.
+fn second_dataset_message(held_dataset: &str, dataset: &str) -> String {
+    format!(
+        "Failed to update dataset '{held_dataset}': the statement also changed dataset '{dataset}', and an UPDATE can change only one dataset at a time. Nothing was changed. Report this at https://github.com/spiceai/spiceai/issues"
+    )
+}
+
 #[cfg(test)]
 mod current_snapshot_fence_tests;
 
 #[cfg(test)]
 mod after_commit_tests {
     use super::*;
+
+    #[test]
+    fn a_change_to_a_second_dataset_names_both() {
+        assert_eq!(
+            second_dataset_message("a", "b"),
+            "Failed to update dataset 'a': the statement also changed dataset 'b', and an UPDATE can change only one dataset at a time. Nothing was changed. Report this at https://github.com/spiceai/spiceai/issues"
+        );
+    }
 
     /// Two publishes left by writes of one scope, the second by a later step
     /// of the same write ([`AfterCommit::continue_scope`]): what each step saw

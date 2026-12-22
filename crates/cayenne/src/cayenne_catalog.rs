@@ -2904,9 +2904,7 @@ impl MetadataCatalog for CayenneCatalog {
         _actions: Vec<cayenne_metastore_actions::Action>,
     ) -> CatalogResult<bool> {
         Err(CatalogError::InvalidOperationNoSource {
-            message: format!(
-                "Failed to commit a held change to table '{table_id}': the SQLite metastore holds no change back, so it has none to commit. Report this at https://github.com/spiceai/spiceai/issues"
-            ),
+            message: held_change_unsupported_message(table_id),
         })
     }
 
@@ -8520,11 +8518,27 @@ fn log_runtime_footer_cache_drift(
     }
 }
 
+/// What a metastore that commits every change as it is made refuses a held
+/// change of `table` with.
+fn held_change_unsupported_message(table: &str) -> String {
+    format!(
+        "Failed to update table '{table}': its metastore can't commit the UPDATE as one change. Nothing was changed. Report this at https://github.com/spiceai/spiceai/issues"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::metadata::DeletionType;
     use std::sync::Arc;
+
+    #[test]
+    fn a_held_change_is_refused_by_name() {
+        assert_eq!(
+            super::held_change_unsupported_message("t"),
+            "Failed to update table 't': its metastore can't commit the UPDATE as one change. Nothing was changed. Report this at https://github.com/spiceai/spiceai/issues"
+        );
+    }
 
     #[tokio::test]
     async fn lookup_index_publication_refusal_names_index_runs() {
