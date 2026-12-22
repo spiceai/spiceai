@@ -1376,9 +1376,10 @@ fn parallel_scans_read_each_row_once_while_flushes_publish_object_native() -> Re
 
 /// Appends flow while background flushes encode and publish, and scans run in
 /// parallel the whole time. Each scan must read rows `0..n` exactly once for
-/// some `n` between the rows acknowledged before it started and after it
-/// returned: a row read twice (from the corpus and the file) or not at all
-/// (from neither) fails it.
+/// some `n` between the rows acknowledged before it started and the rows sent
+/// when it returned: a row read twice (from the corpus and the file) or not at all
+/// (from neither) fails it. So does part of an append, or fewer rows than the
+/// same loop read before.
 async fn parallel_scans_read_each_row_once_while_flushes_publish(
     fixture: common::TestFixture,
 ) -> TestResult {
@@ -1390,43 +1391,68 @@ async fn parallel_scans_read_each_row_once_while_flushes_publish(
     let name = "flush_parallel_scans";
     let table = Arc::new(create_logs_table(&fixture, name, Arc::clone(&runtime_env)).await?);
     let table_id = table.table_id().to_string();
+    let sent = Arc::new(AtomicI64::new(0));
     let acknowledged = Arc::new(AtomicI64::new(0));
     let done = Arc::new(AtomicBool::new(false));
 
     let mut scanners = Vec::new();
     for _ in 0..3 {
         let table = Arc::clone(&table);
+        let sent = Arc::clone(&sent);
         let acknowledged = Arc::clone(&acknowledged);
         let done = Arc::clone(&done);
         scanners.push(tokio::spawn(async move {
             let mut scans = 0_u64;
+            let mut seen = 0;
             while !done.load(Ordering::Acquire) {
-                let before = acknowledged.load(Ordering::Acquire);
+                let before = acknowledged.load(Ordering::Acquire).max(seen);
                 let rows = scan_rows(Arc::clone(&table)).await?;
-                let after = acknowledged.load(Ordering::Acquire);
+                let after = sent.load(Ordering::Acquire);
                 let n = i64::try_from(rows.len()).map_err(|e| e.to_string())?;
-                if n < before || n > after || rows != expected_rows(0..n) {
+                if n < before
+                    || n > after
+                    || n % ROWS_PER_APPEND != 0
+                    || rows != expected_rows(0..n)
+                {
                     return Err(format!(
-                        "a scan read {} rows while {before}..={after} were acknowledged, or not \
-                         rows 0..{n} each once",
+                        "a scan read {} rows after {before} were acknowledged or read and {after} \
+                         sent, or not whole appends, or not rows 0..{n} each once",
                         rows.len()
                     ));
                 }
                 scans += 1;
+                seen = n;
+                // A scan of an empty table can finish without yielding. A task it woke then
+                // stays in this worker's LIFO slot, where no other worker can take it.
+                tokio::task::yield_now().await;
             }
             Ok::<u64, String>(scans)
         }));
     }
-    for append in 0..APPENDS {
-        let start = append * ROWS_PER_APPEND;
-        common::insert_batch(&table, logs_batch(&schema, start..start + ROWS_PER_APPEND)).await?;
-        acknowledged.store(start + ROWS_PER_APPEND, Ordering::Release);
+    let appends = async {
+        for append in 0..APPENDS {
+            let start = append * ROWS_PER_APPEND;
+            sent.store(start + ROWS_PER_APPEND, Ordering::Release);
+            let batch = logs_batch(&schema, start..start + ROWS_PER_APPEND);
+            tokio::time::timeout(FLUSH_STEP_WITHIN, common::insert_batch(&table, batch))
+                .await
+                .map_err(|_| format!("append {append} did not finish"))??;
+            acknowledged.store(start + ROWS_PER_APPEND, Ordering::Release);
+        }
+        tokio::time::timeout(FLUSH_STEP_WITHIN, table.drain_in_flight_maintenance())
+            .await
+            .map_err(|_| "the maintenance did not finish")??;
+        TestResult::Ok(())
     }
-    table.drain_in_flight_maintenance().await?;
+    .await;
+    // Before any error returns: a scan loop must not outlive the test's directory.
     done.store(true, Ordering::Release);
+    let scanned =
+        tokio::time::timeout(FLUSH_STEP_WITHIN, futures::future::join_all(scanners)).await;
+    appends?;
     let mut scans = 0;
-    for scanner in scanners {
-        scans += scanner.await??;
+    for scanner in scanned.map_err(|_| "a scan did not finish")? {
+        scans += scanner??;
     }
     let total = APPENDS * ROWS_PER_APPEND;
     let inline_rows = fixture.catalog.get_inlined_data_count(&table_id).await?;
