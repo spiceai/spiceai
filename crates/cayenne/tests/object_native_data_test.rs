@@ -7031,8 +7031,7 @@ async fn keyed_updates_match_duckdb() {
                             let value = next_random(&mut random);
                             (
                                 key,
-                                !value
-                                    .is_multiple_of(10)
+                                (!value.is_multiple_of(10))
                                     .then(|| i64::try_from(value % 1000).expect("fits")),
                             )
                         })
