@@ -5,7 +5,7 @@
       "who": "default",
       "key": "spice-exec: INSERT INTO ice.${sources.ice.namespace}.t (id, v) VALUES (2, 'into read catalog')",
       "kind": "error",
-      "signature": "the statement succeeded, but the script expected an error:",
+      "signature": "the statement succeeded, but the script expected an error: [{\"count\":1}]",
       "group": "files-and-lakes"
     },
     {
