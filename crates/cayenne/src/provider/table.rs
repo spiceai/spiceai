@@ -3919,6 +3919,31 @@ pub struct CayenneTableProvider {
     /// reads a file.
     #[cfg(test)]
     test_fail_subset_rewrite: Arc<AtomicBool>,
+    /// Test-only: while non-zero, a subset rewrite splits its pick into up to this
+    /// many merge groups whatever the host's cores, CPU pressure and the groups'
+    /// bytes, so a test drives the grouped merge on any host and any file size.
+    #[cfg(test)]
+    test_merge_groups: Arc<AtomicUsize>,
+    /// Test-only: while set, a grouped subset rewrite plans every group but writes
+    /// all but the last, as a lost group would, so a test sees the pass refuse to
+    /// commit a merge missing rows.
+    #[cfg(test)]
+    test_drop_last_merge_group: Arc<AtomicBool>,
+    /// Test-only: once set, planning the next split pass's merge groups fails, as a
+    /// plan only the narrower groups cannot build would, and clears it, so a test
+    /// sees the failure was injected and the pass merged as one group instead of
+    /// failing.
+    #[cfg(test)]
+    test_fail_merge_group_planning: Arc<AtomicBool>,
+    /// Test-only: how many merge groups the last subset rewrite that reached its
+    /// encode wrote.
+    #[cfg(test)]
+    test_last_merge_group_count: Arc<AtomicUsize>,
+    /// Test-only: while set, a write records no statistics for its files, as when
+    /// their footer statistics cannot be computed, so the catalog records 0 rows
+    /// for them.
+    #[cfg(test)]
+    test_skip_file_statistics: Arc<AtomicBool>,
     /// Test-only: while set, position deletes close the subset rewrite whatever a
     /// pass picks, as they do on a primary-key table that records them, so a test
     /// can drive the whole-table pass of a table with no primary key.
@@ -7659,6 +7684,29 @@ fn merge_partition_key_groups<'a>(
         keys.chunks(width)
             .map(|group| group.iter().cloned().collect())
             .collect(),
+    )
+}
+
+/// Whether `plan` sorts rows anywhere: a `SortExec` in it or below it.
+fn plan_sorts(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.downcast_ref::<datafusion::physical_plan::sorts::sort::SortExec>()
+        .is_some()
+        || plan.children().into_iter().any(plan_sorts)
+}
+
+/// Why a subset compaction was not committed when its merge groups wrote other
+/// than the rows its picked files hold.
+fn subset_rewrite_row_count_mismatch(
+    rows_written: u64,
+    picked_rows: u64,
+    positions_applied: u64,
+    rows_deleted_by_filters: u64,
+) -> String {
+    format!(
+        "A compaction wrote {rows_written} rows from files the catalog records as holding \
+         {picked_rows}, less {positions_applied} position-deleted and \
+         {rows_deleted_by_filters} key-deleted rows, so it was not committed and the table \
+         is unchanged"
     )
 }
 
@@ -17913,6 +17961,16 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_fail_subset_rewrite: Arc::default(),
             #[cfg(test)]
+            test_merge_groups: Arc::default(),
+            #[cfg(test)]
+            test_drop_last_merge_group: Arc::default(),
+            #[cfg(test)]
+            test_fail_merge_group_planning: Arc::default(),
+            #[cfg(test)]
+            test_last_merge_group_count: Arc::default(),
+            #[cfg(test)]
+            test_skip_file_statistics: Arc::default(),
+            #[cfg(test)]
             test_subset_rewrite_closed: Arc::default(),
             #[cfg(test)]
             test_fail_deletion_cache_refresh: Arc::default(),
@@ -19093,6 +19151,7 @@ impl CayenneTableProvider {
             sorted_input,
             sort_input_bytes,
             marks_unsketched,
+            side_by_side_writes,
         } = policy;
         // A range plan routes on its key column, whatever the policy asked for.
         let routing = if range.is_some() {
@@ -19306,6 +19365,11 @@ impl CayenneTableProvider {
                 // `MAX_BUFFERED_PARTITION_BYTES`).
                 config.max_open_partition_files =
                     config.max_open_partition_files.min(partition_encoders);
+                // Writes of one pass that run side by side share one write's bound.
+                if side_by_side_writes > 1 && config.max_buffered_partition_bytes > 0 {
+                    config.max_buffered_partition_bytes =
+                        (config.max_buffered_partition_bytes / side_by_side_writes).max(1);
+                }
                 config.max_partition_encoders = config
                     .max_partition_encoders
                     .min(max_shards.unwrap_or(usize::MAX));
@@ -19465,6 +19529,8 @@ impl CayenneTableProvider {
                     table_name: self.table_name().to_string(),
                     unkeyed_files: std::sync::atomic::AtomicUsize::new(0),
                     sketch: marks_unsketched.then(|| Arc::clone(&stats_accumulator)),
+                    #[cfg(test)]
+                    test_skip_statistics: self.test_skip_file_statistics.load(Ordering::Acquire),
                 },
             ));
         }
@@ -21076,6 +21142,16 @@ impl CayenneTableProvider {
             test_listing: Arc::clone(&self.test_listing),
             #[cfg(test)]
             test_fail_subset_rewrite: Arc::clone(&self.test_fail_subset_rewrite),
+            #[cfg(test)]
+            test_merge_groups: Arc::clone(&self.test_merge_groups),
+            #[cfg(test)]
+            test_drop_last_merge_group: Arc::clone(&self.test_drop_last_merge_group),
+            #[cfg(test)]
+            test_fail_merge_group_planning: Arc::clone(&self.test_fail_merge_group_planning),
+            #[cfg(test)]
+            test_last_merge_group_count: Arc::clone(&self.test_last_merge_group_count),
+            #[cfg(test)]
+            test_skip_file_statistics: Arc::clone(&self.test_skip_file_statistics),
             #[cfg(test)]
             test_subset_rewrite_closed: Arc::clone(&self.test_subset_rewrite_closed),
             #[cfg(test)]
@@ -31734,9 +31810,9 @@ impl CayenneTableProvider {
         } else {
             self.snapshot_files_named(source_snapshot_id, &picked_list)
                 .await?
-                .map(|picked| (picked, Vec::new()))
+                .map(|picked| (picked, Vec::new(), None))
         };
-        let Some((source_picked, mut carried)) = named else {
+        let Some((source_picked, mut carried, picked_row_count)) = named else {
             tracing::debug!(
                 target: "cayenne::compaction",
                 table = self.table_metadata.table_name.as_str(),
@@ -31800,7 +31876,7 @@ impl CayenneTableProvider {
         self.run_test_subset_rewrite_pre_scan_hook().await;
 
         // 3. Scan the candidates alone with deletion filter and re-encode into
-        //    the destination alongside the carried files.
+        //    the destination alongside the carried files, in merge groups.
         let ctx = self.create_compaction_session_context();
         let state = ctx.state();
         // The order the merged rows are written in. In the spicepod's sort order the
@@ -31819,79 +31895,6 @@ impl CayenneTableProvider {
             },
             None => SortedScanOrdering::None,
         };
-        let planned = self
-            .create_snapshot_scan_plan_with_config(
-                &state,
-                scan_snapshot_id,
-                None,
-                &[],
-                None,
-                state.config(),
-                scan_ordering,
-                None,
-                self.table_schema(),
-                false,
-                Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
-                Some(&picked_files),
-                None,
-                None,
-                None,
-                &[],
-                None,
-            )
-            .await;
-        let plan = match planned {
-            Ok(p) => p,
-            Err(source) => {
-                self.cleanup_failed_subset_snapshots(
-                    &new_snapshot_id,
-                    staging_snapshot_id.as_deref(),
-                )
-                .await;
-                return Err(Error::DataFusion { source });
-            }
-        };
-        let deletion_snapshot = self.pk_deletion_snapshot();
-        let pk_indices = self.pk_column_indices.clone();
-        let with_deletes = match self.apply_deletion_filter(plan, &pk_indices, &deletion_snapshot) {
-            Ok(p) => p,
-            Err(source) => {
-                self.cleanup_failed_subset_snapshots(
-                    &new_snapshot_id,
-                    staging_snapshot_id.as_deref(),
-                )
-                .await;
-                return Err(Error::DataFusion { source });
-            }
-        };
-        let with_deletes_for_metrics = Arc::clone(&with_deletes);
-        // The merged rows are put in the order the table's files keep (see
-        // `Self::subset_rewrite_order`): in the spicepod's sort order each file
-        // this pass writes is a sorted run, and a partitioned table's clustering
-        // keeps each key's files in its order.
-        let to_write = match self.order_rewrite_plan(with_deletes, &order, &state.task_ctx()) {
-            Ok(p) => p,
-            Err(e) => {
-                self.cleanup_failed_subset_snapshots(
-                    &new_snapshot_id,
-                    staging_snapshot_id.as_deref(),
-                )
-                .await;
-                return Err(e);
-            }
-        };
-        let stream = match datafusion_physical_plan::execute_stream(to_write, state.task_ctx()) {
-            Ok(s) => s,
-            Err(source) => {
-                self.cleanup_failed_subset_snapshots(
-                    &new_snapshot_id,
-                    staging_snapshot_id.as_deref(),
-                )
-                .await;
-                return Err(Error::DataFusion { source });
-            }
-        };
-
         // A table with no primary key changes its files only by appends and by position
         // deletes. The commit below re-checks the deletes of the files this pass picked and
         // carries the others with their files, and it carries the files appended during
@@ -31904,13 +31907,187 @@ impl CayenneTableProvider {
         // writer, which keeps the sorted stream in order across the files it rolls. A
         // partitioned table's merge keeps its order under either shape: its write splits rows
         // by key in one sink, which keeps each key's rows in arrival order.
-        let (target_partitions, estimated_bytes, write_policy) = if append_only || sorted_run_output
-        {
-            let policy = super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL;
+        let one_writer = append_only || sorted_run_output;
+        // One writer encodes about a core's worth of input a second, whatever the pass
+        // picked, so a large pick is split into groups of whole files, each merged and
+        // encoded on its own writer, side by side, into this pass's snapshot. Each group
+        // is a merge of its files as the whole pick was, so each file it rolls is a
+        // sorted run where the pick's would be; the groups' files only overlap in key
+        // range, as the outputs of separate passes do. Groups past the first run only
+        // while the process has CPU to spare, so ingest keeps the cores it needs, and
+        // only as many as leave each group a Mid-tier file's worth of input, so no
+        // group's output lands back in the Small tier.
+        // Only a pass whose catalog records its picked files' rows is split: the row
+        // check below then shows the groups' merges together passed each of their
+        // rows to a writer once, so no group was dropped or read a file twice.
+        // A partitioned table's pass is split by key first: a key whose files fell in
+        // two groups would keep a file from each, so each key goes to one group whole,
+        // and only a key larger than a group's share is cut, into parts of at least a
+        // Mid-tier file's worth each.
+        let groups = if one_writer && picked_row_count.is_some() {
+            let sizes: Vec<u64> = picked_files
+                .files
+                .iter()
+                .map(|file| file.object_meta.size)
+                .collect();
+            // A sorted merge reads every run at once and cannot spill, and each group's
+            // scan checks its runs against the pool's free memory on its own, before
+            // any group runs. So groups split only a pick whose runs all fit one
+            // merge's allowance, as the single scan of the whole pick would check;
+            // a larger pick stays one scan, which sorts if it must.
+            let runs_fit_one_merge = !sorted_run_output || {
+                let runtime_env = super::compaction::compaction_runtime_env()
+                    .unwrap_or_else(|| Arc::clone(self.context.runtime_env()));
+                picked_files.files.len()
+                    <= util::stream_utils::max_merge_runs(runtime_env.memory_pool.as_ref())
+            };
+            let max_groups = if runs_fit_one_merge && super::tuning::cpu_has_headroom() {
+                cpu_budget::cpu_budget().cayenne_compaction_merge_groups()
+            } else {
+                1
+            };
+            let min_group_bytes = self.context.compaction_picker_config().tiers.mid_max_bytes;
+            #[cfg(test)]
+            let (max_groups, min_group_bytes) = match self.test_merge_groups.load(Ordering::Acquire)
+            {
+                0 => (max_groups, min_group_bytes),
+                forced => (forced, 0),
+            };
+            if self.partition_key.is_some() {
+                let keys: Vec<Option<Arc<[String]>>> =
+                    picked_files.files.iter().map(file_partition_tags).collect();
+                super::compaction::partitioned_merge_groups(
+                    &keys,
+                    &sizes,
+                    max_groups,
+                    min_group_bytes,
+                )
+            } else {
+                super::compaction::merge_group_ranges(&sizes, max_groups, min_group_bytes)
+                    .into_iter()
+                    .map(Iterator::collect)
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+        // A group whose merge sorts (a clustered order, or runs a scan could not
+        // attest as sorted) sizes its sort to the pool's free memory when it is
+        // planned, as every other group does, and they all sort at once, so the pass
+        // is planned again as one merge, whose sort spills where it must.
+        let grouped = if groups.len() > 1 {
+            let group_count = groups.len();
+            let groups: Vec<CapturedSnapshotFiles> = groups
+                .iter()
+                .map(|group| {
+                    picked_files.narrowed_to(
+                        group
+                            .iter()
+                            .map(|index| picked_files.files[*index].clone())
+                            .collect(),
+                    )
+                })
+                .collect();
+            let planned = self
+                .plan_subset_merge_groups(&state, scan_snapshot_id, &scan_ordering, &order, &groups)
+                .await;
+            #[cfg(test)]
+            let planned = if self
+                .test_fail_merge_group_planning
+                .swap(false, Ordering::AcqRel)
+            {
+                Err(Error::Internal {
+                    table: self.table_metadata.table_name.clone(),
+                    message: "test: planning the merge groups failed".to_string(),
+                })
+            } else {
+                planned
+            };
+            match planned {
+                Ok((plans, _)) if plans.iter().any(plan_sorts) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = %self.table_metadata.table_name,
+                        groups = group_count,
+                        "A merge group's rows need a sort, so the pass merges as one group"
+                    );
+                    None
+                }
+                Ok(planned) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = %self.table_metadata.table_name,
+                        files = picked_files.files.len(),
+                        groups = group_count,
+                        "Splitting a small-file compaction pass into merge groups"
+                    );
+                    Some(planned)
+                }
+                // The whole pick is planned again as one merge, as when it is not
+                // split, so a plan only the narrower groups fail on does not fail
+                // the pass.
+                Err(e) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = %self.table_metadata.table_name,
+                        groups = group_count,
+                        error = %e,
+                        "Planning a pass's merge groups failed, so the pass merges as one group"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let planned = match grouped {
+            Some(planned) => Ok(planned),
+            None => {
+                self.plan_subset_merge_groups(
+                    &state,
+                    scan_snapshot_id,
+                    &scan_ordering,
+                    &order,
+                    std::slice::from_ref(&picked_files),
+                )
+                .await
+            }
+        };
+        #[cfg_attr(not(test), expect(unused_mut, reason = "a test drops a planned group"))]
+        let (mut to_write, deletion_plans) = match planned {
+            Ok(planned) => planned,
+            Err(e) => {
+                self.cleanup_failed_subset_snapshots(
+                    &new_snapshot_id,
+                    staging_snapshot_id.as_deref(),
+                )
+                .await;
+                return Err(e);
+            }
+        };
+        #[cfg(test)]
+        self.test_last_merge_group_count
+            .store(to_write.len(), Ordering::Release);
+        #[cfg(test)]
+        if to_write.len() > 1 && self.test_drop_last_merge_group.load(Ordering::Acquire) {
+            to_write.pop();
+        }
+
+        let (target_partitions, estimated_bytes, write_policy) = if one_writer {
             // One ordered stream written serially: each file holds a slice of
             // it, or a key's subsequence of it on a partitioned table, in the
             // sort columns' order, which the writer checks before the file
-            // records it.
+            // records it. Several groups each write such a stream, one writer
+            // apiece, which the caller runs side by side.
+            let policy = if to_write.len() > 1 {
+                super::delta_encoding::WritePolicy {
+                    fan_out: EncodeFanOut::PerCaller,
+                    side_by_side_writes: to_write.len(),
+                    ..super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL
+                }
+            } else {
+                super::delta_encoding::WritePolicy::MAINTENANCE_SERIAL
+            };
             let policy = if sorted_run_output {
                 policy.with_sorted_input()
             } else {
@@ -31929,31 +32106,73 @@ impl CayenneTableProvider {
                 super::delta_encoding::WritePolicy::MAINTENANCE,
             )
         };
-        let write_result = self
-            .write_to_snapshot(
-                stream,
-                self.context.target_file_size_bytes(),
-                &new_snapshot_id,
-                target_partitions,
-                estimated_bytes,
-                write_policy,
-            )
-            .await;
+        let target_file_size = self.context.target_file_size_bytes();
+        let task_ctx = state.task_ctx();
+        // Every group's write runs to its end before any error is returned: a write
+        // dropped mid-file could leave its writer finishing files in the snapshot
+        // while the error path below removes it.
+        let write_results = futures::future::join_all(to_write.iter().map(|plan| {
+            let task_ctx = Arc::clone(&task_ctx);
+            let new_snapshot_id = new_snapshot_id.as_str();
+            async move {
+                let stream = datafusion_physical_plan::execute_stream(Arc::clone(plan), task_ctx)
+                    .map_err(|source| Error::DataFusion { source })?;
+                self.write_to_snapshot(
+                    stream,
+                    target_file_size,
+                    new_snapshot_id,
+                    target_partitions,
+                    estimated_bytes,
+                    write_policy,
+                )
+                .await
+            }
+        }))
+        .await;
 
         // The staging links are no longer needed after the encode.
         if let Some(staging) = &staging_snapshot_id {
             self.cleanup_failed_compaction_snapshot(staging).await;
         }
 
-        let (_total_rows, _ops, _stats) = match write_result {
-            Ok(r) => r,
-            Err(e) => {
+        let mut rows_written: u64 = 0;
+        for result in write_results {
+            match result {
+                Ok((rows, _ops, _stats)) => rows_written = rows_written.saturating_add(rows),
+                Err(e) => {
+                    self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                        .await;
+                    return Err(e);
+                }
+            }
+        }
+        let rows_deleted_by_filters = deletion_plans
+            .iter()
+            .map(rows_deleted_by)
+            .fold(0, u64::saturating_add);
+        // Every row of the picked files that no delete hides is in exactly one group's
+        // output: the rows the catalog records for them, less the position deletes the
+        // scan applied and the rows the key-delete filter dropped. A table whose
+        // catalog does not record the picked files' rows is not checked.
+        if let Some(picked_rows) = picked_row_count {
+            let positions_applied: u64 = applied_lengths.values().sum();
+            let expected = picked_rows
+                .saturating_sub(positions_applied)
+                .saturating_sub(rows_deleted_by_filters);
+            if rows_written != expected {
                 self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
                     .await;
-                return Err(e);
+                return Err(Error::Internal {
+                    table: self.table_metadata.table_name.clone(),
+                    message: subset_rewrite_row_count_mismatch(
+                        rows_written,
+                        picked_rows,
+                        positions_applied,
+                        rows_deleted_by_filters,
+                    ),
+                });
             }
-        };
-
+        }
         if !is_s3 {
             let snapshot_dir = self.snapshot_dir_path_for(&new_snapshot_id);
             if let Err(e) = Self::sync_snapshot_dir(&snapshot_dir).await {
@@ -32376,7 +32595,7 @@ impl CayenneTableProvider {
             // As for a subset merge of protected snapshots: key tombstones stay, and
             // the reclaim that takes them out counts the rows they hid here.
             self.reclaim_yield_inputs
-                .record_rows_removed_before_reclaim(rows_deleted_by(&with_deletes_for_metrics));
+                .record_rows_removed_before_reclaim(rows_deleted_by_filters);
             // An append-only table keeps the compaction-eligible files this pass left
             // unmerged (excluding settled files at or above `mid_max_bytes` and newly
             // written outputs) on the trigger counter so remaining Small/Mid backlogs
@@ -32762,6 +32981,63 @@ impl CayenneTableProvider {
             .collect())
     }
 
+    /// Plans each of `groups`' merge for a small-file subset rewrite: its scan
+    /// of `scan_snapshot_id`, its deletion filter, and its rows put in `order`.
+    /// Returns the plans to write and, apart, each group's deletion filter, whose
+    /// metrics count the rows it dropped. The groups share the scan parallelism
+    /// one scan of the pick would use, so splitting a pass does not multiply the
+    /// reads it runs at once.
+    async fn plan_subset_merge_groups(
+        &self,
+        state: &datafusion::execution::SessionState,
+        scan_snapshot_id: &str,
+        scan_ordering: &SortedScanOrdering,
+        order: &RewriteOrder,
+        groups: &[CapturedSnapshotFiles],
+    ) -> Result<(Vec<Arc<dyn ExecutionPlan>>, Vec<Arc<dyn ExecutionPlan>>)> {
+        let deletion_snapshot = self.pk_deletion_snapshot();
+        let pk_indices = self.pk_column_indices.clone();
+        let scan_config = state.config().clone().with_target_partitions(
+            (state.config().target_partitions() / groups.len().max(1)).max(1),
+        );
+        let mut to_write = Vec::with_capacity(groups.len());
+        let mut deletion_plans = Vec::with_capacity(groups.len());
+        for group in groups {
+            let plan = self
+                .create_snapshot_scan_plan_with_config(
+                    state,
+                    scan_snapshot_id,
+                    None,
+                    &[],
+                    None,
+                    &scan_config,
+                    scan_ordering.clone(),
+                    None,
+                    self.table_schema(),
+                    false,
+                    Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
+                    Some(group),
+                    None,
+                    None,
+                    None,
+                    &[],
+                    None,
+                )
+                .await
+                .map_err(|source| Error::DataFusion { source })?;
+            let with_deletes = self
+                .apply_deletion_filter(plan, &pk_indices, &deletion_snapshot)
+                .map_err(|source| Error::DataFusion { source })?;
+            deletion_plans.push(Arc::clone(&with_deletes));
+            // The merged rows are put in the order the table's files keep (see
+            // `Self::subset_rewrite_order`): in the spicepod's sort order each file
+            // this pass writes is a sorted run, and a partitioned table's clustering
+            // keeps each key's files in its order.
+            to_write.push(self.order_rewrite_plan(with_deletes, order, &state.task_ctx())?);
+        }
+        Ok((to_write, deletion_plans))
+    }
+
     /// For a flat table's subset compaction: the source snapshot's committed
     /// rows for `picked`, as the file set a scan of them reads where they are,
     /// and for `unpicked`, which the new snapshot names under their keys. `None`
@@ -32773,7 +33049,7 @@ impl CayenneTableProvider {
         source_snapshot_id: &str,
         picked: &[&str],
         unpicked: &[&str],
-    ) -> Result<Option<(CapturedSnapshotFiles, Vec<SnapshotFile>)>> {
+    ) -> Result<Option<(CapturedSnapshotFiles, Vec<SnapshotFile>, Option<u64>)>> {
         let table_id = self.table_metadata.table_id.as_str();
         let rows: HashMap<String, SnapshotFile> =
             self.snapshot_rows_by_name(source_snapshot_id).await?;
@@ -32783,6 +33059,16 @@ impl CayenneTableProvider {
         let (Some(picked_rows), Some(unpicked_rows)) = (named(picked), named(unpicked)) else {
             return Ok(None);
         };
+        // The rows the catalog records for the picked files, which their merge must
+        // account for; `None` when a count is unknown. A commit records 0 for a file
+        // whose footer statistics it could not read (`Self::file_record_to_commit`),
+        // so 0 is unknown, never an empty file.
+        let picked_row_count = picked_rows
+            .iter()
+            .map(|file| u64::try_from(file.row_count).ok().filter(|&rows| rows > 0))
+            .try_fold(0_u64, |total, rows| {
+                rows.map(|rows| total.saturating_add(rows))
+            });
         let url = Self::snapshot_listing_url(self.data_root(), table_id, source_snapshot_id)
             .map_err(|source| Error::DataFusion { source })?;
         let files = Self::manifest_files_as_partitioned_files(url.prefix(), picked_rows);
@@ -32794,6 +33080,7 @@ impl CayenneTableProvider {
                 self.pk_deletion_strategy.position_cache().load_full(),
             ),
             unpicked_rows,
+            picked_row_count,
         )))
     }
 
@@ -68811,6 +69098,16 @@ mod tests {
         assert_eq!(after.int64_pk.get(&4), Some(&300));
         assert!(!after.int64_pk.contains_key(&1), "drained deltas are gone");
         assert!(!after.int64_pk.contains_key(&3));
+    }
+
+    #[test]
+    fn subset_rewrite_row_count_mismatch_names_every_count() {
+        assert_eq!(
+            subset_rewrite_row_count_mismatch(90, 100, 6, 3),
+            "A compaction wrote 90 rows from files the catalog records as holding 100, less 6 \
+             position-deleted and 3 key-deleted rows, so it was not committed and the table is \
+             unchanged"
+        );
     }
 
     #[test]
