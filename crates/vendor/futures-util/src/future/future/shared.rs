@@ -86,6 +86,8 @@ const IDLE: usize = 0;
 const POLLING: usize = 1;
 const COMPLETE: usize = 2;
 const POISONED: usize = 3;
+// Spice change: a clone is polling, and a wake-up arrived during that poll.
+const POLLING_WOKEN: usize = 4;
 
 const NULL_WAKER_KEY: usize = usize::MAX;
 
@@ -287,7 +289,8 @@ where
             IDLE => {
                 // Lock acquired, fall through
             }
-            POLLING => {
+            // Spice change: `POLLING_WOKEN`.
+            POLLING | POLLING_WOKEN => {
                 // Another task is currently polling, at this point we just want
                 // to ensure that the waker for this task is registered
                 this.inner = Some(inner);
@@ -336,16 +339,17 @@ where
                     {
                         // Success
                         drop(reset);
-                        // Spice change: a wake-up during this poll took only the wakers registered
-                        // before it. A clone that registered after it left the polling to this one,
-                        // which may be dropped or not polled again, so wake that clone too.
-                        if inner.notifier.took_waker(this.waker_key) {
-                            ArcWake::wake_by_ref(&inner.notifier);
-                        }
                         this.inner = Some(inner);
                         return Poll::Pending;
                     } else {
-                        unreachable!()
+                        // Spice change: the wake-up during this poll took only the wakers
+                        // registered before it. A clone that registered after it left the polling
+                        // to this one, which may be dropped or not polled again, so wake that
+                        // clone too. A clone that registers after this lock is released sees `IDLE`.
+                        drop(reset);
+                        inner.notifier.wake_all(|state| state.store(IDLE, SeqCst));
+                        this.inner = Some(inner);
+                        return Poll::Pending;
                     }
                 }
                 Poll::Ready(output) => output,
@@ -408,26 +412,16 @@ where
     }
 }
 
-// Spice change: this impl block.
+// Spice change: split out of `wake_by_ref`, with `set_state`.
 impl Notifier {
-    /// Whether a wake-up has taken the waker that the clone at `waker_key` last registered.
-    fn took_waker(&self, waker_key: usize) -> bool {
+    /// Wakes every registered clone. `set_state` runs while no clone can register.
+    fn wake_all(&self, set_state: impl FnOnce(&AtomicUsize)) {
         #[cfg(feature = "std")]
-        let wakers = self.wakers.lock().unwrap();
+        let wakers = &mut *self.wakers.lock().unwrap();
         #[cfg(not(feature = "std"))]
-        let wakers = self.wakers.lock();
+        let wakers = &mut *self.wakers.lock();
 
-        wakers.as_ref().map_or(false, |wakers| wakers[waker_key].is_none())
-    }
-}
-
-impl ArcWake for Notifier {
-    fn wake_by_ref(arc_self: &Arc<Self>) {
-        #[cfg(feature = "std")]
-        let wakers = &mut *arc_self.wakers.lock().unwrap();
-        #[cfg(not(feature = "std"))]
-        let wakers = &mut *arc_self.wakers.lock();
-
+        set_state(&self.state);
         if let Some(wakers) = wakers.as_mut() {
             for (_key, opt_waker) in wakers {
                 if let Some(waker) = opt_waker.take() {
@@ -435,6 +429,15 @@ impl ArcWake for Notifier {
                 }
             }
         }
+    }
+}
+
+impl ArcWake for Notifier {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        // Spice change: tell the clone that is polling, if any, about this wake-up.
+        arc_self.wake_all(|state| {
+            let _ = state.compare_exchange(POLLING, POLLING_WOKEN, SeqCst, SeqCst);
+        });
     }
 }
 

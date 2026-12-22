@@ -683,9 +683,9 @@ sqlparser = { path = "vendor/sqlparser" }
 apache-avro = { path = "vendor/apache-avro" }
 
 # Local vendored fork of `futures-util` 0.3.32 (path: crates/vendor/futures-util) whose
-# `Shared` always wakes a waiting clone: upstream, a clone could wait forever
-# after another one was dropped, which hung queries that share a file read. See
-# crates/vendor/futures-util/README.md before dropping it.
+# `Shared` also wakes the clones that start to wait while another clone polls. Upstream,
+# such a clone waits forever if the polling one is dropped, and so do queries that share
+# a file read. See crates/vendor/futures-util/README.md before dropping it.
 futures-util = { path = "crates/vendor/futures-util" }
 
 # Dependencies on crates.io `backoff` 0.4 resolve to the workspace crate.

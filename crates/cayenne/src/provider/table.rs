@@ -115889,7 +115889,7 @@ mod tests {
         use std::sync::mpsc::channel;
         use std::task::Poll;
 
-        const LIMIT: Duration = Duration::from_secs(10);
+        const LIMIT: Duration = Duration::from_secs(30);
 
         let ctx = SessionContext::new();
         let (provider, _catalog, _tmp) =

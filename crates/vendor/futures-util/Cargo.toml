@@ -16,7 +16,7 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = """
-Common utilities and extension traits for the futures-rs library (spiceai vendored fork; a waiting `Shared` clone is always woken).
+Common utilities and extension traits for the futures-rs library (spiceai vendored fork; `Shared` also wakes the clones that start to wait during a poll).
 """
 homepage = "https://rust-lang.github.io/futures-rs"
 readme = "README.md"

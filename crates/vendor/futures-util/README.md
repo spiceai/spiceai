@@ -24,12 +24,16 @@ Cayenne table share the build of its scan view the same way.
 
 ## What changed vs. upstream 0.3.32
 
-`src/future/future/shared.rs`, at the two places marked `Spice change`: when a poll of the inner
-future returns `Pending` and a wake-up arrived during it, the clones that registered meanwhile are
-woken. One of them then polls the inner future.
+`src/future/future/shared.rs`, at the places marked `Spice change`: a wake-up that arrives while a
+clone polls the inner future sets the state to `POLLING_WOKEN`. If that poll returns `Pending`, the
+polling clone wakes the clones that registered meanwhile, and one of them polls the inner future.
+It does so under the `wakers` lock, together with the return to `IDLE`: after that return another
+clone can be polling, and taking its waker would make the clones wake each other without end.
 
-The rest of `src` is byte-for-byte 0.3.32. `Cargo.toml` leaves out the benches and allows
-`deprecated`. `LICENSE-MIT` and `LICENSE-APACHE` are upstream's.
+A clone that waits while the inner future panics is still not woken, as upstream.
+
+The rest of `src` is byte-for-byte 0.3.32. `Cargo.toml` leaves out the benches, the dev-dependency
+and four lints, and allows `deprecated`. `LICENSE-MIT` and `LICENSE-APACHE` are upstream's.
 
 ## When to drop it
 
