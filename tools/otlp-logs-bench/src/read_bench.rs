@@ -31,13 +31,10 @@ limitations under the License.
 
 use crate::cluster::{NodeHandle, NodeSpec, spawn_node};
 use crate::generator::now_unix_nanos;
-use crate::s3_proxy::{
-    ClassSnapshot, RustfsOptions, S3Backend, S3ClassSnapshot, S3LatencyMode,
-};
+use crate::s3_proxy::{ClassSnapshot, RustfsOptions, S3Backend, S3ClassSnapshot, S3LatencyMode};
 use crate::scenario::{
     INGEST_TENANT_SALT, MAX_GRPC_MSG_BYTES, MixQuery, ScenarioCorpusRing, TenantDistribution,
-    TenantPool, build_synthetic_ring, clone_for_replay, load_corpus_from_dir,
-    scenario_mix_queries,
+    TenantPool, build_synthetic_ring, clone_for_replay, load_corpus_from_dir, scenario_mix_queries,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -706,7 +703,8 @@ fn json_u64(v: &serde_json::Value) -> Option<u64> {
 }
 
 fn json_i64(v: &serde_json::Value) -> Option<i64> {
-    v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
 }
 
 /// Digest of an answer as a multiset of rows (order-insensitive) and as a sequence.
@@ -742,10 +740,16 @@ async fn scrape(client: &reqwest::Client, node: &NodeHandle) -> Result<Scrape> {
             continue;
         }
         // `name{labels} value` (labels may contain spaces inside quotes).
-        let split_at = line.rfind('}').map_or_else(|| line.find(' '), |i| Some(i + 1));
+        let split_at = line
+            .rfind('}')
+            .map_or_else(|| line.find(' '), |i| Some(i + 1));
         let Some(i) = split_at else { continue };
         let (series, rest) = line.split_at(i);
-        if let Some(v) = rest.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()) {
+        if let Some(v) = rest
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<f64>().ok())
+        {
             out.insert(series.trim().to_string(), v);
         }
     }
@@ -830,7 +834,10 @@ fn gauge(s: &Scrape, prefix: &str, tier: &str) -> Option<f64> {
 
 #[expect(clippy::too_many_lines, reason = "one linear procedure")]
 async fn populate(args: &PopulateArgs) -> Result<()> {
-    ensure!(args.tenants >= 16, "--tenants must be at least 16 (tenant-16 is queried)");
+    ensure!(
+        args.tenants >= 16,
+        "--tenants must be at least 16 (tenant-16 is queried)"
+    );
     ensure!(args.hours >= 1, "--hours must be at least 1");
     let spiced = args
         .spiced
@@ -1077,7 +1084,11 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
         node.start().await?;
         wait_data_quiet(&backend, args, settle_start).await?;
         node.stop();
-        let cycle = backend.counters.class_snapshot().data.delta_since(&before.data);
+        let cycle = backend
+            .counters
+            .class_snapshot()
+            .data
+            .delta_since(&before.data);
         eprintln!(
             "[read-bench] reopen {}: {} data PUTs, {} data DELETEs",
             reopen_cycles.len() + 1,
@@ -1197,7 +1208,10 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
             &format!("SELECT arrow_typeof({anchor_expr}) AS anchor_ty, CAST({anchor_expr} AS BIGINT) AS anchor_ns"),
         )
         .await?;
-    let trow = types.rows.first().context("no answer for the anchor type")?;
+    let trow = types
+        .rows
+        .first()
+        .context("no answer for the anchor type")?;
     let anchor_ty = trow.get("anchor_ty").and_then(|v| v.as_str()).unwrap_or("");
     ensure!(
         now_ty == anchor_ty,
@@ -1243,7 +1257,9 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
         for q in scenario_mix_queries(&ring_v, args.seq, Some(tenant))? {
             let now_plan = sql.explain(&base, &format!("EXPLAIN {}", q.sql)).await?;
             let anchored_sql = q.sql.replace("now()", &anchor_expr);
-            let anchored_plan = sql.explain(&base, &format!("EXPLAIN {anchored_sql}")).await?;
+            let anchored_plan = sql
+                .explain(&base, &format!("EXPLAIN {anchored_sql}"))
+                .await?;
             let plans_match = mask_literals(plan_section(&now_plan, "logical_plan"))
                 == mask_literals(plan_section(&anchored_plan, "logical_plan"));
             let physical_match = mask_literals(plan_section(&now_plan, "physical_plan"))
@@ -1314,13 +1330,16 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
     }
     for tenant in ["tenant-01", "tenant-16"] {
         let mut hits = BTreeMap::new();
-        let window = format!(
-            "scope_name = '{tenant}' AND timestamp >= {anchor_expr} - INTERVAL '1 hour'"
-        );
+        let window =
+            format!("scope_name = '{tenant}' AND timestamp >= {anchor_expr} - INTERVAL '1 hour'");
         hits.insert(
             "rows (last hour)".to_string(),
-            sql.scalar_u64(&base, &format!("SELECT count(*) AS n FROM otel_logs WHERE {window}"), "n")
-                .await?,
+            sql.scalar_u64(
+                &base,
+                &format!("SELECT count(*) AS n FROM otel_logs WHERE {window}"),
+                "n",
+            )
+            .await?,
         );
         hits.insert(
             "distinct services (last hour)".to_string(),
@@ -1346,7 +1365,11 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
     }
 
     inventory.live_files = files_scanned(
-        &sql.explain(&base, "EXPLAIN SELECT max(octet_length(body)) FROM otel_logs").await?,
+        &sql.explain(
+            &base,
+            "EXPLAIN SELECT max(octet_length(body)) FROM otel_logs",
+        )
+        .await?,
     )
     .context("no files_scanned in the plan of a full scan")?;
     for h in 0..args.hours {
@@ -1367,7 +1390,10 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
 
     tokio::time::sleep(Duration::from_secs(30)).await;
     node.stop();
-    let reopen_requests = backend.counters.class_snapshot().delta_since(&reopen_before);
+    let reopen_requests = backend
+        .counters
+        .class_snapshot()
+        .delta_since(&reopen_before);
     ensure!(
         reopen_requests.data.writes() == 0,
         "reopening the settled snapshot for the inventory wrote data files ({} PUT, {} DELETE): it is not static",
@@ -1383,10 +1409,7 @@ async fn populate(args: &PopulateArgs) -> Result<()> {
     inventory.other_bytes = other.iter().map(|(_, s)| *s).sum();
     let mut by_part: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for (key, size) in &vortex {
-        by_part
-            .entry(partition_of(key))
-            .or_default()
-            .push(*size);
+        by_part.entry(partition_of(key)).or_default().push(*size);
     }
     inventory.files_by_partition = by_part
         .into_iter()
@@ -1552,7 +1575,8 @@ fn plan_section<'a>(explain: &'a str, kind: &str) -> &'a str {
 /// Plan text with every number and the scan's file list masked, so two plans that differ only
 /// in a constant, and in which files that constant prunes, compare equal.
 fn mask_literals(plan: &str) -> String {
-    let re_files = regex::Regex::new(r"file_groups=\{.*?\]\]?\}").unwrap_or_else(|_| unreachable!());
+    let re_files =
+        regex::Regex::new(r"file_groups=\{.*?\]\]?\}").unwrap_or_else(|_| unreachable!());
     let re_num = regex::Regex::new(r"\d+").unwrap_or_else(|_| unreachable!());
     re_num
         .replace_all(&re_files.replace_all(plan, "file_groups=<files>"), "<n>")
@@ -1783,7 +1807,11 @@ async fn measure(
     let s_after = ctx.backend.counters.class_snapshot();
     let m_after = scrape(&ctx.metrics_client, node).await?;
     if let Some(e) = errors.first() {
-        eprintln!("[read-bench] {} error(s) on {} ({tenant}): {e}", errors.len(), q.name);
+        eprintln!(
+            "[read-bench] {} error(s) on {} ({tenant}): {e}",
+            errors.len(),
+            q.name
+        );
     }
     let first = samples.first().context(format!(
         "every run of {} ({tenant}) failed: {}",
@@ -1999,7 +2027,12 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
 
     let mut plan: Vec<(String, Vec<MixQuery>)> = Vec::new();
     for tenant in &args.tenants {
-        let mut qs = anchored_queries(&manifest.vocabulary, &manifest.anchor.expr, args.seq, tenant)?;
+        let mut qs = anchored_queries(
+            &manifest.vocabulary,
+            &manifest.anchor.expr,
+            args.seq,
+            tenant,
+        )?;
         if !args.queries.is_empty() {
             qs.retain(|q| args.queries.iter().any(|n| n == q.name));
         }
@@ -2143,16 +2176,11 @@ async fn run_arm(args: &RunArgs) -> Result<()> {
                 .iter()
                 .find(|q| q.name == name)
                 .with_context(|| format!("no query named '{name}'"))?;
-            let file = out_dir.join(format!(
-                "profile-{}-{tenant}-{name}.txt",
-                args.arm.as_str()
-            ));
+            let file = out_dir.join(format!("profile-{}-{tenant}-{name}.txt", args.arm.as_str()));
             let p = profile_query(&ctx, node.handle()?, tenant, q, args, &file).await?;
             eprintln!(
                 "[read-bench] profiled {name}: {} queries in {} s -> {}",
-                p.queries_completed,
-                p.seconds,
-                p.file
+                p.queries_completed, p.seconds, p.file
             );
             profiles.push(p);
         }
@@ -2262,7 +2290,13 @@ async fn profile_query(
     let file_s = file.display().to_string();
     let status = tokio::task::spawn_blocking(move || {
         Command::new("sample")
-            .args([pid.as_str(), secs.as_str(), "-mayDie", "-file", file_s.as_str()])
+            .args([
+                pid.as_str(),
+                secs.as_str(),
+                "-mayDie",
+                "-file",
+                file_s.as_str(),
+            ])
             .output()
     })
     .await?
@@ -2311,15 +2345,83 @@ const IDLE_FRAMES: &[&str] = &[
 
 /// Coarse buckets for the frame on top of the stack, first match wins.
 const CATEGORIES: &[(&str, &[&str])] = &[
-    ("like / string match", &["like", "memchr", "memmem", "regex", "contains", "starts_with", "ends_with"]),
-    ("sort / top-k", &["topk", "sort", "binary_heap", "lexsort", "row_converter", "RowConverter"]),
-    ("hash aggregate", &["aggregate", "group_values", "groupvalues", "hash_join", "hashbrown", "accumulator"]),
-    ("vortex decode / scan", &["vortex", "onpair", "fsst", "fastlanes", "bitpack", "alp"]),
+    (
+        "like / string match",
+        &[
+            "like",
+            "memchr",
+            "memmem",
+            "regex",
+            "contains",
+            "starts_with",
+            "ends_with",
+        ],
+    ),
+    (
+        "sort / top-k",
+        &[
+            "topk",
+            "sort",
+            "binary_heap",
+            "lexsort",
+            "row_converter",
+            "RowConverter",
+        ],
+    ),
+    (
+        "hash aggregate",
+        &[
+            "aggregate",
+            "group_values",
+            "groupvalues",
+            "hash_join",
+            "hashbrown",
+            "accumulator",
+        ],
+    ),
+    (
+        "vortex decode / scan",
+        &["vortex", "onpair", "fsst", "fastlanes", "bitpack", "alp"],
+    ),
     ("arrow kernels", &["arrow_", "arrow::"]),
-    ("planning / sql", &["sqlparser", "sql_to_rel", "optimizer", "datafusion_expr", "analyzer", "planner"]),
-    ("allocation", &["malloc", "free", "snmalloc", "alloc::", "realloc", "madvise"]),
-    ("memcpy / memcmp", &["_platform_memmove", "_platform_memcmp", "_platform_memset", "bzero"]),
-    ("object store / io", &["object_store", "reqwest", "hyper", "h2::", "tokio::io", "pread", "pwrite"]),
+    (
+        "planning / sql",
+        &[
+            "sqlparser",
+            "sql_to_rel",
+            "optimizer",
+            "datafusion_expr",
+            "analyzer",
+            "planner",
+        ],
+    ),
+    (
+        "allocation",
+        &[
+            "malloc", "free", "snmalloc", "alloc::", "realloc", "madvise",
+        ],
+    ),
+    (
+        "memcpy / memcmp",
+        &[
+            "_platform_memmove",
+            "_platform_memcmp",
+            "_platform_memset",
+            "bzero",
+        ],
+    ),
+    (
+        "object store / io",
+        &[
+            "object_store",
+            "reqwest",
+            "hyper",
+            "h2::",
+            "tokio::io",
+            "pread",
+            "pwrite",
+        ],
+    ),
     ("tokio / runtime", &["tokio", "parking_lot", "crossbeam"]),
 ];
 
@@ -2364,7 +2466,9 @@ fn parse_sample_top(text: &str) -> Vec<(String, u64)> {
                 continue;
             }
             // `symbol  (in image)`: demangle the symbol, keep the image.
-            let (sym, image) = name.split_once("  (in ").map_or((name, ""), |(s, i)| (s, i));
+            let (sym, image) = name
+                .split_once("  (in ")
+                .map_or((name, ""), |(s, i)| (s, i));
             let demangled = format!("{:#}", rustc_demangle::demangle(sym));
             let frame = if image.is_empty() {
                 demangled
@@ -2405,7 +2509,11 @@ fn render_report(args: &ReportArgs) -> Result<String> {
     let _ = writeln!(
         out,
         "- Corpus: {} ({} chunks, {} rows, {:.0} MiB raw in the ring)",
-        if m.corpus.synthetic { "synthetic" } else { "harvested GitHub Actions logs" },
+        if m.corpus.synthetic {
+            "synthetic"
+        } else {
+            "harvested GitHub Actions logs"
+        },
         m.corpus.chunks,
         m.corpus.ring_rows,
         mib(m.corpus.ring_raw_bytes)
@@ -2494,8 +2602,10 @@ fn render_report(args: &ReportArgs) -> Result<String> {
             md.load_start,
             md.load_end,
             md.s3_latency,
-            md.segment_cache_mb.map_or_else(|| "auto".to_string(), |v| v.to_string()),
-            md.warm_tier_mb.map_or_else(|| "0".to_string(), |v| v.to_string()),
+            md.segment_cache_mb
+                .map_or_else(|| "auto".to_string(), |v| v.to_string()),
+            md.warm_tier_mb
+                .map_or_else(|| "0".to_string(), |v| v.to_string()),
             md.cpu_cores,
             md.runs,
             md.warmup,
@@ -2598,7 +2708,8 @@ fn render_report(args: &ReportArgs) -> Result<String> {
                     e.tenant,
                     e.query,
                     e.ms,
-                    e.files_scanned.map_or_else(|| "-".to_string(), |f| f.to_string()),
+                    e.files_scanned
+                        .map_or_else(|| "-".to_string(), |f| f.to_string()),
                     inv.live_files,
                     s.operators.join(" > "),
                     s.scan_predicate.replace('|', "\\|"),
@@ -2679,12 +2790,20 @@ fn render_report(args: &ReportArgs) -> Result<String> {
         let _ = writeln!(
             out,
             "- {compared} (arm, phase) pairs compared by answer digest; mismatches: {}",
-            if bad.is_empty() { "none".to_string() } else { bad.join(", ") }
+            if bad.is_empty() {
+                "none".to_string()
+            } else {
+                bad.join(", ")
+            }
         );
         let _ = writeln!(
             out,
             "- Queries with empty answers: {}",
-            if empty.is_empty() { "none".to_string() } else { empty.join(", ") }
+            if empty.is_empty() {
+                "none".to_string()
+            } else {
+                empty.join(", ")
+            }
         );
     }
 
@@ -2788,9 +2907,13 @@ fn summarize_plan(explain: &str) -> PlanSummary {
             p
         }
     };
-    let body = if physical.is_empty() { explain } else { physical };
-    let re_elapsed =
-        regex::Regex::new(r"elapsed_compute=([0-9.]+)(ns|µs|us|ms|s)\b").unwrap_or_else(|_| unreachable!());
+    let body = if physical.is_empty() {
+        explain
+    } else {
+        physical
+    };
+    let re_elapsed = regex::Regex::new(r"elapsed_compute=([0-9.]+)(ns|µs|us|ms|s)\b")
+        .unwrap_or_else(|_| unreachable!());
     let mut operators = Vec::new();
     let mut scan_predicate = String::new();
     let mut timed: Vec<(String, f64, String)> = Vec::new();
@@ -2902,7 +3025,9 @@ fn load_average() -> String {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map_or_else(String::new, |o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .map_or_else(String::new, |o| {
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        })
 }
 
 fn host_description() -> String {
@@ -2920,7 +3045,11 @@ fn host_description() -> String {
         sysctl("hw.memsize").and_then(|m| m.parse::<u64>().ok()),
     ) {
         (Some(cpu), Some(n), Some(mem)) => {
-            format!("{cpu}, {n} CPUs, {} GiB, {}", mem >> 30, std::env::consts::OS)
+            format!(
+                "{cpu}, {n} CPUs, {} GiB, {}",
+                mem >> 30,
+                std::env::consts::OS
+            )
         }
         _ => format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
     }
@@ -2933,7 +3062,8 @@ mod tests {
     #[test]
     fn masked_plans_ignore_only_literal_values() {
         let now = "FilterExec: timestamp@0 >= 1734567890123456789 AND scope_name@1 = tenant-01";
-        let anchored = "FilterExec: timestamp@0 >= 1734560000000000000 AND scope_name@1 = tenant-01";
+        let anchored =
+            "FilterExec: timestamp@0 >= 1734560000000000000 AND scope_name@1 = tenant-01";
         let other = "FilterExec: CAST(timestamp@0 AS Int64) >= 1734560000000000000 AND scope_name@1 = tenant-01";
         let scan_a = "CayenneAccelerationExec: files_scanned=17\n  DataSourceExec: file_groups={2 groups: [[a.vortex:0..10], [b.vortex:0..5]]}, file_type=vortex, predicate: ts@0 >= 1";
         let scan_b = "CayenneAccelerationExec: files_scanned=18\n  DataSourceExec: file_groups={2 groups: [[c.vortex:0..10]]}, file_type=vortex, predicate: ts@0 >= 2";

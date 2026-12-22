@@ -381,9 +381,7 @@ pub fn render_single(res: &BenchResult, color: bool) -> String {
     if !res.compaction_metrics.is_empty() {
         let _ = writeln!(out, "{}", p.mid("COMPACTION"));
         for (series, delta) in &res.compaction_metrics {
-            let short = series
-                .strip_prefix("cayenne_compaction_")
-                .unwrap_or(series);
+            let short = series.strip_prefix("cayenne_compaction_").unwrap_or(series);
             let value = if (delta.fract()).abs() < 1e-9 {
                 format!("{delta:.0}")
             } else {

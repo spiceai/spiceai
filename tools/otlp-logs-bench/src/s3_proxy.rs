@@ -247,7 +247,10 @@ impl S3Backend {
         .await
     }
 
-    pub async fn start_rustfs_with(opts: RustfsOptions<'_>, latency: S3LatencyMode) -> Result<Self> {
+    pub async fn start_rustfs_with(
+        opts: RustfsOptions<'_>,
+        latency: S3LatencyMode,
+    ) -> Result<Self> {
         let RustfsOptions {
             container_name,
             access_key,
