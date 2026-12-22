@@ -1044,6 +1044,7 @@ fn build_embedding_pool(
 
     let pool = Arc::new(
         rayon::ThreadPoolBuilder::new()
+            .thread_name(|_| "spice-embed".to_owned())
             .num_threads(parallelism)
             .build()?,
     );

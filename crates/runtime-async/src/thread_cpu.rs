@@ -30,6 +30,7 @@ enum Pool {
     CompactionWriter,
     CayenneIndex,
     Rayon,
+    Embedding,
     FulltextIndex,
     FulltextMerge,
     VortexIo,
@@ -53,6 +54,7 @@ impl Pool {
             "cayenne-compact" => Self::CompactionWriter,
             "cayenne-index-w" | "cayenne-first-l" => Self::CayenneIndex,
             "spice-rayon" => Self::Rayon,
+            "spice-embed" => Self::Embedding,
             "thrd-tantivy-in" | "segment_updater" => Self::FulltextIndex,
             s if s.starts_with("merge_thread_") => Self::FulltextMerge,
             "vortex-blocking" | "vortex-current-" | "vortex-async-co" => Self::VortexIo,
@@ -74,6 +76,7 @@ impl Pool {
             Self::CompactionWriter => "compaction_writer",
             Self::CayenneIndex => "cayenne_index",
             Self::Rayon => "rayon",
+            Self::Embedding => "embedding",
             Self::FulltextIndex => "fulltext_index",
             Self::FulltextMerge => "fulltext_merge",
             Self::VortexIo => "vortex_io",
@@ -232,34 +235,34 @@ mod tests {
     }
 
     #[test]
-    fn cpu_stays_with_ingest_after_exit() {
+    fn cpu_stays_with_query_workers_after_exit() {
         let cpu = |times: &[PoolTime], name: &str| {
             times
                 .iter()
                 .find(|t| t.runtime == name)
                 .map_or(0.0, |t| t.cpu)
         };
-        // Sample on the worker itself so it cannot exit before the second read.
-        let (mut reader, before, after) = std::thread::Builder::new()
-            .name("otlp-ingest".into())
-            .spawn(|| {
-                let mut reader = ThreadCpu::default();
-                let before = reader.sample();
-                let start = thread_time();
-                while thread_time() - start < Duration::from_millis(200) {
-                    std::hint::spin_loop();
-                }
-                let after = reader.sample();
-                (reader, before, after)
-            })
-            .expect("start ingest worker")
-            .join()
-            .expect("sample worker CPU");
+        let runtime = crate::ManagedTokioRuntime::builder()
+            .with_thread_name("spice-cpu")
+            .with_worker_threads(1)
+            .build()
+            .expect("start query runtime");
+        let mut reader = ThreadCpu::default();
+        let before = reader.sample();
+        futures::executor::block_on(runtime.handle().spawn(async {
+            let start = thread_time();
+            while thread_time() - start < Duration::from_millis(200) {
+                std::hint::spin_loop();
+            }
+        }))
+        .expect("burn CPU on query worker");
+        let after = reader.sample();
+        drop(runtime);
 
-        let ingest = cpu(&after, "otlp_ingest") - cpu(&before, "otlp_ingest");
+        let query = cpu(&after, "cpu") - cpu(&before, "cpu");
         let other = cpu(&after, "other") - cpu(&before, "other");
-        eprintln!("otlp_ingest={ingest:.3}s other={other:.3}s");
-        assert!(ingest >= 0.150 && other < 0.150);
-        assert!(cpu(&reader.sample(), "otlp_ingest") >= cpu(&after, "otlp_ingest"));
+        eprintln!("cpu={query:.3}s other={other:.3}s");
+        assert!(query >= 0.150 && other < 0.150);
+        assert!(cpu(&reader.sample(), "cpu") >= cpu(&after, "cpu"));
     }
 }
