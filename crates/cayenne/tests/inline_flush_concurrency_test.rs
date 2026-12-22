@@ -1447,10 +1447,11 @@ async fn parallel_scans_read_each_row_once_while_flushes_publish(
     .await;
     // Before any error returns: a scan loop must not outlive the test's directory.
     done.store(true, Ordering::Release);
-    let scanned = futures::future::join_all(scanners).await;
+    let scanned =
+        tokio::time::timeout(FLUSH_STEP_WITHIN, futures::future::join_all(scanners)).await;
     appends?;
     let mut scans = 0;
-    for scanner in scanned {
+    for scanner in scanned.map_err(|_| "a scan did not finish")? {
         scans += scanner??;
     }
     let total = APPENDS * ROWS_PER_APPEND;
