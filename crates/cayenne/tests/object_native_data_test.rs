@@ -7662,3 +7662,147 @@ async fn a_keyless_update_cancelled_before_its_record_is_not_reloaded() {
         "the table serves the rows as they were plus the later insert"
     );
 }
+
+/// Records the epochs a table reports durable to its change source.
+#[derive(Default)]
+struct RecordingSlotAdvancer {
+    durable: parking_lot::Mutex<Vec<u64>>,
+}
+
+#[async_trait]
+impl cayenne::SlotAdvancer for RecordingSlotAdvancer {
+    async fn on_checkpoint_durable(&self, durable_epoch: u64) {
+        self.durable.lock().push(durable_epoch);
+    }
+}
+
+/// A key-moving UPDATE of a change-stream table whose rows are still only in
+/// memory, cancelled at each of its data uploads in turn: the rows are never
+/// lost. The UPDATE makes them durable in a record of their own before its
+/// change opens, so the table serves, and the store holds after a checkpoint,
+/// the rows as they were or as the UPDATE left them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_update_never_loses_rows_a_change_stream_held_in_memory() {
+    let seed: Vec<(i64, i64)> = (1..=20).map(|id| (id, id * 10)).collect();
+    // `UPDATE ... SET id = id + 1000 WHERE id <= 5` by hand.
+    let mut updated: Vec<(i64, i64)> = (6..=20).map(|id| (id, id * 10)).collect();
+    updated.extend((1..=5).map(|id| (id + 1000, id * 10)));
+    let mut cancelled_mid_update = 0;
+    for abort_at in 1..=4_usize {
+        let name = "cdc_orders";
+        let (setup, catalog) = KeyedSetup::new(name).await;
+        let faults = Arc::new(FaultStore::new(setup.store(None)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
+        let (table, ctx) = setup
+            .create(name, &store, catalog, cdc_config(CdcDurability::Memory))
+            .await;
+        let advancer = Arc::new(RecordingSlotAdvancer::default());
+        table.install_slot_advancer(Arc::clone(&advancer) as Arc<dyn cayenne::SlotAdvancer>);
+        cdc_upsert(&table, &seed).await;
+        assert_eq!(
+            sorted_rows(&ctx, name).await,
+            seed,
+            "precondition: the change stream's rows"
+        );
+        assert!(
+            advancer.durable.lock().is_empty(),
+            "precondition: nothing acknowledged"
+        );
+        let data_prefix = setup.data_prefix.clone();
+        let is_data = move |path: &Path| {
+            path.as_ref().starts_with(&data_prefix) && path.as_ref().ends_with(".vortex")
+        };
+        let hold = || {
+            for op in [Op::Put, Op::MultipartComplete] {
+                faults.arm(op, is_data.clone(), Fault::Hold);
+            }
+        };
+        hold();
+        let update = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                ctx.sql(&format!("UPDATE {name} SET id = id + 1000 WHERE id <= 5"))
+                    .await?
+                    .collect()
+                    .await
+            }
+        });
+        let mut after = None;
+        let mut reached = 0;
+        let mut aborted = false;
+        while let Ok(held) =
+            tokio::time::timeout(Duration::from_secs(3), faults.wait_held(after)).await
+        {
+            reached += 1;
+            tokio::time::timeout(Duration::from_secs(5), faults.deliver(held))
+                .await
+                .expect("deliver the upload")
+                .expect("the upload lands");
+            if reached == abort_at {
+                update.abort();
+                aborted = true;
+                break;
+            }
+            hold();
+            faults.respond(held).expect("answer the upload");
+            after = Some(held);
+        }
+        faults.clear_rules();
+        let outcome = update.await;
+        if aborted && outcome.is_err() {
+            cancelled_mid_update += 1;
+        }
+        let either = |rows: &Result<Vec<(i64, i64)>, String>| {
+            rows.as_ref()
+                .is_ok_and(|rows| *rows == seed || *rows == updated)
+        };
+        let read = sorted_rows_or_error(&ctx, name).await;
+        assert!(
+            either(&read),
+            "abort at upload {abort_at}: the table serves {read:?}"
+        );
+        table
+            .checkpoint_mem_tier()
+            .await
+            .expect("checkpoint after the UPDATE");
+        let (_reopened, reopened_ctx, _) = setup.reopen(name, &store).await;
+        let stored = sorted_rows_or_error(&reopened_ctx, name).await;
+        assert_eq!(
+            stored, read,
+            "abort at upload {abort_at}: the store after a checkpoint holds what the table served"
+        );
+    }
+    assert!(
+        cancelled_mid_update > 0,
+        "at least one UPDATE was cancelled mid-way"
+    );
+}
+
+async fn sorted_rows_or_error(ctx: &SessionContext, name: &str) -> Result<Vec<(i64, i64)>, String> {
+    let batches = ctx
+        .sql(&format!("SELECT id, v FROM {name} ORDER BY id"))
+        .await
+        .map_err(|e| e.to_string())?
+        .collect()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(batches
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id")
+                .clone();
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("v")
+                .clone();
+            (0..batch.num_rows()).map(move |row| (ids.value(row), values.value(row)))
+        })
+        .collect())
+}

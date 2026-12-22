@@ -54259,6 +54259,24 @@ impl CayenneTableProvider {
         if self.is_memory_resident_mode() {
             return Ok(0);
         }
+        // Inside an UPDATE's held change, a checkpoint's commit would be held
+        // with the change while its rows left the tier and its source position
+        // was acknowledged: an UPDATE dropped before its commit would lose the
+        // rows. The UPDATE checkpoints before its change opens, so the tier is
+        // empty here unless a change-stream write filled it since, and that
+        // UPDATE is retried.
+        if crate::catalog::held_changes().is_some() {
+            ensure!(
+                self.mem_tier
+                    .shards()
+                    .iter()
+                    .all(|shard| shard.load().is_empty()),
+                WriteConflictSnafu {
+                    table: self.table_metadata.table_name.clone(),
+                }
+            );
+            return Ok(0);
+        }
         // A staged change-stream upsert that superseded an inline row holds an
         // unpublished tombstone for it until its publication (`CayenneCdcWrite::finish`).
         // Folding the inline corpus before then would write the superseded row into this

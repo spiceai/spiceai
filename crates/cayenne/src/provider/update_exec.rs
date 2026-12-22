@@ -263,6 +263,9 @@ async fn apply_update(
     let base = if upsert_only {
         None
     } else {
+        // Rows a change stream holds in memory are made durable in a record of
+        // their own first, which a checkpoint inside the held change cannot do.
+        table.checkpoint_mem_tier_for_delete().await?;
         catalog.table_change_revision(table.table_id()).await
     };
     let Some(base) = base else {
