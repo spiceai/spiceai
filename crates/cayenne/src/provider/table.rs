@@ -32833,6 +32833,17 @@ impl CayenneTableProvider {
                 .await;
             return Ok(false);
         }
+        // A protected snapshot may name a file under an input's path, and
+        // retiring the input's vectors table-wide would drop that snapshot's
+        // deletes. Eligibility refuses such tables; this re-checks it under
+        // `visibility_lock`, which every protected-snapshot publish holds.
+        if !self.protected_snapshots.load().is_empty() {
+            lost("a protected snapshot was published during the encode");
+            drop((visibility, write));
+            self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                .await;
+            return Ok(false);
+        }
         // The catalog may hold a commit this pass did not read: the table
         // reloads from its catalog before it compacts again.
         if self.publication_outcome_unknown.load(Ordering::Acquire)
