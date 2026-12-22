@@ -7330,8 +7330,35 @@ async fn readers_never_see_part_of_a_keyless_update_even_when_updates_are_cancel
                 reloads += 1;
             }
         }
-        // Let cancelled UPDATEs' detached work settle before the last reads.
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // A last UPDATE publishes only after every earlier write has, so once
+        // it returns no cancelled UPDATE's detached publish is still running.
+        // A table that refuses is reloaded first, as the runtime does.
+        let mut settled = false;
+        for _ in 0..3 {
+            let ctx = serving(&current);
+            let last = async {
+                ctx.sql("UPDATE ledger SET v = v + 1 WHERE id <= 10")
+                    .await?
+                    .collect()
+                    .await
+            }
+            .await;
+            match last {
+                Ok(_) => {
+                    succeeded += 1;
+                    settled = true;
+                    break;
+                }
+                Err(error) if error.to_string().contains(REFUSED) => {
+                    let (_table, reloaded) =
+                        open_on(&catalog, &setup.store, &setup.data_url, "ledger").await;
+                    *current.lock().expect("serving context") = reloaded;
+                    reloads += 1;
+                }
+                Err(error) => panic!("{label}: the last UPDATE fails: {error} (seed {seed})"),
+            }
+        }
+        assert!(settled, "{label}: the last UPDATE applies (seed {seed})");
         stop.store(true, std::sync::atomic::Ordering::Release);
         let (mut polls, mut refused_reads) = (0, 0);
         let mut bad = Vec::new();
@@ -7378,7 +7405,8 @@ async fn readers_never_see_part_of_a_keyless_update_even_when_updates_are_cancel
         assert_eq!((sum - base) % 10, 0, "{label}: final sum (seed {seed})");
         let committed = (sum - base) / 10;
         assert!(
-            committed >= succeeded && committed <= i64::try_from(iterations).expect("fits"),
+            // Every UPDATE of the loop, and the last one.
+            committed >= succeeded && committed <= i64::try_from(iterations + 1).expect("fits"),
             "{label}: {committed} committed, {succeeded} succeeded (seed {seed})"
         );
         assert!(
@@ -7941,6 +7969,53 @@ async fn an_update_whose_where_clause_is_volatile_is_refused() {
             rows[50..],
             seeded[50..],
             "{label}: the other rows are unchanged"
+        );
+
+        // A table that keeps the last version of each key supersedes the rows
+        // its insert leg writes, choosing them once, so a volatile WHERE
+        // clause applies there.
+        let (_setup, _catalog, _table, ctx) = create_keyed_with_config(
+            "upserted",
+            &["id"],
+            Some(OnConflict::Upsert(ColumnReference::new(vec![
+                "id".to_string(),
+            ]))),
+            if label == "files" {
+                vortex_config()
+            } else {
+                VortexConfig::default()
+            },
+        )
+        .await;
+        run(
+            &ctx,
+            "INSERT INTO upserted SELECT value AS id, value * 10 AS v FROM generate_series(1, 100)",
+        )
+        .await;
+        let batches = ctx
+            .sql("UPDATE upserted SET v = v + 1 WHERE random() < 0.5")
+            .await
+            .expect("plan the upsert UPDATE")
+            .collect()
+            .await
+            .expect("a volatile WHERE clause applies on an upsert table");
+        let reported = update_row_count(&batches);
+        let rows = sorted_rows_or_error(&ctx, "upserted").await.expect("read");
+        assert_eq!(
+            rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            (1..=100).collect::<Vec<_>>(),
+            "{label}: every key once after the upsert UPDATE"
+        );
+        let updated = rows.iter().filter(|(id, v)| *v == id * 10 + 1).count();
+        assert!(
+            rows.iter()
+                .all(|(id, v)| *v == id * 10 || *v == id * 10 + 1),
+            "{label}: each row is unchanged or gained 1: {rows:?}"
+        );
+        assert_eq!(
+            u64::try_from(updated).expect("fits"),
+            reported,
+            "{label}: the rows that gained 1 are the rows the UPDATE reports"
         );
     }
 }

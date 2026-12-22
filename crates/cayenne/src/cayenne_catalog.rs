@@ -2905,7 +2905,7 @@ impl MetadataCatalog for CayenneCatalog {
     ) -> CatalogResult<bool> {
         Err(CatalogError::InvalidOperationNoSource {
             message: format!(
-                "The SQLite metastore holds no change back, so table '{table_id}' has none to commit."
+                "Failed to commit a held change to table '{table_id}': the SQLite metastore holds no change back, so it has none to commit. Report this at https://github.com/spiceai/spiceai/issues"
             ),
         })
     }

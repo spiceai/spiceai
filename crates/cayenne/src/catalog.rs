@@ -1850,7 +1850,7 @@ impl HeldChanges {
             Some((held_dataset, _)) if held_dataset != dataset => {
                 Err(CatalogError::InvalidOperationNoSource {
                     message: format!(
-                        "A statement changed datasets '{held_dataset}' and '{dataset}' in one commit, which one log cannot hold."
+                        "Failed to update dataset '{held_dataset}': the statement also changed dataset '{dataset}', and one commit holds changes to one dataset only, so nothing was changed. Report this at https://github.com/spiceai/spiceai/issues"
                     ),
                 })
             }
@@ -1878,9 +1878,12 @@ impl HeldChanges {
             .map(|(_, actions)| actions.clone())
     }
 
-    /// Whether the scope holds a change to any dataset.
-    pub(crate) fn holds_any(&self) -> bool {
-        self.held.lock().is_some()
+    /// Whether the scope holds a change to `dataset`.
+    pub(crate) fn holds_for(&self, dataset: &str) -> bool {
+        self.held
+            .lock()
+            .as_ref()
+            .is_some_and(|(held_dataset, _)| held_dataset == dataset)
     }
 
     /// Take the held change: its dataset and its actions, oldest first. The

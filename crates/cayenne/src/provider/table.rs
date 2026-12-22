@@ -13814,6 +13814,14 @@ impl CayenneTableProvider {
         self.data_in_object_native_location
     }
 
+    /// Whether the write `write_key` wrote its files at their final keys, so
+    /// committing it names them rather than moving them.
+    pub(crate) fn writes_at_final_keys(&self, write_key: &str) -> bool {
+        self.uncommitted_files
+            .final_key_directory(write_key)
+            .is_some()
+    }
+
     /// Whether `id` names a reserved directory of the table rather than a
     /// snapshot: `_staging` (and a staged write's `_staging/<id>`) or
     /// `_lookup_index`, underscore-prefixed like every reserved directory. On a
@@ -64532,14 +64540,6 @@ impl TableProvider for CayenneTableProvider {
         // confirms the dataset head under `write_lock`, which the update's
         // execution already holds.
         self.ensure_writes_allowed()?;
-        // The rows to update are chosen once to compute their new values and
-        // again to delete them; a condition whose value changes on each call
-        // could choose different rows each time.
-        if let Some(function) = super::update_exec::first_volatile_function(&filters) {
-            return Err(datafusion_common::DataFusionError::Plan(
-                super::update_exec::volatile_where_message(self.table_name(), &function),
-            ));
-        }
         let schema = self.schema();
         let table_source = Arc::new(datafusion::datasource::DefaultTableSource::new(Arc::new(
             self.clone_for_write(),
@@ -64654,6 +64654,17 @@ impl TableProvider for CayenneTableProvider {
             && !assigned
                 .iter()
                 .any(|col| metadata.primary_key.iter().any(|pk| pk == col));
+        // Unless the insert leg alone supersedes them, the rows to update are
+        // chosen once to compute their new values and again to delete them; a
+        // condition whose value changes on each call could choose different
+        // rows each time.
+        if !upsert_only
+            && let Some(function) = super::update_exec::first_volatile_function(&filters)
+        {
+            return Err(datafusion_common::DataFusionError::Plan(
+                super::update_exec::volatile_where_message(self.table_name(), &function),
+            ));
+        }
         let exec = Arc::new(super::update_exec::CayenneUpdateExec::new(
             plan,
             self.clone_for_write(),

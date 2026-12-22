@@ -504,7 +504,7 @@ impl Domain {
         let buffered = crate::catalog::reads_buffered();
         // A scope holding a change to this dataset reads it through the
         // state's lease, which serves the scope that change.
-        let holds_change = crate::catalog::held_changes().is_some_and(|held| held.holds_any());
+        let holds_change = crate::catalog::held_changes().is_some_and(|held| held.holds_for(&self.dataset));
         let published = if holds_change {
             None
         } else if buffered {
