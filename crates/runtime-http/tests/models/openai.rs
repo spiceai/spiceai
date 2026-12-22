@@ -628,6 +628,236 @@ async fn openai_test_chat_completion_gpt5_mini_with_endpoint() -> Result<(), any
     }).await
 }
 
+/// A counter's value summed over its series for `model`, or 0 when none is exported.
+fn model_counter(registry: &prometheus::Registry, name: &str, model: &str) -> f64 {
+    registry
+        .gather()
+        .iter()
+        .filter(|family| family.name() == name)
+        .flat_map(prometheus::proto::MetricFamily::get_metric)
+        .filter(|metric| {
+            metric
+                .get_label()
+                .iter()
+                .any(|pair| pair.name() == "model" && pair.value() == model)
+        })
+        .map(|metric| metric.get_counter().value())
+        .sum()
+}
+
+/// The answer in the body of a `/v1/chat/completions` reply: its text, finish reason and usage.
+/// A streamed reply must end with `[DONE]` and carry no error event.
+fn read_chat_answer(body: &str, stream: bool) -> Result<(String, Value, Value), anyhow::Error> {
+    if !stream {
+        let reply: Value = serde_json::from_str(body)?;
+        let choice = &reply["choices"][0];
+        return Ok((
+            choice["message"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            choice["finish_reason"].clone(),
+            reply["usage"].clone(),
+        ));
+    }
+    anyhow::ensure!(
+        !body.contains("event: error") && body.trim_end().ends_with("data: [DONE]"),
+        "the stream did not end as a whole answer: {body}"
+    );
+    let (mut text, mut finish_reason, mut usage) = (String::new(), Value::Null, Value::Null);
+    for data in body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+    {
+        let chunk: Value = serde_json::from_str(data)?;
+        let choice = &chunk["choices"][0];
+        text.push_str(choice["delta"]["content"].as_str().unwrap_or_default());
+        if !choice["finish_reason"].is_null() {
+            finish_reason = choice["finish_reason"].clone();
+        }
+        if !chunk["usage"].is_null() {
+            usage = chunk["usage"].clone();
+        }
+    }
+    Ok((text, finish_reason, usage))
+}
+
+/// The Beta criteria of a model provider (`docs/criteria/models/beta.md`) against `OpenAI`
+/// itself, streamed and not: an answer that needs a `tools: auto` tool, an answer from a
+/// `tool` message, usage, the request and token metrics, and each completion's task under the
+/// request's `ai_chat` task.
+#[tokio::test]
+async fn openai_test_chat_beta_requirements() -> Result<(), anyhow::Error> {
+    // Installed before anything records, since an instrument keeps the provider it was built
+    // with. nextest runs each test in its own process.
+    let registry = prometheus::Registry::new();
+    opentelemetry::global::set_meter_provider(
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_reader(runtime::prometheus_reader(registry.clone())?)
+            .build(),
+    );
+
+    test_request_context()
+        .scope(async {
+            verify_env_secret_exists(crate::utils::openai_credential_secret())
+                .await
+                .map_err(anyhow::Error::msg)?;
+
+            let mut model = get_openai_model("gpt-4o-mini", "openai_model");
+            model.params.insert("tools".to_string(), "auto".into());
+            let app = AppBuilder::new("chat_beta")
+                .with_dataset(get_taxi_trips_dataset())
+                .with_model(model)
+                .build();
+            let api_config = create_api_bindings_config();
+            let url = format!("http://{}/v1/chat/completions", api_config.http_bind_address);
+            let rt = Arc::new(
+                Runtime::builder()
+                    .with_http_api(Arc::new(runtime_http::SpiceHttpApi))
+                    .with_app(app)
+                    .build()
+                    .await,
+            );
+            let (_tracing, trace_provider) =
+                init_tracing_with_task_history(DEFAULT_TRACING_MODELS, &rt);
+            let server = Arc::clone(&rt);
+            tokio::spawn(async move {
+                Box::pin(server.start_servers(api_config, None, EndpointAuth::no_auth())).await
+            });
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_mins(1)) => {
+                    return Err(anyhow::anyhow!("Timed out waiting for components to load"));
+                }
+                () = Arc::clone(&rt).load_components() => {}
+            }
+            runtime_ready_check(&rt).await;
+
+            let count = sql_to_single_json_value(
+                &rt,
+                "SELECT arrow_cast(count(*), 'Utf8') FROM taxi_trips",
+            )
+            .await
+            .to_string();
+            let needs_a_tool = json!([
+                {"role": "system", "content": "Answer with only the requested value, as digits."},
+                {"role": "user", "content": "How many records does the taxi_trips dataset have? Query it."},
+            ]);
+            let has_a_tool_result = json!([
+                {"role": "user", "content": "What is the temperature in Paris, in degrees? Answer with only the number."},
+                {"role": "assistant", "content": null, "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_temperature", "arguments": "{\"city\":\"Paris\"}"},
+                }]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "-37"},
+            ]);
+
+            // A client that sends a tool's result also declares the tool. Without it the model can
+            // answer that it has no weather data.
+            let client_tools = json!([{
+                "type": "function",
+                "function": {
+                    "name": "get_temperature",
+                    "description": "Get the current temperature of a city, in degrees Celsius.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }]);
+
+            // Spice itself runs `list_datasets` for every request, so only `sql` shows that the model
+            // called a tool.
+            for (messages, tools, expected, uses_sql_tool) in [
+                (needs_a_tool, None, count.as_str(), true),
+                (has_a_tool_result, Some(client_tools), "37", false),
+            ] {
+                for stream in [false, true] {
+                    let case = format!("expected {expected}, stream={stream}");
+                    let since = DateTime::<Utc>::from(std::time::SystemTime::now()).to_rfc3339();
+                    let counters = || {
+                        [
+                            "llm_requests",
+                            "llm_failures",
+                            "llm_prompt_tokens_total",
+                            "llm_completion_tokens_total",
+                        ]
+                        .map(|name| model_counter(&registry, name, "openai_model"))
+                    };
+                    let before = counters();
+
+                    let mut request = json!({
+                        "model": "openai_model",
+                        "messages": messages,
+                        "stream": stream,
+                    });
+                    if let Some(tools) = &tools {
+                        request["tools"] = tools.clone();
+                    }
+                    if stream {
+                        request["stream_options"] = json!({"include_usage": true});
+                    }
+                    let response = reqwest::Client::new().post(&url).json(&request).send().await?;
+                    let status = response.status();
+                    let body = response.text().await?;
+                    anyhow::ensure!(status.is_success(), "{case}: {status}: {body}");
+
+                    let (text, finish_reason, usage) = read_chat_answer(&body, stream)?;
+                    let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+                    assert_eq!(digits, expected, "{case}: {text}");
+                    assert_eq!(finish_reason, "stop", "{case}");
+                    for tokens in ["prompt_tokens", "completion_tokens", "total_tokens"] {
+                        assert!(usage[tokens].as_u64() > Some(0), "{case}: usage {usage}");
+                    }
+
+                    // The request's own task ends just after its reply does, so wait until each
+                    // completion's parent is recorded.
+                    let mut waited = 0;
+                    let [completions, under_the_request, sql_calls] = loop {
+                        let _ = trace_provider.force_flush();
+                        let tasks = sql_to_single_json_value(
+                            &rt,
+                            &format!(
+                                "SELECT arrow_cast(concat('[', \
+                                    count(*) FILTER (WHERE c.task = 'ai_completion'), ',', \
+                                    count(*) FILTER (WHERE c.task = 'ai_completion' AND p.task = 'ai_chat'), ',', \
+                                    count(*) FILTER (WHERE c.task IN ('tool_use::sql', 'tool_use::sql_query')), ']'), 'Utf8') \
+                                 FROM runtime.task_history c LEFT JOIN runtime.task_history p \
+                                    ON c.parent_span_id = p.span_id AND c.trace_id = p.trace_id \
+                                 WHERE c.start_time >= '{since}'"
+                            ),
+                        )
+                        .await;
+                        let counts = [0, 1, 2].map(|i| tasks[i].as_u64().unwrap_or_default());
+                        if (counts[0] > 0 && counts[0] == counts[1]) || waited == 20 {
+                            break counts;
+                        }
+                        waited += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    };
+                    assert!(completions > 0, "{case}: no `ai_completion` task");
+                    assert_eq!(under_the_request, completions, "{case}: a completion's parent");
+                    assert_eq!(sql_calls > 0, uses_sql_tool, "{case}: the model's `sql` calls");
+
+                    let after = counters();
+                    let [requests, failures, prompt, completion] =
+                        std::array::from_fn(|i| after[i] - before[i]);
+                    assert_eq!(
+                        requests.to_string(),
+                        completions.to_string(),
+                        "{case}: `llm_requests` counts each completion"
+                    );
+                    assert_eq!(failures.to_string(), "0", "{case}: `llm_failures`");
+                    assert!(prompt > 0.0 && completion > 0.0, "{case}: token counters");
+                }
+            }
+            Ok(())
+        })
+        .await
+}
+
 #[tokio::test]
 async fn openai_test_chat_messages() -> Result<(), anyhow::Error> {
     let _tracing = init_tracing(None);
