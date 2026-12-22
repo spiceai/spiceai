@@ -1052,3 +1052,112 @@ async fn regexes_are_bare_words_unless_allowed() {
     let without_regexes = execute(&store, &runs, &snapshot, "body:/ju.*/", 10).await;
     assert_eq!(addresses(&without_regexes), []);
 }
+
+#[tokio::test]
+async fn required_terms_limit_the_other_listings_across_blocks() {
+    // Long "red", "blue" and "green" listings over many posting blocks; a short "rare".
+    const ROWS: u64 = 1000;
+    const RARE: [u64; 5] = [5, 7, 300, 301, 999];
+    const DELETED: [u64; 2] = [7, 300];
+    let blue = |row: u64| row % 7 == 0;
+    let green = |row: u64| row % 3 == 0;
+    let rare = |row: u64| RARE.contains(&row);
+    let texts = (0..ROWS)
+        .map(|row| {
+            let mut text = "red".to_owned();
+            if blue(row) {
+                text.push_str(" blue");
+            }
+            if green(row) {
+                text.push_str(" green");
+            }
+            if rare(row) {
+                text.push_str(" rare");
+            }
+            text
+        })
+        .collect::<Vec<_>>();
+    let texts = texts.iter().map(String::as_str).collect::<Vec<_>>();
+    let other = ["red blue", "red"];
+    let store = InMemory::new();
+    let run = upload(&store, "run", build_run(&[("a", &texts), ("b", &other)])).await;
+    let runs = [run];
+    let files = BTreeMap::from([
+        (
+            "a".to_owned(),
+            FileVisibility {
+                row_count: ROWS,
+                deleted_rows: &DELETED,
+            },
+        ),
+        (
+            "b".to_owned(),
+            FileVisibility {
+                row_count: 2,
+                deleted_rows: &[],
+            },
+        ),
+    ]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 1,
+    };
+    let expect = |matched: &dyn Fn(u64) -> bool| {
+        (0..ROWS)
+            .filter(|row| !DELETED.contains(row) && matched(*row))
+            .collect::<Vec<_>>()
+    };
+    for (query, expected, in_b) in [
+        (
+            "+rare +red -green",
+            expect(&|row| rare(row) && !green(row)),
+            vec![],
+        ),
+        (
+            "+blue +red -rare",
+            expect(&|row| blue(row) && !rare(row)),
+            vec![0],
+        ),
+        ("+rare \"red blue\"", expect(&rare), vec![]),
+        (
+            "+rare +\"red blue\"",
+            expect(&|row| rare(row) && blue(row)),
+            vec![],
+        ),
+        (
+            "+red -\"red blue\" -green",
+            expect(&|row| !blue(row) && !green(row)),
+            vec![1],
+        ),
+        (
+            "+green +(blue OR rare)",
+            expect(&|row| green(row) && (blue(row) || rare(row))),
+            vec![],
+        ),
+    ] {
+        for config in [TextSearchConfig::default(), lazy_positions()] {
+            let mut request = SearchRequest::new(query, "body", usize::MAX);
+            request.allow_regexes();
+            let matched = matches(
+                &store,
+                &headers(),
+                &runs,
+                &snapshot,
+                &mut analyzer(),
+                &request,
+                &config,
+            )
+            .await
+            .expect("match query");
+            let rows_in = |file: &str| {
+                matched
+                    .iter()
+                    .filter(|row| row.file == file)
+                    .map(|row| row.row)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(rows_in("a"), expected, "{query}");
+            assert_eq!(rows_in("b"), in_b, "{query}");
+        }
+    }
+}

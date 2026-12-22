@@ -283,6 +283,46 @@ impl Plan {
         leaves
     }
 
+    /// Terms that every matching row has. A row without one of them cannot match, whatever
+    /// its other terms and positions.
+    pub(super) fn required_terms(&self) -> BTreeSet<usize> {
+        fn required(expr: &Expr, plan: &Plan) -> BTreeSet<usize> {
+            match expr {
+                Expr::Leaf(Leaf::Term(term)) => BTreeSet::from([*term]),
+                Expr::Leaf(Leaf::Phrase(id)) => plan.phrases[*id]
+                    .terms
+                    .iter()
+                    .map(|&(term, _)| term)
+                    .collect(),
+                Expr::Leaf(Leaf::PrefixPhrase(id)) => plan.prefix_phrases[*id]
+                    .terms
+                    .iter()
+                    .map(|&(term, _)| term)
+                    .collect(),
+                Expr::Leaf(Leaf::All | Leaf::Expansion(_)) => BTreeSet::new(),
+                Expr::Boost(child, _) => required(child, plan),
+                Expr::Clause(children) => {
+                    let of = |wanted: Occur| {
+                        children
+                            .iter()
+                            .filter(move |(occur, _)| *occur == wanted)
+                            .map(|(_, child)| required(child, plan))
+                    };
+                    if children.iter().any(|(occur, _)| *occur == Occur::Must) {
+                        // Every Must clause matches.
+                        of(Occur::Must).flatten().collect()
+                    } else {
+                        // At least one Should clause matches; with none, nothing is required.
+                        of(Occur::Should)
+                            .reduce(|left, right| &left & &right)
+                            .unwrap_or_default()
+                    }
+                }
+            }
+        }
+        required(&self.expr, self)
+    }
+
     /// Resolve each expansion to term ids, given the terms it selected from
     /// every dictionary. `selected` holds one set per expansion.
     pub(super) fn expand(&mut self, selected: Vec<BTreeSet<String>>) {

@@ -142,10 +142,15 @@ pub(super) struct FilePostings<'a> {
     terms: Vec<Vec<Posting>>,
     /// Live rows of each query term read as rows or postings; empty for other terms.
     term_rows: Vec<RoaringBitmap>,
-    /// Live postings of each query term in this file.
+    /// Live postings of each query term in this file. In an unscored search, a term limited
+    /// by `filter` counts only the blocks it decoded.
     pub(super) live_counts: Vec<u64>,
     /// Per plan expansion, the live rows with any of its terms.
     pub(super) expansions: Vec<RoaringBitmap>,
+    /// In an unscored search, the live rows of the shortest required term: every match is
+    /// one of them. Other leaf terms then hold only their rows in blocks that can hold one of
+    /// these rows, which agree with their full rows inside this set.
+    filter: Option<RoaringBitmap>,
     /// Each queried term is absent or has the same nonzero frequency in every
     /// live document, so query membership and score bounds are uniform here.
     pub(super) uniform_terms: bool,
@@ -171,9 +176,9 @@ impl FilePostings<'_> {
         u32::try_from(row).is_ok_and(|row| self.expansions[id].contains(row))
     }
 
-    /// Every live row of the file, built only if a query needs it.
+    /// Every row of the file that can match, built only if a query needs it.
     pub(super) fn universe(&self) -> Universe<'_> {
-        Universe::new(self.row_count, self.deleted, None)
+        Universe::new(self.row_count, self.deleted, self.filter.as_ref())
     }
 
     /// The posting of `row`, for a term read as postings.
@@ -372,7 +377,14 @@ pub(super) async fn read_postings<'a>(
     // whole with its ROWS slice; others read only the blocks that hold candidates.
     let uses = TermUses::new(plan, scoring);
     let eager_positions_bytes = config.eager_positions_bytes.get() as u64;
-    // The listings of every owned file: (run, file, visibility, [(term, listing, eager)]).
+    // An unscored search uses the terms that every match has to skip files and blocks. A
+    // scored search reads every listing whole, because BM25 needs each term's full count.
+    let required = match scoring {
+        Scoring::Unscored => plan.required_terms(),
+        Scoring::Scored => BTreeSet::new(),
+    };
+    // The listings of every owned file: (run, file, visibility, [(term, listing, eager)],
+    // the index in that list of the required listing that drives the others).
     let mut requests = Vec::new();
     for (run_id, header, file_ids) in &headers {
         let terms = plan
@@ -407,13 +419,27 @@ pub(super) async fn read_postings<'a>(
                     Some((term, list, eager))
                 })
                 .collect::<Vec<_>>();
-            requests.push((*run_id, file, visible, requested));
+            // No row of a file without a listing for a required term can match.
+            if !required
+                .iter()
+                .all(|&term| requested.iter().any(|&(other, _, _)| other == term))
+            {
+                continue;
+            }
+            // The shortest required listing, by size, is decoded first and limits the others.
+            let driver = requested
+                .iter()
+                .enumerate()
+                .filter(|(_, (term, _, _))| required.contains(term))
+                .min_by_key(|(_, (_, list, _))| list.rows_bytes.end - list.rows_bytes.start)
+                .map(|(index, _)| index);
+            requests.push((*run_id, file, visible, requested, driver));
         }
     }
     // Read every file's postings, `read_concurrency` files at a time.
     let mut fetched: Vec<Vec<Bytes>> = Vec::with_capacity(requests.len());
     for chunk in requests.chunks(read_concurrency) {
-        let reads = chunk.iter().map(|(run_id, _, _, requested)| {
+        let reads = chunk.iter().map(|(run_id, _, _, requested, _)| {
             // Each listing's ROWS slice, then the eager POSITIONS slices, in one request.
             let ranges = requested
                 .iter()
@@ -432,7 +458,7 @@ pub(super) async fn read_postings<'a>(
     }
 
     let mut files = BTreeMap::new();
-    for ((run_id, file, visible, requested), buffers) in requests.into_iter().zip(fetched) {
+    for ((run_id, file, visible, requested, driver), buffers) in requests.into_iter().zip(fetched) {
         let terms = plan.terms.len();
         let mut postings = (0..terms).map(|_| Vec::new()).collect::<Vec<_>>();
         let mut term_rows = vec![RoaringBitmap::new(); terms];
@@ -443,11 +469,28 @@ pub(super) async fn read_postings<'a>(
         let mut uniform_terms = true;
         let (rows_buffers, positions_buffers) = buffers.split_at(requested.len());
         let mut positions_buffers = positions_buffers.iter();
-        for ((term, list, eager), bytes) in requested.into_iter().zip(rows_buffers) {
+        let eager_buffers = requested
+            .iter()
+            .map(|&(_, _, eager)| {
+                if eager {
+                    positions_buffers.next()
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        // The driver's live rows: every match of this file is one of them.
+        let mut filter: Option<RoaringBitmap> = None;
+        let order = driver
+            .into_iter()
+            .chain((0..requested.len()).filter(|&index| Some(index) != driver));
+        for index in order {
+            let (term, list, eager) = requested[index];
+            let bytes = &rows_buffers[index];
             tokio::task::consume_budget().await;
             let (rows, uniform_frequency) = if uses.uses[term] == TermUse::Postings {
                 let eager_positions = if eager {
-                    let bytes = positions_buffers.next().context(OverflowSnafu)?;
+                    let bytes = eager_buffers[index].context(OverflowSnafu)?;
                     Some((list.positions_bytes.start, bytes.clone()))
                 } else {
                     None
@@ -457,10 +500,20 @@ pub(super) async fn read_postings<'a>(
                 postings[term] = decoded.postings;
                 listings[term] = Some(decoded.blocks);
                 (decoded.rows, decoded.uniform_frequency)
+            } else if let Some(filter) = filter
+                .as_ref()
+                .filter(|_| uses.uses[term] == TermUse::Rows && uses.expansions[term].is_empty())
+            {
+                // Rows outside the filter cannot match, so only the blocks that can hold a row
+                // of the filter are decoded.
+                (decode_rows_in(bytes, visible, filter)?.rows, true)
             } else {
                 // Only expansions, which score a constant, use these frequencies.
                 (decode_rows(bytes, visible)?, true)
             };
+            if Some(index) == driver {
+                filter = Some(rows.clone());
+            }
             live_counts[term] = rows.len();
             uniform_terms &= rows.is_empty() || (uniform_frequency && rows.len() == live_rows);
             for &id in &uses.expansions[term] {
@@ -484,6 +537,7 @@ pub(super) async fn read_postings<'a>(
                 term_rows,
                 live_counts,
                 expansions,
+                filter,
             },
         );
     }
@@ -537,6 +591,56 @@ fn decode_rows(bytes: &[u8], file: &FileVisibility<'_>) -> Result<RoaringBitmap>
         push_live(&mut bitmap, &rows, &mut live)?;
     }
     Ok(bitmap)
+}
+
+/// Rows decoded from the blocks of a listing that can hold a candidate row.
+struct PartialRows {
+    /// The live rows of the decoded blocks.
+    rows: RoaringBitmap,
+    /// Blocks decoded.
+    blocks: usize,
+}
+
+/// Decode only the blocks of one listing's ROWS slice that can hold a row of `candidates`,
+/// as the skip table bounds each block's rows. Inside `candidates`, the result equals the
+/// listing's live rows.
+fn decode_rows_in(
+    bytes: &[u8],
+    file: &FileVisibility<'_>,
+    candidates: &RoaringBitmap,
+) -> Result<PartialRows> {
+    let reader = ListingReader::new(bytes, file.row_count).context(FormatSnafu)?;
+    let mut live = LiveRows {
+        deleted: file.deleted_rows,
+    };
+    let mut decoded = PartialRows {
+        rows: RoaringBitmap::new(),
+        blocks: 0,
+    };
+    let mut rows = Vec::with_capacity(POSTING_BLOCK);
+    let mut remaining = candidates.iter();
+    let mut candidate = remaining.next();
+    for block in 0..reader.block_count() {
+        let bounds = reader.block_rows(block);
+        let first = bitmap_row(*bounds.start())?;
+        if candidate.is_some_and(|candidate| candidate < first) {
+            remaining.advance_to(first);
+            candidate = remaining.next();
+        }
+        let Some(next) = candidate else {
+            break;
+        };
+        if u64::from(next) > *bounds.end() {
+            continue;
+        }
+        rows.clear();
+        reader
+            .decode_block(block, &mut rows, None)
+            .context(FormatSnafu)?;
+        push_live(&mut decoded.rows, &rows, &mut live)?;
+        decoded.blocks += 1;
+    }
+    Ok(decoded)
 }
 
 /// A listing decoded with its postings.
@@ -612,4 +716,46 @@ fn decode_postings(
         },
         uniform_frequency,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use roaring::RoaringBitmap;
+
+    use super::{FileVisibility, decode_rows, decode_rows_in};
+    use crate::listing::{POSTING_BLOCK, encode_listing};
+
+    #[test]
+    fn a_limited_decode_reads_only_the_blocks_that_can_hold_a_candidate() {
+        // Ten full blocks: rows 0, 2, 4, ... so block `i` holds rows 256 * i..256 * (i + 1).
+        let docs = (0..10 * POSTING_BLOCK as u64)
+            .map(|index| (2 * index, usize::try_from(index).expect("index") + 1))
+            .collect::<Vec<_>>();
+        let positions = vec![0; docs.len()];
+        let encoded = encode_listing(&docs, &positions);
+        let file = FileVisibility {
+            row_count: 2560,
+            deleted_rows: &[4, 1282],
+        };
+        let all = decode_rows(&encoded.rows, &file).expect("decode every block");
+        assert_eq!(all.len(), 1278);
+
+        // Candidates in blocks 0 and 5, one in the gap of block 5, and one past the last row.
+        let candidates = [5_u32, 1281, 1282, 1283, 3000]
+            .into_iter()
+            .collect::<RoaringBitmap>();
+        let decoded = decode_rows_in(&encoded.rows, &file, &candidates).expect("decode");
+        assert_eq!(decoded.blocks, 2);
+        let expected = (0..256_u32)
+            .chain(1280..1536)
+            .filter(|row| row % 2 == 0 && *row != 4 && *row != 1282)
+            .collect::<RoaringBitmap>();
+        assert_eq!(decoded.rows, expected);
+        // Inside the candidates, the limited rows equal the full rows.
+        assert_eq!(&decoded.rows & &candidates, &all & &candidates);
+
+        let none = decode_rows_in(&encoded.rows, &file, &RoaringBitmap::new()).expect("decode");
+        assert_eq!(none.blocks, 0);
+        assert!(none.rows.is_empty());
+    }
 }
