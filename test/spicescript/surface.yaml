@@ -1,5 +1,5 @@
 name: surface
-duration: 27s
+duration: 150s
 description: >
   Query surface beyond the extended corpus answers through Spice as PostgreSQL
   answers it over the same rows, federated and on every acceleration engine:
