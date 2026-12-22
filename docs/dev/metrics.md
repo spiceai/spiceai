@@ -105,6 +105,40 @@ Corollaries: a counter whose value is "how many times this event happened" is th
 
 Distinguish "none yet" from "not applicable", because an absent series and a `0` are read differently and only one of them is right for each. "None yet" should be published as `0` up front so a dashboard is not empty until the first occurrence and an alert can fire on the *rise* — `EvictionReason::ALL` exists so `add(0, …)` can seed every variant. "Not applicable here" must report **no** series rather than a constant `0` that reads as a real measurement — `replication_member_attached` is absent on a dedicated slot, which has no membership to report, and `replication_bootstrap_rows_expected` is absent when the source gave no estimate, so `Some(0)` can mean a known-empty table.
 
+## CPU use and run-queue wait by runtime
+
+On Linux, the Tokio meter samples the process's threads at collection time. Both
+counters use seconds (`s`) and one instrument label, `runtime`. These queries use
+the default metric names. Filter to one instance to diagnose a single pod.
+
+| Counter | PromQL | Meaning |
+|---|---|---|
+| `tokio_runtime_cpu_seconds` | `sum by (runtime) (rate(tokio_runtime_cpu_seconds[1m]))` | Cores used for user and system work over the last minute. |
+| `tokio_runtime_cpu_wait_seconds` | `sum by (runtime) (rate(tokio_runtime_cpu_wait_seconds[1m]))` | Average number of runnable threads waiting for a core. Sleeping on I/O or locks contributes no wait. |
+
+For a runtime with positive demand, `wait / (wait + cpu)` using those two rates
+gives the share of its observed CPU demand that queued. Tokio's global queue
+depth counts tasks, and worker busy time includes time preempted by the OS.
+
+The existing `tokio_runtime_workers`, `tokio_runtime_alive_tasks` and
+`tokio_runtime_global_queue_depth` gauges also report `otlp_ingest` and
+`interactive` when their dedicated runtimes exist. The CPU counters group
+threads by where work runs. A request can use several groups.
+
+| `runtime` values | Work |
+|---|---|
+| `main`, `cpu`, `interactive`, `otlp_ingest` | Server and object-store I/O, analytical queries, key lookups and OTLP writes, respectively. Tokio blocking work shares its runtime's name. |
+| `refresh`, `cdc_apply`, `compaction` | Refreshes, change application and compaction. |
+| `compaction_writer`, `cayenne_index` | Compaction writes and drain threads, and primary-key index work. |
+| `rayon`, `embedding`, `fulltext_index`, `fulltext_merge` | Named global Rayon workers, private embedding workers, full-text indexing and segment merges. |
+| `vortex_io`, `local_store`, `otel_export`, `other` | Vortex I/O, local state writes, log export and unmatched names. |
+
+A group appears at its first observation, including zero. Its last observed
+totals survive worker exits. A thread that exits between collections can leave
+work uncounted. Unnamed threads can inherit their creator's group. The counters
+are absent outside Linux or without readable task statistics. Wait needs
+`schedstat` and can read zero when kernel scheduler accounting is disabled.
+
 ## References and Standards Alignment
 
 This naming proposal integrates OpenTelemetry, Prometheus, and UCUM standards, combining Prometheus’s extensive adoption in metrics collection with OpenTelemetry’s semantic conventions and UCUM’s scientific accuracy for unit naming.
