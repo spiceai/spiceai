@@ -14,12 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+use anyhow::{Result, bail};
 use bytes::Bytes;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
+use prost::encoding::{WireType, decode_key, decode_varint};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::fmt::Write as _;
@@ -34,43 +36,122 @@ const TEMPLATES: &[&str] = &[
     "Flushed telemetry batch to sink queue depth=42 compression=zstd records=512",
 ];
 
+/// An encoded export request whose rows get their times when it is sent.
 pub struct PreEncodedBatch {
-    pub payload: Bytes,
+    payload: Vec<u8>,
+    /// Where each row's times are in `payload`, and how long after the batch's first
+    /// row each of them is.
+    times: Vec<(usize, u64)>,
     pub rows: u64,
     pub raw_bytes: u64,
 }
 
+impl PreEncodedBatch {
+    pub fn new(request: &ExportLogsServiceRequest, rows: u64, raw_bytes: u64) -> Result<Self> {
+        let payload = request.encode_to_vec();
+        let mut times = Vec::new();
+        find_times(&payload, 0, LOG_RECORD_PATH, &mut times)?;
+        let first = times.iter().map(|(_, time)| *time).min().unwrap_or(0);
+        for (_, time) in &mut times {
+            *time -= first;
+        }
+        Ok(Self {
+            payload,
+            times,
+            rows,
+            raw_bytes,
+        })
+    }
+
+    /// The request to send, with its first row at `now_ns`.
+    #[must_use]
+    pub fn payload_at(&self, now_ns: u64) -> Bytes {
+        let mut payload = self.payload.clone();
+        for (at, after) in &self.times {
+            let time = now_ns.saturating_add(*after);
+            payload[*at..*at + size_of::<u64>()].copy_from_slice(&time.to_le_bytes());
+        }
+        payload.into()
+    }
+}
+
+/// The field numbers that lead from an `ExportLogsServiceRequest` to its log records:
+/// `resource_logs`, `scope_logs`, `log_records`.
+const LOG_RECORD_PATH: &[u32] = &[1, 2, 2];
+/// `time_unix_nano` and `observed_time_unix_nano` of a log record.
+const TIME_FIELDS: [u32; 2] = [1, 11];
+
+/// Adds the position and the value of each time field in `message`, which starts at
+/// `start` in the payload and holds log records at `path`.
+fn find_times(
+    message: &[u8],
+    start: usize,
+    path: &[u32],
+    times: &mut Vec<(usize, u64)>,
+) -> Result<()> {
+    let mut rest = message;
+    while !rest.is_empty() {
+        let (field, wire_type) = decode_key(&mut rest)?;
+        let len = match wire_type {
+            WireType::Varint => {
+                decode_varint(&mut rest)?;
+                0
+            }
+            WireType::SixtyFourBit => size_of::<u64>(),
+            WireType::ThirtyTwoBit => size_of::<u32>(),
+            WireType::LengthDelimited => {
+                usize::try_from(decode_varint(&mut rest)?).unwrap_or(usize::MAX)
+            }
+            WireType::StartGroup | WireType::EndGroup => 0,
+        };
+        let at = message.len() - rest.len();
+        let Some((value, after)) = rest.split_at_checked(len) else {
+            bail!("a field is longer than its message");
+        };
+        rest = after;
+        match path {
+            [next, deeper @ ..] if field == *next => find_times(value, start + at, deeper, times)?,
+            [] if TIME_FIELDS.contains(&field) => {
+                if let Ok(time) = value.try_into() {
+                    times.push((start + at, u64::from_le_bytes(time)));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Pre-built, pre-encoded OTLP protobuf ring buffer.
 ///
-/// Building and protobuf-encoding all batches once before the timed run starts removes
-/// generator CPU and heap allocation from the hot writer loop.
+/// Building and protobuf-encoding all batches once before the timed run starts keeps
+/// generator CPU out of the hot writer loop. The batches repeat when a run sends more
+/// than the ring holds, so [`PreEncodedBatch::payload_at`] stamps the rows of each send.
 pub struct PreBuiltBatchRing {
     batches: Vec<PreEncodedBatch>,
 }
 
 impl PreBuiltBatchRing {
-    #[must_use]
     pub fn build(
         seed: u64,
         ring_size: usize,
         batch_size: usize,
         services: usize,
         needle_token: &str,
-    ) -> Self {
+    ) -> Result<Self> {
         let count = ring_size.max(1);
         let mut batches = Vec::with_capacity(count);
         for slot in 0..count {
             let mut batch_gen =
                 LogBatchGenerator::new(seed, slot, services, needle_token.to_string());
             let batch = batch_gen.next_batch(batch_size);
-            let encoded = batch.request.encode_to_vec();
-            batches.push(PreEncodedBatch {
-                payload: Bytes::from(encoded),
-                rows: batch.rows,
-                raw_bytes: batch.raw_bytes,
-            });
+            batches.push(PreEncodedBatch::new(
+                &batch.request,
+                batch.rows,
+                batch.raw_bytes,
+            )?);
         }
-        Self { batches }
+        Ok(Self { batches })
     }
 
     #[must_use]
@@ -280,5 +361,40 @@ fn kv(k: &str, v: &str) -> KeyValue {
             value: Some(any_value::Value::StringValue(v.to_string())),
         }),
         ..KeyValue::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every row of `payload`, with its two times.
+    fn rows(payload: Bytes) -> Vec<(u64, u64, LogRecord)> {
+        let request = ExportLogsServiceRequest::decode(payload).expect("a valid request");
+        let scopes = request.resource_logs.into_iter().flat_map(|r| r.scope_logs);
+        scopes
+            .flat_map(|scope| scope.log_records)
+            .map(|mut row| {
+                let time = std::mem::take(&mut row.time_unix_nano);
+                (time, std::mem::take(&mut row.observed_time_unix_nano), row)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_batch_sent_again_has_the_time_of_that_send_and_the_same_rows() {
+        let ring = PreBuiltBatchRing::build(7, 2, 10, 2, "NEEDLE").expect("ring");
+        let sends = [1_800_000_000_000_000_000, 1_800_000_060_000_000_123];
+        let [first, again] = sends.map(|now| rows(ring.get(1).payload_at(now)));
+        assert_eq!(first.len(), 10);
+        for (now, rows) in sends.into_iter().zip([&first, &again]) {
+            // Two services with five rows each, a nanosecond apart.
+            let times: Vec<_> = rows.iter().map(|(time, _, _)| time - now).collect();
+            assert_eq!(times, [0, 1, 2, 3, 4, 0, 1, 2, 3, 4]);
+            assert!(rows.iter().all(|(time, observed, _)| time == observed));
+        }
+        for ((_, _, first), (_, _, again)) in first.iter().zip(&again) {
+            assert_eq!(first, again);
+        }
     }
 }
