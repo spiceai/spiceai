@@ -3086,3 +3086,77 @@ async fn a_held_update_refused_three_times_reports_a_write_conflict() {
         "nothing of it is in the store"
     );
 }
+
+/// Work for an attempt of a held UPDATE of `placed`: a reader in its own task
+/// scans the table while the attempt's legs are done and its held change is
+/// not yet handed over, and records what it saw.
+fn read_beside(
+    placed: &Placed,
+    seen: &Arc<parking_lot::Mutex<Vec<Option<Vec<(i64, i64)>>>>>,
+) -> futures::future::BoxFuture<'static, ()> {
+    let table = placed.provider.clone_for_write();
+    let seen = Arc::clone(seen);
+    Box::pin(async move {
+        // `None`: the reader waited on the UPDATE instead of answering.
+        let rows = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::spawn(async move { sorted_rows(&table).await }),
+        )
+        .await
+        .ok()
+        .map(|joined| joined.expect("the reader task"));
+        seen.lock().push(rows);
+    })
+}
+
+/// A reader beside a held UPDATE of a keyed keep-first table whose rows are in
+/// files sees the table as it was before the UPDATE while the UPDATE's legs
+/// are done and its held change is not yet committed, on a refused attempt
+/// and on the attempt that applies, and the table after it once it returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_beside_a_held_update_sees_the_table_before_it_until_it_commits() {
+    use crate::provider::update_exec::BEFORE_HELD_COMMIT;
+    let placed = Placed::seeded("held_update_read_beside").await;
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let reader_then_rewrite = {
+        let read = read_beside(&placed, &seen);
+        let rewrite = rewrite_two_files_beside(&placed);
+        Box::pin(async move {
+            read.await;
+            rewrite.await;
+        }) as futures::future::BoxFuture<'static, ()>
+    };
+    BEFORE_HELD_COMMIT.lock().insert(
+        placed.name.to_string(),
+        vec![reader_then_rewrite, read_beside(&placed, &seen)],
+    );
+    let update = increment_first_ten(&placed).await;
+    let left = BEFORE_HELD_COMMIT.lock().remove(placed.name);
+    let counts = update.expect("the UPDATE applies on its second attempt");
+    assert!(
+        left.is_some_and(|left| left.is_empty()),
+        "the first attempt was refused and a second one ran"
+    );
+    assert_eq!(reported_counts(&counts), vec![10], "the rows it matched");
+    let before = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
+    let seen = seen.lock().clone();
+    assert_eq!(seen.len(), 2, "a reader ran beside each attempt");
+    for (attempt, rows) in seen.iter().enumerate() {
+        let rows = rows
+            .as_ref()
+            .unwrap_or_else(|| panic!("attempt {}: the reader answered", attempt + 1));
+        assert_eq!(
+            rows.len(),
+            before.len(),
+            "attempt {}: the reader saw {} rows, not {}",
+            attempt + 1,
+            rows.len(),
+            before.len()
+        );
+        assert_eq!(rows, &before, "attempt {}: the table before the UPDATE", attempt + 1);
+    }
+    let mut after: Vec<(i64, i64)> = (0..10).map(|id| (id, id * 10 + 1)).collect();
+    after.extend(rows_in(10..SEEDED_WRITES * ROWS_PER_WRITE));
+    after.sort_unstable();
+    assert_eq!(sorted_rows(&placed.provider).await, after, "the table after it");
+}
