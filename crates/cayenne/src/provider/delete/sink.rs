@@ -610,10 +610,10 @@ pub(crate) struct DeleteScanTable {
 }
 
 /// The snapshot a [`DeleteScanTable`] reads the committed files of, with the
-/// path each file has in the snapshot's manifest, by the file's location.
+/// manifest path and physical row count of each file by its location.
 pub(crate) struct CommittedManifest {
     pub(crate) snapshot_id: String,
-    pub(crate) paths: HashMap<String, String>,
+    pub(crate) files: HashMap<String, (String, i64)>,
 }
 
 impl DeleteScanTable {
@@ -632,9 +632,8 @@ impl DeleteScanTable {
     /// the table's own directory in a flat table, the snapshot's folder
     /// otherwise.
     ///
-    /// A partitioned table keeps the listing, as its scans do: the committed
-    /// state does not record partition values, which the listing derives from
-    /// each path.
+    /// Directory partitions keep their listing. File tags follow the committed
+    /// files in the manifest, together with their recorded footer statistics.
     ///
     /// `manifest_paths` keeps each file's manifest path for a delete that may
     /// take files out of the snapshot ([`Self::committed_manifest`]).
@@ -666,7 +665,7 @@ impl DeleteScanTable {
         let committed_manifest = manifest_paths.then(|| {
             Arc::new(CommittedManifest {
                 snapshot_id: snapshot_id.to_string(),
-                paths: manifest
+                files: manifest
                     .iter()
                     .map(|file| {
                         (
@@ -675,7 +674,7 @@ impl DeleteScanTable {
                                 &file.file_path,
                             )
                             .to_string(),
-                            file.file_path.clone(),
+                            (file.file_path.clone(), file.row_count),
                         )
                     })
                     .collect(),

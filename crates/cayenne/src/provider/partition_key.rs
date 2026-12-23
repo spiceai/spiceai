@@ -250,6 +250,37 @@ impl PartitionKey {
             .any(|field| !matches!(field.field.expr, Expr::Column(_)))
     }
 
+    /// Plan the same hour key for the cutoff as for the written rows.
+    pub(super) fn retention_hours(
+        &self,
+        column: &str,
+        cutoff: &ScalarValue,
+    ) -> Option<RetentionHours> {
+        let keep = datafusion_expr::ident(column).gt_eq(datafusion_expr::lit(cutoff.clone()));
+        self.fields.iter().enumerate().find_map(|(index, field)| {
+            let Expr::ScalarFunction(function) = &field.field.expr else {
+                return None;
+            };
+            let Expr::Literal(unit, _) = function.args.first()? else {
+                return None;
+            };
+            let unit = unit.try_as_str().flatten()?;
+            if !unit.eq_ignore_ascii_case("hour") {
+                return None;
+            }
+            // key_range requires a monotone date_trunc on this very column.
+            let range = field.key_range(&keep)?;
+            Some(RetentionHours {
+                on_boundary: range.key_type == cutoff.data_type()
+                    && range.lower == timestamp_value(cutoff),
+                range,
+                index,
+                arity: self.fields.len(),
+                prefix: field.tag_prefix.clone(),
+            })
+        })
+    }
+
     /// The tags a scan with `filters` (combined with `AND`) can find rows in.
     /// `None` when no filter narrows any field.
     pub(crate) fn tag_filter(&self, filters: &[Expr]) -> Option<TagFilter> {
@@ -388,6 +419,40 @@ impl TaggedListing {
     }
 }
 
+/// How a tagged hour relates to the strict time cutoff.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RetentionHour {
+    Expired,
+    Straddling,
+    Live,
+}
+
+pub(super) struct RetentionHours {
+    range: KeyRange,
+    on_boundary: bool,
+    index: usize,
+    arity: usize,
+    prefix: String,
+}
+
+impl RetentionHours {
+    pub(super) fn classify(&self, tags: &FilePartitionTags) -> Option<RetentionHour> {
+        if tags.0.len() != self.arity {
+            return None;
+        }
+        let tag = tags.0.get(self.index)?;
+        let hour = self.range.timestamp(tag, tag.strip_prefix(&self.prefix)?)?;
+        let start = self.range.lower?;
+        Some(if hour < start {
+            RetentionHour::Expired
+        } else if hour == start && !self.on_boundary {
+            RetentionHour::Straddling
+        } else {
+            RetentionHour::Live
+        })
+    }
+}
+
 /// The partition keys a scan's filters allow, per field.
 #[derive(Debug, Clone)]
 pub(crate) struct TagFilter {
@@ -459,17 +524,16 @@ impl KeyRange {
         if encoded == "n" {
             return true;
         }
-        let Some(key) = decode_timestamp(encoded) else {
-            return false;
-        };
-        if encode_key(&timestamp_scalar(&self.key_type, Some(key)))
-            .ok()
-            .as_deref()
-            != Some(tag)
-        {
-            return false;
-        }
-        self.lower.is_some_and(|lower| key < lower) || self.upper.is_some_and(|upper| key > upper)
+        self.timestamp(tag, encoded).is_some_and(|key| {
+            self.lower.is_some_and(|lower| key < lower)
+                || self.upper.is_some_and(|upper| key > upper)
+        })
+    }
+
+    /// Only canonical, non-null timestamp tags can prove a file expired.
+    fn timestamp(&self, tag: &str, encoded: &str) -> Option<i64> {
+        let key = decode_timestamp(encoded)?;
+        (encode_key(&timestamp_scalar(&self.key_type, Some(key))).ok()? == tag).then_some(key)
     }
 }
 
@@ -1324,6 +1388,23 @@ mod tests {
             ))
             .expect("hour tag"),
         ]
+    }
+
+    #[test]
+    fn time_retention_expires_an_hour_at_its_end_without_file_statistics() {
+        let key = tenant_hour_trunc(Some("UTC"));
+        let classify = |micros, hour| {
+            let cutoff = ScalarValue::TimestampMicrosecond(Some(micros), Some("UTC".into()));
+            key.retention_hours("ts", &cutoff)
+                .expect("hour key")
+                .classify(&FilePartitionTags(hour_tags(hour).into()))
+        };
+        let end = 5 * HOUR_MICROS;
+        assert_eq!(classify(end - 1, Some(4)), Some(RetentionHour::Straddling));
+        assert_eq!(classify(end, Some(4)), Some(RetentionHour::Expired));
+        assert_eq!(classify(end, Some(5)), Some(RetentionHour::Live));
+        assert_eq!(classify(end + 1, Some(5)), Some(RetentionHour::Straddling));
+        assert_eq!(classify(end, None), None);
     }
 
     /// Hours 3 to 7 and NULL. A range of the time column skips the files of the

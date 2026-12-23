@@ -36473,6 +36473,16 @@ impl CayenneTableProvider {
         self.partition_key.as_deref()
     }
 
+    /// A strict time delete on the configured retention column, after the
+    /// runtime has simplified its timestamp casts.
+    pub(super) fn time_retention_cutoff(&self, filters: &[Expr]) -> Option<(String, ScalarValue)> {
+        let builder = self.time_retention_filter_builder.as_ref()?;
+        let [filter] = filters else { return None };
+        let (column, op, cutoff) =
+            super::retention::extract_retention_column_and_threshold(filter).ok()?;
+        (column == builder.column_name() && op == Operator::Lt).then_some((column, cutoff))
+    }
+
     /// The record of files this table's writers put in snapshot directories
     /// that no commit names yet.
     pub(crate) fn uncommitted_files(&self) -> &super::uncommitted_files::UncommittedFiles {
@@ -66191,9 +66201,7 @@ impl CayenneTableProvider {
 
         // Only use file-based path when the filter is a retention-pattern delete
         // on the configured retention column: `col < threshold`.
-        let is_retention_filter = filters.len() == 1
-            && super::retention::extract_retention_column_and_threshold(&filters[0])
-                .is_ok_and(|(col, op, _)| col == builder.column_name() && op == Operator::Lt);
+        let is_retention_filter = self.time_retention_cutoff(filters).is_some();
 
         if !is_retention_filter {
             tracing::debug!(

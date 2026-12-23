@@ -4930,6 +4930,121 @@ async fn a_sql_delete_all_counts_rows_in_a_protected_snapshot_of_an_upsert() {
     a_sql_key_delete_counts_rows_in_a_protected_snapshot(true, true).await;
 }
 
+/// An entire expired file needs no GET, including when a previous position
+/// delete already hid a row. The cutoff row and null times survive a restart.
+#[tokio::test]
+async fn time_retention_does_not_read_wholly_expired_files() {
+    use arrow::array::{RecordBatch, TimestampNanosecondArray, UInt64Array};
+    use arrow::datatypes::TimeUnit;
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::ident;
+
+    const NAME: &str = "timed";
+    const HOUR: i64 = 3_600_000_000_000;
+    let (setup, catalog, _anchor, ctx) = create("anchor").await;
+    let prefix = format!(
+        "{}/{}/data",
+        catalog_datasets_prefix(&setup.data_prefix),
+        new_dataset_folder(NAME)
+    );
+    let url = format!("s3://bucket/{prefix}");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new(
+            "EventTime",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            true,
+        ),
+    ]));
+    let table = crate::common::table_builder_on_store(
+        catalog,
+        ctx.runtime_env(),
+        ObjectStoreConfig {
+            url: url::Url::parse(&url).expect("data URL"),
+            store: Arc::clone(&setup.store),
+        },
+    )
+    .with_time_retention_filter_builder(
+        cayenne::TimeRetentionFilterBuilder::try_new("EventTime", u64::MAX, &schema)
+            .expect("time column"),
+    )
+    .create(CreateTableOptions {
+        table_name: NAME.to_string(),
+        schema: Arc::clone(&schema),
+        primary_key: vec![],
+        on_conflict: None,
+        base_path: url.clone(),
+        partition_column: None,
+        vortex_config: VortexConfig {
+            compaction_background_interval_ms: 0,
+            compaction_trigger_files: 1000,
+            ..vortex_config()
+        },
+    })
+    .await
+    .expect("time table");
+    let table = Arc::new(table);
+    ctx.register_table(NAME, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    table.wait_for_orphan_sweep().await;
+    let rows = |first: i64, times: Vec<Option<i64>>| {
+        let ids = Int64Array::from_iter_values((first..).take(times.len()));
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(ids.clone()),
+                Arc::new(ids),
+                Arc::new(TimestampNanosecondArray::from(times).with_timezone("UTC")),
+            ],
+        )
+        .expect("rows")
+    };
+    crate::common::insert_batch(&table, rows(1, vec![Some(1), Some(HOUR - 1)]))
+        .await
+        .expect("old file");
+    table.flush_pending_maintenance().await.expect("settle");
+    let expired = objects_under(&setup, &prefix, ".vortex").await;
+    assert_eq!(expired.len(), 1);
+    run(&ctx, "DELETE FROM timed WHERE id = 1").await;
+    crate::common::insert_batch(&table, rows(3, vec![Some(2), Some(HOUR)]))
+        .await
+        .expect("mixed file");
+    crate::common::insert_batch(&table, rows(5, vec![Some(HOUR - 1), None]))
+        .await
+        .expect("the maximum alone cannot expire a nullable file");
+    table.flush_pending_maintenance().await.expect("settle");
+    setup.counting.forbid(&expired[0]);
+    let cutoff = ScalarValue::TimestampNanosecond(Some(HOUR), Some("UTC".into()));
+    let plan = table
+        .delete_from(&ctx.state(), vec![ident("EventTime").lt(lit(cutoff))])
+        .await
+        .expect("plan");
+    let output = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("retention");
+    assert_eq!(
+        output[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .expect("count")
+            .value(0),
+        3,
+        "only ids 2, 3 and 5 are newly deleted"
+    );
+    assert_eq!(
+        setup.counting.forbidden_hits(),
+        0,
+        "retention opened the expired file"
+    );
+    let expected = [(4, 4), (6, 6)];
+    assert_eq!(sorted_rows(&ctx, NAME).await, expected);
+    table.quiesce().await;
+    let (_, _, reopened) = reopen_in(&setup.store, &url, NAME).await;
+    assert_eq!(sorted_rows(&reopened, NAME).await, expected);
+}
+
 /// Retention of a dataset whose data is in the location lists nothing: it finds
 /// the expired rows in the files each live snapshot's committed state names, on
 /// a table without a key (position deletes) and on a keyed one (key deletes).
