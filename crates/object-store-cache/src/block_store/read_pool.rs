@@ -66,6 +66,28 @@ pub(crate) struct ReadPool {
     /// The queue's far end, kept to drop the queued jobs with the pool.
     queued: Receiver<Job>,
     space: Arc<Space>,
+    /// Holds the next submission at one point in `push`, so a test can run a
+    /// thread's handoff at an exact place in it.
+    #[cfg(test)]
+    pause: parking_lot::Mutex<Option<Pause>>,
+}
+
+/// Where `push` stops for a test's `Pause`.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PauseAt {
+    /// The first try found the queue full; not yet counted as waiting.
+    Full,
+    /// Counted as waiting, and the retry found the queue full too.
+    Registered,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct Pause {
+    at: PauseAt,
+    reached: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
 }
 
 /// Wakes submissions waiting for room in the queue.
@@ -101,6 +123,8 @@ impl ReadPool {
             threads,
             queued: rx,
             space,
+            #[cfg(test)]
+            pause: parking_lot::Mutex::new(None),
         })
     }
 
@@ -145,6 +169,8 @@ impl ReadPool {
                 Err(TrySendError::Disconnected(_)) => return Err(Stopped),
                 Err(TrySendError::Full(back)) => job = back,
             }
+            #[cfg(test)]
+            self.pause_at(PauseAt::Full).await;
             // Register for a wake before counting this submission as waiting,
             // and retry after: a thread that took a job before it saw the
             // count left room this retry finds, and one that took a job after
@@ -159,8 +185,41 @@ impl ReadPool {
                 Err(TrySendError::Disconnected(_)) => return Err(Stopped),
                 Err(TrySendError::Full(back)) => job = back,
             }
+            #[cfg(test)]
+            self.pause_at(PauseAt::Registered).await;
             notified.await;
         }
+    }
+}
+
+#[cfg(test)]
+impl ReadPool {
+    /// Stops the next submission that reaches `at` until the returned sender
+    /// fires; the returned receiver fires when it gets there.
+    fn pause_next(&self, at: PauseAt) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, reached_rx) = oneshot::channel();
+        let (resume_tx, resume) = oneshot::channel();
+        *self.pause.lock() = Some(Pause {
+            at,
+            reached,
+            resume,
+        });
+        (reached_rx, resume_tx)
+    }
+
+    async fn pause_at(&self, at: PauseAt) {
+        let pause = {
+            let mut slot = self.pause.lock();
+            match slot.take() {
+                Some(pause) if pause.at == at => pause,
+                other => {
+                    *slot = other;
+                    return;
+                }
+            }
+        };
+        let _ = pause.reached.send(());
+        let _ = pause.resume.await;
     }
 }
 
@@ -294,6 +353,99 @@ mod tests {
             );
         }
         assert_eq!(got, vec![0, 1, 2, 3, 4]);
+        assert_eq!(pool.space.waiting.load(Ordering::SeqCst), 0);
+    }
+
+    /// Fills a one-thread, one-slot pool: a job that holds the thread until
+    /// the returned sender fires, and a quick job queued behind it that
+    /// reports when it ran.
+    async fn hold_thread_and_fill_queue(
+        pool: &Arc<ReadPool>,
+    ) -> (std::sync::mpsc::Sender<()>, oneshot::Receiver<()>) {
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        {
+            let pool = Arc::clone(pool);
+            tokio::spawn(async move {
+                pool.run(move |_| {
+                    let _ = started_tx.send(());
+                    let _ = hold_rx.recv();
+                })
+                .await
+            });
+        }
+        started_rx.await.expect("the holding job started");
+        let (ran_tx, ran_rx) = oneshot::channel::<()>();
+        {
+            let pool = Arc::clone(pool);
+            tokio::spawn(async move {
+                pool.run(move |_| {
+                    let _ = ran_tx.send(());
+                })
+                .await
+            });
+        }
+        until("the queued job fills the queue", || pool.queued() == 1).await;
+        (hold_tx, ran_rx)
+    }
+
+    /// A thread frees room after a submission found the queue full but
+    /// before it counted itself as waiting, so the thread sees no waiter and
+    /// wakes no one. The submission's retry after counting finds the room.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn room_freed_before_a_submission_waits_is_found_by_its_retry() {
+        let pool = Arc::new(ReadPool::new(1, 1, "test-read").expect("pool"));
+        let (hold, queued_ran) = hold_thread_and_fill_queue(&pool).await;
+        let (reached, resume) = pool.pause_next(PauseAt::Full);
+        let late = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.run(|_| 3_u64).await })
+        };
+        reached.await.expect("the submission found the queue full");
+        assert_eq!(pool.space.waiting.load(Ordering::SeqCst), 0);
+        // The thread finishes, takes the queued job with no one waiting, runs
+        // it, and goes idle: the queue has room and no wake is coming.
+        hold.send(()).expect("release the thread");
+        queued_ran.await.expect("the queued job ran");
+        until("the queue empties", || pool.queued() == 0).await;
+        resume.send(()).expect("resume the submission");
+        let got = tokio::time::timeout(Duration::from_secs(10), late)
+            .await
+            .expect("the retry found the room")
+            .expect("task")
+            .expect("answer");
+        assert_eq!(got, 3);
+        assert_eq!(pool.space.waiting.load(Ordering::SeqCst), 0);
+    }
+
+    /// A submission counts itself as waiting and its retry still finds the
+    /// queue full. The thread that takes the next job sees the count and
+    /// wakes it, even though the submission has not started waiting yet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_thread_that_takes_a_job_wakes_a_counted_submission() {
+        let pool = Arc::new(ReadPool::new(1, 1, "test-read").expect("pool"));
+        let (hold, queued_ran) = hold_thread_and_fill_queue(&pool).await;
+        let (reached, resume) = pool.pause_next(PauseAt::Registered);
+        let late = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.run(|_| 4_u64).await })
+        };
+        reached
+            .await
+            .expect("the submission counted itself and retried");
+        assert_eq!(pool.space.waiting.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.queued(), 1, "the retry found the queue full");
+        // The thread takes the queued job while the submission is counted.
+        hold.send(()).expect("release the thread");
+        queued_ran.await.expect("the queued job ran");
+        until("the queue empties", || pool.queued() == 0).await;
+        resume.send(()).expect("resume the submission");
+        let got = tokio::time::timeout(Duration::from_secs(10), late)
+            .await
+            .expect("the thread's wake reached the submission")
+            .expect("task")
+            .expect("answer");
+        assert_eq!(got, 4);
         assert_eq!(pool.space.waiting.load(Ordering::SeqCst), 0);
     }
 
