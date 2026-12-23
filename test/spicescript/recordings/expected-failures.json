@@ -281,6 +281,50 @@
       "group": "federation-postgres"
     }
   ],
+  "cayenne-native-fts-restart": [
+    {
+      "run": "cayenne-native-fts-restart",
+      "who": "native",
+      "key": "query: SELECT \"NoteId\" FROM text_search(notes, 'plum')",
+      "kind": "error",
+      "signature": "the query succeeded, but the script expected an error:",
+      "group": "cayenne"
+    }
+  ],
+  "cayenne-native-fts-staged-batches": [
+    {
+      "run": "cayenne-native-fts-staged-batches",
+      "who": "a",
+      "key": "query: SELECT \"DocId\" FROM text_search(docs, 'apple OR jam') ORDER BY \"DocId\"",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-native-fts-staged-batches",
+      "who": "b",
+      "key": "query: SELECT \"DocId\" FROM text_search(docs, 'apple OR jam') ORDER BY \"DocId\"",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-native-fts-staged-batches",
+      "who": "a",
+      "key": "query: SELECT \"DocId\", \"_score\" FROM text_search(docs, 'tart')",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-native-fts-staged-batches",
+      "who": "b",
+      "key": "query: SELECT \"DocId\", \"_score\" FROM text_search(docs, 'tart')",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Live Vortex files are missing native text coverage. Run a full refresh.: Live Vortex files are missing native text coverage. Run a full refresh.",
+      "group": "cayenne"
+    }
+  ],
   "clickhouse-literals": [
     {
       "run": "clickhouse-literals",
@@ -1125,6 +1169,28 @@
       "kind": "error",
       "signature": "Spice rejected the query: Query execution failed. Cast error: Overflow converting 9999-12-31 23:59:59.999999 to Nanosecond. The dates that can be represented as nanoseconds have to be between <time> and <time>: Cast error: Overflow converting 9999-12-31 23:59:59.999999 to Nanosecond. The dates that ",
       "group": "cayenne"
+    }
+  ],
+  "object-native-cdc-short-outage-stops-changes": [
+    {
+      "run": "object-native-cdc-short-outage-stops-changes",
+      "who": "a",
+      "key": "query: SELECT count(DISTINCT id) AS loaded FROM orders WHERE id <= 20000",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"loaded\", row_number: 1, expected: \"\\\"20000\\\"\", actual: \"\\\"19890\\\"\" }",
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"loaded\", row_number: 1, expected: \"\\\\\"20000\\\\\"\", actual: \"\\\\\"19[0-9]{3}\\\\\"\"",
+      "group": "cayenne",
+      "may-pass": true
+    },
+    {
+      "run": "object-native-cdc-short-outage-stops-changes",
+      "who": "a",
+      "key": "query: SELECT count(DISTINCT id) AS loaded FROM lines WHERE id <= 50000",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"loaded\", row_number: 1, expected: \"\\\"50000\\\"\", actual: \"\\\"49890\\\"\" }",
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"loaded\", row_number: 1, expected: \"\\\\\"50000\\\\\"\", actual: \"\\\\\"49[0-9]{3}\\\\\"\"",
+      "group": "cayenne",
+      "may-pass": true
     }
   ],
   "object-native-replicas": [

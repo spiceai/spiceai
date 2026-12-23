@@ -84,8 +84,9 @@ use llms::chat::mistral::{
     ReasoningControls, ReasoningSupport, convert_tool, reasoning_controls, request_tool_choice,
 };
 use llms::chat::{
-    Chat, ContentSupport, Error as ChatError, LocalModelOptions, PagedAttentionMode, Result,
-    gguf_files, message_to_mistral, nsql::SqlGeneration,
+    Chat, ContentSupport, EarlierReasoning, Error as ChatError, LocalModelOptions,
+    PagedAttentionMode, Result, chosen_template, gguf_files, message_to_mistral,
+    nsql::SqlGeneration,
 };
 use llms::streaming_utils::generate_stream_id;
 use runtime_request_context::{AsyncMarker, CacheNamespace, RequestContext};
@@ -625,6 +626,10 @@ impl LlamaCpp {
         Ok(move || {
             prompt::render(messages, tools, &markup, |mut messages, tools| {
                 content_support.rewrite(&mut messages, !tools.is_empty());
+                // A request with tools that no named template serves fails to render below.
+                if let Ok(chosen) = chosen_template(&template, !tools.is_empty()) {
+                    EarlierReasoning::of(chosen).fit(&mut messages);
+                }
                 render(
                     &template,
                     &special,
@@ -752,12 +757,12 @@ impl LlamaCpp {
             Some(StopConfiguration::StringArray(s)) => s.clone(),
             None => Vec::new(),
         };
-        let stopped = || api_error("the llama.cpp decode thread has stopped");
+        let mut jobs = Vec::with_capacity(choices);
         let mut receivers = Vec::with_capacity(choices);
         for tools in matchers {
             let (events, rx) = mpsc::channel(STREAM_BUFFER);
             let reply = reader.clone();
-            let job = Job {
+            jobs.push(Job {
                 // A reply read by a format's markers carries its own reasoning and calls.
                 reasoning: reasoning_parser(template, prompt.markup()).filter(|_| reply.is_none()),
                 prompt: prompt.clone(),
@@ -781,11 +786,11 @@ impl LlamaCpp {
                 require_tool_call,
                 stopping: self.decoder.stopping(),
                 events,
-            };
-            if !self.decoder.decode(job) {
-                return Err(stopped());
-            }
+            });
             receivers.push(rx);
+        }
+        if !self.decoder.decode(jobs) {
+            return Err(api_error("the llama.cpp decode thread has stopped"));
         }
         Ok(receivers)
     }
@@ -1386,42 +1391,6 @@ fn chat_markup(
             sample.tools,
             sample.begins_reply,
         )
-    })
-}
-
-/// The template a request renders with, chosen as the mistral.rs engine chooses: of named
-/// templates, `tool_use` for a request with tools and `default` for one without. A request
-/// with tools fails where no template is named `tool_use`.
-fn chosen_template(template: &Template, with_tools: bool) -> std::result::Result<&str, String> {
-    let named = match template {
-        Either::Left(one) => return Ok(one),
-        Either::Right(named) => named,
-    };
-    let has_tool_use = named.iter().any(|entry| {
-        entry.get("name").is_some_and(|name| name == "tool_use") || entry.contains_key("tool_use")
-    });
-    if with_tools && !has_tool_use {
-        return Err(
-            "Tools were provided but this chat template does not handle tool usage".to_string(),
-        );
-    }
-    let mut found = None;
-    for entry in named {
-        if let Some(name) = entry.get("name") {
-            found = entry.get("template");
-            if (name == "tool_use" && with_tools) || (name == "default" && !with_tools) {
-                break;
-            }
-        } else if with_tools && entry.contains_key("tool_use") {
-            found = entry.get("tool_use");
-            break;
-        } else if !with_tools && entry.contains_key("default") {
-            found = entry.get("default");
-            break;
-        }
-    }
-    found.map(String::as_str).ok_or_else(|| {
-        "its `chat_template` list holds no template named `default` or `tool_use`".to_string()
     })
 }
 
@@ -4650,12 +4619,19 @@ mod tests {
         );
     }
 
-    /// The job that `work` asks the decode thread for.
-    fn decoding(work: Work) -> Job {
+    /// The jobs that `work` asks the decode thread for.
+    fn decoding_all(work: Work) -> Vec<Job> {
         match work {
-            Work::Decode(job) => *job,
+            Work::Decode(jobs) => jobs,
             Work::Stop => panic!("the engine queues a job"),
         }
+    }
+
+    /// The one job that `work` asks the decode thread for.
+    fn decoding(work: Work) -> Job {
+        let mut jobs = decoding_all(work);
+        assert_eq!(jobs.len(), 1, "a request for one choice queues one job");
+        jobs.remove(0)
     }
 
     /// A gpt-oss-style template whose generation prompt goes on from `<|start|>assistant` with
@@ -4745,6 +4721,24 @@ mod tests {
         let rx = receivers.into_iter().next().expect("one choice");
         let (prompt, sampling, out) = Output::new(decoding(queued.try_recv().expect("its job")));
         (llama, prompt.into_text(), sampling, out, rx)
+    }
+
+    /// A request's choices reach the decode thread as one piece of work, so it never starts the
+    /// first before the others are queued.
+    #[test]
+    fn a_request_s_choices_are_queued_together() {
+        let (llama, queued) = harmony_engine(HARMONY_OPENS.replace("OPENS", ""));
+        let req = serde_json::json!({
+            "model": "gpt-oss",
+            "messages": [{ "role": "user", "content": "What is the capital of France?" }],
+            "n": 3,
+        });
+        let req: CreateChatCompletionRequest = serde_json::from_value(req).expect("a request");
+        let receivers = submitted(&llama, &req).expect("the request is queued");
+        assert_eq!(receivers.len(), 3);
+        let work = queued.try_recv().expect("the request's work");
+        assert_eq!(decoding_all(work).len(), 3);
+        assert!(queued.try_recv().is_err(), "nothing else is queued");
     }
 
     /// A long conversation takes a while to render, in which the thread a request came in on
@@ -6295,6 +6289,117 @@ mod tests {
         );
     }
 
+    /// gpt-oss's chat template, as llama.cpp ships it (`models/templates`).
+    const GPT_OSS_TEMPLATE: &str = include_str!("../fixtures/templates/openai-gpt-oss-120b.jinja");
+    /// Qwen3's chat template, as llama.cpp ships it (`models/templates`).
+    const QWEN3_TEMPLATE: &str = include_str!("../fixtures/templates/Qwen-Qwen3-0.6B.jinja");
+    /// The reasoning of the earlier assistant turn in [`earlier_call_prompt`].
+    const EARLIER_REASONING: &str = "The user wants the weather, so I call get_weather.";
+
+    /// The engine serving `template`. It renders prompts and decodes nothing.
+    fn templated(template: &str) -> LlamaCpp {
+        let (decoder, _queued) = DecodeThread::queue_only("templated");
+        LlamaCpp {
+            markup: Arc::new(markup_of(&Either::Left(template.to_string()), &[])),
+            decoder,
+            model_name: "templated".to_string(),
+            template: Arc::new(Either::Left(template.to_string())),
+            special: Arc::default(),
+            formats: reply::Formats::default(),
+            reasoning_support: ReasoningSupport::default(),
+            content_support: ContentSupport::default(),
+            counter: AtomicUsize::new(0),
+            context_window: 0,
+            reused_prompt_tokens: Arc::default(),
+            prompt_ends_in_steps: Arc::default(),
+        }
+    }
+
+    /// The prompt `template` renders for a conversation in which the assistant called
+    /// `get_weather` with `content` and [`EARLIER_REASONING`], as a client sends that turn back.
+    fn earlier_call_prompt(
+        template: &str,
+        content: &serde_json::Value,
+    ) -> std::result::Result<String, OpenAIError> {
+        let mut request = weather_tools("auto");
+        // gpt-oss's template renders each tool's description and fails on a tool without one.
+        request["tools"][0]["function"]["description"] =
+            serde_json::json!("Gets the weather in a city.");
+        request["model"] = serde_json::json!("templated");
+        request["messages"] = serde_json::json!([
+            { "role": "user", "content": "Weather in Paris?" },
+            {
+                "role": "assistant",
+                "content": content,
+                "reasoning_content": EARLIER_REASONING,
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": { "name": "get_weather", "arguments": "{\"city\":\"Paris\"}" },
+                }],
+            },
+            { "role": "tool", "tool_call_id": "call-1", "content": "21C" },
+        ]);
+        let req: CreateChatCompletionRequest = serde_json::from_value(request).expect("a request");
+        templated(template).render_prompt(&req)
+    }
+
+    /// gpt-oss's template renders the analysis of a tool-call turn that no final answer
+    /// follows before the call, from the message's `thinking`. llama-server gives it the
+    /// message's `reasoning_content` there.
+    #[test]
+    fn a_gpt_oss_prompt_renders_an_earlier_calls_reasoning_as_its_analysis() {
+        let prompt = earlier_call_prompt(GPT_OSS_TEMPLATE, &serde_json::Value::Null)
+            .expect("the conversation renders");
+        assert!(
+            prompt.contains(&format!(
+                "<|start|>assistant<|channel|>analysis<|message|>{EARLIER_REASONING}<|end|><|start|>assistant to=functions.get_weather<|channel|>commentary"
+            )),
+            "{prompt:?}"
+        );
+    }
+
+    /// gpt-oss's template refuses an assistant message with tool calls that has both `content`
+    /// and `thinking`. llama-server then drops the message's `content` and renders its
+    /// reasoning as the analysis.
+    #[test]
+    fn a_gpt_oss_prompt_renders_the_reasoning_not_the_content_beside_an_earlier_call() {
+        let prompt = earlier_call_prompt(GPT_OSS_TEMPLATE, &serde_json::json!("Let me check."))
+            .expect("the conversation renders");
+        assert!(
+            prompt.contains(&format!(
+                "<|start|>assistant<|channel|>analysis<|message|>{EARLIER_REASONING}<|end|><|start|>assistant to=functions.get_weather"
+            )),
+            "{prompt:?}"
+        );
+        assert!(!prompt.contains("Let me check."), "{prompt:?}");
+    }
+
+    /// Qwen3's template renders the reasoning of an assistant turn after the last user query
+    /// in a `<think>` block, from the message's `reasoning_content`.
+    #[test]
+    fn a_qwen3_prompt_renders_an_earlier_calls_reasoning_in_a_think_block() {
+        let prompt = earlier_call_prompt(QWEN3_TEMPLATE, &serde_json::Value::Null)
+            .expect("the conversation renders");
+        assert!(
+            prompt.contains(&format!(
+                "<|im_start|>assistant\n<think>\n{EARLIER_REASONING}\n</think>\n\n<tool_call>\n{{\"name\": \"get_weather\""
+            )),
+            "{prompt:?}"
+        );
+    }
+
+    /// A template that is not gpt-oss's gets an earlier turn's reasoning as
+    /// `reasoning_content` alone, as llama-server gives it: other templates read `thinking`
+    /// with other meanings.
+    #[test]
+    fn a_template_other_than_gpt_oss_gets_an_earlier_turns_reasoning_as_reasoning_content() {
+        let template = "{% for m in messages %}{% if m.role == 'assistant' %}[{{ m.reasoning_content }}][{{ m.thinking }}][{{ m.content }}]{% endif %}{% endfor %}";
+        let prompt = earlier_call_prompt(template, &serde_json::json!("Let me check."))
+            .expect("the conversation renders");
+        assert_eq!(prompt, format!("[{EARLIER_REASONING}][][Let me check.]"));
+    }
+
     /// How many tokens `generate_harmony` generates for `text`: one per marker, one per other
     /// character.
     fn harmony_tokens(text: &str) -> u32 {
@@ -6499,9 +6604,8 @@ mod tests {
         }))
         .expect("a request");
         let decoder = std::thread::spawn(move || {
-            for _ in 0..n {
-                let (_, _, mut out) =
-                    Output::new(decoding(queued.recv().expect("a job per choice")));
+            for job in decoding_all(queued.recv().expect("the request's work")) {
+                let (_, _, mut out) = Output::new(job);
                 out.begin(true);
                 let finish = generate_harmony(&mut out, reply)
                     .0

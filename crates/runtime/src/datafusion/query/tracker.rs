@@ -180,8 +180,13 @@ impl QueryTracker {
         if let Some(error_message) = &self.error_message {
             match &self.error_code {
                 Some(code @ ErrorCode::ResourcesExhausted) => {
+                    let reason = if error_message.contains(super::SPILL_LIMIT) {
+                        "spill limit reached"
+                    } else {
+                        "out of memory"
+                    };
                     tracing::warn!(
-                        "Query refused, out of memory ({code}): {}",
+                        "Query refused, {reason} ({code}): {}",
                         single_line(error_message)
                     );
                 }

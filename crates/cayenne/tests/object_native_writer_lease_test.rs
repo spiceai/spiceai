@@ -2241,7 +2241,47 @@ const LARGE_APPEND_ROWS: i64 = (1 << 20) + 1;
 // A unique Int64 key uses 12 bytes per row, so this run exceeds 32 MiB.
 const RANGED_RUN_ROWS: i64 = 3_000_000;
 
+/// How long the test waits for the writer process to reach a step while that
+/// process is still running. Every wait inside the writer is bounded, so this
+/// ceiling only ends a writer that hangs.
+const WRITER_STEP_TIMEOUT: Duration = Duration::from_secs(120);
+
 struct IndexTestWriter(Child);
+
+impl IndexTestWriter {
+    /// Waits for the writer process to signal `step`.
+    ///
+    /// A step can take the writer a long time: the large-run check writes and
+    /// indexes millions of rows first, and on a loaded machine that alone
+    /// outlasts a short fixed budget. So this keeps waiting while the writer
+    /// runs, and fails at once, with its exit status, if it exits without
+    /// signaling.
+    async fn wait_for_step(&mut self, directory: &FsPath, step: &str) {
+        let path = directory.join(step);
+        crate::common::lookup_index::poll_until(
+            WRITER_STEP_TIMEOUT,
+            Duration::from_millis(50),
+            async || {
+                // Read the exit status before the signal: a writer that signals
+                // and then exits is seen with its signal, never as a failure.
+                let exited = self.0.try_wait().expect("check the writer process");
+                if tokio::fs::try_exists(&path)
+                    .await
+                    .expect("check the writer's signal")
+                {
+                    return Ok(());
+                }
+                assert!(
+                    exited.is_none(),
+                    "the writer process exited ({exited:?}) without signaling {step}"
+                );
+                Err(())
+            },
+            |()| format!("the writer process is still running but never signaled {step}"),
+        )
+        .await;
+    }
+}
 
 impl Drop for IndexTestWriter {
     fn drop(&mut self) {
@@ -2766,7 +2806,7 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
             .spawn()
             .expect("start the writer process"),
     );
-    wait_for_index_test_step(path, "table-created").await;
+    writer.wait_for_step(path, "table-created").await;
 
     let objects = index_test_store(path);
     let initial_runs = if check.starts_with_saved_run() {
@@ -2839,7 +2879,7 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
         b.requests.gate_reads(is_lookup_run);
     }
     signal_index_test_step(path, "replica-open").await;
-    wait_for_index_test_step(path, "runs-registered").await;
+    writer.wait_for_step(path, "runs-registered").await;
 
     let last = if compact { 200 } else { 100 };
     if matches!(
@@ -2890,7 +2930,7 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
         ReplicaIndexCheck::Compaction => {
             let original_snapshot = replica.current_snapshot_id();
             signal_index_test_step(path, "replica-followed-inserts").await;
-            wait_for_index_test_step(path, "compaction-committed").await;
+            writer.wait_for_step(path, "compaction-committed").await;
             assert_replica_uses_committed_run(&b, &replica, 137).await;
             assert_eq!(b.count_and_sum().await, expected(1..=last));
             assert_ne!(replica.current_snapshot_id(), original_snapshot);
@@ -3003,7 +3043,7 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                     .await
                     .expect("the strict query's head was read and the run is in flight");
                 signal_index_test_step(path, "query-waiting").await;
-                wait_for_index_test_step(path, "head-moved").await;
+                writer.wait_for_step(path, "head-moved").await;
                 b.requests
                     .gate_reads(move |path| is_lookup_run(path) && path.as_ref() != loading_run);
             };
@@ -3380,7 +3420,9 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
                 replica.set_replica_view_lag(Duration::ZERO);
                 for version in 1..=3 {
                     signal_index_test_step(path, &format!("corrupt-checked-{}", version - 1)).await;
-                    wait_for_index_test_step(path, &format!("new-version-{version}")).await;
+                    writer
+                        .wait_for_step(path, &format!("new-version-{version}"))
+                        .await;
                     assert_replica_rows(&b, 100 + version).await;
                     assert_eq!(
                         full_gets(),
@@ -3503,7 +3545,7 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
             let before = registered_runs(&b, &table_id).await;
             assert_eq!(before.len(), 8);
             signal_index_test_step(path, "replica-followed-inserts").await;
-            wait_for_index_test_step(path, "merge-registered").await;
+            writer.wait_for_step(path, "merge-registered").await;
             assert_eq!(
                 b.count_and_sum().await,
                 expected(1..=9 * INDEX_MERGE_FILE_ROWS + 1)
@@ -3577,14 +3619,14 @@ async fn check_replica_saved_index(test_name: &str, check: ReplicaIndexCheck) {
             );
             assert_replica_index_writes(&b, &replica).await;
             signal_index_test_step(path, "replica-ready-for-takeover").await;
-            wait_for_index_test_step(path, "merge-unlisted").await;
+            writer.wait_for_step(path, "merge-unlisted").await;
             replica.set_replica_view_lag(Duration::ZERO);
             let before = replica
                 .follow_committed_revision()
                 .await
                 .expect("follow without the registration");
             signal_index_test_step(path, "replica-followed-unlisted").await;
-            wait_for_index_test_step(path, "merge-relisted").await;
+            writer.wait_for_step(path, "merge-relisted").await;
             let after = replica
                 .follow_committed_revision()
                 .await
