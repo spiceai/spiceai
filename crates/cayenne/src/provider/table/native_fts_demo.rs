@@ -1679,7 +1679,7 @@ async fn read_file(
 mod tests {
     use std::sync::Arc;
 
-    use arrow::array::{ArrayRef, Int64Array, RecordBatch};
+    use arrow::array::{Array as _, ArrayRef, Int64Array, RecordBatch};
 
     use super::{LiveFile, ObjectMeta, files_failing_statistics};
 
@@ -1788,7 +1788,6 @@ mod tests {
             arranged(&hits, &sources, 3),
             [(vec![25, 12, 21], 0..3), (vec![17], 3..4)]
         );
-        use arrow::array::Array as _;
         let scores = hits.scores(1..3);
         assert_eq!(
             scores

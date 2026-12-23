@@ -1065,8 +1065,8 @@ async fn required_terms_limit_the_other_listings_across_blocks() {
     const ROWS: u64 = 1000;
     const RARE: [u64; 5] = [5, 7, 300, 301, 999];
     const DELETED: [u64; 2] = [7, 300];
-    let blue = |row: u64| row % 7 == 0;
-    let green = |row: u64| row % 3 == 0;
+    let blue = |row: u64| row.is_multiple_of(7);
+    let green = |row: u64| row.is_multiple_of(3);
     let rare = |row: u64| RARE.contains(&row);
     let texts = (0..ROWS)
         .map(|row| {
