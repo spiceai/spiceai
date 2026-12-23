@@ -30,14 +30,17 @@ use cayenne_text_search::query::{
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::Statistics;
 use datafusion::datasource::TableType;
+use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use roaring::RoaringBitmap;
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
@@ -177,8 +180,8 @@ fn invalid(message: &str) -> DataFusionError {
 
 /// One data file of a scan view, as the native search reads it.
 struct LiveFile {
-    /// The file's object path in the table's store.
-    location: Path,
+    /// The file's object in the table's store, with the size the scan view recorded.
+    object: ObjectMeta,
     /// Its physical row count, from the manifest.
     row_count: u64,
     /// Its deleted physical row numbers, ascending.
@@ -272,7 +275,7 @@ impl NativeTextQuery {
                     .clone()
                     .or_else(|| statistics.get(&location).cloned());
                 let file = LiveFile {
-                    location,
+                    object: file.object_meta.clone(),
                     row_count,
                     deleted,
                     statistics: file_statistics,
@@ -401,7 +404,14 @@ impl NativeTextQuery {
             .as_any()
             .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
             .ok_or_else(|| invalid("Native text search needs the object-native catalog"))?;
-        let store = &table.require_object_store().map_err(external)?.store;
+        let store_config = table.require_object_store().map_err(external)?;
+        let store = &store_config.store;
+        let data = DataFiles {
+            table: Arc::clone(table),
+            runtime_env: Arc::clone(state.runtime_env()),
+            store: Arc::clone(store),
+            url: ListingTableUrl::parse(store_config.url.as_str())?.object_store(),
+        };
         // The view pins the files it captured until it is dropped, after the
         // hits are read back.
         let (reuse, confirm_head) = table.prepare_scan(state, &[]).await?;
@@ -500,7 +510,7 @@ impl NativeTextQuery {
             // read, and once `limit` rows pass, the rest are not read.
             Hits::Matched(files) => {
                 let mut files = self
-                    .filter_hits(state, store, &live, files, filters, limit)
+                    .filter_hits(state, &data, &live, files, filters, limit)
                     .await?;
                 if let Some(limit) = limit {
                     truncate_file_hits(&mut files, limit);
@@ -509,7 +519,7 @@ impl NativeTextQuery {
             }
             scored @ Hits::Scored { .. } => scored,
         };
-        let batches = self.hydrate(store, &live, &hits, projection).await?;
+        let batches = self.hydrate(&data, &live, &hits, projection).await?;
         drop(view);
         Ok(batches)
     }
@@ -521,7 +531,7 @@ impl NativeTextQuery {
     async fn filter_hits(
         &self,
         state: &dyn Session,
-        store: &Arc<dyn ObjectStore>,
+        data: &DataFiles,
         live: &BTreeMap<String, LiveFile>,
         hits: Vec<FileHits>,
         filters: &[Expr],
@@ -552,20 +562,17 @@ impl NativeTextQuery {
         // One read per file, of the filter columns only.
         let mut reads = Vec::with_capacity(hits.len());
         for file in hits {
-            let location = live_location(live, &file.file)?;
-            reads.push((file, location));
+            let object = live_object(live, &file.file)?;
+            reads.push((file, object));
         }
         let mut files = futures::stream::iter(reads)
-            .map(|(hits, location)| {
-                let table = Arc::clone(&self.table);
-                let store = Arc::clone(store);
+            .map(|(hits, object)| {
+                let data = data.clone();
                 let fields = fields.clone();
                 let schema = Arc::clone(&filter_schema);
                 let physical = Arc::clone(&physical);
                 async move {
-                    let batch =
-                        read_hit_rows(&table, &store, &location, &fields, &schema, &hits.rows)
-                            .await?;
+                    let batch = read_hit_rows(&data, &object, &fields, &schema, &hits.rows).await?;
                     let mask = physical.evaluate(&batch)?.into_array(batch.num_rows())?;
                     let mask = mask
                         .as_boolean_opt()
@@ -604,7 +611,7 @@ impl NativeTextQuery {
     /// hit; reads no data file when no table column is projected.
     async fn hydrate(
         &self,
-        store: &Arc<dyn ObjectStore>,
+        data: &DataFiles,
         live: &BTreeMap<String, LiveFile>,
         hits: &Hits,
         projection: Option<&Vec<usize>>,
@@ -660,22 +667,18 @@ impl NativeTextQuery {
         let files = hits.files();
         let mut reads = Vec::with_capacity(files.len());
         for (file, rows) in &files {
-            reads.push((live_location(live, file)?, rows.clone()));
+            reads.push((live_object(live, file)?, rows.clone()));
         }
-        let sources: Vec<RecordBatch> =
-            futures::stream::iter(reads)
-                .map(|(location, rows)| {
-                    let table = Arc::clone(&self.table);
-                    let store = Arc::clone(store);
-                    let fields = fields.clone();
-                    let schema = Arc::clone(&schema);
-                    async move {
-                        read_hit_rows(&table, &store, &location, &fields, &schema, &rows).await
-                    }
-                })
-                .buffered(self.config.hydrate_concurrency.get())
-                .try_collect()
-                .await?;
+        let sources: Vec<RecordBatch> = futures::stream::iter(reads)
+            .map(|(object, rows)| {
+                let data = data.clone();
+                let fields = fields.clone();
+                let schema = Arc::clone(&schema);
+                async move { read_hit_rows(&data, &object, &fields, &schema, &rows).await }
+            })
+            .buffered(self.config.hydrate_concurrency.get())
+            .try_collect()
+            .await?;
         arrange(hits, &files, &sources, output_batch_rows)?
             .into_iter()
             .map(|(batch, range)| assemble(batch.columns().to_vec(), range))
@@ -875,25 +878,35 @@ fn file_index(file: u32) -> Result<usize> {
     usize::try_from(file).map_err(|_| invalid("Native text hit file is out of range"))
 }
 
-/// The object path of a file the scan reads.
-fn live_location(live: &BTreeMap<String, LiveFile>, file: &str) -> Result<Path> {
+/// The object of a file the scan reads.
+fn live_object(live: &BTreeMap<String, LiveFile>, file: &str) -> Result<ObjectMeta> {
     Ok(live
         .get(file)
         .ok_or_else(|| invalid("Native text hit names a file the scan does not read"))?
-        .location
+        .object
         .clone())
 }
 
-/// The hit `rows` of `fields` of the Vortex file at `location`, as one batch of `schema`.
+/// How the native search opens the table's data files: as its scans do, at the recorded
+/// size, through the same footer and segment caches.
+#[derive(Clone)]
+struct DataFiles {
+    table: Arc<CayenneTableProvider>,
+    runtime_env: Arc<RuntimeEnv>,
+    store: Arc<dyn ObjectStore>,
+    /// The URL the table's scans read `store` under; it keys the shared caches.
+    url: ObjectStoreUrl,
+}
+
+/// The hit `rows` of `fields` of the Vortex file `object`, as one batch of `schema`.
 async fn read_hit_rows(
-    table: &CayenneTableProvider,
-    store: &Arc<dyn ObjectStore>,
-    location: &Path,
+    data: &DataFiles,
+    object: &ObjectMeta,
     fields: &Fields,
     schema: &SchemaRef,
     rows: &RoaringBitmap,
 ) -> Result<RecordBatch> {
-    let batches = read_file_rows(table, store, location, fields, rows).await?;
+    let batches = read_file_rows(data, object, fields, rows).await?;
     let batch = arrow::compute::concat_batches(schema, &batches)?;
     if batch.num_rows() as u64 != rows.len() {
         return Err(invalid("Native text hit points outside its Vortex file"));
@@ -1153,21 +1166,19 @@ async fn live_field_bytes(
     Ok(sum)
 }
 
-/// The rows `rows` of `fields` of the Vortex file at `path`, in row order. Vortex reads only
+/// The rows `rows` of `fields` of the Vortex file `object`, in row order. Vortex reads only
 /// the segments that hold those rows.
 async fn read_file_rows(
-    table: &CayenneTableProvider,
-    store: &Arc<dyn ObjectStore>,
-    path: &Path,
+    data: &DataFiles,
+    object: &ObjectMeta,
     fields: &Fields,
     rows: &RoaringBitmap,
 ) -> Result<Vec<RecordBatch>> {
-    let session = table.context.file_format().session().clone();
-    let file = session
-        .open_options()
-        .open_object_store(store, path.clone())
-        .await
-        .map_err(external)?;
+    let format = data.table.context.file_format();
+    let session = format.session().clone();
+    let file = format
+        .open_file(&data.runtime_env, &data.store, &data.url, object)
+        .await?;
     let projection = vortex::expr::pack(
         fields.iter().map(|field| {
             (
@@ -1315,7 +1326,13 @@ mod tests {
             }))
         };
         let file = |statistics| LiveFile {
-            location: Path::from("f"),
+            object: ObjectMeta {
+                location: Path::from("f"),
+                last_modified: chrono::DateTime::<chrono::Utc>::MIN_UTC,
+                size: 0,
+                e_tag: None,
+                version: None,
+            },
             row_count: 3,
             deleted: Vec::new(),
             statistics,
