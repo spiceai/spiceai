@@ -454,9 +454,14 @@ impl DatasetState {
             let Some(Kind::Prepare(prepare)) = &action.kind else {
                 continue;
             };
-            let Ok(record) = Record::decode(prepare.actions.as_slice()) else {
-                continue;
-            };
+            // `applied` already refused a `Prepare` whose record does not
+            // decode; refuse it here too rather than skip its check.
+            let record =
+                Record::decode(prepare.actions.as_slice()).map_err(|error| ApplyError::Guard {
+                    action: "Prepare",
+                    table_id: prepare.txn.clone(),
+                    guard: format!("prepared actions decode: {error}"),
+                })?;
             // The check reads only the vectors a record adds.
             if !record.actions.iter().any(|action| {
                 matches!(
