@@ -422,7 +422,10 @@ def check_ci_role_jobs(document: dict) -> list[str]:
 SHARED_BUILD_CACHES = ("$/.github/actions/setup-sccache", "spiceai/spiceio/.github/actions/setup")
 # A test archive run by a job whose token can write the repository is held to the same rule: on
 # trunk that job would run, with that token, what an object another ref cached compiled into.
-TEST_ARCHIVE_RUN = re.compile(r"\bnextest\s+run\b[^;&|]*--archive-file\b")
+# A step runs an archive when its commands hold both; where in the script does not matter.
+NEXTEST_RUN = re.compile(r"\bnextest\s+run\b")
+ARCHIVE_FILE = re.compile(r"--archive-file\b")
+LINE_CONTINUATION = re.compile(r"\\\n")
 OFF_TRUNK = re.compile(r"github\.ref\s*!=\s*'refs/heads/trunk'")
 
 
@@ -601,22 +604,58 @@ def _action_python_installs(steps: object) -> list[str]:
     return problems
 
 
-def _runs_a_test_archive_with_a_write_token(job: object) -> bool:
-    """Whether the job runs a nextest archive while its token can write the repository."""
-    if not isinstance(job, dict):
-        return False
-    permissions = job.get("permissions")
-    writes = permissions == "write-all" or (isinstance(permissions, dict) and str(permissions.get("contents")) == "write")
-    return writes and any(TEST_ARCHIVE_RUN.search(str(step.get("run", ""))) for step in _steps(job))
+def _token_can_write_the_repository(job: dict, workflow_permissions: object) -> bool:
+    """Whether the job's token may write repository contents.
+
+    A job without `permissions:` gets the workflow's, and a workflow without them gets the
+    repository's default, which this cannot read, so it counts as write.
+    """
+    permissions = job.get("permissions", workflow_permissions)
+    if permissions is None or permissions == "write-all":
+        return True
+    return isinstance(permissions, dict) and str(permissions.get("contents")) == "write"
 
 
-def check_attested_builds(jobs: dict) -> list[str]:
+def _commands(script: str) -> str:
+    """A step's script as the shell reads it: continued lines joined, comment lines left out."""
+    joined = LINE_CONTINUATION.sub("", script)
+    return "\n".join(line for line in joined.splitlines() if not line.lstrip().startswith("#"))
+
+
+def _runs_a_test_archive(job: object) -> bool:
+    """Whether a step of the job runs a nextest archive."""
+    return any(
+        NEXTEST_RUN.search(commands) and ARCHIVE_FILE.search(commands)
+        for commands in (_commands(str(step.get("run", ""))) for step in _steps(job))
+    )
+
+
+def _needed(jobs: dict, name: str) -> list[str]:
+    """Every job `name` waits for, through any number of `needs`."""
+    found: list[str] = []
+    queue = [name]
+    while queue:
+        job = jobs.get(queue.pop())
+        needs = (job.get("needs") if isinstance(job, dict) else None) or []
+        for need in [needs] if isinstance(needs, str) else needs:
+            if str(need) not in found:
+                found.append(str(need))
+                queue.append(str(need))
+    return found
+
+
+def check_attested_builds(jobs: dict, workflow_permissions: object = None) -> list[str]:
     """Report a build that sets up a shared build cache on trunk and whose output is attested,
     or is a test archive that a job runs with a token that can write the repository.
 
     An attested build is a job that attests its own output, or a job that an attesting job
     `needs`: an attest job of its own signs what the build job it waits on built. A job that
-    runs a test archive runs what the jobs it `needs` built.
+    runs a test archive runs what a job it waits for built, so every job it waits for, through
+    any number of `needs`, is held to the rule. Which of those jobs' files reach the archive is
+    not something this can see, so all of them are held.
+
+    Not followed: an archive the job builds itself or gets from another workflow (a call, the
+    store), and an archive option that a variable, an action or another file supplies.
     """
     attested: dict[str, str] = {}
     for name, job in jobs.items():
@@ -627,11 +666,12 @@ def check_attested_builds(jobs: dict) -> list[str]:
         for need in [needs] if isinstance(needs, str) else needs:
             attested.setdefault(str(need), f"job `{need}`'s output is attested by job `{name}`")
     for name, job in jobs.items():
-        if not _runs_a_test_archive_with_a_write_token(job):
+        if not (isinstance(job, dict) and _runs_a_test_archive(job) and _token_can_write_the_repository(job, workflow_permissions)):
             continue
-        needs = job.get("needs") or []
-        for need in [needs] if isinstance(needs, str) else needs:
-            attested.setdefault(str(need), f"job `{name}` runs the test archive job `{need}` builds, with `contents: write`")
+        for need in _needed(jobs, name):
+            attested.setdefault(
+                need, f"job `{name}` runs a test archive with a token that can write the repository, and waits for job `{need}`"
+            )
     problems = []
     for name, why in attested.items():
         for position, step in enumerate(_steps(jobs.get(name)), start=1):
@@ -1010,7 +1050,7 @@ def check_workflow(text: str) -> list[str]:
         problems.extend(check_suite_visibility(jobs, is_scheduled(document)))
         problems.extend(check_untrusted_expansions(document, jobs))
         problems.extend(check_ci_role_jobs(document))
-        problems.extend(check_attested_builds(jobs))
+        problems.extend(check_attested_builds(jobs, document.get("permissions")))
         problems.extend(check_share_off_trunk(jobs))
         problems.extend(check_app_store_credentials(jobs))
         problems.extend(check_mac_store_credentials(jobs))
