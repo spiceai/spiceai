@@ -210,6 +210,13 @@ async fn embeddinggemma2_rejects_incompatible_checkpoints() {
             .expect_err("invalid override");
         assert!(err.to_string().contains(cause), "{err}");
     }
+    config["text_config"]["per_layer_config"] = serde_json::json!({"1": original});
+    config["text_config"]["layer_types"][1] = serde_json::json!("sliding_attention");
+    std::fs::write(temp.path().join("config.json"), config.to_string()).expect("write layout");
+    let err = TeiEmbed::from_dir(temp.path(), None, None, None)
+        .await
+        .expect_err("sliding final layer");
+    assert!(err.to_string().contains("full_attention"), "{err}");
     std::fs::copy(dir.join("config.json"), temp.path().join("config.json"))
         .expect("restore config");
     std::fs::write(temp.path().join("model.safetensors"), b"invalid").expect("invalid weights");
@@ -274,6 +281,18 @@ async fn embeddinggemma2_respects_checkpoint_defaults() {
             .expect_err("incompatible pooling");
         assert!(err.to_string().contains("requires mean pooling"), "{err}");
     }
+    // Explicit settings take precedence over both checkpoint defaults.
+    let model = TeiEmbed::from_dir(dir, Some(tei_backend::Pool::Mean), Some(7), None)
+        .await
+        .expect("explicit mean pooling");
+    let samples: [Sample; 3] =
+        serde_json::from_str(include_str!("fixtures/embeddinggemma2/reference.json"))
+            .expect("reference");
+    let vectors = model
+        .embed(EmbeddingInput::String(samples[0].text.clone()))
+        .await
+        .expect("explicit limit");
+    compare(&vectors[0], &samples[0].vector);
 }
 
 #[tokio::test]

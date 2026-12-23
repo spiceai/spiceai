@@ -21,6 +21,7 @@ use candle_nn::VarBuilder;
 use serde::Deserialize;
 use snafu::ResultExt;
 use std::{path::Path, sync::Arc, time::Instant};
+use tei_backend::Pool;
 use tei_backend_core::BackendError;
 use tei_core::{
     TextEmbeddingsError,
@@ -64,10 +65,17 @@ impl Encoder {
         tokenizer: Tokenizer,
         max_tokens: usize,
         truncation: Option<TruncationDirection>,
+        pooling: Option<Pool>,
     ) -> Result<(Self, i32, Tokenizer)> {
         let root = root.to_owned();
         tokio::task::spawn_blocking(move || -> candle_core::Result<_> {
-            validate_pooling(&root)?;
+            match pooling {
+                Some(Pool::Mean) => {}
+                Some(_) => candle_core::bail!(
+                    "EmbeddingGemma 2 requires mean pooling. Remove `pooling` or set it to `mean`."
+                ),
+                None => validate_pooling(&root)?,
+            }
             // Keep the chunker's tokenizer untruncated. Applying a character
             // limit before left truncation can silently discard the suffix.
             let mut inference_tokenizer = tokenizer.clone();

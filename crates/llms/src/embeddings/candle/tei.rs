@@ -166,37 +166,37 @@ impl TeiEmbed {
     ) -> Result<Self> {
         // Reads config.json / the sentence-transformers config and parses
         // tokenizer.json on a blocking thread (see `load_tokenization`).
-        let (tokenizer, config, token) = match load_tokenization(root, max_seq_length_overwrite)
-            .await?
-        {
-            LoadedTokenization::Tei {
-                tokenizer,
-                config,
-                tokenization,
-            } => (tokenizer, config, tokenization),
-            LoadedTokenization::Gemma {
-                tokenizer,
-                config,
-                max_tokens,
-            } => {
-                if pooling_overwrite.is_some_and(|pool| pool != Pool::Mean) {
-                    return Err(Error::FailedToInstantiateEmbeddingModel {
-                        source: "EmbeddingGemma 2 requires mean pooling. Remove `pooling` or set it to `mean`.".into(),
+        let (tokenizer, config, token) =
+            match load_tokenization(root, max_seq_length_overwrite).await? {
+                LoadedTokenization::Tei {
+                    tokenizer,
+                    config,
+                    tokenization,
+                } => (tokenizer, config, tokenization),
+                LoadedTokenization::Gemma {
+                    tokenizer,
+                    config,
+                    max_tokens,
+                } => {
+                    let (encoder, model_size, tokenizer) = super::gemma2::Encoder::load(
+                        root,
+                        *config,
+                        tokenizer,
+                        max_tokens,
+                        truncation,
+                        pooling_overwrite,
+                    )
+                    .await?;
+                    return Ok(Self {
+                        infer: Encoder::Gemma(encoder),
+                        model_size,
+                        tok: Arc::new(tokenizer),
+                        truncation,
+                        cache: None,
+                        cache_model_id: None,
                     });
                 }
-                let (encoder, model_size, tokenizer) =
-                    super::gemma2::Encoder::load(root, *config, tokenizer, max_tokens, truncation)
-                        .await?;
-                return Ok(Self {
-                    infer: Encoder::Gemma(encoder),
-                    model_size,
-                    tok: Arc::new(tokenizer),
-                    truncation,
-                    cache: None,
-                    cache_model_id: None,
-                });
-            }
-        };
+            };
 
         // Load [`Backend`]
         // `params.pooling` wins, then the model's `1_Pooling/config.json` (as

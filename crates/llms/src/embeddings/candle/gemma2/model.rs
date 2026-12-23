@@ -94,6 +94,11 @@ impl Config {
         if self.layer_types.len() != self.num_hidden_layers || self.num_hidden_layers == 0 {
             candle_core::bail!("Expected one layer_types entry per hidden layer")
         }
+        // Transformers forces this layer to full attention. Reject a
+        // conflicting layout so the checkpoint cannot change the result.
+        if self.layer_types.last() != Some(&Attention::FullAttention) {
+            candle_core::bail!("Expected full_attention in the final EmbeddingGemma 2 text layer")
+        }
         for (name, value) in [
             ("sliding_window", self.sliding_window),
             ("num_attention_heads", self.num_attention_heads),
