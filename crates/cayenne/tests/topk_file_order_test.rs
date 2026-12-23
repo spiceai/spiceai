@@ -45,6 +45,7 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, collect,
 use datafusion::prelude::{SessionContext, col, lit};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::source::DataSourceExec;
+use runtime_datafusion::execution_plan::schema_cast::SchemaCastScanExec;
 use runtime_datafusion::session_config::get_df_default_config;
 
 use crate::common;
@@ -313,8 +314,9 @@ fn with_projection_below_the_merge(
 }
 
 test_on_data_store!(a_top_k_whose_filter_compares_unlike_its_sort_keeps_its_plan);
-/// The filter takes -0.0 and 0.0 for equal and orders a null inside a list its own way,
-/// so with such a sort column the rows it drops would depend on the order they arrive in.
+/// The filter takes -0.0 and 0.0 for equal, orders a null inside a list its own way, and
+/// may round the value it compares a cast column with. The rows it drops would then
+/// depend on the order they arrive in.
 async fn a_top_k_whose_filter_compares_unlike_its_sort_keeps_its_plan(
     fixture: common::TestFixture,
 ) -> TestResult<()> {
@@ -323,21 +325,44 @@ async fn a_top_k_whose_filter_compares_unlike_its_sort_keeps_its_plan(
     for n in 0..6_i64 {
         common::insert_batch(&table, batch([(Some(n), None, n)])).await?;
     }
-    for order in [
-        "float, id",
-        "ts DESC, float, id",
-        "ts DESC, arrow_cast(float, 'Dictionary(Int32, Float64)'), id",
-        "ts DESC, make_array(id), id",
+    let by = |order: &str| format!("SELECT id FROM {TABLE} ORDER BY {order} LIMIT 2");
+    for sql in [
+        by("float, id"),
+        by("ts DESC, float, id"),
+        by("ts DESC, arrow_cast(float, 'Dictionary(Int32, Float64)'), id"),
+        by("ts DESC, make_array(id), id"),
+        by("ts DESC, arrow_cast(id, 'Int32')"),
+        // One branch casts the column that the other sorts by as it is.
+        format!(
+            "SELECT id FROM (SELECT arrow_cast(id, 'Int32') AS n, id FROM {TABLE} \
+             UNION ALL SELECT id AS n, id FROM {TABLE}) ORDER BY n, id LIMIT 2"
+        ),
     ] {
-        let sql = format!("SELECT id FROM {TABLE} ORDER BY {order} LIMIT 2");
         let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
-        assert_eq!(heaps(&plan), [true], "ORDER BY {order}, before the rule");
+        assert_eq!(heaps(&plan), [true], "{sql}, before the rule");
         assert_unchanged(&plan)?;
     }
-    let sql = "SELECT id FROM topk ORDER BY ts DESC, arrow_cast(name, 'Dictionary(Int32, Utf8)'), id LIMIT 2";
-    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
-    let after = CayenneTopKFileOrder::new().optimize(plan, &ConfigOptions::default())?;
-    assert_eq!(heaps(&after), [false], "strings compare as they sort");
+    // The projection between the merge and the sort changes nothing.
+    let plan = ctx.sql(&by("ts DESC, name, id")).await?;
+    let plan = plan.create_physical_plan().await?;
+    let optimize = |plan| CayenneTopKFileOrder::new().optimize(plan, &ConfigOptions::default());
+    assert_eq!(heaps(&optimize(Arc::clone(&plan))?), [false], "same types");
+    // A table that stores its times in another unit than it shows.
+    let shown = Schema::new(vec![
+        Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("id", DataType::Int64, false),
+    ]);
+    let shown = Arc::new(shown);
+    let plan = plan.transform_up(|node| {
+        Ok(if node.is::<DataSourceExec>() {
+            Transformed::yes(Arc::new(SchemaCastScanExec::new(node, Arc::clone(&shown))) as _)
+        } else {
+            Transformed::no(node)
+        })
+    })?;
+    assert!(plan.transformed, "no scan");
+    assert_unchanged(&plan.data)?;
     Ok(())
 }
 

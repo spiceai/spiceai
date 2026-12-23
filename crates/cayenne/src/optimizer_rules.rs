@@ -404,38 +404,68 @@ fn files_best_first(
     })
 }
 
-/// Whether a comparison orders the values of a type as a sort does. It takes -0.0 and
-/// 0.0 for equal, which a sort does not, and orders a null inside a list its own way.
+/// Whether a comparison orders the values of a type as a sort does. For floats it does
+/// not, because -0.0 and 0.0 are equal to it, nor for a null inside a list.
 fn compares_as_it_sorts(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Dictionary(_, values) => compares_as_it_sorts(values),
-        _ => {
-            data_type.is_integer()
-                || data_type.is_decimal()
-                || data_type.is_temporal()
-                || data_type.is_string()
-        }
-    }
+    data_type.is_integer()
+        || data_type.is_decimal()
+        || data_type.is_temporal()
+        || data_type.is_string()
 }
 
 /// The id of the dynamic filter a top-K produces. `None` for a full sort, and for one
-/// whose filter may compare a sort column unlike the sort does: the rows it drops would
-/// then depend on the order they arrive in.
+/// whose filter may compare rows unlike the sort does: the rows it drops would then
+/// depend on the order they arrive in.
 fn top_k_filter(sort: &SortExec) -> Option<u64> {
     let schema = sort.input().schema();
-    let mut types = sort.expr().iter().map(|by| by.expr.data_type(&schema));
-    if !types.all(|data_type| data_type.is_ok_and(|data_type| compares_as_it_sorts(&data_type))) {
-        return None;
-    }
-    sort.dynamic_expressions_produced()
-        .first()
-        .and_then(|filter| filter.expression_id())
+    let types = sort.expr().iter().map(|by| by.expr.data_type(&schema));
+    let types = types.collect::<Result<Vec<_>>>().ok()?;
+    let produced = sort.dynamic_expressions_produced();
+    let filter = produced.first()?.expression_id()?;
+    let alike = types.iter().all(compares_as_it_sorts)
+        && scans_compare_columns_of(sort.input(), filter, &types).ok()?;
+    alike.then_some(filter)
+}
+
+/// Whether each scan in `plan` that holds the top-K filter `filter` compares columns of
+/// its table that have the `types` the top-K sorts by. A scan that has to cast a column
+/// may round the value it compares the column with, and skip a file that holds a result.
+fn scans_compare_columns_of(
+    plan: &Arc<dyn ExecutionPlan>,
+    filter: u64,
+    types: &[DataType],
+) -> Result<bool> {
+    let mut alike = true;
+    plan.apply(|scan| {
+        if !scan.children().is_empty() {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        let table = vortex_scan(scan).map(|(_, source)| source.table_schema().table_schema());
+        scan.apply_expressions(&mut |root| {
+            root.apply(|expr| {
+                if expr.expression_id() != Some(filter) {
+                    return Ok(TreeNodeRecursion::Continue);
+                }
+                let compared = expr.children().into_iter().map(|child| {
+                    let column = child.downcast_ref::<Column>()?;
+                    Some(table?.fields().get(column.index())?.data_type())
+                });
+                alike &= compared.eq(types.iter().map(Some));
+                Ok(TreeNodeRecursion::Jump)
+            })
+        })?;
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(alike)
 }
 
 /// The top-K that `plan` runs in each of its partitions, when a Cayenne scan holds its
 /// filter. Only nodes that return every row of their one input may stand above it.
 fn top_k_of_each_partition(plan: &Arc<dyn ExecutionPlan>) -> Option<&SortExec> {
-    if plan.is::<CayenneAccelerationExec>() || plan.is::<SchemaCastScanExec>() {
+    if plan.is::<CayenneAccelerationExec>()
+        || plan.is::<SchemaCastScanExec>()
+        || plan.is::<ProjectionExec>()
+    {
         let [child] = plan.children()[..] else {
             return None;
         };
