@@ -300,6 +300,11 @@ impl IndexedUpsertValidation {
         {
             return false;
         }
+        // Re-insert markers are ignored, as the scan ignores them whenever a
+        // protected snapshot exists: the replacement row is then in that snapshot,
+        // and the main files hold only the version it superseded. With no
+        // protected snapshot the scan honors them, so capture declines a table
+        // that has any.
         let tombstone = match &self.input.deletion_snapshot {
             PkDeletionSnapshot::Int64Pk { tombstones } => int64.and_then(|key| tombstones.get(key)),
             PkDeletionSnapshot::RowConverterBased { tombstones } => tombstones.get(key),
@@ -860,6 +865,10 @@ impl CayenneTableProvider {
         {
             return Ok(self.indexed_validation_declined("key column type"));
         }
+        // Without a configured index there is nothing to capture for.
+        if self.lookup_index.is_none() {
+            return Ok(self.indexed_validation_declined("no lookup index"));
+        }
         // A publish that lands between the capture and the fence (a checkpoint,
         // a compaction, another write's files) advances the version; capture
         // again rather than give this write to a keyset rebuild.
@@ -906,10 +915,6 @@ impl CayenneTableProvider {
         {
             return Ok(self.indexed_validation_declined("deletion state"));
         }
-        let staged_keys = self.snapshot_inflight_staged_pk_keys();
-        // The inline rows a keyset rebuild folds in: while a write's inline rows
-        // are not yet published, the writer's view, so they are checked too.
-        let inlined = self.keyset_inlined_entries().await?;
         let Some(index) = &input.lookup_index else {
             return Ok(self.indexed_validation_declined("no lookup index"));
         };
@@ -920,6 +925,11 @@ impl CayenneTableProvider {
         let Some((shape, exact)) = index.upsert_primary_key_shape(&key) else {
             return Ok(self.indexed_validation_declined("index shape"));
         };
+        // Read under the fence still held, with the captured snapshot.
+        let staged_keys = self.snapshot_inflight_staged_pk_keys();
+        // The inline rows a keyset rebuild folds in: while a write's inline rows
+        // are not yet published, the writer's view, so they are checked too.
+        let inlined = self.keyset_inlined_entries().await?;
         let reservation = MemoryConsumer::new("Cayenne indexed upsert files")
             .register(&self.context.runtime_env().memory_pool);
         let budget = self.effective_single_keyset_budget();
