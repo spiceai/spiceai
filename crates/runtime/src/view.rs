@@ -407,8 +407,9 @@ pub(crate) async fn prepare_view(
         }
     }
 
-    // Configure full-text search
-    if view.has_full_text_column() {
+    // Configure full-text search. Cayenne's native index needs no wrapper: the
+    // acceleration writes and reads it, as for a dataset.
+    if view.has_full_text_column() && !view.uses_native_full_text(view.runtime.cayenne_vnext()) {
         tbl_provider =
             add_full_text_search_to_table(&tbl_provider, &view.columns, &view.name, false)?
                 as Arc<dyn TableProvider>;

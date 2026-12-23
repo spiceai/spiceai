@@ -25,11 +25,9 @@ sources:
 variants:
   sqlite: {}
   # The prototype object-native Cayenne metastore (`runtime.params.cayenne_vnext`),
-  # which a release ignores. It does not hold partitioned datasets yet (#15996),
-  # so `part` is unpartitioned here.
+  # which a release ignores.
   object-native:
     spicepod: { runtime: { params: { cayenne_vnext: enabled } } }
-    datasets: { part: { acceleration: { partition_by: null } } }
 
 spicepod:
   version: v1

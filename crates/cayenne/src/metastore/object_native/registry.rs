@@ -1185,7 +1185,7 @@ impl ObjectNativeCatalog {
         key: &str,
         counters: &[(String, i64)],
     ) -> CatalogResult<Option<String>> {
-        self.add_new_snapshot_files_and_advance_counters_under(files, None, &[(key, counters)])
+        self.add_new_snapshot_files_and_advance_counters_under(files, &[], &[(key, counters)], None)
             .await
     }
 
@@ -1193,13 +1193,20 @@ impl ObjectNativeCatalog {
     /// under several keys, `(key, counters)`, each of which must name the
     /// files' dataset: the files, every counter, and the full-text run over
     /// the files (when given) commit together, or none.
+    ///
+    /// With `gate`, the write gate of the table that checked the files,
+    /// nothing commits unless the gate allows the write when the files are
+    /// recorded, under the log: after a takeover since that table opened,
+    /// another instance may have removed files its checks covered.
     /// # Errors
-    /// As [`Self::add_new_snapshot_files_and_advance_counters`], for any key.
+    /// As [`Self::add_new_snapshot_files_and_advance_counters`], for any key,
+    /// and the gate's refusal when it no longer allows the write.
     pub async fn add_new_snapshot_files_and_advance_counters_under(
         &self,
         files: &[crate::metadata::SnapshotFile],
-        full_text_run: Option<&crate::metadata::IndexRunRecord>,
+        full_text_runs: &[crate::metadata::IndexRunRecord],
         groups: &[(&str, &[(String, i64)])],
+        gate: Option<&crate::catalog::DataWriteGate>,
     ) -> CatalogResult<Option<String>> {
         let Some(first) = files.first() else {
             return Err(invalid(format!(
@@ -1226,8 +1233,9 @@ impl ObjectNativeCatalog {
             .add_new_snapshot_files_and_advance_counters(
                 &first.table_id,
                 files,
-                full_text_run,
+                full_text_runs,
                 groups,
+                gate,
             )
             .await
     }
@@ -2048,6 +2056,26 @@ impl ObjectNativeCatalog {
         &self,
         table_id: &str,
     ) -> crate::catalog::CatalogResult<()> {
+        self.settle_table_once_readable(table_id).await?;
+        self.for_table(table_id)
+            .reopens
+            .send_modify(|requests| *requests = requests.wrapping_add(1));
+        Ok(())
+    }
+
+    /// Settle every change of table `table_id` that is buffered or in
+    /// flight, committed or failed, then read its log's state back, so a
+    /// table opened afterwards sees every change of it that committed and
+    /// none can land later. [`Self::reopen_table_once_readable`] without the
+    /// request to reopen, for a table that is being replaced already.
+    ///
+    /// # Errors
+    ///
+    /// Returns the read's error while the log still cannot serve reads.
+    pub async fn settle_table_once_readable(
+        &self,
+        table_id: &str,
+    ) -> crate::catalog::CatalogResult<()> {
         let domain = self.for_table(table_id);
         // Its outcome does not matter here: a change that failed will never
         // commit, and a log stopped by an unknown outcome is read back below.
@@ -2059,9 +2087,6 @@ impl ObjectNativeCatalog {
             );
         }
         domain.read().await?;
-        domain
-            .reopens
-            .send_modify(|requests| *requests = requests.wrapping_add(1));
         Ok(())
     }
 

@@ -131,6 +131,37 @@ impl Fixture {
         catalog: NativeCatalogConfig,
         key: Vec<crate::provider::partition_key::PartitionKeyField>,
     ) -> Self {
+        Self::built(name, ctx, config, bucket, catalog, key, Vec::new()).await
+    }
+
+    /// [`Self::with_config`], maintaining the aggregates `aggregates`.
+    async fn with_aggregates(
+        name: &'static str,
+        ctx: &SessionContext,
+        config: VortexConfig,
+        aggregates: Vec<crate::maintained_aggregate::MaintainedAggregateSpec>,
+    ) -> Self {
+        Self::built(
+            name,
+            ctx,
+            config,
+            Arc::new(InMemory::new()),
+            NativeCatalogConfig::default(),
+            Vec::new(),
+            aggregates,
+        )
+        .await
+    }
+
+    async fn built(
+        name: &'static str,
+        ctx: &SessionContext,
+        config: VortexConfig,
+        bucket: Arc<dyn ObjectStore>,
+        catalog: NativeCatalogConfig,
+        key: Vec<crate::provider::partition_key::PartitionKeyField>,
+        aggregates: Vec<crate::maintained_aggregate::MaintainedAggregateSpec>,
+    ) -> Self {
         let catalog = open_catalog_with(&bucket, catalog).await;
         let data_url = format!(
             "s3://bucket/{}/{}/data",
@@ -140,6 +171,7 @@ impl Fixture {
         let provider = CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env())
             .with_object_store(Self::store_config(&bucket, &data_url))
             .with_partition_key(key.clone())
+            .with_maintained_aggregates(aggregates)
             .create(CreateTableOptions {
                 table_name: name.to_string(),
                 schema: schema(),
@@ -1619,6 +1651,70 @@ async fn a_batch_without_sketches_leaves_its_files_for_the_next_open_to_sketch()
     assert!(!exact, "the re-sketched count is not claimed exact");
 }
 
+/// On reopen the statistics pass reads files whose staged batch lost its
+/// sketches. Closing maintenance must end a pending read and leave the file
+/// for the next open, with all its rows still readable.
+#[tokio::test]
+async fn quiesce_ends_an_open_time_sketch_read() {
+    use tokio::time::{Duration, timeout};
+
+    let ctx = SessionContext::new();
+    let (hold, mut reads) = tokio::sync::mpsc::channel(1);
+    let store = Arc::new(SizeReadStore {
+        hold_after_arm: Some(hold),
+        ..SizeReadStore::new(Arc::new(InMemory::new()))
+    });
+    let fixture = Fixture::in_bucket(
+        "staged_close_sketch",
+        &ctx,
+        VortexConfig::default(),
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let mut batch = stage_on(&fixture.provider, &[1, 2, 3]).await;
+    batch.ndv_sketches = None;
+    let files = names(&batch);
+    assert_eq!(files.len(), 1);
+    fixture.commit(batch).await;
+    fixture.provider.quiesce().await;
+    assert_eq!(
+        fixture
+            .provider
+            .catalog()
+            .unsketched_files(fixture.provider.table_id())
+            .await
+            .expect("read the unsketched files before reopening"),
+        files
+    );
+
+    store.arm();
+    let reopened = timeout(Duration::from_secs(10), fixture.reopen(&ctx))
+        .await
+        .expect("the open schedules the sketch without waiting for it");
+    let release = timeout(Duration::from_secs(10), reads.recv())
+        .await
+        .expect("the open starts reading the unsketched file")
+        .expect("the store holds the read");
+    timeout(Duration::from_secs(1), reopened.quiesce())
+        .await
+        .expect("quiesce must not wait for the open-time sketch read");
+    assert!(release.is_closed(), "the read ended before the handoff");
+    store.reset();
+    assert_eq!(
+        reopened
+            .catalog()
+            .unsketched_files(reopened.table_id())
+            .await
+            .expect("read the unsketched files after quiesce"),
+        files
+    );
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &reopened, fixture.name).await,
+        rows_of(1..=3)
+    );
+}
+
 /// The writer's periodic background pass sketches the files of a batch that
 /// arrived without sketches, with no further write and no reopen: the files
 /// leave the unsketched set, and the table's statistics are those of local
@@ -2177,6 +2273,77 @@ async fn a_batch_and_its_position_commit_together() {
         "each batch's rows once"
     );
 
+    let restart_ctx = SessionContext::new();
+    let restarted = fixture.reopen(&restart_ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&restart_ctx, &restarted, fixture.name).await,
+        expected
+    );
+    assert_eq!(
+        slice_positions(&restarted).await,
+        vec![slice_position("a", 2)]
+    );
+}
+
+/// A head write the store never answers delays its round by one resend: the
+/// batch commits once, the round behind it follows, and the stalled write,
+/// arriving after both, changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_head_write_delays_a_round_by_one_resend() {
+    use object_store_sim::{
+        Op,
+        fault::{Fault, FaultStore},
+    };
+
+    let ctx = SessionContext::new();
+    let faults = Arc::new(FaultStore::new(
+        Arc::new(InMemory::new()) as Arc<dyn ObjectStore>
+    ));
+    let fixture = Fixture::in_bucket(
+        "staged_stalled_head",
+        &ctx,
+        VortexConfig::default(),
+        Arc::clone(&faults) as Arc<dyn ObjectStore>,
+        NativeCatalogConfig::default(),
+    )
+    .await;
+    let provider = &fixture.provider;
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let a1 = stage_as(provider, &[10, 11], "a", 1).await.encode();
+    let a2 = stage_as(provider, &[12], "a", 2).await.encode();
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    faults.arm(
+        Op::Cas,
+        |path: &ObjectStorePath| path.filename() == Some("head"),
+        Fault::Hold,
+    );
+    let rounds = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        [
+            commit_encoded(provider, &a1).await.expect("commit a/1"),
+            commit_encoded(provider, &a2).await.expect("commit a/2"),
+        ]
+    })
+    .await
+    .expect("the rounds do not wait for the stalled write's answer");
+    assert_eq!(
+        rounds,
+        [
+            StagedCommit::Committed { rows: 2 },
+            StagedCommit::Committed { rows: 1 }
+        ]
+    );
+    faults
+        .deliver(faults.wait_held(None).await)
+        .await
+        .expect_err("the stalled write's condition no longer holds");
+    let expected = rows_of([1, 10, 11, 12]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, fixture.name).await,
+        expected
+    );
     let restart_ctx = SessionContext::new();
     let restarted = fixture.reopen(&restart_ctx).await;
     assert_eq!(
@@ -4369,6 +4536,8 @@ async fn a_staged_write_asks_for_one_encode_permit() {
 struct SizeReadStore {
     inner: Arc<dyn ObjectStore>,
     armed: std::sync::atomic::AtomicBool,
+    /// When armed, hand the test a handle that releases the pending size read.
+    hold_after_arm: Option<tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>>,
     before: std::sync::atomic::AtomicUsize,
     after: std::sync::atomic::AtomicUsize,
 }
@@ -4380,6 +4549,7 @@ impl SizeReadStore {
         Self {
             inner,
             armed: std::sync::atomic::AtomicBool::new(false),
+            hold_after_arm: None,
             before: std::sync::atomic::AtomicUsize::new(0),
             after: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -4438,6 +4608,12 @@ impl ObjectStore for SizeReadStore {
     ) -> object_store::Result<object_store::GetResult> {
         if options.head && location.extension() == Some("vortex") {
             let counter = if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Some(hold) = &self.hold_after_arm {
+                    let (release, wait) = tokio::sync::oneshot::channel();
+                    if hold.send(release).await.is_ok() {
+                        let _ = wait.await;
+                    }
+                }
                 &self.after
             } else {
                 &self.before
@@ -5927,5 +6103,505 @@ async fn a_cancelled_stage_leaves_no_write_behind() {
     assert_eq!(
         collect_id_value_pairs(&ctx, provider, fixture.name).await,
         rows_of([3])
+    );
+}
+
+/// A batch the writer checked and reserved a sequence for, then recorded after
+/// another instance took the dataset over, swept its files away, and this
+/// process took the dataset back, is not acknowledged with files the store no
+/// longer holds: its table's write gate, checked again under the log when the
+/// files are recorded, refuses the write, as it does at the reservation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_checked_before_a_takeover_and_a_take_back_commits_only_held_files() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_checked_across_takeovers", &ctx).await;
+    let provider = &fixture.provider;
+    // Every instance sweeps with one floor; a zero floor lets the test's
+    // sweep retire the batch's files at once.
+    provider.set_orphan_age_floor(std::time::Duration::ZERO);
+    insert_batch(provider, id_value_batch(schema(), &[1], &[10])).await;
+    let replica_ctx = SessionContext::new();
+    let replica = fixture.open_replica_beside_the_writer(&replica_ctx).await;
+    let batch = stage_as(&replica, &[20, 21], "a", 1).await;
+    assert!(
+        batch.written_not_before_ms.is_some(),
+        "precondition: the replica stamps its batch"
+    );
+    let files = batch.files.clone();
+    let bytes = batch.encode();
+
+    let (checked, checked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (resume, resume_rx) = tokio::sync::oneshot::channel::<()>();
+    *provider.test_staged_round_checked_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let _ = checked.send(());
+            let _ = resume_rx.await;
+        })
+    }));
+    let committing = {
+        let table = provider.clone_for_write();
+        tokio::spawn(async move {
+            table
+                .commit_staged_files(StagedBatch::decode(&bytes).expect("decode the batch"))
+                .await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), checked_rx)
+        .await
+        .expect("the round checks the batch")
+        .expect("the hook ran");
+
+    // Another instance takes the dataset over and sweeps the files no commit
+    // names: the batch's, which only the first process holds.
+    let next_ctx = SessionContext::new();
+    let next = CayenneTableProviderBuilder::new(
+        Arc::new(open_catalog(&fixture.bucket).await),
+        next_ctx.runtime_env(),
+    )
+    .with_object_store(Fixture::store_config(&fixture.bucket, &fixture.data_url))
+    .with_partition_key(fixture.key.clone())
+    .open(fixture.name)
+    .await
+    .expect("another instance takes the dataset over");
+    next.set_orphan_age_floor(std::time::Duration::ZERO);
+    let sweep = next
+        .sweep_orphan_files_now()
+        .await
+        .expect("the other instance's orphan sweep");
+    assert_eq!(sweep.skipped, None, "precondition: the sweep ran");
+    for file in &files {
+        assert!(
+            sweep.retired.iter().any(|key| key.ends_with(&file.name)),
+            "precondition: the sweep retired '{}': {:?}",
+            file.name,
+            sweep.retired
+        );
+    }
+    next.reclaim_retired_snapshots_now().await;
+    assert!(
+        fixture
+            .stored_file_sizes(&files)
+            .await
+            .iter()
+            .all(|(_, size)| size.is_none()),
+        "precondition: the retirement sweep deleted the batch's files"
+    );
+    next.quiesce().await;
+
+    // The first process takes the dataset back in place, as its lease loop
+    // does, while its round still holds the checked batch.
+    let native = provider
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("an object-native catalog");
+    native
+        .take_over_again_for_test(provider.table_id())
+        .await
+        .expect("the first process takes the dataset back");
+    resume.send(()).expect("the round waits in its hook");
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(60), committing)
+        .await
+        .expect("the round ends")
+        .expect("the commit task ran");
+
+    let stored = fixture.stored_file_sizes(&files).await;
+    let acknowledged = matches!(answer, Ok(StagedCommit::Committed { .. }));
+    assert!(
+        !acknowledged || stored.iter().all(|(_, size)| size.is_some()),
+        "the batch was acknowledged as committed with files the store no longer holds: {answer:?}, stored: {stored:?}"
+    );
+    let expected =
+        runtime_status::write_stopped_unconfirmed_writer_message("staged_checked_across_takeovers");
+    assert!(
+        matches!(
+            &answer,
+            Err(Error::Catalog {
+                source: crate::catalog::CatalogError::InvalidOperationNoSource { message },
+            }) if *message == expected
+        ),
+        "the batch is refused by its table's write gate: {answer:?}"
+    );
+}
+
+/// Staging takes no table lock: a batch stages while another task holds the
+/// listing fence for writing, as a staged commit round holds it across its
+/// log-head write, and commits once the fence is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_stages_while_the_listing_fence_is_held() {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new("staged_under_fence", &ctx).await;
+    let fence = fixture.provider.lock_listing_fence_write_owned().await;
+    let staged = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.stage(&[1, 2, 3]),
+    )
+    .await;
+    drop(fence);
+    let batch = staged.expect("the batch stages while the listing fence is held for writing");
+    fixture.commit(batch).await;
+    let expected = rows_of([1, 2, 3]);
+    assert_eq!(
+        collect_id_value_pairs(&ctx, &fixture.provider, fixture.name).await,
+        expected,
+        "the batch's rows, once committed"
+    );
+    let restart_ctx = SessionContext::new();
+    let restarted = fixture.reopen(&restart_ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&restart_ctx, &restarted, fixture.name).await,
+        expected,
+        "a restart reads the same rows"
+    );
+}
+
+/// What replaces the current snapshot while a batch begins staging.
+#[derive(Debug, Clone, Copy)]
+enum ReplacedWhileStaging {
+    FullCompaction,
+    Overwrite,
+}
+
+/// A full compaction, which keeps the table's rows, lands between a stager's
+/// read of the current snapshot and the start of its write: it commits
+/// without waiting for the stager, and the batch, which held its files from
+/// before its first byte, commits into the compaction's snapshot with every
+/// row once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_compaction_between_a_stagers_read_and_its_write_commits_and_keeps_the_batch() {
+    replaced_while_staging(
+        "staged_compaction_in_window",
+        ReplacedWhileStaging::FullCompaction,
+    )
+    .await;
+}
+
+/// An overwrite lands in the same place: the batch commits after it, so it
+/// appends to the overwrite's rows, as a batch staged before an overwrite
+/// always did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overwrite_between_a_stagers_read_and_its_write_keeps_the_batch() {
+    replaced_while_staging(
+        "staged_overwrite_in_window",
+        ReplacedWhileStaging::Overwrite,
+    )
+    .await;
+}
+
+async fn replaced_while_staging(name: &'static str, replacement: ReplacedWhileStaging) {
+    let ctx = SessionContext::new();
+    let fixture = Fixture::new(name, &ctx).await;
+    let provider = &fixture.provider;
+    for id in [1, 2] {
+        insert_batch(provider, id_value_batch(schema(), &[id], &[id * 10])).await;
+    }
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the writes' maintenance");
+    let staged_in = provider.get_current_snapshot_id();
+
+    // Runs the replacement once the stager has read the current snapshot and
+    // before its write begins. A replacement the stager holds off is still
+    // waiting when the window ends.
+    let table = provider.clone_for_write();
+    let overwrite_ctx = SessionContext::new();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    *provider.test_append_target_chosen_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let mut replacing = tokio::spawn(async move {
+                match replacement {
+                    ReplacedWhileStaging::FullCompaction => table
+                        .force_full_compaction()
+                        .await
+                        .expect("run the full compaction"),
+                    ReplacedWhileStaging::Overwrite => {
+                        let source = MemorySourceConfig::try_new_exec(
+                            &[vec![id_value_batch(schema(), &[7], &[70])]],
+                            schema(),
+                            None,
+                        )
+                        .expect("overwrite source");
+                        let plan = table
+                            .insert_into(&overwrite_ctx.state(), source, InsertOp::Overwrite)
+                            .await
+                            .expect("overwrite plan");
+                        collect(plan, overwrite_ctx.task_ctx())
+                            .await
+                            .expect("overwrite");
+                        true
+                    }
+                }
+            });
+            let finished_inside =
+                tokio::time::timeout(std::time::Duration::from_secs(10), &mut replacing)
+                    .await
+                    .ok();
+            let _ = done_tx.send((finished_inside, replacing));
+        })
+    }));
+    let batch = fixture.stage(&[100, 101]).await;
+    let (finished_inside, task) = tokio::time::timeout(std::time::Duration::from_secs(60), done_rx)
+        .await
+        .expect("the stager reached its snapshot choice within a minute")
+        .expect("the stager read its snapshot and the hook ran the replacement");
+    let finished_before_the_write_began = finished_inside.is_some();
+    let committed = match finished_inside {
+        Some(result) => result,
+        None => tokio::time::timeout(std::time::Duration::from_secs(60), task)
+            .await
+            .expect("the replacement ends within a minute once the stager's write began"),
+    }
+    .expect("the replacement task ran");
+    let held = provider.uncommitted_files().held_keys();
+    let batch_names = names(&batch);
+    let held_before_commit = batch_names.iter().all(|name| held.contains(name));
+    let replaced_snapshot = provider.get_current_snapshot_id() != staged_in;
+    assert_eq!(
+        (
+            finished_before_the_write_began,
+            committed,
+            replaced_snapshot,
+            held_before_commit
+        ),
+        (true, true, true, true),
+        "({replacement:?} finished without waiting for the stager, committed, replaced the \
+         snapshot the stager read, and the batch's files are held until it commits)"
+    );
+
+    fixture.commit(batch).await;
+    let expected = match replacement {
+        ReplacedWhileStaging::FullCompaction => rows_of([1, 2, 100, 101]),
+        ReplacedWhileStaging::Overwrite => rows_of([7, 100, 101]),
+    };
+    assert_eq!(
+        collect_id_value_pairs(&ctx, provider, name).await,
+        expected,
+        "after {replacement:?}, the batch's rows join the table's once"
+    );
+    let restart_ctx = SessionContext::new();
+    let restarted = fixture.reopen(&restart_ctx).await;
+    assert_eq!(
+        collect_id_value_pairs(&restart_ctx, &restarted, name).await,
+        expected,
+        "a restart reads the same rows"
+    );
+}
+
+/// The ids `SELECT id ... ORDER BY id` returns from `provider`, in the order
+/// returned, on a cold listing, with files grouped by their statistics, so a
+/// claim that the snapshot is one sorted run lets the plan drop its sort.
+async fn ordered_ids_on_a_cold_listing(provider: &CayenneTableProvider, name: &str) -> Vec<i64> {
+    use arrow::array::Int64Array;
+    let mut config = datafusion::prelude::SessionConfig::new();
+    config
+        .options_mut()
+        .execution
+        .split_file_groups_by_statistics = true;
+    let ctx = SessionContext::new_with_config(config);
+    // Cold as after the last publish invalidated them with no scan since: the
+    // scan builds its view again, listing the snapshot from the catalog's
+    // manifest.
+    provider.notify_scan_input_change();
+    provider.clear_scan_file_statistics_cache();
+    CayenneTableProvider::invalidate_list_files_cache(
+        provider.context.runtime_env(),
+        &CayenneTableProvider::snapshot_dir_url(
+            provider.data_root(),
+            provider.table_id(),
+            &provider.get_current_snapshot_id(),
+        ),
+    );
+    ctx.register_table(name, Arc::new(provider.clone_for_write()))
+        .expect("register the table");
+    let batches = ctx
+        .sql(&format!("SELECT id FROM {name} ORDER BY id"))
+        .await
+        .expect("plan the ordered read")
+        .collect()
+        .await
+        .expect("run the ordered read");
+    batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id is Int64")
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
+/// A round's commit is accepted before it takes the listing fence to make its
+/// rows visible, so a scan that lists the snapshot from the catalog's
+/// manifest in between reads the round's files. The table's files were one
+/// sorted run, and the batch's ids fall between theirs, unsorted: the claim
+/// that the snapshot is one sorted run is gone before the commit, so that
+/// scan sorts and returns its ids in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_between_a_rounds_commit_and_its_publish_keeps_order_by_correct() {
+    const NAME: &str = "staged_sorted_window";
+    let ctx = SessionContext::new();
+    let fixture = Fixture::with_config(
+        NAME,
+        &ctx,
+        VortexConfig {
+            sort_columns: vec!["id".to_string()],
+            sort_columns_origin: crate::metadata::SortColumnsOrigin::Inferred,
+            inline_max_buffer_bytes: 0,
+            ..VortexConfig::default()
+        },
+    )
+    .await;
+    let provider = &fixture.provider;
+    for ids in [[40, 10], [30, 20]] {
+        let values: Vec<i64> = ids.iter().map(|id| id * 10).collect();
+        insert_batch(provider, id_value_batch(schema(), &ids, &values)).await;
+    }
+    assert!(
+        provider
+            .force_full_compaction()
+            .await
+            .expect("compact the table"),
+        "precondition: the full compaction committed"
+    );
+    let sorted_snapshot = provider.get_current_snapshot_id();
+    assert_eq!(
+        provider.current_sorted_snapshot.load_full().as_deref(),
+        Some(sorted_snapshot.as_str()),
+        "precondition: the sorted rewrite claims its snapshot is one sorted run"
+    );
+    assert_eq!(
+        ordered_ids_on_a_cold_listing(provider, NAME).await,
+        vec![10, 20, 30, 40],
+        "precondition: the sorted table reads in order"
+    );
+
+    let batch = fixture.stage(&[35, 15, 25]).await;
+    let batch_names = names(&batch);
+    let scanner = provider.clone_for_write();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    *provider.test_staged_round_committed_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let manifest: Vec<String> = scanner
+                .catalog()
+                .get_snapshot_files(scanner.table_id(), &scanner.get_current_snapshot_id())
+                .await
+                .expect("read the manifest")
+                .into_iter()
+                .map(|file| file.file_path)
+                .collect();
+            let listed = batch_names
+                .iter()
+                .all(|name| manifest.iter().any(|path| path.ends_with(name.as_str())));
+            let ids = ordered_ids_on_a_cold_listing(&scanner, NAME).await;
+            let _ = seen_tx.send((listed, ids));
+        })
+    }));
+    // The scan in the hook takes the listing fence, so a round holding it
+    // across its commit never ends.
+    tokio::time::timeout(std::time::Duration::from_secs(60), fixture.commit(batch))
+        .await
+        .expect("the round commits within a minute while a scan reads in its window");
+    let (listed, ids) = tokio::time::timeout(std::time::Duration::from_secs(60), seen_rx)
+        .await
+        .expect("the round reached its publish within a minute")
+        .expect("the hook scanned between the commit and the publish");
+    assert_eq!(
+        (listed, ids),
+        (true, vec![10, 15, 20, 25, 30, 35, 40]),
+        "(the manifest held the batch's files before its publish, and the scan there \
+         returned every committed id in order)"
+    );
+    assert_eq!(
+        ordered_ids_on_a_cold_listing(provider, NAME).await,
+        vec![10, 15, 20, 25, 30, 35, 40],
+        "the ordered read after the publish"
+    );
+}
+
+/// A round's commit is accepted before its publish, and a scan that lists the
+/// snapshot then reads the round's rows. The table maintains `COUNT(*)`, which
+/// a query is answered from only while the registry is current at the scan's
+/// epoch: the round marks it stale before it records anything, so no scan in
+/// that window is answered from a count that lacks the round's rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintained_aggregates_are_stale_between_a_rounds_commit_and_its_publish() {
+    use crate::maintained_aggregate::{
+        MaintainedAggregateExpr, MaintainedAggregateFunction, MaintainedAggregateSpec,
+    };
+    const NAME: &str = "staged_aggregate_window";
+    let ctx = SessionContext::new();
+    let fixture = Fixture::with_aggregates(
+        NAME,
+        &ctx,
+        VortexConfig {
+            inline_max_buffer_bytes: 0,
+            ..VortexConfig::default()
+        },
+        vec![MaintainedAggregateSpec {
+            group_by: Vec::new(),
+            aggregates: vec![MaintainedAggregateExpr {
+                function: MaintainedAggregateFunction::Count,
+                column: None,
+            }],
+            filter: None,
+        }],
+    )
+    .await;
+    let provider = &fixture.provider;
+    insert_batch(
+        provider,
+        id_value_batch(schema(), &[1, 2, 3, 4], &[10, 20, 30, 40]),
+    )
+    .await;
+    provider
+        .flush_pending_maintenance()
+        .await
+        .expect("drain the write's maintenance");
+    provider
+        .rebuild_maintained_aggregates_from_visible_state()
+        .await
+        .expect("rebuild the maintained aggregates");
+    assert!(
+        !provider.maintained_aggregates.is_stale(),
+        "precondition: the maintained count is current before the round"
+    );
+
+    let batch = fixture.stage(&[5, 6, 7]).await;
+    let batch_names = names(&batch);
+    let scanner = provider.clone_for_write();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    *provider.test_staged_round_committed_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            let manifest: Vec<String> = scanner
+                .catalog()
+                .get_snapshot_files(scanner.table_id(), &scanner.get_current_snapshot_id())
+                .await
+                .expect("read the manifest")
+                .into_iter()
+                .map(|file| file.file_path)
+                .collect();
+            let listed = batch_names
+                .iter()
+                .all(|name| manifest.iter().any(|path| path.ends_with(name.as_str())));
+            let _ = seen_tx.send((listed, scanner.maintained_aggregates.is_stale()));
+        })
+    }));
+    tokio::time::timeout(std::time::Duration::from_secs(60), fixture.commit(batch))
+        .await
+        .expect("the round commits within a minute");
+    let seen = tokio::time::timeout(std::time::Duration::from_secs(60), seen_rx)
+        .await
+        .expect("the round reached its publish within a minute")
+        .expect("the hook ran between the commit and the publish");
+    assert_eq!(
+        seen,
+        (true, true),
+        "(the manifest held the batch's files before its publish, and the maintained \
+         count was stale there)"
     );
 }
