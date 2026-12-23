@@ -4934,6 +4934,214 @@ async fn a_sql_delete_all_counts_rows_in_a_protected_snapshot_of_an_upsert() {
     a_sql_key_delete_counts_rows_in_a_protected_snapshot(true, true).await;
 }
 
+const HOUR: i64 = 3_600_000_000_000;
+
+async fn timed_table(
+    name: &str,
+    key: Vec<cayenne::provider::partition_key::PartitionKeyField>,
+    seconds: u64,
+) -> (Setup, String, Arc<CayenneTableProvider>, SessionContext) {
+    use arrow::datatypes::TimeUnit;
+    let (setup, catalog, _anchor, ctx) = create("anchor").await;
+    let prefix = format!(
+        "{}/{}/data",
+        catalog_datasets_prefix(&setup.data_prefix),
+        new_dataset_folder(name)
+    );
+    let url = format!("s3://bucket/{prefix}");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new(
+            "EventTime",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            true,
+        ),
+    ]));
+    let table = crate::common::table_builder_on_store(
+        catalog,
+        ctx.runtime_env(),
+        ObjectStoreConfig {
+            url: url::Url::parse(&url).expect("data URL"),
+            store: Arc::clone(&setup.store),
+        },
+    )
+    .with_partition_key(key)
+    .with_time_retention_filter_builder(
+        cayenne::TimeRetentionFilterBuilder::try_new("EventTime", seconds, &schema)
+            .expect("time column"),
+    )
+    .create(CreateTableOptions {
+        table_name: name.to_string(),
+        schema: Arc::clone(&schema),
+        primary_key: vec![],
+        on_conflict: None,
+        base_path: url.clone(),
+        partition_column: None,
+        vortex_config: VortexConfig {
+            compaction_background_interval_ms: 0,
+            compaction_trigger_files: 1000,
+            ..vortex_config()
+        },
+    })
+    .await
+    .expect("time table");
+    let table = Arc::new(table);
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    table.wait_for_orphan_sweep().await;
+    (setup, url, table, ctx)
+}
+
+fn timed_rows(
+    table: &CayenneTableProvider,
+    first: i64,
+    times: Vec<Option<i64>>,
+) -> arrow::array::RecordBatch {
+    use arrow::array::{RecordBatch, TimestampNanosecondArray};
+    let ids = Int64Array::from_iter_values((first..).take(times.len()));
+    RecordBatch::try_new(
+        table.schema(),
+        vec![
+            Arc::new(ids.clone()),
+            Arc::new(ids),
+            Arc::new(TimestampNanosecondArray::from(times).with_timezone("UTC")),
+        ],
+    )
+    .expect("rows")
+}
+
+async fn delete_before(table: &CayenneTableProvider, ctx: &SessionContext, nanos: i64) -> u64 {
+    use arrow::array::AsArray;
+    use datafusion::{common::ScalarValue, logical_expr::ident};
+    let cutoff = ScalarValue::TimestampNanosecond(Some(nanos), Some("UTC".into()));
+    let plan = table
+        .delete_from(&ctx.state(), vec![ident("EventTime").lt(lit(cutoff))])
+        .await
+        .expect("plan");
+    let output = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect("retention");
+    output[0]
+        .column(0)
+        .as_primitive::<arrow::datatypes::UInt64Type>()
+        .value(0)
+}
+
+/// An entire expired file needs no GET, including when a previous position
+/// delete already hid a row. The cutoff row and null times survive a restart.
+#[tokio::test]
+async fn time_retention_does_not_read_wholly_expired_files() {
+    const NAME: &str = "timed";
+    let (setup, url, table, ctx) = timed_table(NAME, Vec::new(), u64::MAX).await;
+    let prefix = url.strip_prefix("s3://bucket/").expect("data path");
+    crate::common::insert_batch(&table, timed_rows(&table, 1, vec![Some(1), Some(HOUR - 1)]))
+        .await
+        .expect("old file");
+    table.flush_pending_maintenance().await.expect("settle");
+    let expired = objects_under(&setup, prefix, ".vortex").await;
+    assert_eq!(expired.len(), 1);
+    run(&ctx, "DELETE FROM timed WHERE id = 1").await;
+    crate::common::insert_batch(&table, timed_rows(&table, 3, vec![Some(2), Some(HOUR)]))
+        .await
+        .expect("mixed file");
+    crate::common::insert_batch(&table, timed_rows(&table, 5, vec![Some(HOUR - 1), None]))
+        .await
+        .expect("the maximum alone cannot expire a nullable file");
+    table.flush_pending_maintenance().await.expect("settle");
+    setup.counting.forbid(&expired[0]);
+    assert_eq!(
+        delete_before(&table, &ctx, HOUR).await,
+        3,
+        "only ids 2, 3 and 5 are newly deleted"
+    );
+    assert_eq!(
+        setup.counting.forbidden_hits(),
+        0,
+        "retention opened the expired file"
+    );
+    let expected = [(4, 4), (6, 6)];
+    assert_eq!(sorted_rows(&ctx, NAME).await, expected);
+    table.quiesce().await;
+    let (_, _, reopened) = reopen_in(&setup.store, &url, NAME).await;
+    assert_eq!(sorted_rows(&reopened, NAME).await, expected);
+}
+
+/// The periodic worker can leave a partial hour stored. The same comparison
+/// in SQL must delete rows, and the next closed hour counts only the survivors.
+#[tokio::test]
+async fn time_retention_defers_only_the_partial_hour_until_it_closes() {
+    use arrow::array::AsArray;
+    use cayenne::provider::partition_key::PartitionKeyField;
+    use datafusion::logical_expr::ident;
+    const NAME: &str = "hourly";
+    // Place the read cutoff near 01:30 UTC on the first day of the epoch.
+    // No row is within 29 minutes of that cutoff.
+    let seconds = std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs() - 5400;
+    let key = PartitionKeyField {
+        name: "hour".to_string(),
+        expression: "date_trunc('hour', \"EventTime\")".to_string(),
+        expr: datafusion::functions::expr_fn::date_trunc(lit("hour"), ident("EventTime")),
+    };
+    let (setup, url, table, writer) = timed_table(NAME, vec![key], seconds).await;
+    let times = [1, HOUR + 1, 2 * HOUR - 1, 2 * HOUR, HOUR + 2];
+    crate::common::insert_batch(&table, timed_rows(&table, 0, times.map(Some).into()))
+        .await
+        .expect("three hours");
+    table.flush_pending_maintenance().await.expect("settle");
+
+    // The first and last ids are both hidden. The coordinator must not
+    // substitute either physical bound or the number of stored rows.
+    let stats = table.optimizer_table_statistics().expect("statistics");
+    assert_eq!(stats.num_rows, Precision::Inexact(5));
+    let ids = &stats.column_statistics[0];
+    assert!(!matches!(ids.min_value, Precision::Exact(_)));
+    assert!(!matches!(ids.max_value, Precision::Exact(_)));
+    let worker = SessionContext::new_with_config_rt(
+        writer
+            .state()
+            .config()
+            .clone()
+            .with_extension(Arc::new(util::session_state::TimeRetentionDelete)),
+        writer.runtime_env(),
+    );
+    setup
+        .counting
+        .forbid(url.strip_prefix("s3://bucket/").expect("data path"));
+    assert_eq!(
+        delete_before(&table, &worker, HOUR + HOUR / 2).await,
+        1,
+        "only the closed hour is retired"
+    );
+    assert_eq!(delete_before(&table, &worker, HOUR + HOUR / 2).await, 0);
+    assert_eq!(
+        setup.counting.forbidden_hits(),
+        0,
+        "retention opened tagged data"
+    );
+    let batches = writer
+        .sql("SELECT count(*), min(id), max(id) FROM hourly")
+        .await
+        .expect("aggregates")
+        .collect()
+        .await
+        .expect("execute");
+    let values = [0, 1, 2].map(|i| {
+        batches[0]
+            .column(i)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0)
+    });
+    assert_eq!(values, [2, 2, 3]);
+    assert_eq!(sorted_rows(&writer, NAME).await, [(2, 2), (3, 3)]);
+
+    // The two hidden rows in the partial hour still exist. A plain delete
+    // takes id 1. At the exact hour end retention takes ids 2 and 4.
+    assert_eq!(delete_before(&table, &writer, HOUR + 2).await, 1);
+    assert_eq!(delete_before(&table, &worker, 2 * HOUR).await, 2);
+    assert_eq!(sorted_rows(&writer, NAME).await, [(3, 3)]);
+}
+
 /// Retention of a dataset whose data is in the location lists nothing: it finds
 /// the expired rows in the files each live snapshot's committed state names, on
 /// a table without a key (position deletes) and on a keyed one (key deletes).
