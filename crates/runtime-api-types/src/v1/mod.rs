@@ -29,6 +29,6 @@ pub mod workers;
 pub use catalogs::CatalogInfo;
 pub use component_type::ComponentType;
 pub use datasets::DatasetInfo;
-pub use models::{ModelInfo, ModelListResponse, ModelMetadata};
+pub use models::{ModelInfo, ModelListResponse, ModelMetadata, ModelPlacement, ModelRank};
 pub use status::{ComponentError, ComponentErrorCategory, ComponentErrorType, ComponentStatus};
 pub use workers::{WorkerInfo, WorkerListResponse};
