@@ -468,6 +468,7 @@ async fn drops_expired_files_unread(location: Location) {
         "the log sees the delete's reads of the files it does read"
     );
     assert_eq!(expired_reads, 0, "reads of the expired files");
+    assert_eq!(h.reads_of(&live, from), 0, "reads of the live files");
     assert_eq!(
         usize::try_from(deleted).expect("fits"),
         rows.len() - expected.len(),

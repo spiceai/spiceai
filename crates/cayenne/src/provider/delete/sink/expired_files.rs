@@ -14,10 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Proves from a data file's recorded statistics that a delete matches every row
-//! the file holds, so a delete that takes such files out of the snapshot whole
-//! need not read them. Time retention expires a file this way once its last row
-//! is past the cutoff.
+//! Decides from a data file's recorded statistics whether an upper-bound delete
+//! matches every row the file holds (so a delete that takes the file out of the
+//! snapshot whole need not read it) or matches no row at all (so live files need
+//! not be read either). Time retention skips both expired and live files this
+//! way, reading only files that straddle the cutoff or lack exact statistics.
 
 use crate::metadata::RecordedFileStatistics;
 use crate::provider::retention::extract_retention_column_and_threshold;
@@ -26,9 +27,23 @@ use datafusion_common::stats::Precision;
 use datafusion_common::{ScalarValue, Statistics};
 use datafusion_expr::{Expr, Operator};
 
+/// What a file's recorded statistics prove about an upper-bound delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileMatch {
+    /// Every row matches (`null_count == 0` and `max` satisfies the bound),
+    /// with the file's exact row count.
+    All(u64),
+    /// No row matches (`min` is at or beyond the cutoff, or every row is NULL).
+    /// Sound even when the file holds NULLs because `NULL < bound` is NULL.
+    None,
+    /// The recorded statistics do not decide the file: read it.
+    Unknown,
+}
+
 /// A delete's filter of the form `column < bound` or `column <= bound`, which
 /// matches every row of a file that holds no NULL in the column and whose
-/// maximum satisfies it.
+/// maximum satisfies it, and matches no row of a file whose minimum is outside
+/// it (or whose values are all NULL).
 pub(super) struct UpperBoundFilter {
     /// The column's index in `schema`.
     column: usize,
@@ -74,45 +89,76 @@ impl UpperBoundFilter {
         })
     }
 
-    /// How many rows the file `recorded` describes holds, when the filter
-    /// matches every one of them, whatever deletes the file has. `None` when
-    /// the statistics do not prove that.
-    pub(super) fn rows_if_all_match(&self, recorded: &RecordedFileStatistics) -> Option<u64> {
+    /// Classifies the file `recorded` describes using its persisted statistics,
+    /// whatever earlier deletes the file has.
+    pub(super) fn classify(&self, recorded: &RecordedFileStatistics) -> FileMatch {
         // Bounds laid out as another schema decode by the wrong types.
         if recorded.schema != self.schema_identity {
-            return None;
+            return FileMatch::Unknown;
         }
-        let statistics = crate::stats::statistics_from_persisted_blob(
+        let Some(statistics) = crate::stats::statistics_from_persisted_blob(
             &recorded.blob,
             &self.schema,
             recorded.rows,
-        )?;
-        self.rows_if_all_match_statistics(&statistics)
+        ) else {
+            return FileMatch::Unknown;
+        };
+        self.classify_statistics(&statistics)
     }
 
-    fn rows_if_all_match_statistics(&self, statistics: &Statistics) -> Option<u64> {
-        let column = statistics.column_statistics.get(self.column)?;
+    fn classify_statistics(&self, statistics: &Statistics) -> FileMatch {
+        let Some(column) = statistics.column_statistics.get(self.column) else {
+            return FileMatch::Unknown;
+        };
+        // Every row is NULL: `col < bound` / `col <= bound` is NULL (not TRUE)
+        // for every row, so no row matches.
+        if let (Precision::Exact(rows), Precision::Exact(nulls)) =
+            (&statistics.num_rows, &column.null_count)
+            && *rows > 0
+            && *nulls == *rows
+        {
+            return FileMatch::None;
+        }
+        // Every non-NULL value is at or beyond the cutoff, and NULLs never
+        // satisfy `<` / `<=`, so no row matches regardless of `null_count`.
+        if let Precision::Exact(min) = &column.min_value
+            && !min.is_null()
+            && min.data_type() == self.bound.data_type()
+        {
+            let live = if self.inclusive {
+                *min > self.bound
+            } else {
+                *min >= self.bound
+            };
+            if live {
+                return FileMatch::None;
+            }
+        }
         let (Precision::Exact(rows), Precision::Exact(0), Precision::Exact(max)) =
             (&statistics.num_rows, &column.null_count, &column.max_value)
         else {
-            return None;
+            return FileMatch::Unknown;
         };
         if max.is_null() || max.data_type() != self.bound.data_type() {
-            return None;
+            return FileMatch::Unknown;
         }
         let expired = if self.inclusive {
             *max <= self.bound
         } else {
             *max < self.bound
         };
-        (expired && *rows > 0)
-            .then(|| u64::try_from(*rows).ok())
-            .flatten()
+        if expired
+            && *rows > 0
+            && let Ok(rows) = u64::try_from(*rows)
+        {
+            return FileMatch::All(rows);
+        }
+        FileMatch::Unknown
     }
 }
 
 /// Whether values of `data_type` compare as the integers they are stored as, so
-/// that a file's recorded maximum is its true maximum under SQL's comparison.
+/// that a file's recorded bounds match SQL's comparison.
 fn orders_as_integers(data_type: &DataType) -> bool {
     data_type.is_integer()
         || matches!(
@@ -150,13 +196,15 @@ mod tests {
         col("ts").lt(lit(bound))
     }
 
-    fn file(
+    fn file_with_bounds(
         rows: Precision<usize>,
         nulls: Precision<usize>,
+        min: Precision<ScalarValue>,
         max: Precision<ScalarValue>,
     ) -> Statistics {
         let mut columns = vec![ColumnStatistics::new_unknown(); 4];
         columns[1].null_count = nulls;
+        columns[1].min_value = min;
         columns[1].max_value = max;
         Statistics {
             num_rows: rows,
@@ -165,8 +213,17 @@ mod tests {
         }
     }
 
+    fn file(
+        rows: Precision<usize>,
+        nulls: Precision<usize>,
+        max: Precision<ScalarValue>,
+    ) -> Statistics {
+        file_with_bounds(rows, nulls, Precision::Absent, max)
+    }
+
     /// Only exact statistics with no NULL and a maximum the filter admits prove
-    /// a file: each case but the first and the inclusive one lacks one of these.
+    /// a file fully matched: each case but the first and the inclusive one lacks
+    /// one of these.
     #[test]
     fn a_file_is_proven_only_by_exact_statistics() {
         use Precision::{Absent, Exact, Inexact};
@@ -174,10 +231,10 @@ mod tests {
         let inclusive = UpperBoundFilter::try_new(&[col("ts").lt_eq(lit(micros(100)))], &schema())
             .expect("bound");
         let proven = file(Exact(7), Exact(0), Exact(micros(99)));
-        assert_eq!(strict.rows_if_all_match_statistics(&proven), Some(7));
+        assert_eq!(strict.classify_statistics(&proven), FileMatch::All(7));
         let at_bound = file(Exact(7), Exact(0), Exact(micros(100)));
-        assert_eq!(strict.rows_if_all_match_statistics(&at_bound), None);
-        assert_eq!(inclusive.rows_if_all_match_statistics(&at_bound), Some(7));
+        assert_eq!(strict.classify_statistics(&at_bound), FileMatch::Unknown);
+        assert_eq!(inclusive.classify_statistics(&at_bound), FileMatch::All(7));
         for (case, statistics) in [
             ("a NULL", file(Exact(7), Exact(1), Exact(micros(99)))),
             ("unknown NULLs", file(Exact(7), Absent, Exact(micros(99)))),
@@ -213,8 +270,90 @@ mod tests {
             ("no rows", file(Exact(0), Exact(0), Exact(micros(99)))),
         ] {
             assert_eq!(
-                inclusive.rows_if_all_match_statistics(&statistics),
-                None,
+                inclusive.classify_statistics(&statistics),
+                FileMatch::Unknown,
+                "{case}"
+            );
+        }
+    }
+
+    /// Exact minimum at or beyond the bound (or all-NULL rows) proves no row
+    /// matches, even when NULLs are present or `null_count` is unknown.
+    #[test]
+    fn a_live_file_is_skipped_by_exact_minimum_or_all_nulls() {
+        use Precision::{Absent, Exact, Inexact};
+        let strict = UpperBoundFilter::try_new(&[before(micros(100))], &schema()).expect("bound");
+        let inclusive = UpperBoundFilter::try_new(&[col("ts").lt_eq(lit(micros(100)))], &schema())
+            .expect("bound");
+
+        let at_bound = file_with_bounds(Exact(7), Exact(0), Exact(micros(100)), Exact(micros(200)));
+        assert_eq!(strict.classify_statistics(&at_bound), FileMatch::None);
+        assert_eq!(inclusive.classify_statistics(&at_bound), FileMatch::Unknown);
+
+        let strictly_above =
+            file_with_bounds(Exact(7), Exact(0), Exact(micros(101)), Exact(micros(200)));
+        assert_eq!(strict.classify_statistics(&strictly_above), FileMatch::None);
+        assert_eq!(
+            inclusive.classify_statistics(&strictly_above),
+            FileMatch::None
+        );
+
+        let live_with_nulls =
+            file_with_bounds(Exact(7), Exact(3), Exact(micros(100)), Exact(micros(200)));
+        assert_eq!(
+            strict.classify_statistics(&live_with_nulls),
+            FileMatch::None
+        );
+
+        let live_unknown_nulls =
+            file_with_bounds(Exact(7), Absent, Exact(micros(101)), Exact(micros(200)));
+        assert_eq!(
+            inclusive.classify_statistics(&live_unknown_nulls),
+            FileMatch::None
+        );
+
+        let all_nulls = file_with_bounds(Exact(7), Exact(7), Absent, Absent);
+        assert_eq!(strict.classify_statistics(&all_nulls), FileMatch::None);
+        assert_eq!(inclusive.classify_statistics(&all_nulls), FileMatch::None);
+
+        for (case, statistics) in [
+            (
+                "straddling cutoff",
+                file_with_bounds(Exact(7), Exact(0), Exact(micros(99)), Exact(micros(200))),
+            ),
+            (
+                "inexact minimum",
+                file_with_bounds(Exact(7), Exact(0), Inexact(micros(150)), Exact(micros(200))),
+            ),
+            (
+                "a NULL minimum",
+                file_with_bounds(
+                    Exact(7),
+                    Exact(0),
+                    Exact(ScalarValue::TimestampMicrosecond(None, Some("UTC".into()))),
+                    Exact(micros(200)),
+                ),
+            ),
+            (
+                "minimum of another unit",
+                file_with_bounds(
+                    Exact(7),
+                    Exact(0),
+                    Exact(ScalarValue::TimestampSecond(
+                        Some(1_000),
+                        Some("UTC".into()),
+                    )),
+                    Exact(micros(200)),
+                ),
+            ),
+            (
+                "empty file",
+                file_with_bounds(Exact(0), Exact(0), Absent, Absent),
+            ),
+        ] {
+            assert_eq!(
+                strict.classify_statistics(&statistics),
+                FileMatch::Unknown,
                 "{case}"
             );
         }
@@ -258,9 +397,10 @@ mod tests {
         let schema = schema();
         let filter = UpperBoundFilter::try_new(&[before(micros(100))], &schema).expect("bound");
         let blob = crate::stats::statistics_to_persisted_blob(
-            &file(
+            &file_with_bounds(
                 Precision::Exact(7),
                 Precision::Exact(0),
+                Precision::Exact(micros(10)),
                 Precision::Exact(micros(99)),
             ),
             &schema,
@@ -272,8 +412,8 @@ mod tests {
             schema: crate::stats::schema_identity(&schema).expect("identity"),
             dictionary_columns: None,
         };
-        assert_eq!(filter.rows_if_all_match(&recorded), Some(7));
+        assert_eq!(filter.classify(&recorded), FileMatch::All(7));
         recorded.schema ^= 1;
-        assert_eq!(filter.rows_if_all_match(&recorded), None);
+        assert_eq!(filter.classify(&recorded), FileMatch::Unknown);
     }
 }

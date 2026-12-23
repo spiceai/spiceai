@@ -21,7 +21,7 @@ limitations under the License.
 //! row exclusion during Vortex scans.
 
 use super::super::vector_io::{DeletionIdentifier, DeletionVectorWriteSpec, DeletionVectorWriter};
-use super::expired_files::UpperBoundFilter;
+use super::expired_files::{FileMatch, UpperBoundFilter};
 use super::{
     CayenneDeletionSink, CommittedManifest, DeleteScanTable, PreparedDeletionCache,
     PreparedDeletionPublish,
@@ -158,13 +158,8 @@ impl CayenneDeletionSink {
                 row_counts: HashMap::new(),
                 fully_matched: HashMap::new(),
             });
-        // Only a file the delete can take out whole is worth proving: any other
-        // needs the positions of its rows.
-        let upper_bound = if removable.is_some() {
-            UpperBoundFilter::try_new(&self.coerce_filters_for_schema()?, &self.schema)
-        } else {
-            None
-        };
+        let upper_bound =
+            UpperBoundFilter::try_new(&self.coerce_filters_for_schema()?, &self.schema);
 
         // Plan the filter once - all tables share the same schema.
         let position_filter = self.position_filter()?;
@@ -195,20 +190,26 @@ impl CayenneDeletionSink {
             let mut scan_futures = Vec::new();
             for pf in &files {
                 let file_path = pf.path().to_string();
-                if table_index == 0
-                    && let (Some(removable), Some(upper_bound)) = (&mut removable, &upper_bound)
+                if let Some(upper_bound) = &upper_bound
+                    && let Some(recorded) = pf.extensions.get::<RecordedFileStatistics>()
                 {
                     // Decoding statistics is CPU work, and a snapshot can name
                     // many thousands of files.
                     tokio::task::yield_now().await;
-                    if removable.manifest.paths.contains_key(&file_path)
-                        && let Some(rows) = pf
-                            .extensions
-                            .get::<RecordedFileStatistics>()
-                            .and_then(|recorded| upper_bound.rows_if_all_match(recorded))
-                    {
-                        removable.fully_matched.insert(file_path, rows);
-                        continue;
+                    match upper_bound.classify(recorded) {
+                        FileMatch::None => continue,
+                        FileMatch::All(rows)
+                            if table_index == 0
+                                && removable
+                                    .as_ref()
+                                    .is_some_and(|r| r.manifest.paths.contains_key(&file_path)) =>
+                        {
+                            if let Some(removable) = &mut removable {
+                                removable.fully_matched.insert(file_path, rows);
+                            }
+                            continue;
+                        }
+                        FileMatch::All(_) | FileMatch::Unknown => {}
                     }
                 }
                 let vortex_session = vortex_session.clone();
