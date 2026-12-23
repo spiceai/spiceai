@@ -21,13 +21,14 @@ use datafusion::{
     physical_plan::execute_stream,
 };
 use futures::FutureExt;
+use runtime_datafusion::refresh_scan::get_data;
 use spice_table::Index;
 use util::{RetryError, session_state::CurrentScanView};
 
 use super::{RefreshWrite, SynchronizedTable, TableSink};
 use crate::accelerated::{
     Error,
-    refresh_task::{inner_err_from_retry_ref, retry_from_df_error},
+    refresh_task::{RefreshTask, inner_err_from_retry_ref, retry_from_df_error},
 };
 
 #[cfg(test)]
@@ -112,19 +113,45 @@ impl MultiSink {
         // the accelerator directly so an empty result cannot fall back to the source.
         let mut state = util::session_state::session_context().state();
         state.config_mut().set_extension(Arc::new(CurrentScanView));
-        let plan = self
-            .parent
-            .table_provider
-            .scan(&state, None, &[], None)
+        let parent = &self.parent.table_provider;
+        let name = copy.child_dataset_name();
+        let accelerator = copy.child_accelerator();
+        let rows = if let Some((refresh, io_runtime)) = copy.child_refresh().await {
+            let mut ctx = RefreshTask::create_refresh_df_context(
+                Arc::clone(parent),
+                &name,
+                &accelerator,
+                true,
+                io_runtime,
+            )
+            .await;
+            ctx.state_ref()
+                .write()
+                .config_mut()
+                .set_extension(Arc::new(CurrentScanView));
+            let mut filters = Vec::new();
+            filters.extend(RefreshTask::refresh_window_filter(
+                &refresh,
+                &parent.schema(),
+                &accelerator.schema(),
+            ));
+            let sql = refresh.sql.map(|sql| {
+                sql.extend_effective_partition_filters(&mut filters);
+                sql.to_sql()
+            });
+            get_data(&mut ctx, name.clone(), Arc::clone(parent), sql, filters)
+                .await
+                .map_err(retry_from_df_error)?
+        } else {
+            let plan = parent
+                .scan(&state, None, &[], None)
+                .await
+                .map_err(retry_from_df_error)?;
+            execute_stream(plan, state.task_ctx()).map_err(retry_from_df_error)?
+        };
+        TableSink::new(accelerator, name.to_string())
+            .with_engine_type_rewrites(copy.child_type_rewrites())
+            .insert_into(rows, InsertOp::Overwrite, &state)
             .await
-            .map_err(retry_from_df_error)?;
-        let rows = execute_stream(plan, state.task_ctx()).map_err(retry_from_df_error)?;
-        TableSink::new(
-            copy.child_accelerator(),
-            copy.child_dataset_name().to_string(),
-        )
-        .with_engine_type_rewrites(copy.child_type_rewrites())
-        .insert_into(rows, InsertOp::Overwrite, &state)
-        .await
     }
 }

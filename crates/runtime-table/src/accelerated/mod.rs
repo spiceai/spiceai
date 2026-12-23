@@ -1709,6 +1709,7 @@ impl Builder {
             refresher.synchronize_with(
                 synchronize_with
                     .clone()
+                    .with_child_refresh(Arc::clone(&refresh_params), self.io_runtime.clone())
                     .with_engine_type_rewrites(self.engine_type_rewrites),
             );
         }

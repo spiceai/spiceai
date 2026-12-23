@@ -15,7 +15,9 @@ limitations under the License.
 */
 
 use crate::accelerated::{
-    drain_tests,
+    AcceleratedTable, drain_tests,
+    refresh::Refresh,
+    refresh_completion::RefreshCompletionOutcome,
     sink::{AccelerationSink, RefreshWrite},
     synchronized_table::SynchronizedTable,
 };
@@ -50,6 +52,15 @@ fn rows(ids: Range<i32>) -> SendableRecordBatchStream {
 }
 
 async fn table(dir: &tempfile::TempDir, name: &str, config: VortexConfig) -> Table {
+    table_with_schema(dir, name, config, batch(0..1).schema()).await
+}
+
+async fn table_with_schema(
+    dir: &tempfile::TempDir,
+    name: &str,
+    config: VortexConfig,
+    schema: arrow::datatypes::SchemaRef,
+) -> Table {
     let catalog = Arc::new(
         CayenneCatalog::new(format!(
             "sqlite://{}",
@@ -64,7 +75,7 @@ async fn table(dir: &tempfile::TempDir, name: &str, config: VortexConfig) -> Tab
     )
     .create(CreateTableOptions {
         table_name: name.into(),
-        schema: batch(0..1).schema(),
+        schema,
         primary_key: vec![],
         on_conflict: None,
         base_path: dir.path().join(name).to_string_lossy().into_owned(),
@@ -89,19 +100,21 @@ async fn synchronized(parent: &Table, copies: &[&Table]) -> AccelerationSink {
     sink
 }
 
+async fn sorted_rows(table: &Table) -> RecordBatch {
+    let batches = util::session_state::session_context()
+        .read_table(Arc::clone(table))
+        .expect("table")
+        .sort(vec![ident("EventId").sort(true, false)])
+        .expect("sort")
+        .collect()
+        .await
+        .expect("read");
+    arrow::compute::concat_batches(&table.schema(), &batches).expect("combine")
+}
+
 async fn assert_rows(tables: &[&Table], expected: Range<i32>) {
-    let ctx = util::session_state::session_context();
     for table in tables {
-        let batches = ctx
-            .read_table(Arc::clone(table))
-            .expect("table")
-            .sort(vec![ident("EventId").sort(true, false)])
-            .expect("sort")
-            .collect()
-            .await
-            .expect("read");
-        let actual = arrow::compute::concat_batches(&table.schema(), &batches).expect("combine");
-        assert_eq!(actual, batch(expected.clone()));
+        assert_eq!(sorted_rows(table).await, batch(expected.clone()));
     }
 }
 
@@ -701,4 +714,324 @@ async fn a_new_request_replaces_a_refresh_whose_source_stalls() {
     assert_eq!(id, 2);
     outcome.expect("refresh");
     assert_rows(&[&parent, &copy], 4..6).await;
+}
+
+async fn full_table(
+    dir: &tempfile::TempDir,
+    name: &str,
+    source: Table,
+    parent: Option<&AcceleratedTable>,
+    sql: Option<&str>,
+    mut refresh: Refresh,
+) -> AcceleratedTable {
+    use crate::accelerated::Builder;
+    use crate::federated::FederatedTable;
+
+    let mut schema = source.schema();
+    if let Some(sql) = sql {
+        let (parsed, projected) = runtime_datafusion::refresh_sql::parse_refresh_sql(
+            TableReference::bare(name),
+            sql,
+            schema,
+        )
+        .expect("copy SQL");
+        refresh = refresh.refresh_sql(parsed);
+        schema = projected;
+    }
+    let accelerator = table_with_schema(dir, name, memory(i64::MAX), schema).await;
+    let mut builder = Builder::new(
+        runtime_status::RuntimeStatus::new(),
+        TableReference::bare(name),
+        Arc::new(FederatedTable::new_unchecked(source)),
+        "cayenne".into(),
+        accelerator,
+        refresh,
+        tokio::runtime::Handle::current(),
+    );
+    if let Some(parent) = parent {
+        builder.synchronize_with(parent).await.expect("synchronize");
+    }
+    let table = builder.build().await.expect("build");
+    let completion = table.refresher().refresh_completion().expect("completion");
+    assert_eq!(
+        timeout(WAIT, completion.any().wait())
+            .await
+            .expect("first load"),
+        RefreshCompletionOutcome::Answered
+    );
+    if parent.is_some() {
+        // The copy's worker exits only after registering with the parent.
+        timeout(
+            WAIT,
+            table.refresh_trigger.as_ref().expect("trigger").closed(),
+        )
+        .await
+        .expect("copy attached");
+    }
+    table
+}
+
+async fn events_table(dir: &tempfile::TempDir, data: RecordBatch) -> AcceleratedTable {
+    let source =
+        datafusion::datasource::MemTable::try_new(data.schema(), vec![vec![data]]).expect("source");
+    full_table(
+        dir,
+        "events",
+        Arc::new(source),
+        None,
+        None,
+        Refresh::default(),
+    )
+    .await
+}
+
+async fn copy_table(
+    dir: &tempfile::TempDir,
+    parent: &AcceleratedTable,
+    name: &str,
+    sql: Option<&str>,
+) -> AcceleratedTable {
+    full_table(
+        dir,
+        name,
+        parent.get_accelerator(),
+        Some(parent),
+        sql,
+        Refresh::default(),
+    )
+    .await
+}
+
+async fn refresh_parent(parent: &AcceleratedTable) -> RefreshCompletionOutcome {
+    let refreshed = parent
+        .refresher()
+        .refresh_completion()
+        .expect("completion")
+        .next();
+    parent.trigger_refresh(None).await.expect("parent refresh");
+    timeout(WAIT, refreshed.wait()).await.expect("refresh")
+}
+
+const FILTER: &str = r#"SELECT * FROM copy WHERE "EventId" <= 2"#;
+
+async fn check_copy_window(sql: Option<&str>, retention: bool, initial: &[i32], refreshed: &[i32]) {
+    use arrow::{
+        array::{AsArray, TimestampMicrosecondArray},
+        datatypes::Int32Type,
+    };
+
+    async fn ids(table: &AcceleratedTable) -> Vec<i32> {
+        sorted_rows(table.get_accelerator_ref())
+            .await
+            .column(0)
+            .as_primitive::<Int32Type>()
+            .values()
+            .to_vec()
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let now = Some(chrono::Utc::now().timestamp_micros());
+    let times = TimestampMicrosecondArray::from(vec![Some(0), now, now, None, now]);
+    let data = RecordBatch::try_from_iter([
+        ("EventId", Arc::clone(batch(1..6).column(0))),
+        ("CreatedAt", Arc::new(times) as ArrayRef),
+    ])
+    .expect("events");
+    let parent = events_table(&dir, data).await;
+    let refresh = Refresh::default()
+        .time_column("CreatedAt".into())
+        .period(Duration::from_hours(24))
+        .period_keeps_null_time(retention);
+    let copy = full_table(
+        &dir,
+        "copy",
+        parent.get_accelerator(),
+        Some(&parent),
+        sql,
+        refresh,
+    )
+    .await;
+    assert_eq!(ids(&copy).await, initial);
+    update_sql(&parent, r#"SELECT * FROM events WHERE "EventId" < 5"#).await;
+    assert_eq!(
+        refresh_parent(&parent).await,
+        RefreshCompletionOutcome::Answered
+    );
+    assert_eq!(ids(&parent).await, [1, 2, 3, 4]);
+    assert_eq!(ids(&copy).await, refreshed);
+}
+
+#[tokio::test]
+async fn copy_window_excludes_old_and_null_times_after_parent_refresh() {
+    check_copy_window(None, false, &[2, 3, 5], &[2, 3]).await;
+}
+
+#[tokio::test]
+async fn copy_window_combines_with_refresh_sql() {
+    check_copy_window(
+        Some(r#"SELECT * FROM copy WHERE "EventId" <> 2"#),
+        false,
+        &[3, 5],
+        &[3],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn copy_window_from_retention_keeps_null_times() {
+    check_copy_window(None, true, &[2, 3, 4, 5], &[2, 3, 4]).await;
+}
+
+#[tokio::test]
+async fn full_parent_refresh_keeps_copy_filter() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let parent = events_table(&dir, batch(1..6)).await;
+    let copy = copy_table(&dir, &parent, "copy", Some(FILTER)).await;
+    let other = copy_table(
+        &dir,
+        &parent,
+        "other",
+        Some(r#"SELECT * FROM other WHERE "EventId" > 2"#),
+    )
+    .await;
+    assert_rows(&[copy.get_accelerator_ref()], 1..3).await;
+    assert_rows(&[other.get_accelerator_ref()], 3..6).await;
+    update_sql(
+        &parent,
+        r#"SELECT * FROM events WHERE "EventId" > 1 AND "EventId" < 5"#,
+    )
+    .await;
+    assert_eq!(
+        refresh_parent(&parent).await,
+        RefreshCompletionOutcome::Answered
+    );
+    assert_rows(&[parent.get_accelerator_ref()], 2..5).await;
+    assert_rows(&[copy.get_accelerator_ref()], 2..3).await;
+    assert_rows(&[other.get_accelerator_ref()], 3..5).await;
+}
+
+#[tokio::test]
+async fn copy_projects_reordered_columns_and_filters_on_an_omitted_column() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let data = RecordBatch::try_from_iter([
+        (
+            "EventId",
+            Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+        ),
+        (
+            "Score",
+            Arc::new(Int32Array::from(vec![Some(7), None, Some(9)])) as ArrayRef,
+        ),
+        (
+            "Amount",
+            Arc::new(Int32Array::from(vec![10, 20, 30])) as ArrayRef,
+        ),
+    ])
+    .expect("events");
+    let expected = data.project(&[2, 0]).expect("projection").slice(0, 1);
+    let parent = events_table(&dir, data).await;
+    let copy = copy_table(
+        &dir,
+        &parent,
+        "copy",
+        Some(r#"SELECT "Amount", "EventId" FROM copy WHERE "Score" IS NOT NULL"#),
+    )
+    .await;
+    update_sql(&parent, r#"SELECT * FROM events WHERE "EventId" <= 2"#).await;
+    assert_eq!(
+        refresh_parent(&parent).await,
+        RefreshCompletionOutcome::Answered
+    );
+    let batches = util::session_state::session_context()
+        .read_table(copy.get_accelerator())
+        .expect("copy")
+        .collect()
+        .await
+        .expect("read");
+    assert_eq!(
+        arrow::compute::concat_batches(&copy.schema(), &batches).expect("combine"),
+        expected
+    );
+}
+
+async fn update_sql(table: &AcceleratedTable, sql: &str) {
+    let (parsed, _) = runtime_datafusion::refresh_sql::parse_refresh_sql(
+        table.dataset_name().clone(),
+        sql,
+        table.schema(),
+    )
+    .expect("parse SQL");
+    table.update_refresh_sql(parsed).await.expect("update SQL");
+}
+
+#[tokio::test]
+async fn copy_uses_current_sql_and_partition_filters() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let parent = events_table(&dir, batch(1..6)).await;
+    let copy = copy_table(&dir, &parent, "copy", Some(FILTER)).await;
+    assert_eq!(
+        refresh_parent(&parent).await,
+        RefreshCompletionOutcome::Answered
+    );
+    assert_rows(&[copy.get_accelerator_ref()], 1..3).await;
+    copy.update_partition_filters(Some(vec![ident("EventId").lt(datafusion::prelude::lit(5))]))
+        .await
+        .expect("assign partitions");
+    update_sql(&copy, r#"SELECT * FROM copy WHERE "EventId" > 2"#).await;
+    assert_eq!(
+        refresh_parent(&parent).await,
+        RefreshCompletionOutcome::Answered
+    );
+    assert_rows(&[copy.get_accelerator_ref()], 3..5).await;
+    copy.update_partition_filters(Some(vec![]))
+        .await
+        .expect("no partitions");
+    assert_eq!(
+        refresh_parent(&parent).await,
+        RefreshCompletionOutcome::Answered
+    );
+    assert_rows(&[copy.get_accelerator_ref()], 0..0).await;
+    assert_rows(&[parent.get_accelerator_ref()], 1..6).await;
+}
+
+#[tokio::test]
+async fn unfiltered_copy_follows_parent_until_sql_is_set() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let parent = events_table(&dir, batch(1..6)).await;
+    let copy = copy_table(&dir, &parent, "copy", None).await;
+    assert_rows(&[copy.get_accelerator_ref()], 1..6).await;
+    update_sql(&parent, r#"SELECT * FROM events WHERE "EventId" > 1"#).await;
+    assert_eq!(
+        refresh_parent(&parent).await,
+        RefreshCompletionOutcome::Answered
+    );
+    assert_rows(&[copy.get_accelerator_ref()], 2..6).await;
+    update_sql(&copy, FILTER).await;
+    assert_eq!(
+        refresh_parent(&parent).await,
+        RefreshCompletionOutcome::Answered
+    );
+    assert_rows(&[copy.get_accelerator_ref()], 2..3).await;
+}
+
+#[tokio::test]
+async fn bad_copy_sql_preserves_rows_and_still_refreshes_unfiltered_sibling() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let parent = events_table(&dir, batch(1..6)).await;
+    let copy = copy_table(&dir, &parent, "copy", Some(FILTER)).await;
+    let sibling = copy_table(&dir, &parent, "sibling", None).await;
+    assert_rows(&[copy.get_accelerator_ref()], 1..3).await;
+    assert_rows(&[sibling.get_accelerator_ref()], 1..6).await;
+    update_sql(&parent, r#"SELECT * FROM events WHERE "EventId" > 2"#).await;
+    update_sql(&copy, r#"SELECT * FROM copy WHERE "Missing" > 0"#).await;
+    assert_eq!(
+        refresh_parent(&parent).await,
+        RefreshCompletionOutcome::TerminalFailure
+    );
+    assert_rows(&[copy.get_accelerator_ref()], 1..3).await;
+    assert_rows(
+        &[parent.get_accelerator_ref(), sibling.get_accelerator_ref()],
+        3..6,
+    )
+    .await;
 }

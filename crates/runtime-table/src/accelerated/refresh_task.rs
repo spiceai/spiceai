@@ -1612,7 +1612,6 @@ impl RefreshTask {
         source: Option<Arc<dyn TableProvider>>,
     ) -> Result<StreamingDataUpdate, RetryError<super::Error>> {
         let dataset_name = self.dataset_name.clone();
-        let filter_converter = self.get_filter_converter(refresh);
 
         if is_spice_internal_dataset(&dataset_name) {
             tracing::debug!("Loading data for {} {dataset_name}", self.component_type());
@@ -1628,20 +1627,20 @@ impl RefreshTask {
 
         let refresh = refresh.clone();
         let mut filters = vec![];
-        if let Some(converter) = filter_converter.as_ref() {
-            if let Some(timestamp) = overwrite_timestamp_in_nano {
+        if let Some(timestamp) = overwrite_timestamp_in_nano {
+            if let Some(converter) = self.get_filter_converter(&refresh) {
                 // A high-water mark read back out of the accelerator: compare
                 // inclusively on a day-granular time column, whose values all cast
                 // to midnight, and let `except_existing_records_from` drop the
                 // already-loaded rows it brings back (#12492).
                 filters.push(converter.convert_high_water_mark(timestamp));
-            } else if let Some(period) = refresh.period {
-                filters.push(window_filter(
-                    converter,
-                    get_timestamp(SystemTime::now() - period),
-                    &refresh,
-                ));
             }
+        } else {
+            filters.extend(Self::refresh_window_filter(
+                &refresh,
+                &self.source_schema(),
+                &self.accelerator.schema(),
+            ));
         }
 
         let update_type = Self::update_type_for(refresh.mode);
@@ -2811,17 +2810,29 @@ impl RefreshTask {
         }
     }
 
+    pub(super) fn refresh_window_filter(
+        refresh: &Refresh,
+        source: &SchemaRef,
+        accelerator: &SchemaRef,
+    ) -> Option<Expr> {
+        let period = refresh.period?;
+        let converter = Self::build_high_water_converter(source, accelerator, refresh)?;
+        Some(window_filter(
+            &converter,
+            get_timestamp(SystemTime::now() - period),
+            refresh,
+        ))
+    }
+
     fn get_filter_converter(&self, refresh: &Refresh) -> Option<TimestampFilterConvert> {
-        let schema = self.source_schema();
-        self.build_high_water_converter(&schema, refresh)
+        Self::build_high_water_converter(&self.source_schema(), &self.accelerator.schema(), refresh)
     }
 
     fn get_accelerator_filter_converter(
         &self,
         refresh: &Refresh,
     ) -> Option<TimestampFilterConvert> {
-        let schema = self.accelerator.schema();
-        self.build_high_water_converter(&schema, refresh)
+        Self::build_high_water_converter(&self.accelerator.schema(), &self.source_schema(), refresh)
     }
 
     /// Build a converter for one side of the append high-water comparison.
@@ -2829,11 +2840,12 @@ impl RefreshTask {
     /// Both sides go through here so they cannot be given different day-granularity: the
     /// flags come from [`Self::day_granular_high_water_columns`], which reads both schemas.
     fn build_high_water_converter(
-        &self,
         schema: &SchemaRef,
+        other_schema: &SchemaRef,
         refresh: &Refresh,
     ) -> Option<TimestampFilterConvert> {
-        let (time, partition) = self.day_granular_high_water_columns(refresh);
+        let (time, partition) =
+            Self::day_granular_high_water_columns([schema, other_schema], refresh);
         Self::build_filter_converter(schema, refresh)
             .map(|converter| converter.with_day_granular_columns(time, partition))
     }
@@ -2852,8 +2864,10 @@ impl RefreshTask {
     ///
     /// Either side being day-granular is enough. Widening the dedupe side only ever adds
     /// rows to the comparison set, so it cannot cause duplication; leaving it narrow can.
-    fn day_granular_high_water_columns(&self, refresh: &Refresh) -> (bool, bool) {
-        let schemas = [self.source_schema(), self.accelerator.schema()];
+    fn day_granular_high_water_columns(
+        schemas: [&SchemaRef; 2],
+        refresh: &Refresh,
+    ) -> (bool, bool) {
         let any_day_granular = |column: Option<&str>| {
             let Some(column) = column else { return false };
             schemas.iter().any(|schema| {
@@ -2894,7 +2908,7 @@ impl RefreshTask {
     /// Static helper method to create a `DataFusion` context for refresh operations.
     /// This is separated from `refresh_df_context` to allow it to be called from async closures
     /// without requiring `self`, avoiding the need to create the context twice.
-    async fn create_refresh_df_context(
+    pub(super) async fn create_refresh_df_context(
         federated_provider: Arc<dyn TableProvider>,
         dataset_name: &TableReference,
         accelerator: &Arc<dyn TableProvider>,
@@ -8306,7 +8320,7 @@ mod tests {
         let refresh = Refresh::new(RefreshMode::Append).time_column("day".to_string());
 
         assert_eq!(
-            task.day_granular_high_water_columns(&refresh),
+            RefreshTask::day_granular_high_water_columns([&src, &acc], &refresh),
             (true, false),
             "a Date32 on either side must make both converters day-granular"
         );
