@@ -87,13 +87,16 @@ steps:
   - query: SELECT * FROM t WHERE id <> 11
     when: { policy: block }
 
-  # INT to BIGINT, then a value only BIGINT holds. The update before it fits
-  # INT, so `block` applies it.
+  # INT to BIGINT. An update that fits INT is applied under `block` too. Wait
+  # for it before the value only BIGINT holds: a refused value can stop the
+  # stream before changes read in the same batch are applied.
   - source-exec:
       src: |
         ALTER TABLE w MODIFY n bigint;
         UPDATE w SET n = 22 WHERE id = 2;
-        INSERT INTO w VALUES (4, 1099511627776);
+  - query: SELECT * FROM w
+    eventually: 30s
+  - source-exec: { src: 'INSERT INTO w VALUES (4, 1099511627776)' }
   - query: SELECT * FROM w
     eventually: 30s
     when: { policy: sync_all_columns }
@@ -115,7 +118,9 @@ steps:
       src: |
         ALTER TABLE u MODIFY n bigint;
         UPDATE u SET n = 21 WHERE id = 2;
-        INSERT INTO u VALUES (4, -5);
+  - query: SELECT * FROM u
+    eventually: 30s
+  - source-exec: { src: 'INSERT INTO u VALUES (4, -5)' }
   - query: SELECT * FROM u
     eventually: 30s
     when: { policy: sync_all_columns }

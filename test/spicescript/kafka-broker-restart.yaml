@@ -1,5 +1,5 @@
 name: kafka-broker-restart
-duration: 55s
+duration: 65s
 description: >
   A Kafka append dataset survives its broker being down or restarting: a
   dataset whose broker refuses connections when spiced starts loads once the
@@ -61,7 +61,7 @@ steps:
           | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "HIGH-WATERMARK") c = i; next } { s += $c } END { if (!c) exit 1; print s }');
           printf '%s\t{"id": %s, "v": %s}\n' $((n + 1)) $((n + 1)) $((n + 1))
           | rpk topic produce ${sources.src.namespace}_t -f '%k\t%v\n' --delivery-timeout 30s
-  - sleep: 3s
+  - sleep: 5s
   - stop-source: src
   - sleep: 3s
   - start-source: src
@@ -69,7 +69,9 @@ steps:
   - stop-source: src
   - sleep: 3s
   - start-source: src
-  - sleep: 3s
+  # Most rounds fail while the broker is down or electing leaders, so give
+  # the writer a steady window before and after the restarts.
+  - sleep: 10s
   - stop-background: { id: writer, allow: ['.'] }
   # One more message on each partition, after every writer round: once all
   # three are read, every message before them on their partitions is too.
