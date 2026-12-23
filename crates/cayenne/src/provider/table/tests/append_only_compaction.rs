@@ -4151,59 +4151,83 @@ async fn a_compaction_in_place_overtaken_by_another_writer_leaves_no_half() {
 /// instead of retiring the inputs' deletes as if the pass had landed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_compaction_in_place_that_wrote_no_file_lands_only_by_its_outputs() {
-    let placed = PlacedFourFiles::new("flat_in_place_no_output_read_back").await;
-    let provider = &placed.provider;
-    let listed = list_current(provider).await;
-    assert_eq!(listed.files.len(), 4, "fixture: one file per append");
-    let candidate = subset_candidate_of_first_two(&listed.files);
-    let inputs: Vec<String> = candidate.paths.iter().map(|p| (*p).to_string()).collect();
     let failure = crate::catalog::CatalogError::InvalidOperationNoSource {
         message: "the commit's answer was lost".to_string(),
     };
-    let outcome_unknown = || provider.publication_outcome_unknown.load(Ordering::Acquire);
-
-    let every_input_named = provider
-        .replace_in_place_landed(&listed.snapshot_id, &inputs, &[], &failure)
-        .await;
-    assert_eq!(
-        (every_input_named.as_ref().ok().copied(), outcome_unknown()),
-        (Some(false), false),
-        "every input named: not landed, and the table keeps working ({every_input_named:?})"
-    );
-
-    // Another writer removes both inputs, writing nothing in their place.
-    provider
-        .catalog()
-        .commit_replace_files(
-            provider.table_id(),
-            &listed.snapshot_id,
-            &inputs,
-            &[],
-            crate::catalog::SnapshotManifest {
-                files: &[],
-                full_text_run: None,
-                lookup_runs: &[],
-            },
-        )
-        .await
-        .expect("the other writer removes the inputs");
-    for (case, snapshot) in [
-        ("inputs another writer removed", listed.snapshot_id.as_str()),
-        ("a snapshot the catalog does not hold", "no-such-snapshot"),
+    // Each case on its own table, so one case's reload cannot answer for another's.
+    for (case, name, remove_inputs, snapshot_known) in [
+        (
+            "every input named",
+            "flat_in_place_no_output_named",
+            false,
+            true,
+        ),
+        (
+            "inputs another writer removed",
+            "flat_in_place_no_output_removed",
+            true,
+            true,
+        ),
+        (
+            "a snapshot the catalog does not hold",
+            "flat_in_place_no_output_unknown",
+            false,
+            false,
+        ),
     ] {
+        let placed = PlacedFourFiles::new(name).await;
+        let provider = &placed.provider;
+        let listed = list_current(provider).await;
+        assert_eq!(
+            listed.files.len(),
+            4,
+            "{case}: fixture: one file per append"
+        );
+        let candidate = subset_candidate_of_first_two(&listed.files);
+        let inputs: Vec<String> = candidate.paths.iter().map(|p| (*p).to_string()).collect();
+        if remove_inputs {
+            // Another writer removes both inputs, writing nothing in their place.
+            provider
+                .catalog()
+                .commit_replace_files(
+                    provider.table_id(),
+                    &listed.snapshot_id,
+                    &inputs,
+                    &[],
+                    crate::catalog::SnapshotManifest {
+                        files: &[],
+                        full_text_run: None,
+                        lookup_runs: &[],
+                    },
+                )
+                .await
+                .expect("the other writer removes the inputs");
+        }
+        let snapshot = if snapshot_known {
+            listed.snapshot_id.as_str()
+        } else {
+            "no-such-snapshot"
+        };
         let read_back = provider
             .replace_in_place_landed(snapshot, &inputs, &[], &failure)
             .await;
         let message = read_back.as_ref().err().map(ToString::to_string);
-        assert_eq!(
-            (
-                matches!(read_back, Err(Error::IncompleteWrite { .. })),
-                message.as_deref().is_some_and(|message| message
-                    .contains("names 0 of the compaction's 0 outputs and 0 of its 2 inputs")),
-                outcome_unknown(),
-            ),
-            (true, true, true),
-            "{case}: undecided, naming what the snapshot holds, and the table reloads ({read_back:?})"
+        let outcome_unknown = provider.publication_outcome_unknown.load(Ordering::Acquire);
+        let observed = (
+            read_back.as_ref().ok().copied(),
+            matches!(read_back, Err(Error::IncompleteWrite { .. })),
+            message.as_deref().is_some_and(|message| {
+                message.contains("names 0 of the compaction's 0 outputs and 0 of its 2 inputs")
+            }),
+            outcome_unknown,
         );
+        // Not landed while every input is named; otherwise undecided, naming
+        // what the snapshot holds, with the table reloading.
+        let expected = if remove_inputs || !snapshot_known {
+            (None, true, true, true)
+        } else {
+            (Some(false), false, false, false)
+        };
+        assert_eq!(observed, expected, "{case}: {read_back:?}");
     }
 }
