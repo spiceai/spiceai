@@ -39,9 +39,10 @@ pub const DEPRECATED_MESSAGE: &str = "The `openai_<param>` language model overri
 pub const UNPREFIXED_DEPRECATED_MESSAGE: &str = "Use the documented name, `<model_prefix>_<param>` (for example `hf_temperature`). Until then it is read the same way, and the documented name takes precedence when both are set. See: https://spiceai.org/docs/components/models#model-provider-prefix";
 
 /// Runtime tunables every provider accepts (unprefixed), shared by both tables.
-const RUNTIME_TUNABLES: [PassthroughParam; 6] = [
+const RUNTIME_TUNABLES: [PassthroughParam; 7] = [
     PassthroughParam::runtime("tools").description("Which tools should be made available to the model. Set to 'auto' to automatically choose between direct tools and searchable discovery without data sampling tools, 'all' to use built-in and Spicepod-configured tools directly, or 'search_registry' to require searchable tool discovery."),
     PassthroughParam::runtime("tool_embedding_model").description("Embedding model name to use for searchable tool discovery. tools: search_registry requires a model configured in the embeddings section and uses it when only one embedding model is configured; tools: auto falls back to direct tools if embeddings are unavailable."),
+    PassthroughParam::runtime("tool_recursion_limit").description("Maximum number of times Spice runs tools and asks the model again for one request. Defaults to 10."),
     PassthroughParam::runtime("system_prompt").description("An additional system prompt used for all chat completions to this model."),
     PassthroughParam::runtime("parameterized_prompt"),
     PassthroughParam::runtime("max_concurrency").description("Maximum number of concurrent requests for this model. Overrides provider defaults."),
@@ -97,12 +98,12 @@ pub const EVALUATE_RATE_CONTROLS: &[PassthroughParam] = &[
         .description("Maximum requests per minute for this model. Overrides provider defaults."),
 ];
 
-// OpenAI: 6 runtime tunables + 22 runtime overrides + (`openai_tools` + 22
-// `openai_*` overrides) deprecated component forms = 51 (legacy PARAM_LEN).
+// OpenAI: 7 runtime tunables + 22 runtime overrides + (`openai_tools` + 22
+// `openai_*` overrides) deprecated component forms = 52.
 const OPENAI_LEN: usize = RUNTIME_TUNABLES.len() + OVERRIDES.len() + (1 + OVERRIDES.len());
-// Prefixed: 6 runtime tunables + (`tools` + 22 overrides) component forms + 22
+// Prefixed: 7 runtime tunables + (`tools` + 22 overrides) component forms + 22
 // deprecated unprefixed overrides + (`openai_tools` + 22 `openai_*` overrides)
-// deprecated runtime forms = 74.
+// deprecated runtime forms = 75.
 const PREFIXED_LEN: usize =
     RUNTIME_TUNABLES.len() + (1 + OVERRIDES.len()) + OVERRIDES.len() + (1 + OVERRIDES.len());
 
@@ -246,11 +247,11 @@ mod tests {
 
     #[test]
     fn table_lengths_match_legacy_specs() {
-        // OpenAI keeps parity with the retired COMMON_MODEL_PARAMETERS (51) array.
+        // OpenAI is the retired COMMON_MODEL_PARAMETERS (51) array plus `tool_recursion_limit`.
         // The prefixed table is the retired COMMON_MODEL_PARAMETERS_WITH_DEPRECATED
-        // (52) plus the 22 deprecated unprefixed overrides.
-        assert_eq!(OPENAI_COMMON.len(), 51);
-        assert_eq!(PREFIXED_COMMON.len(), 74);
+        // (52) plus the 22 deprecated unprefixed overrides and `tool_recursion_limit`.
+        assert_eq!(OPENAI_COMMON.len(), 52);
+        assert_eq!(PREFIXED_COMMON.len(), 75);
     }
 
     fn user_keys(table: &[PassthroughParam], prefix: &str) -> Vec<(String, bool)> {

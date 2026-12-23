@@ -752,7 +752,11 @@ async fn a_writer_opens_a_provider_during_a_commit() {
     writer.insert(1, 1).await.expect("commit first row");
 
     let writer = Arc::new(writer);
-    requests.arm(Op::Cas, |path| path.filename() == Some("head"), Fault::Hold);
+    requests.arm(
+        Op::Cas,
+        |path| path.filename() == Some("head"),
+        Fault::Stall,
+    );
     let commit = tokio::spawn({
         let writer = Arc::clone(&writer);
         async move { writer.insert(2, 2).await }
@@ -1661,7 +1665,7 @@ async fn a_copy_opens_prepared_state_without_recovering_it() {
                     pending_durable_flips: &[],
                     dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
                     files: &[],
-                    full_text_run: None,
+                    full_text_runs: &[],
                     lookup_runs: &[],
                 });
             writer.commit_publications(&publications).await

@@ -65,6 +65,19 @@ macro_rules! set_default_w_warning {
     };
 }
 
+/// The warning for a model default that is not a valid value for its `field`, which `requests`
+/// then go without.
+pub(super) fn invalid_default(
+    field: &str,
+    value: &serde_json::Value,
+    model: &str,
+    requests: &str,
+) -> String {
+    format!(
+        "Model '{model}' has an invalid default for `{field}`, so its {requests} are sent without it. Cause: {value} is not a valid value. Correct or remove the default. See: https://spiceai.org/docs/features/large-language-models/parameter_overrides"
+    )
+}
+
 /// `value` as the model's default for `field`, or `None`, with a warning, when it is not
 /// a valid value for that field.
 fn parse_default<T: serde::de::DeserializeOwned>(
@@ -75,9 +88,7 @@ fn parse_default<T: serde::de::DeserializeOwned>(
     if let Ok(parsed) = T::deserialize(value) {
         Some(parsed)
     } else {
-        tracing::warn!(
-            "Failed to parse `{field}` model parameter override for model='{model}'. Ensure {value:?} is of the correct format."
-        );
+        tracing::warn!("{}", invalid_default(field, value, model, "requests"));
         None
     }
 }
@@ -501,5 +512,18 @@ mod call_dependent_defaults {
 
         let prepared = wrapper.with_model_defaults(request(&serde_json::Value::Null));
         assert_eq!(prepared.max_completion_tokens, Some(4096));
+    }
+
+    #[test]
+    fn an_invalid_default_names_the_model_the_parameter_and_the_fix() {
+        assert_eq!(
+            super::invalid_default(
+                "reasoning_effort",
+                &serde_json::json!("extreme"),
+                "m",
+                "requests"
+            ),
+            "Model 'm' has an invalid default for `reasoning_effort`, so its requests are sent without it. Cause: \"extreme\" is not a valid value. Correct or remove the default. See: https://spiceai.org/docs/features/large-language-models/parameter_overrides"
+        );
     }
 }

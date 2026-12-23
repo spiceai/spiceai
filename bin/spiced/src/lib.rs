@@ -641,7 +641,9 @@ pub async fn run(
     // task-history layer is built from the `DataFusion` the runtime returns.
     // Without a window subscriber the build's own warnings — the coordinated
     // accelerator memory budget, invalid `runtime.query.*` values — are dropped.
-    let rt = in_tracing_context_async(builder.build()).await;
+    let rt = in_tracing_context_async(builder.try_build())
+        .await
+        .context(UnableToCreateBackendSnafu)?;
 
     // `logs` in `runtime.telemetry.otel_exporter.signals` also sends the log to
     // the exporter's endpoint. An executor learns that setting from the
