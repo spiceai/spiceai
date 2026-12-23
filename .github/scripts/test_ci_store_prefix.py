@@ -177,5 +177,88 @@ class ColdFixtureReadersTest(unittest.TestCase):
         ]))
 
 
+# Stands in for .github/scripts/mc_cp.sh: records the source and the destination it was given.
+FAKE_MC_CP = """#!/usr/bin/env bash
+printf '%s\\n' "$@" >> "$MC_CP_LOG"
+"""
+ARCHIVE_URI = "INTEGRATION_TESTS_ARCHIVE_S3_URI"
+PREFIX_ACTION = "$/.github/actions/ci-store-prefix"
+
+
+class TestArchiveKeyTest(unittest.TestCase):
+    """A run's integration test archive is one object in the CI store: integration.yml's build
+    writes it under the run's prefix, and every job that reads it, in whichever workflow file
+    the job lives, asks for that same object."""
+
+    def copies(self):
+        """Each step that copies the archive to or from the store: (file, job, steps, index)."""
+        found = []
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            document = yaml.safe_load(path.read_text())
+            for name, job in (document.get("jobs") or {}).items():
+                steps = job.get("steps") or []
+                for index, step in enumerate(steps):
+                    script = str(step.get("run", ""))
+                    if "mc_cp.sh" in script and ARCHIVE_URI in script:
+                        uri = (job.get("env") or {}).get(ARCHIVE_URI) or (document.get("env") or {}).get(ARCHIVE_URI)
+                        self.assertIsNotNone(uri, f"{path.name} job {name} sets no {ARCHIVE_URI}")
+                        found.append((path.name, name, steps, index, uri))
+        return found
+
+    def store_object(self, script, uri, store_prefix):
+        """Run a step's script as GitHub would and return (direction, store object) of its copy."""
+        uri = uri.replace("${{ github.run_id }}", "42")
+        self.assertNotIn("${{", uri)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / ".github" / "scripts").mkdir(parents=True)
+            (work / ".github" / "scripts" / "mc_cp.sh").write_text(FAKE_MC_CP)
+            log = work / "mc_cp.log"
+            env = {"PATH": os.environ["PATH"], "MINIO_ENDPOINT": "http://store.invalid", "MC_CP_LOG": str(log),
+                   ARCHIVE_URI: uri, "CI_STORE_PREFIX": store_prefix}
+            proc = subprocess.run(["bash", "-e", "-c", script], cwd=work, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            source, destination = log.read_text().splitlines()
+        if destination.startswith("spice-minio/"):
+            self.assertFalse(source.startswith("spice-minio/"), source)
+            return "write", destination
+        self.assertTrue(source.startswith("spice-minio/"), source)
+        return "read", source
+
+    def test_every_reader_asks_for_the_object_the_build_wrote(self):
+        copies = self.copies()
+        for store_prefix in ("", "untrusted/394089041/refs/heads/gh-readonly-queue/trunk/pr-7-0123abcd/"):
+            written, read = [], []
+            for file, job, steps, index, uri in copies:
+                direction, obj = self.store_object(steps[index]["run"], uri, store_prefix)
+                (written if direction == "write" else read).append((file, job, obj))
+            expected = f"spice-minio/build/test_binaries/{store_prefix}42/integration-tests-archive/integration_tests.tar.zst"
+            self.assertEqual(written, [("integration.yml", "build", expected)])
+            # The jobs trunk moved out of integration.yml read it too.
+            self.assertIn(("integration_github.yml", "integration"), [(file, job) for file, job, _ in read])
+            self.assertIn(("integration_aws.yml", "test-partitions"), [(file, job) for file, job, _ in read])
+            for file, job, obj in read:
+                with self.subTest(file=file, job=job, store_prefix=store_prefix):
+                    self.assertEqual(obj, expected)
+
+    @staticmethod
+    def conditions(step):
+        """The `&&` operands of a step's `if:`."""
+        return {operand.strip() for operand in str(step.get("if", "")).split("&&") if operand.strip()}
+
+    def test_the_prefix_is_chosen_before_each_copy_and_whenever_it_runs(self):
+        copies = self.copies()
+        self.assertTrue(copies)
+        for file, job, steps, index, _ in copies:
+            with self.subTest(file=file, job=job):
+                chosen = [step for step in steps[:index] if step.get("uses") == PREFIX_ACTION]
+                self.assertEqual(len(chosen), 1, "one ci-store-prefix step before the copy")
+                # The prefix step runs under no condition, or under conditions the copy also requires.
+                self.assertNotIn("||", str(chosen[0].get("if", "")))
+                self.assertLessEqual(self.conditions(chosen[0]), self.conditions(steps[index]))
+                # Unset, not empty, is the mistake to catch: trunk's prefix is the empty string.
+                self.assertIn("${CI_STORE_PREFIX?}", steps[index]["run"])
+
+
 if __name__ == "__main__":
     unittest.main()

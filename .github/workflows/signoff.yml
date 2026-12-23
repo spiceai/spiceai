@@ -483,6 +483,16 @@ jobs:
           bucket: sccache
           region: us-west-1
           immutable-objects: 'true'
+          # Cap spiceio's machine-wide disk spill (/var/tmp/spiceio-cache, on the
+          # same volume as the work dir) at 8 GiB. spiceio's own default is 64 GiB,
+          # clamped to half the space above 10 GiB free: ~27 GiB on a 64 GiB
+          # volume, which the cargo target then cannot use -- three sign-offs on
+          # spiceai-macos-macmini-runner-04-01 ended in 'ld: write() failed,
+          # errno=28' (No space left on device) after a preflight that reported
+          # 63-64 GiB free. A byte count, not '8GiB': spiceio parses
+          # SPICEIO_SPILL_BYTES as a plain integer and an unparseable value
+          # falls back to the 64 GiB default.
+          spill-bytes: '8589934592'
           otel-endpoint: spicehq/spiceio
           otel-api-key: ${{ secrets.SCP_SPICEHQ_SPICEIO_API_KEY }}
           otel-region: us-west-2
