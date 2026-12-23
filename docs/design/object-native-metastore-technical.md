@@ -1446,24 +1446,42 @@ their count, not their bytes, sets the cost of commits and of opening a table.
   and hide the row. A vector that holds more deletes than all the
   smaller inputs together stays out of the merge, so each delete is rewritten
   about log2(deletes) times. The record retires the inputs like any removal.
-  - *No cutoff falls inside a merged vector.* A bake prunes the in-memory index
-    by each key's sequence, but the deletion-vector sweep and a tombstone clear
-    remove a vector by its recorded sequence, the highest of its keys. A cutoff
-    between a merged vector's lowest and highest key would drop the lower keys
-    from memory and keep them on disk: an insert of such a key then finds no
-    tombstone and records no re-insert, and the next open hides the row. So the
-    merge reads, under the writer's lock, every sequence a cutoff is taken from
-    (protected snapshot tags, each data file's sequence range, each inline
-    entry, insert records, and the other vectors' sequences), and merges only
-    vectors between the same two of them; a vector whose own keys span one is
-    not merged. Each inline entry counts, not only the oldest, because the
-    inline floor rises when the oldest entry leaves. No vector at or above the
-    oldest delete still in the mem tier is merged, as those deletes cap a
-    cutoff one below each in turn. Every other cutoff is
-    a delete fence or a sequence high-water mark, at or above every listed
-    vector, and a write that commits later takes a higher sequence. A table
-    with a cold tier does not merge: its tombstone clear takes cutoffs from
-    single keys' sequences. Each group commits as its own record.
+  - *No bake prune splits a key vector that spans sequences.* A bake prunes
+    the in-memory index by each key's sequence, but the deletion-vector sweep
+    removes a vector by its recorded sequence, the highest of its keys. A merged
+    vector, and a mem-tier checkpoint's vector for several sequences, hold keys
+    below that sequence. A cutoff between such a vector's lowest key and its
+    recorded sequence would drop the lower keys from memory and keep them on
+    disk: an insert of such a key then finds no tombstone and records no
+    re-insert, and the next open hides the row. So the table keeps the span
+    (lowest key, recorded sequence) of each such vector in memory
+    (`KeyVectorSpans`). It adds a span before the commit that makes the vector
+    live: at the vector's write (merge or checkpoint), and at each load of the
+    deletion index (open, refresh, recovery), before the loaded index is
+    published. The bake lowers its prune cutoff to the highest one that splits
+    no span (`UnsplitCutoff`), and checks again under the listing fence, where
+    it publishes the prune, that no span added since splits it; if one does,
+    it drops the prune and a later bake makes it. Pruning less than a bake may
+    is always sound, as the bake keeps every tombstone above its cutoff anyway.
+    A span leaves the set when a published prune covers it whole. The guard is
+    in the bake, not in the merge, so it holds for every cutoff source: the
+    prefix's data sequences, the delete fence and the oldest delete still in
+    the mem tier, the cold cap and the inline floor, including a source that
+    appears after the merge, such as a write that reserved its sequence before
+    the merge and publishes after it.
+  - *Merge groups keep the bake from pruning less.* The merge reads, under the
+    writer's lock, every sequence a cutoff is taken from (protected snapshot
+    tags, each data file's sequence range, each inline entry, insert records,
+    and the other vectors' sequences), and merges only vectors between the same
+    two of them; a vector whose own keys span one is not merged, nor is a
+    vector at or above the oldest delete still in the mem tier. This is not
+    what keeps a prune from splitting a merged vector; it keeps the bake from
+    having to lower its cutoff. The current-snapshot rewrite prunes at a
+    sequence high-water mark, at or above every vector's recorded sequence, so
+    it splits no vector. A table with a cold tier does not merge: its tombstone
+    clear removes vectors and insert records at a cutoff taken from single
+    keys' sequences, and pruning less there would keep a tombstone whose
+    re-insert record the clear removed. Each group commits as its own record.
 - **Sealed rows stay inline in the log.** A seal makes the mem-tier's rows
   durable as an inline record. Writing them as a data file instead makes the
   log smaller but the reopen and the commits slower (measured below), and a

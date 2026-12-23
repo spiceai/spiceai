@@ -8,7 +8,8 @@ description: >
   decline every pass and let the vectors grow with each `DELETE`. It merges
   again after more deletes, also while deletes run. Deleted keys stay deleted
   and re-inserted keys stay visible, as in PostgreSQL holding the same rows,
-  before and after a restart.
+  before and after a restart. A bake then prunes the deleted keys from memory,
+  some of them are inserted again, and a restart shows them, as the source does.
 
 sources:
   src: { kind: postgres }
@@ -38,6 +39,10 @@ spicepod:
         params:
           # Maintenance every second rather than every 30 s.
           cayenne_compaction_background_interval_ms: '1000'
+          # Bake once two protected snapshots hold any deleted key, so a bake
+          # prunes deleted keys from memory before the re-inserts below.
+          cayenne_compaction_trigger_protected_snapshots: '2'
+          cayenne_bake_deletion_index_trigger: '1'
 
 defaults:
   expect: { oracle: src }
@@ -101,6 +106,28 @@ steps:
       src: DELETE FROM orders WHERE "OrderId" IN (5, 2999);
   - query: SELECT count(*), sum("OrderId"), min("OrderId"), max("OrderId") FROM orders
   - query: SELECT "OrderId", "Val" FROM orders WHERE "OrderId" IN (4, 5, 6, 1000, 1001, 1400, 1401, 2999) ORDER BY "OrderId"
+  - mark-metrics: deleted-again
+
+  # A new protected snapshot lets a bake run, which prunes the deleted keys
+  # from memory. Keys inserted again after that find no tombstone in memory;
+  # no deletion vector a restart reads may hide them.
+  - spice-exec: 'INSERT INTO orders SELECT CAST(value AS BIGINT) AS "OrderId", concat(''n'', CAST(value AS VARCHAR)) AS "Val" FROM generate_series(5001, 5100)'
+  - source-exec:
+      src: INSERT INTO orders SELECT g, 'n' || g FROM generate_series(5001, 5100) g;
+  - wait-metric:
+      name: cayenne_compaction_outcome_total
+      labels: { table: orders, kind: bake, outcome: committed }
+      increases: true
+      since: deleted-again
+      timeout: 120s
+  - spice-exec: 'INSERT INTO orders SELECT CAST(value AS BIGINT) AS "OrderId", concat(''x'', CAST(value AS VARCHAR)) AS "Val" FROM generate_series(1001, 1050)'
+  - source-exec:
+      src: INSERT INTO orders SELECT g, 'x' || g FROM generate_series(1001, 1050) g;
+  - spice-exec: 'INSERT INTO orders SELECT CAST(value AS BIGINT) AS "OrderId", concat(''x'', CAST(value AS VARCHAR)) AS "Val" FROM generate_series(151, 160)'
+  - source-exec:
+      src: INSERT INTO orders SELECT g, 'x' || g FROM generate_series(151, 160) g;
+  - query: SELECT count(*), sum("OrderId"), min("OrderId"), max("OrderId") FROM orders
+  - query: SELECT "OrderId", "Val" FROM orders WHERE "OrderId" IN (150, 151, 160, 161, 1000, 1001, 1050, 1051) ORDER BY "OrderId"
 
   # The merged vectors are what a restart reads.
   - restart: {}

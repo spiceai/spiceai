@@ -44,6 +44,7 @@ use super::delete::{
 use super::inlined_cache::{
     self, DecodedInlinedEntry, InlinedCache, InlinedDurableCommit, InlinedViewEntry,
 };
+use super::key_vector_spans::{KeySequenceSpan, KeyVectorSpans, UnsplitCutoff};
 use super::maintenance::{
     OutstandingLiveRowsDelta, PROTECTED_SNAPSHOT_AGE_WARNING_KEY_LIMIT, PostWriteMaintenance,
     PostWriteMaintenanceHold, PostWriteMaintenanceState, PublishedLiveRowsDelta, QueuedStatistics,
@@ -229,6 +230,9 @@ struct BakeOutput<'a> {
     snapshot_at_capture: &'a str,
     merged_snapshot_id: &'a str,
     input_ids: &'a [String],
+    /// The prune's cutoff, which must still split no key vector span when the
+    /// prune publishes.
+    cutoff: UnsplitCutoff,
 }
 
 /// Which pass sketches a table's unsketched files: the open, which waits for
@@ -4131,6 +4135,10 @@ pub struct CayenneTableProvider {
     /// Highest delete sequence a prune has dropped from the in-memory deletion
     /// index, or 0. See [`Self::protected_merge_delete_fence`].
     pruned_delete_sequence: Arc<AtomicI64>,
+    /// The spans of the live key deletion vectors whose keys hold more than one
+    /// delete sequence. A bake prunes the deletion index only at a cutoff that
+    /// splits none of them ([`KeyVectorSpans`]).
+    key_vector_spans: Arc<ParkingMutex<KeyVectorSpans>>,
     /// This table's own inputs to its reclaims' yield, which its context's
     /// shared yield cannot hold for sibling partitions (see
     /// [`super::deletion_yield`]).
@@ -7106,10 +7114,10 @@ fn key_deletion_vector_merge_inputs(
 /// a sweep takes a cutoff from ([`CayenneTableProvider::merge_key_deletion_vectors`]).
 ///
 /// A group holds only vectors between the same two boundaries, and a vector whose
-/// own keys span a boundary is in no group. Thus no cutoff falls between the
-/// lowest and the highest key of a merged vector: a cutoff drops all of its keys
-/// from memory and the vector from the catalog together, or neither. Each group
-/// keeps out its large vectors as [`key_deletion_vector_merge_inputs`] does.
+/// own keys span a boundary is in no group, so a merged vector seldom holds back
+/// a bake prune: a bake never prunes inside a merged vector's span
+/// ([`super::key_vector_spans`]), whichever cutoff it takes. Each group keeps out
+/// its large vectors as [`key_deletion_vector_merge_inputs`] does.
 fn key_deletion_vector_merge_groups(
     vectors: Vec<(crate::metadata::DeleteFile, i64)>,
     boundaries: &[i64],
@@ -17897,7 +17905,7 @@ impl CayenneTableProvider {
         // Returns the fully constructed PkDeletionStrategy with embedded caches.
         let table_id = table_metadata.table_id.clone();
         let catalog_for_load = Arc::clone(&catalog);
-        let pk_deletion_strategy = Self::load_deletion_vectors_all(
+        let (pk_deletion_strategy, loaded_key_vector_spans) = Self::load_deletion_vectors_all(
             &table_id,
             &table_metadata.current_snapshot_id,
             catalog_for_load,
@@ -17906,6 +17914,8 @@ impl CayenneTableProvider {
             dataset_storage.as_ref(),
         )
         .await?;
+        let mut key_vector_spans = KeyVectorSpans::default();
+        key_vector_spans.extend(loaded_key_vector_spans);
         let reclaim_yield_inputs = Arc::new(super::deletion_yield::ReclaimYieldInputs::default());
         reclaim_yield_inputs.record_tombstones_loaded(
             pk_deletion_snapshot_for_strategy(&pk_deletion_strategy).max_sequence_number(),
@@ -18312,6 +18322,7 @@ impl CayenneTableProvider {
             )),
             protected_snapshots: Arc::new(ArcSwap::from_pointee(protected_snapshots)),
             pruned_delete_sequence: Arc::new(AtomicI64::new(0)),
+            key_vector_spans: Arc::new(ParkingMutex::new(key_vector_spans)),
             reclaim_yield_inputs,
             protected_snapshot_age_warning_keys: Arc::new(ParkingMutex::new(
                 BoundedFifoSet::with_capacity(PROTECTED_SNAPSHOT_AGE_WARNING_KEY_LIMIT),
@@ -21418,6 +21429,7 @@ impl CayenneTableProvider {
             test_rewrite_post_capture_hook: Arc::clone(&self.test_rewrite_post_capture_hook),
             protected_snapshots: Arc::clone(&self.protected_snapshots),
             pruned_delete_sequence: Arc::clone(&self.pruned_delete_sequence),
+            key_vector_spans: Arc::clone(&self.key_vector_spans),
             reclaim_yield_inputs: Arc::clone(&self.reclaim_yield_inputs),
             protected_snapshot_age_warning_keys: Arc::clone(
                 &self.protected_snapshot_age_warning_keys,
@@ -27516,6 +27528,11 @@ impl CayenneTableProvider {
             .into_iter()
             .filter(|(_, row_keys)| !row_keys.is_empty())
             .collect();
+        // One file for several sequences spans them: its lowest key sequence is
+        // the lowest group's, and the writer records it at the highest.
+        let lowest_sequence = (groups.len() > 1 && self.dataset_storage.is_some())
+            .then(|| groups.iter().map(|(sequence, _)| *sequence).min())
+            .flatten();
         let specs: Vec<DeletionVectorWriteSpec> =
             if groups.len() > 1 && self.dataset_storage.is_some() {
                 vec![DeletionVectorWriteSpec::new_key_based_with_sequences(
@@ -27544,6 +27561,18 @@ impl CayenneTableProvider {
             DeletionVectorWriter::new(&self.table_metadata, self.dataset_storage.as_ref())
                 .write(specs)
                 .await?;
+        // Added before the commit that publishes the keys, so no bake prune can
+        // split the vector once it is live. A vector whose commit fails leaves an
+        // entry that only lowers a later prune.
+        if let Some(lowest) = lowest_sequence {
+            let mut spans = self.key_vector_spans.lock();
+            for result in &results {
+                if let Some(span) = KeySequenceSpan::new(lowest, result.delete_file.sequence_number)
+                {
+                    spans.insert(result.delete_file.delete_file_id.clone(), span);
+                }
+            }
+        }
         Ok(results
             .into_iter()
             .map(|result| result.delete_file)
@@ -30759,14 +30788,20 @@ impl CayenneTableProvider {
     /// or names a data file is not an input, and neither is one that holds a
     /// re-inserted key ([`Self::pure_vectors_without_reinserted_keys`]).
     ///
-    /// A bake prunes the index by each key's sequence, while a clear or a sweep
-    /// removes a vector by its recorded sequence. A merged vector with a cutoff
-    /// between its lowest and its highest key would keep a key on disk that the
-    /// index no longer holds: an insert of that key then records no re-insert,
-    /// and the next open hides the row. So a group never spans a sequence that a
-    /// cutoff is taken from ([`Self::key_deletion_vector_merge_boundaries`]).
-    /// The boundaries and the vectors are read under `write_lock`, so every write
-    /// that commits later takes a sequence above every listed vector.
+    /// A bake prunes the index by each key's sequence, while a sweep removes a
+    /// vector by its recorded sequence. A prune between a merged vector's lowest
+    /// and its highest key would keep a key on disk that the index no longer
+    /// holds: an insert of that key then records no re-insert, and the next open
+    /// hides the row. The bake prevents that: it prunes only at a cutoff that
+    /// splits no span in [`Self::key_vector_spans`], where the merge adds the
+    /// merged vector before its commit, and checks that again under the listing
+    /// fence when it publishes the prune. The merge also keeps each group between
+    /// two sequences that cutoffs are taken from
+    /// ([`Self::key_deletion_vector_merge_boundaries`]), so that the bake seldom
+    /// has to prune less; a cutoff that appears after the merge (a write that
+    /// reserved its sequence earlier and publishes later) only lowers that prune.
+    /// The tombstone clear of a table with a cold tier also removes vectors by
+    /// their recorded sequence, with no such guard, so such a table does not merge.
     ///
     /// The commit is conditional on every input still being live
     /// ([`MetadataCatalog::replace_key_delete_files`]): a delete that commits
@@ -30792,9 +30827,11 @@ impl CayenneTableProvider {
                 .await?;
             (listed, insert_records, boundaries)
         };
-        // A delete still in the mem tier caps a cutoff one below it, and the next
-        // one takes over once it commits, so no vector at or above the oldest
-        // is merged.
+        // A delete still in the mem tier caps a bake's cutoff one below it, so no
+        // vector at or above the oldest is merged: such a merge would hold back
+        // the bake prune. Read after `write_lock` is released, so a delete that
+        // reaches the mem tier later can still fall inside a merged vector; the
+        // bake then prunes less ([`Self::key_vector_spans`]).
         let pending_floor = self.min_pending_mem_tier_delete_sequence();
         let listed_count = listed
             .iter()
@@ -30878,6 +30915,9 @@ impl CayenneTableProvider {
     /// the oldest of them. Every other cutoff is a delete fence or a sequence
     /// high-water mark, at or above every listed vector. A table with a cold
     /// tier does not merge ([`Self::merges_key_deletion_vectors`]).
+    ///
+    /// These boundaries keep merged vectors from holding back bake prunes; they
+    /// are not what keeps a prune from splitting one ([`Self::key_vector_spans`]).
     async fn key_deletion_vector_merge_boundaries(
         &self,
         listed: &[crate::metadata::DeleteFile],
@@ -30945,6 +30985,7 @@ impl CayenneTableProvider {
         if deleted_row_keys.is_empty() {
             return Ok(KeyDeletionVectorMerge::NothingToMerge);
         }
+        let lowest_key_sequence = deleted_row_keys.values().copied().min();
         let written = DeletionVectorWriter::new(&self.table_metadata, Some(storage))
             .write(vec![DeletionVectorWriteSpec::new_key_based_with_sequences(
                 deleted_row_keys.into_iter().collect(),
@@ -30961,16 +31002,33 @@ impl CayenneTableProvider {
         })?;
         let merged = written.delete_file;
         let merged_path = std::path::PathBuf::from(&merged.path);
+        let merged_id = merged.delete_file_id.clone();
         let input_ids: Vec<String> = inputs
             .iter()
             .map(|file| file.delete_file_id.clone())
             .collect();
+        // The span goes in before the commit makes the merged vector live, so no
+        // bake prune splits it ([`KeyVectorSpans`]). After an error the commit's
+        // outcome is unknown, so the entry stays; it only lowers a later prune.
+        if let Some(span) = lowest_key_sequence
+            .and_then(|lowest| KeySequenceSpan::new(lowest, merged.sequence_number))
+        {
+            self.key_vector_spans.lock().insert(merged_id.clone(), span);
+        }
         // An error leaves the merged object held: the commit's outcome is not
         // known, and the orphan sweep reclaims the object once no commit names it.
         let committed = self
             .catalog
             .replace_key_delete_files(table_id, &input_ids, merged)
             .await?;
+        {
+            let mut spans = self.key_vector_spans.lock();
+            if committed {
+                spans.remove(input_ids.iter().map(String::as_str));
+            } else {
+                spans.remove([merged_id.as_str()]);
+            }
+        }
         if !committed {
             super::delete::vector_io::cleanup_uncommitted_delete_paths(
                 std::slice::from_ref(&merged_path),
@@ -31015,7 +31073,7 @@ impl CayenneTableProvider {
         use futures::StreamExt as _;
         let mut reinserted: HashSet<Box<[u8]>> = insert_records.into_keys().collect();
         if !reinserting.is_empty() {
-            let (_, deleted, reinserted_keys, missing) =
+            let (_, deleted, reinserted_keys, missing, _) =
                 super::delete::read_deletion_vectors(reinserting, Some(Arc::clone(storage)))
                     .await?;
             if !missing.is_empty() {
@@ -31039,7 +31097,7 @@ impl CayenneTableProvider {
             .await;
         let mut kept = Vec::with_capacity(reads.len());
         for (file, read) in reads {
-            let (_, deleted, reinserted_keys, missing) = read?;
+            let (_, deleted, reinserted_keys, missing, _) = read?;
             // A pure vector carries no re-insert sequence; one that does, or that
             // cannot be found, leaves the merge to a later pass.
             if !missing.is_empty() || !reinserted_keys.is_empty() {
@@ -40978,7 +41036,7 @@ impl CayenneTableProvider {
             .filter(|file| file.source_data_file_path.is_none())
             .cloned()
             .collect();
-        let (_, deleted_row_keys, reinserted_row_keys, missing) =
+        let (_, deleted_row_keys, reinserted_row_keys, missing, _) =
             super::delete::read_deletion_vectors(delete_files, self.dataset_storage.clone())
                 .await?;
         let unreadable_floor = missing
@@ -44137,7 +44195,15 @@ impl CayenneTableProvider {
             // output, while one published after the capture with a sequence between
             // the fence and the prefix cutoff may still hide one (the output applies
             // deletions above the fence).
-            let off_fence_cutoff = prune_cutoff.min(fence_max_delete_seq);
+            //
+            // Lowered further so that it splits no key deletion vector whose keys
+            // hold several sequences: a prune between such a vector's lowest key
+            // and its recorded sequence would drop keys from memory that the
+            // vector, still live, brings back at the next open.
+            let off_fence_cutoff = self
+                .key_vector_spans
+                .lock()
+                .unsplit_cutoff(prune_cutoff.min(fence_max_delete_seq));
             // A writer recording a tombstone meanwhile only shrinks the difference,
             // which overstates the yield: the error is toward baking as before.
             let held_before_prune = self.pk_deletion_snapshot().delete_len();
@@ -45884,7 +45950,7 @@ impl CayenneTableProvider {
             });
         }
         let current_snapshot_id = self.get_current_snapshot_id();
-        let fresh_strategy = Self::load_deletion_vectors_all(
+        let (fresh_strategy, spans) = Self::load_deletion_vectors_all(
             &self.table_metadata.table_id,
             &current_snapshot_id,
             Arc::clone(&self.catalog),
@@ -45893,6 +45959,7 @@ impl CayenneTableProvider {
             self.dataset_storage.as_ref(),
         )
         .await?;
+        self.key_vector_spans.lock().extend(spans);
 
         self.pk_deletion_strategy
             .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
@@ -46620,11 +46687,12 @@ impl CayenneTableProvider {
     /// deleted rows again, so the prune is dropped and the next bake reclaims it.
     async fn prune_deletion_index_after_bake(
         &self,
-        cutoff: i64,
+        unsplit_cutoff: UnsplitCutoff,
         snapshot_at_capture: &str,
         merged_snapshot_id: &str,
         input_ids: &[String],
     ) -> Result<()> {
+        let cutoff = unsplit_cutoff.get();
         // This off-fence publish bypasses `prune_deletion_index_at_or_below`, so it
         // raises the floor itself.
         let pruned_through = self.pruned_through(cutoff);
@@ -46632,6 +46700,7 @@ impl CayenneTableProvider {
             snapshot_at_capture,
             merged_snapshot_id,
             input_ids,
+            cutoff: unsplit_cutoff,
         };
         let outcome = match &self.pk_deletion_strategy {
             PkDeletionStrategyWithCache::Int64Pk {
@@ -46693,6 +46762,9 @@ impl CayenneTableProvider {
         match outcome {
             OffFencePrune::Published => {
                 self.raise_pruned_delete_floor(pruned_through);
+                self.key_vector_spans
+                    .lock()
+                    .forget_pruned_at(unsplit_cutoff);
                 return Ok(());
             }
             OffFencePrune::NothingToPrune | OffFencePrune::OutputNotLive => return Ok(()),
@@ -46701,6 +46773,9 @@ impl CayenneTableProvider {
         let _fence = self.listing_fence.write().await;
         if self.bake_output_is_live(&bake) {
             self.prune_deletion_index_at_or_below(cutoff);
+            self.key_vector_spans
+                .lock()
+                .forget_pruned_at(unsplit_cutoff);
         }
         Ok(())
     }
@@ -46807,10 +46882,15 @@ impl CayenneTableProvider {
 
     /// Whether a seq-prefix bake's swap is still what scans see: the table keeps
     /// the snapshot the bake captured, its merged output is protected and none of
-    /// its inputs is. The caller holds the listing fence, so the answer holds
-    /// until it publishes.
+    /// its inputs is, and its prune cutoff still splits no key vector span. The
+    /// caller holds the listing fence, so the answer holds until it publishes.
     fn bake_output_is_live(&self, bake: &BakeOutput<'_>) -> bool {
         if self.get_current_snapshot_id() != bake.snapshot_at_capture {
+            return false;
+        }
+        // A vector written since the cutoff was chosen may span it; its keys
+        // then stay in memory until a later bake.
+        if self.key_vector_spans.lock().splits(bake.cutoff) {
             return false;
         }
         let protected = self.protected_snapshots.load();
@@ -48280,7 +48360,7 @@ impl CayenneTableProvider {
         // This picks up any deletions committed by writes that completed after the
         // source provider was opened.
         let current_snapshot_id = self.get_current_snapshot_id();
-        let fresh_strategy = Self::load_deletion_vectors_all(
+        let (fresh_strategy, spans) = Self::load_deletion_vectors_all(
             &self.table_metadata.table_id,
             &current_snapshot_id,
             Arc::clone(&self.catalog),
@@ -48293,6 +48373,7 @@ impl CayenneTableProvider {
             table: self.table_metadata.table_name.clone(),
             message: format!("Failed to reload deletion vectors during refresh: {e}"),
         })?;
+        self.key_vector_spans.lock().extend(spans);
 
         self.pk_deletion_strategy
             .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
@@ -48699,7 +48780,7 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         replaces_current: bool,
     ) -> Result<()> {
-        let fresh_strategy = Self::load_deletion_vectors_all(
+        let (fresh_strategy, spans) = Self::load_deletion_vectors_all(
             &self.table_metadata.table_id,
             snapshot_id,
             Arc::clone(&self.catalog),
@@ -48709,6 +48790,7 @@ impl CayenneTableProvider {
         )
         .await
         .map_err(|source| Error::Catalog { source })?;
+        self.key_vector_spans.lock().extend(spans);
         let fresh_protected_snapshots = Self::load_protected_snapshots(
             Arc::clone(&self.catalog),
             &self.table_metadata.table_id,
@@ -59741,7 +59823,10 @@ impl CayenneTableProvider {
     ///
     /// # Returns
     ///
-    /// The fully constructed `PkDeletionStrategy` with all caches populated.
+    /// The fully constructed `PkDeletionStrategy` with all caches populated, and
+    /// the span of each key vector it read whose keys hold more than one delete
+    /// sequence. The caller adds the spans to [`Self::key_vector_spans`] before it
+    /// publishes the strategy.
     async fn load_deletion_vectors_all(
         table_id: &str,
         current_snapshot_id: &str,
@@ -59749,7 +59834,7 @@ impl CayenneTableProvider {
         strategy: PkDeletionStrategy,
         cold_tier_enabled: bool,
         storage: Option<&Arc<crate::dataset_storage::DatasetStorage>>,
-    ) -> CatalogResult<PkDeletionStrategyWithCache> {
+    ) -> CatalogResult<(PkDeletionStrategyWithCache, Vec<(String, KeySequenceSpan)>)> {
         // Query catalog for delete files
         let delete_files = catalog
             .get_table_delete_files(table_id)
@@ -59775,7 +59860,7 @@ impl CayenneTableProvider {
 
         // Early return for empty case - construct strategy with empty caches
         if delete_files.is_empty() && insert_records_bytes.is_empty() {
-            return Ok(PkDeletionStrategyWithCache::empty_for(strategy));
+            return Ok((PkDeletionStrategyWithCache::empty_for(strategy), Vec::new()));
         }
 
         // Parse insert records based on strategy
@@ -59809,7 +59894,7 @@ impl CayenneTableProvider {
 
         // Early return if only insert records exist (no delete files)
         if delete_files.is_empty() {
-            return Ok(match strategy {
+            let cache = match strategy {
                 PkDeletionStrategy::PositionBased => {
                     PkDeletionStrategyWithCache::empty_position_based()
                 }
@@ -59834,13 +59919,14 @@ impl CayenneTableProvider {
                         position_deletions: Arc::new(ArcSwap::from_pointee(PositionBitmap::new())),
                     }
                 }
-            });
+            };
+            return Ok((cache, Vec::new()));
         }
 
         // Read deletion vector files in a blocking task, detecting type from schema:
         // - per_file_row_ids: file path -> bitmap of deleted row positions
         // - deleted_row_keys: PK bytes -> max delete sequence
-        let (per_file_row_ids, deleted_row_keys, derived_reinserted, missing_key_dvs) =
+        let (per_file_row_ids, deleted_row_keys, derived_reinserted, missing_key_dvs, spans) =
             Self::read_deletion_vectors_of_current_rows(
                 catalog.as_ref(),
                 table_id,
@@ -60007,7 +60093,7 @@ impl CayenneTableProvider {
             }
         };
 
-        Ok(cache)
+        Ok((cache, spans))
     }
 
     /// Load protected snapshots from the catalog.
@@ -112732,7 +112818,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        let (positions, _, _, _) = CayenneTableProvider::read_deletion_vectors_of_current_rows(
+        let (positions, _, _, _, _) = CayenneTableProvider::read_deletion_vectors_of_current_rows(
             catalog.as_ref(),
             &table_id,
             read_before_replacement,

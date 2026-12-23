@@ -293,3 +293,89 @@ async fn a_clear_between_merged_deletes_keeps_a_later_reinsert() {
     assert_eq!(rows(&reopened).await, EXPECTED, "rows after restart");
     reopened.quiesce().await;
 }
+
+/// A cutoff source can appear after a merge commits: writes that reserved their
+/// sequences before the merge read the table's state, and publish their
+/// snapshots after it, put data files inside the merged vector's sequence range.
+/// Here key 0 is deleted at 4, sequences 5 and 6 are reserved, key 1 is deleted
+/// at 7, and the two deletes merge into one vector recorded at 7. The snapshots
+/// at 5 and 6 then publish. A bake folds the one at 5 (cutoff 5, between the
+/// merged keys) and keeps the one at 6, so the sweep keeps the merged vector.
+/// Key 0 is then inserted again. After a restart, the merged vector must not
+/// hide that insert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_published_inside_a_merged_vector_keeps_a_later_reinsert() {
+    let location = Location::new();
+    let table = location.create().await;
+    insert(&table, &[(0, 0), (1, 10), (2, 20), (3, 30)]).await;
+    insert(&table, &[(10, 100), (11, 110)]).await;
+    insert(&table, &[(20, 200), (21, 210)]).await;
+    delete(&table, 0).await;
+    let reserved = table
+        .reserve_sequences_local(2)
+        .await
+        .expect("reserve two sequences");
+    delete(&table, 1).await;
+    assert_eq!(
+        reserved, 5,
+        "precondition: the reserved sequences are 5 and 6"
+    );
+    assert_eq!(vectors(&table).await, [(4, 1), (7, 1)], "precondition");
+    assert_eq!(
+        table.merge_key_deletion_vectors().await.expect("merge"),
+        KeyDeletionVectorMerge::Committed,
+        "precondition: nothing at sequence 5 or 6 is published yet, so the deletes merge"
+    );
+    assert_eq!(vectors(&table).await, [(7, 2)], "one merged vector");
+    for (offset, id) in [(0, 30), (1, 40)] {
+        table
+            .seed_protected_snapshot_at_sequence(
+                single_batch_stream(id_value_batch(schema(), &[id], &[id * 10])),
+                reserved + offset,
+                1,
+                None,
+            )
+            .await
+            .expect("publish a snapshot at a reserved sequence");
+    }
+    assert!(
+        table
+            .bake_seq_prefix_protected_snapshots()
+            .await
+            .expect("bake"),
+        "precondition: the bake commits"
+    );
+    let index_after_bake = table.deletion_index_len();
+    table.drain_orphan_dv_sweep(1).await;
+    let vectors_after_sweep = vectors(&table).await;
+    table.clear_cached_pk_keyset();
+    insert(&table, &[(0, 999)]).await;
+    let expected = vec![
+        (0, 999),
+        (2, 20),
+        (3, 30),
+        (10, 100),
+        (11, 110),
+        (20, 200),
+        (21, 210),
+        (30, 300),
+        (40, 400),
+    ];
+    let live = rows(&table).await;
+    table.quiesce().await;
+    drop(table);
+    let reopened = location.reopen().await;
+    let recovered = rows(&reopened).await;
+    reopened.quiesce().await;
+    eprintln!(
+        "index after bake {index_after_bake}; vectors after sweep {vectors_after_sweep:?}; \
+         live {live:?}; after restart {recovered:?}"
+    );
+    assert_eq!(
+        vectors_after_sweep,
+        [(7, 2)],
+        "precondition: the merged vector outlives the bake"
+    );
+    assert_eq!(live, expected, "live rows");
+    assert_eq!(recovered, expected, "rows after restart");
+}
