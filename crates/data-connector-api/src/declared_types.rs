@@ -56,6 +56,14 @@ pub fn with_declared_types(inferred: SchemaRef, declared: Option<&Schema>) -> Sc
 /// same shape: a list matches a list, and a struct a struct with at least the same names.
 fn widens(inferred: &DataType, declared: &DataType) -> bool {
     match (inferred, declared) {
+        // The JSON reader ignores a negative scale: it reads 40 into `Decimal128(10, -1)` as 400.
+        (
+            DataType::Null,
+            DataType::Decimal32(_, scale)
+            | DataType::Decimal64(_, scale)
+            | DataType::Decimal128(_, scale)
+            | DataType::Decimal256(_, scale),
+        ) => *scale >= 0,
         (DataType::Null, _) => true,
         (DataType::Int64, DataType::Float64) => true,
         (
@@ -98,6 +106,7 @@ mod tests {
         };
         for (inferred, declared) in [
             (DataType::Null, DataType::Utf8),
+            (DataType::Null, DataType::Decimal128(10, 2)),
             (DataType::Int64, DataType::Float64),
             (list(DataType::Int64), list(DataType::Float64)),
             (list(DataType::Null), list(DataType::Utf8)),
@@ -111,6 +120,8 @@ mod tests {
 
         for (inferred, declared) in [
             (DataType::Int64, DataType::Utf8),
+            (DataType::Null, DataType::Decimal128(10, -1)),
+            (list(DataType::Null), list(DataType::Decimal128(10, -1))),
             (DataType::Int64, DataType::Int32),
             (DataType::Int64, DataType::Float32),
             (DataType::Int64, DataType::Decimal128(10, 2)),
