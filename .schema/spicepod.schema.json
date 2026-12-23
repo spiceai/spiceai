@@ -5374,7 +5374,7 @@
           "default": "3"
         },
         "backoff_method": {
-          "description": "Backoff strategy between schema-inference sampling retries.",
+          "description": "Backoff strategy between retries of a request.",
           "type": "string",
           "default": "exponential",
           "enum": [
