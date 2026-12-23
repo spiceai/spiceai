@@ -6277,8 +6277,11 @@ impl DataFusion {
         // not evolve falls back to snapshot + drop + recreate with the new schema (under
         // `block`, this is `file_update`'s today's-behavior-verbatim contract).
         if allow_recreate
-            && let Some(diff) =
-                arrow_tools::schema::schema_difference(&comparison_schema, refresh_schema)
+            && let Some(diff) = arrow_tools::schema::stored_schema_difference(
+                &comparison_schema,
+                refresh_schema,
+                accelerator.type_rewrite_rules(),
+            )
         {
             refuse_shared_recreate(&diff)?;
             let dataset_name = dataset.name.to_string();
