@@ -1,5 +1,5 @@
 name: refresh-window-partition-granularity
-duration: 10s
+duration: 6s
 description: >
   Known failing (found with #15542): silent row loss on the first load and on
   every full refresh. With `refresh_data_window` and a `time_partition_column`, the

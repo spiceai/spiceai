@@ -1,5 +1,5 @@
 name: retention-null-time
-duration: 30s
+duration: 115s
 description: >
   Time retention keeps a row whose time is NULL when every other row of its
   file expires. Cayenne removes a file whole once the file's statistics show

@@ -1,12 +1,13 @@
 name: append-negative-float-epoch
-duration: 10s
+duration: 6s
 description: >
-  Known failing (#15542). Append refresh with fractional epoch seconds as the
-  time column over rows before 1970: the initial load is right, but the next
-  refresh fails because the stored maximum is negative, the dataset goes to
-  Error, and no later row loads. Negative epoch values are ordinary pre-1970
+  Append refresh with fractional epoch seconds as the time column over rows
+  before 1970: later rows load on both sides of 1970, and a refresh with
+  nothing new adds nothing. Negative epoch values are ordinary pre-1970
   times, and the same rows load with a timestamp time column
-  (append-time-partition.yaml). PostgreSQL answers each check.
+  (append-time-partition.yaml); refusing a negative stored maximum fails
+  every refresh after the first (regression test for #15542). PostgreSQL
+  answers each check.
 
 sources:
   src: { kind: postgres }
@@ -43,3 +44,6 @@ steps:
   - source-exec: { src: "INSERT INTO old VALUES (3, -133200.125), (4, -129600.75), (5, 1.5)" }
   - refresh: old
   - query: SELECT * FROM old
+  # A refresh with nothing new adds nothing.
+  - refresh: old
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM old

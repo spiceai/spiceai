@@ -1,38 +1,4 @@
 {
-  "append-negative-float-epoch": [
-    {
-      "run": "append-negative-float-epoch",
-      "who": "as-written",
-      "key": "refresh: old",
-      "kind": "other",
-      "signature": "refresh of 'old' failed: Float time column value -133200.25 is negative, not finite or out of range and cannot be used as a timestamp.",
-      "group": "append-and-retention"
-    },
-    {
-      "run": "append-negative-float-epoch",
-      "who": "as-written",
-      "key": "query: SELECT * FROM old #2",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 5, actual: 2 }",
-      "group": "append-and-retention"
-    },
-    {
-      "run": "append-negative-float-epoch",
-      "who": "object-native",
-      "key": "refresh: old",
-      "kind": "other",
-      "signature": "refresh of 'old' failed: Float time column value -133200.25 is negative, not finite or out of range and cannot be used as a timestamp.",
-      "group": "append-and-retention"
-    },
-    {
-      "run": "append-negative-float-epoch",
-      "who": "object-native",
-      "key": "query: SELECT * FROM old #2",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 5, actual: 2 }",
-      "group": "append-and-retention"
-    }
-  ],
   "append-null-time": [
     {
       "run": "append-null-time",

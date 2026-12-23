@@ -3562,7 +3562,7 @@ impl RefreshTask {
                     whole_units_at_or_below(float_val).ok_or_else(|| {
                         super::Error::FailedToFindLatestTimestamp {
                             reason: format!(
-                                "Float time column value {float_val} is negative, not finite or out of range and cannot be used as a timestamp."
+                                "Float time column value {float_val} is not finite or is out of range and cannot be used as a timestamp."
                             ),
                         }
                     })?
@@ -4093,16 +4093,13 @@ pub fn max_timestamp_df(
 }
 
 /// The whole number of units at or below a float unix time, so a high-water mark read
-/// from it never passes a stored row. `None` for a negative, non-finite or out-of-range
-/// value.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
+/// from it never passes a stored row. It is negative for a time before 1970, and
+/// rounds away from zero there: `-0.5` is in unit `-1`. `None` for a non-finite or
+/// out-of-range value.
+#[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 fn whole_units_at_or_below(value: f64) -> Option<i128> {
-    (value.is_finite() && (0.0..u64::MAX as f64).contains(&value))
-        .then(|| i128::from(value.floor() as u64))
+    (value.is_finite() && (i64::MIN as f64..u64::MAX as f64).contains(&value))
+        .then(|| value.floor() as i128)
 }
 
 /// Read the single temporal value `max_timestamp_df` returned as epoch nanoseconds,
@@ -7686,6 +7683,19 @@ mod tests {
         );
         let mark = high_water_mark(&task, &refresh).await;
         assert_eq!(compared_row_count(&task, &refresh, mark).await, 1);
+    }
+
+    #[test]
+    fn a_float_time_rounds_down_to_its_whole_unit_on_both_sides_of_1970() {
+        assert_eq!(whole_units_at_or_below(1.75), Some(1));
+        assert_eq!(whole_units_at_or_below(0.0), Some(0));
+        assert_eq!(whole_units_at_or_below(-0.5), Some(-1));
+        assert_eq!(whole_units_at_or_below(-133_200.25), Some(-133_201));
+        assert_eq!(whole_units_at_or_below(-2.0), Some(-2));
+        assert_eq!(whole_units_at_or_below(f64::NAN), None);
+        assert_eq!(whole_units_at_or_below(f64::NEG_INFINITY), None);
+        assert_eq!(whole_units_at_or_below(1e30), None);
+        assert_eq!(whole_units_at_or_below(-1e30), None);
     }
 
     /// Incoming rows can hold a commit's lowest time, so stored rows at it are compared.
