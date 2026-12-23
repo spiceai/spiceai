@@ -1220,7 +1220,7 @@ matters only for a production local mode, which is not planned.
   catalog in the location, which no other instance writes or reads.
 - **What is refused.** Under the flag a dataset fails to load, with an error
   that names the setting and the fix, when it sets `refresh_mode: snapshot`,
-  `partition_by`, `cayenne_s3_zone_ids`, `cayenne_datalake_location` or an
+  `cayenne_s3_zone_ids`, `cayenne_datalake_location` or an
   object-store `cayenne_file_path`, or when the location is neither `s3://` nor
   `file://`. A local `cayenne_file_path` is ignored with a warning: it names
   where an earlier release kept the acceleration, which is left there.
@@ -1269,6 +1269,57 @@ subset compaction merged its rows into the output, and with an empty manifest
 the scan's listing fallback showed its rows. With manifest scans and no further
 write, the object-native placement did not show the file. The same test counted
 5 LIST requests per append and maintenance pass under listing.
+
+### Partitioned datasets
+
+- **One table, files tagged with their key.** A dataset that sets `partition_by`
+  is one table in its dataset's log, as any other dataset is. Every write that
+  produces files (refresh, append, SQL writes, CDC, checkpoints, compaction)
+  splits its rows by the key and writes each key's rows to files of their own. A
+  small write kept inline in the log may hold rows of several keys; they are
+  split when they flush to files. The record that adds a file carries its key
+  (`FileEntry.partition`), and the record that creates the table carries the
+  key's spec (`SetPartitionSpec`). A scan skips the files of keys its filters
+  exclude. A file whose key value does not convert to its expression's type, or
+  holds more than the reported-key limit, is recorded untagged, with a warning:
+  every scan reads it and compaction does not merge it. A write across
+  partitions is therefore one record, with no transaction across logs, and a CDC
+  source position commits in the same record as the rows it covers in every
+  partition. The SQLite metastore's child table per partition
+  (`cayenne_partition`) has no counterpart.
+- **The key is part of the table's identity.** A different key, or none,
+  rebuilds a dataset that rebuilds on a settings change and refuses any other
+  with the fix.
+- **Staged batches keep their keys.** A keyless partitioned table takes staged
+  batches like an unpartitioned one ([Writing at final
+  keys](#writing-at-final-keys)). The publisher commits a batch's tags only
+  under the spec the batch was staged under, and treats any other spec as a
+  conflict, so a scan never skips a file by a key computed another way. Keyless
+  batches never conflict with each other, whichever partitions they write, so
+  the publisher checks no more than that.
+- **Intended direction: keyed writes staged, each source partition in one
+  stager.** Keyed writes (CDC, upserts) and partition overwrites still go
+  through the dataset's one writer. The intended way to scale them is the staged
+  path, not more writers on the head. Each source partition lands in exactly one
+  stager at a time, which holds that source partition's lease and stages its
+  batches with their source position, in source order; a stager may hold many
+  source partitions. So the batches of one source partition never race each
+  other. Batches from different stagers can still touch the same rows, so the
+  publisher commits a group of batches only once it has verified their key
+  independence: disjoint key footprints (decision C3) across the group and
+  against every commit since each batch was staged. Disjoint partition keys are
+  a cheaper proof only when the primary key determines the partition key: every
+  `partition_by` expression reads primary-key columns only and is deterministic
+  (no `now()`, random or other volatile or session-dependent function, which
+  could give one key two partitions on two stagers), so equal primary keys
+  always share a partition; a row whose key moves partitions counts against
+  both. With primary key `id` and `partition_by: [region]`, batches for
+  `(1, 'us')` and `(1, 'eu')` write different partitions and the same key. A batch
+  that is not independent is a conflict, and its stager re-plans it. This keeps
+  one publisher per head (decision C5's writers become stagers), and, if the
+  publisher reserves each batch's `seq`s at commit as it does for a keyless
+  batch, it would not need decision C6's rule for a writer that loses a race.
+  Not built; listed in [Open decisions](#open-decisions).
 
 ### Writing at final keys
 
@@ -2497,7 +2548,7 @@ The direction document links here; this is the one list.
 
 | Decision | What decides it |
 |---|---|
-| Partitioned datasets (`partition_by`), refused under the flag: how a partitioned table maps onto logs, and how a write across partitions stays atomic | A design for partitioned tables over the head log, with its protocol model |
+| Concurrent keyed writers on one dataset: keyed batches staged, each source partition in one stager, with the publisher verifying the key independence of the batches it commits together (see [Partitioned datasets](#partitioned-datasets)) | A use case where one publisher committing keyless staged batches and one keyed writer per dataset is too slow, then a design for the independence check with its protocol model |
 | What replaces per-dataset `mode: memory` (preferred: nothing; Cayenne holds a small table in memory) | Small tables against `mode: memory` on the same data and hardware (load time, resident memory, query P99 and P99.9), then [#16979](https://github.com/spiceai/spiceai/issues/16979) |
 | Paged checkpoints loaded on demand: whether pages keep each collection in key order so a reader fetches only what it uses (decision S1) | Open time and bytes fetched at open, as file counts grow |
 | Whether sealed rows move from inline records to data files (about 11 MB of log per minute at 2,000 rows/s inline, against 2.2 MB with a 7× slower reopen as files) | Log bytes per minute under CDC |

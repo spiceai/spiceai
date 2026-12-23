@@ -61,13 +61,11 @@ paths:
       - 'specifying action "\$/[^"]+" in invalid format because ref is missing'
   .github/workflows/e2e_test_ci.yml:
     ignore:
+      - 'property "params" is not defined in object type'
+  .github/workflows/integration_github.yml:
+    ignore:
       # `concurrency` accepts only `group` and `cancel-in-progress`. Three
       # workflows set `queue: max` and document behaviour it cannot provide.
-      - 'unexpected key "queue" for "concurrency" section'
-      - 'property "params" is not defined in object type'
-  .github/workflows/integration.yml:
-    ignore:
-      # `queue: max`, as under `e2e_test_ci.yml` above.
       - 'unexpected key "queue" for "concurrency" section'
   .github/workflows/testoperator_dispatch.yml:
     ignore:
@@ -88,7 +86,7 @@ paths:
   .github/workflows/testoperator_run_htap.yml:
     ignore:
       - 'string should not be empty'
-      # `queue: max`, as under `e2e_test_ci.yml` above.
+      # `queue: max`, as under `integration_github.yml` above.
       - 'unexpected key "queue" for "concurrency" section'
   .github/workflows/testoperator_run_load.yml:
     ignore:
