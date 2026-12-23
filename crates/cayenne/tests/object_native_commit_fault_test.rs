@@ -143,6 +143,69 @@ async fn a_failed_send_is_retried_with_the_same_attempt() {
     assert_eq!(head_commit(&store).await, before + 1);
 }
 
+/// A commit outlasts an outage in which the store answers no head write,
+/// whether or not it answers head reads, for as long as the store's client
+/// waits: the log neither stops nor reopens, reads answer the state before the
+/// commit meanwhile, and the commit lands once when the store answers again.
+#[tokio::test(start_paused = true)]
+async fn a_commit_waits_out_a_store_that_does_not_answer() {
+    for reads_answered in [false, true] {
+        let (faults, store, catalog) = setup().await;
+        let catalog = Arc::new(catalog);
+        let before = head_commit(&store).await;
+        let lease = head_lease(&store).await;
+
+        faults.arm(Op::Cas, is_head, Fault::Stall);
+        if !reads_answered {
+            faults.gate_reads(is_head);
+        }
+        let commit = tokio::spawn({
+            let catalog = Arc::clone(&catalog);
+            async move {
+                catalog
+                    .set_sidecar_value("position", Some(b"2".to_vec()))
+                    .await
+            }
+        });
+        let stalled = faults.wait_held(None).await;
+        tokio::time::sleep(std::time::Duration::from_mins(30)).await;
+        assert!(
+            !commit.is_finished(),
+            "reads answered {reads_answered}: the commit gave up: {:?}",
+            commit.await
+        );
+        assert_eq!(
+            catalog
+                .sidecar_value("position")
+                .await
+                .expect("a read during the outage"),
+            Some(b"1".to_vec())
+        );
+
+        faults
+            .deliver(stalled)
+            .await
+            .expect("the first write lands late");
+        faults.open_reads();
+        faults.respond(stalled).expect("answer the first write");
+        tokio::time::timeout(std::time::Duration::from_mins(5), commit)
+            .await
+            .expect("the commit ends once the store answers")
+            .expect("the commit task")
+            .expect("the commit is confirmed once the store answers");
+        assert_eq!(head_commit(&store).await, before + 1);
+        catalog
+            .set_sidecar_value("position", Some(b"3".to_vec()))
+            .await
+            .expect("the log accepts the next change");
+        assert_eq!(
+            head_lease(&store).await,
+            lease,
+            "the log was not taken over again"
+        );
+    }
+}
+
 /// A read during a commit whose head write is held answers the state before
 /// the commit without waiting for it. When the write lands but its outcome
 /// cannot be confirmed, a read neither answers the unconfirmed change nor the
@@ -173,7 +236,7 @@ async fn reads_never_see_a_commit_before_it_returns() {
         .expect("first commit");
     let lease = head_lease(&store).await;
 
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let commit = tokio::spawn({
         let catalog = Arc::clone(&catalog);
         async move {
@@ -519,7 +582,7 @@ async fn a_change_buffered_behind_an_unknown_outcome_is_not_committed_after_reco
 
     // A group commit: it lends the head writer to its flight, so other
     // deferred changes keep buffering while it is in flight.
-    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Hold);
+    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Stall);
     let first = tokio::spawn({
         let catalog = Arc::clone(&catalog);
         let orders = orders.clone();
@@ -645,7 +708,7 @@ async fn a_write_that_waited_across_a_reopen_is_not_acknowledged_by_later_commit
     let orders_head_path = log.clone().join("head");
     let is_orders_head = move |path: &Path| path == &orders_head_path;
 
-    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Hold);
+    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Stall);
     let first = tokio::spawn({
         let catalog = Arc::clone(&catalog);
         let orders = orders.clone();
@@ -774,7 +837,7 @@ async fn a_scope_that_flushes_only_after_a_reopen_dropped_its_change_is_not_ackn
     let orders_head_path = log.clone().join("head");
     let is_orders_head = move |path: &Path| path == &orders_head_path;
 
-    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Hold);
+    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Stall);
     let first = tokio::spawn({
         let catalog = Arc::clone(&catalog);
         let orders = orders.clone();
@@ -882,7 +945,7 @@ async fn a_same_record_owner_that_commits_after_a_reopen_dropped_its_change_is_n
     let orders_head_path = log.clone().join("head");
     let is_orders_head = move |path: &Path| path == &orders_head_path;
 
-    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Hold);
+    faults.arm(Op::Cas, is_orders_head.clone(), Fault::Stall);
     let first = tokio::spawn({
         let catalog = Arc::clone(&catalog);
         let orders = orders.clone();
@@ -1288,7 +1351,7 @@ async fn a_dataset_commits_while_another_datasets_commit_is_in_flight() {
     faults.arm(
         Op::Cas,
         move |path: &Path| path == &orders_head,
-        Fault::Hold,
+        Fault::Stall,
     );
     let orders = tokio::spawn({
         let catalog = Arc::clone(&catalog);
@@ -1862,7 +1925,7 @@ mod data_path {
         let mut reopens = native.reopen_watch("orders").expect("reopen requests");
         let head = dataset_head(&native, "orders");
         let cas_head = head.clone();
-        faults.arm(Op::Cas, move |path: &Path| path == &cas_head, Fault::Hold);
+        faults.arm(Op::Cas, move |path: &Path| path == &cas_head, Fault::Stall);
         let write = tokio::spawn(async move {
             prepared.apply_owned_txn().await?;
             Ok::<_, cayenne::catalog::CatalogError>(prepared)
@@ -2040,7 +2103,7 @@ mod data_path {
         let mut reopens = native.reopen_watch("orders").expect("reopen requests");
         let head = dataset_head(&native, "orders");
         let cas_head = head.clone();
-        faults.arm(Op::Cas, move |path: &Path| path == &cas_head, Fault::Hold);
+        faults.arm(Op::Cas, move |path: &Path| path == &cas_head, Fault::Stall);
         let ctx = placed.ctx.clone();
         let delete = tokio::spawn(async move {
             ctx.sql("DELETE FROM orders WHERE id <= 15")
@@ -3210,7 +3273,7 @@ mod data_path {
                         .flat_map(|bytes| bytes.windows(b".vortex".len()))
                         .any(|window| window == b".vortex")
             },
-            Fault::Hold,
+            Fault::Stall,
         );
         let ctx = placed.ctx.clone();
         let write = tokio::spawn(async move { insert(&ctx, "orders", 11, 20).await });
@@ -3434,7 +3497,7 @@ mod data_path {
             /// be learned. Returns the held request.
             async fn hold_commit(&mut self, batch: u8) -> u64 {
                 self.faults
-                    .arm_put(Op::Cas, carries_data(&self.head), Fault::Hold);
+                    .arm_put(Op::Cas, carries_data(&self.head), Fault::Stall);
                 let ctx = self.placed.ctx.clone();
                 let first = i64::from(batch) * ROWS_PER_BATCH + 1;
                 self.pending = Some(tokio::spawn(async move {

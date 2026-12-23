@@ -86,6 +86,9 @@ advance the reader: the caller must cold-open again. Errors never imply rejectio
 5. Identical CAS retries are bounded at three sends per call. Exhaustion returns
    RetryExhausted, preserving the receipt and pending state. An unreadable head
    returns an error immediately and sends no retry. A caller may resolve later.
+   In commit, a send not answered within HEAD_WRITE_WAIT stays in flight beside
+   the next one, and a head read not answered within HEAD_READ_WAIT counts as
+   unreadable. In resolve, both wait for as long as the store's client does.
 6. The design's phrase "Never retry an attempt until it has resolved as rejected"
    is interpreted as forbidding a NEW logical attempt, not the explicitly
    permitted identical CAS retry in its resolution table.
