@@ -1807,6 +1807,147 @@
               "width": 6,
               "height": 3
             }
+          },
+          {
+            "id": 1306,
+            "definition": {
+              "title": "Embedding Requests by Model",
+              "title_size": "16",
+              "title_align": "left",
+              "show_legend": true,
+              "legend_layout": "auto",
+              "legend_columns": [
+                "avg",
+                "min",
+                "max",
+                "value",
+                "sum"
+              ],
+              "type": "timeseries",
+              "requests": [
+                {
+                  "formulas": [
+                    {
+                      "formula": "query1"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "query1",
+                      "query": "sum:spiceai.embeddings_requests.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {model}.as_count()"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "bars"
+                }
+              ]
+            },
+            "layout": {
+              "x": 0,
+              "y": 6,
+              "width": 4,
+              "height": 3
+            }
+          },
+          {
+            "id": 1307,
+            "definition": {
+              "title": "Embedding Request Duration by Model",
+              "title_size": "16",
+              "title_align": "left",
+              "show_legend": true,
+              "legend_layout": "auto",
+              "legend_columns": [
+                "avg",
+                "min",
+                "max",
+                "value",
+                "sum"
+              ],
+              "type": "timeseries",
+              "requests": [
+                {
+                  "formulas": [
+                    {
+                      "formula": "query1"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "query1",
+                      "query": "max:spiceai.embeddings_internal_request_duration_ms_summary.quantile{$instance,$percentile,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {model}"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "line"
+                }
+              ]
+            },
+            "layout": {
+              "x": 4,
+              "y": 6,
+              "width": 4,
+              "height": 3
+            }
+          },
+          {
+            "id": 1308,
+            "definition": {
+              "title": "Embedding Failures by Model",
+              "title_size": "16",
+              "title_align": "left",
+              "show_legend": true,
+              "legend_layout": "auto",
+              "legend_columns": [
+                "avg",
+                "min",
+                "max",
+                "value",
+                "sum"
+              ],
+              "type": "timeseries",
+              "requests": [
+                {
+                  "formulas": [
+                    {
+                      "formula": "query1"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "query1",
+                      "query": "sum:spiceai.embeddings_failures.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {model}.as_count()"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "bars"
+                }
+              ]
+            },
+            "layout": {
+              "x": 8,
+              "y": 6,
+              "width": 4,
+              "height": 3
+            }
           }
         ]
       },
@@ -1814,7 +1955,7 @@
         "x": 0,
         "y": 33,
         "width": 12,
-        "height": 6
+        "height": 9
       }
     },
     {
@@ -2118,7 +2259,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 39,
+        "y": 42,
         "width": 12,
         "height": 7
       }
@@ -2238,7 +2379,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 46,
+        "y": 49,
         "width": 12,
         "height": 1
       }
@@ -2517,7 +2658,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 47,
+        "y": 50,
         "width": 12,
         "height": 1
       }
@@ -2629,7 +2770,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 48,
+        "y": 51,
         "width": 12,
         "height": 1
       }
@@ -2839,7 +2980,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 49,
+        "y": 52,
         "width": 12,
         "height": 1
       }
@@ -3320,7 +3461,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 50,
+        "y": 53,
         "width": 12,
         "height": 9
       }
@@ -3833,7 +3974,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 59,
+        "y": 62,
         "width": 12,
         "height": 1
       }
