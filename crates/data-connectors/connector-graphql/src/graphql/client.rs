@@ -1799,7 +1799,11 @@ impl GraphQLClient {
             .pointer(json_pointer)
             .ok_or_else(|| {
                 tracing::debug!("No data at '{json_pointer}' in the GraphQL response: {response}");
-                match response.get("errors") {
+                // `null` and `[]` report no error, and an array of errors has already failed the
+                // request, so this is an `errors` in some other shape.
+                match response.get("errors").filter(|errors| {
+                    !errors.is_null() && errors.as_array().is_none_or(|e| !e.is_empty())
+                }) {
                     Some(errors) => Error::ErrorsWithoutData {
                         errors: errors.to_string(),
                     },

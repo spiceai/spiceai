@@ -36,6 +36,9 @@ spicepod:
     - from: 'graphql:${sources.api.url}/other'
       name: bad_pointer
       params: { json_pointer: /data/nope, graphql_query: 'query { items { id v } }' }
+    - from: 'graphql:${sources.api.url}/null_errors'
+      name: null_errors
+      params: { json_pointer: /data/nope, graphql_query: 'query { items { id v } }' }
     - from: 'graphql:${sources.api.url}/other'
       name: no_pointer
       params: { graphql_query: 'query { items { id v } }' }
@@ -56,6 +59,7 @@ steps:
           headers: { content-type: application/json }
           body: '{"data":{"items":[{"id":9,"v":"z"}]}}'
         - '{ path: /down, status: 404, body: no such path }'
+        - '{ path: /null_errors, body: ''{"data":{"items":[{"id":1,"v":"a"}]},"errors":null}'' }'
   - start: { ready: false }
   - query: SELECT id, v FROM paged ORDER BY id
     expect: { rows: [[1, a], [2, null]] }
@@ -77,6 +81,12 @@ steps:
       dataset: bad_pointer
       status: Error
       message-contains: "Failed to load the dataset bad_pointer (graphql). The GraphQL response has no data at '/data/nope'. Set `json_pointer` to the path of the rows in the response, for example `/data/items`."
+    eventually: 15s
+  # `errors: null` reports no error.
+  - assert-status:
+      dataset: null_errors
+      status: Error
+      message-contains: "Failed to load the dataset null_errors (graphql). The GraphQL response has no data at '/data/nope'."
     eventually: 15s
   - assert-status:
       dataset: no_pointer
