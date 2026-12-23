@@ -2358,6 +2358,124 @@ async fn a_scope_reads_its_key_list_delete_of_inline_rows_as_applied() {
     );
 }
 
+/// A change-stream table without a primary key, holding `seed`.
+async fn append_only_stream(
+    name: &str,
+    seed: &[(i64, i64)],
+) -> (
+    Arc<dyn MetadataCatalog>,
+    Arc<CayenneTableProvider>,
+    SessionContext,
+) {
+    let (setup, catalog) = KeyedSetup::new(name).await;
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        setup
+            .builder(&setup.store(None), Arc::clone(&catalog), &ctx)
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: setup.data_url.clone(),
+                partition_column: None,
+                vortex_config: cdc_config(CdcDurability::File),
+            })
+            .await
+            .expect("create the table"),
+    );
+    ctx.register_table(name, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    cdc_upsert(&table, seed).await;
+    table.drain_in_flight_maintenance().await.expect("drain");
+    (catalog, table, ctx)
+}
+
+/// The row count the table reports as exact, if it does.
+fn exact_count(table: &CayenneTableProvider) -> Option<usize> {
+    match table.optimizer_table_statistics()?.num_rows {
+        datafusion::common::stats::Precision::Exact(rows) => Some(rows),
+        _ => None,
+    }
+}
+
+/// A row count reported as exact answers `COUNT(*)` without a scan, so at every
+/// step of a burst's append it is the count a scan returns: while the append is
+/// only buffered, once its record commits but before the burst publishes it, and
+/// after. Each step reads a table of its own, whose listing nothing has cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exact_count_matches_a_scan_at_every_step_of_a_bursts_append() {
+    let mut seen = Vec::new();
+    for (step, name) in [
+        "count_while_buffered",
+        "count_once_committed",
+        "count_once_published",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (catalog, table, ctx) = append_only_stream(name, &prefix_rows(50)).await;
+        assert_eq!(exact_count(&table), Some(50), "precondition: {name}");
+        let ((), after_commit) = cayenne::catalog::with_same_record_commits(async {
+            cdc_upsert(&table, &prefix_rows(100)[50..]).await;
+        })
+        .await;
+        let mut after_commit = Some(after_commit);
+        if step >= 1 {
+            catalog
+                .commit_pending_for(table.table_id())
+                .await
+                .expect("commit the scope");
+        }
+        if step >= 2 {
+            after_commit.take().expect("not run yet").run().await;
+        }
+        table.drain_in_flight_maintenance().await.expect("drain");
+        let exact = exact_count(&table);
+        seen.push((name, exact, sorted_rows(&ctx, name).await.len()));
+    }
+    for (name, exact, scanned) in &seen {
+        assert!(
+            exact.is_none_or(|exact| exact == *scanned),
+            "{name}: an exact count of {exact:?} over {scanned} scanned rows, of {seen:?}"
+        );
+    }
+    assert_eq!(
+        seen[2],
+        ("count_once_published", Some(100), 100),
+        "a published append is counted exactly"
+    );
+}
+
+/// A full rewrite that runs between the commit of a burst's record and its
+/// publish reads the burst's rows and counts them, so the publish does not count
+/// them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewrite_between_a_bursts_commit_and_its_publish_counts_its_rows_once() {
+    let name = "rewrite_before_publish";
+    let (catalog, table, ctx) = append_only_stream(name, &prefix_rows(50)).await;
+    let ((), after_commit) = cayenne::catalog::with_same_record_commits(async {
+        cdc_upsert(&table, &prefix_rows(100)[50..]).await;
+    })
+    .await;
+    catalog
+        .commit_pending_for(table.table_id())
+        .await
+        .expect("commit the scope");
+    assert!(
+        table.force_full_compaction().await.expect("rewrite"),
+        "precondition: the rewrite commits"
+    );
+    after_commit.run().await;
+    table.drain_in_flight_maintenance().await.expect("drain");
+    assert_eq!(
+        (exact_count(&table), sorted_rows(&ctx, name).await),
+        (Some(100), prefix_rows(100)),
+        "the exact count and the rows"
+    );
+}
+
 /// A checkpoint of a RAM tier that holds the deletes of many source transactions
 /// writes one deletion-vector object for its pure deletes and one for its
 /// re-inserted keys, not one per transaction, and the rows stay exact through a
@@ -3047,7 +3165,7 @@ async fn scans_do_not_wait_for_a_slow_head_write() {
     // is the apply's.
     table.drain_in_flight_maintenance().await.expect("drain");
     let before = i64::try_from(sorted_rows(&ctx, name).await.len()).expect("row count");
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let rows: Vec<(i64, i64)> = (before + 1..=before + 50).map(|id| (id, id * 10)).collect();
     let apply = tokio::spawn({
         let table = Arc::clone(&table);
@@ -3173,7 +3291,7 @@ async fn a_scan_during_a_held_change_stream_commit_answers_the_prior_rows() {
     table.drain_in_flight_maintenance().await.expect("drain");
     assert_eq!(sorted_rows(&ctx, name).await, prefix_rows(50));
 
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let apply = tokio::spawn({
         let table = Arc::clone(&table);
         async move { cdc_upsert(&table, &prefix_rows(100).split_off(50)).await }
@@ -3231,7 +3349,7 @@ async fn a_scan_during_a_held_append_commit_answers_the_prior_rows() {
         .expect("register");
     assert_eq!(sorted_rows(&ctx, name).await, prefix_rows(50));
 
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let append = tokio::spawn({
         let ctx = ctx.clone();
         async move { run(&ctx, &append_sql(name, &(51..101))).await }
@@ -3337,7 +3455,7 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
     // Every head write of the append goes through; the first one after the
     // append returns is its maintenance's statistics write, and is held.
     let (table, ctx) = open_cold(&fixture, name).await;
-    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Stall);
     let mut append = tokio::spawn({
         let ctx = ctx.clone();
         async move { run(&ctx, &append_sql(name, &(201..251))).await }
@@ -3350,7 +3468,7 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
         if append.is_finished() {
             break held;
         }
-        faults.arm(Op::Cas, is_head, Fault::Hold);
+        faults.arm(Op::Cas, is_head, Fault::Stall);
         faults
             .deliver(held)
             .await
@@ -3365,15 +3483,19 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
             _ = faults.wait_held(last) => {}
         }
     };
+    let head_writes = || {
+        faults
+            .log()
+            .iter()
+            .filter(|request| request.op == Op::Cas && is_head(&request.path))
+            .count()
+    };
+    let before = head_writes();
     let during = tokio::time::timeout(Duration::from_secs(10), sorted_rows(&ctx, name))
         .await
         .expect("a scan does not wait for the held statistics write");
     assert_eq!(during, prefix_rows(250));
-    assert_eq!(
-        faults.held_ids().last(),
-        Some(&held),
-        "the statistics write is still held"
-    );
+    assert_eq!(head_writes(), before, "the statistics write is still held");
     let counters = table.scan_file_statistics_counters();
     assert_eq!(
         counters.persisted_hits,
@@ -5549,7 +5671,7 @@ async fn statistics_after_overwrite_race_then_restart(update_first: bool, overwr
         let head = head.clone();
         setup
             .faults
-            .arm(Op::Cas, move |path| path.as_ref() == head, Fault::Hold);
+            .arm(Op::Cas, move |path| path.as_ref() == head, Fault::Stall);
     };
 
     run(
@@ -5886,6 +6008,186 @@ async fn an_overwrite_records_its_statistics_in_its_own_commit() {
         count_and_sum(&ctx, "refreshed").await,
         (10, expected_sum(1, 10))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_publishes_full_text_for_the_rewritten_vortex_files() {
+    use cayenne::full_text_index::{FullTextWrite, object_path};
+    use cayenne_text_search::{FullTextColumn, Header};
+
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let native = open_catalog(&store).await;
+    let data_prefix = format!(
+        "{}/{}/data",
+        native.datasets_prefix(),
+        new_dataset_folder("docs")
+    );
+    let data_url = format!("s3://bucket/{data_prefix}");
+    let catalog: Arc<dyn MetadataCatalog> = Arc::new(native);
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        crate::common::table_builder_on_store(
+            Arc::clone(&catalog),
+            ctx.runtime_env(),
+            ObjectStoreConfig {
+                url: url::Url::parse(&data_url).expect("data URL"),
+                store: Arc::clone(&store),
+            },
+        )
+        .with_full_text_write(FullTextWrite::new(
+            "body".to_string(),
+            "test-whitespace-v1".to_string(),
+            |text, emit| {
+                for (position, term) in text.split_whitespace().enumerate() {
+                    emit(term, position as u64)?;
+                }
+                Ok(())
+            },
+        ))
+        .create(CreateTableOptions {
+            table_name: "docs".to_string(),
+            schema: Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("v", DataType::Int64, false),
+                Field::new("body", DataType::Utf8, false),
+            ])),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url,
+            partition_column: None,
+            vortex_config: VortexConfig {
+                compaction_background_interval_ms: 0,
+                ..vortex_config()
+            },
+        })
+        .await
+        .expect("create indexed table"),
+    );
+    ctx.register_table("docs", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register indexed table");
+
+    run(&ctx, "INSERT INTO docs VALUES (1, 10, 'red red')").await;
+    run(&ctx, "INSERT INTO docs VALUES (2, 20, 'blue')").await;
+    let table_id = table.table_id();
+    let before = catalog
+        .get_table("docs")
+        .await
+        .expect("source snapshot")
+        .current_snapshot_id;
+    let source_files = catalog
+        .get_snapshot_files(table_id, &before)
+        .await
+        .expect("source manifest");
+    let source_paths: std::collections::BTreeSet<_> = source_files
+        .iter()
+        .map(|file| file.file_path.as_str())
+        .collect();
+    assert_eq!(source_paths.len(), 2);
+    let index_key = FullTextColumn {
+        name: "body",
+        analyzer: "test-whitespace-v1",
+    }
+    .index_key();
+    let fts_runs = || async {
+        let mut runs = catalog.list_index_runs(table_id).await.expect("index runs");
+        runs.retain(|run| run.index_key == index_key);
+        runs.sort_unstable_by(|left, right| left.run_name.cmp(&right.run_name));
+        runs
+    };
+    let before_runs = fts_runs().await;
+    assert_eq!(before_runs.len(), 2);
+
+    faults.fail_while(Op::Create, |path: &Path| {
+        path.as_ref().contains("/_fts_index/")
+    });
+    let error = table
+        .force_full_compaction()
+        .await
+        .expect_err("FTS upload failed");
+    assert!(
+        error.to_string().contains("write a full-text run"),
+        "{error}"
+    );
+    faults.clear_rules();
+    assert_eq!(
+        catalog
+            .get_table("docs")
+            .await
+            .expect("snapshot after fault")
+            .current_snapshot_id,
+        before
+    );
+    assert_eq!(fts_runs().await, before_runs);
+    assert_eq!(count_and_sum(&ctx, "docs").await, (2, 30));
+
+    assert!(
+        table
+            .force_full_compaction()
+            .await
+            .expect("retry compaction")
+    );
+    let after = catalog
+        .get_table("docs")
+        .await
+        .expect("compacted snapshot")
+        .current_snapshot_id;
+    assert_ne!(before, after);
+    let replacement_files = catalog
+        .get_snapshot_files(table_id, &after)
+        .await
+        .expect("replacement manifest");
+    // Compaction writes one file per output partition, so the count varies.
+    assert!(!replacement_files.is_empty(), "no replacement Vortex files");
+    assert!(
+        replacement_files
+            .iter()
+            .all(|file| !source_paths.contains(file.file_path.as_str()))
+    );
+    let after_runs = fts_runs().await;
+    assert_eq!(after_runs.len(), 3);
+    assert!(before_runs.iter().all(|run| after_runs.contains(run)));
+    let run = after_runs
+        .iter()
+        .find(|run| !before_runs.contains(run))
+        .expect("compacted run");
+    assert_eq!(run.row_count, 2);
+    let root = Path::from(data_prefix).join(table_id);
+    let bytes = store
+        .get(&object_path(&root, run))
+        .await
+        .expect("read compacted run")
+        .bytes()
+        .await
+        .expect("compacted run bytes");
+    let header = Header::decode(&bytes, run.size_bytes).expect("decode compacted run");
+    let mut run_files: Vec<_> = header
+        .files
+        .iter()
+        .map(|file| (file.name, file.row_count))
+        .collect();
+    run_files.sort_unstable();
+    let mut replacement_rows: Vec<_> = replacement_files
+        .iter()
+        .map(|file| {
+            (
+                file.file_path.as_str(),
+                u64::try_from(file.row_count).expect("non-negative row count"),
+            )
+        })
+        .collect();
+    replacement_rows.sort_unstable();
+    assert_eq!(run_files, replacement_rows);
+    assert_eq!(run_files.iter().map(|(_, rows)| rows).sum::<u64>(), 2);
+    assert_eq!(
+        header
+            .terms
+            .iter()
+            .map(|term| term.term)
+            .collect::<Vec<_>>(),
+        vec!["blue", "red"]
+    );
+    assert_eq!(count_and_sum(&ctx, "docs").await, (2, 30));
 }
 
 /// The NDV sketches the table's statistics record publishes.

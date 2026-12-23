@@ -1870,6 +1870,118 @@ async fn an_inline_burst_read_while_its_record_is_buffered_is_visible_once_ackno
     process.table.quiesce().await;
 }
 
+/// A CDC burst appended to a table with no primary key, read while its record
+/// is buffered (before its head write): a reader sees none of its rows then,
+/// and every one of them once the burst is acknowledged. A file listing that a
+/// scan caches while the record is held must not outlive the record's commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_appended_burst_read_while_its_record_is_buffered_is_visible_once_acknowledged() {
+    let bottom = Arc::new(InMemory::new());
+    let (instance, store) = stack(&bottom);
+    let catalog = Arc::new(
+        ObjectNativeCatalog::open_or_create_at_with_config(
+            Arc::clone(&store),
+            Path::from(CATALOG),
+            LOCATION,
+            crash_catalog_config(),
+        )
+        .await
+        .expect("create the object-native catalog"),
+    );
+    catalog.init().await.expect("init");
+    let data_prefix = format!(
+        "{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder(NAME)
+    );
+    let location = Location {
+        bottom,
+        data_url: format!("s3://bucket/{data_prefix}"),
+        data_prefix,
+    };
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        location
+            .builder(store, &catalog, &ctx, &cdc_config())
+            .create(CreateTableOptions {
+                table_name: NAME.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: location.data_url.clone(),
+                partition_column: None,
+                vortex_config: cdc_config(),
+            })
+            .await
+            .expect("create the table"),
+    );
+    ctx.register_table(NAME, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    insert(&table, &ctx, rows_batch(&FILE_KEYS.collect::<Vec<_>>(), 0)).await;
+    let process = Process {
+        instance,
+        catalog,
+        table,
+        ctx,
+    };
+    let rows_before = process.rows().await;
+    let bottom = Arc::clone(&location.bottom) as Arc<dyn ObjectStore>;
+    let head_before = head_commit(&bottom).await;
+
+    let appended: Vec<i64> = (1_000..1_100).collect();
+    let (sink, options) = durable_sink(&process.table);
+    let (held, mut holding) = tokio::sync::oneshot::channel::<()>();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let save = save_position(&process.catalog, 1);
+    // Polled once the burst's record is in the catalog's buffer: held there.
+    let position: PositionWrite = Box::pin(async move {
+        let _ = held.send(());
+        released
+            .await
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
+        save.await
+    });
+    let batch = changes(&appended, 1);
+    let burst = tokio::spawn(async move {
+        let outcome = apply_burst(&sink, options, batch, position).await;
+        drop(sink);
+        outcome
+    });
+    tokio::time::timeout(Duration::from_secs(60), &mut holding)
+        .await
+        .expect("the burst reaches its position write within 60 s")
+        .expect("the burst reaches its position write");
+    let head_held = head_commit(&bottom).await;
+    let rows_held = process.rows().await;
+    release.send(()).expect("release the burst");
+    burst
+        .await
+        .expect("the burst does not panic")
+        .expect("the burst commits");
+    let head_after = head_commit(&bottom).await;
+    let rows_after = process.rows().await;
+    eprintln!(
+        "appended burst: head {head_before} -> held {head_held} -> acknowledged {head_after}; rows {} -> held {} -> acknowledged {}",
+        rows_before.len(),
+        rows_held.len(),
+        rows_after.len()
+    );
+
+    let mut expected: BTreeMap<i64, i64> = rows_before.iter().copied().collect();
+    expected.extend(appended.iter().map(|&id| (id, value(id, 1))));
+    assert_eq!(head_held, head_before, "the held record is not committed");
+    assert_eq!(
+        rows_held, rows_before,
+        "before its record commits, a reader sees none of the burst's rows"
+    );
+    assert_eq!(
+        rows_after,
+        expected.into_iter().collect::<Vec<_>>(),
+        "once acknowledged, every row of the burst is visible"
+    );
+    process.table.quiesce().await;
+}
+
 /// A keyed CDC burst small enough to be written inline, which replaces an
 /// inline key and inserts a new key, is held twice: first after its record is
 /// in the catalog's buffer and before the record's head write, then after the

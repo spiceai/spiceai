@@ -2738,7 +2738,7 @@ async fn a_compaction_in_place_loses_to_a_writer_that_took_an_input() {
                     &[],
                     crate::catalog::SnapshotManifest {
                         files: &[],
-                        full_text_run: None,
+                        full_text_runs: &[],
                         lookup_runs: &[],
                     },
                 )
@@ -4196,7 +4196,7 @@ async fn a_compaction_in_place_that_wrote_no_file_lands_only_by_its_outputs() {
                     &[],
                     crate::catalog::SnapshotManifest {
                         files: &[],
-                        full_text_run: None,
+                        full_text_runs: &[],
                         lookup_runs: &[],
                     },
                 )

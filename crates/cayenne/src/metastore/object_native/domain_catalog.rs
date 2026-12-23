@@ -625,7 +625,7 @@ impl MetadataCatalog for Domain {
         for id in applied_deletes {
             validate_uuid("delete file id", id)?;
         }
-        if outputs.full_text_run.is_some() {
+        if !outputs.full_text_runs.is_empty() {
             return Err(invalid(
                 "a compaction committed in place adds no full-text run".to_owned(),
             ));
@@ -1327,7 +1327,7 @@ impl MetadataCatalog for Domain {
             // saved apart from them to keep or drop.
             keep_file_statistics_of: _,
             manifest_files,
-            full_text_run,
+            full_text_runs,
             lookup_runs,
             requires_current_snapshot,
         } = commit;
@@ -1364,13 +1364,13 @@ impl MetadataCatalog for Domain {
                 "Mem-tier commit rows must belong to table '{table_id}'"
             )));
         }
-        if full_text_run.is_some() && manifest_files.is_empty() {
+        if !full_text_runs.is_empty() && manifest_files.is_empty() {
             return Err(invalid("full-text run requires data files".to_owned()));
         }
-        let run_action = full_text_run
-            .as_ref()
+        let run_actions = full_text_runs
+            .iter()
             .map(|run| super::publish::full_text_run_action(&table_id, run))
-            .transpose()?;
+            .collect::<CatalogResult<Vec<_>>>()?;
         let mut inner = self.inner.take().await;
         if let Some(snapshot_id) = &requires_current_snapshot {
             inner.check_snapshot(&table_id, snapshot_id).await?;
@@ -1388,7 +1388,7 @@ impl MetadataCatalog for Domain {
             .collect();
         let (_, deletes) = inner.delete_batch(&pure_delete_files)?;
         batch.extend(deletes);
-        batch.extend(run_action);
+        batch.extend(run_actions);
         super::publish::add_lookup_run_actions(
             &mut batch,
             &table_id,
