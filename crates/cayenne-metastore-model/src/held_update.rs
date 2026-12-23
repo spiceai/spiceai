@@ -3,7 +3,9 @@
 
 //! An UPDATE of a dataset without an upsert key, on the instance that writes
 //! it. The UPDATE removes the rows it matches and adds their new versions; the
-//! table holds row `a`, and the UPDATE turns it into `b`.
+//! table holds row `a`, and the UPDATE turns it into `b`, which its WHERE clause
+//! still matches (as `SET v = v + 1` does): applied twice, the UPDATE changes the
+//! row twice.
 //!
 //! The UPDATE holds both changes back and hands them to the log as one record
 //! (a publication of the head conditional on the revision the UPDATE read); queries of the table on this
@@ -40,11 +42,13 @@
 //! answer the head does not hold. `retry-after-lost-answer` runs the UPDATE
 //! again after its answer was lost, and `retry-after-leaked-hold` after a
 //! refusal that leaked a hold; both skip the retry's outcome check and the
-//! attempt's own. After a lost answer the publication's condition still
-//! applies the UPDATE at most once: the retry read a revision the landed
-//! record moved, and a copy in flight fails its condition once the retry
-//! lands. After a leaked hold the retry reads a table missing the matched row
-//! and must report success without applying the UPDATE.
+//! attempt's own. After a lost answer the retry, once the table has reloaded the
+//! landed record, reads a revision that includes it, still matches the row,
+//! and applies the UPDATE again: the publication's condition fences only the
+//! earlier attempt's own copies, so the outcome checks are what keep the
+//! UPDATE from applying twice. After a leaked hold the retry reads a table
+//! missing the matched row and must report success without applying the
+//! UPDATE.
 
 use stateright::{Model, Property};
 
@@ -370,10 +374,12 @@ impl Model for Protocol {
                 state.attempts += 1;
                 // The attempt reads the table as this instance sees it.
                 state.base = state.known;
-                let sees_a = state.published.0 && !state.leaked;
+                // The row matches before the UPDATE (`a`) and after it (`b`); a
+                // leaked hold hides it from the attempt.
+                let sees_row = (state.published.0 || state.published.1) && !state.leaked;
                 state.pending = if self.two_commits() {
                     Record::Add
-                } else if sees_a {
+                } else if sees_row {
                     Record::Update
                 } else {
                     Record::Unmatched

@@ -2495,7 +2495,7 @@ pub fn runs() -> Vec<Run> {
             mode: "retry-after-lost-answer",
             bound: 0,
             seed: None,
-            failure: "",
+            failure: "the UPDATE applies at most once",
         },
         Run {
             name: "held-update-retry-after-leaked-hold-exhaust",
