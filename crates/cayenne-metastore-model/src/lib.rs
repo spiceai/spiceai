@@ -4326,6 +4326,12 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             }
             _ => false,
         };
+    // Each reuse, repack, kept-below-floor and orphan-collection witness must
+    // be reached, so a safe checkpoint-packs run cannot pass by never
+    // sharing or collecting anything.
+    let packs_required = run.family == "checkpoint-packs"
+        && run.failure.is_empty()
+        && *expectation == Expectation::Sometimes;
     let intent_required = run.family == "intent-roll-forward"
         && run.failure.is_empty()
         && run.seed.is_none()
@@ -4382,6 +4388,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             && !run.mode.contains("sqlite")
             && name == "cancel after staging")
         || intent_required
+        || packs_required
         || added_required
         || standby_required
         || remote_retention_required

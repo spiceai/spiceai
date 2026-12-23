@@ -190,9 +190,9 @@ pub(super) fn order(live: &[RoaringBitmap], runs: &[Run]) -> Result<Vec<(usize, 
     Ok(order)
 }
 
-/// The checkpoint `object` holds, checked to list its packs by strictly
-/// increasing commits no later than its own, with its own pack, if it lists
-/// it, before the checkpoint.
+/// The checkpoint `object` holds, checked to list at most `MAX_PACKS` packs,
+/// by strictly increasing commits no later than its own, with its own pack,
+/// if it lists it, before the checkpoint.
 pub(super) fn decode_checkpoint(object: &Bytes) -> Result<Checkpoint> {
     let len = object.len();
     if len < HEADER + TRAILER || &object[..8] != HEAD_MAGIC || &object[len - 8..] != TAIL_MAGIC {
@@ -208,6 +208,10 @@ pub(super) fn decode_checkpoint(object: &Bytes) -> Result<Checkpoint> {
         return malformed("checkpoint length exceeds the object");
     };
     let checkpoint = Checkpoint::decode(object.slice(start..end))?;
+    // A reader reads every pack listed: the writer's bound is the reader's.
+    if checkpoint.packs.len() > MAX_PACKS {
+        return malformed("a checkpoint lists more than MAX_PACKS packs");
+    }
     let commit = checkpoint.commit;
     let mut previous = None;
     for pack in &checkpoint.packs {
@@ -854,5 +858,34 @@ mod tests {
             ],
             "two of three pages and 1010 of 1020 bytes"
         );
+    }
+
+    /// A reader reads every pack a checkpoint lists, so a checkpoint listing
+    /// more than `MAX_PACKS` is refused, not read in full.
+    #[test]
+    fn decode_refuses_more_than_max_packs() {
+        let listing = |count: u64| {
+            let checkpoint = Checkpoint {
+                commit: 100,
+                packs: (1..=count)
+                    .map(|at| PackRef {
+                        at,
+                        ..PackRef::default()
+                    })
+                    .collect(),
+                ..Checkpoint::default()
+            };
+            Bytes::from(encode_object(&[], &[], &checkpoint))
+        };
+        let limit = MAX_PACKS as u64;
+        assert_eq!(
+            decode_checkpoint(&listing(limit))
+                .expect("decode")
+                .packs
+                .len(),
+            MAX_PACKS
+        );
+        let refused = decode_checkpoint(&listing(limit + 1)).expect_err("refused");
+        assert!(refused.to_string().contains("MAX_PACKS"), "{refused}");
     }
 }
