@@ -1319,7 +1319,7 @@ When an index covers every file in a scan, its candidate positions supply an ine
 
 **What a lookup does not use.** Nothing on the read path consults the PK keyset (`pk_keyset_cache`, `ShardedPkIndex`) or the persisted `cayenne_pk_index`: they exist so a write can tell whether an incoming key already exists (`auto` on-conflict), and are never probed to answer a query. Nor is the secondary index probed for a literal `IN` list, a range, an `OR`, or a cast on the column side — those shapes prune on statistics and scan as described above.
 
-**Knobs.** Both caches on this path are runtime-wide: `runtime.params.cayenne_footer_cache_mb` sizes the footer cache (DataFusion's metadata-cache default when unset), and `runtime.params.cayenne_segment_cache_mb` sizes the segment cache (1/64 of available memory, clamped to 256 MiB–2 GiB, when unset; `0` disables it).
+**Knobs.** Both caches on this path are runtime-wide: `runtime.params.cayenne_footer_cache_mb` sizes the footer cache (1/32 of available memory, clamped to 50 MiB–2 GiB, when unset), and `runtime.params.cayenne_segment_cache_mb` sizes the segment cache (1/64 of available memory, clamped to 256 MiB–2 GiB, when unset; `0` disables it).
 
 ## Many queries at once
 
