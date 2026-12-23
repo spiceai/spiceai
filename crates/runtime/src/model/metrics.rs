@@ -17,9 +17,7 @@ limitations under the License.
 use std::{sync::LazyLock, time::Duration};
 
 use async_openai::types::chat::{
-    ChatCompletionNamedToolChoice, ChatCompletionNamedToolChoiceCustom,
-    ChatCompletionToolChoiceOption, CreateChatCompletionRequest, CustomName, FunctionName,
-    ToolChoiceOptions,
+    ChatCompletionToolChoiceOption, CreateChatCompletionRequest, ToolChoiceOptions,
 };
 use async_openai::types::responses::CreateResponse;
 use opentelemetry::{
@@ -81,12 +79,8 @@ pub(crate) fn request_labels(req: &CreateChatCompletionRequest) -> Vec<KeyValue>
             ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::None) => "none".into(),
             ChatCompletionToolChoiceOption::Mode(ToolChoiceOptions::Required) => "required".into(),
             ChatCompletionToolChoiceOption::AllowedTools(_) => "allowed_tools".into(),
-            ChatCompletionToolChoiceOption::Function(ChatCompletionNamedToolChoice {
-                function: FunctionName { name, .. },
-            })
-            | ChatCompletionToolChoiceOption::Custom(ChatCompletionNamedToolChoiceCustom {
-                custom: CustomName { name },
-            }) => format!("function:{name}").into(),
+            ChatCompletionToolChoiceOption::Function(_)
+            | ChatCompletionToolChoiceOption::Custom(_) => "function".into(),
         };
         labels.push(KeyValue::new(
             Key::new("tool_choice"),
@@ -176,6 +170,24 @@ mod tests {
             label_keys(&request_labels(&req)),
             ["stream", "request_level_tools", "model"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn chat_labels_omit_named_tool() -> Result<(), serde_json::Error> {
+        let req: CreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "gpt",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "customer_4711"}}],
+            "tool_choice": {"type": "function", "function": {"name": "customer_4711"}},
+        }))?;
+
+        let labels = request_labels(&req);
+        let tool_choice = labels
+            .iter()
+            .find(|kv| kv.key.as_str() == "tool_choice")
+            .map(|kv| kv.value.as_str());
+        assert_eq!(tool_choice.as_deref(), Some("function"));
         Ok(())
     }
 
