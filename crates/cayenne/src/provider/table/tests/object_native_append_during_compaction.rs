@@ -3133,11 +3133,8 @@ async fn a_reader_beside_a_held_update_sees_the_table_before_it_until_it_commits
     let update = increment_first_ten(&placed).await;
     let left = BEFORE_HELD_COMMIT.lock().remove(placed.name);
     let counts = update.expect("the UPDATE applies on its second attempt");
-    assert!(
-        left.is_some_and(|left| left.is_empty()),
-        "the first attempt was refused and a second one ran"
-    );
-    assert_eq!(reported_counts(&counts), vec![10], "the rows it matched");
+    // What the readers saw first: a leg visible before the held commit shows
+    // here, whatever it does to the UPDATE's own result.
     let before = rows_in(0..SEEDED_WRITES * ROWS_PER_WRITE);
     let seen = seen.lock().clone();
     assert_eq!(seen.len(), 2, "a reader ran beside each attempt");
@@ -3153,10 +3150,24 @@ async fn a_reader_beside_a_held_update_sees_the_table_before_it_until_it_commits
             rows.len(),
             before.len()
         );
-        assert_eq!(rows, &before, "attempt {}: the table before the UPDATE", attempt + 1);
+        assert_eq!(
+            rows,
+            &before,
+            "attempt {}: the table before the UPDATE",
+            attempt + 1
+        );
     }
+    assert!(
+        left.is_some_and(|left| left.is_empty()),
+        "the first attempt was refused and a second one ran"
+    );
+    assert_eq!(reported_counts(&counts), vec![10], "the rows it matched");
     let mut after: Vec<(i64, i64)> = (0..10).map(|id| (id, id * 10 + 1)).collect();
     after.extend(rows_in(10..SEEDED_WRITES * ROWS_PER_WRITE));
     after.sort_unstable();
-    assert_eq!(sorted_rows(&placed.provider).await, after, "the table after it");
+    assert_eq!(
+        sorted_rows(&placed.provider).await,
+        after,
+        "the table after it"
+    );
 }
