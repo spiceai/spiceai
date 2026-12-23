@@ -248,11 +248,17 @@ pub struct SharedMemberSetup {
 /// [`super::config::ReplicationParams::previous_slot`]: `params` are the
 /// source's, from whichever member opened it. It is dropped only after the
 /// location-scoped slot is ensured.
+///
+/// `recorded_slots` are the slots this instance consumed for the dataset under
+/// earlier state locations ([`super::earlier_location_slots`]). They are dropped
+/// there once nothing uses them, so they are not reported as other inactive
+/// slots.
 pub async fn setup_shared_member(
     params: &ReplicationParams,
     schema_name: &str,
     table_name: &str,
     previous_slot: Option<&str>,
+    recorded_slots: &[String],
 ) -> Result<SharedMemberSetup> {
     // Outside the retry: see [`ensure_slot`].
     let history = HistoryLatch::new();
@@ -297,14 +303,18 @@ pub async fn setup_shared_member(
                     _ => None,
                 };
                 let other_inactive_slots = match previous_slot_name {
-                    Some(previous) => Some(
-                        super::previous_slot::other_inactive_generated_slots(
-                            &client,
-                            &params.slot_name,
-                            &[params.slot_name.as_str(), previous],
+                    Some(previous) => {
+                        let mut keep = vec![params.slot_name.as_str(), previous];
+                        keep.extend(recorded_slots.iter().map(String::as_str));
+                        Some(
+                            super::previous_slot::other_inactive_generated_slots(
+                                &client,
+                                &params.slot_name,
+                                &keep,
+                            )
+                            .await,
                         )
-                        .await,
-                    ),
+                    }
                     None => None,
                 };
                 Ok(SharedMemberSetup {
@@ -346,7 +356,7 @@ async fn setup_once(
 
 /// Open a regular (non-replication) connection for setup queries, spawning the
 /// connection driver task.
-async fn connect_setup(
+pub(super) async fn connect_setup(
     params: &ReplicationParams,
 ) -> Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>)> {
     let cfg = params.setup_pg_config();

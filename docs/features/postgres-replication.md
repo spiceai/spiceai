@@ -444,6 +444,25 @@ Spice recognizes the previous slot by the name the previous release generated fo
 
 **Explicit `pg_replication_slot`:** every copy shares that slot, so nothing is left behind and nothing is dropped. Rolling back after the upgraded copy has acknowledged past the previous copy's position forces a full re-read of the source (`rebuild_cause=acknowledged_past`).
 
+### The slot of an earlier state location
+
+When the state location of a dataset with a generated slot changes (for example, from the local default to `s3://…`, or from one S3 prefix to another), the dataset replicates through a new slot named for the new location. The slot of the old location stays on the source.
+
+Each instance records, in its `.spice/data` directory, the location-scoped slots it consumed for each dataset. After a location change, the writer drops a recorded slot of an earlier location when all of these are true:
+
+- The dataset consumes its new slot.
+- The old slot stayed inactive, with an unchanged confirmed position, for 90 seconds. An instance that still writes the dataset on the old location takes over the slot within this time, so Spice does not drop a slot that is in use.
+
+Spice then logs at INFO:
+
+```
+Dataset 'orders': dropped replication slot `spice_orders_fa4974_c6756664`, which this instance used for the dataset under an earlier state location and which nothing used for 90 seconds, so the source no longer retains WAL for it. See: https://spiceai.org/docs/components/data-connectors/postgres
+```
+
+If the drop fails, Spice logs a WARN with the cause and the `pg_drop_replication_slot` statement, and tries again at the next start. The dataset continues to load.
+
+Spice does not drop an inactive slot with the dataset's generated name that this instance did not record: another Spice deployment on another state location can replicate the same dataset through it. Spice logs a WARN for each such slot once per process, with the statement that drops it. This also applies when the record is lost, for example when the instance directory does not persist across restarts.
+
 ### Cap source WAL retained by idle slots
 
 Set `max_slot_wal_keep_size` on the source so an abandoned slot cannot fill the disk. When retained WAL exceeds the cap, PostgreSQL invalidates the slot (`wal_status = lost`) instead of growing WAL forever. Spice then rebuilds the acceleration from a fresh source snapshot. Size the cap for the largest catch-up you can tolerate; `-1` (the default) means no cap.

@@ -26,6 +26,7 @@ pub mod bootstrap;
 pub mod changes;
 pub mod client;
 pub mod config;
+pub mod earlier_location_slots;
 pub mod metrics;
 pub mod pgoutput;
 pub mod previous_slot;

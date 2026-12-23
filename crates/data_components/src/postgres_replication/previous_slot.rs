@@ -214,7 +214,9 @@ const OTHER_INACTIVE_GENERATED_SLOTS: &str = "SELECT slot_name::text \
 ///
 /// They are reported, never dropped: another Spice deployment with its own
 /// state location can replicate the same dataset from the same database, and
-/// its slot is inactive whenever that deployment is stopped.
+/// its slot is inactive whenever that deployment is stopped. The slots this
+/// instance itself consumed under earlier locations are passed in `keep` and
+/// dropped by [`super::earlier_location_slots`] instead.
 ///
 /// # Errors
 ///
@@ -239,7 +241,7 @@ pub async fn other_inactive_generated_slots(
 #[must_use]
 pub fn inactive_generated_slot_message(dataset: &str, slot_name: &str) -> String {
     format!(
-        "Dataset '{dataset}': replication slot `{slot_name}` on the source is inactive and has the name Spice generates for this dataset under another state location or instance, so the source retains WAL for it until it is dropped. Spice leaves it in place, because another Spice deployment may replicate this dataset through it; if none does, run `SELECT pg_drop_replication_slot('{slot_name}')`. See: {CONNECTOR_DOCS}"
+        "Dataset '{dataset}': replication slot `{slot_name}` on the source is inactive and has the name Spice generates for this dataset under another state location or instance, so the source retains WAL for it until it is dropped. This instance has no record of using it, so Spice leaves it in place, because another Spice deployment may replicate this dataset through it; if none does, run `SELECT pg_drop_replication_slot('{slot_name}')`. See: {CONNECTOR_DOCS}"
     )
 }
 
@@ -316,7 +318,7 @@ mod tests {
     fn inactive_generated_slot_message_names_the_slot_and_the_drop() {
         assert_eq!(
             inactive_generated_slot_message("orders", "spice_orders_fa4974_7cb16fdf"),
-            "Dataset 'orders': replication slot `spice_orders_fa4974_7cb16fdf` on the source is inactive and has the name Spice generates for this dataset under another state location or instance, so the source retains WAL for it until it is dropped. Spice leaves it in place, because another Spice deployment may replicate this dataset through it; if none does, run `SELECT pg_drop_replication_slot('spice_orders_fa4974_7cb16fdf')`. See: https://spiceai.org/docs/components/data-connectors/postgres"
+            "Dataset 'orders': replication slot `spice_orders_fa4974_7cb16fdf` on the source is inactive and has the name Spice generates for this dataset under another state location or instance, so the source retains WAL for it until it is dropped. This instance has no record of using it, so Spice leaves it in place, because another Spice deployment may replicate this dataset through it; if none does, run `SELECT pg_drop_replication_slot('spice_orders_fa4974_7cb16fdf')`. See: https://spiceai.org/docs/components/data-connectors/postgres"
         );
     }
 

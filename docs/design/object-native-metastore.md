@@ -855,6 +855,14 @@ copy has acknowledged past it forces a full re-read
 [PostgreSQL logical replication](../features/postgres-replication.md#the-previous-slot-after-an-upgrade);
 the drop landed in [#16917](https://github.com/spiceai/spiceai/pull/16917).
 
+When a dataset's state location changes, its generated slot changes with it.
+Each instance records the location-scoped slots it consumed in its data
+directory, and the writer drops a recorded slot of an earlier location once the
+dataset consumes its new slot and the old slot has been inactive, at one
+confirmed position, for three writer leases. A slot with the generated name
+that the instance did not record can belong to another deployment on another
+location, so it is only reported (#17337).
+
 ## Multi-region
 
 Replicating data, and the state one way, works with a single writer

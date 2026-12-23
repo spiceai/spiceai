@@ -2433,6 +2433,63 @@ fn get_or_create_source(key: &SourceKey, params: &ReplicationParams) -> Arc<Shar
     source
 }
 
+/// Drop each slot in `recorded` (see [`super::earlier_location_slots`]) once it
+/// has been quiet while this member consumes its slot, each in its own task.
+/// A check stops when the member detaches or the runtime shuts down.
+fn spawn_earlier_slot_drops(
+    source: &Arc<SharedSource>,
+    member_key: &MemberKey,
+    dataset_name: &str,
+    record: &super::earlier_location_slots::SlotRecord,
+    recorded: Vec<String>,
+) {
+    use super::earlier_location_slots as earlier;
+    let Some(family) =
+        super::previous_slot::generated_slot_family(&source.key.slot_name).map(ToString::to_string)
+    else {
+        return;
+    };
+    let shutdown_epoch = crate::cdc::shutdown_epoch();
+    for slot in recorded {
+        if !earlier::claim_watch(&slot) {
+            continue;
+        }
+        let weak = Arc::downgrade(source);
+        let params = source.params.clone();
+        let current = source.key.slot_name.clone();
+        let family = family.clone();
+        let member_key = member_key.clone();
+        let dataset = dataset_name.to_string();
+        let record = record.clone();
+        tokio::spawn(async move {
+            let target = earlier::WatchTarget {
+                dataset: &dataset,
+                recorded: &slot,
+                current: &current,
+                family: &family,
+            };
+            let connect = || async {
+                slot::connect_setup(&params)
+                    .await
+                    .map(|(client, _connection)| client)
+                    .map_err(|e| e.to_string())
+            };
+            let keep_going = || {
+                weak.upgrade().is_some_and(|source| {
+                    !source.dead.load(Ordering::Acquire)
+                        && source
+                            .member(&member_key)
+                            .is_some_and(|member| !member.sender.is_closed())
+                })
+            };
+            let outcome =
+                earlier::watch_and_drop(&target, connect, keep_going, shutdown_epoch).await;
+            earlier::report(&record, &dataset, &slot, &outcome).await;
+            earlier::release_watch(&slot);
+        });
+    }
+}
+
 /// Take on, for the source as a whole, what this member's slot setup established.
 ///
 /// Runs before the joining member is registered, so everything here describes the
@@ -2565,14 +2622,50 @@ async fn attach_member(
         }
     }
 
+    // The slots this instance consumed for this dataset under earlier state
+    // locations. Only a generated slot named for a state location has them.
+    let slot_record = params
+        .previous_slot
+        .as_ref()
+        .and_then(|_| super::earlier_location_slots::SlotRecord::for_slot(&params.slot_name));
+    let recorded_slots: Vec<String> = match &slot_record {
+        Some(record) => match record.load().await {
+            Ok(slots) => slots
+                .into_iter()
+                .filter(|slot| {
+                    *slot != params.slot_name && Some(slot) != params.previous_slot.as_ref()
+                })
+                .collect(),
+            Err(error) => {
+                tracing::warn!(
+                    dataset = %dataset_name,
+                    "{}",
+                    super::earlier_location_slots::record_failed_message(&dataset_name, &error)
+                );
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+
     // Slot + publication DDL (idempotent, retried on transient errors).
     let setup = slot::setup_shared_member(
         &source.params,
         &schema_name,
         &table_name,
         params.previous_slot.as_deref(),
+        &recorded_slots,
     )
     .await?;
+    if let Some(record) = &slot_record
+        && let Err(error) = record.add(&params.slot_name).await
+    {
+        tracing::warn!(
+            dataset = %dataset_name,
+            "{}",
+            super::earlier_location_slots::record_failed_message(&dataset_name, &error)
+        );
+    }
     apply_slot_setup(source, &setup, &metrics).await;
     if let (Some(previous), Some(outcome)) = (&params.previous_slot, &setup.previous_slot) {
         super::previous_slot::report(&dataset_name, previous, outcome);
@@ -2783,6 +2876,9 @@ async fn attach_member(
     // in `detach_member` flips it to 0 when the member leaves (#11644).
     metrics.mark_member_attached();
     crate::cdc::clear_released_dataset(&dataset_name);
+    if let Some(record) = slot_record {
+        spawn_earlier_slot_drops(source, &member_key, &dataset_name, &record, recorded_slots);
+    }
 
     tracing::info!(
         dataset = %dataset_name,
