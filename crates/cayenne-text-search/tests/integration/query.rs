@@ -1326,3 +1326,47 @@ async fn a_term_lookup_reads_one_dictionary_block() {
     );
     assert_eq!(store.take_length_bytes(), one_block.end - one_block.start);
 }
+
+#[tokio::test]
+async fn rows_with_every_phrase_term_out_of_order_do_not_match_the_phrase() {
+    // Each row has both "red" and "fox", so the sets alone cannot decide the phrase: a phrase
+    // check that accepts every such row returns too many rows here.
+    let texts = [
+        "red fox",         // 0: the phrase
+        "fox red",         // 1: reversed
+        "red big fox",     // 2: one word apart
+        "red fox red fox", // 3: the phrase twice
+        "fox x x x x red", // 4: far apart
+        "redder fox",      // 5: a prefix of the first word
+    ];
+    let store = InMemory::new();
+    let run = upload(&store, "run", build_run(&[("a", &texts)])).await;
+    let runs = [run];
+    let files = BTreeMap::from([(
+        "a".to_owned(),
+        FileVisibility {
+            row_count: texts.len() as u64,
+            deleted_rows: &[],
+        },
+    )]);
+    let snapshot = Snapshot {
+        files: &files,
+        total_field_bytes: 1,
+    };
+    for (query, expected) in [
+        ("\"red fox\"", vec![0, 3]),
+        ("\"red fox\" OR big", vec![0, 2, 3]),
+        ("+fox -\"red fox\"", vec![1, 2, 4, 5]),
+        ("\"red fox\"~1", vec![0, 2, 3]),
+        ("\"red f\"*", vec![0, 3]),
+        ("big \"fox red\"", vec![1, 2, 3]),
+    ] {
+        for config in [TextSearchConfig::default(), lazy_positions()] {
+            assert_eq!(
+                match_rows(&store, &runs, &snapshot, query, &config).await,
+                expected,
+                "{query}"
+            );
+        }
+    }
+}

@@ -77,6 +77,15 @@ fn need_positions(
     Ok(())
 }
 
+/// How much of each phrase a candidate check counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PhraseCounts {
+    /// Every occurrence, which BM25 needs.
+    All,
+    /// Only whether there is one, which matching needs: the check stops at the first.
+    First,
+}
+
 // Bound the number of candidate rows held while reading positions and lengths.
 pub(super) const ROW_BATCH_SIZE: usize = 128;
 
@@ -87,6 +96,7 @@ pub(super) async fn find_candidates(
     plan: &Plan,
     rows: &[u64],
     mut cutoff: Option<(&Weights, f32)>,
+    counts: PhraseCounts,
 ) -> Result<Vec<Candidate>> {
     let mut hits = Vec::new();
     // Batch the position reads for surviving candidates rather than fetching
@@ -154,11 +164,12 @@ pub(super) async fn find_candidates(
         tokio::task::consume_budget().await;
         for phrase in &plan.phrases {
             hit.phrases
-                .push(phrase_count(file, hit.row, phrase, &positions).await?);
+                .push(phrase_count(file, hit.row, phrase, &positions, counts).await?);
         }
         for id in 0..plan.prefix_phrases.len() {
-            hit.prefix_phrases
-                .push(prefix_phrase_count(file, hit.row, plan, id, &positions)?);
+            hit.prefix_phrases.push(prefix_phrase_count(
+                file, hit.row, plan, id, &positions, counts,
+            )?);
         }
         if plan.expr.matches(&|leaf| match_leaf(file, &hit, leaf)) == Match::Yes {
             matched.push(hit);

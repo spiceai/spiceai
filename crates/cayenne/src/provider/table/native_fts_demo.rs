@@ -29,6 +29,7 @@ use cayenne_text_search::query::{
     TextSearchConfig, plan_matches, search,
 };
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::ScalarValue;
 use datafusion::common::Statistics;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::config::ConfigOptions;
@@ -41,11 +42,13 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalSortExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation,
 };
+use datafusion::physical_plan::sort_pushdown::SortOrderPushdownResult;
 use datafusion::physical_plan::stream::RecordBatchReceiverStream;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
@@ -1139,6 +1142,104 @@ impl NativeMatchExec {
             pushed,
         )
     }
+
+    /// The files in the order that best serves `order`: by the first sort column's maximum,
+    /// descending, or minimum, ascending. Files without that bound come first, since they
+    /// can hold any value. `None` when the first sort key is not a table column.
+    fn files_for(&self, order: &[PhysicalSortExpr]) -> Option<Arc<[String]>> {
+        let first = order.first()?;
+        let column = first.expr.downcast_ref::<Column>()?;
+        let name = self.schema.fields().get(column.index())?.name();
+        let index = self.inputs.table_schema.index_of(name).ok()?;
+        let bounds = self
+            .files
+            .iter()
+            .map(|file| {
+                let bound = self
+                    .inputs
+                    .live
+                    .get(file)
+                    .and_then(|live| live.statistics.as_ref())
+                    .and_then(|stats| stats.column_statistics.get(index))
+                    .and_then(|column| {
+                        if first.options.descending {
+                            column.max_value.get_value()
+                        } else {
+                            column.min_value.get_value()
+                        }
+                    })
+                    .filter(|value| !value.is_null())
+                    .cloned();
+                (bound, file.clone())
+            })
+            .collect();
+        Some(sort_files(bounds, first.options.descending))
+    }
+
+    /// Whether a file can hold rows that pass the pushed-down filters, by its statistics.
+    /// Asked as each file's read is due, so a TopK's dynamic filter, tightened by the files
+    /// read before, rules out later files.
+    fn keep_check(&self) -> Arc<dyn Fn(&str) -> bool + Send + Sync> {
+        let table_schema = Arc::clone(&self.inputs.table_schema);
+        let filters: Vec<Arc<dyn PhysicalExpr>> = self
+            .pushed
+            .iter()
+            .filter_map(|expr| on_table(expr, &table_schema))
+            .collect();
+        if filters.is_empty() {
+            return Arc::new(|_: &str| true);
+        }
+        let inputs = Arc::clone(&self.inputs);
+        Arc::new(move |name: &str| {
+            let Some(stats) = inputs
+                .live
+                .get(name)
+                .and_then(|file| file.statistics.as_ref())
+            else {
+                return true;
+            };
+            filters.iter().all(|filter| {
+                crate::provider::file_pruning::statistics_may_match(
+                    &[stats],
+                    &inputs.table_schema,
+                    filter,
+                )
+                .first()
+                .copied()
+                .unwrap_or(true)
+            })
+        })
+    }
+}
+
+/// Files ordered by a sort key bound: descending or ascending, with files that have no bound
+/// first, since they can hold any value.
+fn sort_files(mut bounds: Vec<(Option<ScalarValue>, String)>, descending: bool) -> Arc<[String]> {
+    bounds.sort_by(|(a, _), (b, _)| match (a, b) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(a), Some(b)) => {
+            let ordering = a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+            if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        }
+    });
+    bounds.into_iter().map(|(_, file)| file).collect()
+}
+
+/// `expr`, a filter on a plan's output columns, on the table's columns instead; `None` when
+/// it names a column outside the table.
+fn on_table(expr: &Arc<dyn PhysicalExpr>, table_schema: &Schema) -> Option<Arc<dyn PhysicalExpr>> {
+    use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
+    collect_columns(expr)
+        .iter()
+        .all(|column| table_schema.field_with_name(column.name()).is_ok())
+        .then(|| reassign_expr_columns(Arc::clone(expr), table_schema).ok())
+        .flatten()
 }
 
 impl DisplayAs for NativeMatchExec {
@@ -1217,6 +1318,19 @@ impl ExecutionPlan for NativeMatchExec {
         )))
     }
 
+    /// Orders the files by their statistics for `order`; the rows stay unsorted.
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        Ok(match self.files_for(order) {
+            Some(files) => SortOrderPushdownResult::Inexact {
+                inner: Arc::new(self.with_files_and_pushed(files, self.pushed.clone())),
+            },
+            None => SortOrderPushdownResult::Unsupported,
+        })
+    }
+
     fn execute(
         &self,
         partition: usize,
@@ -1236,9 +1350,10 @@ impl ExecutionPlan for NativeMatchExec {
             .step_by(inputs.partitions)
             .cloned()
             .collect();
+        let keep = self.keep_check();
         let mut builder = RecordBatchReceiverStream::builder(Arc::clone(&schema), 2);
         let tx = builder.tx();
-        builder.spawn(async move { match_partition(inputs, files, schema, check, tx).await });
+        builder.spawn(async move { match_partition(inputs, files, keep, schema, check, tx).await });
         Ok(builder.build())
     }
 }
@@ -1309,6 +1424,7 @@ impl RowCheck {
 async fn match_partition(
     inputs: Arc<MatchInputs>,
     names: Vec<String>,
+    keep: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     schema: SchemaRef,
     check: Option<RowCheck>,
     tx: tokio::sync::mpsc::Sender<Result<RecordBatch>>,
@@ -1319,13 +1435,7 @@ async fn match_partition(
     let partitions = inputs.partitions.max(1);
     let reads = (inputs.read_concurrency / partitions).max(2);
     let hydrates = (inputs.hydrate_concurrency / partitions).max(2);
-    let mut files = plan.stream(
-        inputs.data.store.as_ref(),
-        &inputs.runs,
-        names,
-        Arc::new(|_: &str| true),
-        reads,
-    );
+    let mut files = plan.stream(inputs.data.store.as_ref(), &inputs.runs, names, keep, reads);
     let mut pending = futures::stream::FuturesOrdered::new();
     let mut exhausted = false;
     let mut sent = 0_usize;
@@ -1700,5 +1810,22 @@ mod tests {
             [0..8192, 8192..15_000]
         );
         assert_eq!(super::row_ranges(0, 8192).count(), 0);
+    }
+
+    #[test]
+    fn files_are_read_in_sort_key_order_with_unbounded_files_first() {
+        use datafusion::common::ScalarValue;
+
+        let bound = |value: i64| Some(ScalarValue::Int64(Some(value)));
+        let files = || {
+            vec![
+                (bound(5), "b".to_owned()),
+                (None, "x".to_owned()),
+                (bound(9), "c".to_owned()),
+                (bound(1), "a".to_owned()),
+            ]
+        };
+        assert_eq!(&*super::sort_files(files(), true), ["x", "c", "b", "a"]);
+        assert_eq!(&*super::sort_files(files(), false), ["x", "a", "b", "c"]);
     }
 }

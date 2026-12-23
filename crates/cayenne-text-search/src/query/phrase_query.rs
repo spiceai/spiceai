@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 
 use snafu::OptionExt;
 
-use super::candidates::{PrefixCount, possible_phrase, possible_prefix_phrase};
+use super::candidates::{PhraseCounts, PrefixCount, possible_phrase, possible_prefix_phrase};
 use super::plan::{Phrase, Plan};
 use super::postings::{FilePostings, PositionsKey};
 use super::{InvalidSnapshotSnafu, OverflowSnafu, Result};
@@ -42,6 +42,7 @@ pub(super) async fn phrase_count(
     row: u64,
     phrase: &Phrase,
     positions: &BTreeMap<PositionsKey, Vec<u64>>,
+    counts: PhraseCounts,
 ) -> Result<u64> {
     if !possible_phrase(file, row, phrase) {
         return Ok(0);
@@ -69,6 +70,9 @@ pub(super) async fn phrase_count(
                     .is_some_and(|position| tokens.binary_search(&position).is_ok())
             }) {
                 count += 1;
+                if counts == PhraseCounts::First {
+                    break;
+                }
             }
         }
     }
@@ -237,6 +241,7 @@ pub(super) fn prefix_phrase_count(
     plan: &Plan,
     id: usize,
     positions: &BTreeMap<PositionsKey, Vec<u64>>,
+    counts: PhraseCounts,
 ) -> Result<PrefixCount> {
     if !possible_prefix_phrase(file, row, plan, id) {
         return Ok(PrefixCount::default());
@@ -273,6 +278,9 @@ pub(super) fn prefix_phrase_count(
         phrase: starts.len() as u64,
     };
     for &term in &plan.expansions[prefix.suffixes].terms {
+        if counts == PhraseCounts::First && count.matched > 0 {
+            break;
+        }
         if file.posting(row, term).is_none() {
             continue;
         }

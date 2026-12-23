@@ -27,7 +27,7 @@ use object_store::ObjectStore;
 use roaring::RoaringBitmap;
 use tantivy::tokenizer::TextAnalyzer;
 
-use super::candidates::find_candidates;
+use super::candidates::{PhraseCounts, find_candidates};
 use super::plan::Plan;
 use super::postings::{DecodeShape, FilePostings, FileRead, Scoring, load_file_then, plan_reads};
 use super::row_sets::{Matched, evaluate};
@@ -267,7 +267,16 @@ impl MatchPlan {
                     if batch.is_empty() {
                         break;
                     }
-                    for hit in find_candidates(store, path, &file, &self.plan, &batch, None).await?
+                    for hit in find_candidates(
+                        store,
+                        path,
+                        &file,
+                        &self.plan,
+                        &batch,
+                        None,
+                        PhraseCounts::First,
+                    )
+                    .await?
                     {
                         rows.insert(u32::try_from(hit.row).map_err(|_| Error::Overflow)?);
                     }
