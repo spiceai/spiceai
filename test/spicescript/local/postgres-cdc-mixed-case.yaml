@@ -1,8 +1,3 @@
-# Fails today: the file-durability and object-native variants cannot apply a
-# delete or key change on a mixed-case primary key, and the SQLite variant
-# refuses queries once maintained aggregates meet a mixed-case key. See
-# known-failing/cdc-postgres/postgres-cdc-mixed-case-key-delete.yaml and
-# postgres-cdc-mixed-case-key-aggregates.yaml.
 name: postgres-cdc-mixed-case
 duration: 200s
 tags: [long]

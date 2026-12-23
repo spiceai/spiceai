@@ -1,5 +1,3 @@
-# Fails today in `disabled` mode: the setting does not stop the initial
-# snapshot. See known-failing/cdc-postgres/postgres-cdc-initial-snapshot-disabled.yaml.
 name: postgres-cdc-initial-snapshot-modes
 duration: 200s
 tags: [long]
