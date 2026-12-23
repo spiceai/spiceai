@@ -3,7 +3,7 @@ name: testoperator dispatch htap
 on:
   schedule:
     # htap-sf1000-adaptive, every 8 hours (0000, 0800, 1600) — the high-value SF1000 adaptive
-    # configs (mysql + postgres, which also run the Cayenne datalake tier) for frequent adaptive
+    # configs (mysql + postgres) for frequent adaptive
     # trend data (spiceai-dev-xlarge-runners). The 0000 firing also dispatches htap-sf1000-vnext:
     # the mysql and postgres adaptive configs with `runtime.params.cayenne_vnext: enabled` (the
     # object-native Cayenne metastore). They are dispatched by the same job, so they run the same
