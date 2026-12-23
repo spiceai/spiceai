@@ -229,8 +229,8 @@ impl Head {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        // This version knows no feature: a head that lists one, as an
-        // earlier version's paged checkpoints did, is refused, not misread.
+        // A feature changes what a reader must do, and this reader knows
+        // none: a head that lists one is refused, not misread.
         if self.format != 1 || !self.features.is_empty() {
             return Err(Error::Invalid {
                 reason: "unsupported head format or features".into(),

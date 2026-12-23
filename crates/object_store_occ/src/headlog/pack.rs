@@ -223,14 +223,20 @@ pub(super) fn decode_checkpoint(object: &Bytes) -> Result<Checkpoint> {
 }
 
 /// The encoded index of `pages`.
+#[cfg(test)]
 pub(super) fn encode_index(pages: &[Bytes]) -> Vec<u8> {
+    encode_index_of(
+        pages
+            .iter()
+            .map(|page| (blake3::hash(page).as_bytes().to_vec(), page.len() as u64)),
+    )
+}
+
+/// The index of pages already named by digest and length, in order.
+pub(super) fn encode_index_of(pages: impl Iterator<Item = (Vec<u8>, u64)>) -> Vec<u8> {
     Index {
         pages: pages
-            .iter()
-            .map(|page| IndexEntry {
-                digest: blake3::hash(page).as_bytes().to_vec(),
-                len: page.len() as u64,
-            })
+            .map(|(digest, len)| IndexEntry { digest, len })
             .collect(),
     }
     .encode_to_vec()

@@ -950,6 +950,7 @@ impl Writer {
             )
             .await?;
             let mut own = Vec::new();
+            let mut own_entries = Vec::new();
             for (page, source) in pages.iter().zip(&sources) {
                 upload.pages += 1;
                 upload.bytes += page.len;
@@ -977,11 +978,17 @@ impl Writer {
                 let Some(bytes) = bytes else {
                     return invalid("a checkpoint page to write has no bytes");
                 };
+                if bytes.len() as u64 != page.len {
+                    return invalid("a checkpoint page's bytes differ from its length");
+                }
                 upload.uploaded_pages += 1;
                 upload.uploaded_bytes += page.len;
+                // Each page's digest is its bytes': `PageOut::new` hashed
+                // them, and a page read again was checked against it.
+                own_entries.push((page.digest.clone(), page.len));
                 own.push(bytes);
             }
-            let own_index = pack::encode_index(&own);
+            let own_index = pack::encode_index_of(own_entries.into_iter());
             let (packs, runs) = pack::reference(at, &floor_view, &sources, &own, &own_index)?;
             upload.packs = packs.len();
             upload.runs = runs.len();
@@ -1009,9 +1016,9 @@ impl Writer {
                 object.clone(),
             )
             .await?;
+            upload.cached_index_pages = indexes.keep(&checkpoint.packs, at, &object)?;
             // `immutable` succeeds only when the object holds these bytes.
             let _ = landed.set(digest);
-            upload.cached_index_pages = indexes.keep(&checkpoint.packs, at, &object)?;
             upload.root_us = started.elapsed().as_micros();
             Ok(upload)
         }
