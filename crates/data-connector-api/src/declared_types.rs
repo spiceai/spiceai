@@ -27,8 +27,9 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 /// `inferred` with each column that `declared` types more widely than the sampled values did
 /// given its declared type: a column that inference saw no value of, and a column of whole
-/// numbers that is declared as a floating-point or decimal number. Any other column keeps its
-/// inferred type, so a dataset that reads its values today reads the same types.
+/// numbers that is declared as `Float64`. Any other column keeps its inferred type, so a
+/// dataset that reads its values today reads the same types. That includes whole numbers
+/// declared as a decimal, whose reader drops the digits past the declared scale.
 #[must_use]
 pub fn with_declared_types(inferred: SchemaRef, declared: Option<&Schema>) -> SchemaRef {
     let Some(declared) = declared else {
@@ -56,9 +57,7 @@ pub fn with_declared_types(inferred: SchemaRef, declared: Option<&Schema>) -> Sc
 fn widens(inferred: &DataType, declared: &DataType) -> bool {
     match (inferred, declared) {
         (DataType::Null, _) => true,
-        (DataType::Int64, declared) => {
-            declared == &DataType::Int64 || declared.is_floating() || declared.is_decimal()
-        }
+        (DataType::Int64, DataType::Float64) => true,
         (
             DataType::List(inferred)
             | DataType::LargeList(inferred)
@@ -97,12 +96,9 @@ mod tests {
         let object = |a, b| {
             DataType::Struct(vec![Field::new("a", a, true), Field::new("b", b, true)].into())
         };
-        let decimal = DataType::Decimal128(10, 2);
-
         for (inferred, declared) in [
             (DataType::Null, DataType::Utf8),
             (DataType::Int64, DataType::Float64),
-            (DataType::Int64, decimal),
             (list(DataType::Int64), list(DataType::Float64)),
             (list(DataType::Null), list(DataType::Utf8)),
             (
@@ -116,6 +112,9 @@ mod tests {
         for (inferred, declared) in [
             (DataType::Int64, DataType::Utf8),
             (DataType::Int64, DataType::Int32),
+            (DataType::Int64, DataType::Float32),
+            (DataType::Int64, DataType::Decimal128(10, 2)),
+            (DataType::Int64, DataType::Decimal128(10, -1)),
             (DataType::Float64, DataType::Int64),
             (DataType::Utf8, DataType::Float64),
             (list(DataType::Int64), DataType::Float64),
