@@ -188,19 +188,8 @@ impl Runtime {
 
         // TODO: Have downstream code using model parameters to accept `Hashmap<String, Value>`.
         // This will require handling secrets with `Value` type.
-        let p = m
-            .params
-            .clone()
-            .iter()
-            .map(|(k, v)| {
-                let k = k.clone();
-                match v.as_str() {
-                    Some(s) => (k, s.to_string()),
-                    None => (k, v.to_string()),
-                }
-            })
-            .collect::<HashMap<_, _>>();
-        let params = get_params_with_secrets(self.secrets(), &p).await;
+        let params = crate::model::provider_params(&m.params);
+        let params = get_params_with_secrets(self.secrets(), &params).await;
 
         // A node other than the first of a distributed model never reads the weights: the first
         // reads them and sends each node its share, so the files need exist only there.
