@@ -710,6 +710,18 @@ async fn open_composite(
     inline: bool,
     word_bits: Option<u32>,
 ) -> TestResult<Arc<cayenne::CayenneTableProvider>> {
+    open_composite_inlining(fixture, name, partitioned, inline.then_some(None), word_bits).await
+}
+
+/// [`open_composite`], keeping inline the writes of at most `inline` rows:
+/// `None` keeps none, `Some(None)` the default number.
+async fn open_composite_inlining(
+    fixture: &Fixture,
+    name: &str,
+    partitioned: bool,
+    inline: Option<Option<usize>>,
+    word_bits: Option<u32>,
+) -> TestResult<Arc<cayenne::CayenneTableProvider>> {
     use cayenne::metadata::{CreateTableOptions, ObjectStoreConfig, VortexConfig};
     use cayenne::metastore::object_native::new_dataset_folder;
     use cayenne::provider::CayenneContext;
@@ -724,10 +736,14 @@ async fn open_composite(
         cdc_mem_tier_max_bytes: 0,
         ..Default::default()
     };
-    if !inline {
-        config.inline_max_rows = 0;
-        config.inline_max_bytes = 0;
-        config.inline_max_buffer_bytes = 0;
+    match inline {
+        None => {
+            config.inline_max_rows = 0;
+            config.inline_max_bytes = 0;
+            config.inline_max_buffer_bytes = 0;
+        }
+        Some(Some(rows)) => config.inline_max_rows = rows,
+        Some(None) => {}
     }
     let context = CayenneContext::new(&config, Arc::clone(&fixture.runtime), name);
     let mut builder = table_builder_on_store(
@@ -814,6 +830,7 @@ async fn assert_composite_model(
 async fn indexed_upsert_composite_key_appends_match_model() -> TestResult {
     // Series values cover both ends of `UInt64`; times cross several partitions.
     let series = [0, 1, 2, u64::MAX - 1, u64::MAX];
+    let mut maintained = Vec::new();
     for (partitioned, inline, bits) in [
         (false, false, None),
         (true, false, Some(1)),
@@ -882,6 +899,14 @@ async fn indexed_upsert_composite_key_appends_match_model() -> TestResult {
         let changes = next(&mut model, vec![deleted, live]);
         seed(&table, composite_rows(&changes)?).await?;
         assert_composite_model(&table, &model).await?;
+        // The deleted key's row is not live, so only the live key's row is
+        // superseded: every variant maintains the same live-row count.
+        table.flush_pending_maintenance().await?;
+        maintained.push((
+            case.clone(),
+            datafusion::datasource::TableProvider::statistics(table.as_ref())
+                .map(|statistics| statistics.num_rows),
+        ));
         let changes = next(&mut model, vec![deleted, (99, 7)]);
         let before = table.indexed_upsert_batches();
         commit(&table, composite_rows(&changes)?).await?;
@@ -905,6 +930,61 @@ async fn indexed_upsert_composite_key_appends_match_model() -> TestResult {
             "a reopened table did not validate through the index ({case})"
         );
         assert_composite_model(&reopened, &model).await?;
+    }
+    let (_, first) = maintained.first().expect("a variant");
+    assert!(first.is_some(), "statistics must be maintained: {maintained:?}");
+    assert!(
+        maintained.iter().all(|(_, rows)| rows == first),
+        "maintained live rows after a resurrection differ: {maintained:?}"
+    );
+    Ok(())
+}
+
+/// A write too large to stay inline replaces an inline row from a data file,
+/// which leaves the inline entry that held it without it while the entries
+/// around it stay. The key's next upserts, inline and from files, replace the
+/// one live row the file holds.
+#[tokio::test]
+async fn indexed_upsert_file_write_replacing_inline_rows_matches_model() -> TestResult {
+    let fixture = Fixture::new().await?;
+    let table =
+        open_composite_inlining(&fixture, "file_replaces_inline", false, Some(Some(8)), None)
+            .await?;
+    let mut model = BTreeMap::new();
+    let mut payload = 0_i64;
+    let mut write = |model: &mut BTreeMap<CompositeKey, i64>, keys: &[CompositeKey]| {
+        keys.iter()
+            .map(|key| {
+                payload += 1;
+                model.insert(*key, payload);
+                (*key, payload)
+            })
+            .collect::<Vec<_>>()
+    };
+    // Four inline entries of four keys each.
+    for entry in 0..4_u64 {
+        let keys: Vec<CompositeKey> = (0..4).map(|series| (entry, series)).collect();
+        let rows = write(&mut model, &keys);
+        seed(&table, composite_rows(&rows)?).await?;
+    }
+    table.catch_up_lookup_index().await;
+    assert_composite_model(&table, &model).await?;
+    // Sixteen rows go to a data file, replacing one key of the second entry.
+    let mut keys: Vec<CompositeKey> = (0..15).map(|series| (50, series)).collect();
+    keys.push((1, 2));
+    let rows = write(&mut model, &keys);
+    seed(&table, composite_rows(&rows)?).await?;
+    table.catch_up_lookup_index().await;
+    assert_composite_model(&table, &model).await?;
+    for round in 0..3 {
+        let before = table.indexed_upsert_batches();
+        let rows = write(&mut model, &[(1, 2), (2, 0)]);
+        seed(&table, composite_rows(&rows)?).await?;
+        assert!(
+            table.indexed_upsert_batches() > before,
+            "an inline upsert did not validate through the index (round {round})"
+        );
+        assert_composite_model(&table, &model).await?;
     }
     Ok(())
 }
