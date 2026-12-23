@@ -1,0 +1,79 @@
+name: shutdown-drain-refresh
+duration: 15s
+description: >
+  Sixteen object-native Cayenne datasets over a 100-row PostgreSQL table
+  refresh every 100 ms (twelve append, four full) while a writer rewrites
+  every row every 50 ms, so a SIGTERM often cancels a refresh while it
+  commits, and the dataset reads its state back. The shutdown drain still
+  succeeds (no "Change generations remain fenced" or drain timeout), and after
+  a restart every dataset holds the source's rows. Regression test for #16656.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: shutdown-drain-refresh
+  runtime:
+    caching:
+      sql_results: { enabled: false }
+  datasets:
+    - { from: 'postgres:public.t', name: append_1, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_2, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_3, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_4, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_5, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_6, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_7, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_8, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_9, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_10, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_11, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: append_12, params: '${sources.src.params}', time_column: date_updated, acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: append, refresh_check_interval: 100ms, primary_key: id, on_conflict: { id: upsert } } }
+    - { from: 'postgres:public.t', name: full_1, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 100ms, primary_key: id } }
+    - { from: 'postgres:public.t', name: full_2, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 100ms, primary_key: id } }
+    - { from: 'postgres:public.t', name: full_3, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 100ms, primary_key: id } }
+    - { from: 'postgres:public.t', name: full_4, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 100ms, primary_key: id } }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id integer PRIMARY KEY, data text NOT NULL, date_updated timestamp NOT NULL);
+        INSERT INTO t SELECT i, 'initial ' || i, TIMESTAMP '2025-01-01' FROM generate_series(1, 100) AS i;
+  - start: {}
+  - query: SELECT * FROM append_12
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - background:
+      id: writer
+      every: 50ms
+      source-exec:
+        src: >
+          UPDATE t SET data = 'round ${round} of ' || id,
+          date_updated = TIMESTAMP '2025-01-01' + ${round} * INTERVAL '1 second'
+  - sleep: 5s
+  # SIGTERM while refreshes commit; the writer keeps rewriting through it.
+  # The drain fails if it reports the read-back of a cancelled commit.
+  - stop: {}
+  - stop-background: writer
+  - assert-log: { lacks: 'remain fenced|still draining' }
+  - start: {}
+  - query: SELECT * FROM append_1
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM append_12
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM full_1
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
+  - query: SELECT * FROM full_4
+    oracle-sql: SELECT * FROM t
+    eventually: 30s
