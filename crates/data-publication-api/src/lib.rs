@@ -612,7 +612,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_slot_holds_one_write_and_a_guard_detaches_only_its_own() {
+    async fn a_slot_holds_one_write_at_a_time() {
         let log = Arc::new(Log::default());
         let first = Recording::new("first", Prepares::Entry, false, &log);
         let second = Recording::new("second", Prepares::Entry, false, &log);

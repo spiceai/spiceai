@@ -52,11 +52,6 @@ const META_FILE: &str = "meta.json";
 pub enum Error {
     #[snafu(display("the segment has deleted documents, which a run cannot carry"))]
     SegmentHasDeletes,
-    #[snafu(display("failed to read the segment's file '{}': {source}", path.display()))]
-    ReadSegmentFile {
-        path: PathBuf,
-        source: io::Error,
-    },
     #[snafu(display("failed to open the segment's file '{}': {source}", path.display()))]
     OpenSegmentFile {
         path: PathBuf,
@@ -95,11 +90,11 @@ pub fn encode_segment(index: &Index, segment: &SegmentMeta) -> Result<Vec<u8>> {
         if !exists {
             continue;
         }
+        // The file as stored, with the footer Tantivy checks when it opens the file again:
+        // `open_read` would strip it.
         let bytes = directory
-            .open_read(&path)
-            .context(OpenSegmentFileSnafu { path: path.clone() })?
-            .read_bytes()
-            .context(ReadSegmentFileSnafu { path: path.clone() })?;
+            .atomic_read(&path)
+            .context(OpenSegmentFileSnafu { path: path.clone() })?;
         let name = path
             .to_str()
             .with_context(|| MalformedSnafu {
@@ -107,7 +102,7 @@ pub fn encode_segment(index: &Index, segment: &SegmentMeta) -> Result<Vec<u8>> {
             })?
             .to_owned();
         entries.push((name, word(out.len()), word(bytes.len())));
-        out.extend_from_slice(bytes.as_slice());
+        out.extend_from_slice(&bytes);
     }
     let directory_start = out.len();
     put_string(&mut out, &segment.id().uuid_string());
