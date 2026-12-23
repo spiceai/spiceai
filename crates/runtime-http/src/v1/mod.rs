@@ -1423,6 +1423,46 @@ mod tests {
         assert_eq!(body.as_ref(), br#"[{"value":42}]"#);
     }
 
+    #[tokio::test]
+    async fn sort_spill_limit_returns_503() {
+        // A single sort must spill before the first response batch. Leave room for
+        // the merge reservation, but less than the 24 MB of input values.
+        let df = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                tokio::runtime::Handle::current(),
+            )
+            .target_partitions(Some(1))
+            .memory_limit(Some(16 << 20))
+            .build(),
+        );
+        df.ctx
+            .runtime_env()
+            .disk_manager
+            .set_max_temp_directory_size(1)
+            .expect("one-byte spill budget");
+        let response = sql_to_http_response(
+            df,
+            Arc::from("SELECT SortKey FROM generate_series(1, 3000000) AS t(SortKey) ORDER BY SortKey DESC"),
+            None,
+            ResponseMimeType::Json,
+            false,
+        )
+        .await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 64 << 10)
+            .await
+            .expect("read SQL error");
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(
+            body,
+            "Resources exhausted: The shared spill limit of 1.0 B was reached. \
+             Process fewer rows per query or retry after other spills finish."
+        );
+    }
+
     /// A query that runs out of memory while it executes, before any result is
     /// buffered, reports its own error in every format, alone or in a
     /// transaction: the response buffer was not what the pool refused.
