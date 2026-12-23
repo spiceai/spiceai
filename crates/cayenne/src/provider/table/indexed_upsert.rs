@@ -275,7 +275,15 @@ fn digest_view(
             }
         }
     }
-    counts.reserve(added.iter().map(|digests| digests.len()).sum());
+    // Room for the digests the map does not hold yet, live or at zero: a
+    // replaced entry brings back mostly digests it already counts.
+    counts.reserve(
+        added
+            .iter()
+            .flat_map(|digests| digests.iter())
+            .filter(|digest| !counts.contains_key(*digest))
+            .count(),
+    );
     for digest in added.iter().flat_map(|digests| digests.iter()) {
         let count = counts.entry(*digest).or_insert(0);
         if *count == 0 {
@@ -849,7 +857,8 @@ impl CayenneTableProvider {
         // than the view's rows; otherwise it is dropped here (or left to the
         // validation reading it, with its charge) and the view is counted into
         // a map of its own. In place, it grows once, beside itself, when the
-        // new rows may not fit.
+        // new rows may not fit; counting each new row as a new digest bounds
+        // that growth, though rows whose digest it holds need no room.
         let (kept_keys, map_charge, map_charging) = match Arc::try_unwrap(kept_keys) {
             Ok(mut keys) if survivors && keys.counts.len() <= total_rows.saturating_mul(2) => {
                 let charge = keys.charge.take().unwrap_or_else(|| {
