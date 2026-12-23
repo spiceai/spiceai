@@ -292,7 +292,9 @@ impl JsonKeyRowsSource {
 
 /// Whether `source` returns rows held in memory rather than read from a file.
 pub(crate) fn reads_memory(source: &dyn DataSource) -> bool {
-    source.is::<MemorySourceConfig>() || source.is::<JsonKeyRowsSource>()
+    source.is::<MemorySourceConfig>()
+        || source.is::<JsonKeyRowsSource>()
+        || source.is::<crate::provider::selective_branch::SelectiveMemorySource>()
 }
 
 impl fmt::Debug for JsonKeyRowsSource {

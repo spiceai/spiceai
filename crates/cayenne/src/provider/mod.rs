@@ -128,6 +128,7 @@ pub(crate) mod runtime_restricted_scan;
 pub(crate) mod scan;
 pub(crate) mod scan_cache_store;
 pub(crate) mod scan_file_statistics;
+pub(crate) mod selective_branch;
 #[cfg(test)]
 mod seq_shift_bench;
 pub(crate) mod sink;

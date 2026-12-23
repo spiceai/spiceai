@@ -45233,12 +45233,27 @@ impl CayenneTableProvider {
     /// The predicate is built with the querying session's `execution_props`, so
     /// scalar functions in it read that session's config options when they run,
     /// as they do in the post-scan `FilterExec`.
+    ///
+    /// `selective` says a selective scan built `plan`, with one partition (see
+    /// `memory_branch_partitions`). Its source and its filter are then the
+    /// forms that stay at one partition under the distribution rule (see
+    /// `selective_branch`), with or without scan filters.
     fn wrap_memory_branch_with_scan_filters(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         filters: &[Expr],
         execution_props: &ExecutionProps,
+        selective: bool,
     ) -> Arc<dyn ExecutionPlan> {
+        // A selective scan built this branch with one partition (see
+        // `memory_branch_partitions`), and its source and filter are the ones
+        // that keep it there. On an error the stock source stays, which costs
+        // the branch its one partition and nothing else.
+        let plan = if selective {
+            super::selective_branch::keep_memory_partitions(Arc::clone(&plan)).unwrap_or(plan)
+        } else {
+            plan
+        };
         if filters.is_empty() {
             return plan;
         }
@@ -45266,7 +45281,13 @@ impl CayenneTableProvider {
                     table = %self.table_metadata.table_name,
                     "Applied scan filters to in-memory CDC branch so the post-scan FilterExec can be dropped"
                 );
-                Arc::new(filter_exec)
+                if selective {
+                    Arc::new(super::selective_branch::SelectiveFilterExec::new(
+                        filter_exec,
+                    ))
+                } else {
+                    Arc::new(filter_exec)
+                }
             }
             Err(e) => {
                 tracing::trace!(
@@ -64737,6 +64758,7 @@ impl CayenneTableProvider {
                 inline_exec,
                 filters,
                 state.execution_props(),
+                is_pk_selective_scan,
             ))
         };
 
@@ -64768,6 +64790,7 @@ impl CayenneTableProvider {
                     mem_exec,
                     filters,
                     state.execution_props(),
+                    is_pk_selective_scan,
                 )
             });
         if lookup_index_explain.is_none() {
