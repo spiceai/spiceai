@@ -1,0 +1,47 @@
+# Known failing: an Iceberg catalog with `access: read` accepts an INSERT into
+# one of its tables when the spicepod also has a dataset with
+# `access: read_write` over the same Iceberg table. The INSERT through the
+# read-only catalog commits, and DuckDB, reading the table independently, sees
+# the row. Without that dataset, the same INSERT is refused with "not allowed
+# on read-only" (catalog-reload.yaml checks that).
+# Move this script to test/spicescript/ once it passes.
+name: iceberg-catalog-access
+duration: 21s
+description: >
+  An INSERT through an Iceberg catalog with `access: read` is refused, and the
+  table is unchanged, also when a dataset with `access: read_write` reads the
+  same Iceberg table. Access is set per catalog and per dataset, so write
+  access on the dataset does not make the catalog's table writable.
+
+sources:
+  ice: { kind: iceberg }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: iceberg-catalog-access
+  datasets:
+    - from: 'iceberg:${sources.ice.catalog}/v1/namespaces/${sources.ice.namespace}/tables/t'
+      name: t
+      access: read_write
+      params: ${sources.ice.params}
+  catalogs:
+    - from: 'iceberg:${sources.ice.catalog}/v1/namespaces'
+      name: ice
+      access: read
+      include: ['${sources.ice.namespace}.*']
+      params: ${sources.ice.params}
+
+steps:
+  - source-exec:
+      ice: |
+        CREATE TABLE t (id INTEGER, v VARCHAR);
+        INSERT INTO t VALUES (1, 'seed');
+  - start: {}
+  - query: SELECT id, v FROM ice.${sources.ice.namespace}.t
+    expect: { oracle: ice }
+    oracle-sql: SELECT id, v FROM t
+  - spice-exec: "INSERT INTO ice.${sources.ice.namespace}.t (id, v) VALUES (2, 'into read catalog')"
+    expect-error: 'not allowed on read-only'
+  - source-query: { ice: 'SELECT count(*) AS n, max(id) AS m FROM t' }
+    expect: { rows: [['1', '1']] }
