@@ -21703,6 +21703,15 @@ impl CayenneTableProvider {
         .await
     }
 
+    /// Whether `sequence` is the last sequence this table handed out, judged
+    /// without waiting: an allocator another task holds may be handing out a
+    /// later one, so it answers `false` then.
+    fn no_sequence_above(&self, sequence: i64) -> bool {
+        self.seq_allocator
+            .try_lock()
+            .is_ok_and(|allocator| allocator.next.saturating_sub(1) == sequence)
+    }
+
     /// The highest sequence number handed out so far (the global high-water):
     /// `allocator.next - 1`, where `next` is the lowest UNUSED sequence.
     ///
@@ -27236,12 +27245,16 @@ impl CayenneTableProvider {
     ///   reserved and unpublished (`inline_appends_in_flight`): every other
     ///   entry the delta could fetch belongs to one. An entry at or below the
     ///   watermark is in the cache already;
-    /// - the table has no primary key, so the deletion filter keeps every row
-    ///   and the readers' decode of the entry needs no deletion state.
+    /// - the deletion filter keeps every row of the entry, so the readers'
+    ///   decode of it needs no deletion state: the table has no primary key, or
+    ///   no sequence above `sequence` has been handed out
+    ///   ([`Self::no_sequence_above`]). A tombstone hides a row only at or below
+    ///   its own sequence, and every tombstone takes a sequence from the same
+    ///   allocator after the ones before it, so none can hide this entry's rows.
     ///
     /// Called under the publish's scan fences, before the watermark advances.
     fn inline_cache_extension_point(&self, sequence: i64) -> Option<InlineCacheExtensionPoint> {
-        if !self.is_position_based() {
+        if !self.is_position_based() && !self.no_sequence_above(sequence) {
             return None;
         }
         let generation = self.inlined_generation.load(Ordering::Acquire);
@@ -50214,11 +50227,10 @@ impl CayenneTableProvider {
         }
         let has_file_deletions =
             !file_deleted_pk_i64.is_empty() || !file_deleted_row_keys.is_empty();
-        // A pure append to a table without a primary key: its publish may add the
-        // entry to the inline cache (`inline_cache_extension_point`), built from
-        // the batches the entry stores rather than decoded back from them.
-        let may_extend_cache = self.is_position_based()
-            && deleted_inlined_pk_i64.is_empty()
+        // A pure append: its publish may add the entry to the inline cache
+        // (`inline_cache_extension_point`), built from the batches the entry
+        // stores rather than decoded back from them.
+        let may_extend_cache = deleted_inlined_pk_i64.is_empty()
             && deleted_inlined_row_keys.is_empty()
             && !has_file_deletions;
         // Coalesce before serializing. A CDC write arrives as one RecordBatch per
@@ -50433,7 +50445,10 @@ impl CayenneTableProvider {
     /// the catalog stores it) from the batches it stores
     /// ([`Self::filter_inlined_entry_batches`]): what a reader's decode of the
     /// entry would build, without the decode. Resolves to `None` when the build
-    /// fails or stops.
+    /// fails or stops. With a primary key, the publish takes the view only
+    /// while no tombstone can hide the entry's rows
+    /// ([`Self::inline_cache_extension_point`]), so the deletion state the
+    /// build filters against has hidden none of them either.
     fn spawn_own_append_view_entry(
         &self,
         envelope: InlinedData,
@@ -52194,8 +52209,7 @@ impl CayenneTableProvider {
         {
             Arc::clone(&cached.files)
         } else {
-            let ctx = self.create_session_context();
-            self.list_snapshot_dir_files(&ctx.state(), snapshot_id)
+            self.list_snapshot_dir_files(&self.listing_session_state(), snapshot_id)
                 .await?
         };
         Ok(CapturedSnapshotFiles::new(
@@ -52204,6 +52218,18 @@ impl CayenneTableProvider {
             files,
             positions,
         ))
+    }
+
+    /// A session to list snapshot directories with
+    /// ([`Self::list_snapshot_dir_files`]), which reads only its config and
+    /// runtime: it skips the functions and planners a full context registers,
+    /// which a scan capture would otherwise build on every scan and on every
+    /// write that captures one.
+    fn listing_session_state(&self) -> datafusion::execution::SessionState {
+        datafusion::execution::SessionStateBuilder::new()
+            .with_config(util::session_state::session_config())
+            .with_runtime_env(Arc::clone(self.context.runtime_env()))
+            .build()
     }
 
     /// Every protected snapshot's unpruned file set, captured the way
@@ -52219,8 +52245,7 @@ impl CayenneTableProvider {
         let dir_generation = self.current_dir_generation.load(Ordering::Acquire);
         let listing_epoch = self.listing_cache_epoch.load(Ordering::Acquire);
         let positions = self.pk_deletion_strategy.position_cache().load_full();
-        let ctx = self.create_session_context();
-        let state = ctx.state();
+        let state = self.listing_session_state();
         let mut captured = HashMap::with_capacity(protected.len());
         for snapshot_id in protected.keys() {
             let files = self.list_snapshot_dir_files(&state, snapshot_id).await?;
