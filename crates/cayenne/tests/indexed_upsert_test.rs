@@ -24,6 +24,14 @@ use fixture::{Fixture, TestResult, commit, context, read, rows, seed, stream};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// The table's maintained live-row count, once its pending maintenance ran.
+async fn maintained_rows(table: &Arc<cayenne::CayenneTableProvider>) -> TestResult<usize> {
+    table.flush_pending_maintenance().await?;
+    datafusion::datasource::TableProvider::statistics(table.as_ref())
+        .and_then(|statistics| statistics.num_rows.get_value().copied())
+        .ok_or_else(|| "the table maintains no live-row count".into())
+}
+
 async fn assert_model(
     table: &Arc<cayenne::CayenneTableProvider>,
     model: &BTreeMap<i64, i64>,
@@ -112,7 +120,6 @@ async fn indexed_upsert_mutations_compaction_and_reopen_match_model() -> TestRes
 #[tokio::test]
 async fn indexed_upsert_declines_absent_and_verifies_hashed_index() -> TestResult {
     let fixture = Fixture::new().await?;
-    let mut maintained = Vec::new();
     // An index that covers no file declines; one whose integer words are hashed
     // answers by reading its candidate rows back.
     for (name, indexed, bits, validated) in [
@@ -133,6 +140,7 @@ async fn indexed_upsert_declines_absent_and_verifies_hashed_index() -> TestResul
             .await?;
         assert_model(&table, &BTreeMap::from([(1, 99), (3, 30)])).await?;
         let before = table.indexed_upsert_batches();
+        let live_before = maintained_rows(&table).await?;
         commit(&table, rows(&[(2, 21)])).await?;
         assert_eq!(
             table.indexed_upsert_batches() > before,
@@ -140,12 +148,12 @@ async fn indexed_upsert_declines_absent_and_verifies_hashed_index() -> TestResul
             "{name}: resurrection"
         );
         assert_model(&table, &BTreeMap::from([(1, 99), (2, 21), (3, 30)])).await?;
-        // The deleted row the resurrection replaced was not live, so it is not
-        // superseded: both validation paths maintain the same live-row count.
-        table.flush_pending_maintenance().await?;
-        maintained.push(
-            datafusion::datasource::TableProvider::statistics(table.as_ref())
-                .map(|statistics| statistics.num_rows),
+        // The deleted key's row is not live, so the resurrection supersedes
+        // nothing: it adds one live row.
+        assert_eq!(
+            maintained_rows(&table).await?,
+            live_before + 1,
+            "{name}: maintained live rows after a resurrection"
         );
         context(&table)?
             .sql("DELETE FROM t WHERE \"Payload\" = 21")
@@ -157,15 +165,6 @@ async fn indexed_upsert_declines_absent_and_verifies_hashed_index() -> TestResul
         table.force_full_compaction().await?;
         assert_model(&table, &BTreeMap::from([(1, 99), (2, 22), (3, 30)])).await?;
     }
-    assert!(
-        maintained.iter().all(Option::is_some),
-        "statistics must be maintained: {maintained:?}"
-    );
-    assert_eq!(
-        maintained.first(),
-        maintained.last(),
-        "maintained live rows after a resurrection"
-    );
     Ok(())
 }
 
@@ -701,11 +700,13 @@ fn composite_rows(values: &[(CompositeKey, i64)]) -> TestResult<arrow::record_ba
 }
 
 /// Opens a production-default composite-key upsert table: the automatic
-/// primary-key index, optionally the inline tier, and optionally partitioned in
-/// one table by a key over `Time`, as an object-native `partition_by` is.
+/// primary-key index when `indexed`, optionally the inline tier, and optionally
+/// partitioned in one table by a key over `Time`, as an object-native
+/// `partition_by` is.
 async fn open_composite(
     fixture: &Fixture,
     name: &str,
+    indexed: bool,
     partitioned: bool,
     inline: bool,
     word_bits: Option<u32>,
@@ -715,7 +716,7 @@ async fn open_composite(
     } else {
         Inlining::Off
     };
-    open_composite_inlining(fixture, name, partitioned, inline, word_bits).await
+    open_composite_inlining(fixture, name, indexed, partitioned, inline, word_bits).await
 }
 
 /// Which writes a composite-key table keeps inline.
@@ -731,6 +732,7 @@ enum Inlining {
 async fn open_composite_inlining(
     fixture: &Fixture,
     name: &str,
+    indexed: bool,
     partitioned: bool,
     inline: Inlining,
     word_bits: Option<u32>,
@@ -770,8 +772,10 @@ async fn open_composite_inlining(
             store: Arc::clone(&fixture.store),
         },
     )
-    .with_context(context)
-    .with_automatic_primary_key_index();
+    .with_context(context);
+    if indexed {
+        builder = builder.with_automatic_primary_key_index();
+    }
     if partitioned {
         builder = builder.with_partition_key(vec![PartitionKeyField {
             name: "hour".to_string(),
@@ -832,27 +836,35 @@ async fn assert_composite_model(
         }
     }
     assert_eq!(&actual, model);
+    assert_eq!(
+        read(&ctx, "SELECT COUNT(*) FROM t").await?,
+        vec![vec![i64::try_from(model.len())?]]
+    );
     Ok(())
 }
 
 /// Plain appends (the path OTLP exports take) and staged transactions on a
 /// composite key validate through the automatic index, with and without
 /// partitions, inline rows and forced word collisions, and keep exactly one
-/// row per key through deletes, compaction and a reopen.
+/// row per key through deletes, compaction and a reopen, as a table without
+/// the index does.
 #[tokio::test]
 async fn indexed_upsert_composite_key_appends_match_model() -> TestResult {
     // Series values cover both ends of `UInt64`; times cross several partitions.
     let series = [0, 1, 2, u64::MAX - 1, u64::MAX];
-    let mut maintained = Vec::new();
-    for (partitioned, inline, bits) in [
-        (false, false, None),
-        (true, false, Some(1)),
-        (true, true, None),
-        (false, true, Some(1)),
+    // The first table has no index: it validates through a keyset.
+    for (indexed, partitioned, inline, bits) in [
+        (false, false, false, None),
+        (true, false, false, None),
+        (true, true, false, Some(1)),
+        (true, true, true, None),
+        (true, false, true, Some(1)),
     ] {
-        let case = format!("partitioned={partitioned} inline={inline} bits={bits:?}");
+        let case =
+            format!("indexed={indexed} partitioned={partitioned} inline={inline} bits={bits:?}");
         let fixture = Fixture::new().await?;
-        let table = open_composite(&fixture, "composite", partitioned, inline, bits).await?;
+        let table =
+            open_composite(&fixture, "composite", indexed, partitioned, inline, bits).await?;
         let mut model = BTreeMap::new();
         let mut payload = 0_i64;
         let mut next = |model: &mut BTreeMap<CompositeKey, i64>, keys: Vec<CompositeKey>| {
@@ -888,9 +900,10 @@ async fn indexed_upsert_composite_key_appends_match_model() -> TestResult {
             let changes = next(&mut model, keys);
             let before = table.indexed_upsert_batches();
             seed(&table, composite_rows(&changes)?).await?;
-            assert!(
+            assert_eq!(
                 table.indexed_upsert_batches() > before,
-                "an append did not validate through the index ({case}, round {round})"
+                indexed,
+                "an append validated through the index only when one is kept ({case}, round {round})"
             );
             assert_composite_model(&table, &model).await?;
         }
@@ -909,23 +922,28 @@ async fn indexed_upsert_composite_key_appends_match_model() -> TestResult {
         assert_composite_model(&table, &model).await?;
         // The deleted key comes back once; a live key is replaced.
         let live = *model.keys().next().expect("a live key");
+        let live_before = maintained_rows(&table).await?;
         let changes = next(&mut model, vec![deleted, live]);
         seed(&table, composite_rows(&changes)?).await?;
         assert_composite_model(&table, &model).await?;
         // The deleted key's row is not live, so only the live key's row is
-        // superseded: every variant maintains the same live-row count.
-        table.flush_pending_maintenance().await?;
-        maintained.push((
-            case.clone(),
-            datafusion::datasource::TableProvider::statistics(table.as_ref())
-                .map(|statistics| statistics.num_rows),
-        ));
+        // superseded: the write adds one live row. A keyset validation counts
+        // a key it still holds after the delete as superseded, so only the
+        // index is held to this.
+        if indexed {
+            assert_eq!(
+                maintained_rows(&table).await?,
+                live_before + 1,
+                "maintained live rows after a resurrection ({case})"
+            );
+        }
         let changes = next(&mut model, vec![deleted, (99, 7)]);
         let before = table.indexed_upsert_batches();
         commit(&table, composite_rows(&changes)?).await?;
-        assert!(
+        assert_eq!(
             table.indexed_upsert_batches() > before,
-            "a transaction did not validate through the index ({case})"
+            indexed,
+            "a transaction validated through the index only when one is kept ({case})"
         );
         assert_composite_model(&table, &model).await?;
         table.force_full_compaction().await?;
@@ -934,25 +952,24 @@ async fn indexed_upsert_composite_key_appends_match_model() -> TestResult {
         drop(hold);
         drop(table);
         let reopened_fixture = Fixture::on_store(Arc::clone(&fixture.store)).await?;
-        let reopened =
-            open_composite(&reopened_fixture, "composite", partitioned, inline, bits).await?;
+        let reopened = open_composite(
+            &reopened_fixture,
+            "composite",
+            indexed,
+            partitioned,
+            inline,
+            bits,
+        )
+        .await?;
         let changes = next(&mut model, vec![deleted, live, (100, 0)]);
         seed(&reopened, composite_rows(&changes)?).await?;
-        assert!(
+        assert_eq!(
             reopened.indexed_upsert_batches() > 0,
-            "a reopened table did not validate through the index ({case})"
+            indexed,
+            "a reopened table validated through the index only when one is kept ({case})"
         );
         assert_composite_model(&reopened, &model).await?;
     }
-    let (_, first) = maintained.first().expect("a variant");
-    assert!(
-        first.is_some(),
-        "statistics must be maintained: {maintained:?}"
-    );
-    assert!(
-        maintained.iter().all(|(_, rows)| rows == first),
-        "maintained live rows after a resurrection differ: {maintained:?}"
-    );
     Ok(())
 }
 
@@ -966,6 +983,7 @@ async fn indexed_upsert_file_write_replacing_inline_rows_matches_model() -> Test
     let table = open_composite_inlining(
         &fixture,
         "file_replaces_inline",
+        true,
         false,
         Inlining::Rows(8),
         None,

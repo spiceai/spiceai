@@ -359,11 +359,13 @@ async fn writer(shared: Arc<Shared>) -> Result<()> {
         shared.acked_points.fetch_add(acked, Ordering::Relaxed);
         if mix(shared.args.seed ^ first ^ 0x5EED) % 1_000 < shared.args.resend_per_mille {
             let again = build_export(&shared.args, shared.start_ns, first, n);
-            if send(&shared, &mut client, again, n, Instant::now())
-                .await
-                .is_some()
-            {
+            if let Some(again_acked) = send(&shared, &mut client, again, n, Instant::now()).await {
                 shared.resent_exports.fetch_add(1, Ordering::Relaxed);
+                // The same points again: the export has stored as many distinct
+                // points as the send that accepted the most.
+                shared
+                    .acked_points
+                    .fetch_add(again_acked.saturating_sub(acked), Ordering::Relaxed);
             }
         }
     }
