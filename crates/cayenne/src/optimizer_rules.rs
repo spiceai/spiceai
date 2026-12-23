@@ -115,7 +115,7 @@ limitations under the License.
 
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, IntervalUnit, Schema, SchemaRef};
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{JoinType, NullEquality, extensions_options};
 use datafusion::config::{ConfigExtension, ConfigOptions};
 use datafusion::error::{DataFusionError, Result};
@@ -153,7 +153,7 @@ use crate::maintained_aggregate::{
 };
 use crate::provider::CayenneAccelerationExec;
 use crate::provider::delete::{Int64PkDeletionFilterExec, KeyBasedDeletionFilterExec};
-use crate::provider::scan::{ScanDynamicFilter, ScanIdentity};
+use crate::provider::scan::{ScanDynamicFilter, ScanIdentity, topk_order};
 
 /// Optimizer rule that rewrites `HashJoinExec` nodes to use `ExactLeftAccumulator`
 /// when the probe side is a `CayenneAccelerationExec`.
@@ -176,6 +176,10 @@ impl CayenneJoinRewriter {
 
 /// Shares already-pushed hash-join dynamic filters between same-source Cayenne
 /// scans when the current hash join proves the relevant columns are equi-joined.
+///
+/// Also tells a file scan beneath a Top-K that sort's order and threshold
+/// (see `provider::scan::topk_order`). Both need the dynamic filters `DataFusion`
+/// has already pushed.
 #[derive(Default)]
 pub struct CayenneDynamicFilterSharing;
 
@@ -428,6 +432,10 @@ impl PhysicalOptimizerRule for CayenneDynamicFilterSharing {
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
         plan.transform_down(|node| {
+            if let Some(topk) = topk_order::optimize(&node, config)? {
+                // Nothing but the scan is left beneath it.
+                return Ok(Transformed::new(topk, true, TreeNodeRecursion::Jump));
+            }
             let Some(hash_join) = node.downcast_ref::<HashJoinExec>() else {
                 return Ok(Transformed::no(node));
             };

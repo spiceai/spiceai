@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Weak;
@@ -25,6 +26,7 @@ use datafusion_physical_expr::conjunction;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr::split_conjunction;
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::utils::reassign_expr_columns;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_adapter::replace_columns_with_literals;
@@ -42,10 +44,16 @@ use tracing::Instrument;
 use vortex::array::MaskFuture;
 use vortex::array::VortexSessionExecute;
 use vortex::array::expr::Expression;
+use vortex::array::expr::and_collect;
 use vortex::array::expr::col;
+use vortex::array::expr::dynamic_expression;
+use vortex::array::expr::get_item;
+use vortex::array::expr::lit;
 use vortex::array::expr::pack;
 use vortex::array::expr::root;
 use vortex::array::scalar_fn::fns::binary::Binary;
+use vortex::array::scalar_fn::fns::dynamic_expression::DynamicExpressionSource;
+use vortex::array::scalar_fn::fns::dynamic_expression::input_field_name;
 use vortex::array::scalar_fn::fns::operators::Operator as VortexOperator;
 use vortex::arrow::ArrowSessionExt;
 use vortex::dtype::DType;
@@ -56,6 +64,7 @@ use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
 use vortex::expr::BoundExpression;
+use vortex::expr::transform::replace;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VortexFile;
 use vortex::io::InstrumentedReadAt;
@@ -145,6 +154,9 @@ pub(crate) struct VortexOpener {
     /// Column whose equality predicates a whole-file scan answers from the file's
     /// key blocks (see [`key_blocks`]).
     pub key_column: Option<Arc<str>>,
+    /// Identity of the conjunct of `filter` that holds a Top-K's threshold, which
+    /// the scan keeps reading while a file is open.
+    pub topk_filter: Option<u64>,
     /// The filter conjuncts each file's footer statistics prove TRUE for every
     /// row of the file, which that file's scan leaves out.
     pub proven_true: ProvenTrue,
@@ -168,12 +180,8 @@ impl FileOpener for VortexOpener {
 
         let mut projection = self.projection.clone();
 
-        let reader = self
-            .vortex_reader_factory
-            .create_reader(file.path().as_ref(), &session)?;
-
-        let reader =
-            InstrumentedReadAt::new_with_labels(reader, metrics_registry.as_ref(), labels.clone());
+        let reader_factory = Arc::clone(&self.vortex_reader_factory);
+        let topk_filter = self.topk_filter;
 
         let mut file_pruning_predicate = self.file_pruning_predicate.as_ref().map(Arc::clone);
         let expr_adapter_factory = Arc::clone(&self.expr_adapter_factory);
@@ -356,6 +364,22 @@ impl FileOpener for VortexOpener {
                 _ => filter,
             };
 
+            // The runtime plan may have awaited I/O, during which a Top-K in another
+            // partition can have tightened its threshold past this whole file.
+            if topk_filter.is_some()
+                && runtime_access_plan_provider.is_some()
+                && let Some(file_pruner) = file_pruner.as_mut()
+                && file_pruner.should_prune()?
+            {
+                return Ok(stream::empty().boxed());
+            }
+
+            // Created only for a file that is read: a pruned file registers no metrics.
+            let reader = InstrumentedReadAt::new_with_labels(
+                reader_factory.create_reader(file.path().as_ref(), &session)?,
+                metrics_registry.as_ref(),
+                labels.clone(),
+            );
             let vxf = open_vortex_file(
                 &session,
                 reader,
@@ -519,6 +543,21 @@ impl FileOpener for VortexOpener {
             // still engages under position-delete scans. Filters Vortex can't translate
             // (`skipped_dynamic`) are dropped here but still feed the coarser per-file
             // `FilePruner`/`PrunableStream` above.
+            //
+            // A Top-K threshold is the exception to the file-open snapshot: it tightens
+            // with every batch the sort takes, so the scan reads its current value for
+            // each split. It is taken out only here, once nothing above skipped the file.
+            // A read of at most one block is evaluated in one piece, so there the
+            // snapshot is as good, and costs no per-split indirection.
+            let mut filter = filter;
+            let rows = row_range
+                .as_ref()
+                .map_or_else(|| vxf.row_count(), |range| range.end - range.start);
+            let threshold = topk_filter
+                .filter(|_| rows > key_blocks::BLOCK_ROWS)
+                .and_then(|id| {
+                    take_topk_threshold(&mut filter, id, &this_file_schema, &expr_convertor)
+                });
             let filter = filter
                 .and_then(|f| {
                     // Verify that all filters we've accepted from DataFusion get pushed down.
@@ -585,6 +624,7 @@ impl FileOpener for VortexOpener {
                     }
                 })
                 .transpose()?;
+            let filter = and_collect(filter.into_iter().chain(threshold));
             // The scan takes the filter bound to the file's type; a point read splits
             // and optimizes the unbound filter before binding each conjunct.
             let bound_filter = filter
@@ -780,6 +820,96 @@ impl FileOpener for VortexOpener {
         }
         .in_current_span()
         .boxed())
+    }
+}
+
+/// Removes from `filter` the conjunct that is the dynamic filter `id`, and
+/// returns it as a Vortex expression that reads the filter's current value on
+/// every evaluation. `None`, leaving `filter` as it was, when it has no such
+/// conjunct or the file stores none of the columns it reads.
+fn take_topk_threshold(
+    filter: &mut Option<PhysicalExprRef>,
+    id: u64,
+    schema: &Arc<Schema>,
+    convertor: &Arc<dyn ExpressionConvertor>,
+) -> Option<Expression> {
+    let predicate = filter.as_ref()?;
+    let threshold = split_conjunction(predicate).into_iter().find(|conjunct| {
+        conjunct.is::<df_expr::DynamicFilterPhysicalExpr>() && conjunct.expression_id() == Some(id)
+    })?;
+    let mut columns = collect_columns(threshold).into_iter().collect::<Vec<_>>();
+    if columns.is_empty() {
+        return None;
+    }
+    columns.sort_unstable_by_key(df_expr::Column::index);
+    // A dynamic expression is bound against a struct of its inputs named by
+    // position. Give the columns back their own names, so that each value of the
+    // threshold converts exactly as a static predicate on the file does.
+    let scope = pack(
+        columns
+            .iter()
+            .enumerate()
+            .map(|(i, column)| (column.name(), get_item(input_field_name(i), root()))),
+        Nullability::NonNullable,
+    );
+    let live = dynamic_expression(
+        Arc::new(TopKThreshold {
+            filter: Arc::clone(threshold),
+            schema: Arc::clone(schema),
+            convertor: Arc::clone(convertor),
+            scope,
+        }),
+        columns.iter().map(|column| col(column.name())),
+    );
+    let remaining = without_conjuncts(predicate, std::slice::from_ref(threshold));
+    *filter = remaining;
+    Some(live)
+}
+
+/// The threshold of a Top-K above the scan, read as it tightens.
+///
+/// It only leaves out rows the sort would discard, so a value Vortex cannot
+/// evaluate is read as TRUE: the sort still applies the whole ordering.
+struct TopKThreshold {
+    filter: PhysicalExprRef,
+    schema: Arc<Schema>,
+    convertor: Arc<dyn ExpressionConvertor>,
+    /// The file's columns the threshold reads, by name, over the positional inputs.
+    scope: Expression,
+}
+
+impl fmt::Debug for TopKThreshold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.filter, f)
+    }
+}
+
+impl fmt::Display for TopKThreshold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.filter, f)
+    }
+}
+
+impl DynamicExpressionSource for TopKThreshold {
+    fn generation(&self) -> u64 {
+        self.filter.snapshot_generation()
+    }
+
+    fn current(&self, scope: &DType) -> VortexResult<BoundExpression> {
+        let current = self
+            .filter
+            .snapshot()
+            .map_err(|e| vortex_err!("Failed to read the Top-K threshold: {e}"))?;
+        let Some(current) =
+            current.filter(|current| self.convertor.can_be_pushed_down(current, &self.schema))
+        else {
+            return lit(true).bind(scope);
+        };
+        let predicate = self
+            .convertor
+            .convert_predicate(current.as_ref())
+            .map_err(|e| vortex_err!("Failed to convert the Top-K threshold: {e}"))?;
+        replace(predicate, &root(), self.scope.clone()).bind(scope)
     }
 }
 
@@ -1250,6 +1380,7 @@ mod tests {
     use datafusion::physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
     use datafusion::scalar::ScalarValue;
     use datafusion_expr::Operator;
+    use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions as df_expr;
     use datafusion_physical_expr::projection::ProjectionExpr;
     use insta::assert_snapshot;
@@ -1471,8 +1602,266 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            topk_filter: None,
             proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         }
+    }
+
+    // Start with an unconstrained heap. Only publish the threshold once
+    // the reader has returned data, with later splits still outstanding.
+    async fn read_with_threshold(
+        store: &Arc<dyn ObjectStore>,
+        file: &PartitionedFile,
+        schema: &Arc<Schema>,
+        mut update: Option<PhysicalExprRef>,
+        mut check: impl FnMut(&RecordBatch),
+    ) -> anyhow::Result<u64> {
+        let key = df_expr::Column::new(schema.field(0).name(), 0);
+        let bound = Arc::new(df_expr::DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(key)],
+            df_expr::lit(true),
+        ));
+        let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut opener = make_opener(
+            Arc::clone(store),
+            TableSchema::from(Arc::clone(schema)),
+            Some(bound.clone()),
+        );
+        opener.topk_filter = bound.expression_id();
+        let columns = (0..schema.fields().len()).collect::<Vec<_>>();
+        opener.projection = ProjectionExprs::from_indices(&columns, schema);
+        opener.scan_concurrency = Some(1);
+        opener.has_output_ordering = true;
+        opener.vortex_reader_factory = Arc::new(CountingReaderFactory {
+            object_store: Arc::clone(store),
+            bytes: Arc::clone(&bytes),
+        });
+        let mut stream = opener.open(file.clone())?.await?;
+        while let Some(batch) = stream.try_next().await? {
+            if let Some(threshold) = update.take() {
+                bound.update(threshold)?;
+            }
+            check(&batch);
+        }
+        Ok(bytes.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// File statistics cannot reject this file: its first row still qualifies.
+    /// A scan that only snapshots the initial TRUE returns all 131072 rows.
+    #[tokio::test]
+    async fn topk_tightens_inside_an_open_file() -> anyhow::Result<()> {
+        use datafusion::arrow::datatypes::Int32Type;
+
+        const CUTOFF: i32 = 73_731;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = "live-bound.vortex";
+        let size = write_chunked_ascending(Arc::clone(&store), path, 32, 4096).await?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("p", DataType::Utf8, false),
+        ]));
+        let file = PartitionedFile::new(path, size);
+        let run = async |tighten: bool| -> anyhow::Result<(i32, u64)> {
+            let predicate: PhysicalExprRef = Arc::new(df_expr::BinaryExpr::new(
+                Arc::new(df_expr::Column::new("a", 0)),
+                Operator::Lt,
+                df_expr::lit(CUTOFF),
+            ));
+            let mut rows = 0;
+            let bytes = read_with_threshold(
+                &store,
+                &file,
+                &schema,
+                tighten.then_some(predicate),
+                |batch| {
+                    for &value in batch.column(0).as_primitive::<Int32Type>().values() {
+                        assert_eq!(value, rows);
+                        rows += 1;
+                    }
+                },
+            )
+            .await?;
+            Ok((rows, bytes))
+        };
+        let (all, unlimited) = run(false).await?;
+        let (rows, limited) = run(true).await?;
+        eprintln!(
+            "one open file: {all} rows / {unlimited} bytes without tightening, {rows} rows / {limited} bytes with the live bound"
+        );
+        assert_eq!(all, 131_072);
+        assert_eq!(rows, CUTOFF);
+        assert!(
+            limited > 0 && limited < unlimited,
+            "{limited} bytes with a live bound, {unlimited} without"
+        );
+        Ok(())
+    }
+
+    /// With no payload columns the I/O difference must come from skipping
+    /// timestamp data. The null and the qualifying timestamps are at the
+    /// front of the file, so a file-level check cannot skip this file.
+    #[tokio::test]
+    async fn topk_skips_timestamp_segments_in_an_open_file() -> anyhow::Result<()> {
+        use datafusion::arrow::array::TimestampNanosecondArray;
+        use datafusion::arrow::datatypes::TimestampNanosecondType;
+
+        const ROWS: i64 = 524_288;
+        const CUTOFF: i64 = 181_123;
+        // Strictly descending seconds with varying subsecond values.
+        let timestamp = |i: i64| {
+            (i != 0).then_some(
+                1_767_225_600_000_000_000 - i * 1_000_000_000 - (i * 987_654_319 % 1_000_000_000),
+            )
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let array =
+            TimestampNanosecondArray::from_iter((0..ROWS).map(timestamp)).with_timezone("UTC");
+        let batch = RecordBatch::try_from_iter([(
+            "ts",
+            Arc::new(array) as datafusion::arrow::array::ArrayRef,
+        )])?;
+        let schema = batch.schema();
+        let path = "live-timestamp.vortex";
+        let size = write_arrow_to_vortex(Arc::clone(&store), path, batch).await?;
+        let file = PartitionedFile::new(path, size);
+        let run = async |tighten: bool| -> anyhow::Result<(i64, u64)> {
+            let ts: PhysicalExprRef = Arc::new(df_expr::Column::new("ts", 0));
+            let predicate: PhysicalExprRef = Arc::new(df_expr::BinaryExpr::new(
+                Arc::new(df_expr::IsNullExpr::new(Arc::clone(&ts))),
+                Operator::Or,
+                Arc::new(df_expr::BinaryExpr::new(
+                    ts,
+                    Operator::Gt,
+                    df_expr::lit(ScalarValue::TimestampNanosecond(
+                        timestamp(CUTOFF),
+                        Some("UTC".into()),
+                    )),
+                )),
+            ));
+            let mut rows = 0;
+            let bytes = read_with_threshold(
+                &store,
+                &file,
+                &schema,
+                tighten.then_some(predicate),
+                |batch| {
+                    for value in batch.column(0).as_primitive::<TimestampNanosecondType>() {
+                        assert_eq!(value, timestamp(rows));
+                        rows += 1;
+                    }
+                },
+            )
+            .await?;
+            Ok((rows, bytes))
+        };
+        let (all, unlimited) = run(false).await?;
+        let (rows, limited) = run(true).await?;
+        eprintln!(
+            "timestamp only: {all} rows / {unlimited} bytes without tightening, {rows} rows / {limited} bytes with the live bound"
+        );
+        assert_eq!(all, ROWS);
+        assert_eq!(rows, CUTOFF);
+        assert!(
+            limited > 0 && limited < unlimited,
+            "{limited} bytes with a live bound, {unlimited} without"
+        );
+        Ok(())
+    }
+
+    /// A file the threshold already rules out costs no reader, metrics or
+    /// footer: the store it names does not even hold it.
+    #[tokio::test]
+    async fn topk_creates_no_reader_for_a_pruned_file() -> anyhow::Result<()> {
+        use datafusion_common::Statistics;
+        use datafusion_common::stats::Precision;
+
+        #[derive(Debug, Default)]
+        struct NoReader(std::sync::atomic::AtomicUsize);
+        impl VortexReaderFactory for NoReader {
+            fn create_reader(
+                &self,
+                _path: &str,
+                _session: &VortexSession,
+            ) -> DFResult<crate::persistent::reader::VortexReader> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(exec_datafusion_err!("a reader was created"))
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let mut statistics = Statistics::new_unknown(&schema);
+        statistics.column_statistics[0].min_value = Precision::Exact(ScalarValue::from(1_i32));
+        statistics.column_statistics[0].max_value = Precision::Exact(ScalarValue::from(9_i32));
+        let file = PartitionedFile::new("absent.vortex", 100).with_statistics(Arc::new(statistics));
+        let key: PhysicalExprRef = Arc::new(df_expr::Column::new("a", 0));
+        let bound = Arc::new(df_expr::DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&key)],
+            df_expr::lit(true),
+        ));
+        let readers = Arc::new(NoReader::default());
+        let mut opener = make_opener(
+            Arc::new(InMemory::new()),
+            TableSchema::from(schema),
+            Some(Arc::clone(&bound) as PhysicalExprRef),
+        );
+        opener.file_pruning_predicate = Some(Arc::clone(&bound) as PhysicalExprRef);
+        opener.topk_filter = bound.expression_id();
+        opener.vortex_reader_factory = Arc::clone(&readers) as Arc<dyn VortexReaderFactory>;
+
+        // The heap is not full yet, so the file must be read.
+        let unbound = opener.open(file.clone())?.await;
+        assert!(unbound.is_err_and(|e| e.to_string().contains("a reader was created")));
+        assert_eq!(readers.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        bound.update(Arc::new(df_expr::BinaryExpr::new(
+            key,
+            Operator::Gt,
+            df_expr::lit(9_i32),
+        )))?;
+        let rows = opener.open(file)?.await?.try_collect::<Vec<_>>().await?;
+        assert_eq!(rows, []);
+        assert_eq!(readers.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    /// Only the sort's own dynamic filter leaves the filter; the static
+    /// conjuncts stay for `ProvenTrue` and the predicate cache.
+    #[test]
+    fn topk_threshold_leaves_the_static_filter() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let convertor: Arc<dyn ExpressionConvertor> =
+            Arc::new(DefaultExpressionConvertor::default());
+        let column =
+            |name: &str, index| -> PhysicalExprRef { Arc::new(df_expr::Column::new(name, index)) };
+        let bound = Arc::new(df_expr::DynamicFilterPhysicalExpr::new(
+            vec![column("b", 1)],
+            df_expr::lit(true),
+        ));
+        let id = bound
+            .expression_id()
+            .expect("a dynamic filter has an identity");
+        let fixed: PhysicalExprRef = Arc::new(df_expr::BinaryExpr::new(
+            column("a", 0),
+            Operator::Gt,
+            df_expr::lit(1_i32),
+        ));
+        let both = conjunction([Arc::clone(&fixed), Arc::clone(&bound) as PhysicalExprRef]);
+
+        let mut filter = Some(Arc::clone(&both));
+        assert!(take_topk_threshold(&mut filter, id, &schema, &convertor).is_some());
+        assert_eq!(filter, Some(Arc::clone(&fixed)));
+        // Another sort's identity takes nothing.
+        let mut filter = Some(Arc::clone(&both));
+        assert!(
+            take_topk_threshold(&mut filter, id.wrapping_add(1), &schema, &convertor).is_none()
+        );
+        assert_eq!(filter, Some(both));
+        let mut only = Some(bound as PhysicalExprRef);
+        assert!(take_topk_threshold(&mut only, id, &schema, &convertor).is_some());
+        assert_eq!(only, None);
     }
 
     #[tokio::test]
@@ -2324,6 +2713,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            topk_filter: None,
             proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 
@@ -2404,6 +2794,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            topk_filter: None,
             proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 
@@ -2555,6 +2946,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            topk_filter: None,
             proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 
@@ -2616,6 +3008,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            topk_filter: None,
             proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         }
     }
@@ -2848,6 +3241,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            topk_filter: None,
             proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 

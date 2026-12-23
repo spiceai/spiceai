@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::cmp::Ordering;
 use std::fmt::Formatter;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Weak;
 
+use arrow_schema::SortOptions;
 use datafusion_common::Result as DFResult;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::exec_datafusion_err;
@@ -108,6 +110,11 @@ pub struct VortexSource {
     runtime_access_plan_provider: Option<Arc<dyn VortexRuntimeAccessPlanProvider>>,
     /// Column whose equality predicates are answered from per-file key blocks.
     key_column: Option<Arc<str>>,
+    /// The leading key of a Top-K above this scan, as an index into the file
+    /// schema: a hint for which files to read first.
+    topk_order: Option<(usize, SortOptions)>,
+    /// Identity of that Top-K's dynamic filter.
+    topk_filter: Option<u64>,
 }
 
 impl VortexSource {
@@ -142,6 +149,8 @@ impl VortexSource {
             allow_repartitioning: true,
             runtime_access_plan_provider: None,
             key_column: None,
+            topk_order: None,
+            topk_filter: None,
         }
     }
 
@@ -249,6 +258,26 @@ impl VortexSource {
     #[must_use]
     pub fn with_key_column(mut self, column: impl Into<Arc<str>>) -> Self {
         self.key_column = Some(column.into());
+        self
+    }
+
+    /// Tells the scan that a Top-K above it orders first by the file schema's
+    /// `column`, and that the dynamic filter with identity `filter_id`, if pushed
+    /// into this source, is that Top-K's threshold.
+    ///
+    /// The files whose statistics promise the best rows are then read first, and
+    /// a file already open drops rows by the threshold's current value rather than
+    /// the one it opened with. Neither changes which rows a Top-K returns, and the
+    /// scan advertises no ordering.
+    #[must_use]
+    pub fn with_topk_order(
+        mut self,
+        column: usize,
+        options: SortOptions,
+        filter_id: Option<u64>,
+    ) -> Self {
+        self.topk_order = Some((column, options));
+        self.topk_filter = filter_id;
         self
     }
 
@@ -400,6 +429,58 @@ impl VortexSource {
 }
 
 impl FileSource for VortexSource {
+    /// Under a Top-K ([`Self::with_topk_order`]), puts the files that can hold its
+    /// first rows first. The order is stable, and a file without a usable bound
+    /// goes last rather than away: only pruning may leave a file out.
+    fn reorder_files(&self, files: Vec<PartitionedFile>) -> Vec<PartitionedFile> {
+        let Some((column, options)) = self.topk_order.filter(|_| files.len() > 1) else {
+            return files;
+        };
+        let Some(field) = self.table_schema.file_schema().fields().get(column) else {
+            return files;
+        };
+        let mut keyed = files
+            .into_iter()
+            .map(|file| {
+                let statistics = file
+                    .statistics
+                    .as_ref()
+                    .and_then(|s| s.column_statistics.get(column));
+                let leading_nulls = options.nulls_first
+                    && statistics
+                        .and_then(|s| s.null_count.get_value())
+                        .is_some_and(|&nulls| nulls > 0);
+                let bound = statistics
+                    .and_then(|s| {
+                        if options.descending {
+                            s.max_value.get_value()
+                        } else {
+                            s.min_value.get_value()
+                        }
+                    })
+                    .filter(|bound| !bound.is_null() && &bound.data_type() == field.data_type())
+                    .cloned();
+                (leading_nulls, bound, file)
+            })
+            .collect::<Vec<_>>();
+        keyed.sort_by(|(nulls_a, a, _), (nulls_b, b, _)| {
+            nulls_b.cmp(nulls_a).then_with(|| match (a, b) {
+                (Some(a), Some(b)) => {
+                    let order = a.partial_cmp(b).unwrap_or(Ordering::Equal);
+                    if options.descending {
+                        order.reverse()
+                    } else {
+                        order
+                    }
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            })
+        });
+        keyed.into_iter().map(|(_, _, file)| file).collect()
+    }
+
     fn create_file_opener(
         &self,
         object_store: Arc<dyn ObjectStore>,
@@ -461,6 +542,7 @@ impl FileSource for VortexSource {
                 .as_ref()
                 .map(Arc::clone),
             key_column: self.key_column.as_ref().map(Arc::clone),
+            topk_filter: self.topk_filter,
             proven_true: ProvenTrue::new(
                 Arc::clone(&self.proven_true_by_file),
                 self.vx_metrics_registry.as_ref(),
@@ -675,6 +757,59 @@ fn resolve_scan_concurrency(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion_common::stats::Precision;
+    use datafusion_common::{ScalarValue, Statistics};
+    use vortex::VortexSessionDefault;
+
+    #[test]
+    fn topk_orders_files_by_bounds_without_dropping_unknowns() {
+        let schema = Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, true)]));
+        let file = |name: &str, min, max, nulls| {
+            let mut stats = Statistics::new_unknown(&schema);
+            let ts = &mut stats.column_statistics[0];
+            ts.min_value = Precision::Exact(ScalarValue::Int64(min));
+            ts.max_value = Precision::Inexact(ScalarValue::Int64(max));
+            ts.null_count = Precision::Exact(nulls);
+            PartitionedFile::new(name.to_string(), 100).with_statistics(Arc::new(stats))
+        };
+        let files = vec![
+            PartitionedFile::new("unknown", 100),
+            file("old", Some(0), Some(1), 0),
+            file("overlap", Some(-1), Some(4), 1),
+            file("null", None, None, 3),
+            file("new", Some(2), Some(4), 0),
+        ];
+        let source = VortexSource::new(TableSchema::from(schema), VortexSession::default());
+        let order = |descending, nulls_first| {
+            source
+                .clone()
+                .with_topk_order(
+                    0,
+                    SortOptions {
+                        descending,
+                        nulls_first,
+                    },
+                    None,
+                )
+                .reorder_files(files.clone())
+                .into_iter()
+                .map(|file| file.path().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(true, false),
+            ["overlap", "new", "old", "unknown", "null"]
+        );
+        assert_eq!(
+            order(false, false),
+            ["overlap", "old", "new", "unknown", "null"]
+        );
+        assert_eq!(
+            order(true, true),
+            ["overlap", "null", "new", "old", "unknown"]
+        );
+    }
 
     /// A ceiling high enough not to bind, for the cases under test.
     const UNCAPPED: usize = usize::MAX;
