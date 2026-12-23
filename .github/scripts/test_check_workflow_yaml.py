@@ -846,6 +846,25 @@ class CheckAttestedBuildsTest(unittest.TestCase):
         self.assertIn("job `integration` runs a test archive with a token that can write the repository", found[0])
         self.assertIn("step `Set up sccache` of `build`", found[0])
 
+    def test_the_archive_integration_yml_hands_to_the_github_tests_is_built_without_the_cache_on_trunk(self):
+        # integration.yml's `test-github` calls integration_github.yml with `integration: caller`,
+        # and its `integration` job then runs the archive integration.yml's `build` stored. The
+        # rule follows no archive across a call, so this holds that build's condition in place
+        # whether or not the build goes on attesting its own output.
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        jobs = yaml.safe_load((workflows / "integration.yml").read_text())["jobs"]
+        call = jobs["test-github"]
+        self.assertEqual(call["uses"], "./.github/workflows/integration_github.yml")
+        self.assertEqual(call["with"]["integration"], "caller")
+        self.assertIn("build", call["needs"])
+        called = yaml.safe_load((workflows / "integration_github.yml").read_text())["jobs"]["integration"]
+        self.assertEqual(called["permissions"]["contents"], "write")
+        self.assertTrue(check_workflow_yaml._runs_a_test_archive(called))
+        caches = [step for step in jobs["build"]["steps"] if str(step.get("uses", "")).startswith(check_workflow_yaml.SHARED_BUILD_CACHES)]
+        self.assertEqual([step.get("name") for step in caches], ["Set up sccache"])
+        for step in caches:
+            self.assertTrue(check_workflow_yaml._requires(step.get("if", ""), "github.ref != 'refs/heads/trunk'"), step.get("if"))
+
     def test_integration_llms_signs_its_test_binary_in_a_job_that_builds_nothing(self):
         # Its build job compiles `ref`, which trunk_tests can set to a release branch's commit.
         workflow = Path(__file__).resolve().parents[1] / "workflows" / "integration_llms.yml"
