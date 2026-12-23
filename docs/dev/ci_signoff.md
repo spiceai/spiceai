@@ -712,6 +712,19 @@ indistinguishable from a recipe that genuinely failed, and reading it as one is 
 a cancelled run published "Sign-off checks failed" about a branch nothing judged
 ([#12710](https://github.com/spiceai/spiceai/issues/12710)).
 
+A cancellation does not have to reach the script as a signal, though. The runner can
+end the `Sign off` step by stopping the step's shell alone. The script and the build
+under it then run on while the job goes through its remaining steps, the correction
+below among them, and are reaped only when the job is torn down, a compiler first.
+`make` returns a small status in between, with no signal anywhere near the script,
+and a run that read it as a check failure published `signoff=failure` over a
+`success` a local sign-off had earned on the same commit a few seconds earlier,
+after the correction step had already found that `success` and left it alone. So
+before it publishes, a remote run also checks that the process that started it is
+still its parent. When it is not, the step has ended, and the run publishes no
+verdict in either direction, whatever `make` returned. A local run has no step to
+outlive, so the check is inert there.
+
 **The correction step is the backstop.** A run cannot always decline for itself: a
 `SIGKILL` runs no handler, and the script can be killed in the window between
 `run_checks` returning and the decline being reached — as can an older run, or a

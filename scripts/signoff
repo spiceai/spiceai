@@ -1567,6 +1567,45 @@ watch_for_signals() {
   trap note_signal INT TERM HUP
 }
 
+# The process that started this script. On a remote run that is the `Sign off`
+# step's own shell, which lives exactly as long as the step does.
+#
+# Seeded from the environment so the unit tests can name a process of their own.
+SIGNOFF_LAUNCHER_PID="${SIGNOFF_LAUNCHER_PID:-$PPID}"
+
+# True when the step that started this run has ended while the run is still
+# going: the process that started this script is no longer its parent.
+#
+# A cancellation does not have to reach this script as a signal. The runner can
+# end the `Sign off` step by stopping the step's shell alone. This script and
+# the build under it then run on while the job goes through its remaining
+# steps, `correct-cancelled` among them, and are reaped only when the job is
+# torn down: a compiler first, this script's shell last. In between, `make`
+# returns a small status that reads exactly like a failing recipe, the handler
+# above never fires, and the run publishes `signoff=failure` about a build that
+# was cut short. It does so after the correction has looked at the commit, and
+# over whatever the commit carries by then, a `success` another run earned
+# included. A budget expiry ends the same way (#13843) and has a clock to read;
+# a cancellation can come at any moment, so only the step's absence shows it.
+#
+# Remote runs only, as the signal handler is: a local run whose terminal has
+# closed is still its developer's run, and its verdict stands. A parent that
+# cannot be read is not a parent that is gone, so a failed `ps` leaves the
+# classification to the other readings.
+#
+# Usage: launcher_gone [<pid of this run>] [<pid that started it>]
+launcher_gone() {
+  is_remote_run || return 1
+  # `$$` is this script's own shell in a command substitution too, which is
+  # where failure_kind runs.
+  local self="${1:-$$}" launcher="${2:-$SIGNOFF_LAUNCHER_PID}" parent
+  [[ "$launcher" =~ ^[0-9]+$ ]] || return 1
+  parent="$(ps -o ppid= -p "$self" 2>/dev/null)" || return 1
+  parent="${parent//[[:space:]]/}"
+  [[ "$parent" =~ ^[0-9]+$ ]] || return 1
+  [[ "$parent" != "$launcher" ]]
+}
+
 # Names what broke in a check run that did not pass, given run_checks' exit
 # status: "signalled" when nothing judged the branch at all, "disk" when the work
 # volume is the cause, "cache" when sccache could not reach its storage and so
@@ -1588,18 +1627,20 @@ failure_kind() {
   # a build that printed ENOSPC and died. Neither can coexist with a status that
   # says make itself was killed.
   #
-  # Three readings, because any one alone misses a case. The status covers a
+  # Four readings, because any one alone misses a case. The status covers a
   # make that died of the signal, including on a local run with no handler
   # armed; the recorded signal covers a make that handled it and returned a
   # small status of its own, which is indistinguishable from a failing recipe by
   # status alone (#12710); the clock covers a step budget that expired, which
   # neither of the other two can see because the runner reaps `make` without
-  # signalling this script (#13843, see budget_expired). Note the recorded
-  # signal and the clock are checked even against EXIT_DISK_EXHAUSTED below: a
+  # signalling this script (#13843, see budget_expired); and the step's absence
+  # covers a cancellation that ended the step the same way, at a moment no
+  # clock can name (see launcher_gone). Note the recorded signal, the clock and
+  # the step's absence are checked even against EXIT_DISK_EXHAUSTED below: a
   # run signalled during the preflight reached no verdict either, and "no
   # verdict" outranks naming a cause.
   if [[ -n "$SIGNOFF_SIGNALLED" ]] || [[ "$check_status" -ge "$EXIT_SIGNAL_BASE" ]] \
-    || budget_expired "$elapsed"; then
+    || budget_expired "$elapsed" || launcher_gone; then
     echo "signalled"
     return
   fi
@@ -2562,7 +2603,10 @@ cmd_signoff() {
     # false `failure` and the more costly direction of it, since it clears a
     # branch to merge. The signalled case publishes no verdict either way, so
     # what stands is the `pending` this run posted on its way in.
-    if [[ "$check_status" -ne 0 || -n "$SIGNOFF_SIGNALLED" ]]; then
+    #
+    # A run whose step has ended takes it on status 0 for the same reason: the
+    # job's teardown may be what ended the checks, and it signals nothing here.
+    if [[ "$check_status" -ne 0 || -n "$SIGNOFF_SIGNALLED" ]] || launcher_gone; then
       elapsed=$(( $(date +%s) - start ))
       describe_check_failure "$check_status" "$elapsed" "$user"
       # A completed failure invalidates prior success from either execution

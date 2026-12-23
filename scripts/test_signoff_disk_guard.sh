@@ -1634,6 +1634,157 @@ fi
 assert_failure_kind "an unsignalled run with the same status is still a check failure" 2 "checks" \
   STUB_FREE_KB="$(gib_to_kb 200)"
 
+# A cancellation does not have to signal the run at all. The runner can end the
+# `Sign off` step by stopping the step's shell alone; the run and its build go
+# on until the job is torn down, a compiler is reaped first, and `make` returns
+# a small status with no signal anywhere near this script. That status is the
+# teardown's work and not the branch's, and reading it as a check failure
+# published `signoff=failure` over a `success` another run had just earned,
+# seconds after the correction step had looked at the commit and left it alone.
+#
+# The two stubs below stage it with real processes, so what is read is a real
+# orphan and not a variable set to look like one, and they drive the sign-off
+# command itself, so what is asserted is what the run publishes.
+
+# Stands in for the run: the sign-off command with the network and the build
+# replaced. Every status it would post is recorded by its state, and the checks
+# return MAKE_STATUS, after the shell that started the run is gone when
+# WAIT_UNTIL_ORPHANED is set: a `make` whose compiler the teardown reaped.
+cat >"$stub_dir/outliving_run" <<'STUB'
+#!/usr/bin/env bash
+# shellcheck disable=SC1090  # The subject's path comes from the environment.
+source "$SUBJECT"
+: >"${RESULT}.started"
+(
+  require_tools() { :; }
+  current_revision() { echo HEAD; }
+  revision_sha() { echo 0123456789abcdef0123456789abcdef01234567; }
+  repo_slug() { echo owner/repo; }
+  append_step_summary() { :; }
+  refresh_attestation_check() { :; }
+  post_pending_status() { echo pending >>"${RESULT}.tmp"; }
+  post_failure_status() { echo failure >>"${RESULT}.tmp"; }
+  post_commit_status() { echo "$3" >>"${RESULT}.tmp"; }
+  run_checks() {
+    if [[ -n "${WAIT_UNTIL_ORPHANED:-}" ]]; then
+      # Bounded: a run that is never orphaned returns anyway, and what it then
+      # publishes fails the assertion.
+      local parent
+      for _ in $(seq 400); do
+        parent="$(ps -o ppid= -p "$$")"
+        [[ "${parent//[[:space:]]/}" != "$PPID" ]] && break
+        sleep 0.05
+      done
+    fi
+    return "$MAKE_STATUS"
+  }
+  cmd_signoff -f
+) >/dev/null 2>&1 || true   # a refused verdict exits non-zero; the record is the result
+: >>"${RESULT}.tmp"
+tr '\n' ' ' <"${RESULT}.tmp" | sed 's/ $//' >"${RESULT}.done"
+mv "${RESULT}.done" "$RESULT"
+STUB
+chmod +x "$stub_dir/outliving_run"
+
+# Stands in for the `Sign off` step's shell: starts the run and waits on it.
+cat >"$stub_dir/step_shell" <<'STUB'
+#!/usr/bin/env bash
+"$STUB_DIR/outliving_run" &
+wait
+STUB
+chmod +x "$stub_dir/step_shell"
+
+# Runs the stand-in run under a stand-in step shell and compares the states it
+# published, in order. "stopped" ends the step's shell once the run is up, and
+# only that shell, as a cancelled step ends; "running" leaves it.
+assert_published_under_step() {
+  local name="$1" step="$2" make_status="$3" want="$4"
+  shift 4
+  tests_run=$((tests_run + 1))
+
+  local result="$stub_dir/outliving_result" step_pid output="no result within 20s"
+  rm -f "$result" "${result}.started" "${result}.tmp" "${result}.done"
+  env "PATH=$stub_dir:$PATH" SUBJECT="$subject" STUB_DIR="$stub_dir" RESULT="$result" \
+    MAKE_STATUS="$make_status" SIGNOFF_ACTOR=someone "$@" \
+    "$stub_dir/step_shell" >/dev/null 2>&1 &
+  step_pid=$!
+  # Not a job of this shell any more, so stopping it is not reported.
+  disown "$step_pid"
+  if [[ "$step" == "stopped" ]]; then
+    # Only once the run has started and recorded who started it.
+    for _ in $(seq 400); do
+      [[ -e "${result}.started" ]] && break
+      sleep 0.05
+    done
+    kill -TERM "$step_pid" 2>/dev/null
+  fi
+  for _ in $(seq 400); do
+    [[ -e "$result" ]] && break
+    sleep 0.05
+  done
+  [[ -e "$result" ]] && output="$(cat "$result")"
+
+  if [[ "$output" != "$want" ]]; then
+    fail_test "$name: expected it to publish '${want}', got '${output}'"
+    return
+  fi
+  echo "  ok: $name"
+}
+
+# `pending` is what the run posts on its way in; nothing after it is the point.
+assert_published_under_step "a remote run whose step was stopped publishes no failure, though make exited 2" \
+  stopped 2 "pending" \
+  SIGNOFF_REMOTE_RUN=1 WAIT_UNTIL_ORPHANED=1 STUB_FREE_KB="$(gib_to_kb 200)"
+assert_published_under_step "a remote run whose step was stopped publishes no failure on cargo's own status" \
+  stopped 101 "pending" \
+  SIGNOFF_REMOTE_RUN=1 WAIT_UNTIL_ORPHANED=1 STUB_FREE_KB="$(gib_to_kb 200)"
+# Status 0 included, for the reason the recorded signal includes it: the checks
+# may have been ended early, and a `success` would clear a branch nothing judged.
+assert_published_under_step "a remote run whose step was stopped publishes no success either, though make exited 0" \
+  stopped 0 "pending" \
+  SIGNOFF_REMOTE_RUN=1 WAIT_UNTIL_ORPHANED=1 STUB_FREE_KB="$(gib_to_kb 200)"
+# "Reached no verdict" outranks naming a cause here as well.
+assert_published_under_step "a remote run whose step was stopped publishes no failure on a near-empty volume" \
+  stopped 2 "pending" \
+  SIGNOFF_REMOTE_RUN=1 WAIT_UNTIL_ORPHANED=1 STUB_FREE_KB="$(gib_to_kb 1)"
+# The mirror images. With the step still there, the same statuses are the
+# branch's own and are published; a reading that always said "gone" would pass
+# everything above.
+assert_published_under_step "a remote run whose step is still running publishes its check failure" \
+  running 2 "pending failure" \
+  SIGNOFF_REMOTE_RUN=1 STUB_FREE_KB="$(gib_to_kb 200)"
+assert_published_under_step "a remote run whose step is still running publishes its pass" \
+  running 0 "pending success" \
+  SIGNOFF_REMOTE_RUN=1 STUB_FREE_KB="$(gib_to_kb 200)"
+# A local run that outlives the terminal it was started from is still its
+# developer's run: nothing cancelled it, and its verdict stands.
+assert_published_under_step "a local run that outlives its launcher publishes its check failure" \
+  stopped 2 "failure" \
+  WAIT_UNTIL_ORPHANED=1 STUB_FREE_KB="$(gib_to_kb 200)"
+assert_published_under_step "a local run that outlives its launcher publishes its pass" \
+  stopped 0 "success" \
+  WAIT_UNTIL_ORPHANED=1 STUB_FREE_KB="$(gib_to_kb 200)"
+
+# A parent that cannot be read is not a parent that is gone: a failed or
+# malformed reading must not turn every failure of a remote run into "no
+# verdict". No process has this pid, so `ps` reports nothing for it.
+tests_run=$((tests_run + 1))
+unread_result="$(call_subject 'if launcher_gone 999999999 1; then echo gone; else echo there; fi' \
+  SIGNOFF_REMOTE_RUN=1)"
+if [[ "$unread_result" != "0|there" ]]; then
+  fail_test "a run whose parent cannot be read must not be taken for one whose step ended: '${unread_result}'"
+else
+  echo "  ok: a parent that cannot be read is not a step that ended"
+fi
+tests_run=$((tests_run + 1))
+malformed_result="$(call_subject 'if launcher_gone; then echo gone; else echo there; fi' \
+  SIGNOFF_REMOTE_RUN=1 SIGNOFF_LAUNCHER_PID=not-a-pid)"
+if [[ "$malformed_result" != "0|there" ]]; then
+  fail_test "a launcher that is not a pid must not be taken for a step that ended: '${malformed_result}'"
+else
+  echo "  ok: a launcher that is not a pid is not a step that ended"
+fi
+
 echo
 echo "describe_check_failure"
 # Asserts what a failed run publishes. An empty SIGNOFF_FAILURE_STATUS_DESC is
