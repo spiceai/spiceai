@@ -32951,6 +32951,34 @@ impl CayenneTableProvider {
             }
         };
         let lookup_runs = self.stage_rewrite_lookup_runs(new_snapshot_id).await?;
+        // A full-text search needs a run covering every live file, so the record
+        // that makes the outputs live also registers their runs. The inputs'
+        // runs stay registered, as after a compaction that commits a new
+        // snapshot: a search reads only the rows of live files.
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(new_snapshot_id)
+            .await?;
+        if self.full_text_write.is_some() {
+            let output_rows: u64 = outputs
+                .iter()
+                .map(|row| u64::try_from(row.row_count).unwrap_or(u64::MAX))
+                .fold(0, u64::saturating_add);
+            let run_rows: u64 = full_text_runs
+                .iter()
+                .map(|run| run.row_count)
+                .fold(0, u64::saturating_add);
+            if run_rows != output_rows {
+                self.cleanup_failed_compaction_snapshot(new_snapshot_id)
+                    .await;
+                return Err(Error::Internal {
+                    table: self.table_metadata.table_name.clone(),
+                    message: format!(
+                        "a compaction committed in place indexed {run_rows} rows for full-text \
+                         search but wrote {output_rows}"
+                    ),
+                });
+            }
+        }
         // The record names each output as the current snapshot's file.
         let outputs: Vec<SnapshotFile> = outputs
             .into_iter()
@@ -33091,7 +33119,7 @@ impl CayenneTableProvider {
                     &retired_ids,
                     crate::catalog::SnapshotManifest {
                         files: &outputs,
-                        full_text_runs: &[],
+                        full_text_runs: &full_text_runs,
                         lookup_runs: &lookup_runs,
                     },
                 ),

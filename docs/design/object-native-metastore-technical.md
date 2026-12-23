@@ -1537,6 +1537,18 @@ outputs, which the head does not name. Anything else (outputs and inputs both
 gone, as when a later replace by another writer retired the outputs) leaves
 the table reloading from its catalog, with the outputs kept.
 
+**Index runs.** A full-text search reads every registered run of its index and
+fails when a live file has no run covering it, so the record that makes the
+outputs live also registers their runs: the outputs' full-text and lookup-index
+runs, uploaded during the encode, are `AddIndexRun` actions in the same record
+as `ReplaceFiles`, and land or are lost with it. The writer refuses to buffer the
+record unless the full-text runs index exactly the rows the outputs hold. The
+inputs' full-text runs stay registered, as after a compaction that commits a new
+snapshot; a search reads only the rows of live files, so they cost storage, not
+results. Retiring a full-text run needs every file it covers gone from the
+current and every protected snapshot, and a reader retention on the run object;
+that rule is the same for both compaction paths and is not part of this record.
+
 Model: `replace-in-place`, `replace-in-place-overwrite`,
 `replace-in-place-two-passes`, `replace-in-place-carry-switch` hold;
 `replace-in-place-two-passes-no-input-guard` (two passes over one file both

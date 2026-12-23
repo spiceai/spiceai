@@ -625,10 +625,8 @@ impl MetadataCatalog for Domain {
         for id in applied_deletes {
             validate_uuid("delete file id", id)?;
         }
-        if !outputs.full_text_runs.is_empty() {
-            return Err(invalid(
-                "a compaction committed in place adds no full-text run".to_owned(),
-            ));
+        if !outputs.full_text_runs.is_empty() && outputs.files.is_empty() {
+            return Err(invalid("full-text run requires data files".to_owned()));
         }
         if let Some(file) = outputs.files.iter().find(|f| f.table_id != table_id) {
             return Err(invalid(format!(
@@ -648,6 +646,9 @@ impl MetadataCatalog for Domain {
             outputs: added.files,
             applied_deletes: applied_deletes.to_vec(),
         }))];
+        for run in outputs.full_text_runs {
+            batch.push(super::publish::full_text_run_action(table_id, run)?);
+        }
         super::publish::add_lookup_run_actions(
             &mut batch,
             table_id,
