@@ -1,0 +1,129 @@
+# Known failing: PostgreSQL values that the type Spice picks for them cannot
+# hold. Each needs a type mapping change in the fork.
+# - A `numeric` with no declared precision is mapped to a 128-bit decimal with
+#   scale 20, which holds 18 integer digits. A value of 19 or more digits fails
+#   the CDC initial snapshot ("number too large to fit in target type"), and
+#   the dataset stays in `Error`.
+# - A `timestamp` after the year 2262 (such as the sentinel 9999-12-31) is
+#   held as a nanosecond timestamp, which cannot hold it. A CDC dataset whose
+#   table has one at its first load is in `Error`; a full-refresh dataset is in
+#   `Error` ("Integer overflow when converting u128 to i64"); and a serving CDC
+#   dataset that gets one in a change goes to `Error` ("binary timestamp value
+#   out of range (type oid 1114)") and applies no later change.
+# The spicepod starts without waiting for every dataset to be ready, so that
+# each failure is checked on its own.
+name: postgres-cdc-out-of-range-values
+duration: 120s
+description: >
+  PostgreSQL CDC and full-refresh datasets load unconstrained `numeric` values
+  of 5 to 28 digits and a sentinel timestamp (9999-12-31 23:59:59), in the
+  initial snapshot and in a change, and answer as PostgreSQL does.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  sqlite: {}
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-cdc-out-of-range-values
+  datasets:
+    - from: postgres:public.n5
+      name: n5
+      params: ${sources.src.params}
+      acceleration: &cdc { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: postgres:public.n18
+      name: n18
+      params: ${sources.src.params}
+      acceleration: *cdc
+    - from: postgres:public.n19
+      name: n19
+      params: ${sources.src.params}
+      acceleration: *cdc
+    - from: postgres:public.n20
+      name: n20
+      params: ${sources.src.params}
+      acceleration: *cdc
+    - from: postgres:public.n28
+      name: n28
+      params: ${sources.src.params}
+      acceleration: *cdc
+    - from: postgres:public.s
+      name: s_changes
+      params: ${sources.src.params}
+      acceleration: *cdc
+    - from: postgres:public.s
+      name: s_full
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+    - from: postgres:public.e
+      name: e
+      params: ${sources.src.params}
+      acceleration: *cdc
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE n5 (id bigint PRIMARY KEY, x numeric);
+        INSERT INTO n5 VALUES (1, 12345), (2, -12345), (3, 0), (4, 1.25);
+        CREATE TABLE n18 (id bigint PRIMARY KEY, x numeric);
+        INSERT INTO n18 VALUES (1, 123456789012345678), (2, -123456789012345678), (3, 0), (4, 1.25);
+        CREATE TABLE n19 (id bigint PRIMARY KEY, x numeric);
+        INSERT INTO n19 VALUES (1, 9223372036854775807), (2, -9223372036854775807), (3, 0), (4, 1.25);
+        CREATE TABLE n20 (id bigint PRIMARY KEY, x numeric);
+        INSERT INTO n20 VALUES (1, 12345678901234567890), (2, -12345678901234567890), (3, 0), (4, 1.25);
+        CREATE TABLE n28 (id bigint PRIMARY KEY, x numeric);
+        INSERT INTO n28 VALUES (1, 1234567890123456789012345678), (2, -1234567890123456789012345678), (3, 0), (4, 1.25);
+        CREATE TABLE s (id bigint PRIMARY KEY, ts timestamp, v text);
+        INSERT INTO s VALUES (1, '2020-01-01 00:00:00', 'ok'), (2, '9999-12-31 23:59:59', 'sentinel'), (3, '2262-04-12 00:00:00', 'just past the range');
+        CREATE TABLE e (id bigint PRIMARY KEY, ts timestamp, v text);
+        INSERT INTO e VALUES (1, '2020-01-01 00:00:00', 'ok');
+  - start: { ready: false }
+
+  # Unconstrained numeric in the snapshot.
+  - query: SELECT id, x FROM n5
+    eventually: 30s
+  - query: SELECT id, x FROM n18
+    eventually: 30s
+  - query: SELECT id, x FROM n19
+    eventually: 30s
+  - query: SELECT id, x FROM n20
+    eventually: 30s
+  - query: SELECT id, x FROM n28
+    eventually: 30s
+  - assert-status: { dataset: n19, ready: true }
+  - assert-status: { dataset: n20, ready: true }
+  - assert-status: { dataset: n28, ready: true }
+
+  # A timestamp past 2262 in the snapshot, by change capture and by full refresh.
+  - query: SELECT id, extract(year FROM ts) AS y, v FROM s_changes
+    oracle-sql: SELECT id, extract(year FROM ts) AS y, v FROM s
+    eventually: 30s
+  - query: SELECT id, extract(year FROM ts) AS y, v FROM s_full
+    oracle-sql: SELECT id, extract(year FROM ts) AS y, v FROM s
+    eventually: 30s
+  - assert-status: { dataset: s_changes, ready: true }
+  - assert-status: { dataset: s_full, ready: true }
+
+  # A timestamp past 2262 in a change, and a change after it.
+  - query: SELECT id, extract(year FROM ts) AS y, v FROM e
+    oracle-sql: SELECT id, extract(year FROM ts) AS y, v FROM e
+    eventually: 30s
+  - source-exec:
+      src: INSERT INTO e VALUES (2, '9999-12-31 23:59:59', 'sentinel')
+  - query: SELECT id, extract(year FROM ts) AS y, v FROM e
+    oracle-sql: SELECT id, extract(year FROM ts) AS y, v FROM e
+    eventually: 30s
+  - source-exec:
+      src: INSERT INTO e VALUES (3, '2021-01-01 00:00:00', 'after')
+  - query: SELECT id, v FROM e
+    oracle-sql: SELECT id, v FROM e
+    eventually: 30s
+  - assert-status: { dataset: e, ready: true }
