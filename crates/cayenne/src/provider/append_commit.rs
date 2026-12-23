@@ -49,8 +49,7 @@ pub(super) struct PreparedResolvedAppend {
     /// Holds the mem-tier checkpoint off until publication has acted on what
     /// validation decided about where each replaced row lives
     /// ([`CayenneTableProvider::lock_mem_tier_checkpoint_for_durable_write`]).
-    /// `None` for a transaction's staged upsert, which does not take it.
-    pub _checkpoint_guard: Option<OwnedMutexGuard<()>>,
+    pub _checkpoint_guard: OwnedMutexGuard<()>,
     pub snapshot_id: String,
     pub rows: u64,
     pub stats: Arc<ColumnStatsAccumulator>,
