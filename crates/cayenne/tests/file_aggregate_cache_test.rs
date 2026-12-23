@@ -1943,6 +1943,83 @@ fn a_charts_file_states_answer_its_total_object_native() -> Result<(), String> {
     )
 }
 
+/// A compaction hands its output a chart's states like any other shape's, and a
+/// total takes them there as it does on any file: the merged buckets' counts
+/// still add up to the file's rows. So after the compaction neither the chart
+/// nor its total aggregates a data file, the total never having held a state of
+/// its own. Every answer is the oracle's.
+async fn a_total_takes_the_chart_states_a_compaction_handed_its_output(
+    fixture: TestFixture,
+) -> TestResult {
+    let (table, now, hold) = Fixture::with_cached_small_files(&fixture, Vec::new()).await?;
+    let oracle = table.oracle()?;
+    // A filter no statement of the fixture uses, so only this chart counts its
+    // rows.
+    let filter = "service_name = 'cart'";
+    let (chart, total) = (chart(MINUTE, "count(*)", filter, &now), total(filter, &now));
+    assert_ne!(
+        rendered(&oracle, &total).await?,
+        vec![vec!["0".to_string()]],
+        "precondition: the window holds rows the filter keeps"
+    );
+    for (label, sql, expected) in [
+        (
+            "the chart's first run keeps the four small files' states",
+            &chart,
+            (4, 4, 0),
+        ),
+        (
+            "its second run, after which a compaction hands them on",
+            &chart,
+            (0, 0, 4),
+        ),
+        ("the total takes them", &total, (0, 0, 4)),
+    ] {
+        let counts = counted_run(&table.table, &table.ctx, &oracle, label, sql).await?;
+        assert_eq!(counts, expected, "{label}: {sql}");
+    }
+
+    let before = table.table.file_aggregate_cache_counters();
+    drop(hold);
+    table.merge_small_files().await?;
+    let carried = table.table.file_aggregate_cache_counters().carried - before.carried;
+    assert_eq!(
+        carried,
+        FIFTEEN_MINUTE_STATEMENTS + 1,
+        "the compaction's output is handed the states of the fixture's statements and of the \
+         chart, and none for the total, which holds none"
+    );
+    for (label, sql) in [
+        ("the total after the compaction", &total),
+        ("the chart after the compaction", &chart),
+    ] {
+        let counts = counted_run(&table.table, &table.ctx, &oracle, label, sql).await?;
+        assert_eq!(
+            counts,
+            (0, 0, 1),
+            "{label} answers the one file the compaction wrote from the state it was handed: {sql}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_total_takes_the_chart_states_a_compaction_handed_its_output_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::Sqlite,
+        a_total_takes_the_chart_states_a_compaction_handed_its_output,
+    )
+}
+
+#[test]
+fn a_total_takes_the_chart_states_a_compaction_handed_its_output_object_native()
+-> Result<(), String> {
+    common::run_with_backend_blocking(
+        BackendType::ObjectNative,
+        a_total_takes_the_chart_states_a_compaction_handed_its_output,
+    )
+}
+
 /// A state larger than a first run may keep is kept from the second run, as is
 /// every state of a grouping whose size its form does not bound.
 async fn a_first_run_keeps_only_small_states(fixture: TestFixture) -> TestResult {
