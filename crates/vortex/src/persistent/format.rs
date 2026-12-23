@@ -87,12 +87,12 @@ use super::access_plan::VortexRuntimeAccessPlanProvider;
 use super::cache::CachedVortexMetadata;
 use super::cache::cache_footer;
 use super::encode_lease::EncodeLease;
+use super::reader::{DefaultVortexReaderFactory, VortexReaderFactory as _};
 use super::segment_cache;
 use super::segment_cache::SharedSegmentCache;
 use super::sink::{FileWriterConfig, ShardSpec, VortexSink};
 use super::sorted_file::SortedFileOrder;
 use super::source::VortexSource;
-use super::reader::{DefaultVortexReaderFactory, VortexReaderFactory as _};
 use super::upload::FileUpload;
 use super::upload::StagingBudget;
 use super::write_observer::VortexWriteObserver;
@@ -793,7 +793,8 @@ impl VortexFormat {
         let reader = DefaultVortexReaderFactory::new(Arc::clone(store))
             .create_reader(object.location.as_ref(), &self.session)?;
         let metrics: Arc<dyn MetricsRegistry> = Arc::new(DefaultMetricsRegistry::default());
-        let reader = InstrumentedReadAt::new_with_labels(reader, metrics.as_ref(), Vec::<Label>::new());
+        let reader =
+            InstrumentedReadAt::new_with_labels(reader, metrics.as_ref(), Vec::<Label>::new());
         super::opener::open_vortex_file(
             &self.session,
             reader,
