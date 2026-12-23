@@ -208,7 +208,7 @@ fn is_image_reference(text: &str) -> bool {
         return false;
     }
     if name.contains('/') {
-        return !is_source_location(text, repository, tag);
+        return true;
     }
     // A bare name is an image when it reads like one, `postgres:18` or
     // `python:3.12-alpine`, and not like a host and port (`db:5432`,
@@ -232,18 +232,35 @@ fn is_image_reference(text: &str) -> bool {
         && ((version && !port) || super::is_moving(tag))
 }
 
-/// Whether a path's last component, split at its `:` into `file` and `line`,
-/// makes `text` a place in a Rust source, such as
-/// `tantivy-0.26.1/src/lib.rs:12`: a file named `<stem>.rs`, a line number as
-/// a compiler prints it, and no digest. An image whose repository ends in
-/// `.rs` and whose tag is such a number reads the same and is not reported
-/// here; the harness that starts it still refuses it.
-fn is_source_location(text: &str, file: &str, line: &str) -> bool {
-    file.ends_with(".rs")
-        && !line.starts_with('0')
-        && !line.is_empty()
-        && line.bytes().all(|b| b.is_ascii_digit())
-        && !text.contains('@')
+/// Whether `text` is, in whole, a place in a Rust source, such as
+/// `tantivy-0.26.1/src/lib.rs:12`: a path to a file named `<stem>.rs`, then a
+/// line number as a compiler prints it. An image whose repository ends in
+/// `.rs` and whose tag is such a number reads the same, so this is asked only
+/// of [`TEXT_SEARCH_CORPUS`], whose citations have this form; anywhere else
+/// such a literal is reported as an image.
+fn is_source_location(text: &str) -> bool {
+    text.rsplit_once(':').is_some_and(|(file, line)| {
+        file.rsplit_once('/').is_some_and(|(_, name)| {
+            name.strip_suffix(".rs")
+                .is_some_and(|stem| !stem.is_empty())
+        }) && file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+            && !line.starts_with('0')
+            && !line.is_empty()
+            && line.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// The images the string literals of the Rust source at `rel` name. A literal
+/// of [`TEXT_SEARCH_CORPUS`] that is a source location is a citation there,
+/// not an image.
+fn images_in_source(rel: &str, source: &str) -> Vec<String> {
+    string_literals(source)
+        .iter()
+        .filter(|literal| !(rel == TEXT_SEARCH_CORPUS && is_source_location(literal)))
+        .flat_map(|literal| images_in_literal(literal))
+        .collect()
 }
 
 /// The images `literal` names: itself, or, for a Dockerfile, the images of
@@ -350,10 +367,8 @@ fn every_image_the_tests_name_is_pinned_and_every_pin_is_used() {
         let rel = relative(&root, &path);
         let source =
             std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));
-        for literal in string_literals(&source) {
-            for image in images_in_literal(&literal) {
-                named.push((rel.clone(), image));
-            }
+        for image in images_in_source(&rel, &source) {
+            named.push((rel.clone(), image));
         }
     }
 
@@ -433,14 +448,16 @@ fn every_image_the_tests_name_is_pinned_and_every_pin_is_used() {
 }
 
 #[test]
-fn a_source_location_is_not_an_image_and_an_image_is_not_a_source_location() {
+fn only_a_path_to_a_rust_file_and_a_line_is_a_source_location() {
     for location in [
         "tantivy-0.26.1/src/lib.rs:12",
         "tantivy-0.26.1/examples/basic_search.rs:195",
         "vendor/tantivy-query-grammar/src/lib.rs:38",
         "src/main.rs:1",
     ] {
-        assert!(images_in_literal(location).is_empty(), "{location}");
+        assert!(is_source_location(location), "{location}");
+        // By its form alone it is an image too.
+        assert_eq!(images_in_literal(location), [location], "{location}");
     }
     let digest = "a".repeat(64);
     for image in [
@@ -460,8 +477,59 @@ fn a_source_location_is_not_an_image_and_an_image_is_not_a_source_location() {
         // The `.rs` is the last component's, not a directory's.
         "ghcr.io/org/lib.rs/name:12",
     ] {
+        assert!(!is_source_location(image), "{image}");
         assert_eq!(images_in_literal(image), [image], "{image}");
     }
+    // A file name with no directory is not an image in the first place.
+    assert!(!is_source_location("lib.rs:12"));
+    assert_eq!(images_in_literal("lib.rs:12"), Vec::<String>::new());
+    // Nor is a name that is only the extension a file.
+    assert!(!is_source_location("src/.rs:12"));
+    // A Dockerfile is not a location, whatever its image is called.
+    assert!(!is_source_location("FROM ghcr.io/org/tool.rs:12"));
+    assert!(!is_source_location("FROM ghcr.io/org/tool.rs:12\nRUN true"));
+}
+
+#[test]
+fn a_source_location_is_a_citation_in_the_text_search_corpus_and_an_image_elsewhere() {
+    let other = "crates/runtime/tests/integration.rs";
+    let source = r#"
+        const CASES: &[(&str, &str)] = &[
+            ("body:1.8a", "tantivy-0.26.1/src/query/query_parser/query_parser.rs:1622"),
+            ("title:hello", "vendor/tantivy-query-grammar/src/query_grammar.rs:1867 (fields renamed to body)"),
+        ];
+    "#;
+    // The query still reads as an image, and `NOT_PULLED` has to say it is not one.
+    assert_eq!(images_in_source(TEXT_SEARCH_CORPUS, source), ["body:1.8a"]);
+    assert_eq!(
+        images_in_source(other, source),
+        [
+            "body:1.8a",
+            "tantivy-0.26.1/src/query/query_parser/query_parser.rs:1622"
+        ]
+    );
+    // An image in the corpus is reported there as anywhere: by a name no
+    // source file has, and in a Dockerfile.
+    for (literal, image) in [
+        ("registry/name:1234", "registry/name:1234"),
+        ("ghcr.io/acme/tool.rs:1.2", "ghcr.io/acme/tool.rs:1.2"),
+        (
+            "FROM ghcr.io/acme/tool.rs:12\nRUN true",
+            "ghcr.io/acme/tool.rs:12",
+        ),
+    ] {
+        let source = format!("const IMAGE: &str = r#\"{literal}\"#;");
+        for rel in [TEXT_SEARCH_CORPUS, other] {
+            assert_eq!(images_in_source(rel, &source), [image], "{rel}: {literal}");
+        }
+    }
+    // The one form that reads both ways is an image everywhere but in the corpus.
+    let source = r#"const IMAGE: &str = "ghcr.io/acme/tool.rs:12";"#;
+    assert_eq!(images_in_source(other, source), ["ghcr.io/acme/tool.rs:12"]);
+    assert_eq!(
+        images_in_source(TEXT_SEARCH_CORPUS, source),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
