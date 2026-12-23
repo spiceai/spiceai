@@ -1036,7 +1036,7 @@
       "who": "default",
       "key": "assert-status: {\"dataset\":\"public.otel_logs\",\"status\":\"Ready\"}",
       "kind": "error",
-      "signature": "expected status Ready, saw status=Error ready=false message=Failed to setup the dataset public.otel_logs (otlp). Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution e…",
+      "signature": "expected status Ready, saw status=Error ready=false message=Failed to setup the dataset public.otel_logs (otlp). Failed to drain changes for dataset 'public.otel_logs', so its acceleration cannot be replaced: Execution e\u2026",
       "pattern": "^uncut: expected status Ready, saw status=Error ready=false message=Failed to setup the dataset public\\.otel_logs \\(otlp\\)\\. Failed to drain changes for dataset 'public\\.otel_logs', so its acceleration cannot be replaced: Execution error: Bootstrap generation was consumed or superseded",
       "group": "cayenne"
     }
@@ -1310,6 +1310,16 @@
       "key": "query: SELECT * FROM facts #2",
       "kind": "error",
       "signature": "the query succeeded, but the script expected an error:",
+      "group": "cayenne"
+    }
+  ],
+  "cayenne-full-refresh-repeated-keys": [
+    {
+      "run": "cayenne-full-refresh-repeated-keys",
+      "who": "default",
+      "key": "assert-log: {\"lacks\":[\"stopped accepting changes\",\"deletion vector id .* is new\"]}",
+      "kind": "other",
+      "signature": "2 log problems in <path>",
       "group": "cayenne"
     }
   ]
