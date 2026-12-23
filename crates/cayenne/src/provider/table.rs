@@ -61831,7 +61831,7 @@ impl CayenneTableProvider {
         Ok(Some(Self::manifest_files_as_captured_partitioned_files(
             request.table_url.prefix(),
             manifest,
-            index_runs,
+            index_runs.as_ref(),
         )))
     }
 
@@ -61903,7 +61903,7 @@ impl CayenneTableProvider {
     pub(crate) fn manifest_files_as_captured_partitioned_files(
         prefix: &object_store::path::Path,
         manifest: Vec<SnapshotFile>,
-        index_runs: Option<Arc<[crate::metadata::IndexRunRecord]>>,
+        index_runs: Option<&Arc<[crate::metadata::IndexRunRecord]>>,
     ) -> Vec<PartitionedFile> {
         manifest
             .into_iter()
@@ -61923,7 +61923,7 @@ impl CayenneTableProvider {
                 let mut partitioned = PartitionedFile::from(object_meta);
                 // Only native text search reads the capture, so only a listing
                 // that read the runs (a table with a full-text index) carries it.
-                if let Some(index_runs) = &index_runs {
+                if let Some(index_runs) = index_runs {
                     partitioned.extensions.insert(ManifestCapture {
                         row_count: file.row_count,
                         index_runs: Arc::clone(index_runs),
