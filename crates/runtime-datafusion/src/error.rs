@@ -53,6 +53,12 @@ pub enum SpiceExternalError {
     PartitionsUnavailable {
         message: String,
     },
+    /// A table the query reads changed its schema between binding the query and
+    /// capturing its scans, and the query could not be planned again. Retrying
+    /// the query plans it against the new schema.
+    SchemaChangedDuringPlanning {
+        table: String,
+    },
 }
 
 impl SpiceExternalError {
@@ -67,6 +73,13 @@ impl SpiceExternalError {
     pub fn partitions_unavailable(message: String) -> Box<dyn std::error::Error + Send + Sync> {
         Box::new(Self::PartitionsUnavailable { message })
     }
+
+    #[must_use]
+    pub fn schema_changed_during_planning(
+        table: String,
+    ) -> Box<dyn std::error::Error + Send + Sync> {
+        Box::new(Self::SchemaChangedDuringPlanning { table })
+    }
 }
 
 impl std::error::Error for SpiceExternalError {}
@@ -79,6 +92,10 @@ impl Display for SpiceExternalError {
                 "Acceleration not ready; loading initial data for {dataset_name}"
             ),
             SpiceExternalError::PartitionsUnavailable { message } => write!(f, "{message}"),
+            SpiceExternalError::SchemaChangedDuringPlanning { table } => write!(
+                f,
+                "Table '{table}' changed schema while planning the query, so no result rows were returned. Retry the query to read the table with its new schema."
+            ),
         }
     }
 }
@@ -107,17 +124,46 @@ pub fn get_spice_df_error(e: &DataFusionError) -> Option<&SpiceExternalError> {
 /// Whether `e`, or an error it wraps, is [`SpiceExternalError::PartitionsUnavailable`].
 #[must_use]
 pub fn is_partitions_unavailable(e: &DataFusionError) -> bool {
-    match e {
-        DataFusionError::External(source) => source
+    has_external_cause(e, &|source| {
+        source
             .downcast_ref::<SpiceExternalError>()
-            .is_some_and(|e| matches!(e, SpiceExternalError::PartitionsUnavailable { .. })),
+            .is_some_and(|e| matches!(e, SpiceExternalError::PartitionsUnavailable { .. }))
+    })
+}
+
+/// Whether `e`, or an error it wraps, says that a table changed its schema while
+/// the query was planned: [`SpiceExternalError::SchemaChangedDuringPlanning`] or
+/// [`ScanSchemaChanged`]. The condition clears by itself, so a retry can succeed.
+#[must_use]
+pub fn is_schema_changed_during_planning(e: &DataFusionError) -> bool {
+    has_external_cause(e, &|source| {
+        source.is::<ScanSchemaChanged>()
+            || source
+                .downcast_ref::<SpiceExternalError>()
+                .is_some_and(|e| {
+                    matches!(e, SpiceExternalError::SchemaChangedDuringPlanning { .. })
+                })
+    })
+}
+
+/// Whether an `External` error in `e`, or in an error it wraps, satisfies `matches`.
+/// A `Collection` is decided by its first error, as its status is.
+fn has_external_cause(
+    e: &DataFusionError,
+    matches: &dyn Fn(&(dyn std::error::Error + Send + Sync + 'static)) -> bool,
+) -> bool {
+    match e {
+        DataFusionError::External(source) => match source.downcast_ref::<DataFusionError>() {
+            Some(inner) => has_external_cause(inner, matches),
+            None => matches(source.as_ref()),
+        },
         DataFusionError::Context(_, source) | DataFusionError::Diagnostic(_, source) => {
-            is_partitions_unavailable(source)
+            has_external_cause(source, matches)
         }
-        DataFusionError::Shared(source) => is_partitions_unavailable(source),
-        DataFusionError::Collection(errors) => {
-            errors.first().is_some_and(is_partitions_unavailable)
-        }
+        DataFusionError::Shared(source) => has_external_cause(source, matches),
+        DataFusionError::Collection(errors) => errors
+            .first()
+            .is_some_and(|first| has_external_cause(first, matches)),
         _ => false,
     }
 }
