@@ -27,7 +27,9 @@
 //! release (or one leaks, which marks the outcome unknown) and, unless the
 //! outcome is unknown, the UPDATE runs again from the table as this instance
 //! sees it, up to three attempts. An attempt that matches no row commits a
-//! record that changes nothing.
+//! record that changes nothing. Each attempt's removal and addition also check
+//! the outcome before they stage: an attempt over an unknown outcome fails
+//! with nothing written.
 //!
 //! Modes: `held` is the design. `two-commits` commits the removal and the
 //! addition as two records, as a keyless UPDATE did before; it must tear the
@@ -37,7 +39,9 @@
 //! released (a hold the cancellation leaked). Each must serve a query an
 //! answer the head does not hold. `retry-after-lost-answer` runs the UPDATE
 //! again after its answer was lost, and `retry-after-leaked-hold` after a
-//! refusal that leaked a hold; each must apply the UPDATE other than once.
+//! refusal that leaked a hold; both skip the retry's outcome check and the
+//! attempt's own, and each must report success for an UPDATE applied other
+//! than once.
 
 use stateright::{Model, Property};
 
@@ -111,8 +115,9 @@ pub struct State {
     attempts: u8,
     /// Maintenance records committed.
     maintained: u8,
-    /// The UPDATE's request is still on its way to the store.
-    in_flight: bool,
+    /// The UPDATE's requests still on their way to the store, with the record
+    /// each carries. Only the retry controls leave more than one.
+    in_flight: Vec<Record>,
     /// What the table published to queries on this instance.
     published: Rows,
     /// The outcome is marked unknown: queries are refused until a reload.
@@ -127,7 +132,8 @@ pub struct State {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// The UPDATE uploads its data and takes its holds.
+    /// The UPDATE uploads its data and takes its holds (or, over an unknown
+    /// outcome, fails before it writes).
     Stage,
     /// `two-commits`: the removal's own record commits.
     CommitRemoval,
@@ -140,10 +146,10 @@ pub enum Action {
     LostLanded,
     /// The answer is lost before the record lands; a copy is in flight.
     LostInFlight,
-    /// The in-flight copy lands.
-    Deliver,
-    /// The in-flight copy is dropped (or fenced).
-    Drop,
+    /// The in-flight copy at this index lands.
+    Deliver(usize),
+    /// The in-flight copy at this index is dropped (or fenced).
+    Drop(usize),
     /// The UPDATE is cancelled; its holds release.
     Cancel,
     /// The UPDATE is cancelled and a hold leaks: it is never released.
@@ -169,6 +175,10 @@ impl Protocol {
     }
     fn two_commits(&self) -> bool {
         self.mode("two-commits")
+    }
+    /// Whether the mode runs an attempt over an unknown outcome.
+    fn retries_past_unknown(&self) -> bool {
+        self.mode("retry-after-lost-answer") || self.mode("retry-after-leaked-hold")
     }
     /// The UPDATE ended without a known outcome: mark it unless the mode's
     /// rule says nothing it did is visible.
@@ -232,6 +242,7 @@ fn served(state: &State) -> Option<Rows> {
 
 const NEVER_TORN: &str = "the head holds the rows before or after the UPDATE";
 const SERVES_THE_HEAD: &str = "a query served after the UPDATE answers the head";
+const NEVER_TWICE: &str = "the UPDATE applies at most once";
 const APPLIED_ONCE: &str = "an UPDATE that reports success applied once";
 
 fn never_torn(state: &State) -> bool {
@@ -239,17 +250,20 @@ fn never_torn(state: &State) -> bool {
     rows == BEFORE || rows == AFTER
 }
 
+fn never_twice(state: &State) -> bool {
+    updates(&state.log) <= 1
+}
+
 fn applied_once(state: &State) -> bool {
-    let applied = updates(&state.log);
     // `two-commits` applies by its removal and addition, not by `Update`.
-    applied <= 1 && (!state.applied || state.pending == Record::Add || applied == 1)
+    !state.applied || state.pending == Record::Add || updates(&state.log) == 1
 }
 
 fn serves_the_head(state: &State) -> bool {
     // A query is checked once the UPDATE has ended and nothing is in flight;
     // while it runs, queries answer what was published, which the head still
     // holds until the record lands.
-    if state.stage != Stage::Done || state.in_flight {
+    if state.stage != Stage::Done || !state.in_flight.is_empty() {
         return true;
     }
     served(state).is_none_or(|rows| rows == head(&state.log))
@@ -270,7 +284,7 @@ impl Model for Protocol {
             pending: Record::Update,
             attempts: 0,
             maintained: 0,
-            in_flight: false,
+            in_flight: Vec::new(),
             published: BEFORE,
             marked: false,
             cancelled_without_reload: false,
@@ -308,10 +322,10 @@ impl Model for Protocol {
             }
             Stage::Done => {}
         }
-        if state.in_flight {
-            actions.extend([Action::Deliver, Action::Drop]);
+        for i in 0..state.in_flight.len() {
+            actions.extend([Action::Deliver(i), Action::Drop(i)]);
         }
-        if state.marked && !state.in_flight {
+        if state.marked && state.in_flight.is_empty() {
             actions.push(Action::Reload);
         }
         if state.maintained < MAINTENANCE && state.stage != Stage::Done {
@@ -324,6 +338,13 @@ impl Model for Protocol {
         let record = state.pending;
         match action {
             Action::Stage => {
+                // The removal and the addition check the outcome before they
+                // stage; the retry controls skip that check as well.
+                if state.marked && !self.retries_past_unknown() {
+                    state.attempts += 1;
+                    state.stage = Stage::Done;
+                    return Some(state);
+                }
                 state.stage = Stage::Staged;
                 state.hold = true;
                 state.attempts += 1;
@@ -386,7 +407,7 @@ impl Model for Protocol {
                 }
             }
             Action::LostInFlight => {
-                state.in_flight = true;
+                state.in_flight.push(record);
                 state.hold = false;
                 self.end_unknown(&mut state);
                 if self.mode("retry-after-lost-answer") {
@@ -397,7 +418,7 @@ impl Model for Protocol {
                 // A cancellation after the hand-over may leave the request in
                 // flight; it lands or is dropped later.
                 if state.stage == Stage::HandedOver {
-                    state.in_flight = true;
+                    state.in_flight.push(record);
                 }
                 state.hold = false;
                 if action == Action::CancelLeakingHold {
@@ -405,12 +426,12 @@ impl Model for Protocol {
                 }
                 self.end_unknown(&mut state);
             }
-            Action::Deliver => {
-                state.in_flight = false;
-                state.log.push(record);
+            Action::Deliver(i) => {
+                let landed = state.in_flight.remove(i);
+                state.log.push(landed);
             }
-            Action::Drop => {
-                state.in_flight = false;
+            Action::Drop(i) => {
+                state.in_flight.remove(i);
             }
             Action::Reload => {
                 state.published = head(&state.log);
@@ -426,6 +447,7 @@ impl Model for Protocol {
         vec![
             Property::always(NEVER_TORN, |_, s: &State| never_torn(s)),
             Property::always(SERVES_THE_HEAD, |_, s: &State| serves_the_head(s)),
+            Property::always(NEVER_TWICE, |_, s: &State| never_twice(s)),
             Property::always(APPLIED_ONCE, |_, s: &State| applied_once(s)),
             Property::sometimes("the UPDATE applies", |_, s: &State| s.applied),
             Property::sometimes(

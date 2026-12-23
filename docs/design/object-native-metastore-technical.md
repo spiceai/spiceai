@@ -1380,7 +1380,8 @@ write, the object-native placement did not show the file. The same test counted
   re-run does (any change to the table is a conflict until read validation
   lands). Then it reports the write conflict. A refused attempt that kept an
   in-memory hold stops the statement instead, since its outcome is unknown
-  until the table reloads. Readers see the table before or after
+  until the table reloads; each attempt's removal and addition also refuse to
+  stage while the outcome is unknown. Readers see the table before or after
   the UPDATE, never between. Rows a change stream holds only in memory are made
   durable in their own record before the held change opens, so the UPDATE never
   carries them and no source position is acknowledged for rows only the
@@ -1398,7 +1399,7 @@ write, the object-native placement did not show the file. The same test counted
     A volatile function in `SET` is computed once and is allowed.
   - Not covered: an UPDATE of a partitioned table, and memory mode.
 
-  Model: `held-update-held-exhaust`, and the controls `held-update-two-commits-exhaust` (two records tear the head), `held-update-no-mark-after-hand-over-exhaust` and `held-update-no-mark-for-holds-exhaust` (skipping the mark serves rows the head does not hold), `held-update-retry-after-lost-answer-exhaust` (running again after a lost answer applies the UPDATE twice) and `held-update-retry-after-leaked-hold-exhaust` (running again after a refusal that leaked a hold reads a table missing the matched row and reports success without applying it). The held run includes maintenance commits beside the UPDATE, refusals and the retries.
+  Model: `held-update-held-exhaust`, and the controls `held-update-two-commits-exhaust` (two records tear the head), `held-update-no-mark-after-hand-over-exhaust` and `held-update-no-mark-for-holds-exhaust` (skipping the mark serves rows the head does not hold), `held-update-retry-after-lost-answer-exhaust` (running again after a lost answer reports success for an UPDATE applied twice) and `held-update-retry-after-leaked-hold-exhaust` (running again after a refusal that leaked a hold reads a table missing the matched row and reports success without applying it); both controls skip the retry's outcome check and the attempt's own. The held run includes maintenance commits beside the UPDATE, refusals and the retries; it checks that the UPDATE applies at most once and that one reporting success applied once.
 - **S3 Express One Zone `RenameObject`** is not used. It renames an object
   atomically and moves no data, but only in directory buckets, and the
   `object_store` client does not expose it. With every write at its final key,
