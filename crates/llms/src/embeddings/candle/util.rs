@@ -283,12 +283,12 @@ pub(crate) fn max_seq_length_from_st_config(
         max_seq_length: Option<usize>,
     }
     for name in ST_CONFIG_NAMES {
-        let config = match fs::read(model_root.join(name)) {
+        let config = match fs::read_to_string(model_root.join(name)) {
             Ok(config) => config,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(serde_json::Error::io(e)),
         };
-        let st_config: STConfig = serde_json::from_slice(&config)?;
+        let st_config: STConfig = serde_json::from_str(&config)?;
         return Ok(st_config.max_seq_length);
     }
     Ok(None)

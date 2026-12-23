@@ -281,11 +281,21 @@ async fn embeddinggemma2_respects_checkpoint_defaults() {
             .expect_err("incompatible pooling");
         assert!(err.to_string().contains("requires mean pooling"), "{err}");
     }
-    std::fs::write(dir.join("sentence_bert_config.json"), [0xff]).expect("unreadable settings");
-    let err = TeiEmbed::from_dir(dir, Some(tei_backend::Pool::Mean), None, None)
-        .await
-        .expect_err("invalid checkpoint length settings");
-    assert!(err.to_string().contains("expected value"), "{err}");
+    for (settings, cause) in [
+        (b"!".as_slice(), "expected value"),
+        (b"\xff".as_slice(), "valid UTF-8"),
+        (
+            b"{\"max_seq_length\":7,\"extra\":\"\xff\"}".as_slice(),
+            "valid UTF-8",
+        ),
+    ] {
+        std::fs::write(dir.join("sentence_bert_config.json"), settings)
+            .expect("unreadable settings");
+        let err = TeiEmbed::from_dir(dir, Some(tei_backend::Pool::Mean), None, None)
+            .await
+            .expect_err("invalid checkpoint length settings");
+        assert!(err.to_string().contains(cause), "{err}");
+    }
 
     // Explicit settings take precedence over both checkpoint defaults.
     let model = TeiEmbed::from_dir(dir, Some(tei_backend::Pool::Mean), Some(7), None)
