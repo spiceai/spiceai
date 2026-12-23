@@ -7099,9 +7099,42 @@ fn key_deletion_vector_merge_inputs(
     inputs.split_off(kept)
 }
 
+/// The groups of pure key deletion vectors a merge rewrites, one merged vector
+/// each. `vectors` holds each vector with the lowest delete sequence of its keys;
+/// the vector's own sequence is the highest. `boundaries` holds, sorted and
+/// distinct, every sequence of the table's other state that a bake, a clear or
+/// a sweep takes a cutoff from ([`CayenneTableProvider::merge_key_deletion_vectors`]).
+///
+/// A group holds only vectors between the same two boundaries, and a vector whose
+/// own keys span a boundary is in no group. Thus no cutoff falls between the
+/// lowest and the highest key of a merged vector: a cutoff drops all of its keys
+/// from memory and the vector from the catalog together, or neither. Each group
+/// keeps out its large vectors as [`key_deletion_vector_merge_inputs`] does.
+fn key_deletion_vector_merge_groups(
+    vectors: Vec<(crate::metadata::DeleteFile, i64)>,
+    boundaries: &[i64],
+) -> Vec<Vec<crate::metadata::DeleteFile>> {
+    let mut gaps: BTreeMap<usize, Vec<crate::metadata::DeleteFile>> = BTreeMap::new();
+    for (file, lowest_key_sequence) in vectors {
+        let lowest = lowest_key_sequence.min(file.sequence_number);
+        let gap = boundaries.partition_point(|boundary| *boundary < lowest);
+        if boundaries
+            .get(gap)
+            .is_some_and(|boundary| *boundary <= file.sequence_number)
+        {
+            continue;
+        }
+        gaps.entry(gap).or_default().push(file);
+    }
+    gaps.into_values()
+        .map(key_deletion_vector_merge_inputs)
+        .filter(|inputs| inputs.len() >= 2)
+        .collect()
+}
+
 #[cfg(test)]
 mod key_deletion_vector_merge_input_tests {
-    use super::key_deletion_vector_merge_inputs;
+    use super::{key_deletion_vector_merge_groups, key_deletion_vector_merge_inputs};
     use crate::metadata::{DeleteFile, DeletionType};
 
     fn vector(id: &str, delete_count: i64) -> DeleteFile {
@@ -7158,6 +7191,46 @@ mod key_deletion_vector_merge_input_tests {
         assert_eq!(
             ids(&key_deletion_vector_merge_inputs(files)),
             ["a", "b", "c"]
+        );
+    }
+
+    fn at(id: &str, lowest: i64, highest: i64) -> (DeleteFile, i64) {
+        let mut file = vector(id, 1);
+        file.sequence_number = highest;
+        (file, lowest)
+    }
+
+    fn group_ids(groups: &[Vec<DeleteFile>]) -> Vec<Vec<&str>> {
+        let mut out: Vec<Vec<&str>> = groups.iter().map(|group| ids(group)).collect();
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn groups_stop_at_every_boundary() {
+        // Boundaries 3 and 7 split the sequences into ..=2, 4..=6 and 8..; a
+        // vector at 3 or with keys from 6 to 8 spans one and is never merged.
+        let vectors = vec![
+            at("a", 1, 1),
+            at("b", 2, 2),
+            at("c", 3, 3),
+            at("d", 4, 5),
+            at("e", 6, 6),
+            at("f", 6, 8),
+            at("g", 9, 9),
+        ];
+        assert_eq!(
+            group_ids(&key_deletion_vector_merge_groups(vectors, &[3, 7])),
+            [vec!["a", "b"], vec!["d", "e"]]
+        );
+    }
+
+    #[test]
+    fn without_boundaries_one_group_holds_every_vector() {
+        let vectors = vec![at("a", 1, 1), at("b", 2, 5), at("c", 6, 6)];
+        assert_eq!(
+            group_ids(&key_deletion_vector_merge_groups(vectors, &[])),
+            [vec!["a", "b", "c"]]
         );
     }
 }
@@ -30634,8 +30707,12 @@ impl CayenneTableProvider {
     /// ([`Self::merge_key_deletion_vectors`]). Only for a table with a dataset
     /// store, as only such a table writes vectors whose keys carry their own
     /// sequences, and only on a catalog that retires the vectors it replaces.
+    ///
+    /// Not for a table with a cold tier: its tombstone clear takes a cutoff from
+    /// the sequences of single keys, which can fall inside a merged vector.
     fn merges_key_deletion_vectors(&self) -> bool {
         self.data_in_store()
+            && !self.table_metadata.vortex_config.cold_tier_enabled()
             && self.catalog.keeps_retirement_record()
             && !self.pk_deletion_strategy.is_position_based()
             && !self.should_capture_positions()
@@ -30668,8 +30745,9 @@ impl CayenneTableProvider {
         result.map(|merge| matches!(merge, KeyDeletionVectorMerge::Committed))
     }
 
-    /// Merge the table's pure key deletion vectors into one, in one metastore
-    /// commit that removes them and adds the merged vector.
+    /// Merge the table's pure key deletion vectors, each group of them
+    /// ([`key_deletion_vector_merge_groups`]) into one, in one metastore commit
+    /// that removes the group and adds the merged vector.
     ///
     /// The merged vector holds each key at the highest delete sequence any input
     /// holds for it (`KEY_DELETE_SEQUENCE_COLUMN`), and the catalog records it at
@@ -30677,10 +30755,18 @@ impl CayenneTableProvider {
     /// merges vectors by taking each key's highest sequence, so it builds the
     /// same deletion index from the merged vector as from its inputs: the merge
     /// changes no row's visibility, and the in-memory index stays as it is. No
-    /// delete is cleared, so no rule about which rows a cleared delete may hide
-    /// applies. A vector that re-inserts its keys (`reinsert_sequence`) or names
-    /// a data file is not an input, and neither is one that holds a re-inserted
-    /// key ([`Self::pure_vectors_without_reinserted_keys`]).
+    /// delete is cleared. A vector that re-inserts its keys (`reinsert_sequence`)
+    /// or names a data file is not an input, and neither is one that holds a
+    /// re-inserted key ([`Self::pure_vectors_without_reinserted_keys`]).
+    ///
+    /// A bake prunes the index by each key's sequence, while a clear or a sweep
+    /// removes a vector by its recorded sequence. A merged vector with a cutoff
+    /// between its lowest and its highest key would keep a key on disk that the
+    /// index no longer holds: an insert of that key then records no re-insert,
+    /// and the next open hides the row. So a group never spans a sequence that a
+    /// cutoff is taken from ([`Self::key_deletion_vector_merge_boundaries`]).
+    /// The boundaries and the vectors are read under `write_lock`, so every write
+    /// that commits later takes a sequence above every listed vector.
     ///
     /// The commit is conditional on every input still being live
     /// ([`MetadataCatalog::replace_key_delete_files`]): a delete that commits
@@ -30690,14 +30776,26 @@ impl CayenneTableProvider {
     /// state can need it.
     ///
     /// Runs under `compaction_lock`, so no other pass of this instance removes
-    /// vectors while it runs.
+    /// vectors or writes snapshots while it runs.
     async fn merge_key_deletion_vectors(&self) -> Result<KeyDeletionVectorMerge> {
         let table_name = self.table_metadata.table_name.as_str();
         let table_id = self.table_metadata.table_id.as_str();
         let Some(storage) = self.dataset_storage.as_ref() else {
             return Ok(KeyDeletionVectorMerge::NothingToMerge);
         };
-        let listed = self.catalog.get_table_delete_files(table_id).await?;
+        let (listed, insert_records, boundaries) = {
+            let _write = self.write_lock_arc().lock_owned().await;
+            let listed = self.catalog.get_table_delete_files(table_id).await?;
+            let insert_records = self.catalog.get_insert_records(table_id).await?;
+            let boundaries = self
+                .key_deletion_vector_merge_boundaries(&listed, &insert_records)
+                .await?;
+            (listed, insert_records, boundaries)
+        };
+        // A delete still in the mem tier caps a cutoff one below it, and the next
+        // one takes over once it commits, so no vector at or above the oldest
+        // is merged.
+        let pending_floor = self.min_pending_mem_tier_delete_sequence();
         let listed_count = listed
             .iter()
             .filter(|file| file.source_data_file_path.is_none())
@@ -30711,29 +30809,133 @@ impl CayenneTableProvider {
             return Ok(KeyDeletionVectorMerge::NothingToMerge);
         }
         let Some(pure) = self
-            .pure_vectors_without_reinserted_keys(pure, reinserting, storage)
+            .pure_vectors_without_reinserted_keys(pure, reinserting, insert_records, storage)
             .await?
         else {
             return Ok(KeyDeletionVectorMerge::NothingToMerge);
         };
-        let pure_by_id: HashMap<&str, &HashMap<Box<[u8]>, i64>> = pure
-            .iter()
-            .map(|(file, keys)| (file.delete_file_id.as_str(), keys))
-            .collect();
-        let inputs =
-            key_deletion_vector_merge_inputs(pure.iter().map(|(file, _)| file.clone()).collect());
-        if inputs.len() < 2 {
+        let mut keys_by_id: HashMap<String, HashMap<Box<[u8]>, i64>> =
+            HashMap::with_capacity(pure.len());
+        let mut ranged = Vec::with_capacity(pure.len());
+        for (file, keys) in pure {
+            let Some(lowest) = keys.values().copied().min() else {
+                continue;
+            };
+            if pending_floor.is_some_and(|floor| file.sequence_number >= floor) {
+                continue;
+            }
+            keys_by_id.insert(file.delete_file_id.clone(), keys);
+            ranged.push((file, lowest));
+        }
+        let groups = key_deletion_vector_merge_groups(ranged, &boundaries);
+        if groups.is_empty() {
             self.context.set_key_deletion_vector_files(listed_count);
             return Ok(KeyDeletionVectorMerge::NothingToMerge);
         }
+        let mut outcome = KeyDeletionVectorMerge::NothingToMerge;
+        let mut remaining = listed_count;
+        for inputs in groups {
+            let merged = self
+                .merge_key_deletion_vector_group(&inputs, &keys_by_id, storage)
+                .await?;
+            match merged {
+                KeyDeletionVectorMerge::Committed => {
+                    remaining = remaining.saturating_sub(inputs.len()) + 1;
+                    outcome = KeyDeletionVectorMerge::Committed;
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = table_name,
+                        merged_vectors = inputs.len(),
+                        "Merged {} key deletion vectors of table '{table_name}' into one",
+                        inputs.len(),
+                    );
+                }
+                KeyDeletionVectorMerge::Changed => {
+                    // An input left the live set: the listing is stale, so the
+                    // other groups wait for the next pass.
+                    if outcome != KeyDeletionVectorMerge::Committed {
+                        outcome = KeyDeletionVectorMerge::Changed;
+                    }
+                    break;
+                }
+                KeyDeletionVectorMerge::NothingToMerge => {}
+            }
+        }
+        if outcome == KeyDeletionVectorMerge::Committed {
+            self.context.set_key_deletion_vector_files(remaining);
+            // A retired file's retention starts once a sweep sees it retired.
+            self.schedule_retired_file_sweep();
+        }
+        Ok(outcome)
+    }
+
+    /// Every sequence of the table's state, other than its pure key deletion
+    /// vectors, that a bake, a tombstone clear or a deletion-vector sweep takes
+    /// a cutoff from, sorted and distinct: protected snapshot tags, the
+    /// sequence range of each data file, each inline entry, insert records, and
+    /// the sequences of the other deletion vectors. The deletes still in the
+    /// mem tier cap a cutoff too; the merge leaves out every vector at or above
+    /// the oldest of them. Every other cutoff is a delete fence or a sequence
+    /// high-water mark, at or above every listed vector. A table with a cold
+    /// tier does not merge ([`Self::merges_key_deletion_vectors`]).
+    async fn key_deletion_vector_merge_boundaries(
+        &self,
+        listed: &[crate::metadata::DeleteFile],
+        insert_records: &HashMap<Box<[u8]>, i64>,
+    ) -> Result<Vec<i64>> {
+        let table_id = self.table_metadata.table_id.as_str();
+        let mut boundaries: Vec<i64> = self
+            .catalog
+            .get_all_snapshot_sequences(table_id)
+            .await?
+            .into_values()
+            .collect();
+        for file in self.catalog.get_all_snapshot_files(table_id).await? {
+            boundaries.push(file.min_sequence);
+            boundaries.push(file.max_sequence);
+        }
+        // The inline floor follows the oldest entry, which may leave, so every
+        // entry's sequence is a boundary.
+        if self
+            .catalog
+            .get_inlined_data_stats(table_id)
+            .await?
+            .min_sequence
+            .is_some()
+        {
+            boundaries.extend(
+                self.catalog
+                    .get_inlined_data(table_id)
+                    .await?
+                    .iter()
+                    .map(|entry| entry.sequence_number),
+            );
+        }
+        boundaries.extend(insert_records.values().copied());
+        for file in listed
+            .iter()
+            .filter(|file| file.source_data_file_path.is_some() || file.reinsert_sequence.is_some())
+        {
+            boundaries.push(file.sequence_number);
+            boundaries.extend(file.reinsert_sequence);
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        Ok(boundaries)
+    }
+
+    /// Merge one group of pure key deletion vectors into one vector and commit
+    /// it in their place. `keys_by_id` holds each input's keys.
+    async fn merge_key_deletion_vector_group(
+        &self,
+        inputs: &[crate::metadata::DeleteFile],
+        keys_by_id: &HashMap<String, HashMap<Box<[u8]>, i64>>,
+        storage: &Arc<crate::dataset_storage::DatasetStorage>,
+    ) -> Result<KeyDeletionVectorMerge> {
+        let table_id = self.table_metadata.table_id.as_str();
         let mut deleted_row_keys: HashMap<Box<[u8]>, i64> = HashMap::new();
-        for file in &inputs {
-            for (key, &sequence) in pure_by_id
-                .get(file.delete_file_id.as_str())
-                .copied()
-                .into_iter()
-                .flatten()
-            {
+        for file in inputs {
+            for (key, &sequence) in keys_by_id.get(&file.delete_file_id).into_iter().flatten() {
                 deleted_row_keys
                     .entry(key.clone())
                     .and_modify(|merged| *merged = (*merged).max(sequence))
@@ -30743,7 +30945,6 @@ impl CayenneTableProvider {
         if deleted_row_keys.is_empty() {
             return Ok(KeyDeletionVectorMerge::NothingToMerge);
         }
-        let merged_keys = deleted_row_keys.len();
         let written = DeletionVectorWriter::new(&self.table_metadata, Some(storage))
             .write(vec![DeletionVectorWriteSpec::new_key_based_with_sequences(
                 deleted_row_keys.into_iter().collect(),
@@ -30787,18 +30988,6 @@ impl CayenneTableProvider {
                 .iter()
                 .map(|file| std::path::Path::new(file.path.as_str())),
         );
-        self.context
-            .set_key_deletion_vector_files(listed_count.saturating_sub(inputs.len()) + 1);
-        // A retired file's retention starts once a sweep sees it retired.
-        self.schedule_retired_file_sweep();
-        tracing::debug!(
-            target: "cayenne::compaction",
-            table = table_name,
-            merged_vectors = inputs.len(),
-            merged_keys,
-            "Merged {} key deletion vectors of table '{table_name}' into one",
-            inputs.len(),
-        );
         Ok(KeyDeletionVectorMerge::Committed)
     }
 
@@ -30820,15 +31009,11 @@ impl CayenneTableProvider {
         &self,
         pure: Vec<crate::metadata::DeleteFile>,
         reinserting: Vec<crate::metadata::DeleteFile>,
+        insert_records: HashMap<Box<[u8]>, i64>,
         storage: &Arc<crate::dataset_storage::DatasetStorage>,
     ) -> Result<Option<Vec<(crate::metadata::DeleteFile, HashMap<Box<[u8]>, i64>)>>> {
         use futures::StreamExt as _;
-        let mut reinserted: HashSet<Box<[u8]>> = self
-            .catalog
-            .get_insert_records(&self.table_metadata.table_id)
-            .await?
-            .into_keys()
-            .collect();
+        let mut reinserted: HashSet<Box<[u8]>> = insert_records.into_keys().collect();
         if !reinserting.is_empty() {
             let (_, deleted, reinserted_keys, missing) =
                 super::delete::read_deletion_vectors(reinserting, Some(Arc::clone(storage)))
@@ -115982,6 +116167,8 @@ mod tests {
     mod bake_partial;
 
     mod datalake_tombstone_rewrite;
+
+    mod key_deletion_vector_merge_cutoff;
 
     mod first_load_pk_filter;
 
