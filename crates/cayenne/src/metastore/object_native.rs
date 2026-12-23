@@ -26,17 +26,20 @@ use std::sync::Arc;
 
 mod catalog;
 mod domain;
+pub(crate) use domain::ReplicaCatalogView;
 mod domain_catalog;
+mod group_commit;
+mod late_arrival;
 mod publish;
 mod registry;
 mod slot;
 mod transactions;
 mod unit;
-pub(crate) use registry::under_dataset_data;
 pub use registry::{
     CacheableFiles, CommittedFile, ObjectNativeCatalog, TableDeletionHolds, dataset_log_at,
     new_dataset_folder,
 };
+pub(crate) use registry::{dataset_data_key, under_dataset_data};
 pub use unit::WriteUnits;
 
 /// A lookup-index run file to retire once a data file it covers is gone
@@ -57,6 +60,7 @@ pub struct IndexRunFile<'a> {
 /// keeps one for its name registry and one per dataset. No database is used.
 struct Domain {
     inner: Arc<StateSlot>,
+    late_arrival_follower: Option<Box<late_arrival::LateArrivalFollower>>,
     opened: OpenSummary,
     /// The dataset folder this log is in; empty for the name registry.
     folder: String,
@@ -92,12 +96,25 @@ struct OpenSummary {
     lease: u64,
 }
 
+pub(crate) struct LocalTextSnapshot {
+    pub(crate) files: Vec<crate::metadata::SnapshotFile>,
+    pub(crate) runs: Vec<crate::metadata::IndexRunRecord>,
+}
+
 /// How this instance holds a log's head.
 enum Head {
     /// It took the head over, and commits under its lease generation.
     Writer(Box<Writer>),
     /// It reads the head another instance writes, and follows its commits.
     Replica(Box<Reader>),
+    /// It reads a replicated copy of the head, in another location, and never
+    /// writes it. The late-arrival follower owns the reader and publishes its
+    /// completed versions.
+    ReplicatedCopy,
+    /// It writes the log, and its head writer is lent to the commit in flight
+    /// ([`group_commit`]): changes buffer meanwhile, and nothing else that
+    /// needs the writer runs until the commit returns it.
+    Lent,
 }
 
 /// How a catalog opens its logs. Internal; which instance writes a dataset is
@@ -107,13 +124,21 @@ pub enum Access {
     /// Take each log over, fencing any previous writer.
     #[default]
     Writer,
-    /// Read each log without taking it over: write nothing to the location,
-    /// and follow the commits of the instance that writes it.
+    /// Follow each log's committed state without taking it over.
     Replica,
     /// A writer lease on each log decides: the instance holding it writes, the
     /// others follow as replicas, and one of them takes over once the holder's
     /// lease lapses or it hands the lease back.
     Leased(LeaseSettings),
+}
+
+/// A read-only copy of a different state location.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicatedLocation {
+    /// The address recorded by the writer in the source location.
+    pub recorded_address: Arc<str>,
+    /// The configured address of this copy.
+    pub configured_address: Arc<str>,
 }
 
 /// The writer lease of [`Access::Leased`].
@@ -206,6 +231,7 @@ struct Inner {
     /// commit that revision added (Unix milliseconds on its clock). Bounded by
     /// [`FOLLOWED_REVISIONS_KEPT`].
     followed_revisions: std::collections::VecDeque<(u64, u64)>,
+    timed_followed_revision: Option<(u64, u64)>,
     /// A batch of followed records failed to apply, and the reader's cursor
     /// already covers it: the next follow reads the log again rather than
     /// resume from there.
@@ -237,6 +263,10 @@ struct Inner {
     since_floor: Vec<(u64, Vec<Record>)>,
     /// The commit of the last checkpoint staged; its floor publishes with the next commit.
     staged_checkpoint: u64,
+    /// Encodes each checkpoint's pages from the pages of the last one, so only
+    /// the content that changed is encoded and uploaded again; reset whenever
+    /// an upload fails or the floor state is replaced.
+    page_encoder: Arc<parking_lot::Mutex<cayenne_metastore_actions::PageEncoder>>,
     /// The checkpoint uploading beside the commits, and its commit. Its floor
     /// is recorded at the first commit after the upload finishes. A commit
     /// waits for the upload only once the head lists as many batches above its
@@ -251,6 +281,14 @@ struct Inner {
     /// next change to one of them made outside a deferred scope; another table's
     /// commit never publishes it.
     pending: Vec<Pending>,
+    /// The changes the commit in flight carries, while the head writer is lent to it.
+    in_flight: Option<group_commit::InFlight>,
+    /// The committed state, while [`Self::reader`] holds changes that have not
+    /// committed yet; `None` when it holds none. Reads that readers share are
+    /// served from it, so no reader sees a change before its commit.
+    committed: Option<Arc<DatasetStateReader>>,
+    /// Whether each buffered change committed, for the writes waiting on it.
+    outcomes: group_commit::BufferOutcomes,
     /// Commit every change when it is made, even inside a deferred scope.
     immediate: bool,
     /// Deletes the log's objects below its floor, off the commit path: at
@@ -266,6 +304,8 @@ struct Pending {
     /// Table ids, and `""` for changes no table owns.
     tables: std::collections::BTreeSet<String>,
     actions: Vec<Action>,
+    /// The [`group_commit::BufferOutcomes`] ids of the changes merged into it.
+    ids: Vec<u64>,
     /// The deferred scopes that buffered these changes, each once.
     scopes: Vec<Arc<crate::catalog::ScopeChanges>>,
 }
@@ -279,6 +319,35 @@ impl Pending {
     }
 }
 
+/// Sealed batches a catalog lets the head list before it checkpoints.
+///
+/// A checkpoint uploads every page of the state that changed since the last
+/// one, and a table's write buffer is part of that state: its entries hold the
+/// rows of the appends not yet moved to data files, and a flush replaces them
+/// all every few dozen commits. A checkpoint after each batch therefore writes
+/// most buffered rows a second time, megabytes every 64 commits, beside the
+/// commits that wait on the same store. Eight batches is one such upload per
+/// 512 commits at the batch record limit. A log that opens replays the batches
+/// above its floor: eight in the steady state, up to the 32 a commit lets an
+/// upload fall behind, and every record of a short run that sealed fewer.
+///
+/// A catalog whose head can list fewer than twice this many batches
+/// checkpoints at half of what it can list instead, so its batch index never
+/// fills first.
+pub const CHECKPOINT_AFTER_BATCHES: usize = 8;
+
+/// How many of a checkpoint's pages upload at once to a local directory.
+///
+/// A local store makes each page durable with a flush of the device, which the
+/// device takes one at a time. Many at once only form a queue, and the next
+/// commit's own flushes wait behind all of it; two keep the upload moving
+/// while a commit waits behind at most those two. An object store takes pages
+/// in parallel ([`object_store_occ::headlog::DEFAULT_PAGE_UPLOADS`]). Measured
+/// on one local disk; a directory on a network file system gets the same two,
+/// which its upload outlasts well within the batches a commit lets it fall
+/// behind.
+pub const LOCAL_CHECKPOINT_PAGE_UPLOADS: usize = 2;
+
 /// Head-log tuning for a native catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeCatalogConfig {
@@ -287,8 +356,12 @@ pub struct NativeCatalogConfig {
     /// Whether this catalog writes its logs or follows another instance's.
     pub access: Access,
     /// Sealed batches listed in the head before the catalog checkpoints at the
-    /// newest one.
+    /// newest one; at most half of what the head can list
+    /// (`HeadLogConfig::max_listed_batches`).
     pub checkpoint_after_batches: usize,
+    /// How many of a checkpoint's pages upload at once
+    /// ([`LOCAL_CHECKPOINT_PAGE_UPLOADS`] for a catalog on a local directory).
+    pub checkpoint_page_uploads: usize,
     /// How long checkpoints keep the evidence that resolves an uncertain commit.
     pub attempt_horizon: std::time::Duration,
     /// How long a log's batches, spilled records and checkpoints stay after a
@@ -332,8 +405,8 @@ impl Default for NativeCatalogConfig {
         Self {
             log: HeadLogConfig::default(),
             access: Access::Writer,
-            // One batch, so even short CDC runs checkpoint.
-            checkpoint_after_batches: 1,
+            checkpoint_after_batches: CHECKPOINT_AFTER_BATCHES,
+            checkpoint_page_uploads: object_store_occ::headlog::DEFAULT_PAGE_UPLOADS,
             attempt_horizon: object_store_occ::headlog::DEFAULT_ATTEMPT_HORIZON,
             retain_below_floor: object_store_occ::headlog::DEFAULT_RETENTION,
             reclaim_after: std::time::Duration::from_hours(1),
@@ -513,6 +586,41 @@ pub(crate) fn handed_over_message(dataset: &str, holder: Option<&str>) -> String
     )
 }
 
+/// Logged once when a graceful shutdown hands back what this instance wrote.
+pub(crate) fn shutdown_release_message(datasets: &[String]) -> String {
+    format!(
+        "Released writing of {} for shutdown, so another instance sharing the state location can take over.",
+        describe_datasets(datasets)
+    )
+}
+
+/// Logged when a graceful shutdown could not hand back a writer lease.
+pub(crate) fn shutdown_release_failed_message(datasets: &[String], cause: &str) -> String {
+    format!(
+        "Failed to hand back writing of {} for shutdown, so another instance sharing the state location takes over only once this instance's lease expires. Cause: {cause}",
+        describe_datasets(datasets)
+    )
+}
+
+/// The refusal of a change to a dataset whose instance is shutting down.
+pub(crate) fn shutting_down_message(dataset: &str) -> String {
+    format!(
+        "{} accepts no change because this instance is shutting down.",
+        subject(dataset)
+    )
+}
+
+fn describe_datasets(datasets: &[String]) -> String {
+    let count = datasets.len();
+    let noun = if count == 1 { "dataset" } else { "datasets" };
+    let names = datasets
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{count} Cayenne {noun} ({names})")
+}
+
 /// *Took over writing* (#16245).
 pub(crate) fn took_over_message(dataset: &str, location: &str) -> String {
     format!(
@@ -630,6 +738,23 @@ mod commit_outcome_message_tests {
         assert_eq!(
             handed_over_message("orders", Some("pod-b")),
             "Dataset 'orders' (cayenne) is now written by instance 'pod-b'. This instance keeps serving queries, and takes over again if that instance stops."
+        );
+        let datasets = ["orders".to_owned(), "customers".to_owned()];
+        assert_eq!(
+            super::shutdown_release_message(&datasets[..1]),
+            "Released writing of 1 Cayenne dataset ('orders') for shutdown, so another instance sharing the state location can take over."
+        );
+        assert_eq!(
+            super::shutdown_release_message(&datasets),
+            "Released writing of 2 Cayenne datasets ('orders', 'customers') for shutdown, so another instance sharing the state location can take over."
+        );
+        assert_eq!(
+            super::shutdown_release_failed_message(&datasets, "timed out"),
+            "Failed to hand back writing of 2 Cayenne datasets ('orders', 'customers') for shutdown, so another instance sharing the state location takes over only once this instance's lease expires. Cause: timed out"
+        );
+        assert_eq!(
+            super::shutting_down_message("orders"),
+            "Dataset 'orders' (cayenne) accepts no change because this instance is shutting down."
         );
         assert_eq!(
             took_over_message("orders", "s3://bucket/state"),

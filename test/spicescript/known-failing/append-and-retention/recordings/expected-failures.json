@@ -26,54 +26,6 @@
     },
     {
       "run": "append-iso-day",
-      "who": "day-text-time-column",
-      "key": "refresh: events",
-      "kind": "other",
-      "signature": "refresh of 'events' failed: Failed to parse ISO8601 timestamp '2031-05-01' from time column",
-      "group": "append-and-retention"
-    },
-    {
-      "run": "append-iso-day",
-      "who": "day-text-time-column",
-      "key": "query: SELECT * FROM events #2",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 4, actual: 2 }",
-      "group": "append-and-retention"
-    },
-    {
-      "run": "append-iso-day",
-      "who": "day-text-time-column",
-      "key": "refresh: events #2",
-      "kind": "error",
-      "signature": "refresh of 'events' did not finish within <duration> (status: Error)",
-      "group": "append-and-retention"
-    },
-    {
-      "run": "append-iso-day",
-      "who": "day-text-time-column",
-      "key": "query: SELECT * FROM events #3",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 5, actual: 2 }",
-      "group": "append-and-retention"
-    },
-    {
-      "run": "append-iso-day",
-      "who": "day-text-time-column",
-      "key": "refresh: events #3",
-      "kind": "error",
-      "signature": "refresh of 'events' did not finish within <duration> (status: Error)",
-      "group": "append-and-retention"
-    },
-    {
-      "run": "append-iso-day",
-      "who": "day-text-time-column",
-      "key": "query: SELECT * FROM events #4",
-      "kind": "wrong-answer",
-      "signature": "answer differs from the expected one: RowCountMismatch { expected: 6, actual: 2 }",
-      "group": "append-and-retention"
-    },
-    {
-      "run": "append-iso-day",
       "who": "object-native",
       "key": "query: SELECT * FROM events #2",
       "kind": "wrong-answer",

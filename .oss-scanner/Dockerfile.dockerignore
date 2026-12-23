@@ -1,0 +1,4 @@
+# Docker reads this file instead of the root .dockerignore when it builds
+# .oss-scanner/Dockerfile. The root file keeps test/ out of the runtime images;
+# a scan needs the whole checkout, with its fixtures and its git history.
+target/

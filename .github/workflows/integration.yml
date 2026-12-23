@@ -90,6 +90,12 @@ jobs:
       # after the merge reports the same commit.
       source_changes: ${{ (github.event_name == 'push' && steps.check_sources.outputs.relevant_changes == 'true') || github.event_name == 'workflow_dispatch' }}
       source_versions_matrix: ${{ steps.source_versions.outputs.matrix }}
+      # Whether `test-github` runs: the tests that call the live GitHub API share one
+      # concurrency group across the repository, so they run in the merge queue only
+      # for a change to the GitHub connector or its tests, and otherwise on every
+      # trunk_tests.yml run (integration_github.yml). A manual run that updates
+      # snapshots or runs every test includes them.
+      github_changes: ${{ steps.check_github.outputs.relevant_changes == 'true' || github.event.inputs.update_snapshots == 'always' || github.event.inputs.run_all_tests == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -99,6 +105,23 @@ jobs:
       - name: Check for code changes
         id: check
         uses: $/.github/actions/check-code-changes
+
+      - name: Check for GitHub connector changes
+        id: check_github
+        if: github.event_name == 'push' || github.event_name == 'merge_group'
+        uses: $/.github/actions/check-code-changes
+        with:
+          # Keep equal to the list in e2e_test_ci.yml's check_changes.
+          filters: |
+            code_changes:
+              - 'crates/data-connectors/connector-github/**'
+              - 'crates/data-connectors/connector-graphql/**'
+              - 'crates/token_provider/src/github_app_token.rs'
+              - 'crates/runtime-object-store/src/store/github.rs'
+              - 'crates/runtime/tests/github/**'
+              - 'crates/runtime/tests/snapshots/integration__test_github_*.snap'
+              - 'test/github/**'
+              - '.github/workflows/integration_github.yml'
 
       - name: Check for federated source changes
         id: check_sources
@@ -560,6 +583,17 @@ jobs:
           DATABRICKS_CLUSTER_WAIT_SECONDS: '720'
         run: bash .github/scripts/databricks_cluster.sh wait
 
+      # The s3, cayenne, results cache and pods watcher tests read the public demo datasets
+      # bucket. Nothing in this repository controls what that bucket serves, so
+      # the job fails here, before any test runs, unless every object under every pinned prefix is
+      # the one in .github/ci-cache/demo-datasets.json. There is no fallback. The tests read the
+      # bucket again afterwards, so this narrows the window for a changed object rather than
+      # closing it; the pins stay the one place to update (.github/ci-cache/README.md).
+      - name: Verify the demo datasets
+        if: needs.check_changes.outputs.relevant_changes == 'true'
+        timeout-minutes: 20
+        run: python3 .github/scripts/verify_demo_datasets.py verify
+
       - name: Run integration test
         if: needs.check_changes.outputs.relevant_changes == 'true'
         # 13.1 minutes at most across the three partitions (run 36019894787, part 2,
@@ -836,6 +870,7 @@ jobs:
           RELEVANT_CHANGES: ${{ needs.check_changes.outputs.relevant_changes }}
           PARTITIONS_RESULT: ${{ needs.test-partitions.result }}
           GITHUB_RESULT: ${{ needs.test-github.result }}
+          GITHUB_CHANGES: ${{ needs.check_changes.outputs.github_changes }}
         run: |
           set -euo pipefail
           if [ "$CHANGE_CHECK_RESULT" != success ]; then
@@ -844,7 +879,9 @@ jobs:
           fi
           [ "$RELEVANT_CHANGES" = true ] || exit 0
           ok=true
-          if [ "$GITHUB_RESULT" != success ]; then
+          # The GitHub tests run here only for a GitHub connector change; trunk_tests.yml
+          # runs them otherwise (integration_github.yml).
+          if [ "$GITHUB_CHANGES" = true ] && [ "$GITHUB_RESULT" != success ]; then
             echo "::error::'GitHub Connector Integration Tests' concluded '$GITHUB_RESULT'. Its log names the failing tests."
             ok=false
           fi
@@ -890,6 +927,7 @@ jobs:
           RELEVANT_CHANGES: ${{ needs.check_changes.outputs.relevant_changes }}
           PARTITIONS_RESULT: ${{ needs.test-partitions.result }}
           GITHUB_RESULT: ${{ needs.test-github.result }}
+          GITHUB_CHANGES: ${{ needs.check_changes.outputs.github_changes }}
         run: |
           set -euo pipefail
           if [ "$CHANGE_CHECK_RESULT" != success ]; then
@@ -898,7 +936,9 @@ jobs:
           fi
           [ "$RELEVANT_CHANGES" = true ] || exit 0
           ok=true
-          if [ "$GITHUB_RESULT" != success ]; then
+          # The GitHub tests run here only for a GitHub connector change; trunk_tests.yml
+          # runs them otherwise (integration_github.yml).
+          if [ "$GITHUB_CHANGES" = true ] && [ "$GITHUB_RESULT" != success ]; then
             echo "::error::'GitHub Connector Integration Tests' concluded '$GITHUB_RESULT'. Its log names the failing tests."
             ok=false
           fi
@@ -944,6 +984,7 @@ jobs:
           RELEVANT_CHANGES: ${{ needs.check_changes.outputs.relevant_changes }}
           PARTITIONS_RESULT: ${{ needs.test-partitions.result }}
           GITHUB_RESULT: ${{ needs.test-github.result }}
+          GITHUB_CHANGES: ${{ needs.check_changes.outputs.github_changes }}
         run: |
           set -euo pipefail
           if [ "$CHANGE_CHECK_RESULT" != success ]; then
@@ -952,7 +993,9 @@ jobs:
           fi
           [ "$RELEVANT_CHANGES" = true ] || exit 0
           ok=true
-          if [ "$GITHUB_RESULT" != success ]; then
+          # The GitHub tests run here only for a GitHub connector change; trunk_tests.yml
+          # runs them otherwise (integration_github.yml).
+          if [ "$GITHUB_CHANGES" = true ] && [ "$GITHUB_RESULT" != success ]; then
             echo "::error::'GitHub Connector Integration Tests' concluded '$GITHUB_RESULT'. Its log names the failing tests."
             ok=false
           fi
@@ -981,7 +1024,13 @@ jobs:
           [ "$ok" = true ]
 
   upload-integration-snapshots:
-    environment: secret-free
+    # Pushes the snapshots the test jobs archived and opens their PR. The test jobs hold no
+    # write token. On trunk and release branches this job pushes as the benchmark snapshot
+    # GitHub App, like push-snapshots in testoperator_run_bench.yml: GITHUB_TOKEN has no
+    # `workflows` permission, so GitHub refuses it a new branch from a release commit, whose
+    # workflow files differ from trunk's. Key Vault holds the app's private key and signs the
+    # app's JWT. Other branches push with GITHUB_TOKEN.
+    environment: bench-snapshots
     name: Upload Integration Snapshots
     if: github.event.inputs.update_snapshots == 'always'
     # A checkout, a commit and a push.
@@ -993,10 +1042,10 @@ jobs:
       - test-github
       - test-runtime-partition
     permissions:
-      contents: write
-      pull-requests: write
-      # Approves the snapshot PR's held pull_request runs.
-      actions: write
+      contents: write  # pushes a snapshot branch with GITHUB_TOKEN
+      pull-requests: write  # and opens or auto-merges its PR
+      actions: write  # approves the held runs of its snapshot PR
+      id-token: write  # signs in to Azure to sign the snapshot app's JWT
     # GitHub-hosted (a fresh VM per job): the self-hosted pool just ran the
     # branch's tests, and this is the job that holds the write token.
     runs-on: ubuntu-latest
@@ -1028,158 +1077,97 @@ jobs:
           git config --global user.name 'Spice Snapshot Update Bot'
           git config --global user.email 'spiceaibot@spice.ai'
 
+      - name: Get a snapshot app token
+        id: app_token
+        if: steps.download_snapshots.outcome == 'success' && (github.ref_name == 'trunk' || startsWith(github.ref_name, 'release/'))
+        env:
+          APP_ID: ${{ vars.BENCH_SNAPSHOT_APP_ID }}
+          AZURE_CLIENT_ID: ${{ vars.BENCH_SNAPSHOT_AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.BENCH_SNAPSHOT_AZURE_TENANT_ID }}
+          KEY_VAULT: ${{ vars.BENCH_SNAPSHOT_KEY_VAULT }}
+          KEY_NAME: ${{ vars.BENCH_SNAPSHOT_KEY_NAME }}
+        run: |
+          set -euo pipefail
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          # Sets <variable> to the value at <jq path> in <response> and masks it. On a
+          # failure it prints only the response's error fields: a successful response
+          # carries a credential.
+          need() { # <variable> <response> <jq path> <what failed>
+            local value
+            value="$(jq -r "$3 // empty" <<<"$2" 2>/dev/null || true)"
+            if [ -z "${value}" ]; then
+              echo "::error::$4: $(jq -c '{error, error_description, message}' <<<"$2" 2>/dev/null || echo 'no JSON response')"
+              exit 1
+            fi
+            echo "::add-mask::${value}"
+            printf -v "$1" '%s' "${value}"
+          }
+          gh_api() { curl -sS -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${jwt}" "$@"; }
+
+          resp="$(curl -sS --get -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            --data-urlencode "audience=api://AzureADTokenExchange" "${ACTIONS_ID_TOKEN_REQUEST_URL}")"
+          need oidc "${resp}" .value "GitHub issued no OIDC token"
+          resp="$(curl -sS "https://login.microsoftonline.com/${AZURE_TENANT_ID}/oauth2/v2.0/token" \
+            --data-urlencode "client_id=${AZURE_CLIENT_ID}" \
+            --data-urlencode "scope=https://vault.azure.net/.default" \
+            --data-urlencode "grant_type=client_credentials" \
+            --data-urlencode "client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer" \
+            --data-urlencode "client_assertion=${oidc}")"
+          need vault_token "${resp}" .access_token "Azure refused this job's federated sign-in"
+
+          now="$(date +%s)"
+          unsigned="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url).$(jq -cjn --arg iss "${APP_ID}" --argjson now "${now}" \
+            '{iat: ($now - 60), exp: ($now + 540), iss: $iss}' | b64url)"
+          digest="$(printf '%s' "${unsigned}" | openssl dgst -sha256 -binary | b64url)"
+          resp="$(curl -sS -X POST "https://${KEY_VAULT}.vault.azure.net/keys/${KEY_NAME}/sign?api-version=7.4" \
+            -H "Authorization: Bearer ${vault_token}" -H "Content-Type: application/json" \
+            -d "$(jq -cn --arg value "${digest}" '{alg: "RS256", value: $value}')")"
+          need signature "${resp}" .value "Key Vault refused to sign the app JWT"
+          jwt="${unsigned}.${signature//=/}"
+          echo "::add-mask::${jwt}"
+
+          resp="$(gh_api "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/installation")"
+          installation="$(jq -r '.id // empty' <<<"${resp}")"
+          if [ -z "${installation}" ]; then
+            echo "::error::The snapshot app is not installed on ${GITHUB_REPOSITORY}: $(jq -c '{message}' <<<"${resp}")"
+            exit 1
+          fi
+          resp="$(gh_api -X POST "${GITHUB_API_URL}/app/installations/${installation}/access_tokens" \
+            -d "$(jq -cn --arg repo "${GITHUB_REPOSITORY#*/}" \
+              '{repositories: [$repo], permissions: {contents: "write", workflows: "write", pull_requests: "write", actions: "write"}}')")"
+          need token "${resp}" .token "GitHub refused an installation token"
+          echo "token=${token}" >> "${GITHUB_OUTPUT}"
+
       - name: Push snapshots to branch
         if: steps.download_snapshots.outcome == 'success'
         timeout-minutes: 10
         uses: $/.github/actions/push-snap-changes
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ steps.app_token.outputs.token || secrets.GITHUB_TOKEN }}
 
       - name: No snapshot changes detected
         if: steps.download_snapshots.outcome != 'success'
         run: echo "No snapshot artifacts were uploaded; skipping snapshot update."
 
+  # The Rust `github::` tests call the live GitHub API, so they run here only for a
+  # change to the GitHub connector or its tests (`github_changes`); trunk_tests.yml runs
+  # them on every run. See integration_github.yml.
   test-github:
-    name: GitHub Connector Integration Tests
+    name: GitHub Connector
     needs: [build, check_changes]
-    if: needs.check_changes.outputs.relevant_changes == 'true'
-    runs-on: spiceai-dev-runners
-    # Slowest successful job from 2026-08-20 to 2026-09-25 (UTC): 12.8 min (run
-    # 34948795744). The two bounded steps below sum to 32, and everything else
-    # in the job has taken at most 4.7 min in the same window.
-    timeout-minutes: 40
-    # The Entra app that signs the organization App token trusts this environment.
-    environment: ci
+    if: needs.check_changes.outputs.relevant_changes == 'true' && needs.check_changes.outputs.github_changes == 'true'
+    uses: ./.github/workflows/integration_github.yml
+    with:
+      integration: caller
+      live_smoke: false
+      update_snapshots: ${{ github.event.inputs.update_snapshots || 'no' }}
+    # The called job's own permissions, which a caller must grant.
     permissions:
       id-token: write
-      # GitHub's GraphQL stargazers connection rejects contents: read, including
-      # read-all. The read query requires contents: write on GITHUB_TOKEN.
-      # Reproduction: https://github.com/spiceai/spiceai/actions/runs/34186688336
+      # GitHub's GraphQL stargazers connection rejects contents: read (integration_github.yml).
       contents: write
-    # Shared with the live E2E smoke test: API quotas span processes and runs.
-    concurrency:
-      group: github-connector-live-api
-      queue: max
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 1
-
-      - name: Test GitHub permission diagnostics
-        run: python3 -m unittest discover -s test/github -p test_permissions.py -v
-
-      - name: Verify GitHub API permissions
-        timeout-minutes: 2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 test/github/check_permissions.py --artifacts github-api-results
-
-      - name: Set up Rust
-        uses: $/.github/actions/setup-rust
-
-      - name: Get RustFS credentials
-        id: rustfs
-        if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: $/.github/actions/rustfs-credentials
-        with:
-          endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
-          duration-seconds: '2400'
-          export-env: 'false'
-
-      - name: Set up MinIO client
-        if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: $/.github/actions/setup-minio
-        with:
-          minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
-          minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
-          minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
-          minio_session_token: ${{ steps.rustfs.outputs.session-token }}
-
-      - name: Download GitHub test archive from local MinIO
-        if: env.HAS_RUSTFS_ACCESS == 'true'
-        env:
-          MINIO_ENDPOINT: ${{ vars.TEST_MINIO_ENDPOINT }}
-        run: |
-          set -euo pipefail
-          : "${MINIO_ENDPOINT:?TEST_MINIO_ENDPOINT is required to download GitHub test archive}"
-          mkdir -p ./integration_tests
-          bash .github/scripts/mc_cp.sh "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
-
-      - name: Download GitHub test archive
-        if: env.HAS_RUSTFS_ACCESS != 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: integration-tests-archive
-          path: ./integration_tests
-
-      - name: Set up Nextest
-        uses: $/.github/actions/setup-nextest
-
-      - name: Set up Github Token
-        if: needs.check_changes.outputs.relevant_changes == 'true'
-        uses: $/.github/actions/key-vault-app-token
-        id: github-app-token
-        with:
-          app-id: ${{ vars.ORG_MEMBERS_GITHUB_APP_ID }}
-          installation-id: ${{ vars.ORG_MEMBERS_GITHUB_INSTALLATION_ID }}
-          key-id: ${{ vars.ORG_MEMBERS_KEY_ID }}
-          azure-client-id: ${{ vars.ORG_MEMBERS_AZURE_CLIENT_ID }}
-          azure-tenant-id: ${{ vars.ORG_MEMBERS_AZURE_TENANT_ID }}
-          repositories: spiceai
-          permissions: '{"members": "read", "metadata": "read"}'
-
-      - name: Run every GitHub connector integration test
-        timeout-minutes: 30
-        env:
-          INSTA_UPDATE: ${{ github.event.inputs.update_snapshots }}
-          SPICE_GITHUB_TEST_REQUIRED: '1'
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_ORG_TOKEN: ${{ steps.github-app-token.outputs.token }}
-          INSTA_WORKSPACE_ROOT: ${{ github.workspace }}
-          CARGO_MANIFEST_DIR: ${{ github.workspace }}
-          # The connector signs the same App's JWT through Key Vault, as the Entra app.
-          GITHUB_APP_KMS_CLIENT_ID: ${{ vars.ORG_MEMBERS_GITHUB_APP_ID }}
-          GITHUB_APP_KMS_INSTALLATION_ID: ${{ vars.ORG_MEMBERS_GITHUB_INSTALLATION_ID }}
-          GITHUB_APP_KMS_KEY: ${{ vars.ORG_MEMBERS_KEY_ID }}
-          AZURE_TENANT_ID: ${{ vars.ORG_MEMBERS_AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ vars.ORG_MEMBERS_AZURE_CLIENT_ID }}
-        run: |
-          cargo nextest run --workspace-remap "${PWD}" \
-            --archive-file ./integration_tests/integration_tests.tar.zst \
-            --test-threads 1 -E 'binary_id(=runtime::integration) & test(/^github::/)'
-
-      # Pull request and merge-queue checks keep no diagnostic artifacts.
-      - name: Upload GitHub permission diagnostics
-        if: always() && github.event_name != 'pull_request' && github.event_name != 'merge_group'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: github-api-permissions
-          path: github-api-results/
-
-      - name: Upload integration snapshots artifact
-        id: create_snapshot_archive
-        if: github.event.inputs.update_snapshots == 'always' && needs.check_changes.outputs.relevant_changes == 'true'
-        run: |
-          git diff --name-only -- '*.snap' > snapshot-files
-          git ls-files -o --exclude-standard -- '*.snap' >> snapshot-files
-          if [ -s snapshot-files ]; then
-            tr '\n' '\0' < snapshot-files > snapshot-files-0
-            tar --null -czf integration-snapshots-part-github.tar.gz --files-from snapshot-files-0
-            echo "created=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No snapshot files found"
-            echo "created=false" >> "$GITHUB_OUTPUT"
-          fi
-          rm -f snapshot-files snapshot-files-0
-        shell: bash
-      - name: Store integration snapshots artifact
-        if: github.event.inputs.update_snapshots == 'always' && steps.create_snapshot_archive.outputs.created == 'true' && needs.check_changes.outputs.relevant_changes == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: integration-snapshots-part-github
-          path: integration-snapshots-part-github.tar.gz
-          retention-days: 1
+      actions: read
+    secrets: inherit
 
   test-aws-sdk:
     name: AWS SDK Integration Tests

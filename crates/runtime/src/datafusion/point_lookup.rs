@@ -107,8 +107,10 @@ pub(crate) const SKIPPABLE_RULES: &[&str] = &[
     "PushdownSort",
     "EmptyHashJoinExecPhysicalOptimization",
     "CayenneDynamicFilterSharing",
+    "CayenneTopKFileOrder",
     "CayenneMaintainedAggregateRewriter",
     "CayenneStatsAggregateRewriter",
+    "CayenneFileAggregateCacheRewriter",
     "CayenneAntiJoinSortMergeRewriter",
 ];
 
@@ -154,8 +156,9 @@ pub(crate) async fn create_physical_plan(
     session: &mut SessionState,
     plan: &LogicalPlan,
     point_lookup: Option<PointLookup>,
+    engine: Option<&dyn data_accelerator_api::DataAccelerator>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    create_physical_plan_by_phase(session, plan, point_lookup, None)
+    create_physical_plan_by_phase(session, plan, point_lookup, engine)
         .await
         .map_err(PlanningError::into_inner)
 }
@@ -188,6 +191,8 @@ impl PlanningError {
 }
 
 /// Preserve the boundary before a provider's physical planning can perform I/O.
+/// The returned plan's scans were captured while every table still had the schema `plan` is
+/// bound to, so a schema change after this call does not change its answer.
 pub(super) async fn create_physical_plan_by_phase(
     session: &mut SessionState,
     plan: &LogicalPlan,
@@ -1269,7 +1274,7 @@ mod tests {
             .create_physical_plan(&plan)
             .await
             .expect("full plan");
-        let lean = create_physical_plan(&mut ctx.state(), &plan, lookup)
+        let lean = create_physical_plan(&mut ctx.state(), &plan, lookup, None)
             .await
             .expect("lean plan");
         assert_eq!(
@@ -1386,7 +1391,7 @@ mod tests {
                     .create_physical_plan(&plan)
                     .await
                     .unwrap_or_else(|e| panic!("full plan {sql} over {regions:?}: {e}"));
-                let lean = create_physical_plan(&mut ctx.state(), &plan, lookup)
+                let lean = create_physical_plan(&mut ctx.state(), &plan, lookup, None)
                     .await
                     .unwrap_or_else(|e| panic!("lean plan {sql} over {regions:?}: {e}"));
                 assert_eq!(

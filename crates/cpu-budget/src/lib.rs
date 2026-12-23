@@ -946,6 +946,10 @@ impl CpuBudget {
                 "interactive_query_worker_threads",
                 self.interactive_query_worker_threads(),
             ),
+            (
+                "ingest_runtime_worker_threads",
+                self.ingest_runtime_worker_threads(),
+            ),
             ("target_partitions", self.default_target_partitions()),
             ("scan_split_concurrency", self.scan_split_concurrency()),
             ("vortex_parallelism", self.vortex_parallelism()),
@@ -958,6 +962,10 @@ impl CpuBudget {
             (
                 "cayenne_compaction_permits",
                 self.cayenne_compaction_permits(),
+            ),
+            (
+                "cayenne_compaction_merge_groups",
+                self.cayenne_compaction_merge_groups(),
             ),
             (
                 "cayenne_upload_concurrency",
@@ -1395,16 +1403,23 @@ impl CpuBudget {
         if reserved == 0 { 1 } else { reserved }
     }
 
-    /// Worker threads for the interactive query runtime, which runs queries
-    /// that read a bounded set of rows by primary key apart from the analytical
-    /// queries on the `cpu` runtime: a fifth of the cores, at least two. A key
-    /// lookup costs milliseconds of CPU, so a few threads keep up with a high
-    /// lookup rate, and they are runnable beside the `cpu` runtime's rather
-    /// than queued behind its tasks.
+    /// Worker threads for the interactive query runtime, which plans uncached SQL
+    /// to classify it and runs the queries that read a bounded set of rows by
+    /// primary key, so a lookup does not queue behind the `cpu` runtime's
+    /// analytical tasks. Sized like the other dedicated runtimes, because lookups
+    /// alone can be a pod's whole load, and never below two, so one long poll
+    /// cannot stall every lookup.
     #[must_use]
     pub const fn interactive_query_worker_threads(&self) -> usize {
-        let threads = self.cores / 5;
+        let threads = self.dedicated_runtime_worker_threads();
         if threads < 2 { 2 } else { threads }
+    }
+
+    /// Staged OTLP lanes, Vortex encoders and commits share up to ten workers
+    /// across all datasets. No workers are reserved for commits.
+    #[must_use]
+    pub fn ingest_runtime_worker_threads(&self) -> usize {
+        self.dedicated_runtime_worker_threads().min(10)
     }
 
     /// PostgreSQL initial-snapshot connections: one per `pages_per_reader`
@@ -1517,6 +1532,27 @@ impl CpuBudget {
     #[must_use]
     pub const fn cayenne_compaction_permits(&self) -> usize {
         self.cores
+    }
+
+    /// Most merge groups one Cayenne compaction pass encodes side by side: a
+    /// sixth of the cores, from 1 to 4.
+    ///
+    /// A pass's merge and encode run on one writer, at about a core's worth of
+    /// input per second whatever the pass picked, so under sustained ingest the
+    /// writer, not the pick, bounds how fast small files are merged. Each group
+    /// costs roughly what a pass costs today, about four cores at peak, so a
+    /// sixth of the cores leaves most of them to ingest and queries; four
+    /// groups already cover a pick of the most files one merge takes.
+    #[must_use]
+    pub const fn cayenne_compaction_merge_groups(&self) -> usize {
+        let groups = self.cores / 6;
+        if groups < 1 {
+            1
+        } else if groups > 4 {
+            4
+        } else {
+            groups
+        }
     }
 
     /// Default multipart-upload fan-out for a Cayenne table.
@@ -1770,6 +1806,27 @@ mod tests {
             assert_eq!(
                 smt_budget(cores, cores, cores).cayenne_keeps_small_tables_compacted(),
                 keeps,
+                "{cores} cores"
+            );
+        }
+    }
+
+    #[test]
+    fn cayenne_compaction_merge_groups_are_a_sixth_of_the_cores_from_one_to_four() {
+        for (cores, groups) in [
+            (1, 1),
+            (5, 1),
+            (6, 1),
+            (11, 1),
+            (12, 2),
+            (18, 3),
+            (23, 3),
+            (24, 4),
+            (64, 4),
+        ] {
+            assert_eq!(
+                budget(cores).cayenne_compaction_merge_groups(),
+                groups,
                 "{cores} cores"
             );
         }
@@ -2772,7 +2829,7 @@ mod tests {
 
     /// The claim in `configured_above_ceiling_warning` is that lowering changes
     /// no pool size — not that every pool equals the core budget, which is false
-    /// and was what the message said. Four of the sixteen derived quantities
+    /// and was what the message said. Several derived quantities
     /// diverge from `cores` at `cores = 3`, and a reword checked only against
     /// `derived_sizing()` being *unchanged* cannot see that, because unchanged
     /// and equal are different properties. This pins the divergence itself, so
@@ -2797,8 +2854,10 @@ mod tests {
             vec![
                 ("dedicated_runtime_worker_threads", 2),
                 ("interactive_query_worker_threads", 2),
+                ("ingest_runtime_worker_threads", 2),
                 ("max_concurrent_queries", 12),
                 ("cayenne_encode_permits", 1),
+                ("cayenne_compaction_merge_groups", 1),
             ],
             "a pool that stops tracking `cores` belongs in this list, and any message \
              saying \"every pool at N cores\" is wrong while the list is non-empty"
@@ -3223,6 +3282,8 @@ mod tests {
                     b.cores(),
                     b.main_runtime_worker_threads(),
                     b.dedicated_runtime_worker_threads(),
+                    b.interactive_query_worker_threads(),
+                    b.ingest_runtime_worker_threads(),
                     b.target_partitions(),
                     b.cayenne_encode_permits(),
                     b.cayenne_write_concurrency_ceiling(),
@@ -3236,13 +3297,13 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                //  cores main dedicated partitions encode wc pool embed duckdb
-                vec![1, 1, 1, 1, 1, 1, 2, 1, 1],
-                vec![2, 2, 1, 2, 1, 2, 2, 2, 2],
-                vec![4, 4, 3, 4, 2, 4, 4, 4, 4],
-                vec![16, 16, 15, 16, 12, 16, 16, 16, 16],
-                vec![64, 64, 63, 64, 48, 64, 32, 64, 64],
-                vec![384, 384, 383, 384, 288, 384, 32, 384, 384],
+                //  cores main dedicated interactive ingest partitions encode wc pool embed duckdb
+                vec![1, 1, 1, 2, 1, 1, 1, 1, 2, 1, 1],
+                vec![2, 2, 1, 2, 1, 2, 1, 2, 2, 2, 2],
+                vec![4, 4, 3, 3, 3, 4, 2, 4, 4, 4, 4],
+                vec![16, 16, 15, 15, 10, 16, 12, 16, 16, 16, 16],
+                vec![64, 64, 63, 63, 10, 64, 48, 64, 32, 64, 64],
+                vec![384, 384, 383, 383, 10, 384, 288, 384, 32, 384, 384],
             ]
         );
     }
@@ -3462,11 +3523,13 @@ mod tests {
             "main_runtime_worker_threads",
             "dedicated_runtime_worker_threads",
             "interactive_query_worker_threads",
+            "ingest_runtime_worker_threads",
             "target_partitions",
             "max_concurrent_queries",
             "cayenne_encode_permits",
             "cayenne_write_concurrency_ceiling",
             "cayenne_compaction_permits",
+            "cayenne_compaction_merge_groups",
             "cayenne_upload_concurrency",
             "cayenne_max_concurrent_file_scans",
             "metastore_pool_connections",

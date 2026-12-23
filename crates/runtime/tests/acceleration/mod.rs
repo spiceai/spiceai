@@ -37,12 +37,14 @@ mod pk_insert_semantics;
 mod newest_by_time;
 mod on_conflict_cayenne;
 mod on_conflict_options;
+mod on_zero_results_projection;
 mod on_zero_results_retention;
 mod on_zero_results_subqueries;
 mod partition_by_cayenne;
 mod refresh;
 mod reload_file_accelerated;
 mod retention_cayenne;
+mod retention_time_column_names;
 mod settings_change_cayenne;
 #[cfg(feature = "snapshots")]
 mod snapshot_lock_contention;

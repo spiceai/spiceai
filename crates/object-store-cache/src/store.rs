@@ -252,7 +252,7 @@ impl CachedObjectStore {
         // fails every later check.
         let stamp = self.cache.stamp(&self.ns, location);
         let record = self.record(location);
-        let pin = record.as_deref().map(Pin::of_stored).unwrap_or_default();
+        let pin = record.as_deref().map_or_default(Pin::of_stored);
         let mut read = self.pinned(location, pin, stamp);
         let (size, range, first, served) = if let Some(size) = read.size {
             let range = match &options.range {
@@ -321,6 +321,7 @@ impl CachedObjectStore {
         let Served {
             parts,
             fetched_meta,
+            warm,
             ..
         } = served;
         let stored = record.filter(|r| r.size == Some(size));
@@ -354,6 +355,9 @@ impl CachedObjectStore {
         if !self.cache.is_current(&read.stamp) {
             return self.pass(location, options).await;
         }
+        // The first chunk is counted here, before the body returns it: a read
+        // the checks above sent to the store is counted there instead, once.
+        self.cache.count_served(&parts, warm);
         let rest = Remaining {
             read: Arc::new(read),
             next: first,
@@ -381,8 +385,7 @@ impl CachedObjectStore {
         let pin = self
             .record(location)
             .as_deref()
-            .map(Pin::of_stored)
-            .unwrap_or_default();
+            .map_or_default(Pin::of_stored);
         let mut read = self.pinned(location, pin, stamp);
         // No size known: the first range's GET tells it.
         let mut probed = None;
@@ -422,20 +425,58 @@ impl CachedObjectStore {
         if !self.cache.is_current(&read.stamp) {
             return self.pass_ranges(location, ranges).await;
         }
+        for s in &served {
+            self.cache.count_served(&s.parts, s.warm);
+        }
         Ok(served.into_iter().map(|s| concat(s.parts)).collect())
     }
 
     /// Passes a read to the store, its bytes streamed from the store and
-    /// none admitted, counted as a bypass.
+    /// none admitted, counted as a bypass. The bytes of a cacheable path are
+    /// counted as read from the store as its stream yields them. Every caller
+    /// passes a read before handing out any of its bytes, so a read is
+    /// counted here or as served, never both.
     async fn pass(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         self.cache.count_bypass();
-        self.inner.get_opts(location, options).await
+        let mut result = self.inner.get_opts(location, options).await;
+        if let Ok(got) = &mut result
+            && (self.cacheable)(location)
+        {
+            let payload = std::mem::replace(
+                &mut got.payload,
+                GetResultPayload::Stream(stream::empty().boxed()),
+            );
+            got.payload = match payload {
+                GetResultPayload::Stream(body) => {
+                    let cache = Arc::clone(&self.cache);
+                    GetResultPayload::Stream(
+                        body.inspect_ok(move |bytes| cache.count_passed(bytes.len() as u64))
+                            .boxed(),
+                    )
+                }
+                // A file body is read by the caller, unobserved: counted by
+                // the range the store reports.
+                file @ GetResultPayload::File(..) => {
+                    self.cache
+                        .count_passed(got.range.end.saturating_sub(got.range.start));
+                    file
+                }
+            };
+        }
+        result
     }
 
     /// [`CachedObjectStore::pass`] for `get_ranges`.
     async fn pass_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         self.cache.count_bypass();
-        self.inner.get_ranges(location, ranges).await
+        let result = self.inner.get_ranges(location, ranges).await;
+        if let Ok(got) = &result
+            && (self.cacheable)(location)
+        {
+            self.cache
+                .count_passed(got.iter().map(|b| b.len() as u64).sum());
+        }
+        result
     }
 
     /// A read of `location` pinned to `pin`, of the size it names (none
@@ -629,7 +670,10 @@ impl Remaining {
                 };
                 *failed = read.is_err();
                 futures::future::ready(Some(match read {
-                    Ok(served) => Ok(served.parts),
+                    Ok(served) => {
+                        checked.cache.count_served(&served.parts, served.warm);
+                        Ok(served.parts)
+                    }
                     Err(ReadError::Store(e)) => Err(e),
                     Err(ReadError::Changed) => Err(changed_error(&path)),
                 }))

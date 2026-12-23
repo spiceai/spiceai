@@ -16,8 +16,8 @@
 //! fixtures, standalone engines, SQLLancer corpus, reports).
 //!
 //! Standalone engines (`standalone_engines`) are out-of-Spice oracles
-//! (`duckdb` / `rusqlite` / chDB). Spice accelerators under test are Cayenne
-//! here and DuckDB/SQLite accelerators in `runtime`’s `result_correctness` test.
+//! (`duckdb` / `rusqlite` / chDB). The Spice accelerator under test is Cayenne,
+//! here and in `runtime-http`’s `result_correctness` test.
 //!
 //! Not used by Criterion `vs_duckdb_*` / `vs_chdb_*` performance benches.
 //! See `tests/correctness/README.md`.
@@ -719,12 +719,14 @@ impl CayenneHarness {
         use cayenne::optimizer_rules::{
             CayenneAntiJoinSortMergeRewriter, CayenneDynamicFilterSharing,
             CayenneMaintainedAggregateRewriter, CayenneStatsAggregateRewriter,
+            CayenneTopKFileOrder,
         };
         use datafusion::execution::session_state::SessionStateBuilder;
 
         let state = SessionStateBuilder::new()
             .with_default_features()
             .with_physical_optimizer_rule(Arc::new(CayenneDynamicFilterSharing::new()))
+            .with_physical_optimizer_rule(Arc::new(CayenneTopKFileOrder::new()))
             .with_physical_optimizer_rule(Arc::new(CayenneMaintainedAggregateRewriter::new()))
             .with_physical_optimizer_rule(Arc::new(CayenneStatsAggregateRewriter::new()))
             .with_physical_optimizer_rule(Arc::new(CayenneAntiJoinSortMergeRewriter::new()))

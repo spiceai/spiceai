@@ -246,18 +246,15 @@ impl AccelerationSource for View {
     }
 
     fn is_file_accelerated(&self) -> bool {
-        if let Some(acceleration) = &self.acceleration {
-            return acceleration.enabled
-                && matches!(
-                    acceleration.mode,
-                    acceleration::Mode::File | acceleration::Mode::FileCreate
-                );
-        }
-        false
+        ViewSpec::is_file_accelerated(self)
     }
 
     fn app(&self) -> Arc<app::App> {
         Arc::clone(&self.app)
+    }
+
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>> {
+        self.runtime.state_location_check()
     }
 
     fn secrets(&self) -> Arc<tokio::sync::RwLock<crate::secrets::Secrets>> {
@@ -305,6 +302,10 @@ impl AccelerationSource for View {
 
     fn time_column(&self) -> Option<&str> {
         None
+    }
+
+    fn native_full_text_column(&self) -> Option<&str> {
+        ViewSpec::native_full_text_column(self)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

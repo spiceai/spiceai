@@ -208,9 +208,10 @@ transaction and byte-storage compositions use the same variable-size `Store`.
 | `data-files-retire-remote` / `data-files-retire-remote-3` | The `data-files-retire` graph with a logical clock and a reader on another instance instead of local scans and restore points: the sweep starts an in-memory timer when it first observes a retired file (a crash or takeover loses it, and the next holder restarts it) and deletes the file once T has passed on it; the remote reader confirms the head with a GET, starts its query within S of the GET, and fetches its files, late ones included. Adds: a data file is deleted no earlier than T after the record that removed it, and the remote reader finds every file it fetches within T − S of its start; witnesses add the remote reader reading a file removed after its confirmation, and a fetch past T − S finding its file deleted (the bound is reached) | Exhaustive: T = 2 and S = 1 ticks, one remote query; the clock advances only while a holder timer or the query runs; 2 uploads and 3 ticks (`-3`: 3 uploads, 2 ticks, no crash) |
 | `data-files-retire-prepared` / `data-files-retire-prepared-lean-3` | The `data-files-retire` graph where a commit can record a prepared transaction (a compaction of every live file, applied when a later resolve commits it and retiring those files then, or discarded); while it is unresolved the table refuses other changes and both sweeps decline. Witnesses add a transaction committed and aborted. Prepared graphs omit restore points; the base `data-files-retire` graph and `data-files-retire-ignores-restore-hold` control cover the deletion hold. `lean` also omits scans | Exhaustive: 2 uploads; `lean-3`: 3 uploads |
 | `data-files-retire-lean-orphan-commits` | The `data-files-retire` graph without scans, restore points or remote readers, with the lease holder's orphan sweep modelled in full: a `RetireFiles` commit conditional on the lease generation, then the retirement sweep's timer, delete and forget. Witnesses add an orphan retired by a commit and then reclaimed, and a fenced writer's orphan sweep refused | Exhaustive: 2 uploads |
-| `index-runs` | Persisted lookup-index runs whose file names are a function of the data files they cover, so a run built again has the same name and file. Data files go absent, uploaded (held only in its writer's process's record of uploads), manifested (named by a snapshot not yet live) or discarded, live or abandoned, retired, gone; a writer's crash or a takeover loses its uploads; a build can finish after one of its files is gone; a run file can be retired at any point its rule allows, as the orphan sweep can between a sync's write and registration; a writer fenced by a takeover keeps uploading and deleting; deletes can land late or twice. A file is gone, as a writer judges it, once no manifest, live set or retired set names it and its own process does not hold it as an upload. A registration is accepted only while none of the run's data files is gone and its name is not retired; a run file is retired (with its unregistration) only once one of its data files is gone, then deleted and forgotten. Registered run's file exists; witnesses: a run registered again under its name and file, a build finishing after a file is gone, a run built over a file of a snapshot not yet live, a delete landing after its name was forgotten, a fenced commit refused | Exhaustive: 2 data files, 3 builds, 2 deletes, 1 takeover, 1 crash |
+| `data-files-retire-lean-staged-carry` | The `lean` retirement graph where the lease holder chooses the file a compaction carries before it prepares the commit (`StageCarry`), from the head as it was then, as Cayenne reuses a stored blob reference for table statistics before it takes the log's state. Other records can retire the file in between, and the sweep delete and forget it. The commit checks the choice against the head it is sent on and carries the file only if that head names it. Only the holder stages (a fenced writer's commit is refused), and a choice whose file has left the head is merged into one `Gone` state, since no file rejoins the head | Retirement bounds, lean |
+| `index-runs` | Persisted lookup-index runs whose file names are a function of the data files they cover, so a run built again has the same name and file. Data files go absent, uploaded (held only in its writer's process's record of uploads), manifested (named by a snapshot not yet live) or discarded, live or abandoned, retired, gone; a writer's crash or a takeover loses its uploads; a build can finish after one of its files is gone; a run file can be retired at any point its rule allows, as the orphan sweep can between a sync's write and registration; a writer fenced by a takeover keeps uploading and deleting; deletes can land late or twice. A file is gone, as a writer judges it, once no manifest, live set or retired set names it and its own process does not hold it as an upload. An indexed write uploads its run before committing its data and registers the run in the record that makes the data files live. A background run registers in its own commit. A background registration is accepted only while none of the run's data files is gone and its name is not retired; a run file is retired (with its unregistration) only once one of its data files is gone, then deleted and forgotten. A run registered by a data commit covers live files, and a registered run's file exists; witnesses: data going live with its uploaded run, a run registered again under its name and file, a build finishing after a file is gone, a run built over a file of a snapshot not yet live, a delete landing after its name was forgotten, a fenced commit refused | Exhaustive: 2 data files, 3 builds, 2 deletes, 1 takeover, 1 crash |
 | `data-files-retire-prepared-lean-3-retire-ignores-reservation` | Not a control: the `lean-3` graph with the retirement sweep running while a transaction is prepared (reached); every property still holds, so in this graph the retirement sweep's reservation check is not what keeps data safe (the orphan sweep's is, and the reserved table's refusal of the forget record) | As `lean-3` |
-| `reads-linearizable` / `reads-bounded` | Read freshness against real time: a writer completes commits on a discrete clock; a reader caches the head with the time its GET was sent, answers queries from it while it is fresh for the staleness bound S and otherwise waits for a newer GET; queries share GETs, a GET observes the head when sent, and responses arrive late and out of order. With S = 0, events within a tick are ordered, so a commit that completes earlier in a query's tick counts as before it; with S > 0, times compare by tick. A query includes every commit completed more than S before it started; with S = 0 that is linearizability for one dataset's committed state, and a query also includes the client's own acknowledged write. Witnesses: a query waits for a GET, two queries share one, a late response is ignored, a commit completes while a GET is in flight, a query is served while a newer commit exists, and (S > 0) a query is answered from the cache | Exhaustive: 2 commits, 3 GETs, 2 queries, 4 clock ticks; S = 0 and S = 1 |
+| `reads-linearizable` / `reads-bounded` | Read freshness against real time: a writer completes commits on a discrete clock; a reader caches the head with the time its GET was sent, answers queries from it while it is fresh for the staleness bound S and otherwise waits for a newer GET; queries share GETs, a GET observes the head when sent, and responses arrive late and out of order. With S = 0, events within a tick are ordered, so a commit that completes earlier in a query's tick counts as before it; with S > 0, times compare by tick. The version switch includes loading the lookup index. Strict queries wait for the switch, including when the load makes progress for longer than the idle window. Failed or stalled runs leave their files to be read in full. A query includes every commit completed more than S before it started, except that while an index load is pending and S > 0 it may answer from the previous cache even past S; with S = 0 the property is linearizability for one dataset's committed state, and a query also includes the client's own acknowledged write. Witnesses: a query waits for a GET, two queries share one, a late response is ignored, a commit completes while a GET is in flight, a query is served while a newer commit exists, a query serves a new head after its index load fails, and (S > 0) a query is answered from the cache and a query serves past S during an index load | Exhaustive: 2 commits, 3 GETs, 2 queries, 4 clock ticks; S = 0 and S = 1 |
 | `commits-etag` | Explicit store-version CAS and delayed retry across head changes; I1–I3, I5 | Exhaustive/control 1; one writer, one original/retry pair |
 | `commits-storage` | Checkpoint parts/root before head publication, delayed GC, a query kept by retention, lagging reopen, late seal; I4, I7, I8 | Bound 2; samples 4 |
 | `transactions-txn` | Two datasets, one transaction, competing ordinary writes, reservations, commit/abort create race, helper Resolve, uncertain CAS, checkpoint/GC; one participant writes other keys while prepared so the Prepare can reach a checkpoint; I3–I6, I8 | Exhaustive 1 (two lease generations), controls 0 except owner restriction 1; samples 2, 3 (two outstanding handles per dataset) |
@@ -222,9 +223,16 @@ transaction and byte-storage compositions use the same variable-size `Store`.
 | `retention-readers-checkpoint` / `retention-readers-remote-gc-checkpoint` | Removals durable only as records after the floor and as the checkpoint root's pending-removals list: one checkpoint moves the floor, writes every removal not yet deleted into the root and drops the records below the floor; a takeover (the writer's with GC in process, or the GC lease takeover) rebuilds the pending set from the root with the later records applied and restarts every timer. Same properties as `retention-readers` | As `retention-readers` with one checkpoint; clock 7, or 6 with remote GC |
 | `retention-deadline` | A replica query's scan deadline against GC's reclamation, as the code does it: the query confirms the head with a GET served when sent and answered within S, and stops before each read once its own clock reaches `confirm_sent + T`; a read is issued and served arbitrarily later, and a read that meets a deleted object is an error, reported as outlived when it arrives at or after the deadline. GC deletes a removed object `T + SKEW` after first observing the removal, on its own clock, while the reader's clock measures intervals within SKEW of GC's. Rows or an error, and a query fails only past `confirm_sent + T`, as outlived; witnesses include a query stopping at its deadline, a removed object collected under a query that started before its removal, a read served after another object's delete was issued, and a read in flight across the deadline that meets a delete and fails as outlived | Exhaustive: 2 objects, retention 3, staleness 1, skew 1, margin 1, 7 ticks, one query |
 | `replicas` / `replicas-readers` | Regional read-only replicas: writers and the source GC use only the source location; one-way replication copies objects and head versions to the replica one at a time in any order, with no delete replication and nothing committed to the replica; the replica head key holds whichever version arrived last. A replica reader adopts only a newer replicated head whose newly referenced objects are present in the replica, confirms it with a conditional GET on the source head timed from the request, starts a query from a head confirmed within S and reads only the replica. The source GC deletes a removed object T after its removal and an aged never-committed upload, after which the writer cannot commit it. The replica GC deletes a copy T after it reads the removal in the replica head, and a copy no replicated head mentions once the source returns 404. Checks that a head confirmed current references only replica objects, no lower head is adopted, a query within T - S never fails, rows or an error, and the replica GC never deletes an object the source head references | Exhaustive: 5 head versions, 8 clock ticks, retention 3, staleness 1, upload age 4; the GC graph has 2 objects and no reader, the reader graph 1 object and one query and stops once it settles; `replicas-orphan-head-age` keeps 4 versions |
+| `replicated-copy` | The reader polls only the copy and stops at a missing log object. It checks the whole state of one target at a time and never gives it up, selecting the newest read commit at cold open, when idle, or after serving a target. Checks monotonic serving, read-only access, complete rows or an error, and catch-up when the final head remains visible or was read and the target can still arrive. Reaches a target that waits for an object a replicated delete has hidden | Exhaustive: 4 heads, 2 data objects, 1 log object per head, 1 query, retention T = 3 ticks, 4 ticks after retirement. 5,332,397 unique states |
+| `replicated-copy-retired-tail` | Same reader rule with the original checkpoint and a final tail record that retires A. Cold open reaches the final commit even after a replicated delete hides A. | Exhaustive: same bounds as `replicated-copy`. 3,836,081 unique states |
 | `window-txn` | Transaction resolution composed with explicit delayed byte-batch sealing and eviction; I3–I6, I8 | Exhaustive 0; samples 2, 3 |
 | `concurrent-txn-overlap`, `concurrent-txn-disjoint` | Two transaction identities, overlapping/disjoint footprints, ordinary writer, rejected and late Prepare, opposite reservations, cleanup, checkpointed pending ids; I4, I6, I8 | Exhaustive/control 0; samples 1, 2 |
 | `concurrent-floor-aligned` | Published floor at batch boundaries, reader reopen, a query kept by retention and delayed deletion; I4, I7, I8 | Exhaustive 6 records; samples 7, 9 |
+| `publisher` | Stagers submit batches to the one publisher: each of 2 stagers owns a slice and stages its batches in order (batch `b` carries source position `b`), sends each to the current lease generation's publisher and resends it while unacknowledged; messages are delivered in order per stager and can be lost. The publisher commits its queue as one record: it drops batches the log already holds (batch ids are in the log), holds a batch back until its slice predecessor is committed, assigns sequence numbers at commit, records each slice's position with its rows, and acknowledges only after the record is accepted. A takeover starts a publisher at a new generation that reads the batch ids from the log. An acknowledged batch is committed, at most once, in slice order; a slice's position never passes its committed rows; sequence numbers rise in commit order. Controls: `no-dedup`, `no-dedup-read` (batch ids only in memory), `stamp-at-staging`, `ack-before-accept`, `position-apart` (positions in one record, rows in the next) | Exhaustive: 2 slices × 2 batches, 2 resends, 1 lost message, 1 takeover |
+| `publisher-conflicts` | Staged batches carry conflict hints: the sequence they were staged against and what they depend on (nothing, the keys read, or the whole table). The publisher commits any prefix of its queue as one record and refuses a batch when a commit after its base, or a batch accepted ahead of it into the same record, wrote what it depends on; the stager stages it again. Batches reach the queue in any order; a source change waits for its slice's previous batch. Writers: two increments of `k0` (`Keys{k0}`), a sum reading `k0` and `k1` into `k1` (`WholeTable`), a blind append (no dependencies), two source changes of one key through one slice. A committed batch read the values current at its commit (stated over the values read, not the hint); the source's last change holds; an append is never refused. Controls: `no-check`, `no-buffered-check` (log only, not the same record), `incomplete-footprint` (the sum names only `k1`), `shared-key-slices` (the two changes come through different slices) | Exhaustive: 6 writers, 1 restage each |
+| `publisher-retirement` | The publisher retires idle, ephemeral slices: idle by its own clock, marked in the store's. A stager stages its units in order as batches of its current slice, each carrying a stamp (a store time no later than its files were written), sends each and resends it once per tick while unanswered, until its resend deadline (4 ticks); it opens a new slice when its slice has had nothing staged for a while, and after an `expired` answer. Messages arrive within the tick, or are lost, or held back to any later time; a takeover loses in-flight submissions and the publisher's memory. The publisher keeps per-slice counters (count, the latest stamp among its committed batches; it only advances) and a per-table mark in the log, and in memory when it last committed each slice (a slice not committed since a takeover counts from the takeover). It acknowledges a batch the counter covers and drops one out of order; otherwise it answers `expired` for a batch written before the mark and commits it when it is not. It retires the slices it has not committed for `delay` ticks, dropping their counters and raising the mark past their file times in the same record. A batch commits at most once; an acknowledged batch is committed; no batch written before the mark in force commits; every batch has an answer by its deadline; an `expired` batch is never committed. The retirement delay is the deadline plus the stamp's lag; `any-stamp` (any stamp, even a later one; 2 units) still commits no batch twice and none below the mark, and answers no committed batch `expired`, though a stamp far behind can expire a fresh batch. Controls: `delay-equals-deadline` (no margin for the stamp's lag: a slice retires while a copy of its batch is still being resent, and that copy, now out of order, gets no answer by its deadline), `stamp-at-arrival` (the publisher stamps each copy on arrival: a held copy commits twice), `stale-floor` (a stamp trailing by the retirement delay expires a fresh batch), `counter-overwrites` (a slice's counter keeps its last batch's stamp, not its latest: a held copy commits twice), `expire-without-mark`, `mark-apart` (counters dropped in one record, mark in the next), `deadline-after-retirement` (delay two ticks short of the deadline), `no-roll` (the stager keeps an idle slice) | Exhaustive: 3 units, 3 faults (loss, hold, takeover), horizon 10 ticks |
+| `staged-files` | The data file of each batch staged on one instance and committed by the dataset's one publisher, against the publisher's orphan sweep. The stager writes a batch's file into the shared directory and sends its declaration (resent while unanswered; any order; lost); it holds nothing once it sends. The publisher holds the file from arrival to the end of its commit, which answers a batch the log names as committed, refuses one whose record would name a retired file or whose file is missing (the arrival read trusted only while its process deleted nothing since), and otherwise names the file. The sweep plans from its process's view (written, unnamed, unretired, unheld) and commits the plan as a fenced retirement that leaves out files named since; a retired file may be deleted at any later time. A takeover keeps the former publisher's view and plan; its arrivals are lost. No age floor: every file is old enough, so the properties do not rest on it. A named file is never retired or deleted; an acknowledged batch's file is named. Controls: `no-retired-check`, `retire-stale-view`, `unfenced-sweep` | Exhaustive: 2 batches, 1 loss, 2 resends, 1 takeover |
+| `group-commit` | Concurrent inline upserts of one key committed together by one writer: each write applies to the buffered state in order (taking the next sequence number) and holds the entry it replaces; one flight at a time takes every buffered write and is accepted or fails (failing every buffered write, which releases its hold); a committed write publishes, releasing its hold and advancing the watermark. Readers take the committed state, keep held entries as they were and show entries at or below the watermark. A reader sees the key exactly once and only committed writes; witnesses: a flight carrying several writes, every write published, a failed flight's writes leaving the key as it was. `unordered` (publish as soon as committed) must find a reader seeing the key twice; `buffered-reads` (readers take the buffered state) holds | Exhaustive: 4 writes (`unordered`: 3), one failed flight |
 | `seq-order` | Per-key versions, buffered upserts/deletes, committed-prefix readers, compaction, CAS loser uniform shift and conflict re-plan; I8, I9, inherited file ranges | Two keys; one writer: 2 operations; two writers: 2 each, 2 maintenance commits; samples 3 each, seeds 7, 42, 20261024 |
 | `naming` | Retained state and checkpoint names versus files, tombstones and schema; naming by sequence versus a dense commit number | Exhaustive 3 mutation/maintenance/metadata records; arbitrary checkpoint writes |
 | `table-seq` | Two per-table allocators under one head, upserts/deletes, a two-table record and an atomic partition key move; refusal safety predicate, I9 values versus serial oracle, per-table ranges | Exhaustive 3 accepted records, 2 keys, initial high-water marks [4, 0] |
@@ -296,8 +304,8 @@ as a separate maintenance process does.
 ## Negative controls
 
 `list` prints every individual bound, seed and expected downstream failure. Rows below
-that hold are `rule-not-required` runs, `replicas-readers-adoption-all-present`
-is a `stronger-property` run, `standby-partition-current` is a
+that hold are `rule-not-required` runs. The replica runs marked as stronger
+properties below are `stronger-property` runs. `standby-partition-current` is a
 `current-defect` run, and the rest are
 `rule-required`.
 
@@ -378,6 +386,12 @@ is a `stronger-property` run, `standby-partition-current` is a
 | `replicas-readers-missing-as-empty` | A missing replica object reads as empty: wrong rows instead of an error |
 | `replicas-eu-age-only` | The replica GC deletes copies by age alone, without a removal record or source check: it deletes an object the source head references |
 | `replicas-eu-orphan-no-source-check` | The replica GC deletes a copy no replicated head mentions once the replica's clock is T_O past it, without a source HEAD: it deletes an object the source head references, both after an unreplicated commit and before the writer's commit of an upload on an idle head (a required witness) |
+| `replicated-copy-no-frontier` | Skip the warm target's presence check. A tail commit becomes served before its new file arrives. 118,151 unique states |
+| `replicated-copy-adopt-lower` | Adopt a lower head when it arrives out of order. The served position decreases. 42,057 unique states |
+| `replicated-copy-missing-as-empty` | A query reads a file hidden by a replicated delete as empty and returns partial rows. 560,274 unique states |
+| `replicated-copy-unchecked-checkpoint` | Serve the newest read commit at open without checking its whole state. Cold open can serve a state with a file still in flight. 4,228 unique states |
+| `replicated-copy-adoption-all-present` | Stronger property: every file of a newly served state is present at adoption. A carried file is hidden by a replicated delete before the next commit is adopted. 1,139,633 unique states |
+| `replicated-copy-every-final-head` | Stronger property: delivery of all versions alone guarantees catch-up. An older head arrives last and permanently hides the unread final head. 3,308,041 unique states |
 | `source-ack-before-acceptance` | Acknowledge buffered changes before CAS acceptance: I2 |
 | `source-position-before-data` | Separate offset record lands first: logged prefix lacks rows (I10) |
 | `source-position-after-data` | Separate data record lands first, crash/redelivery appends it again: I10 |
@@ -408,6 +422,8 @@ is a `stronger-property` run, `standby-partition-current` is a
 | `standby-no-generation` | Takeover acquires the lease object and reads the head without raising its generation: a paused writer resumes and its stale-generation commit is accepted; two instances also commit under one head generation |
 | `standby-early-acquire` | A standby acquires before expiry while the holder renews: two instances hold unexpired leases (and a healthy holder loses its lease). `standby-early-safety` shows the generation in the head still prevents stale commits and double application |
 | `standby-no-renew` | The holder never renews: a healthy holder loses its lease; availability also fails when the standby pauses |
+| `standby-slow-load` | A new holder loads its logs for any number of ticks before it takes the head over, renewing meanwhile: it keeps its lease, and safety holds. Availability then waits for the load, so the lease-duration bound is not checked |
+| `standby-slow-load-renew-after-load` | The slow-load holder renews only after its takeover: a load that outlasts the lease lets a healthy holder lose its lease |
 | `standby-local-files` | Leave committed data files on the committing instance's disk: a standby read or a takeover needs a file it cannot read |
 | `write-units-grouping-groups-unopened` | Group a dataset that never opens: the unit never completes and no instance writes the dataset that opens |
 | `write-units-grouping-partial-own-lease` | Take a unit's members' own leases one by one and keep those taken: an instance holding one dataset's own lease and the unit's holder holding another's each wait for the other, and a dataset that opens is never written |
@@ -440,6 +456,8 @@ is a `stronger-property` run, `standby-partition-current` is a
 | `data-files-retire-sweep-uncommitted` | The sweep plans from its process's view with its own removal in flight applied, as if the record had committed: the removal has not landed, and the deleted file is still live; committed files exist |
 | `data-files-retire-prepared-orphan-ignores-reservation` | The orphan sweep runs while a prepared transaction reserves the table: after the Prepare's response clears the writer's intent, the transaction's upload is named only by the prepared record, and the sweep retires it; the resolve makes it live while it stays retired, and the retirement sweep deletes it; committed files exist |
 | `data-files-retire-orphan-deletes-directly` | The orphan sweep deletes what its writer's view does not name instead of retiring it by a commit: a writer fenced by a takeover it has not learned of, whose view predates the new holder's commits, deletes a file the new holder committed; committed files exist |
+| `data-files-retire-lean-staged-carry-unchecked` | The compaction carries its staged file without checking it against the head it is sent on: a record removes the file, the sweep plans its delete, the compaction names it again, and the delete lands; committed files exist |
+| `index-runs-register-before-files-live` | A data commit registers the uploaded run before its data files go live. The run must cover files that are live in that record |
 | `index-runs-delete-while-live` | A run file is retired while its data files are live (a merged-away or stray run deleted at once) and a registration checks nothing: the run is built again under the same name, rewritten and registered, and the delete then lands; registered run's file exists |
 | `index-runs-skip-retired` | A run file is retired while its data files are live, and a registration is refused only while the name is retired: the delete removes the rewritten file, the name is forgotten, and the run is registered with no file; registered run's file exists |
 | `index-runs-manifest-not-readable` | A file named only by the manifest of a snapshot not yet live counts as gone: a run over it is retired, the snapshot goes live, the run file is deleted and forgotten, and the run is registered with no file; registered run's file exists |
@@ -617,6 +635,45 @@ be confirmed and no query reads it: the checked guarantee is that a head confirm
 current references only replica objects. HEADing every referenced object at adoption
 would restore the stronger property at one request per object.
 
+### Read replicas on a replicated copy
+
+`replicated-copy` uses no source GET or replica collector. The writer and
+collector use the source, and replication delivers the source delete after it
+is issued. Data and log objects, heads and the delete marker arrive
+independently. A delivered marker hides the older data version even if its
+copy arrives later. A log object represents a batch, spilled record or
+checkpoint page. The graph models one incarnation, data-file retirement,
+and two checkpoint floors. It keeps log objects once delivered and treats
+one poll or presence check as atomic.
+
+The bounded writer starts at a checkpoint containing A, commits an empty
+record, adds B, and removes A. In the main run the last commit is also a
+checkpoint. The reader reads a head's listed log objects all or none, at
+an open and at a poll, and retries while one is missing. At cold open, or
+after the floor passes the served commit with no target, it checks only the
+newest read commit in the new window. It stays unready at cold open, or
+keeps serving the old state after a floor jump, until its target's whole
+state is present. The retired-tail run keeps the original checkpoint and
+reaches the final commit after A has been deleted.
+During following, the reader serves its current state while checking one
+target. It selects the newest read commit ahead of the served position
+when it has no target or after adopting one, and keeps a target across a
+floor jump. A target is never given up, so one that waits for an object a
+replicated delete has hidden is never served. Both held runs reach that
+state and check eventual catch-up for every other path where the final
+head remains visible or was read.
+In the `replicated-copy-every-final-head` control, an older head version
+shown last hides the unread final commit until the writer commits again.
+
+The presence check covers the target's whole state. During ordinary following,
+a carried file can already be missing if its source deletion has replicated.
+The main run reaches an error from a query on a state adopted
+with a missing carried object. Queries check their pinned version's files and
+return full rows or an error. From query start, protection lasts for the writer's
+retention minus the copy's lag, if positive. The main run also reaches an error
+from a query that keeps an older version pinned after the replica catches up
+within T.
+
 ## Data-file retirement and reader protection
 
 The `data-files-retire*` runs check per-file retirement of committed data
@@ -682,6 +739,47 @@ Findings and limits:
   never made live again once removed. Local head capture is one step; file reads
   may happen later and are guaranteed only within T. The orphan sweep has no age floor here. Deletes go one
   key per request; batching and forgetting per batch are not modeled.
+
+## Checkpoint pages
+
+The `checkpoint-pages*` runs check how a checkpoint reuses the pages of the
+one before it, and how the collector deletes pages. The writer stages a
+checkpoint from the floor's: a page whose content the floor's checkpoint
+lists is listed again by reference, and any other is uploaded under a name
+that carries the staging checkpoint's commit. Uploads take one step per page,
+and the writer may abandon an attempt, leaving its pages behind. Recording a
+checkpoint moves the floor. The collector chooses any recorded floor up to the
+current one, as a floor that came due after the retention may be older than
+the current one, or one below a floor another collector already collected at.
+It lists the pages written at or below it that its checkpoint does not list,
+and deletes them later, with the checkpoints below it. A deleted checkpoint
+reads as gone, and the collector then lists no page. A fenced writer's delayed
+upload can create it again (`Recreate`), listing no page; its digest is not
+the one the head published with the floor, so the collector treats it as gone. A reader
+polls the floor and later reads its checkpoint's pages; one whose checkpoint
+was deleted polls again, which the `window` family's retention covers.
+
+| Property | Checked as |
+|---|---|
+| Retained checkpoints are whole | Every page listed by the checkpoint collected at, or by any recorded checkpoint above it, is present |
+| A retained checkpoint reads whole | A reader of a retained checkpoint finds all its pages |
+| A page is listed again by a later checkpoint, an abandoned attempt's page is collected | Reachable (`sometimes`) |
+
+Bounds: three attempts, two page contents. `checkpoint-pages` holds
+exhaustively (31,260 states). Controls, each failing "retained checkpoints are
+whole":
+
+| Run | Removes |
+|---|---|
+| `checkpoint-pages-reuse-found-present` | reuse only from the floor: a page found present with the right content is reused, though the collector may have chosen it |
+| `checkpoint-pages-reuse-older-floor` | the chain: a page an older recorded checkpoint lists is reused though the floor's does not list it, so the floor collected at does not protect it |
+| `checkpoint-pages-collect-ignores-floor` | the floor bound: pages written above the floor, by an upload still running, are collected |
+| `checkpoint-pages-collect-ignores-listing` | the listing: every page written below the floor is collected |
+| `checkpoint-pages-collect-trusts-recreated` | the digest check: a collector behind another reads a checkpoint created again at its floor, which lists no page, and collects pages later checkpoints reuse |
+
+Limits: one writer, besides a fenced one re-creating a deleted checkpoint;
+staging, uploads and recording are one attempt at a time,
+as the catalog runs them; time is not modeled, the `window` family covers it.
 
 ## Replaced snapshots as deltas
 
@@ -1207,10 +1305,40 @@ write their usual reinsert vector stamps and precomputed insert records.
 publication of every staged catalog call. Its `Flush` is idempotent and has no
 durability effect; the object-native run also accepts an empty `Flush`.
 
-All five mutations are based on `mem-tier-seal-delete-only`. Four are negative
+`Cancel` stops a seal or checkpoint while the process runs on. It is enabled
+only where the engine leaves the operation's outcome unknown when it stops (a
+seal after its stage step until it ends, a checkpoint from its stage step until
+it publishes, `table.rs::CommitOutcomeGuard`), because only there does the
+table reload. The table first commits everything it buffered
+(`registry.rs::reopen_table_once_readable`), then reloads from what committed,
+and the source replays from its last acknowledged position. A full rewrite in
+flight belongs to the table being replaced, whose outcome the cancel marked
+unknown; the rewrite checks that mark under the listing fence before it commits
+(`table.rs::rewrite_current_snapshot_holding_bounded`), so a `Cancel` that
+lands before that check ends it without committing. Each run must reach
+`cancel during a full rewrite`, and the replay harness asserts the engine's
+rewrite then returns without committing
+(`mem_tier_model_replay_cancel_during_full_rewrite` goes red with that check
+removed). A cancel that lands after the check, while the rewrite holds the
+fence on its way to its catalog commit, lets the rewrite commit: that schedule
+is the model's `FullRewrite` then `Cancel`, and
+`mem_tier_model_replay_cancel_after_the_rewrites_outcome_check` replays it with
+the cancel parked between the check and the commit, also with the replacement
+table opened while the old rewrite is still paused, against the model's live
+reads, recovered rows and catalog. `Cancel` and
+`Crash` draw on one shared budget, because each ends with the same reload from
+committed state. That narrows the default runs, which allow one of the two per
+history: a cancel followed by a crash is explored only by the deep runs, whose
+budget of two covers every pair. Each run must reach `cancel after staging` (a cancel
+that drops staged changes), except the SQLite runs, whose engine stages none.
+
+All six mutations are based on `mem-tier-seal-delete-only`. Five are negative
 controls: they keep requiring their named downstream failure even if exhaustive
 exploration finds none, and a missing failure is reported rather than relabeled
-safe or hidden. The fifth, `mem-tier-late-stamp`, is a `rule-not-required` run:
+safe or hidden. `mem-tier-cancel-no-flush` reloads after a cancel without committing what the
+table buffered, so a later commit carries the cancelled operation's changes
+into a catalog the reloaded table never read; it requires `recovered reads
+match the source`. The sixth, `mem-tier-late-stamp`, is a `rule-not-required` run:
 it expects to hold, because its
 mutation is unobservable rather than unexplored: an insert stamp makes a row
 visible only on the current snapshot's scan, and only while no protected
@@ -1236,9 +1364,8 @@ again after that delete writes no tombstone of its own. With one bake,
 `mem-tier-seal-delete-only-deep` and `mem-tier-seal-delete-only-sqlite-deep` run
 the same protocols with two crash/recoveries and two full-rewrite attempts. A
 second of each is reachable, and each alone multiplies the graph several times
-over: together about 200 million states in 215 s and 53 million in 61 s on an
-M-series Mac, against 14 million in 19 s and 4 million in 5 s for the default
-runs. They are not in `quick`, so a pull request does not run them; `all` (the
+over: about 97 million states in 53 s and 29 million in 17 s on an M-series
+Mac, against 7.0 million in 4 s and 2.3 million in 1 s for the default runs. They are not in `quick`, so a pull request does not run them; `all` (the
 scheduled run) does. Each must reach `second crash` and `second full rewrite
 committed`.
 
@@ -1252,6 +1379,7 @@ EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-one-
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-insert-records
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-capture-reservation
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-pruned-floor
+EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-cancel-no-flush
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-late-stamp
 nice -n 10 cargo clippy -p cayenne-metastore-model --release --tests --no-deps -- -D warnings
 nice -n 10 cargo test -p cayenne-metastore-model --release --test mem_tier_steps -- --nocapture
@@ -1262,7 +1390,12 @@ sequences. State identity includes the live catalog, a separately materialized
 durable catalog, the pending actions and all protocol/visibility/witness state.
 Historical record grouping is audit-only: histories with identical state in all
 those fields have identical successors and property verdicts, so their old record
-boundaries are excluded from equality/hashing. The trace API keeps the actual
+boundaries are excluded from equality/hashing. Witness flags that mark a single
+step (a floor raised by this step's tag, a checkpoint flushed, a stage crashed)
+are cleared at the start of every step, so two histories that differ only in
+an earlier event share one state; `full rewrite interleaves apply` stays set
+until its rewrite ends, because it marks an overlap rather than one step. The
+trace API keeps the actual
 path's records and folds them independently to check the materialized durable
 catalog on every replayed step. Every scan keeps physical multiplicity, including identical copies.
 The safety properties are unchanged: live rows equal the source outside recovery;

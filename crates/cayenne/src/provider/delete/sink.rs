@@ -56,6 +56,7 @@ use super::super::deletion_strategy::{
 use super::super::memory_account::CayenneMemoryAccount;
 use super::super::on_conflict::{PkDeletionSnapshot, pk_deletion_snapshot_for_strategy};
 use super::super::pk_validation::null_primary_key_message;
+use super::super::table::DeletionRequestSource;
 use super::super::utils::{bytes_key, convert_to_u64_box, i64_key};
 use super::filter_exec::{InsertRecordHandling, is_pk_visible_i64, is_pk_visible_row_key};
 use super::vector_io::DeletionVectorWriteResult;
@@ -173,7 +174,15 @@ pub(crate) struct PreparedDeletionPublish {
     table_memory: Arc<CayenneMemoryAccount>,
     delete_files: Vec<DeleteFile>,
     publish: PreparedDeletionCache,
+    /// The data files the delete leaves no row in, which its commit takes out
+    /// of the current snapshot instead of naming them in `delete_files`.
+    removed_data_files: crate::catalog::RemovedDataFiles,
     deleted_count: u64,
+    /// Whether this delete's key vectors name every key its filter names: the
+    /// keys came from the filter itself (a `pk IN (...)` list), not from the rows
+    /// a scan of the data files found. Such vectors hide the table's inline rows
+    /// of those keys too, which a scan-built delete never sees.
+    names_every_filter_key: bool,
     cleanup_armed: bool,
     /// Set once the catalog commit that names the files is asked for, until
     /// [`Self::mark_catalog_committed`]: dropped meanwhile, the publish cannot
@@ -254,9 +263,22 @@ enum PreparedDeletionCache {
     },
     /// Each data file's complete deletion vector after this delete, keyed by the
     /// file's path: the positions it already held plus the ones this delete adds.
+    /// `removed` are the paths of the files the delete took out of the snapshot,
+    /// whose vectors go with them.
     Positions {
         vectors: HashMap<String, Arc<PositionDeletionVector>>,
+        removed: Vec<String>,
     },
+}
+
+/// The keys a key-list delete removes from the inline rows, and the sequence
+/// that hides them: an inline row with this key and a sequence at or below
+/// `delete_sequence` is deleted.
+#[derive(Debug)]
+pub(crate) struct InlineRemoval {
+    pub(crate) delete_sequence: i64,
+    pub(crate) int64_pk: Vec<i64>,
+    pub(crate) row_keys: Vec<Box<[u8]>>,
 }
 
 impl PreparedDeletionPublish {
@@ -278,18 +300,45 @@ impl PreparedDeletionPublish {
         self.deleted_count
     }
 
+    /// The data files the delete's commit takes out of the current snapshot.
+    pub(crate) fn removed_data_files(&self) -> &crate::catalog::RemovedDataFiles {
+        &self.removed_data_files
+    }
+
+    /// Whether the delete takes data files out of the current snapshot, which
+    /// its publish must make every new scan of the table see.
+    pub(crate) fn removes_data_files(&self) -> bool {
+        !self.removed_data_files.is_empty()
+    }
+
+    /// The data files whose earlier vectors this delete replaces: the files it
+    /// writes a vector for and the files it removes.
+    fn data_files_with_replaced_vectors(&self) -> HashSet<&str> {
+        let removed = match &self.publish {
+            PreparedDeletionCache::Positions { removed, .. } => removed.as_slice(),
+            _ => &[],
+        };
+        self.delete_files
+            .iter()
+            .filter_map(|file| file.source_data_file_path.as_deref())
+            .chain(removed.iter().map(String::as_str))
+            .collect()
+    }
+
     /// The keys this delete tombstones; none for a position delete.
     pub(crate) fn tombstoned_keys(&self) -> crate::provider::table::UnpublishedKeyDeletes {
         match &self.publish {
-            PreparedDeletionCache::Int64 { pks, .. } => {
+            PreparedDeletionCache::Int64 { pks, sequence } => {
                 crate::provider::table::UnpublishedKeyDeletes {
                     pk_i64: pks.clone(),
+                    delete_sequence: *sequence,
                     ..Default::default()
                 }
             }
-            PreparedDeletionCache::RowKeys { keys, .. } => {
+            PreparedDeletionCache::RowKeys { keys, sequence } => {
                 crate::provider::table::UnpublishedKeyDeletes {
                     row_keys: keys.clone(),
+                    delete_sequence: *sequence,
                     ..Default::default()
                 }
             }
@@ -306,7 +355,37 @@ impl PreparedDeletionPublish {
     #[must_use]
     pub(crate) fn with_sentinel_count(mut self) -> Self {
         self.deleted_count = 0;
+        self.names_every_filter_key = true;
         self
+    }
+
+    /// The removal this delete makes from the inline rows, when its key vectors
+    /// name every key its filter names (see `names_every_filter_key`): the delete
+    /// sequence, and the keys as Int64 primary keys or as row keys. `None` for a
+    /// delete built from a scan of the data files, or a position delete.
+    pub(crate) fn inline_removal(&self) -> Option<InlineRemoval> {
+        if !self.names_every_filter_key {
+            return None;
+        }
+        match &self.publish {
+            PreparedDeletionCache::Int64 {
+                pks,
+                sequence: Some(sequence),
+            } => Some(InlineRemoval {
+                delete_sequence: *sequence,
+                int64_pk: pks.iter().copied().collect(),
+                row_keys: Vec::new(),
+            }),
+            PreparedDeletionCache::RowKeys {
+                keys,
+                sequence: Some(sequence),
+            } => Some(InlineRemoval {
+                delete_sequence: *sequence,
+                int64_pk: Vec::new(),
+                row_keys: keys.iter().cloned().collect(),
+            }),
+            _ => None,
+        }
     }
 
     fn cleanup_paths(&self) -> Vec<std::path::PathBuf> {
@@ -363,7 +442,7 @@ impl PreparedDeletionPublish {
                     });
                 }
             }
-            PreparedDeletionCache::Positions { vectors } => {
+            PreparedDeletionCache::Positions { vectors, removed } => {
                 // Unchanged files keep sharing their vectors with the previous
                 // snapshot through the inner `Arc`s; only the outer map is copied.
                 self.strategy.position_cache().rcu(|current| {
@@ -373,6 +452,9 @@ impl PreparedDeletionPublish {
                             .iter()
                             .map(|(path, vector)| (path.clone(), Arc::clone(vector))),
                     );
+                    for path in &removed {
+                        next.remove(path);
+                    }
                     Arc::new(next)
                 });
             }
@@ -452,7 +534,11 @@ fn cleanup_uncommitted_delete_paths_blocking(paths: Vec<std::path::PathBuf>) {
         for path in paths {
             // Object-store files are removed through the store, never as a local
             // path; without a runtime they are left for the sweep.
-            if crate::is_object_store_path(&path.to_string_lossy()) {
+            // An inline vector has no file.
+            let name = path.to_string_lossy();
+            if crate::is_object_store_path(&name)
+                || super::vector_io::is_inline_deletion_path(&name)
+            {
                 continue;
             }
             match std::fs::remove_file(path) {
@@ -518,6 +604,17 @@ pub(crate) struct DeleteScanTable {
     listing: Arc<ListingTable>,
     /// The snapshot's committed files; `None` lists the directory.
     committed_files: Option<Arc<[PartitionedFile]>>,
+    /// The snapshot the committed files are of, and each file's path in its
+    /// manifest by the file's location; `None` lists the directory, or reads
+    /// the committed files for a delete that takes none out.
+    committed_manifest: Option<Arc<CommittedManifest>>,
+}
+
+/// The snapshot a [`DeleteScanTable`] reads the committed files of, with the
+/// manifest path and physical row count of each file by its location.
+pub(crate) struct CommittedManifest {
+    pub(crate) snapshot_id: String,
+    pub(crate) files: HashMap<String, (String, i64)>,
 }
 
 impl DeleteScanTable {
@@ -526,6 +623,7 @@ impl DeleteScanTable {
         Self {
             listing,
             committed_files: None,
+            committed_manifest: None,
         }
     }
 
@@ -535,14 +633,17 @@ impl DeleteScanTable {
     /// the table's own directory in a flat table, the snapshot's folder
     /// otherwise.
     ///
-    /// A partitioned table keeps the listing, as its scans do: the committed
-    /// state does not record partition values, which the listing derives from
-    /// each path.
+    /// Directory partitions keep their listing. File tags follow the committed
+    /// files in the manifest, together with their recorded footer statistics.
+    ///
+    /// `manifest_paths` keeps each file's manifest path for a delete that may
+    /// take files out of the snapshot ([`Self::committed_manifest`]).
     pub(crate) async fn committed(
         listing: Arc<ListingTable>,
         snapshot_id: &str,
         catalog: &dyn MetadataCatalog,
         table_id: &str,
+        manifest_paths: bool,
     ) -> datafusion_common::Result<Self> {
         if !listing.options().table_partition_cols.is_empty() {
             return Ok(Self::listed(listing));
@@ -562,13 +663,38 @@ impl DeleteScanTable {
             .get_snapshot_files(table_id, snapshot_id)
             .await
             .map_err(|error| datafusion_common::DataFusionError::External(Box::new(error)))?;
+        let committed_manifest = manifest_paths.then(|| {
+            Arc::new(CommittedManifest {
+                snapshot_id: snapshot_id.to_string(),
+                files: manifest
+                    .iter()
+                    .map(|file| {
+                        (
+                            super::super::table::CayenneTableProvider::manifest_file_location(
+                                prefix,
+                                &file.file_path,
+                            )
+                            .to_string(),
+                            (file.file_path.clone(), file.row_count),
+                        )
+                    })
+                    .collect(),
+            })
+        });
         let files = super::super::table::CayenneTableProvider::manifest_files_as_partitioned_files(
             prefix, manifest,
         );
         Ok(Self {
             listing,
             committed_files: Some(files.into()),
+            committed_manifest,
         })
+    }
+
+    /// The snapshot whose committed files this reads, with each file's manifest
+    /// path; `None` when it lists a directory or reads them without the paths.
+    pub(crate) fn committed_manifest(&self) -> Option<&Arc<CommittedManifest>> {
+        self.committed_manifest.as_ref()
     }
 
     /// The snapshot directory, for logs.
@@ -818,17 +944,9 @@ pub struct CayenneDeletionSink {
     /// rather than serving the pre-delete view. `None` on internal persist-only
     /// helpers that are not a user-visible delete.
     scan_input_version: Option<Arc<AtomicU64>>,
-    /// Whether this sink must return a VERIFIED deleted-row count — i.e. it backs
-    /// a user-visible `DELETE`, where the count is surfaced to the SQL client as
-    /// "rows affected". When false (the CDC/internal default), the `pk IN (...)`
-    /// fast path may persist deletions WITHOUT a scan and return 0. That 0 is a
-    /// deliberate non-authoritative placeholder, not an upper bound — the filter's
-    /// extracted PK key set is the upper bound on deletions, and computing the
-    /// exact figure would need the scan this path skips (see
-    /// [`Self::delete_filtered_rows_from_tables`]). When true, the fast path is
-    /// bypassed so the scan-based path returns an exact count of the live rows
-    /// actually removed.
-    count_exact: bool,
+    /// SQL needs an exact count. Only CDC can skip counting deleted keys,
+    /// and only a periodic time cutoff can leave a partial partition intact.
+    source: DeletionRequestSource,
     /// The owning table's `listing_fence` and `scan_state_lock`, taken in that order —
     /// the pairing `scan` uses — to capture the main listing together with the deletion
     /// index it is judged by (see [`DeleteScanSource::tombstones_at_capture`]). `None` on
@@ -907,7 +1025,7 @@ impl CayenneDeletionSink {
             write_lock,
             publication_outcome_unknown: None,
             seq_allocator,
-            count_exact: false,
+            source: DeletionRequestSource::Cdc,
             scan_input_version: None,
             capture_locks: None,
             owner: None,
@@ -937,9 +1055,10 @@ impl CayenneDeletionSink {
     }
 
     /// The table's catalog rows for the position deletion vectors that
-    /// `delete_files` replace: every earlier row naming one of their data files.
+    /// `prepared` replaces: every earlier row naming a data file it writes a
+    /// vector for or removes.
     ///
-    /// Only for a table with no primary key. Each vector in `delete_files` holds
+    /// Only for a table with no primary key. Each vector `prepared` writes holds
     /// every position deleted from its data file, because it was built from the
     /// position cache, which every committed vector of the table updates. The
     /// caller holds the table's write lock, which every writer of such a table's
@@ -949,16 +1068,17 @@ impl CayenneDeletionSink {
     /// positions and does not take the write lock, so its rows are never replaced.
     pub(crate) async fn position_deletion_vectors_replaced_by(
         &self,
-        delete_files: &[DeleteFile],
+        prepared: &PreparedDeletionPublish,
     ) -> super::super::Result<Vec<DeleteFile>> {
-        let data_files: HashSet<&str> = delete_files
-            .iter()
-            .filter_map(|file| file.source_data_file_path.as_deref())
-            .collect();
+        let data_files = prepared.data_files_with_replaced_vectors();
         if data_files.is_empty() {
             return Ok(Vec::new());
         }
-        let new_paths: HashSet<&str> = delete_files.iter().map(|file| file.path.as_str()).collect();
+        let new_paths: HashSet<&str> = prepared
+            .delete_files()
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
         Ok(self
             .catalog
             .get_table_delete_files(&self.table_metadata.table_id)
@@ -1021,6 +1141,8 @@ impl CayenneDeletionSink {
                 &snapshot_id,
                 self.catalog.as_ref(),
                 &self.table_metadata.table_id,
+                self.pk_deletion_strategy.is_position_based()
+                    && self.catalog.keeps_retirement_record(),
             )
             .await?
         } else {
@@ -1042,15 +1164,8 @@ impl CayenneDeletionSink {
         self
     }
 
-    /// Set whether this sink must return an exact, verified deleted-row count.
-    ///
-    /// `true` (a user-visible `DELETE`, where "rows affected" is shown to the
-    /// client) bypasses the count-skipping `pk IN (...)` fast path so the
-    /// scan-based path counts only the live rows actually removed. `false` (the
-    /// default) keeps the fast path for CDC/internal callers that do not surface
-    /// the count. See [`Self::count_exact`].
-    pub(crate) fn with_exact_count(mut self, exact: bool) -> Self {
-        self.count_exact = exact;
+    pub(crate) fn with_request_source(mut self, source: DeletionRequestSource) -> Self {
+        self.source = source;
         self
     }
 
@@ -1266,11 +1381,11 @@ impl CayenneDeletionSink {
         // It therefore returns 0. CDC/internal callers don't surface the count
         // and take this fast path.
         //
-        // A user-visible `DELETE` (`count_exact`) surfaces "rows affected" to the
+        // A user-visible `DELETE` surfaces "rows affected" to the
         // client, so it must NOT take the fast path: it falls through to the
         // scan-based path below, which extracts PKs from the LIVE rows the scan
         // matched and thus counts only rows actually removed.
-        if !self.count_exact {
+        if self.source == DeletionRequestSource::Cdc {
             match self.try_extract_pks_from_filters(&coerced_filters) {
                 Some(ExtractedPkDeletes::Int64(pk_values)) => {
                     tracing::debug!(
@@ -1733,7 +1848,9 @@ impl CayenneDeletionSink {
             table_memory: Arc::clone(&self.table_memory),
             delete_files,
             publish,
+            removed_data_files: crate::catalog::RemovedDataFiles::default(),
             deleted_count,
+            names_every_filter_key: false,
             cleanup_armed: true,
             commit_in_flight: None,
             scan_input_version: self.scan_input_version.as_ref().map(Arc::clone),

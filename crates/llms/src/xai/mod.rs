@@ -47,7 +47,6 @@ use crate::chat::{
     ApiErrorKind, Chat, Error,
     nsql::{SqlGeneration, json::JsonSchemaSqlGeneration},
 };
-use crate::model_http::{BoundedService, Limits};
 use crate::openai::default_rate_controller;
 
 static DEFAULT_ENDPOINT: &str = "https://api.x.ai/v1";
@@ -84,12 +83,8 @@ impl Xai {
             .with_api_base(endpoint)
             .with_api_key(api_key);
 
-        // No retries of a request the provider received, and the same egress policy, retry policy
-        // and bounds, as `crate::provider::client_without_retry`. The service also reads xAI's
-        // error bodies, which `async-openai` cannot.
-        let service = BoundedService::new(Limits::default());
-        let client = Client::build(service.http_client().clone(), cfg)
-            .with_http_service(error::XaiErrorService::new(service));
+        // The client also reads xAI's error bodies, which `async-openai` cannot.
+        let client = crate::error_body::client(cfg, error::read_error);
 
         Ok(Self {
             model: model.unwrap_or(DEFAULT_MODEL).to_string(),
@@ -107,6 +102,7 @@ impl Xai {
 
         // Use name of xAI model, not spicepod model.
         req.model.clone_from(&self.model);
+        crate::chat::drop_earlier_reasoning(&mut req.messages);
 
         req.messages.iter_mut().for_each(|m| {
             if let ChatCompletionRequestMessage::Assistant(

@@ -154,59 +154,85 @@ impl CayenneStagedUpsert {
     /// snapshot directory cannot be synced, or if reserving sequences / writing
     /// deletion vectors fails.
     pub async fn prepare_commit(mut self) -> Result<PreparedTxnCommit> {
-        // Directory barrier for the staged rows, before the shared transaction
-        // makes them visible. The non-transactional publish takes this barrier
-        // in `record_written_snapshot_sequence`; the fused path commits the
-        // snapshot-sequence row inside the caller's multi-table transaction and
-        // so never reaches that helper — without the barrier here a power loss
-        // can leave the catalog referencing a snapshot whose directory entries
-        // were never flushed. Nothing after `stage_upsert_data` adds files to
-        // this directory (the on-conflict deletion vectors are written under the
-        // *current* snapshot's `_deletes/`), so the barrier is complete here.
-        self.table
-            .sync_local_snapshot_dir(&self.new_snapshot_id)
-            .await?;
+        let prepared = async {
+            // Directory barrier for the staged rows, before the shared transaction
+            // makes them visible. The non-transactional publish takes this barrier
+            // in `record_written_snapshot_sequence`; the fused path commits the
+            // snapshot-sequence row inside the caller's multi-table transaction and
+            // so never reaches that helper — without the barrier here a power loss
+            // can leave the catalog referencing a snapshot whose directory entries
+            // were never flushed. Nothing after `stage_upsert_data` adds files to
+            // this directory (the on-conflict deletion vectors are written under the
+            // *current* snapshot's `_deletes/`), so the barrier is complete here.
+            self.table
+                .sync_local_snapshot_dir(&self.new_snapshot_id)
+                .await?;
 
-        let on_conflict_deletions = std::mem::take(&mut self.on_conflict_deletions);
-        // Reserve sequences + write deletion-vector files + build the inline
-        // tombstone, WITHOUT committing the catalog metadata — `defer_catalog_commit`
-        // carries them in the returned publish's `durable_payload` for application
-        // in the shared multi-table transaction. This composes inline-mode
-        // deletions (unlike the earlier bespoke path, which rejected them).
-        let mut publish = self
-            .table
-            .prepare_on_conflict_deletions_for_staged_snapshot(
-                on_conflict_deletions,
-                self.new_snapshot_id.clone(),
-                true,
-            )
-            .await?;
-        // `defer_catalog_commit` couples two concerns for the append path: it
-        // both defers the durable catalog write AND suppresses the in-memory
-        // protected-snapshot promotion (appends publish into the current
-        // snapshot, not a protected one). A staged UPSERT still needs the
-        // protected-snapshot promotion — the durable side is recorded by
-        // `apply_prepared_on_conflict_in_txn` — so re-enable just the in-memory
-        // promotion, which `finish` performs via `publish_prepared_on_conflict_deletions`.
-        publish.publish_as_protected_snapshot = true;
-        // The inline tombstone commits active in the record that makes its
-        // replacement live: a replica serves the catalog alone, so an inactive
-        // one would show the old inline row beside its replacement until a
-        // later write flipped it. The fused commit and `finish` run under this
-        // table's listing fence, so no scan captures between them, and the
-        // publish's generation bump retires any inline view rebuilt meanwhile.
-        if let Some(tombstone) = publish
-            .durable_payload
-            .as_mut()
-            .and_then(|payload| payload.inline_tombstone.as_mut())
-        {
-            tombstone.published = true;
-            publish.tombstone_activation = TombstoneActivation::Committed;
+            let on_conflict_deletions = std::mem::take(&mut self.on_conflict_deletions);
+            // Reserve sequences + write deletion-vector files + build the inline
+            // tombstone, WITHOUT committing the catalog metadata — `defer_catalog_commit`
+            // carries them in the returned publish's `durable_payload` for application
+            // in the shared multi-table transaction. This composes inline-mode
+            // deletions (unlike the earlier bespoke path, which rejected them).
+            let mut publish = self
+                .table
+                .prepare_on_conflict_deletions_for_staged_snapshot(
+                    on_conflict_deletions,
+                    self.new_snapshot_id.clone(),
+                    true,
+                )
+                .await?;
+            // `defer_catalog_commit` couples two concerns for the append path: it
+            // both defers the durable catalog write AND suppresses the in-memory
+            // protected-snapshot promotion (appends publish into the current
+            // snapshot, not a protected one). A staged UPSERT still needs the
+            // protected-snapshot promotion — the durable side is recorded by
+            // `apply_prepared_on_conflict_in_txn` — so re-enable just the in-memory
+            // promotion, which `finish` performs via `publish_prepared_on_conflict_deletions`.
+            publish.publish_as_protected_snapshot = true;
+            // The inline tombstone commits active in the record that makes its
+            // replacement live: a replica serves the catalog alone, so an inactive
+            // one would show the old inline row beside its replacement until a
+            // later write flipped it. The fused commit and `finish` run under this
+            // table's listing fence, so no scan captures between them, and the
+            // publish's generation bump retires any inline view rebuilt meanwhile.
+            if let Some(tombstone) = publish
+                .durable_payload
+                .as_mut()
+                .and_then(|payload| payload.inline_tombstone.as_mut())
+            {
+                tombstone.published = true;
+                publish.tombstone_activation = TombstoneActivation::Committed;
+            }
+            let manifest = self
+                .table
+                .new_protected_snapshot_manifest(&self.new_snapshot_id, publish.snapshot_sequence)
+                .await?;
+            let full_text_runs = self
+                .table
+                .stage_full_text_run(
+                    &self.new_snapshot_id,
+                    &self.new_snapshot_id,
+                    &self.table.uncommitted_files().files(&self.new_snapshot_id),
+                )
+                .await?;
+            let lookup_runs = self
+                .table
+                .stage_lookup_runs(
+                    &self.new_snapshot_id,
+                    &self.table.uncommitted_files().files(&self.new_snapshot_id),
+                )
+                .await?;
+            Ok((publish, manifest, full_text_runs, lookup_runs))
         }
-        let manifest = self
-            .table
-            .new_protected_snapshot_manifest(&self.new_snapshot_id, publish.snapshot_sequence)
-            .await?;
+        .await;
+        let (publish, manifest, full_text_runs, lookup_runs) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                cleanup_orphan_snapshot_dir(&self.table, &self.new_snapshot_id).await;
+                return Err(error);
+            }
+        };
         // Held until `finish` publishes the replacement, released by
         // `rollback`, and kept after an unknown outcome, so readers see the
         // rows from before the write until the table is reloaded.
@@ -219,6 +245,8 @@ impl CayenneStagedUpsert {
             table: self.table,
             new_snapshot_id: self.new_snapshot_id,
             manifest,
+            full_text_runs,
+            lookup_runs,
             validated_keys: self.validated_keys,
             stats: self.stats,
             row_count: self.row_count,
@@ -340,12 +368,16 @@ pub struct PreparedTxnCommit {
     /// the snapshot live, so no crash leaves its files named but never live.
     /// Empty for a table outside the object-native location.
     manifest: Vec<crate::metadata::SnapshotFile>,
+    full_text_runs: Vec<crate::metadata::IndexRunRecord>,
+    lookup_runs: Vec<crate::metadata::IndexRunRecord>,
 }
 
 impl PreparedTxnCommit {
     pub(crate) fn catalog_publication(&self) -> Option<crate::catalog::CatalogPublication<'_>> {
         self.publish.catalog_publication().map(|mut publication| {
             publication.files = &self.manifest;
+            publication.full_text_runs = &self.full_text_runs;
+            publication.lookup_runs = &self.lookup_runs;
             if self.table.is_durable_write_back() {
                 publication.dirty_pk_bytes = self
                     .validated_keys
@@ -455,6 +487,13 @@ impl PreparedTxnCommit {
     /// Returns an error only if swapping the in-memory deletion caches fails.
     pub fn finish(self) -> Result<u64> {
         let sequence = self.publish.snapshot_sequence;
+        // The shared transaction has committed, so this commit's write-back
+        // markers (if any) are durable. Tell the backlog gauge now: it is the
+        // only signal an operator has that writes are still undelivered, and it
+        // must not wait for a delivery attempt that can block for a pool timeout.
+        if self.table.is_durable_write_back() && !self.validated_keys.is_empty() {
+            self.table.write_back_commit_signal().notify_one();
+        }
         // Taken before the publish below, which makes this transaction's staged
         // rows visible while the `num_rows` delta describing them only reaches
         // the maintenance queue afterwards.

@@ -51,6 +51,7 @@ pub struct TestAccelerationSource {
     acceleration: Option<Acceleration>,
     app: Arc<app::App>,
     secrets: Arc<RwLock<Secrets>>,
+    state_location_check: Option<Arc<runtime_state_location::StateLocationCheck>>,
     connector_name: Option<String>,
     time_column: Option<String>,
     on_schema_change: Option<OnSchemaChange>,
@@ -66,6 +67,7 @@ impl TestAccelerationSource {
             acceleration: None,
             app: Arc::new(app::AppBuilder::new("test").build()),
             secrets: Arc::new(RwLock::new(Secrets::new())),
+            state_location_check: None,
             connector_name: None,
             time_column: None,
             on_schema_change: None,
@@ -79,6 +81,16 @@ impl TestAccelerationSource {
     #[must_use]
     pub fn with_app(mut self, app: impl Into<Arc<app::App>>) -> Self {
         self.app = app.into();
+        self
+    }
+
+    /// Supply the shared state check used by this source.
+    #[must_use]
+    pub fn with_state_location_check(
+        mut self,
+        check: Arc<runtime_state_location::StateLocationCheck>,
+    ) -> Self {
+        self.state_location_check = Some(check);
         self
     }
 
@@ -159,6 +171,10 @@ impl AccelerationSource for TestAccelerationSource {
         Arc::clone(&self.app)
     }
 
+    fn state_location_check(&self) -> Option<&Arc<runtime_state_location::StateLocationCheck>> {
+        self.state_location_check.as_ref()
+    }
+
     fn secrets(&self) -> Arc<RwLock<Secrets>> {
         Arc::clone(&self.secrets)
     }
@@ -183,6 +199,10 @@ impl AccelerationSource for TestAccelerationSource {
 
     fn time_column(&self) -> Option<&str> {
         self.time_column.as_deref()
+    }
+
+    fn native_full_text_column(&self) -> Option<&str> {
+        None
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

@@ -126,7 +126,7 @@ Cayenne's optimizer rules then reshape multi-way HTAP joins — propagating sele
 
 Two background processes keep read performance bounded without blocking writers:
 
-- **Tiered compaction** merges the smallest tier of small Vortex files into target-sized files, rewriting only that incremental subset of the snapshot (not the whole snapshot) and committing via the same atomic snapshot flip. It is triggered best-effort after writes and periodically by a per-table compactor, gated by a shared per-accelerator semaphore so a fleet of tables can't oversubscribe the writer pool. Key-delete tables compact *concurrently* with their writers.
+- **Tiered compaction** merges one tier of small Vortex files per pass (Small first, unless Mid holds more files) into larger files that stop compacting at half the target size, rewriting only that incremental subset of the snapshot (not the whole snapshot) and committing via the same atomic snapshot flip. It is triggered best-effort after writes and periodically by a per-table compactor, gated by a shared per-accelerator semaphore so a fleet of tables can't oversubscribe the writer pool. Key-delete tables compact *concurrently* with their writers.
 - **Inline/mem-tier flush** checkpoints the level-0 tier to a Vortex file once accumulated rows/segments/bytes cross the flush thresholds, and the **seq-prefix bake** prunes deletion-index runs whose sequences are fully subsumed, shrinking the per-row probe cost over time.
 
 ### Why this is HTAP-friendly
@@ -452,7 +452,7 @@ CDC apply observability surfaces these OpenTelemetry instruments (`crates/runtim
 
 ### 7. Compaction (`provider/compaction.rs`)
 
-Tiered small-files compaction picks the smallest eligible file tier whose total size and file count exceed thresholds, and rewrites just that picked file subset into a new snapshot through the same `write_to_snapshot` + `commit_compaction` path as writes (an incremental size-tiered pass — `compact_protected_snapshots_subset` — not a whole-snapshot rewrite). The picker is a pure function: it buckets files into `Small` (size `< target_file_size_bytes / 4`), `Mid` (below target), and "settled" (at or above target), and emits a `CompactionCandidate` whenever the smallest non-empty tier has at least `trigger_files` files whose combined size reaches that tier's byte threshold.
+Tiered small-files compaction picks an eligible file tier whose total size and file count exceed thresholds, and rewrites just that picked file subset into a new snapshot through the same `write_to_snapshot` + `commit_compaction` path as writes (an incremental size-tiered pass — `compact_protected_snapshots_subset` — not a whole-snapshot rewrite). The picker is a pure function: it buckets files into `Small` (size `< target_file_size_bytes / 4`), `Mid` (`< target_file_size_bytes / 2`), and "settled" (at or above half the target), and emits a `CompactionCandidate` when a tier has at least `trigger_files` files whose combined size reaches that tier's byte threshold: Small first, unless Mid holds more files. A Small merge leaves out a file of at least 1/64 of the target that holds more than twice the bytes of the smaller files it would merge with, unless the merge leaves the tier, so a merge output is not rewritten with every few new files. If a pick is limited to four files or fewer and no window satisfies the size rule, Cayenne merges the smallest files that fit. On a partitioned table it checks all eligible keys first, then falls back to the smallest files of the first eligible key. A table with no primary key also qualifies its Small tier by file count alone once it meets both the trigger and the effective pick size.
 
 Triggered by:
 
@@ -556,6 +556,8 @@ SELECT * FROM users WHERE id > 100
 ```
 
 Deletion vectors, protected snapshots, inlined data union, and time-retention filters are all applied transparently.
+
+For keyless tables with data in object storage partitioned by the time column, queries hide expired rows as soon as they fall outside `retention_period`. Scheduled cleanup can leave them stored for up to one extra partition interval. Increasing `retention_period` before cleanup can make those rows visible again.
 
 ## Configuration parameters
 
@@ -980,7 +982,7 @@ Cayenne synthesizes several established database/storage techniques. The list be
 - **Log-Structured Merge-Tree (LSM-Tree) with an in-DB level-0 memtable.** Small writes land as Arrow IPC blobs in `cayenne_inlined_data` (the memtable). When cumulative pressure exceeds `inline_flush_max_*`, the memtable is checkpointed into a Vortex file at the on-disk tier, mirroring the L0 → on-disk-tier flush pattern. The same pattern is applied to deletes via `cayenne_inlined_delete`. The novelty here is that L0 lives inside a *transactional metastore* rather than an in-memory `SkipList`, which makes its commit semantics piggyback on the catalog's BEGIN/COMMIT.
   - O'Neil, Cheng, Gawlick, O'Neil, *"The Log-Structured Merge-Tree (LSM-Tree)"*, *Acta Informatica* 33(4), 1996. Author-hosted PDF: <https://www.cs.umb.edu/~poneil/lsmtree.pdf>
 
-- **Tiered LSM compaction.** Cayenne's small-files compactor (`provider/compaction.rs`) is a tiered picker (Small → Mid → Settled) inspired by classic LSM compaction policy, but adapted to the lakehouse setting: the runner rewrites the picked file subset (the smallest eligible tier) through `write_to_snapshot` into a new snapshot rather than producing strictly one output per pass, with bounds (`compaction_max_levels`, `compaction_max_files_per_pick`) protecting against unbounded write amplification.
+- **Tiered LSM compaction.** Cayenne's small-files compactor (`provider/compaction.rs`) is a tiered picker (Small → Mid → Settled) inspired by classic LSM compaction policy, but adapted to the lakehouse setting: the runner rewrites the picked file subset (one eligible tier: Small first, unless Mid holds more files) through `write_to_snapshot` into a new snapshot rather than producing strictly one output per pass, with bounds (`compaction_max_levels`, `compaction_max_files_per_pick`) protecting against unbounded write amplification.
   - Luo and Carey, *"LSM-based Storage Techniques: A Survey"*, *VLDB Journal* 29(1), 2020. <https://arxiv.org/abs/1812.07527>
   - RocksDB tiered compaction docs: <https://github.com/facebook/rocksdb/wiki/Universal-Compaction>
 

@@ -125,6 +125,25 @@ macro_rules! extract_secret {
     };
 }
 
+/// The model's `tool_recursion_limit`, or the default, which stops circular tool calls.
+///
+/// # Errors
+///
+/// When the value is not a whole number.
+pub(super) fn tool_recursion_limit(
+    params: &HashMap<String, SecretString>,
+) -> Result<usize, LlmError> {
+    let Some(limit) = extract_secret!(params, "tool_recursion_limit") else {
+        return Ok(DEFAULT_SPICE_TOOL_RECURSION_LIMIT);
+    };
+    limit.parse().map_err(|_| LlmError::InvalidParamValueError {
+        param: "tool_recursion_limit".to_string(),
+        message: format!(
+            "Set it to a whole number, such as {DEFAULT_SPICE_TOOL_RECURSION_LIMIT} (the default)."
+        ),
+    })
+}
+
 /// Attempt to derive a runnable Chat model from a given component from the Spicepod definition.
 pub async fn try_to_chat_model(
     component: &Model,
@@ -148,18 +167,7 @@ pub async fn try_to_chat_model(
         .transpose()
         .map_err(|_| unreachable!("SpiceToolsOptions::from_str has no error condition"))?;
 
-    let spice_recursion_limit: Option<usize> = extract_secret!(params, "tool_recursion_limit")
-        .map(|x| {
-            x.parse().map_err(|e| LlmError::FailedToLoadModel {
-                source: format!(
-                    "Invalid value specified for `params.recursion_depth`: {x}. Error: {e}"
-                )
-                .into(),
-            })
-        })
-        .transpose()?
-        // Prevent infinite recursion in case of circular tool calls.
-        .or(Some(DEFAULT_SPICE_TOOL_RECURSION_LIMIT));
+    let recursion_limit = tool_recursion_limit(params)?;
 
     let tool_embedding_model = extract_secret!(params, TOOL_EMBEDDING_MODEL_PARAM);
 
@@ -176,7 +184,7 @@ pub async fn try_to_chat_model(
                 .await
                 .map_err(|e| LlmError::FailedToLoadModel { source: e })?;
             let tool_model =
-                ToolUsingChat::new(Arc::clone(&model), tools.clone(), spice_recursion_limit);
+                ToolUsingChat::new(Arc::clone(&model), tools.clone(), Some(recursion_limit));
             let tool_offer = tool_model.tool_offer();
             (Arc::new(tool_model) as Arc<dyn Chat>, tool_offer, tools)
         }
@@ -195,7 +203,7 @@ pub async fn try_to_chat_model(
         chat: Arc::new(without_tools.over(tool_model, tool_offer)),
         without_tools: Arc::new(without_tools),
         tools,
-        tool_recursion_limit: spice_recursion_limit.unwrap_or(DEFAULT_SPICE_TOOL_RECURSION_LIMIT),
+        tool_recursion_limit: recursion_limit,
     })
 }
 
@@ -622,15 +630,13 @@ fn parse_distributed_config(
             })?,
     };
 
-    let nodes: Vec<String> = nodes
-        .map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let nodes: Vec<String> = nodes.map_or_default(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    });
     if nodes.is_empty() {
         return Err(LlmError::InvalidParamValueError {
             param: "nodes".to_string(),
@@ -731,7 +737,6 @@ async fn databricks(
             &format!("model '{model_name}' (databricks)"),
             endpoint,
             identity,
-            &token_provider_registry,
         )
         .await
         .map_err(model_error)?;
@@ -859,16 +864,20 @@ fn spiceai(
 
     // A self-hosted Spice runtime may not require authentication, but the Spice.ai Cloud Platform
     // always does — so an unset key there is a misconfiguration, not a valid anonymous setup.
-    if api_key.is_none() && llms::spiceai::is_cloud_platform(Some(endpoint)) {
-        return Err(LlmError::FailedToLoadModel {
-            source: "Missing `spiceai_api_key`. Models served by the Spice.ai Cloud Platform require an API key. Set `spiceai_api_key`, or set `spiceai_endpoint` to the Spice runtime serving the model. See: https://spiceai.org/docs/components/models".into(),
+    // A blank key is what a reference to an unset variable leaves, so there it is an unset one.
+    if api_key.is_none_or(|key| key.trim().is_empty())
+        && llms::spiceai::is_cloud_platform(Some(endpoint))
+    {
+        return Err(LlmError::FailedToAuthenticate {
+            source: "Missing `spiceai_api_key`. Models served by the Spice.ai Cloud Platform require an API key. Set `spiceai_api_key`, or set `spiceai_endpoint` to the Spice runtime serving the model. See: https://spiceai.org/docs/components/models/spiceai".into(),
         });
     }
 
-    Ok(Arc::new(
-        llms::spiceai::new_spiceai_client(model_id, Some(endpoint), api_key)
-            .map_err(client_error)?,
-    ) as Arc<dyn Chat>)
+    Ok(Arc::new(llms::spiceai::new_spiceai_chat_client(
+        model_id,
+        Some(endpoint),
+        api_key,
+    )) as Arc<dyn Chat>)
 }
 
 async fn openai(
@@ -1598,7 +1607,19 @@ mod test {
         let Err(err) = spiceai(Some("openai/gpt-4o".to_string()), &params) else {
             panic!("the Spice.ai Cloud Platform requires an API key");
         };
-        assert!(matches!(err, LlmError::FailedToLoadModel { .. }));
+        assert!(matches!(err, LlmError::FailedToAuthenticate { .. }));
+    }
+
+    #[tokio::test]
+    async fn spiceai_cloud_platform_refuses_a_blank_api_key() {
+        for blank in ["", "  "] {
+            let params = spiceai_params(&[("spiceai_api_key", blank)]).await;
+
+            let Err(err) = spiceai(Some("openai/gpt-4o".to_string()), &params) else {
+                panic!("a blank API key is a missing one, got a client for {blank:?}");
+            };
+            assert!(matches!(err, LlmError::FailedToAuthenticate { .. }));
+        }
     }
 
     #[tokio::test]
@@ -1610,6 +1631,6 @@ mod test {
         let Err(err) = spiceai(Some("openai/gpt-4o".to_string()), &params) else {
             panic!("the Spice.ai Cloud Platform requires an API key");
         };
-        assert!(matches!(err, LlmError::FailedToLoadModel { .. }));
+        assert!(matches!(err, LlmError::FailedToAuthenticate { .. }));
     }
 }

@@ -26,8 +26,12 @@ on:
 permissions:
   contents: read
 
+# Only spiceai/spiceai runs these jobs: test-helm-install runs on this
+# repository's self-hosted runner and deploys the image published from
+# spiceai/spiceai.
 jobs:
   setup-matrix:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: Setup matrix
     runs-on: ubuntu-24.04
@@ -59,6 +63,7 @@ jobs:
             return filtered;
 
   test-helm-install:
+    if: github.repository == 'spiceai/spiceai'
     environment: secret-free
     name: ${{ matrix.target.name }}
     runs-on: ${{ matrix.target.runner }}
@@ -320,9 +325,20 @@ jobs:
           # Wait for port forward to be ready
           sleep 5
 
+          # The chart defaults to `auth.mode: api_key` and generates this Secret, so /v1/sql
+          # needs the key, as the chart's install notes tell users.
+          API_KEY=$(kubectl get secret -n spice-system spice-test-spiceai-api-key -o jsonpath='{.data.api-key}' | base64 -d)
+          if [ -z "$API_KEY" ]; then
+            echo "::error::Secret spice-test-spiceai-api-key in spice-system has no api-key, so the SQL query cannot authenticate."
+            kill $PF_PID || true
+            exit 1
+          fi
+          echo "::add-mask::$API_KEY"
+
           # Test simple SQL query
           RESPONSE=$(curl -s -X POST http://localhost:8090/v1/sql \
             -H "Content-Type: application/json" \
+            -H "X-API-Key: ${API_KEY}" \
             -d '{"sql": "SELECT 1 as test", "parameters": {}}')
 
           echo "Query response: $RESPONSE"

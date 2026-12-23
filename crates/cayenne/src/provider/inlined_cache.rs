@@ -22,18 +22,32 @@ limitations under the License.
 use crate::metadata::InlinedData;
 use arrow::record_batch::RecordBatch;
 use arrow_tools::batch_bytes::RetainedBytes;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion_common::Statistics;
-use std::collections::HashSet;
+use std::mem::size_of_val;
 use std::sync::Arc;
 
 /// The primary keys stored in one metastore inline-data entry, taken before
 /// tombstone filtering, so a key of a hidden row stays until a checkpoint
 /// removes the entry.
 pub(crate) enum InlinedPkMembership {
-    Int64(HashSet<i64>),
-    RowKeys(HashSet<Box<[u8]>>),
+    Int64(Box<[i64]>),
+    RowKeys(Box<[Box<[u8]>]>),
     /// Not recorded, so absence of a key cannot be shown.
     Unknown,
+}
+
+impl InlinedPkMembership {
+    /// The keys survive filtering even when every decoded row is hidden.
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Int64(keys) => size_of_val(keys.as_ref()),
+            Self::RowKeys(keys) => keys.iter().fold(size_of_val(keys.as_ref()), |bytes, key| {
+                bytes.saturating_add(key.len())
+            }),
+            Self::Unknown => 0,
+        }
+    }
 }
 
 /// Per-entry decoded view of one metastore inline-data row.
@@ -69,14 +83,52 @@ pub(crate) struct InlinedViewEntry {
     pub(crate) statistics: Arc<Statistics>,
     /// The entry's primary keys, before deletion filtering.
     pub(crate) physical_pk_membership: Arc<InlinedPkMembership>,
+    /// The entry's charge in the query memory pool ([`DecodedInlinedEntry::bytes`]).
+    /// It lives as long as the entry does, so every view, extension, flush
+    /// capture and scan that shares the entry keeps its bytes counted, and
+    /// the last one to drop it returns them.
+    pub(crate) _memory: Arc<MemoryReservation>,
+}
+
+/// An inline entry decoded and filtered, before the query memory pool counts
+/// it: [`Self::charged`] makes it an [`InlinedViewEntry`] once its
+/// [`Self::bytes`] are reserved.
+pub(crate) struct DecodedInlinedEntry {
+    /// See [`InlinedViewEntry::envelope`].
+    pub(crate) envelope: Arc<InlinedData>,
+    /// See [`InlinedViewEntry::batches`].
+    pub(crate) batches: Vec<RecordBatch>,
+    /// See [`InlinedViewEntry::statistics`].
+    pub(crate) statistics: Arc<Statistics>,
+    /// See [`InlinedViewEntry::physical_pk_membership`].
+    pub(crate) physical_pk_membership: Arc<InlinedPkMembership>,
+}
+
+impl DecodedInlinedEntry {
+    /// The entry and its physical keys, including those of hidden rows.
+    pub(crate) fn bytes(&self) -> usize {
+        inline_entry_bytes(&self.batches, &self.envelope, &self.statistics)
+            .saturating_add(self.physical_pk_membership.bytes())
+    }
+
+    /// The view entry, holding `memory` as its charge.
+    pub(crate) fn charged(self, memory: MemoryReservation) -> InlinedViewEntry {
+        InlinedViewEntry {
+            envelope: self.envelope,
+            batches: self.batches,
+            statistics: self.statistics,
+            physical_pk_membership: self.physical_pk_membership,
+            _memory: Arc::new(memory),
+        }
+    }
 }
 
 /// Cached result of [`CayenneTableProvider::read_inlined_batches`] and
 /// [`CayenneTableProvider::cached_inlined_view`].
 ///
 /// The cache is keyed by an `inlined_generation` counter that is incremented
-/// (with `Release` ordering) by every inline mutation publication and
-/// `clear_inlined_metadata_after_checkpoint` call. A cache entry is valid only
+/// (with `Release` ordering) by every inline mutation publication and every
+/// inline checkpoint's publish. A cache entry is valid only
 /// when its stored `generation` equals the live counter — guaranteeing that any
 /// write or checkpoint immediately invalidates the cache without a lock.
 ///
@@ -127,18 +179,49 @@ pub(crate) struct InlinedCache {
     /// with the queue's current seq (it captured every tombstone via
     /// `load_inlined_deletion_maps`). `0` for the empty sentinel.
     pub(crate) tombstone_delta_seq: u64,
-    /// Flattened `RecordBatch`es across all entries. Each batch shares Arrow
-    /// buffer ownership via `Arc`, so cloning the `Vec` is cheap.
-    pub(crate) batches: Arc<Vec<RecordBatch>>,
-    /// Per-entry view used by the upsert-rewrite path to avoid a second
-    /// metastore round-trip and re-decode.
+    /// The visible inline rows, one element per metastore entry, in sequence
+    /// order. Scans, the upsert-rewrite path and [`Self::batches`] all read
+    /// this one structure.
     ///
     /// `Arc<InlinedViewEntry>` per element, not by value: extending this cache
-    /// with new entries (`CayenneTableProvider::extend_inlined_cache_delta`)
-    /// clones the outer `Vec`, and an element clone that is itself a refcount
-    /// bump is what keeps that an O(entries)-pointers operation instead of
-    /// O(entries)-allocations.
+    /// with new entries (`CayenneTableProvider::extend_inlined_cache_delta`, and
+    /// each inline append's own publish) clones the outer `Vec`, and an element
+    /// clone that is itself a refcount bump is what keeps that an
+    /// O(entries)-pointers operation instead of O(entries)-allocations.
+    ///
+    /// The cache keeps no flattened copy of the entries' batches beside it:
+    /// building one is a `RecordBatch` clone (an allocation and a refcount bump
+    /// per column) for every batch in the cache, and an append's publish would
+    /// pay that for the whole cache on the write path. A caller that needs one
+    /// flat list builds it with [`Self::batches`].
     pub(crate) view: Arc<Vec<Arc<InlinedViewEntry>>>,
+}
+
+/// The memory an inline view entry holds: its decoded `batches`, the stored
+/// payload its `envelope` keeps, and the values its `statistics` copy (a
+/// string column's bounds are copies of its smallest and largest strings).
+pub(crate) fn inline_entry_bytes(
+    batches: &[RecordBatch],
+    envelope: &InlinedData,
+    statistics: &Statistics,
+) -> usize {
+    let bounds = statistics
+        .column_statistics
+        .iter()
+        .flat_map(|column| [&column.min_value, &column.max_value, &column.sum_value])
+        .filter_map(|value| value.get_value())
+        .map(datafusion_common::ScalarValue::size)
+        .fold(0_usize, usize::saturating_add);
+    resident_bytes(batches)
+        .saturating_add(envelope.data_ipc.len())
+        .saturating_add(bounds)
+}
+
+impl InlinedCache {
+    /// Every cached batch, entry by entry, in sequence order.
+    pub(crate) fn batches(&self) -> impl Iterator<Item = &RecordBatch> {
+        self.view.iter().flat_map(|entry| entry.batches.iter())
+    }
 }
 
 /// Outcome of a durable inlined-data commit that has not yet been published to the in-memory caches.
@@ -171,7 +254,7 @@ pub(crate) struct InlinedDurableCommit {
 /// to carry one. `cayenne_inline_cache_batches` beside it is what that cost
 /// tracks: bytes far below what the batch count implies is a cache paying per
 /// batch rather than per row.
-pub(crate) fn resident_bytes(batches: &[RecordBatch]) -> usize {
+pub(crate) fn resident_bytes<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> usize {
     let mut bytes = RetainedBytes::new();
     for batch in batches {
         bytes.add(batch);
@@ -184,6 +267,50 @@ mod tests {
     use super::*;
     use arrow::array::{Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
+
+    #[test]
+    fn an_entrys_bytes_count_the_large_values_its_statistics_copy() {
+        const VALUE_BYTES: usize = 1024 * 1024;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "payload",
+            DataType::Utf8,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(vec![
+                "a".repeat(VALUE_BYTES),
+                "b".repeat(VALUE_BYTES),
+            ]))],
+        )
+        .expect("batch");
+        let statistics = crate::provider::file_pruning::statistics_from_record_batches(
+            &schema,
+            std::slice::from_ref(&batch),
+        );
+        let envelope = InlinedData {
+            inlined_id: "entry".to_string(),
+            table_id: "table".to_string(),
+            partition_key: None,
+            data_ipc: vec![0; 100],
+            encoding: crate::inline_payload::Encoding::ArrowIpc,
+            record_count: 2,
+            sequence_number: 1,
+            created_at: String::new(),
+        };
+        let rows_and_payload = resident_bytes(std::slice::from_ref(&batch)) + 100;
+        // The minimum and the maximum are each a copy of one of the two
+        // values, a megabyte apiece.
+        let bytes = inline_entry_bytes(&[batch], &envelope, &statistics);
+        assert!(
+            bytes >= rows_and_payload + 2 * VALUE_BYTES,
+            "the bounds' copies are counted: {bytes} bytes, rows and payload {rows_and_payload}"
+        );
+        assert!(
+            bytes < rows_and_payload + 3 * VALUE_BYTES,
+            "each value is counted once per copy: {bytes} bytes"
+        );
+    }
 
     /// Two columns and eight rows: enough buffers that a per-reference sum and a
     /// per-allocation sum are far apart, small enough to reason about by hand.

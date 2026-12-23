@@ -120,6 +120,8 @@ pub struct PreparedOverwrite {
     /// The new snapshot's manifest, for the commit to record; `None` when it is
     /// recorded already, or there is none.
     manifest: Option<Vec<SnapshotFile>>,
+    full_text_runs: Vec<crate::metadata::IndexRunRecord>,
+    lookup_runs: Vec<crate::metadata::IndexRunRecord>,
     /// The statistics record [`Self::apply_owned_txn`] committed with the flip
     /// (`Some(None)`: the commit left the table with no record), for
     /// [`Self::finish`] to publish. Unset when the caller committed through
@@ -251,7 +253,13 @@ impl PreparedOverwrite {
                 &self.new_snapshot_id,
                 self.inlined.as_ref(),
                 &self.delete_files,
-                self.manifest.as_deref(),
+                self.manifest
+                    .as_deref()
+                    .map(|files| crate::catalog::SnapshotManifest {
+                        files,
+                        full_text_runs: &self.full_text_runs,
+                        lookup_runs: &self.lookup_runs,
+                    }),
                 table_statistics.as_ref(),
             )
             .await;
@@ -603,6 +611,18 @@ impl CayenneTableProvider {
             ));
         }
 
+        // Rows whose partition key cannot be computed are never kept inline (see
+        // `try_inline_batches_with_inlined_deletions`): the overwrite writes them
+        // to files, where computing the key fails it.
+        if !self
+            .partition_keys_compute(buffer.batches(), buffer.total_rows())
+            .await
+        {
+            return Ok(OverwriteAdmission::Fallback(
+                buffer.into_chained_stream(stream),
+            ));
+        }
+
         let ipc_bytes = serialize_batches_to_ipc(buffer.batches())
             .map_err(|e| super::Error::Arrow { source: e })?;
         if ipc_bytes.len() > inline_max_bytes {
@@ -639,7 +659,7 @@ impl CayenneTableProvider {
         let mut data = InlinedData::pending_catalog_insert(
             self.table_id().to_string(),
             None,
-            ipc_bytes,
+            crate::inline_payload::Stored::raw(ipc_bytes),
             i64::try_from(total_rows).unwrap_or(i64::MAX),
         );
         // Fixing the identity here (rather than letting the insert mint one per
@@ -745,6 +765,8 @@ impl CayenneTableProvider {
                     delete_files: Vec::new(),
                     position_deletions: HashMap::new(),
                     manifest: None,
+                    full_text_runs: Vec::new(),
+                    lookup_runs: Vec::new(),
                     committed_statistics: OnceLock::new(),
                     _permit: permit,
                 });
@@ -800,6 +822,11 @@ impl CayenneTableProvider {
         // only chance to establish that order — see `sort_overwrite_input`.
         let (data, target_partitions, write_policy) =
             self.sort_overwrite_input(data, target_partitions)?;
+        // An overwrite's files hold new rows: they are unsketched until the
+        // record of the overwrite's statistics, which sketched them all,
+        // names them, so a stop before that record leaves them for the next
+        // open to sketch.
+        let write_policy = write_policy.marking_unsketched();
 
         // A first load has no rows of its own to cut split points from; it may
         // take them from the head of its input instead (`input_range_plan`).
@@ -1002,6 +1029,33 @@ impl CayenneTableProvider {
             }
         };
 
+        let full_text_runs = match self
+            .stage_full_text_run(
+                &new_snapshot_id,
+                &new_snapshot_id,
+                &self.uncommitted_files().files(&new_snapshot_id),
+            )
+            .await
+        {
+            Ok(run) => run,
+            Err(error) => {
+                self.abandon_overwrite_snapshot(&new_snapshot_id).await;
+                return Err(error);
+            }
+        };
+        let lookup_runs = match self
+            .stage_lookup_runs(
+                &new_snapshot_id,
+                &self.uncommitted_files().files(&new_snapshot_id),
+            )
+            .await
+        {
+            Ok(runs) => runs,
+            Err(error) => {
+                self.abandon_overwrite_snapshot(&new_snapshot_id).await;
+                return Err(error);
+            }
+        };
         Ok(PreparedOverwrite {
             table: self.clone_for_write(),
             write_guard: Some(write_guard),
@@ -1014,6 +1068,8 @@ impl CayenneTableProvider {
             delete_files,
             position_deletions,
             manifest,
+            full_text_runs,
+            lookup_runs,
             committed_statistics: OnceLock::new(),
             _permit: permit,
         })
@@ -1053,9 +1109,9 @@ impl CayenneTableProvider {
 
     /// Remove an unpublished snapshot's files, best-effort: a file left behind
     /// is an object no commit names. In an object store, the snapshot's own
-    /// prefix is listed and deleted in batched requests, and the manifest rows
-    /// recorded for it before the commit are dropped; the caller guarantees
-    /// that no commit made the snapshot live.
+    /// prefix is listed and deleted in batched requests, and any manifest rows
+    /// recorded for it are dropped; the caller guarantees that no commit made
+    /// the snapshot live.
     async fn remove_unpublished_snapshot_dir(&self, snapshot_id: &str) {
         if self.data_in_store() {
             self.remove_unpublished_snapshot_objects(snapshot_id).await;
@@ -1176,16 +1232,14 @@ impl CayenneTableProvider {
         // keeps to one encode stream, so it folds one file at a time: its
         // siblings fold alongside.
         let policy = WritePolicy {
-            class: write.write_policy.class,
             fan_out: EncodeFanOut::PerCaller,
-            encode_budget: write.write_policy.encode_budget,
             routing: ShardRouting::Key,
-            max_shards: write.write_policy.max_shards,
             // The survivors arrive out of order (see above), whatever order
             // the replace was written in. A maintenance fold therefore writes
             // no sorted run; a delta fold sorts its survivors as every delta
             // write does.
             sorted_input: false,
+            ..write.write_policy
         };
         let in_flight = if self.context().is_coupled_writer() {
             1
@@ -1262,6 +1316,10 @@ impl CayenneTableProvider {
         // Distinct counts are estimates whichever rows they cover, and the copies
         // the fold dropped share their keys with copies it kept.
         folded.merge_ndv_from(written);
+        // The write's sketches cover every file it wrote, so the record of
+        // these statistics names them all; a file the fold replaced is gone
+        // from the snapshot, and naming it changes nothing.
+        folded.record_sketched_files(written.sketched_files());
         let dropped: u64 = superseded.values().map(|rows| rows.len() as u64).sum();
         let live_rows = u64::try_from(written.row_count())
             .unwrap_or(0)
@@ -1343,9 +1401,10 @@ impl vortex_datafusion::VortexWriteObserver for FileStatsObserver {
         size: u64,
         footer: &vortex::file::Footer,
         partition: Option<&[datafusion::scalar::ScalarValue]>,
+        digest: Option<u128>,
     ) {
         if let Some(inner) = &self.inner {
-            inner.file_written(file_path, size, footer, partition);
+            inner.file_written(file_path, size, footer, partition, digest);
         }
     }
 

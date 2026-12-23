@@ -1,5 +1,5 @@
 name: otlp-metrics-sink-restart
-duration: 7s
+duration: 9s
 description: >
   A `sink` dataset that stores an OpenTelemetry metric in a Cayenne file
   acceleration (its refresh mode resolves to `disabled`) serves its stored data
@@ -8,11 +8,23 @@ description: >
   refresh loads it. That record is not a load, so the same dataset switched to
   a source with `refresh_mode: full` loads the source rather than serving the
   sink's rows. With `runtime.params.cayenne_vnext` enabled later, a sink SQLite
-  holds keeps serving its rows from SQLite.
+  holds keeps serving its rows from SQLite. The OTLP/HTTP receiver
+  (`POST /v1/metrics`) counts the JSON values of a JSON export before it
+  decodes it: an export of more than 4,194,304 JSON values, sent gzip-compressed,
+  is refused with a 400 that tells the client to split the export, and spiced
+  keeps serving the stored data points.
 
 sources:
   # The source the dataset is switched to at the end.
   src: { kind: postgres }
+  # A client that reaches spiced on the host and builds the oversized export,
+  # since a script cannot spell it out.
+  client:
+    kind: docker
+    image: docker.io/library/python:3.12-alpine
+    host-network: true
+    command: [sleep, infinity]
+    ready: 'true'
 
 variants:
   # With a `cayenne_file_path`, which places the SQLite copy and so must keep
@@ -95,3 +107,53 @@ steps:
   - query: SELECT region, value FROM requests
     eventually: 20s
     only: sqlite
+
+  # 4,194,305 `{}` entries: each one is a JSON value, so the body is over the
+  # cap however the enclosing values are counted. It is sent gzip-compressed
+  # (about 25 KB), as an export that decodes to many times its size would be;
+  # the receiver inflates it to about 12 MB. The client sends the instance's
+  # API key, which the runner requires when it binds `spiced` beyond loopback,
+  # and prints the status and the part of the message that names the cap. One
+  # variant is enough: the receiver does not depend on the metastore.
+  - source-query:
+      client: |
+        python3 - <<'PY'
+        import gzip, re, socket
+        body = gzip.compress(b'{"resourceMetrics":[' + b",".join([b"{}"] * 4194305) + b"]}")
+        head = (
+            "POST /v1/metrics HTTP/1.1\r\n"
+            "Host: ${instance.host_from_container}:${instance.http_port}\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Encoding: gzip\r\n"
+            "X-API-Key: ${instance.api_key}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode()
+        s = socket.create_connection(("${instance.host_from_container}", ${instance.http_port}))
+        s.settimeout(120)
+        try:
+            s.sendall(head + body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The answer may come before the whole body is read.
+        answer = b""
+        try:
+            while chunk := s.recv(65536):
+                answer += chunk
+        except ConnectionResetError:
+            pass
+        text = answer.decode(errors="replace")
+        print(text.split(" ", 2)[1] if text.startswith("HTTP/") else "no answer")
+        m = re.search(r"more than \d+ JSON values; split the export into smaller requests", text)
+        print(m.group(0) if m else " ".join(text.split())[:300])
+        PY
+    expect:
+      rows:
+        - ['400']
+        - ['more than 4194304 JSON values; split the export into smaller requests']
+    only: object-native
+  # spiced still serves, and the stored data points are unchanged.
+  - wait-ready: { timeout: 10s }
+    only: object-native
+  - query: SELECT region, value, time_unix_nano FROM requests ORDER BY time_unix_nano
+    expect: { rows: *points }
+    only: object-native

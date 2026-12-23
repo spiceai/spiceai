@@ -36,11 +36,10 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc as std_mpsc,
     },
-    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -62,7 +61,7 @@ use futures::Stream;
 use indexmap::IndexMap;
 use llama_cpp::{
     Backend, Batch, Context, ContextParams, DraftKind, Model, ModelParams, Mtp, MtpParams, Sampler,
-    Token, Truncation, Vocab,
+    SpecialToken, Token, Truncation, Vocab,
 };
 use mistralrs_core::reasoning_parsers::{
     TagReasoningContext,
@@ -79,23 +78,28 @@ use mistralrs_core::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+use crate::prompt::{ChatMarkup, Prompt};
 use llms::chat::engine::LocalChatEngine;
 use llms::chat::mistral::{
     ReasoningControls, ReasoningSupport, convert_tool, reasoning_controls, request_tool_choice,
 };
 use llms::chat::{
-    Chat, ContentSupport, Error as ChatError, LocalModelOptions, PagedAttentionMode, Result,
-    gguf_files, message_to_mistral, nsql::SqlGeneration,
+    Chat, ContentSupport, EarlierReasoning, Error as ChatError, LocalModelOptions,
+    PagedAttentionMode, Result, chosen_template, gguf_files, message_to_mistral,
+    nsql::SqlGeneration,
 };
 use llms::streaming_utils::generate_stream_id;
 use runtime_request_context::{AsyncMarker, CacheNamespace, RequestContext};
 
 mod batching;
+mod decode_thread;
 mod distributed;
 mod harmony;
 mod inkling;
+mod prompt;
 mod reply;
 
+use decode_thread::{DecodeThread, Thread, Threads, Work, shutting_down};
 use reply::{Block, Reply};
 
 llms::register_local_chat_engine!(
@@ -230,8 +234,16 @@ const MAX_CHOICES: u8 = 128;
 /// How long the decode thread waits before it retries a send to a client whose buffer is full.
 const SEND_RETRY: Duration = Duration::from_millis(1);
 
-/// How long dropping a model waits for its decode thread to stop and free it.
-const UNLOAD_WAIT: Duration = Duration::from_secs(30);
+/// The decode threads of the models this process serves.
+static THREADS: Threads = Threads::new();
+
+/// Frees every model this engine holds, whatever still uses it: a running request fails, and a
+/// load that is running or starts later does too. For a process that is about to exit, in which
+/// no thread may still decode. On Apple GPUs ggml aborts one that exits with Metal memory
+/// allocated. Elsewhere a load cannot be stopped, and is not waited for.
+pub fn unload_all() {
+    THREADS.stop_all(cfg!(target_os = "macos"));
+}
 
 /// Why a request ends early: its decode thread stopped, as when the model is unloaded.
 const DECODE_STOPPED: &str = "the llama.cpp decode thread stopped mid-response";
@@ -242,11 +254,13 @@ const GEMMA_THINK_TOKEN: &str = "<|think|>";
 pub struct LlamaCpp {
     decoder: DecodeThread,
     model_name: String,
-    template: Template,
-    special: SpecialTokens,
+    template: Arc<Template>,
+    special: Arc<SpecialTokens>,
     /// The markers of the reply formats the templates write (Harmony, Inkling), which a reply
     /// in one of them is read by.
     formats: reply::Formats,
+    /// The special tokens that are the chat's markup, which a message's text may only spell.
+    markup: Arc<ChatMarkup>,
     reasoning_support: ReasoningSupport,
     /// Which shapes of a message's content each of the model's chat templates reads.
     content_support: ContentSupport,
@@ -280,6 +294,9 @@ struct Loaded {
     special: SpecialTokens,
     /// The markers of each reply format the vocabulary holds.
     formats: reply::Formats,
+    special_tokens: Vec<SpecialToken>,
+    /// The characters that can break a special token's spelling ([`Vocab::marks`]).
+    marks: Vec<char>,
     /// The context llama.cpp created, in tokens: what one request can hold.
     context_window: u32,
     /// How many prompt tokens each request reads from the KV cache, as the thread sets it.
@@ -305,7 +322,7 @@ struct Sampling {
 }
 
 struct Job {
-    prompt: String,
+    prompt: Prompt,
     /// The caller's cache namespace: a request reuses only what its own caller's requests left
     /// in the KV cache.
     namespace: CacheNamespace,
@@ -315,7 +332,7 @@ struct Job {
     /// Tells the reply's reasoning apart from its answer, when the chat template marks one.
     reasoning: Option<TagReasoningContext>,
     /// Reads tool calls out of the content, when the request offers tools.
-    tools: Option<ToolCallingMatcher>,
+    tools: Option<ToolSplit>,
     /// Reads a reply in a format read by its markers (Harmony, Inkling), which carries its
     /// reasoning, content and tool calls in its own blocks, in place of `reasoning` and `tools`.
     reply: Option<Reply>,
@@ -324,41 +341,6 @@ struct Job {
     /// Set when the decode thread is stopping, which ends the request.
     stopping: Arc<AtomicBool>,
     events: mpsc::Sender<Event>,
-}
-
-/// The model's decode thread, as the model's handle holds it. Dropping it stops the thread
-/// and waits, for up to [`UNLOAD_WAIT`], until the thread has freed the model, so a model
-/// that is dropped holds no memory afterwards. On Apple GPUs that matters at exit too: ggml
-/// aborts a process that exits with Metal memory still allocated.
-struct DecodeThread {
-    /// The model's name, for the log line when it is slow to stop.
-    model: String,
-    jobs: Option<std_mpsc::Sender<Job>>,
-    stopping: Arc<AtomicBool>,
-    /// Disconnects once the thread has freed everything it held. In a mutex only so the
-    /// model's handle can be shared; only `drop` reads it.
-    freed: Option<Mutex<std_mpsc::Receiver<()>>>,
-}
-
-impl Drop for DecodeThread {
-    fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Relaxed);
-        // Closing the queue ends the thread's loop once a running request stops.
-        drop(self.jobs.take());
-        if let Some(freed) = self.freed.take()
-            && freed
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner)
-                .recv_timeout(UNLOAD_WAIT)
-                == Err(std_mpsc::RecvTimeoutError::Timeout)
-        {
-            tracing::debug!(
-                "Model '{}' did not stop decoding within {}s of being dropped; it is freed when it does.",
-                self.model,
-                UNLOAD_WAIT.as_secs()
-            );
-        }
-    }
 }
 
 /// What the decode thread sends back for one request, in order.
@@ -439,17 +421,17 @@ impl LlamaCpp {
             Some(cfg) => distributed::reach_ranks(cfg, options.reasoning.model_name).await?,
         };
         let (ready_tx, ready_rx) = oneshot::channel();
-        let (jobs_tx, jobs_rx) = std_mpsc::channel();
-        let (freed_tx, freed_rx) = std_mpsc::channel::<()>();
         let name = options.reasoning.model_name.to_string();
         let file = file_name(&first);
         let concurrent = options
             .concurrent_requests
             .map_or(MAX_CONCURRENT, NonZeroU32::get)
             .min(MAX_CONCURRENT);
-        thread::Builder::new()
-            .name("llama-cpp".to_string())
-            .spawn(move || {
+        // From here on, an early return stops the thread and waits for it to free the model.
+        let decoder = DecodeThread::spawn(
+            &THREADS,
+            options.reasoning.model_name,
+            move |queue, thread| {
                 serve(
                     &name,
                     &first,
@@ -457,21 +439,10 @@ impl LlamaCpp {
                     &devices,
                     (n_ctx, concurrent),
                     ready_tx,
-                    &jobs_rx,
+                    (queue, thread),
                 );
-                // Everything `serve` held is freed by now.
-                drop(freed_tx);
-            })
-            .map_err(|e| ChatError::FailedToLoadModel {
-                source: Box::new(e),
-            })?;
-        // From here on, an early return stops the thread and waits for it to free the model.
-        let decoder = DecodeThread {
-            model: options.reasoning.model_name.to_string(),
-            jobs: Some(jobs_tx),
-            stopping: Arc::new(AtomicBool::new(false)),
-            freed: Some(Mutex::new(freed_rx)),
-        };
+            },
+        )?;
         let loaded = ready_rx.await.map_err(|e| ChatError::FailedToLoadModel {
             source: Box::new(e),
         })??;
@@ -540,6 +511,21 @@ impl LlamaCpp {
             .await
             .unwrap_or_default()
         };
+        let markup = {
+            let template = template.clone();
+            let special = loaded.special.clone();
+            let (tokens, marks) = (loaded.special_tokens, loaded.marks);
+            tokio::task::spawn_blocking(move || {
+                chat_markup(&template, &special, (tokens, marks), content_support)
+            })
+            .await
+            .map_err(|e| ChatError::FailedToLoadModel {
+                source: Box::new(e),
+            })?
+            .map_err(|e| ChatError::FailedToLoadModel {
+                source: Box::new(e),
+            })?
+        };
         if let Some(effort) = options.reasoning.effort {
             reasoning_controls(Some(effort), &reasoning_support, &model_name).map_err(
                 |message| ChatError::InvalidParamValueError {
@@ -552,9 +538,10 @@ impl LlamaCpp {
         Ok(Self {
             decoder,
             model_name,
-            template,
-            special: loaded.special,
+            template: Arc::new(template),
+            special: Arc::new(loaded.special),
             formats,
+            markup: Arc::new(markup),
             reasoning_support,
             content_support,
             counter: AtomicUsize::new(0),
@@ -593,42 +580,75 @@ impl LlamaCpp {
         )
         .map_err(OpenAIError::InvalidArgument)?;
         let tools = req.tools.iter().flatten().map(convert_tool).collect();
-        self.prompt(&req.messages, reasoning, tools, true)
+        self.rendering(&req.messages, reasoning, tools, true)?().map(Prompt::into_text)
     }
 
     /// The conversation as the chat template renders it, with its generation prompt when
     /// `generation_prompt`.
-    fn prompt(
+    async fn prompt(
         &self,
         messages: &[ChatCompletionRequestMessage],
         reasoning: ReasoningControls,
         tools: Vec<Tool>,
         generation_prompt: bool,
-    ) -> std::result::Result<String, OpenAIError> {
-        let mut messages = messages
+    ) -> std::result::Result<Prompt, OpenAIError> {
+        let rendering = self.rendering(messages, reasoning, tools, generation_prompt)?;
+        // A long conversation takes a millisecond or more, in which this thread could serve
+        // others. A panic in a template is an error here, and would end the process on a thread
+        // of rayon's.
+        tokio::task::spawn_blocking(rendering)
+            .await
+            .unwrap_or_else(|e| {
+                Err(api_error(&format!(
+                    "Failed to render the chat template: {e}"
+                )))
+            })
+    }
+
+    /// What renders [`Self::prompt`], on any thread.
+    fn rendering(
+        &self,
+        messages: &[ChatCompletionRequestMessage],
+        reasoning: ReasoningControls,
+        tools: Vec<Tool>,
+        generation_prompt: bool,
+    ) -> std::result::Result<
+        impl FnOnce() -> std::result::Result<Prompt, OpenAIError> + Send + use<>,
+        OpenAIError,
+    > {
+        let messages = messages
             .iter()
             .map(message_to_mistral)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|part| OpenAIError::InvalidArgument(part.refusal(&self.model_name)))?;
-        self.content_support
-            .rewrite(&mut messages, !tools.is_empty());
-        render(
-            &self.template,
-            &self.special,
-            messages,
-            reasoning.enable_thinking,
-            reasoning.reasoning_effort,
-            tools,
-            generation_prompt,
-        )
-        .map_err(|e| {
-            OpenAIError::InvalidArgument(format!("Failed to render the chat template: {e}"))
+        let (template, special) = (Arc::clone(&self.template), Arc::clone(&self.special));
+        let (markup, content_support) = (Arc::clone(&self.markup), self.content_support);
+        Ok(move || {
+            prompt::render(messages, tools, &markup, |mut messages, tools| {
+                content_support.rewrite(&mut messages, !tools.is_empty());
+                // A request with tools that no named template serves fails to render below.
+                if let Ok(chosen) = chosen_template(&template, !tools.is_empty()) {
+                    EarlierReasoning::of(chosen).fit(&mut messages);
+                }
+                render(
+                    &template,
+                    &special,
+                    messages,
+                    reasoning.enable_thinking,
+                    reasoning.reasoning_effort,
+                    tools,
+                    generation_prompt,
+                )
+            })
+            .map_err(|e| {
+                OpenAIError::InvalidArgument(format!("Failed to render the chat template: {e}"))
+            })
         })
     }
 
     /// Validates `req`, renders its prompt and queues one job per choice on the decode
     /// thread, which decodes them in turn. The receivers are in choice order.
-    fn submit(
+    async fn submit(
         &self,
         req: &CreateChatCompletionRequest,
         namespace: &CacheNamespace,
@@ -698,16 +718,23 @@ impl LlamaCpp {
         } else {
             reply::Held::Nothing
         };
-        let prompt = self.prompt(&req.messages, reasoning, tools.clone(), true)?;
+        let prompt = self
+            .prompt(&req.messages, reasoning, tools.clone(), true)
+            .await?;
         // Every choice's reply starts where the prompt leaves it, so the prompt is read once,
         // from what the generation prompt adds after the conversation the template renders
         // without it (`harmony::reply_text`, `inkling::reply_text`).
-        let reader = format.map(|format| {
-            let conversation = self
-                .prompt(&req.messages, reasoning, tools.clone(), false)
-                .ok();
-            format.reader(nameable, held, parallel, &prompt, conversation.as_deref())
-        });
+        let reader = match format {
+            Some(format) => {
+                let conversation = self
+                    .prompt(&req.messages, reasoning, tools.clone(), false)
+                    .await
+                    .ok();
+                let conversation = conversation.as_ref().map(Prompt::markup);
+                Some(format.reader(nameable, held, parallel, &prompt, conversation))
+            }
+            None => None,
+        };
         // A grammar over a format's markers holds the whole reply by the vocabulary's markers,
         // from where the prompt leaves it.
         let grammar = match &reader {
@@ -730,15 +757,14 @@ impl LlamaCpp {
             Some(StopConfiguration::StringArray(s)) => s.clone(),
             None => Vec::new(),
         };
-        let stopped = || api_error("the llama.cpp decode thread has stopped");
-        let jobs = self.decoder.jobs.as_ref().ok_or_else(stopped)?;
+        let mut jobs = Vec::with_capacity(choices);
         let mut receivers = Vec::with_capacity(choices);
         for tools in matchers {
             let (events, rx) = mpsc::channel(STREAM_BUFFER);
             let reply = reader.clone();
-            let job = Job {
+            jobs.push(Job {
                 // A reply read by a format's markers carries its own reasoning and calls.
-                reasoning: reasoning_parser(template, &prompt).filter(|_| reply.is_none()),
+                reasoning: reasoning_parser(template, prompt.markup()).filter(|_| reply.is_none()),
                 prompt: prompt.clone(),
                 namespace: namespace.clone(),
                 limit: completion_limit(req),
@@ -753,14 +779,18 @@ impl LlamaCpp {
                     ban_eog,
                 },
                 stop: stop.clone(),
-                tools: tools.filter(|_| reply.is_none()),
+                tools: tools
+                    .filter(|_| reply.is_none())
+                    .map(|matcher| ToolSplit::new(matcher, template)),
                 reply,
                 require_tool_call,
-                stopping: Arc::clone(&self.decoder.stopping),
+                stopping: self.decoder.stopping(),
                 events,
-            };
-            jobs.send(job).map_err(|_| stopped())?;
+            });
             receivers.push(rx);
+        }
+        if !self.decoder.decode(jobs) {
+            return Err(api_error("the llama.cpp decode thread has stopped"));
         }
         Ok(receivers)
     }
@@ -795,7 +825,7 @@ impl Chat for LlamaCpp {
         &self,
         req: CreateChatCompletionRequest,
     ) -> std::result::Result<ChatCompletionResponseStream, OpenAIError> {
-        let choices = self.submit(&req, &caller().await)?.into();
+        let choices = self.submit(&req, &caller().await).await?.into();
         let id = self.id();
         let model = req.model;
         let created = now();
@@ -916,7 +946,7 @@ impl Chat for LlamaCpp {
         let mut choices = Vec::new();
         let (mut prompt, mut completion) = (None, Completion::default());
         let namespace = caller().await;
-        for (index, mut rx) in (0..).zip(self.submit(&req, &namespace)?) {
+        for (index, mut rx) in (0..).zip(self.submit(&req, &namespace).await?) {
             let (mut reasoning, mut content, mut tool_calls) =
                 (String::new(), String::new(), Vec::new());
             let outcome = loop {
@@ -1059,18 +1089,30 @@ fn serve(
     devices: &[llama_cpp::rpc::Device],
     (n_ctx, concurrent): (Option<NonZeroU32>, u32),
     ready: oneshot::Sender<std::result::Result<Loaded, ChatError>>,
-    jobs: &std_mpsc::Receiver<Job>,
+    (queue, thread): (&std_mpsc::Receiver<Work>, &Thread),
 ) {
+    let stopping = thread.stopping();
     let backend = Backend::get();
     // On one node the model goes to this node's GPUs; split across nodes, every weight is
     // split across `devices`, and so is a draft model's.
-    let params = ModelParams::default().with_devices(devices.to_vec());
+    let mut params = ModelParams::default().with_devices(devices.to_vec());
+    if cfg!(target_os = "macos") {
+        // Only Metal's memory must be freed before the process exits. Elsewhere llama.cpp may
+        // upload weights while it reads the next ones, and a load that is stopped leaves those
+        // uploads running into memory it frees.
+        params = params.with_stop(Arc::clone(stopping));
+    }
+    let stopped = || stopping.load(Ordering::Relaxed);
     // A GGUF may carry its own MTP (NextN) layers, which only load when asked for; a file
     // without them loads as it would otherwise. A model that no longer fits with its MTP
     // layer still loads without it, and decodes without drafting.
     let (model, loaded_mtp) = match Model::load(backend, path, &params.clone().with_load_mtp(true))
     {
         Ok(model) => (model, true),
+        Err(_) if stopped() => {
+            let _ = ready.send(Err(shutting_down()));
+            return;
+        }
         Err(with_mtp) => {
             let Ok(model) = Model::load(backend, path, &params) else {
                 let _ = ready.send(Err(load_error(path, with_mtp)));
@@ -1090,7 +1132,7 @@ fn serve(
         }));
         return;
     }
-    let draft_model = match draft.map(|d| {
+    let draft_model = draft.map(|d| {
         // A DFlash or DSpark drafter says so in its header; any other draft file is an MTP head.
         let kind = DraftKind::dflash_of(d).unwrap_or(DraftKind::Mtp);
         // A draft model goes where the target is: an MTP head drafts through the target's
@@ -1107,7 +1149,12 @@ fn serve(
         } else {
             Err(not_a_head(d))
         }
-    }) {
+    });
+    if stopped() {
+        let _ = ready.send(Err(shutting_down()));
+        return;
+    }
+    let draft_model = match draft_model {
         Some(Err(message)) => {
             let _ = ready.send(Err(failed(message)));
             return;
@@ -1181,12 +1228,15 @@ fn serve(
         architecture: model.architecture(),
         special,
         formats: reply::Formats::find(vocab),
+        special_tokens: vocab.special_tokens(),
+        marks: vocab.marks(),
         context_window,
         reused_prompt_tokens: Arc::clone(&cache.reused),
         prompt_ends_in_steps: Arc::clone(&cache.ends_in_steps),
     };
     // Ruled out while a required tool call is outstanding.
     let eog = vocab.eog_tokens();
+    thread.loaded();
     if ready.send(Ok(loaded)).is_err() {
         return;
     }
@@ -1203,7 +1253,7 @@ fn serve(
         &mut decoder,
         split,
         (caches, running, layout),
-        jobs,
+        (queue, stopping),
         &eog,
     );
 }
@@ -1316,39 +1366,31 @@ fn templates(template: &Template) -> impl Iterator<Item = &str> {
         }))
 }
 
-/// The template a request renders with, chosen as the mistral.rs engine chooses: of named
-/// templates, `tool_use` for a request with tools and `default` for one without. A request
-/// with tools fails where no template is named `tool_use`.
-fn chosen_template(template: &Template, with_tools: bool) -> std::result::Result<&str, String> {
-    let named = match template {
-        Either::Left(one) => return Ok(one),
-        Either::Right(named) => named,
-    };
-    let has_tool_use = named.iter().any(|entry| {
-        entry.get("name").is_some_and(|name| name == "tool_use") || entry.contains_key("tool_use")
-    });
-    if with_tools && !has_tool_use {
-        return Err(
-            "Tools were provided but this chat template does not handle tool usage".to_string(),
-        );
-    }
-    let mut found = None;
-    for entry in named {
-        if let Some(name) = entry.get("name") {
-            found = entry.get("template");
-            if (name == "tool_use" && with_tools) || (name == "default" && !with_tools) {
-                break;
-            }
-        } else if with_tools && entry.contains_key("tool_use") {
-            found = entry.get("tool_use");
-            break;
-        } else if !with_tools && entry.contains_key("default") {
-            found = entry.get("default");
-            break;
+/// The markup among `tokens` of a chat that `template` renders from content it supports, whose
+/// spellings any of `marks` breaks.
+fn chat_markup(
+    template: &Template,
+    special: &SpecialTokens,
+    (tokens, marks): (Vec<SpecialToken>, Vec<char>),
+    content_support: ContentSupport,
+) -> llama_cpp::Result<ChatMarkup> {
+    // A template that takes no tools refuses every request with one.
+    let takes_tools = chosen_template(template, true).is_ok();
+    let written: Vec<_> = templates(template).collect();
+    ChatMarkup::new(tokens, marks, &written, |mut sample| {
+        if !takes_tools {
+            sample.tools.clear();
         }
-    }
-    found.map(String::as_str).ok_or_else(|| {
-        "its `chat_template` list holds no template named `default` or `tool_use`".to_string()
+        content_support.rewrite(&mut sample.messages, !sample.tools.is_empty());
+        render(
+            template,
+            special,
+            sample.messages,
+            sample.thinking,
+            None,
+            sample.tools,
+            sample.begins_reply,
+        )
     })
 }
 
@@ -1821,8 +1863,7 @@ impl PromptCache {
             checkpoints: self
                 .checkpoints
                 .as_mut()
-                .map(|checkpoints| std::mem::take(&mut checkpoints.0))
-                .unwrap_or_default(),
+                .map_or_default(|checkpoints| std::mem::take(&mut checkpoints.0)),
             head_stash: self.head_stash.take(),
         })
     }
@@ -1840,8 +1881,7 @@ impl PromptCache {
             checkpoints: self
                 .checkpoints
                 .as_ref()
-                .map(|checkpoints| checkpoints.0.clone())
-                .unwrap_or_default(),
+                .map_or_default(|checkpoints| checkpoints.0.clone()),
             head_stash: self.head_stash.clone(),
         })
     }
@@ -2084,14 +2124,11 @@ fn read_prompt<'m>(
     model: &Model,
     target: &mut impl Target<'m>,
     cache: &mut PromptCache,
-    (prompt, namespace): (&str, &CacheNamespace),
+    (prompt, namespace): (&Prompt, &CacheNamespace),
     output: &Output,
     defer: usize,
 ) -> std::result::Result<PromptRead, String> {
-    let tokens = model
-        .vocab()
-        .tokenize(prompt, false, true)
-        .map_err(|e| e.to_string())?;
+    let tokens = prompt.tokenize(model.vocab()).map_err(|e| e.to_string())?;
     if tokens.is_empty() {
         return Err("the rendered prompt is empty".to_string());
     }
@@ -2226,7 +2263,7 @@ struct Output {
 }
 
 impl Output {
-    fn new(job: Job) -> (String, Sampling, Self) {
+    fn new(job: Job) -> (Prompt, Sampling, Self) {
         let output = Self {
             events: job.events,
             limit: job.limit,
@@ -2235,7 +2272,7 @@ impl Output {
             produced: 0,
             reasoned: ReasoningCount::default(),
             reasoning: job.reasoning,
-            tools: job.tools.map(ToolSplit::new),
+            tools: job.tools,
             reply: job.reply,
             require_tool_call: job.require_tool_call,
             called: false,
@@ -2600,11 +2637,27 @@ const TOOL_CALL_OPENERS: &[&str] = &[
     "<atem:function_calls>",
 ];
 
+/// The token every DSML tag carries, in the templates of `DeepSeek-V4` and later.
+const DSML: &str = "｜DSML｜";
+
+/// What `DeepSeek` writes between a reply's text and its DSML calls. It belongs to neither: the
+/// chat template writes it again before the calls of an earlier turn.
+const DSML_SEPARATOR: &str = "\n\n";
+
+/// [`DSML_SEPARATOR`] and the start of the block it sets apart.
+const DSML_AFTER_TEXT: &str = "\n\n<｜DSML｜";
+
+/// The start of a tag that closes a DSML block, or an invocation or parameter in one.
+const DSML_CLOSING_TAG: &str = "</｜DSML｜";
+
 /// Holds back content that may be the start of a tool call, and reads complete calls out of
 /// it with the mistral.rs engine's parser.
 struct ToolSplit {
     matcher: ToolCallingMatcher,
     held: String,
+    /// What sets a call apart from the text before it in the template's format, and is part of
+    /// neither: [`DSML_AFTER_TEXT`] for a template that writes DSML.
+    after_text: Option<&'static str>,
 }
 
 enum ToolPush {
@@ -2617,11 +2670,82 @@ enum ToolPush {
 }
 
 impl ToolSplit {
-    fn new(matcher: ToolCallingMatcher) -> Self {
+    /// A splitter for a reply to a prompt that `template` renders.
+    fn new(matcher: ToolCallingMatcher, template: &str) -> Self {
         Self {
             matcher,
             held: String::new(),
+            after_text: template.contains(DSML).then_some(DSML_AFTER_TEXT),
         }
+    }
+
+    /// Reads the calls out of `held`, and the text beside them without what sets them apart from
+    /// it. `None` in place of no text.
+    fn read(
+        &self,
+        held: &str,
+    ) -> std::result::Result<(Option<String>, Vec<ToolCallResponse>), String> {
+        let (content, calls) = self
+            .matcher
+            .get_call_with_content(held)
+            .map_err(|e| e.to_string())?;
+        if calls.is_empty() || self.after_text.is_none() {
+            return Ok((content, calls));
+        }
+        let (text, separated) = self.text_beside_calls(held);
+        // The blocks found have to be the ones the parser took out: the text with its separators
+        // is then the parser's, which leaves out only the white space the reply starts with.
+        // Where they differ, as for calls in another format, the parser's text stands after that
+        // white space, which is the text's own.
+        let parsed = content.as_deref().unwrap_or_default().trim_start();
+        let text = if separated.trim_start() == parsed {
+            text
+        } else {
+            let start = held.len() - held.trim_start().len();
+            format!("{}{parsed}", &held[..start])
+        };
+        Ok(((!text.is_empty()).then_some(text), calls))
+    }
+
+    /// The text of `held` beside the DSML blocks that make calls, as the model wrote it: without
+    /// the [`DSML_SEPARATOR`] before each of those blocks, and with it.
+    fn text_beside_calls(&self, held: &str) -> (String, String) {
+        let (mut text, mut separated) = (String::new(), String::new());
+        // Only the parser knows which blocks make calls, so it reads the reply up to each tag that
+        // can close a block. The first reading to make a call ends with the block that makes it,
+        // and that block is all the parser takes out of it.
+        let mut rest = held;
+        let mut at = 0;
+        while let Some(tag) = rest[at..].find(DSML_CLOSING_TAG) {
+            let name = at + tag + DSML_CLOSING_TAG.len();
+            let Some(length) = rest[name..].find('>') else {
+                break;
+            };
+            at = name + length + 1;
+            if matches!(rest[name..at - 1].trim_start(), "invoke" | "parameter") {
+                continue;
+            }
+            let Ok((before, calls)) = self.matcher.get_call_with_content(&rest[..at]) else {
+                continue;
+            };
+            if calls.is_empty() {
+                continue;
+            }
+            // what the parser gives as the text before the block lacks the white space it starts
+            // with, and is nothing when it is all white space
+            let start = at - rest[..at].trim_start().len();
+            let length = before.map_or(0, |before| before.trim_start().len());
+            let Some(before) = rest.get(..start + length) else {
+                break;
+            };
+            text.push_str(before.strip_suffix(DSML_SEPARATOR).unwrap_or(before));
+            separated.push_str(before);
+            rest = &rest[at..];
+            at = 0;
+        }
+        text.push_str(rest);
+        separated.push_str(rest);
+        (text, separated)
     }
 
     fn push(&mut self, text: &str) -> std::result::Result<ToolPush, String> {
@@ -2631,19 +2755,17 @@ impl ToolSplit {
             .prefix_could_be_tool(&self.held)
             .map_err(|e| e.to_string())?;
         if complete {
-            let (content, calls) = self
-                .matcher
-                .get_call_with_content(&self.held)
-                .map_err(|e| e.to_string())?;
+            let (content, calls) = self.read(&self.held)?;
             if !calls.is_empty() {
                 self.held.clear();
-                return Ok(ToolPush::Calls(content.filter(|c| !c.is_empty()), calls));
+                return Ok(ToolPush::Calls(content, calls));
             }
         }
         // A tool-call opener spelled across tokens (as a grammar makes a model spell it) is
         // not a call yet, so its unfinished start stays held until it resolves either way.
         let keep = TOOL_CALL_OPENERS
             .iter()
+            .chain(self.after_text.as_ref())
             .map(|opener| longest_suffix_prefix(&self.held, opener))
             .max()
             .unwrap_or(0);
@@ -2672,14 +2794,11 @@ impl ToolSplit {
         if held.is_empty() {
             return Ok((None, Vec::new()));
         }
-        let (content, calls) = self
-            .matcher
-            .get_call_with_content(&held)
-            .map_err(|e| e.to_string())?;
+        let (content, calls) = self.read(&held)?;
         Ok(if calls.is_empty() {
             (Some(held), calls)
         } else {
-            (content.filter(|c| !c.is_empty()), calls)
+            (content, calls)
         })
     }
 }
@@ -2711,7 +2830,7 @@ impl<'v> Picker<'v> {
         sampling: &Sampling,
         eog: &[Token],
         window: u32,
-        pending: &str,
+        pending: &Prompt,
     ) -> std::result::Result<Self, String> {
         let frequency = sampling.frequency_penalty.unwrap_or(0.0);
         let presence = sampling.presence_penalty.unwrap_or(0.0);
@@ -2744,13 +2863,11 @@ impl<'v> Picker<'v> {
             .transpose()?;
         let mut goes_on = true;
         if let (Some(grammar), Some(fed)) = (sampling.grammar.as_deref(), constrained.as_mut())
-            && !pending.is_empty()
+            && !pending.markup().is_empty()
         {
             // The grammar follows the penalties and the end-of-generation ban in its chain.
             let at = i32::from(penalized) + i32::from(sampling.ban_eog);
-            let tokens = vocab
-                .tokenize(pending, false, true)
-                .map_err(|e| e.to_string())?;
+            let tokens = pending.tokenize(vocab).map_err(|e| e.to_string())?;
             goes_on = tokens.into_iter().all(|token| {
                 let allowed = fed.allows_at(at, token);
                 if allowed {
@@ -3662,14 +3779,14 @@ mod tests {
         let matcher = ToolCallingMatcher::new_with_format(choice, Some(&tools), None)
             .expect("a matcher for one tool");
         let job = Job {
-            prompt: String::new(),
+            prompt: Prompt::default(),
             namespace: CacheNamespace::Public,
             limit: None,
             sampling: Sampling::default(),
             stop: Vec::new(),
             reasoning,
             require_tool_call: matcher.requires_tool_call(),
-            tools: Some(matcher),
+            tools: Some(ToolSplit::new(matcher, "<tool_call></tool_call>")),
             reply: None,
             stopping: Arc::default(),
             events,
@@ -3694,6 +3811,323 @@ mod tests {
             }
         }
         out
+    }
+
+    const DEEPSEEK_V4_1_TEMPLATE: &str =
+        include_str!("../tests/testdata/deepseek-v4.1-flash-1214/chat_template.jinja");
+    const DEEPSEEK_V4_1_UNSLOTH_TEMPLATE: &str =
+        include_str!("../tests/testdata/deepseek-v4.1-flash-1214/chat_template.unsloth.jinja");
+
+    /// `DeepSeek-V4.1-Flash-1214`'s replies, written by the encoder `DeepSeek` publishes with the
+    /// model: each comes back as the reasoning, text and calls the encoder was given, however
+    /// its text is split across tokens. `tests/deepseek.rs` checks the prompts.
+    #[test]
+    fn deepseek_v4_1_replies_read_back_as_their_encoder_was_given_them() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../tests/testdata/deepseek-v4.1-flash-1214/replies.json"
+        ))
+        .expect("the replies parse");
+        assert!(!cases.is_empty(), "there are replies to read");
+        let tools: Vec<_> = ["get_weather", "run_sql", "now"]
+            .map(|name| {
+                let mut tool = weather_tool();
+                tool.function.name = name.to_string();
+                tool.function.parameters = None;
+                tool
+            })
+            .into();
+        let mut wrong = Vec::new();
+        for case in &cases {
+            let text = case["text"].as_str().expect("a reply has text");
+            let calls = case["calls"].as_array().expect("a reply has calls");
+            let characters: Vec<String> = text.chars().map(String::from).collect();
+            let prompt = if case["thinking"].as_bool().expect("a reply thinks or not") {
+                "<｜User｜>Go.<｜Assistant｜><think>"
+            } else {
+                "<｜User｜>Go.<｜Assistant｜></think>"
+            };
+            let whole = vec![text.to_string()];
+            for (template, pieces) in [
+                (DEEPSEEK_V4_1_TEMPLATE, &whole),
+                (DEEPSEEK_V4_1_TEMPLATE, &characters),
+                (DEEPSEEK_V4_1_UNSLOTH_TEMPLATE, &whole),
+                (DEEPSEEK_V4_1_UNSLOTH_TEMPLATE, &characters),
+            ] {
+                let (events, mut rx) = mpsc::channel(text.len() + 1);
+                let matcher =
+                    ToolCallingMatcher::new_with_format(ToolChoice::Auto, Some(&tools), None)
+                        .expect("a matcher for the tools");
+                let (_, _, mut out) = Output::new(Job {
+                    prompt: Prompt::default(),
+                    namespace: CacheNamespace::Public,
+                    limit: None,
+                    sampling: Sampling::default(),
+                    stop: Vec::new(),
+                    reasoning: reasoning_parser(template, prompt),
+                    require_tool_call: false,
+                    tools: Some(ToolSplit::new(matcher, template)),
+                    reply: None,
+                    stopping: Arc::default(),
+                    events,
+                });
+                let split = pieces.len();
+                let ended = pieces.iter().find_map(|piece| out.route(piece));
+                let outcome = out
+                    .finish(ended.unwrap_or(FinishReason::Stop), 1)
+                    .expect("the request succeeds");
+                let (mut reasoning, mut content, mut read) =
+                    (String::new(), String::new(), Vec::new());
+                while let Ok(event) = rx.try_recv() {
+                    match event {
+                        Event::Reasoning(text) => {
+                            assert!(content.is_empty() && read.is_empty(), "{}", case["case"]);
+                            reasoning.push_str(&text);
+                        }
+                        Event::Content(text) => {
+                            assert!(read.is_empty(), "text after the calls: {}", case["case"]);
+                            content.push_str(&text);
+                        }
+                        Event::ToolCalls(calls) => read.extend(calls.iter().map(|call| {
+                            serde_json::json!({
+                                "name": call.function.name,
+                                "arguments": serde_json::from_str::<serde_json::Value>(
+                                    &call.function.arguments
+                                )
+                                .expect("a call's arguments are JSON"),
+                            })
+                        })),
+                        Event::Done(_) | Event::Failed(_) => {}
+                    }
+                }
+                let finish = if calls.is_empty() {
+                    FinishReason::Stop
+                } else {
+                    FinishReason::ToolCalls
+                };
+                let got = (reasoning.as_str(), content.as_str(), &read, outcome.finish);
+                let expected = (
+                    case["reasoning"].as_str().expect("a reply's reasoning"),
+                    case["content"].as_str().expect("a reply's content"),
+                    calls,
+                    finish,
+                );
+                if got != expected {
+                    wrong.push(format!(
+                        "{}, in {split} pieces:\n  read     {got:?}\n  expected {expected:?}",
+                        case["case"]
+                    ));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} replies differ:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// Only the line breaks that set apart a block that made calls are left out of the text, and
+    /// nothing else of the reply is, however many tokens spell it. Where `DeepSeek`'s own
+    /// `parse_message_from_completion_text` accepts a reply, the text is the one it gives.
+    #[test]
+    fn a_deepseek_reply_s_text_loses_only_the_separators_of_its_calls() {
+        const CALL: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        const UNKNOWN: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"unknown\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        // blank lines between the tags of one block
+        const SPACED: &str = "<｜DSML｜ calls>\n\n<｜DSML｜ invoke name=\"get_weather\">\n\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n\n</｜DSML｜ invoke>\n\n</｜DSML｜ calls>";
+        // an argument that holds the separator and the markup
+        const QUOTING: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">a\n\n<｜DSML｜ calls> b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        const QUOTED: &str = "a\n\n<｜DSML｜ calls> b";
+        // a call in another format
+        const OTHER: &str = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+
+        // the text, the calls, and whether the calls end generation
+        fn split(pieces: &[String]) -> (String, Vec<(String, serde_json::Value)>, bool) {
+            let matcher = ToolCallingMatcher::new_with_format(
+                ToolChoice::Auto,
+                Some(&[weather_tool()]),
+                None,
+            )
+            .expect("a matcher for one tool");
+            let mut split = ToolSplit::new(matcher, DEEPSEEK_V4_1_TEMPLATE);
+            let mut text = String::new();
+            let mut read = None;
+            for piece in pieces {
+                match split.push(piece).expect("the reply is read") {
+                    ToolPush::Content(content) => text.push_str(&content),
+                    ToolPush::Hold => {}
+                    // generation stops at the calls
+                    ToolPush::Calls(content, calls) => {
+                        read = Some((content, calls));
+                        break;
+                    }
+                }
+            }
+            let ended = read.is_some();
+            let (content, calls) = read.unwrap_or_else(|| split.finish().expect("the reply ends"));
+            assert_ne!(content.as_deref(), Some(""), "{pieces:?}");
+            text.push_str(&content.unwrap_or_default());
+            let calls = calls
+                .into_iter()
+                .map(|call| {
+                    let arguments = serde_json::from_str(&call.function.arguments).expect("JSON");
+                    (call.function.name, arguments)
+                })
+                .collect();
+            (text, calls, ended)
+        }
+
+        // the reply up to and with its first calls, what follows them, the text, and the city
+        for (reply, after, text, city) in [
+            (
+                format!("Let me check.\n\n{CALL}"),
+                String::new(),
+                "Let me check.".to_string(),
+                "Paris",
+            ),
+            (format!("\n\n{CALL}"), String::new(), String::new(), "Paris"),
+            (CALL.to_string(), String::new(), String::new(), "Paris"),
+            // line breaks of the text's own
+            (
+                format!("One.\n\nTwo.\n\n\n{CALL}"),
+                String::new(),
+                "One.\n\nTwo.\n".to_string(),
+                "Paris",
+            ),
+            (
+                format!("\nLet me check.\n\n{CALL}"),
+                String::new(),
+                "\nLet me check.".to_string(),
+                "Paris",
+            ),
+            (
+                format!("Let me check.\n{CALL}"),
+                String::new(),
+                "Let me check.\n".to_string(),
+                "Paris",
+            ),
+            (
+                format!("Let me check.\n\n{SPACED}"),
+                String::new(),
+                "Let me check.".to_string(),
+                "Paris",
+            ),
+            (
+                format!("Let me check.\n\n{QUOTING}"),
+                String::new(),
+                "Let me check.".to_string(),
+                QUOTED,
+            ),
+            // a mention of the markup, and a call to a tool not offered, stay in the text
+            (
+                format!("I write\n\n<｜DSML｜ here.\n\n{CALL}"),
+                String::new(),
+                "I write\n\n<｜DSML｜ here.".to_string(),
+                "Paris",
+            ),
+            (
+                format!("Checking.\n\n{UNKNOWN}\n\n{CALL}"),
+                String::new(),
+                format!("Checking.\n\n{UNKNOWN}"),
+                "Paris",
+            ),
+            // text after the calls
+            (
+                format!("Let me check.\n\n{CALL}"),
+                "\n".to_string(),
+                "Let me check.".to_string(),
+                "Paris",
+            ),
+            (
+                format!("Checking.\n\n{CALL}"),
+                UNKNOWN.to_string(),
+                "Checking.".to_string(),
+                "Paris",
+            ),
+            (
+                format!("Checking.\n\n{CALL}"),
+                format!("\n\n{UNKNOWN}"),
+                "Checking.".to_string(),
+                "Paris",
+            ),
+        ] {
+            let calls = [(
+                "get_weather".to_string(),
+                serde_json::json!({ "city": city }),
+            )];
+            let (read, made, ended) = split(&[format!("{reply}{after}")]);
+            assert_eq!(read, format!("{text}{after}"), "{reply:?} then {after:?}");
+            assert_eq!(made, calls, "{reply:?} then {after:?}");
+            assert!(ended, "{reply:?} then {after:?}");
+            // split in two at each place, and character by character
+            let whole = format!("{reply}{after}");
+            let pairs = reply
+                .char_indices()
+                .skip(1)
+                .map(|(at, _)| vec![whole[..at].to_string(), whole[at..reply.len()].to_string()]);
+            for pieces in pairs.chain([reply.chars().map(String::from).collect()]) {
+                let (read, made, ended) = split(&pieces);
+                assert_eq!(read, text, "{pieces:?}");
+                assert_eq!(made, calls, "{pieces:?}");
+                assert!(ended, "{pieces:?}");
+            }
+        }
+
+        // two blocks that make calls, of which a reply in one piece gives both
+        let (text, calls, ended) = split(&[format!("One.\n\n{CALL}\n\nTwo.\n\n{QUOTING}")]);
+        assert_eq!(text, "One.\n\nTwo.");
+        assert!(ended);
+        assert_eq!(
+            calls,
+            ["Paris", QUOTED].map(|city| (
+                "get_weather".to_string(),
+                serde_json::json!({ "city": city })
+            ))
+        );
+
+        // which nothing sets apart: the line breaks are the text's
+        for pieces in [
+            vec![format!("One.\n\n{OTHER}")],
+            vec!["One.\n\n".to_string(), OTHER.to_string()],
+            vec!["One.".to_string(), format!("\n\n{OTHER}")],
+            format!("One.\n\n{OTHER}")
+                .chars()
+                .map(String::from)
+                .collect(),
+        ] {
+            let (text, calls, _) = split(&pieces);
+            assert_eq!(text, "One.\n\n", "{pieces:?}");
+            assert_eq!(
+                calls,
+                [(
+                    "get_weather".to_string(),
+                    serde_json::json!({ "city": "Paris" })
+                )],
+                "{pieces:?}"
+            );
+        }
+    }
+
+    /// Line breaks that could set a DSML block apart are the reply's own when none follows.
+    #[test]
+    fn a_deepseek_reply_keeps_its_paragraph_breaks() {
+        let matcher =
+            ToolCallingMatcher::new_with_format(ToolChoice::Auto, Some(&[weather_tool()]), None)
+                .expect("a matcher for one tool");
+        let mut split = ToolSplit::new(matcher, DEEPSEEK_V4_1_TEMPLATE);
+        let mut push = |text: &str| match split.push(text).expect("the text is read") {
+            ToolPush::Content(text) => text,
+            ToolPush::Hold | ToolPush::Calls(..) => panic!("{text:?} is content"),
+        };
+        assert_eq!(push("One."), "One.");
+        assert_eq!(push("\n"), "");
+        assert_eq!(push("\n"), "");
+        assert_eq!(push("Two."), "\n\nTwo.");
+        assert_eq!(push("\n\n\n"), "\n");
+        let (rest, calls) = split.finish().expect("the reply ends");
+        assert_eq!(rest.as_deref(), Some("\n\n"));
+        assert!(calls.is_empty());
     }
 
     #[test]
@@ -3994,7 +4428,7 @@ mod tests {
     fn split(template: &str, prompt: &str, chunks: &[&str]) -> Vec<String> {
         let (events, rx) = mpsc::channel(STREAM_BUFFER);
         let job = Job {
-            prompt: String::new(),
+            prompt: Prompt::default(),
             namespace: CacheNamespace::Public,
             limit: None,
             sampling: Sampling::default(),
@@ -4111,7 +4545,7 @@ mod tests {
         let (events, rx) = mpsc::channel(STREAM_BUFFER);
         let tools = tools.iter().map(ToString::to_string).collect();
         let job = Job {
-            prompt: String::new(),
+            prompt: Prompt::default(),
             namespace: CacheNamespace::Public,
             limit,
             sampling: Sampling::default(),
@@ -4185,25 +4619,78 @@ mod tests {
         );
     }
 
+    /// The jobs that `work` asks the decode thread for.
+    fn decoding_all(work: Work) -> Vec<Job> {
+        match work {
+            Work::Decode(jobs) => jobs,
+            Work::Stop => panic!("the engine queues a job"),
+        }
+    }
+
+    /// The one job that `work` asks the decode thread for.
+    fn decoding(work: Work) -> Job {
+        let mut jobs = decoding_all(work);
+        assert_eq!(jobs.len(), 1, "a request for one choice queues one job");
+        jobs.remove(0)
+    }
+
     /// A gpt-oss-style template whose generation prompt goes on from `<|start|>assistant` with
     /// `OPENS`, as a custom template may. An earlier turn's reply is a final message, closed
     /// with `<|end|>`, as gpt-oss's own template renders one.
     const HARMONY_OPENS: &str = "{% for m in messages %}<|start|>{{ m.role }}{% if m.role == 'assistant' %}<|channel|>final{% endif %}<|message|>{{ m.content }}<|end|>{% endfor %}{% if add_generation_prompt %}<|start|>assistantOPENS{% endif %}";
 
+    /// What `llama` queues for `req`.
+    fn submitted(
+        llama: &LlamaCpp,
+        req: &CreateChatCompletionRequest,
+    ) -> std::result::Result<Vec<mpsc::Receiver<Event>>, OpenAIError> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime")
+            .block_on(llama.submit(req, &CacheNamespace::Public))
+    }
+
+    /// The markup of a chat that `template` renders, for a vocabulary with the special tokens
+    /// `markers`.
+    fn markup_of(template: &Template, markers: &[&str]) -> ChatMarkup {
+        let special = markers.iter().map(|marker| SpecialToken {
+            token: Token(0),
+            text: (*marker).to_string(),
+            added: false,
+            ends: false,
+        });
+        let marks = ('\u{40000}'..='\u{4003F}').collect();
+        let none = SpecialTokens::default();
+        let content_support = ContentSupport::from_renders(|messages, with_tools| {
+            let chosen = chosen_template(template, with_tools).ok()?;
+            let chosen = Either::Left(chosen.to_string());
+            render(&chosen, &none, messages, None, None, Vec::new(), true).ok()
+        });
+        chat_markup(template, &none, (special.collect(), marks), content_support)
+            .expect("the markup reads")
+    }
+
     /// An engine serving `template` for a model whose vocabulary holds Harmony's markers, with
     /// no decode thread: the jobs it queues come out of the receiver.
-    fn harmony_engine(template: String) -> (LlamaCpp, std_mpsc::Receiver<Job>) {
-        let (jobs, queued) = std_mpsc::channel();
+    fn harmony_engine(template: String) -> (LlamaCpp, std_mpsc::Receiver<Work>) {
+        let (decoder, queued) = DecodeThread::queue_only("gpt-oss");
         let llama = LlamaCpp {
-            decoder: DecodeThread {
-                model: "gpt-oss".to_string(),
-                jobs: Some(jobs),
-                stopping: Arc::default(),
-                freed: None,
-            },
+            markup: Arc::new(markup_of(
+                &Either::Left(template.clone()),
+                &[
+                    "<|start|>",
+                    "<|channel|>",
+                    "<|message|>",
+                    "<|end|>",
+                    "<|return|>",
+                    "<|call|>",
+                    "<|constrain|>",
+                ],
+            )),
+            decoder,
             model_name: "gpt-oss".to_string(),
-            template: Either::Left(template),
-            special: SpecialTokens::default(),
+            template: Arc::new(Either::Left(template)),
+            special: Arc::default(),
             formats: HARMONY_FORMATS,
             reasoning_support: ReasoningSupport::default(),
             content_support: ContentSupport::default(),
@@ -4230,12 +4717,50 @@ mod tests {
             req.extend(fields);
         }
         let req: CreateChatCompletionRequest = serde_json::from_value(req).expect("a request");
-        let receivers = llama
-            .submit(&req, &CacheNamespace::Public)
-            .expect("the request is queued");
+        let receivers = submitted(&llama, &req).expect("the request is queued");
         let rx = receivers.into_iter().next().expect("one choice");
-        let (prompt, sampling, out) = Output::new(queued.try_recv().expect("its job"));
-        (llama, prompt, sampling, out, rx)
+        let (prompt, sampling, out) = Output::new(decoding(queued.try_recv().expect("its job")));
+        (llama, prompt.into_text(), sampling, out, rx)
+    }
+
+    /// A request's choices reach the decode thread as one piece of work, so it never starts the
+    /// first before the others are queued.
+    #[test]
+    fn a_request_s_choices_are_queued_together() {
+        let (llama, queued) = harmony_engine(HARMONY_OPENS.replace("OPENS", ""));
+        let req = serde_json::json!({
+            "model": "gpt-oss",
+            "messages": [{ "role": "user", "content": "What is the capital of France?" }],
+            "n": 3,
+        });
+        let req: CreateChatCompletionRequest = serde_json::from_value(req).expect("a request");
+        let receivers = submitted(&llama, &req).expect("the request is queued");
+        assert_eq!(receivers.len(), 3);
+        let work = queued.try_recv().expect("the request's work");
+        assert_eq!(decoding_all(work).len(), 3);
+        assert!(queued.try_recv().is_err(), "nothing else is queued");
+    }
+
+    /// A long conversation takes a while to render, in which the thread a request came in on
+    /// serves others.
+    #[tokio::test]
+    async fn rendering_a_prompt_leaves_the_thread_to_others() {
+        let (llama, _queued) = harmony_engine(HARMONY_OPENS.replace("OPENS", ""));
+        let message = serde_json::json!({ "role": "user", "content": "a < b ".repeat(100) });
+        let req = serde_json::json!({ "model": "gpt-oss", "messages": vec![message; 200] });
+        let req: CreateChatCompletionRequest = serde_json::from_value(req).expect("a request");
+        let others = std::cell::Cell::new(false);
+        tokio::join!(
+            async {
+                let queued = llama.submit(&req, &CacheNamespace::Public).await;
+                assert_eq!(queued.expect("the request is queued").len(), 1);
+                assert!(
+                    others.get(),
+                    "nothing else ran before the prompt was rendered"
+                );
+            },
+            async { others.set(true) },
+        );
     }
 
     /// What a Harmony model's `reply` sends when the template's generation prompt goes on from
@@ -4493,6 +5018,50 @@ mod tests {
         );
     }
 
+    /// A template may leave the last assistant message open for the reply to go on from. The
+    /// text a client gets of it, and what a grammar is advanced over, is the message's, though
+    /// it spells tokens that end a message.
+    #[test]
+    fn a_reply_that_goes_on_from_the_last_message_has_its_text() {
+        const OPEN_BLOCK: &str = "{% for m in messages %}{% if m.role == 'assistant' %}<|message_model|>{% else %}<|message_user|>{% endif %}<|content_text|>{{ m.content }}{% if not loop.last %}<|end_message|>{% endif %}{% endfor %}{% if false %}<|content_image|>{% endif %}";
+        const GOES_ON: &str = "{% for m in messages %}<|start|>{{ m.role }}{% if m.role == 'assistant' %}<|channel|>final{% endif %}<|message|>{{ m.content }}{% if not loop.last %}<|end|>{% endif %}{% endfor %}{% if false %}<|call|><|return|>{% endif %}";
+        let begun = "{\"note\":\"<|end|>\",\"capital\":\"Ro";
+        let request = |extra: serde_json::Value| {
+            let mut request = extra;
+            request["messages"] = serde_json::json!([
+                { "role": "user", "content": "What is the capital of Italy?" },
+                { "role": "assistant", "content": begun },
+            ]);
+            request
+        };
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({ "response_format": { "type": "json_object" } }),
+        ] {
+            let (_llama, _, _, mut out, rx) =
+                harmony_job(GOES_ON.to_string(), request(extra.clone()));
+            out.begin(true);
+            let finish = generate_harmony(&mut out, "me\"}<|return|>")
+                .0
+                .expect("the reply ends at `<|return|>`");
+            out.finish(finish, 1).expect("the reply is read");
+            assert_eq!(joined(sent(rx)), [format!("c:{begun}me\"}}")], "{extra}");
+        }
+
+        // Inkling's reader has its own.
+        let begun = "a <|end_message|> b";
+        let request = serde_json::json!({ "messages": [
+            { "role": "user", "content": "What is the capital of Italy?" },
+            { "role": "assistant", "content": begun },
+        ] });
+        let (_llama, _, _, mut out, rx) = inkling_job(OPEN_BLOCK, request).expect("it is queued");
+        out.begin(true);
+        let finish = generate_inkling(&mut out, "!<|end_message|><|content_model_end_sampling|>").0;
+        out.finish(finish.expect("the reply ends"), 1)
+            .expect("the reply is read");
+        assert_eq!(joined(sent(rx)), [format!("c:{begun}!")]);
+    }
+
     /// A template may write the reply's role header whatever is asked for and add the rest of
     /// the generation prompt only when asked, so what the generation prompt adds starts no
     /// message: the reply then goes on from the message the conversation leaves open, after
@@ -4684,7 +5253,7 @@ mod tests {
         // a call to the other tool is dropped, so a required call is not made
         let (events, _rx) = mpsc::channel(STREAM_BUFFER);
         let (_, _, mut output) = Output::new(Job {
-            prompt: String::new(),
+            prompt: Prompt::default(),
             namespace: CacheNamespace::Public,
             limit: None,
             sampling: Sampling::default(),
@@ -4842,6 +5411,57 @@ mod tests {
         .expect("a Gemma 4 template");
     }
 
+    /// What starts and ends a message is read from each template a request may render with, from
+    /// content as that template takes it, and not from one that no request can have.
+    #[test]
+    fn named_templates_each_show_their_own_turns() {
+        let entry = |name: &str, template: &str| {
+            HashMap::from([
+                ("name".to_string(), name.to_string()),
+                ("template".to_string(), template.to_string()),
+            ])
+        };
+        let calls = "{% if m.tool_calls %}[CALL]now[/CALL]{% endif %}";
+        let default = entry(
+            "default",
+            &format!("{{% for m in messages %}}<|a|>{{{{ m.content }}}}{calls}<|b|>{{% endfor %}}"),
+        );
+        // It takes only lists of parts, and fails on text.
+        let tool_use = entry(
+            "tool_use",
+            &format!(
+                "{{% for m in messages %}}<|c|>{{% if m.content is string and m.content %}}{{{{ raise_exception('text') }}}}{{% endif %}}{{% for p in m.content %}}{{{{ p.text }}}}{{% endfor %}}{calls}<|d|>{{% endfor %}}"
+            ),
+        );
+        let markers = ["<|a|>", "<|b|>", "<|c|>", "<|d|>", "[CALL]", "[/CALL]"];
+        // Whether an earlier reply may not write each of them.
+        let broken = |template: &Template| {
+            let markup = markup_of(template, &markers);
+            markers.map(|marker| {
+                let message = |role: &str, text: &str| {
+                    let text = Either::Left(text.to_string());
+                    let role = Either::Left(role.to_string());
+                    IndexMap::from([("role".to_string(), role), ("content".to_string(), text)])
+                };
+                let written = format!("x{marker}");
+                let messages = vec![message("assistant", &written), message("user", "Hi")];
+                let prompt = prompt::render(messages, Vec::new(), &markup, |messages, tools| {
+                    let none = SpecialTokens::default();
+                    render(template, &none, messages, None, None, tools, false)
+                });
+                !prompt
+                    .expect("the conversation renders")
+                    .markup()
+                    .contains(&written)
+            })
+        };
+        let both = Either::Right(vec![default.clone(), tool_use]);
+        assert_eq!(broken(&both), [true, true, true, true, false, false]);
+        // With no template for them, a request with tools is refused, and shows nothing.
+        let one = Either::Right(vec![default]);
+        assert_eq!(broken(&one), [true, true, false, false, false, false]);
+    }
+
     /// Named templates are chosen as the mistral.rs engine chooses them, and a Harmony template
     /// among them is read as a lone one is.
     #[test]
@@ -4960,7 +5580,7 @@ mod tests {
     fn stopped_at(pieces: &[&[u8]]) -> String {
         let (events, rx) = mpsc::channel(STREAM_BUFFER);
         let job = Job {
-            prompt: String::new(),
+            prompt: Prompt::default(),
             namespace: CacheNamespace::Public,
             limit: None,
             sampling: Sampling::default(),
@@ -5154,7 +5774,7 @@ mod tests {
         let (events, rx) = mpsc::channel(STREAM_BUFFER);
         let tools = tools.iter().map(ToString::to_string).collect();
         let job = Job {
-            prompt: String::new(),
+            prompt: Prompt::default(),
             namespace: CacheNamespace::Public,
             limit,
             sampling: Sampling::default(),
@@ -5319,7 +5939,7 @@ mod tests {
     fn a_required_inkling_call_to_another_tool_fails_the_request() {
         let (events, _rx) = mpsc::channel(STREAM_BUFFER);
         let (_, _, mut output) = Output::new(Job {
-            prompt: String::new(),
+            prompt: Prompt::default(),
             namespace: CacheNamespace::Public,
             limit: None,
             sampling: Sampling::default(),
@@ -5427,17 +6047,25 @@ mod tests {
         request: serde_json::Value,
     ) -> std::result::Result<(LlamaCpp, String, Sampling, Output, mpsc::Receiver<Event>), OpenAIError>
     {
-        let (jobs, queued) = std_mpsc::channel();
+        let (decoder, queued) = DecodeThread::queue_only("inkling");
         let llama = LlamaCpp {
-            decoder: DecodeThread {
-                model: "inkling".to_string(),
-                jobs: Some(jobs),
-                stopping: Arc::default(),
-                freed: None,
-            },
+            markup: Arc::new(markup_of(
+                &Either::Left(template.to_string()),
+                &[
+                    "<|message_model|>",
+                    "<|content_thinking|>",
+                    "<|content_text|>",
+                    "<|content_invoke_tool_json|>",
+                    "<|content_invoke_tool_text|>",
+                    "<|content_tool_error|>",
+                    "<|end_message|>",
+                    "<|content_model_end_sampling|>",
+                ],
+            )),
+            decoder,
             model_name: "inkling".to_string(),
-            template: Either::Left(template.to_string()),
-            special: SpecialTokens::default(),
+            template: Arc::new(Either::Left(template.to_string())),
+            special: Arc::default(),
             formats: INKLING_FORMATS,
             reasoning_support: ReasoningSupport::default(),
             content_support: ContentSupport::default(),
@@ -5454,10 +6082,10 @@ mod tests {
             req.extend(fields);
         }
         let req: CreateChatCompletionRequest = serde_json::from_value(req).expect("a request");
-        let receivers = llama.submit(&req, &CacheNamespace::Public)?;
+        let receivers = submitted(&llama, &req)?;
         let rx = receivers.into_iter().next().expect("one choice");
-        let (prompt, sampling, out) = Output::new(queued.try_recv().expect("its job"));
-        Ok((llama, prompt, sampling, out, rx))
+        let (prompt, sampling, out) = Output::new(decoding(queued.try_recv().expect("its job")));
+        Ok((llama, prompt.into_text(), sampling, out, rx))
     }
 
     fn weather_tools(tool_choice: &str) -> serde_json::Value {
@@ -5661,6 +6289,117 @@ mod tests {
         );
     }
 
+    /// gpt-oss's chat template, as llama.cpp ships it (`models/templates`).
+    const GPT_OSS_TEMPLATE: &str = include_str!("../fixtures/templates/openai-gpt-oss-120b.jinja");
+    /// Qwen3's chat template, as llama.cpp ships it (`models/templates`).
+    const QWEN3_TEMPLATE: &str = include_str!("../fixtures/templates/Qwen-Qwen3-0.6B.jinja");
+    /// The reasoning of the earlier assistant turn in [`earlier_call_prompt`].
+    const EARLIER_REASONING: &str = "The user wants the weather, so I call get_weather.";
+
+    /// The engine serving `template`. It renders prompts and decodes nothing.
+    fn templated(template: &str) -> LlamaCpp {
+        let (decoder, _queued) = DecodeThread::queue_only("templated");
+        LlamaCpp {
+            markup: Arc::new(markup_of(&Either::Left(template.to_string()), &[])),
+            decoder,
+            model_name: "templated".to_string(),
+            template: Arc::new(Either::Left(template.to_string())),
+            special: Arc::default(),
+            formats: reply::Formats::default(),
+            reasoning_support: ReasoningSupport::default(),
+            content_support: ContentSupport::default(),
+            counter: AtomicUsize::new(0),
+            context_window: 0,
+            reused_prompt_tokens: Arc::default(),
+            prompt_ends_in_steps: Arc::default(),
+        }
+    }
+
+    /// The prompt `template` renders for a conversation in which the assistant called
+    /// `get_weather` with `content` and [`EARLIER_REASONING`], as a client sends that turn back.
+    fn earlier_call_prompt(
+        template: &str,
+        content: &serde_json::Value,
+    ) -> std::result::Result<String, OpenAIError> {
+        let mut request = weather_tools("auto");
+        // gpt-oss's template renders each tool's description and fails on a tool without one.
+        request["tools"][0]["function"]["description"] =
+            serde_json::json!("Gets the weather in a city.");
+        request["model"] = serde_json::json!("templated");
+        request["messages"] = serde_json::json!([
+            { "role": "user", "content": "Weather in Paris?" },
+            {
+                "role": "assistant",
+                "content": content,
+                "reasoning_content": EARLIER_REASONING,
+                "tool_calls": [{
+                    "id": "call-1",
+                    "type": "function",
+                    "function": { "name": "get_weather", "arguments": "{\"city\":\"Paris\"}" },
+                }],
+            },
+            { "role": "tool", "tool_call_id": "call-1", "content": "21C" },
+        ]);
+        let req: CreateChatCompletionRequest = serde_json::from_value(request).expect("a request");
+        templated(template).render_prompt(&req)
+    }
+
+    /// gpt-oss's template renders the analysis of a tool-call turn that no final answer
+    /// follows before the call, from the message's `thinking`. llama-server gives it the
+    /// message's `reasoning_content` there.
+    #[test]
+    fn a_gpt_oss_prompt_renders_an_earlier_calls_reasoning_as_its_analysis() {
+        let prompt = earlier_call_prompt(GPT_OSS_TEMPLATE, &serde_json::Value::Null)
+            .expect("the conversation renders");
+        assert!(
+            prompt.contains(&format!(
+                "<|start|>assistant<|channel|>analysis<|message|>{EARLIER_REASONING}<|end|><|start|>assistant to=functions.get_weather<|channel|>commentary"
+            )),
+            "{prompt:?}"
+        );
+    }
+
+    /// gpt-oss's template refuses an assistant message with tool calls that has both `content`
+    /// and `thinking`. llama-server then drops the message's `content` and renders its
+    /// reasoning as the analysis.
+    #[test]
+    fn a_gpt_oss_prompt_renders_the_reasoning_not_the_content_beside_an_earlier_call() {
+        let prompt = earlier_call_prompt(GPT_OSS_TEMPLATE, &serde_json::json!("Let me check."))
+            .expect("the conversation renders");
+        assert!(
+            prompt.contains(&format!(
+                "<|start|>assistant<|channel|>analysis<|message|>{EARLIER_REASONING}<|end|><|start|>assistant to=functions.get_weather"
+            )),
+            "{prompt:?}"
+        );
+        assert!(!prompt.contains("Let me check."), "{prompt:?}");
+    }
+
+    /// Qwen3's template renders the reasoning of an assistant turn after the last user query
+    /// in a `<think>` block, from the message's `reasoning_content`.
+    #[test]
+    fn a_qwen3_prompt_renders_an_earlier_calls_reasoning_in_a_think_block() {
+        let prompt = earlier_call_prompt(QWEN3_TEMPLATE, &serde_json::Value::Null)
+            .expect("the conversation renders");
+        assert!(
+            prompt.contains(&format!(
+                "<|im_start|>assistant\n<think>\n{EARLIER_REASONING}\n</think>\n\n<tool_call>\n{{\"name\": \"get_weather\""
+            )),
+            "{prompt:?}"
+        );
+    }
+
+    /// A template that is not gpt-oss's gets an earlier turn's reasoning as
+    /// `reasoning_content` alone, as llama-server gives it: other templates read `thinking`
+    /// with other meanings.
+    #[test]
+    fn a_template_other_than_gpt_oss_gets_an_earlier_turns_reasoning_as_reasoning_content() {
+        let template = "{% for m in messages %}{% if m.role == 'assistant' %}[{{ m.reasoning_content }}][{{ m.thinking }}][{{ m.content }}]{% endif %}{% endfor %}";
+        let prompt = earlier_call_prompt(template, &serde_json::json!("Let me check."))
+            .expect("the conversation renders");
+        assert_eq!(prompt, format!("[{EARLIER_REASONING}][][Let me check.]"));
+    }
+
     /// How many tokens `generate_harmony` generates for `text`: one per marker, one per other
     /// character.
     fn harmony_tokens(text: &str) -> u32 {
@@ -5778,7 +6517,7 @@ mod tests {
     fn tagged_outcome(template: &str, prompt: &str, pieces: &[&str]) -> Outcome {
         let (events, _rx) = mpsc::channel(STREAM_BUFFER);
         let job = Job {
-            prompt: String::new(),
+            prompt: Prompt::default(),
             namespace: CacheNamespace::Public,
             limit: None,
             sampling: Sampling::default(),
@@ -5865,8 +6604,8 @@ mod tests {
         }))
         .expect("a request");
         let decoder = std::thread::spawn(move || {
-            for _ in 0..n {
-                let (_, _, mut out) = Output::new(queued.recv().expect("a job per choice"));
+            for job in decoding_all(queued.recv().expect("the request's work")) {
+                let (_, _, mut out) = Output::new(job);
                 out.begin(true);
                 let finish = generate_harmony(&mut out, reply)
                     .0

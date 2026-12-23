@@ -110,8 +110,62 @@ const SHARED_CACHE_LABEL: &str = "shared";
 ///
 /// Weak, and pruned on read: a cache belongs to the format that built it, and a
 /// dropped format must not be kept alive by the metrics that describe it.
-static REGISTERED_CACHES: LazyLock<Mutex<Vec<Weak<SharedSegmentCache>>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+static REGISTERED_CACHES: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
+    Mutex::new(Registry {
+        caches: Vec::new(),
+        retired_hit_bytes: 0,
+    })
+});
+
+/// A registered cache, and its hit-byte counter, which outlives it so a
+/// prune can read its final value.
+struct Registered {
+    cache: Weak<SharedSegmentCache>,
+    hit_bytes: Arc<AtomicU64>,
+}
+
+struct Registry {
+    caches: Vec<Registered>,
+    /// Hit bytes of the caches pruned so far.
+    retired_hit_bytes: u64,
+}
+
+impl Registry {
+    fn register(&mut self, cache: &Arc<SharedSegmentCache>) {
+        self.prune();
+        self.caches.push(Registered {
+            cache: Arc::downgrade(cache),
+            hit_bytes: Arc::clone(&cache.hit_bytes),
+        });
+    }
+
+    /// Drops the dropped caches, moving their hit bytes into the retired
+    /// total. A cache with no strong reference left takes no more hits, so the
+    /// value moved is final.
+    fn prune(&mut self) {
+        let retired = &mut self.retired_hit_bytes;
+        self.caches.retain(|registered| {
+            if registered.cache.strong_count() > 0 {
+                return true;
+            }
+            // Pairs with the release in the last `Arc` drop, so every hit
+            // before it is in the value read below.
+            std::sync::atomic::fence(Ordering::Acquire);
+            *retired = retired.saturating_add(registered.hit_bytes.load(Ordering::Relaxed));
+            false
+        });
+    }
+
+    /// Hit bytes of every cache registered, dropped ones included. Each
+    /// counter only grows and a prune moves a counter's final value under the
+    /// same lock, so successive calls never return less.
+    fn hit_bytes(&self) -> u64 {
+        self.caches
+            .iter()
+            .map(|registered| registered.hit_bytes.load(Ordering::Relaxed))
+            .fold(self.retired_hit_bytes, u64::saturating_add)
+    }
+}
 
 /// Names a private cache. The shared one is [`SHARED_CACHE_LABEL`]; a format that
 /// opts out and sizes its own gets `private-N`, which at least tells an operator
@@ -119,9 +173,13 @@ static REGISTERED_CACHES: LazyLock<Mutex<Vec<Weak<SharedSegmentCache>>>> =
 static PRIVATE_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn live_caches() -> Vec<Arc<SharedSegmentCache>> {
-    let mut registered = REGISTERED_CACHES.lock();
-    registered.retain(|cache| cache.strong_count() > 0);
-    registered.iter().filter_map(Weak::upgrade).collect()
+    let mut registry = REGISTERED_CACHES.lock();
+    registry.prune();
+    registry
+        .caches
+        .iter()
+        .filter_map(|registered| registered.cache.upgrade())
+        .collect()
 }
 
 /// The process-wide segment cache decision, made once at startup by
@@ -246,6 +304,17 @@ pub fn process_segment_cache_capacity_bytes() -> Option<u64> {
     process_segment_cache().map(|cache| cache.capacity_bytes())
 }
 
+/// Bytes every segment cache of the process has served from memory, dropped
+/// caches included: the sum of the buffers their hits returned. A counter:
+/// successive calls never return less. Read at scrape time, so the read path
+/// adds only its per-cache atomic.
+#[must_use]
+pub fn segment_cache_hit_bytes() -> u64 {
+    let mut registry = REGISTERED_CACHES.lock();
+    registry.prune();
+    registry.hit_bytes()
+}
+
 /// Whether the process decided segment caching is off.
 ///
 /// Distinct from "no cache installed": this says a decision was made and the
@@ -354,6 +423,10 @@ pub(crate) struct SharedSegmentCache {
     accesses: AtomicU64,
     /// `get` calls that returned a cached buffer (a hit).
     hits: AtomicU64,
+    /// Bytes of the buffers hits returned: what reads were served from memory.
+    /// Shared with the registry, which adds it to the process total after
+    /// the cache is dropped.
+    hit_bytes: Arc<AtomicU64>,
     /// Value of the `cache` metric label: which cache this is.
     label: [KeyValue; 1],
     /// Access total published by the last collection. Observable callbacks can
@@ -387,9 +460,7 @@ impl SharedSegmentCache {
             // callbacks, so with metrics disabled a process that repeatedly built
             // and dropped private formats would grow this vector without bound —
             // a leak, in the code meant to fix one.
-            let mut registered = REGISTERED_CACHES.lock();
-            registered.retain(|registered| registered.strong_count() > 0);
-            registered.push(Arc::downgrade(&cache));
+            REGISTERED_CACHES.lock().register(&cache);
         }
         cache
     }
@@ -420,12 +491,23 @@ impl SharedSegmentCache {
             capacity_bytes: max_capacity_bytes,
             accesses: AtomicU64::new(0),
             hits: AtomicU64::new(0),
+            hit_bytes: Arc::new(AtomicU64::new(0)),
             last_observed_accesses: Mutex::new(0),
         }
     }
 
     pub(crate) fn capacity_bytes(&self) -> u64 {
         self.capacity_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accesses(&self) -> u64 {
+        self.accesses.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
     }
 
     fn observe_accesses(&self, observe: impl FnOnce(u64)) {
@@ -837,8 +919,11 @@ impl SegmentCache for PathSegmentCache {
         // Collection reads these atomics directly, so the hot path never
         // allocates labels or synchronously records metrics.
         self.shared.accesses.fetch_add(1, Ordering::Relaxed);
-        if result.is_some() {
+        if let Some(buffer) = &result {
             self.shared.hits.fetch_add(1, Ordering::Relaxed);
+            self.shared
+                .hit_bytes
+                .fetch_add(buffer.len() as u64, Ordering::Relaxed);
         }
 
         Ok(result)
@@ -1442,6 +1527,122 @@ mod tests {
                 .await
                 .expect("get should not error")
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn hits_count_their_buffer_bytes_and_misses_count_none() {
+        let shared = SharedSegmentCache::new(1 << 20, false, "hit-bytes");
+        let cache = shared.for_path(test_store(), Path::from("hit-bytes.vortex"));
+        let (cached, absent) = (SegmentId::from(1), SegmentId::from(2));
+        cache
+            .put(cached, ByteBuffer::from(vec![7_u8; 1_000]))
+            .await
+            .expect("put should not error");
+
+        assert!(
+            cache
+                .get(absent)
+                .await
+                .expect("get should not error")
+                .is_none()
+        );
+        assert_eq!(
+            shared.hit_bytes.load(Ordering::Relaxed),
+            0,
+            "a miss serves no bytes from memory"
+        );
+
+        for _ in 0..2 {
+            let hit = cache
+                .get(cached)
+                .await
+                .expect("get should not error")
+                .expect("the segment is cached");
+            assert_eq!(hit.len(), 1_000);
+        }
+        assert_eq!(
+            shared.hit_bytes.load(Ordering::Relaxed),
+            2_000,
+            "each hit adds its buffer's length"
+        );
+        assert_eq!(shared.accesses.load(Ordering::Relaxed), 3);
+        assert_eq!(shared.hits.load(Ordering::Relaxed), 2);
+    }
+
+    /// A registry's total adds every cache's hit bytes, the shared cache's
+    /// and a format's private one's, and keeps them once a cache is dropped.
+    #[tokio::test]
+    async fn hit_bytes_add_up_across_caches() {
+        let shared = SharedSegmentCache::new(1 << 20, false, "hit-bytes-shared");
+        let private =
+            SharedSegmentCache::new_private(1 << 20, Some(Arc::from("hit-bytes-private")));
+        for (cache, len) in [(&shared, 300_usize), (&private, 40)] {
+            let path_cache = cache.for_path(test_store(), Path::from("sum.vortex"));
+            let id = SegmentId::from(1);
+            path_cache
+                .put(id, ByteBuffer::from(vec![1_u8; len]))
+                .await
+                .expect("put should not error");
+            path_cache
+                .get(id)
+                .await
+                .expect("get should not error")
+                .expect("the segment is cached");
+        }
+        let mut registry = Registry {
+            caches: Vec::new(),
+            retired_hit_bytes: 0,
+        };
+        registry.register(&shared);
+        registry.register(&private);
+        assert_eq!(registry.hit_bytes(), 340);
+        let weak = Arc::downgrade(&private);
+        drop(private);
+        // A sibling test's metric callbacks may hold the cache for a moment.
+        wait_for("the dropped cache to be released", || {
+            weak.strong_count() == 0
+        })
+        .await;
+        registry.prune();
+        assert_eq!(registry.caches.len(), 1, "the dropped cache is pruned");
+        assert_eq!(registry.hit_bytes(), 340);
+    }
+
+    /// The process total is a counter: dropping a private cache keeps the
+    /// bytes it served in it.
+    #[tokio::test]
+    async fn hit_bytes_keep_a_dropped_cache_s_bytes() {
+        const LEN: usize = 3 << 20;
+        let private =
+            SharedSegmentCache::new_private(8 << 20, Some(Arc::from("hit-bytes-dropped")));
+        let weak = Arc::downgrade(&private);
+        let path_cache = private.for_path(test_store(), Path::from("dropped.vortex"));
+        let id = SegmentId::from(1);
+        path_cache
+            .put(id, ByteBuffer::from(vec![1_u8; LEN]))
+            .await
+            .expect("put should not error");
+        let before = segment_cache_hit_bytes();
+        path_cache
+            .get(id)
+            .await
+            .expect("get should not error")
+            .expect("the segment is cached");
+        let served = segment_cache_hit_bytes();
+        assert!(served >= before + LEN as u64, "{before} then {served}");
+
+        drop(path_cache);
+        drop(private);
+        // A sibling test's metric callbacks may hold the cache for a moment.
+        wait_for("the dropped cache to be released", || {
+            weak.strong_count() == 0
+        })
+        .await;
+        let after = segment_cache_hit_bytes();
+        assert!(
+            after >= served,
+            "the total went down from {served} to {after} when a cache was dropped"
         );
     }
 

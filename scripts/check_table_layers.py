@@ -52,6 +52,8 @@ ALLOWED: dict[str, str] = {
     "VectorSearchUDTFProvider": "table-valued function provider",
     "TopKByScoreProvider": "table-valued function provider",
     "SearchQueryProvider": "table-valued function provider",
+    # Optimizer-built scan sources: a rule puts them in a plan, never in a dataset's stack.
+    "JsonKeyScanTable": "plan-time scan of a Cayenne table's JSON key columns, built by an optimizer rule; not a dataset layer",
     # Connector- and cluster-specific providers.
     "CommitsTableProvider": "github connector provider",
     "FederatedTaskHistoryTable": "fans task history across cluster peers; not a dataset layer",
@@ -67,6 +69,7 @@ ALLOWED: dict[str, str] = {
     "DelayedNativeTableProvider": "test double",
     "CountingAccelerator": "test double",
     "GatedSource": "test double",
+    "PausedWrite": "test double",
 }
 
 STRUCT = re.compile(r"(?:pub(?:\([^)]*\))? )?struct (\w+)\s*\{([^}]*)\}")

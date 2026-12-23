@@ -75,19 +75,21 @@ limitations under the License.
 //! over its scan ([`with_cluster_key`]), so the key is computed in every scan
 //! partition concurrently, sorts on it, then projects it away again
 //! ([`without_cluster_key`], or [`strip_cluster_key_column`] per batch) — so the
-//! key is never materialized into a written file.
+//! key is never materialized into a written file. A single clustering column
+//! needs no key: a rewrite sorts on the column itself
+//! ([`single_column_ordering`]).
 
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, BinaryArray, RecordBatch};
-use arrow::compute::cast;
+use arrow::compute::{SortOptions, cast};
 use arrow::datatypes::{Decimal128Type, Float64Type, Int64Type, UInt64Type};
 use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion_common::{DataFusionError, Result as DFResult, ScalarValue};
 use datafusion_expr::ColumnarValue;
-use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::projection::ProjectionExpr;
+use datafusion_physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::projection::ProjectionExec;
 use range_rescale::Rescaler;
@@ -636,6 +638,30 @@ impl PhysicalExpr for ClusterKeyExpr {
     }
 }
 
+/// The order a rewrite clustered on the one column at `index` sorts in: that
+/// column ascending, NULLs last. A one-dimensional curve is the column's own
+/// order, and the curve key would merge strings that share their first 16 bytes
+/// and clamp values outside the bounds.
+///
+/// # Errors
+///
+/// Returns an error if `index` is outside `schema`.
+pub(crate) fn single_column_ordering(schema: &Schema, index: usize) -> DFResult<LexOrdering> {
+    let field = schema.fields().get(index).ok_or_else(|| {
+        DataFusionError::Internal(format!(
+            "clustering column index {index} is outside a {}-column schema",
+            schema.fields().len()
+        ))
+    })?;
+    Ok(LexOrdering::from([PhysicalSortExpr {
+        expr: Arc::new(Column::new(field.name(), index)),
+        options: SortOptions {
+            descending: false,
+            nulls_first: false,
+        },
+    }]))
+}
+
 /// Project `input`'s columns plus its Hilbert clustering key over the columns
 /// at `clustering_indices`, as a trailing `Binary` column. Returns the plan and
 /// the key column's name ([`cluster_key_column_name`]); sorting the plan by that
@@ -921,37 +947,45 @@ mod tests {
                     let columns: Vec<_> = (0..k)
                         .map(|d| Arc::clone(&arrays[(first + d) % arrays.len()]))
                         .collect();
-                    for mode in 0..7 {
-                        let bounds: Vec<_> = if mode == 0 {
-                            vec![]
-                        } else {
-                            columns
-                                .iter()
-                                .enumerate()
-                                .map(|(dim, column)| {
-                                    let keys =
-                                        column_order_keys(column.as_ref()).expect("order keys");
-                                    let lo = keys.iter().copied().min().unwrap_or(0);
-                                    let hi = keys.iter().copied().max().unwrap_or(0);
-                                    match (mode + dim) % 6 {
-                                        0 => None,
-                                        1 => Some((lo, hi)),
-                                        2 => Some((lo + (hi - lo) / 3, hi - (hi - lo) / 3)),
-                                        3 => Some((hi, hi)),
-                                        4 => Some((hi, lo)),
-                                        _ => Some((0, random_wide(&mut state))),
-                                    }
-                                })
-                                .collect()
-                        };
-                        let actual = cluster_keys(&columns, &bounds).expect("keys");
-                        let expected =
-                            reference::cluster_keys(&columns, &bounds).expect("reference keys");
-                        assert_eq!(
-                            actual, expected,
-                            "seed={DIFFERENTIAL_SEED:#x}, batch={batch}, first={first}, k={k}, mode={mode}"
-                        );
-                    }
+                    // One bounds shape per call, rotated so that every batch, every
+                    // `k`, and every (type, `k`) pair still meets all seven shapes,
+                    // each pair at two row counts. The second pass over the row
+                    // counts is shifted by three shapes so that the batches with
+                    // at most one non-NULL row (0, 1, 7, 8) never take the same
+                    // shape for a pair: each (type, `k`, shape) meets a batch of at
+                    // least 255 rows. A pair is not guaranteed to meet a shape on
+                    // both a sliced and an unsliced array; slicing reaches only
+                    // `column_order_keys`, which the reference shares. Every shape
+                    // on every call would take 7x the time.
+                    let mode = (first + k + batch + 3 * (batch / 7)) % 7;
+                    let bounds: Vec<_> = if mode == 0 {
+                        vec![]
+                    } else {
+                        columns
+                            .iter()
+                            .enumerate()
+                            .map(|(dim, column)| {
+                                let keys = column_order_keys(column.as_ref()).expect("order keys");
+                                let lo = keys.iter().copied().min().unwrap_or(0);
+                                let hi = keys.iter().copied().max().unwrap_or(0);
+                                match (mode + dim) % 6 {
+                                    0 => None,
+                                    1 => Some((lo, hi)),
+                                    2 => Some((lo + (hi - lo) / 3, hi - (hi - lo) / 3)),
+                                    3 => Some((hi, hi)),
+                                    4 => Some((hi, lo)),
+                                    _ => Some((0, random_wide(&mut state))),
+                                }
+                            })
+                            .collect()
+                    };
+                    let actual = cluster_keys(&columns, &bounds).expect("keys");
+                    let expected =
+                        reference::cluster_keys(&columns, &bounds).expect("reference keys");
+                    assert_eq!(
+                        actual, expected,
+                        "seed={DIFFERENTIAL_SEED:#x}, batch={batch}, first={first}, k={k}, mode={mode}"
+                    );
                 }
             }
         }

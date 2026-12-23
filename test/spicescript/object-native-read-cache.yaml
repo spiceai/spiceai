@@ -1,5 +1,5 @@
 name: object-native-read-cache
-duration: 280s
+duration: 347s
 tags: [long]
 description: >
   Read latency and store traffic of a Cayenne dataset whose data files are in
@@ -17,13 +17,14 @@ sources:
 # Every arm keeps its data files in the slow store, with a segment cache far
 # smaller than the decoded data in all but `segment-2g`, so lookups miss it
 # as they do on a dataset larger than memory: `cache-off` reads every miss
-# from the store, `disk-cache` from the disk cache at its default size, and
-# `segment-2g` holds the whole working set in memory.
+# from the store, `disk-cache` from the warm tier, and `segment-2g` holds the
+# whole working set in memory. The arms other than `disk-cache` set the warm
+# tier's size to 0, so it is disabled.
 variants:
   cache-off:
     spicepod:
       runtime:
-        params: { cayenne_vnext: enabled, cayenne_segment_cache_mb: '16' }
+        params: { cayenne_vnext: enabled, cayenne_warm_tier_mb: '0', cayenne_segment_cache_mb: '16' }
         state: &slow-lake
           location: s3://${sources.slow-lake.bucket}/state/
           params:
@@ -36,14 +37,15 @@ variants:
   disk-cache:
     spicepod:
       runtime:
-        # A set size, so the cache is on whatever volume the work directory is
-        # on (an emptyDir on CI runners turns the derived size off).
-        params: { cayenne_vnext: enabled, cayenne_vnext_disk_cache: enabled, cayenne_disk_cache_mb: '2048', cayenne_segment_cache_mb: '16' }
+        # A set size, so the warm tier holds data whatever volume the work
+        # directory is on (an emptyDir on CI runners, with no storage limit
+        # declared, makes the automatic size hold nothing).
+        params: { cayenne_vnext: enabled, cayenne_warm_tier_mb: '2048', cayenne_segment_cache_mb: '16' }
         state: *slow-lake
   segment-2g:
     spicepod:
       runtime:
-        params: { cayenne_vnext: enabled, cayenne_segment_cache_mb: '2048' }
+        params: { cayenne_vnext: enabled, cayenne_warm_tier_mb: '0', cayenne_segment_cache_mb: '2048' }
         state: *slow-lake
 
 spicepod:
@@ -83,9 +85,9 @@ steps:
         INSERT INTO kv SELECT i, (i * 7919) % 1000, (i * 2654435761) % 1000000007, md5(i::text) FROM generate_series(1::bigint, 2000000::bigint) i;
         ANALYZE kv;
   - start: {}
-  - assert-log: { contains: ["The Cayenne disk cache for data in 's3://[^']+' is on at '[^']+'"] }
+  - assert-log: { contains: ["The Cayenne warm tier uses up to [0-9.]+ [MGT]iB at '[^']+'"] }
     only: disk-cache
-  - assert-log: { lacks: ['The Cayenne disk cache for data in'] }
+  - assert-log: { lacks: ['The Cayenne warm tier uses up to'] }
     except: disk-cache
   - query: SELECT count(*) AS n, sum(v) AS sv, count(DISTINCT grp) AS g, min(s) AS lo, max(s) AS hi FROM kv
   - assert-objects: { source: slow-lake, prefix: state/cayenne/v1/datasets/kv-, contains: .vortex, min: 4 }
@@ -129,15 +131,15 @@ steps:
   - *lookups
   - *store-reads
   - *metastore-reads
-  # The disk cache served blocks since the restart, and what it fetched for
-  # the blocks it did not hold yet.
-  - wait-metric: { name: cayenne_disk_cache_hits, above: 0, timeout: 5s }
+  # The warm tier served bytes since the restart, and the bytes it did not
+  # hold yet came from the store.
+  - wait-metric: { name: cayenne_read_bytes, labels: { tier: warm }, above: 0, timeout: 5s }
     only: disk-cache
-  - &disk-inserted-read
-    wait-metric: { name: cayenne_disk_cache_inserted_bytes, labels: { cause: read }, above: -1, timeout: 5s }
+  - &read-cold
+    wait-metric: { name: cayenne_read_bytes, labels: { tier: cold }, above: -1, timeout: 5s }
     only: disk-cache
   - &disk-used
-    wait-metric: { name: cayenne_disk_cache_used_bytes, above: -1, timeout: 5s }
+    wait-metric: { name: cayenne_resident_bytes, labels: { tier: warm }, above: -1, timeout: 5s }
     only: disk-cache
   - *files-listed
   - *files-pruned
@@ -152,7 +154,7 @@ steps:
   - *lookups
   - *store-reads
   - *metastore-reads
-  - *disk-inserted-read
+  - *read-cold
   - *disk-used
   - *files-listed
   - *files-pruned
@@ -179,7 +181,7 @@ steps:
   - *store-reads
   - unpause-source: slow-lake
   - sleep: 15s
-  # The disk cache holds the working set, so no lookup there may fail.
+  # The warm tier holds the working set, so no lookup there may fail.
   - stop-background: { id: outage }
     only: disk-cache
   - stop-background: { id: outage, allow: ['^[45][0-9][0-9] ', 'error sending request', 'connection'] }
@@ -206,7 +208,7 @@ steps:
   - *files-listed
 
   # 6. On a new disk, as when a pod moves to another node: the location
-  # alone serves the dataset, and the disk cache fills from it as lookups
+  # alone serves the dataset, and the warm tier fills from it as lookups
   # read the data files.
   - stop: {}
   - wipe-instance-dir: {}
@@ -216,5 +218,7 @@ steps:
   - *lookups
   - *store-reads
   - *metastore-reads
-  - *disk-inserted-read
+  # Nothing was on this disk, so the lookups read from the store.
+  - wait-metric: { name: cayenne_read_bytes, labels: { tier: cold }, above: 0, timeout: 5s }
+    only: disk-cache
   - *disk-used

@@ -45,11 +45,14 @@ limitations under the License.
 //! it afresh; `pause-source` freezes the store alone, leaving the proxy
 //! accepting connections that get no answer.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use futures::{StreamExt, stream};
 use serde_json::json;
 
 use super::{Source, TextResult};
@@ -150,6 +153,10 @@ impl ObjectStore {
                     envoy_config().to_string(),
                     "--log-level".into(),
                     "warn".into(),
+                    // The access log is flushed every 10 s by default, and
+                    // what is unflushed when the proxy stops is lost.
+                    "--file-flush-interval-msec".into(),
+                    "1000".into(),
                 ]),
             ),
         };
@@ -262,15 +269,136 @@ impl ObjectStore {
                 "--query",
                 "Contents[].Key",
                 "--output",
-                "text",
+                "json",
             ])
             .await?;
-        Ok(out
-            .split_whitespace()
-            .filter(|k| *k != "None")
-            .map(str::to_string)
-            .collect())
+        Ok(serde_json::from_str::<Option<Vec<String>>>(&out)?.unwrap_or_default())
     }
+
+    /// Relative keys and their `ETag`s. JSON preserves whitespace in keys, and
+    /// the AWS CLI combines all pages of the listing.
+    async fn objects(&self, bucket: &str, prefix: &str) -> Result<BTreeMap<String, String>> {
+        #[derive(serde::Deserialize)]
+        struct Object {
+            #[serde(rename = "Key")]
+            key: String,
+            #[serde(rename = "ETag")]
+            etag: String,
+        }
+
+        let out = self
+            .aws(&[
+                "s3api",
+                "list-objects-v2",
+                "--bucket",
+                bucket,
+                "--prefix",
+                prefix,
+                "--query",
+                "Contents",
+                "--output",
+                "json",
+            ])
+            .await?;
+        let objects: Option<Vec<Object>> = serde_json::from_str(&out)?;
+        objects
+            .unwrap_or_default()
+            .into_iter()
+            .map(|obj| {
+                let key = obj.key.strip_prefix(prefix).with_context(|| {
+                    format!("Object '{}' is outside prefix '{prefix}'", obj.key)
+                })?;
+                Ok((key.to_string(), obj.etag))
+            })
+            .collect()
+    }
+
+    async fn replicate(&self, from: &str, to: &str, exclusions: &[String]) -> Result<()> {
+        let (source, destination) = tokio::try_join!(
+            self.objects(SHARED_BUCKET, from),
+            self.objects(SHARED_BUCKET, to)
+        )?;
+        let (copies, deletes) = replication_plan(&source, &destination, exclusions);
+
+        // Drain every in-flight copy before returning an error or pruning keys.
+        stream::iter(copies)
+            .map(|key: String| async move {
+                let source = format!("{from}{key}");
+                let destination = format!("{to}{key}");
+                self.copy_key(&source, &destination).await
+            })
+            .buffer_unordered(8)
+            .fold(Ok(()), |outcome, result| async { outcome.and(result) })
+            .await?;
+        for key in deletes {
+            self.delete_key(SHARED_BUCKET, &format!("{to}{key}"))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn copy_key(&self, source: &str, destination: &str) -> Result<()> {
+        let copied = if destination.ends_with('/') {
+            // High-level `cp` treats a trailing slash as a destination folder.
+            self.aws(&[
+                "s3api",
+                "copy-object",
+                "--bucket",
+                SHARED_BUCKET,
+                "--copy-source",
+                &format!("{SHARED_BUCKET}/{source}"),
+                "--key",
+                destination,
+            ])
+            .await
+        } else {
+            self.aws(&[
+                "s3",
+                "cp",
+                "--quiet",
+                &format!("s3://{SHARED_BUCKET}/{source}"),
+                &format!("s3://{SHARED_BUCKET}/{destination}"),
+            ])
+            .await
+        };
+        copied.with_context(|| format!("Failed to replicate '{source}' to '{destination}'"))?;
+        Ok(())
+    }
+
+    async fn delete_key(&self, bucket: &str, key: &str) -> Result<()> {
+        self.aws(&["s3api", "delete-object", "--bucket", bucket, "--key", key])
+            .await
+            .with_context(|| format!("Failed to delete '{key}'"))?;
+        Ok(())
+    }
+}
+
+fn replication_plan(
+    source: &BTreeMap<String, String>,
+    destination: &BTreeMap<String, String>,
+    exclusions: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let included = |key: &str| !exclusions.iter().any(|text| key.contains(text));
+    let copies = source
+        .iter()
+        .filter(|(key, etag)| included(key) && destination.get(*key) != Some(*etag))
+        .map(|(key, _)| key.clone())
+        .collect();
+    let deletes = destination
+        .keys()
+        .filter(|key| included(key) && !source.contains_key(*key))
+        .cloned()
+        .collect();
+    (copies, deletes)
+}
+
+fn directory_prefix(prefix: &str) -> Result<String> {
+    let prefix = prefix.trim_end_matches('/');
+    anyhow::ensure!(
+        !prefix.is_empty(),
+        "A shared-bucket prefix must name a directory"
+    );
+    Ok(format!("{prefix}/"))
 }
 
 impl ObjectStore {
@@ -341,7 +469,7 @@ impl ObjectStore {
 }
 
 /// What `source-exec` does to an object store, one command per line, in the
-/// instance's bucket:
+/// instance's bucket unless specified:
 ///
 /// - `delete-first <prefix> <contains>` deletes the first key, in key order,
 ///   under `<prefix>` that contains `<contains>`;
@@ -349,12 +477,15 @@ impl ObjectStore {
 ///   half;
 /// - `copy <from-prefix> <to-prefix>` copies every object under one prefix to
 ///   the same relative key under the other;
+/// - `replicate <from-prefix> <to-prefix> [exclude=<substring>]…` mirrors
+///   keys and `ETag`s between two prefixes in the shared bucket;
 /// - `delete-prefix <prefix>` deletes every object under a prefix.
 #[derive(Debug, PartialEq, Eq)]
 enum ObjectCommand {
     DeleteFirst {
         prefix: String,
         contains: String,
+        shared: bool,
     },
     TruncateFirst {
         prefix: String,
@@ -363,6 +494,11 @@ enum ObjectCommand {
     Copy {
         from: String,
         to: String,
+    },
+    Replicate {
+        from: String,
+        to: String,
+        exclusions: Vec<String>,
     },
     DeletePrefix {
         prefix: String,
@@ -377,10 +513,13 @@ impl ObjectCommand {
     fn parse(line: &str) -> Result<Self> {
         let words: Vec<&str> = line.split_whitespace().collect();
         Ok(match words.as_slice() {
-            ["delete-first", prefix, contains] => Self::DeleteFirst {
-                prefix: (*prefix).to_string(),
-                contains: (*contains).to_string(),
-            },
+            ["delete-first", prefix, contains] | ["delete-first", prefix, contains, "shared"] => {
+                Self::DeleteFirst {
+                    prefix: (*prefix).to_string(),
+                    contains: (*contains).to_string(),
+                    shared: words.len() == 4,
+                }
+            }
             ["truncate-first", prefix, contains] => Self::TruncateFirst {
                 prefix: (*prefix).to_string(),
                 contains: (*contains).to_string(),
@@ -389,13 +528,38 @@ impl ObjectCommand {
                 from: (*from).to_string(),
                 to: (*to).to_string(),
             },
+            ["replicate", from, to, options @ ..] => {
+                let from = directory_prefix(from)?;
+                let to = directory_prefix(to)?;
+                anyhow::ensure!(
+                    !from.starts_with(&to) && !to.starts_with(&from),
+                    "Replication needs disjoint prefixes, got '{from}' and '{to}'"
+                );
+                let exclusions = options
+                    .iter()
+                    .map(|option| {
+                        option
+                            .strip_prefix("exclude=")
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_string)
+                            .with_context(|| {
+                                format!("Expected exclude=<substring>, got '{option}'")
+                            })
+                    })
+                    .collect::<Result<_>>()?;
+                Self::Replicate {
+                    from,
+                    to,
+                    exclusions,
+                }
+            }
             ["delete-prefix", prefix] => Self::DeletePrefix {
                 prefix: (*prefix).to_string(),
             },
             ["proxy-disable"] => Self::Proxy { enabled: false },
             ["proxy-enable"] => Self::Proxy { enabled: true },
             _ => bail!(
-                "an object store runs `delete-first <prefix> <contains>`, `truncate-first <prefix> <contains>`, `copy <from-prefix> <to-prefix>`, `delete-prefix <prefix>`, `proxy-disable` or `proxy-enable`, not `{line}`"
+                "an object store runs `delete-first <prefix> <contains> [shared]`, `truncate-first <prefix> <contains>`, `copy <from-prefix> <to-prefix>`, `replicate <from-prefix> <to-prefix> [exclude=<substring>]…`, `delete-prefix <prefix>`, `proxy-disable` or `proxy-enable`, not `{line}`"
             ),
         })
     }
@@ -810,6 +974,22 @@ fn envoy_config() -> serde_json::Value {
                         "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
                         "stat_prefix": "s3",
                         "codec_type": "AUTO",
+                        "access_log": [{
+                            "name": "envoy.access_loggers.stdout",
+                            "typed_config": {
+                                "@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
+                                "log_format": { "json_format": {
+                                    "t": "%START_TIME(%s.%3f)%",
+                                    "m": "%REQ(:METHOD)%",
+                                    "p": "%REQ(:PATH)%",
+                                    "r": "%REQ(RANGE)%",
+                                    "c": "%RESPONSE_CODE%",
+                                    "in": "%BYTES_RECEIVED%",
+                                    "out": "%BYTES_SENT%",
+                                    "d": "%DURATION%",
+                                } },
+                            },
+                        }],
                         "generate_request_id": false,
                         "stream_idle_timeout": "600s",
                         "common_http_protocol_options": { "idle_timeout": "3600s" },
@@ -971,11 +1151,14 @@ impl Source for ObjectStore {
             .filter(|line| !line.is_empty())
         {
             match ObjectCommand::parse(line)? {
-                ObjectCommand::DeleteFirst { prefix, contains } => {
-                    let key = self.first_key(&bucket, &prefix, &contains).await?;
-                    self.aws(&["s3", "rm", "--quiet", &format!("s3://{bucket}/{key}")])
-                        .await
-                        .with_context(|| format!("Failed to delete '{key}'"))?;
+                ObjectCommand::DeleteFirst {
+                    prefix,
+                    contains,
+                    shared,
+                } => {
+                    let bucket = if shared { SHARED_BUCKET } else { &bucket };
+                    let key = self.first_key(bucket, &prefix, &contains).await?;
+                    self.delete_key(bucket, &key).await?;
                 }
                 ObjectCommand::TruncateFirst { prefix, contains } => {
                     let key = self.first_key(&bucket, &prefix, &contains).await?;
@@ -1036,18 +1219,52 @@ impl Source for ObjectStore {
                     .await
                     .with_context(|| format!("Failed to copy '{from}' to '{to}'"))?;
                 }
+                ObjectCommand::Replicate {
+                    from,
+                    to,
+                    exclusions,
+                } => {
+                    self.replicate(&from, &to, &exclusions).await?;
+                }
             }
         }
         Ok(())
     }
 
-    async fn query(&self, _namespace: &str, sql: &str) -> Result<TextResult> {
+    async fn query(&self, namespace: &str, sql: &str) -> Result<TextResult> {
         match sql.split_whitespace().collect::<Vec<_>>().as_slice() {
             ["lease-holders", bucket, prefix, groups @ ..] => {
                 self.lease_holders(bucket, prefix, groups).await
             }
+            ["keys-only-in", prefix, other, filter @ ..] => {
+                let (bucket, filter) = match filter.strip_suffix(&["instance"]) {
+                    Some(filter) => (Cow::Owned(bucket(namespace)), filter),
+                    None => (Cow::Borrowed(SHARED_BUCKET), filter),
+                };
+                let contains = match filter {
+                    [] => "",
+                    [option] => option.strip_prefix("contains=").with_context(|| {
+                        format!("Expected contains=<substring>, got '{option}'")
+                    })?,
+                    _ => bail!("Too many arguments to `keys-only-in`"),
+                };
+                let prefix = directory_prefix(prefix)?;
+                let other = directory_prefix(other)?;
+                let (objects, others) = tokio::try_join!(
+                    self.objects(&bucket, &prefix),
+                    self.objects(&bucket, &other)
+                )?;
+                Ok(TextResult {
+                    columns: vec!["key".into()],
+                    rows: objects
+                        .into_keys()
+                        .filter(|key| key.contains(contains) && !others.contains_key(key))
+                        .map(|key| vec![Some(key)])
+                        .collect(),
+                })
+            }
             _ => bail!(
-                "an object store answers only `lease-holders <bucket> <prefix> [<consumer>=<dataset>,<dataset>...]...`, not `{sql}`; mirror its rows into a database"
+                "an object store answers `keys-only-in <prefix> <other-prefix> [contains=<substring>] [instance]` or `lease-holders <bucket> <prefix> [<consumer>=<dataset>,<dataset>...]...`, not `{sql}`"
             ),
         }
     }
@@ -1139,7 +1356,8 @@ impl Source for ObjectStore {
 
 #[cfg(test)]
 mod object_command_tests {
-    use super::ObjectCommand;
+    use super::{ObjectCommand, replication_plan};
+    use std::collections::BTreeMap;
 
     #[test]
     fn parses_each_command_and_refuses_anything_else() {
@@ -1147,7 +1365,8 @@ mod object_command_tests {
             ObjectCommand::parse("delete-first state/cayenne/v1/datasets/ .vortex").expect("parse"),
             ObjectCommand::DeleteFirst {
                 prefix: "state/cayenne/v1/datasets/".into(),
-                contains: ".vortex".into()
+                contains: ".vortex".into(),
+                shared: false,
             }
         );
         assert_eq!(
@@ -1170,8 +1389,60 @@ mod object_command_tests {
                 prefix: "state/".into()
             }
         );
+        assert_eq!(
+            ObjectCommand::parse("replicate writer/ copy exclude=/data/ exclude=/log/")
+                .expect("parse"),
+            ObjectCommand::Replicate {
+                from: "writer/".into(),
+                to: "copy/".into(),
+                exclusions: vec!["/data/".into(), "/log/".into()],
+            }
+        );
+        ObjectCommand::parse("replicate writer writer/nested")
+            .expect_err("a destination inside the source is refused");
+        ObjectCommand::parse("replicate writer copy exclude=")
+            .expect_err("an empty exclusion is refused");
         let error = ObjectCommand::parse("SELECT 1").expect_err("not a command");
         assert!(error.to_string().contains("not `SELECT 1`"), "{error}");
+    }
+
+    #[test]
+    fn mirrors_changed_and_missing_keys_and_preserves_exclusions() {
+        fn listing(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+            entries
+                .iter()
+                .map(|(key, tag)| ((*key).into(), (*tag).into()))
+                .collect()
+        }
+        // The head's two versions have the same size and different bytes.
+        let source = listing(&[
+            ("meta/head", "2"),
+            ("meta/unchanged", "3"),
+            ("meta/new", "4"),
+            ("table/data/changed", "5"),
+            ("table/data/new", "6"),
+        ]);
+        let destination = listing(&[
+            ("meta/head", "1"),
+            ("meta/unchanged", "3"),
+            ("meta/deleted", "7"),
+            ("table/data/changed", "8"),
+            ("table/data/deleted", "9"),
+        ]);
+        let (copies, deletes) = replication_plan(&source, &destination, &["/data/".into()]);
+        assert_eq!(copies, ["meta/head", "meta/new"]);
+        assert_eq!(deletes, ["meta/deleted"]);
+        let (copies, deletes) = replication_plan(&source, &destination, &[]);
+        assert_eq!(
+            copies,
+            [
+                "meta/head",
+                "meta/new",
+                "table/data/changed",
+                "table/data/new"
+            ]
+        );
+        assert_eq!(deletes, ["meta/deleted", "table/data/deleted"]);
     }
 }
 

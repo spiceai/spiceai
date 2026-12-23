@@ -22,6 +22,7 @@ pub mod chat;
 pub mod config;
 pub mod databricks;
 pub mod embeddings;
+mod error_body;
 pub mod evaluate;
 pub mod google;
 pub mod hf;

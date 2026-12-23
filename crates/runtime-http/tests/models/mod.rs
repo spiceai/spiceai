@@ -54,6 +54,7 @@ pub(crate) mod openai;
 mod s3_vectors;
 pub(crate) mod search;
 mod spice_tool_turns;
+mod text_match;
 mod tools;
 mod vector_search_flight_schema;
 mod vector_search_top_k;
@@ -71,7 +72,17 @@ mod nsql {
     pub struct TestCase {
         pub name: &'static str,
         pub body: serde_json::Value,
+        /// The exact `/v1/nsql` response body. `None` for a request that is expected to fail, or
+        /// a model too small to answer reliably.
+        pub expected_response: Option<&'static str>,
     }
+
+    /// Matches a row lookup of `sample_distinct_columns`, given a task `t` and its parent `p`.
+    /// It runs one for each distinct value until it has enough different rows, so how many it
+    /// takes depends on the rows the dataset holds. Its other queries, and those of
+    /// `random_sample`, end in a different `LIMIT`.
+    const IS_ROW_LOOKUP: &str =
+        "t.task = 'sql_query' AND p.task = 'tool_use::sample_data' AND t.input LIKE '% LIMIT 1'";
 
     pub async fn run_nsql_test(
         base_url: &str,
@@ -85,22 +96,17 @@ mod nsql {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        match http_post(
+        let response = http_post(
             format!("{base_url}/v1/nsql").as_str(),
             &ts.body.to_string(),
             headers,
         )
-        .await
-        {
-            Ok(response) => {
-                tracing::info!("run_nsql_test response: {}", response);
-                Some(response)
-            }
-            Err(e) => {
-                tracing::error!("run_nsql_test error: {:?}", e);
-                None
-            }
-        };
+        .await;
+        tracing::info!("run_nsql_test response: {response:?}");
+        if let Some(expected) = ts.expected_response {
+            let response = response.map_err(|e| e.context(format!("/v1/nsql for {}", ts.name)))?;
+            assert_eq!(response, expected, "/v1/nsql response for {}", ts.name);
+        }
 
         // ensure all spans are exported into task_history
         let _ = trace_provider.force_flush();
@@ -111,32 +117,48 @@ mod nsql {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
 
         // With `sample_data_enabled`, tools run concurrently, so for deterministic results, order by task and input for verification instead of start time.
-        let query = if ts
+        let order_by = if ts
             .body
             .get("sample_data_enabled")
             .and_then(serde_json::Value::as_bool)
             == Some(true)
         {
-            // Use `truncated` for `sql_query` task as the model is not guaranteed to return the same valid SQL query each time, depending on the model quality.
-            format!(
-                "SELECT task, CASE WHEN task = 'sql_query' THEN 'truncated' ELSE input END as input
-                FROM runtime.task_history
-                WHERE task NOT IN ('ai_completion', 'health', 'acceleration_refresh')
-                AND start_time > '{}'
-                ORDER BY task, input;",
-                Into::<DateTime<Utc>>::into(task_start_time).to_rfc3339()
-            )
+            "task, input"
         } else {
-            // Use `truncated` for `sql_query` task as the model is not guaranteed to return the same valid SQL query each time, depending on the model quality.
-            format!(
-                "SELECT task, CASE WHEN task = 'sql_query' THEN 'truncated' ELSE input END as input
-                FROM runtime.task_history
-                WHERE task NOT IN ('ai_completion', 'health', 'acceleration_refresh')
-                AND start_time > '{}'
-                ORDER BY start_time, task;",
-                Into::<DateTime<Utc>>::into(task_start_time).to_rfc3339()
-            )
+            "MIN(start_time), task"
         };
+
+        // `/v1/nsql` sends SQL that fails back to the model and tries again. When the final answer
+        // was checked above, how many tries the model took is not part of the result. A failed
+        // query of a tool is still listed.
+        let without_model_retries = if ts.expected_response.is_some() {
+            "AND NOT (t.task = 'sql_query' AND t.error_message IS NOT NULL
+                AND p.task IS DISTINCT FROM 'tool_use::sample_data')"
+        } else {
+            ""
+        };
+
+        // Use `truncated` for `sql_query` task as the model is not guaranteed to return the same valid SQL query each time, depending on the model quality.
+        // All row lookups are listed as one entry; every other task is an entry of its own.
+        let query = format!(
+            "SELECT task, input FROM (
+                SELECT t.task,
+                    CASE WHEN {IS_ROW_LOOKUP} THEN 'row lookups'
+                        WHEN t.task = 'sql_query' THEN 'truncated'
+                        ELSE t.input END AS input,
+                    CASE WHEN {IS_ROW_LOOKUP} THEN 'row lookups' ELSE t.span_id END AS entry,
+                    t.start_time
+                FROM runtime.task_history t
+                LEFT JOIN runtime.task_history p
+                    ON t.trace_id = p.trace_id AND t.parent_span_id = p.span_id
+                WHERE t.task NOT IN ('ai_completion', 'health', 'acceleration_refresh')
+                AND t.start_time > '{}'
+                {without_model_retries}
+            )
+            GROUP BY task, input, entry
+            ORDER BY {order_by};",
+            Into::<DateTime<Utc>>::into(task_start_time).to_rfc3339()
+        );
 
         let response = http_post(
             format!("{base_url}/v1/sql").as_str(),
@@ -211,7 +233,10 @@ pub(crate) fn create_api_bindings_config() -> Config {
 }
 
 fn get_taxi_trips_dataset() -> Dataset {
-    let mut dataset = Dataset::new("s3://spiceai-demo-datasets/taxi_trips/2024/", "taxi_trips");
+    let mut dataset = Dataset::new(
+        "s3://spice-datasets-gjezag77s0hu/taxi_trips_2024_partitioned/",
+        "taxi_trips",
+    );
     dataset.params = Some(Params::from_string_map(
         vec![
             ("file_format".to_string(), "parquet".to_string()),

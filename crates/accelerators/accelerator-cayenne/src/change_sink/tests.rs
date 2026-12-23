@@ -700,11 +700,70 @@ async fn object_native_records_after(
         .collect()
 }
 
+/// The data files each commit to `dataset`'s object-native log after `after`
+/// adds, oldest first: each file's partition values (empty when untagged) and
+/// row count.
+async fn object_native_added_files_after(
+    store: &Arc<dyn object_store::ObjectStore>,
+    dataset: &str,
+    after: u64,
+) -> Vec<Vec<(Vec<String>, i64)>> {
+    use prost::Message;
+    let (_, opened) = object_store_occ::headlog::Reader::open(
+        Arc::clone(store),
+        object_native_log(store, dataset).await,
+    )
+    .await
+    .expect("open head log");
+    opened
+        .records
+        .into_iter()
+        .filter(|entry| entry.commit > after)
+        .map(|entry| {
+            object_store_occ::headlog::Group::decode(entry.record.payload)
+                .expect("group")
+                .payloads
+                .into_iter()
+                .flat_map(|payload| {
+                    cayenne_metastore_actions::Record::decode(payload)
+                        .expect("record")
+                        .actions
+                        .into_iter()
+                        .filter_map(|action| match action.kind {
+                            Some(cayenne_metastore_actions::Kind::AddFiles(add)) => Some(add.files),
+                            _ => None,
+                        })
+                        .flatten()
+                        .map(|file| {
+                            (
+                                file.partition.map_or_else(Vec::new, |key| key.values),
+                                file.rows,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// With the object-native metastore, a durable CDC write and its input's source
 /// position commit as one record, so no record holds a position without the
 /// data it covers, and the position is never saved before the data.
 #[tokio::test]
 async fn an_object_native_durable_cdc_write_commits_its_position_with_its_data() {
+    assert_a_durable_cdc_write_commits_its_position_with_its_data(false).await;
+}
+
+/// A partitioned table is one table on the object-native metastore, so a durable
+/// CDC write whose rows fall in two partitions writes a file for each partition
+/// and commits both files and the source position as one record.
+#[tokio::test]
+async fn an_object_native_partitioned_durable_cdc_write_commits_its_position_with_its_data() {
+    assert_a_durable_cdc_write_commits_its_position_with_its_data(true).await;
+}
+
+async fn assert_a_durable_cdc_write_commits_its_position_with_its_data(partitioned: bool) {
     use arrow::{
         array::{ListArray, StructArray},
         buffer::OffsetBuffer,
@@ -728,31 +787,54 @@ async fn an_object_native_durable_cdc_write_commits_its_position_with_its_data()
         catalog.datasets_prefix(),
         new_dataset_folder("positions")
     );
+    let mut builder = CayenneTableProviderBuilder::new(
+        Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+        ctx.runtime_env(),
+    )
+    .with_object_store(cayenne::metadata::ObjectStoreConfig {
+        url: url::Url::parse(&data_url).expect("data url"),
+        store: Arc::clone(&store),
+    });
+    if partitioned {
+        // Rows 1 and 2 fall in different partitions.
+        builder =
+            builder.with_partition_key(vec![cayenne::provider::partition_key::PartitionKeyField {
+                name: "slot".to_string(),
+                expression: "id % 2".to_string(),
+                expr: col("id") % lit(2_i64),
+            }]);
+    }
     let table = Arc::new(
-        CayenneTableProviderBuilder::new(
-            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
-            ctx.runtime_env(),
-        )
-        .with_object_store(cayenne::metadata::ObjectStoreConfig {
-            url: url::Url::parse(&data_url).expect("data url"),
-            store: Arc::clone(&store),
-        })
-        .create(CreateTableOptions {
-            table_name: "positions".into(),
-            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
-            primary_key: vec!["id".into()],
-            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec!["id".into()]))),
-            base_path: data_url.clone(),
-            partition_column: None,
-            vortex_config: VortexConfig {
-                cdc_durability: CdcDurability::File,
-                deletion_mode: DeletionMode::Key,
-                compaction_background_interval_ms: 0,
-                ..VortexConfig::default()
-            },
-        })
-        .await
-        .expect("create table"),
+        builder
+            .create(CreateTableOptions {
+                table_name: "positions".into(),
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                primary_key: vec!["id".into()],
+                on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec!["id".into()]))),
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config: if partitioned {
+                    // No inline rows: the write splits its rows into a file per partition.
+                    VortexConfig {
+                        cdc_durability: CdcDurability::File,
+                        deletion_mode: DeletionMode::Key,
+                        compaction_background_interval_ms: 0,
+                        inline_max_rows: 0,
+                        inline_max_bytes: 0,
+                        inline_max_buffer_bytes: 0,
+                        ..VortexConfig::default()
+                    }
+                } else {
+                    VortexConfig {
+                        cdc_durability: CdcDurability::File,
+                        deletion_mode: DeletionMode::Key,
+                        compaction_background_interval_ms: 0,
+                        ..VortexConfig::default()
+                    }
+                },
+            })
+            .await
+            .expect("create table"),
     );
     let backend = CayenneChangeSinkBackend::try_new(ChangeSinkContext::new(
         TableReference::bare("positions"),
@@ -829,6 +911,85 @@ async fn an_object_native_durable_cdc_write_commits_its_position_with_its_data()
             .expect("read"),
         Some(b"lsn 7".to_vec())
     );
+    if partitioned {
+        let files = object_native_added_files_after(&store, "positions", before).await;
+        let position_record = records
+            .iter()
+            .position(|kinds| kinds.contains(&"AdvanceSourcePosition"))
+            .expect("the record with the position");
+        let mut added = files[position_record].clone();
+        added.sort();
+        assert_eq!(added.len(), 2, "one file per partition, files: {files:?}");
+        assert_ne!(
+            added[0].0, added[1].0,
+            "the files' partitions, files: {files:?}"
+        );
+        assert!(
+            added.iter().all(|(key, rows)| key.len() == 1 && *rows == 1),
+            "each file is tagged and holds its partition's one row, files: {files:?}"
+        );
+        for (index, added) in files.iter().enumerate() {
+            assert!(
+                index == position_record || added.is_empty(),
+                "no partition's rows commit without the position, files: {files:?}"
+            );
+        }
+    }
+    assert_eq!(
+        catalog
+            .get_table("positions")
+            .await
+            .expect("stored table")
+            .vortex_config
+            .partition_spec
+            .is_some(),
+        partitioned,
+        "the stored table's partitioning"
+    );
+    let ids = SessionContext::new()
+        .read_table(Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("read the table")
+        .sort(vec![col("id").sort(true, false)])
+        .expect("sort")
+        .collect()
+        .await
+        .expect("scan the table");
+    let ids: Vec<i64> = ids
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id column")
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(ids, vec![1, 2]);
+    for (slot, expected) in [(0_i64, 2_i64), (1, 1)] {
+        let rows = SessionContext::new()
+            .read_table(Arc::clone(&table) as Arc<dyn TableProvider>)
+            .expect("read the table")
+            .filter((col("id") % lit(2_i64)).eq(lit(slot)))
+            .expect("filter")
+            .collect()
+            .await
+            .expect("scan one partition");
+        let ids: Vec<i64> = rows
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, vec![expected], "rows with id % 2 = {slot}");
+    }
 }
 
 /// The catalog's store: armed, it fails the next head write before it lands,

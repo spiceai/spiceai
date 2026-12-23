@@ -26,12 +26,17 @@ limitations under the License.
 //! minutes) lasts at most five minutes. A client that holds one token for its whole life loses the
 //! provider after that, which is why the exchange repeats in the background and every request
 //! reads the current token through [`TokenProvider::get_token`].
+//!
+//! Every component that exchanges the same identity tokens with the same settings shares one
+//! provider ([`WorkloadIdentityTokenProvider::shared`]). A token file holds the same token, with
+//! the same `jti`, until the platform rotates it, and a provider that accepts each `jti` once
+//! refuses every exchange of it after the first.
 
 use std::{
+    collections::HashMap,
     fmt,
-    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -39,12 +44,13 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, SecondsFormat, Utc};
+use parking_lot::Mutex;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use snafu::prelude::*;
-use tokio::sync::watch;
+use tokio::sync::{Notify, OnceCell, watch};
 use tokio::time::{Instant, sleep};
 use util::fibonacci_backoff::{Backoff as _, FibonacciBackoffBuilder};
 
@@ -155,6 +161,31 @@ pub enum WorkloadIdentityError {
     HttpClient { source: reqwest::Error },
 
     #[snafu(display(
+        "Failed to run the workload identity token exchange: {reason}. Restart Spice, and report the error if it persists."
+    ))]
+    RefreshRuntime { reason: String },
+
+    #[snafu(display(
+        "The {provider} access token exchanged for the identity token in '{}' expired at {}, and the file still holds that token, which a provider may accept only once. Spice exchanges the token again when the platform rotates the file.",
+        path.display(),
+        expired_at.to_rfc3339_opts(SecondsFormat::Secs, true)
+    ))]
+    SpentIdentityToken {
+        provider: &'static str,
+        path: PathBuf,
+        expired_at: DateTime<Utc>,
+    },
+
+    #[snafu(display(
+        "The {provider} access token expired at {}, and every exchange since failed; the logs name why. Spice keeps exchanging, and the next attempt to load succeeds once an exchange does.",
+        expired_at.to_rfc3339_opts(SecondsFormat::Secs, true)
+    ))]
+    ExpiredAccessToken {
+        provider: &'static str,
+        expired_at: DateTime<Utc>,
+    },
+
+    #[snafu(display(
         "Failed to reach {provider}'s token endpoint {token_url} to exchange the workload identity token: {source}"
     ))]
     ExchangeRequest {
@@ -220,7 +251,10 @@ pub trait IdentityTokenSource: Send + Sync {
     /// GetWebIdentityToken)`.
     fn describe(&self) -> String;
 
-    /// Identifiers that tell sources apart, never a token, for [`TokenProvider::dyn_hash`].
+    /// Identifiers that tell sources apart, never a token. Components whose sources have equal
+    /// keys, with the same exchange settings, share one provider and its access tokens
+    /// ([`WorkloadIdentityTokenProvider::shared`]), so sources of different identities must have
+    /// different keys.
     fn hash_key(&self) -> String;
 }
 
@@ -671,20 +705,17 @@ enum Rotation {
     Rotated,
     /// `max_wait` passed with the file unchanged.
     Unchanged,
-    /// The provider was dropped.
-    Closed,
 }
 
 /// Waits up to `max_wait` for the token file `path` to hold a token whose digest is not
 /// `exchanged`, checking every `poll`. Exchanging a token as soon as the platform rotates it gives
 /// the new access token the most time before it expires, and never sends a provider a token it
 /// has already exchanged, which one that accepts each `jti` once refuses.
-async fn wait_for_rotation<T>(
+async fn wait_for_rotation(
     path: &Path,
     exchanged: &[u8; 32],
     max_wait: Duration,
     poll: Duration,
-    tx: &watch::Sender<T>,
 ) -> Rotation {
     let deadline = Instant::now() + max_wait;
     loop {
@@ -692,10 +723,7 @@ async fn wait_for_rotation<T>(
         if now >= deadline {
             return Rotation::Unchanged;
         }
-        tokio::select! {
-            () = sleep(poll.min(deadline - now)) => {}
-            () = tx.closed() => return Rotation::Closed,
-        }
+        sleep(poll.min(deadline - now)).await;
         if let Ok(contents) = tokio::fs::read_to_string(path).await
             && !contents.trim().is_empty()
             && token_digest(&contents) != *exchanged
@@ -850,15 +878,37 @@ fn refusal_reason(body: &str) -> String {
     }
 }
 
-/// Exchanges an identity token from `source`, returning the access token and the digest of the
-/// identity token it was exchanged for.
+/// The identity token an exchange spent.
+#[derive(Clone, Copy)]
+struct Spent {
+    /// Its digest, to tell whether a token file still holds it.
+    digest: [u8; 32],
+    /// When it expires, by its `exp` claim, if it names one.
+    expires_at: Option<DateTime<Utc>>,
+}
+
+impl Spent {
+    /// How long it stays valid: as long as a provider may refuse to exchange it again.
+    fn life(&self) -> Duration {
+        self.expires_at
+            .and_then(|expires_at| (expires_at - Utc::now()).to_std().ok())
+            .unwrap_or_default()
+    }
+}
+
+/// Exchanges an identity token from `source`, returning the access token and the identity token
+/// it spent.
 async fn exchange(
     http: &reqwest::Client,
     source: &SubjectTokenSource,
     exchange: &Exchange,
-) -> Result<(AccessToken, [u8; 32])> {
+) -> Result<(AccessToken, Spent)> {
     let subject_token = source.fetch(http).await?;
-    let digest = token_digest(subject_token.expose_secret());
+    let spent = Spent {
+        digest: token_digest(subject_token.expose_secret()),
+        expires_at: IdentityTokenClaims::read(subject_token.expose_secret())
+            .and_then(|claims| claims.expires_at),
+    };
     let provider = exchange.provider();
     let response = exchange
         .request(http, &subject_token)
@@ -876,8 +926,7 @@ async fn exchange(
             status,
             reason: refusal_reason(&String::from_utf8_lossy(&body)),
             claims: IdentityTokenClaims::read(subject_token.expose_secret())
-                .map(|claims| claims.sentence(&source.describe()))
-                .unwrap_or_default(),
+                .map_or_default(|claims| claims.sentence(&source.describe())),
             hint: exchange.refusal_hint(),
         }
         .fail();
@@ -905,18 +954,166 @@ async fn exchange(
             // shortest lifetime any of them issues, so the token is exchanged again in good time.
             expires_in: Duration::from_secs(token.expires_in.unwrap_or(300)),
         },
-        digest,
+        spent,
     ))
 }
 
-/// A [`TokenProvider`] backed by workload identity federation. Construction performs the first
-/// exchange, so a misconfigured identity fails there; a background task then exchanges again
-/// before each token expires, and stops when the provider is dropped.
+/// A [`TokenProvider`] backed by workload identity federation: one component's handle on the
+/// provider every component with the same identity token source and exchange settings shares
+/// ([`Self::shared`]). The first exchange happens before a provider is returned, so a
+/// misconfigured identity fails there; a background task then exchanges again before each token
+/// expires.
 pub struct WorkloadIdentityTokenProvider {
+    /// What the token authenticates for this handle, as the logs name it.
     component: Arc<str>,
+    shared: Arc<SharedProvider>,
+}
+
+/// The state the components of one [`sharing_key`] share: the current access token, which the
+/// refresh task keeps current, and the components that use it.
+struct SharedProvider {
+    /// One entry per live handle, a subscription's included: the components that use the
+    /// provider, as the logs name them. The provider is in use while it is not empty.
+    components: Mutex<Vec<Arc<str>>>,
+    /// Woken when a handle is made or dropped, so the refresh task can stop once nothing uses
+    /// the provider, and refresh a kept one as soon as a component uses it again.
+    usage_changed: Arc<Notify>,
+    /// Its [`sharing_key`].
+    key: String,
+    /// When the current access token expires, on the monotonic clock and as the logs show it.
+    expiry: Arc<Mutex<(Instant, DateTime<Utc>)>>,
     source: Arc<SubjectTokenSource>,
     exchange: Arc<Exchange>,
     rx: watch::Receiver<SecretString>,
+}
+
+/// The provider of one [`sharing_key`], once its first exchange has succeeded.
+type SharedCell = Arc<OnceCell<Arc<SharedProvider>>>;
+
+/// The providers of this process, by [`sharing_key`]. A provider stays here while a component
+/// uses it. A provider of a token file also stays, once no component uses it, until the file
+/// rotates or the access token expires: a component loaded again before then, as when the
+/// Spicepod is reloaded, gets the current access token, because the file's token cannot be
+/// exchanged a second time. A provider of requested identity tokens stops when the last component
+/// does.
+static SHARED_PROVIDERS: LazyLock<Mutex<HashMap<String, SharedCell>>> =
+    LazyLock::new(Mutex::default);
+
+/// The runtime the exchanges and refresh tasks run on. A provider outlives the runtime of the
+/// component that first loaded it, which other components may share, and a first exchange
+/// completes even when its caller stops waiting: a token file's token, once exchanged, cannot
+/// be exchanged again.
+static REFRESH_RUNTIME: LazyLock<std::io::Result<tokio::runtime::Runtime>> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("workload-identity")
+        .enable_all()
+        .build()
+});
+
+/// What identifies the access tokens a provider exchanges for: the exchange's provider, token
+/// endpoint and identifiers, and the source of the identity tokens. Components with equal keys
+/// would exchange the same identity tokens for the same access tokens. It holds no token: a GitHub
+/// Actions request token is represented by its digest.
+fn sharing_key(source: &SubjectTokenSource, exchange: &Exchange) -> String {
+    let source = match source {
+        SubjectTokenSource::GitHubActions {
+            request_url,
+            request_token,
+            audience,
+        } => format!(
+            "github_actions {request_url:?} {audience:?} {}",
+            hex(&token_digest(request_token.expose_secret()))
+        ),
+        // Its bytes, in hex, tell apart paths that are not UTF-8.
+        SubjectTokenSource::File(path) => format!(
+            "file {}",
+            hex(token_file_identity(path).as_os_str().as_encoded_bytes())
+        ),
+        SubjectTokenSource::Requested(source) => format!("requested {:?}", source.hash_key()),
+    };
+    format!("{exchange:?} {source}")
+}
+
+/// Whether a provider is still used, by [`retire_if_unused`].
+#[derive(Debug, PartialEq, Eq)]
+enum Usage {
+    /// A component uses it, or a [`WorkloadIdentityTokenProvider::shared`] call is getting it.
+    InUse,
+    /// Nothing uses it, and it was kept, as asked.
+    Kept,
+    /// Nothing uses it, and it was removed: its refresh task stops.
+    Retired,
+}
+
+/// Removes the provider of `key` when nothing uses it: no component holds a handle or a
+/// subscription, and no [`WorkloadIdentityTokenProvider::shared`] call is getting it. With
+/// `keep`, an unused provider stays, for a component loaded later.
+fn retire_if_unused(key: &str, keep: bool) -> Usage {
+    let mut providers = SHARED_PROVIDERS.lock();
+    let Some(cell) = providers.get(key) else {
+        return Usage::Retired;
+    };
+    // A `shared` call clones the cell under this lock, and registers its component before it
+    // drops the clone, so no component can appear once both are seen unused here.
+    let in_use = Arc::strong_count(cell) > 1
+        || cell
+            .get()
+            .is_none_or(|provider| !provider.components.lock().is_empty());
+    if in_use {
+        Usage::InUse
+    } else if keep {
+        Usage::Kept
+    } else {
+        providers.remove(key);
+        Usage::Retired
+    }
+}
+
+/// Removes `cell`, whose first exchange failed, from the providers, unless another call is
+/// waiting on it: the next call exchanges again.
+fn forget_failed(key: &str, cell: &SharedCell) {
+    let mut providers = SHARED_PROVIDERS.lock();
+    if providers.get(key).is_some_and(|current| {
+        Arc::ptr_eq(current, cell) && current.get().is_none() && Arc::strong_count(current) == 2
+    }) {
+        providers.remove(key);
+    }
+}
+
+/// Where the token file `path` is, as [`sharing_key`] tells token files apart: the path as
+/// configured, made absolute, without resolving `..` or symbolic links. Components share a
+/// provider only while they read the same file: a link on the way can be moved later, as
+/// Kubernetes moves the one to a projected token on every rotation, and a key resolved through it
+/// would then name a file the provider no longer reads.
+fn token_file_identity(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+/// The components that share a provider, as a message names them, each once: `a`, `a and b`, or
+/// `a, b and c`.
+fn components_label(components: &[Arc<str>]) -> String {
+    let mut unique: Vec<&str> = Vec::with_capacity(components.len());
+    for component in components {
+        if !unique.contains(&&**component) {
+            unique.push(component);
+        }
+    }
+    match unique.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// The warning logged when a refresh of `component`'s access token fails. It names the
@@ -961,42 +1158,48 @@ impl fmt::Debug for WorkloadIdentityTokenProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WorkloadIdentityTokenProvider")
             .field("component", &self.component)
-            .field("source", &self.source)
-            .field("exchange", &self.exchange)
+            .field("shared_with", &*self.shared.components.lock())
+            .field("source", &self.shared.source)
+            .field("exchange", &self.shared.exchange)
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for WorkloadIdentityTokenProvider {
+    fn drop(&mut self) {
+        {
+            let mut components = self.shared.components.lock();
+            if let Some(index) = components
+                .iter()
+                .position(|component| *component == self.component)
+            {
+                components.remove(index);
+            }
+        }
+        self.shared.usage_changed.notify_one();
     }
 }
 
 impl TokenProvider for WorkloadIdentityTokenProvider {
     fn get_token(&self) -> String {
-        self.rx.borrow().expose_secret().to_string()
+        self.shared.rx.borrow().expose_secret().to_string()
     }
 
     fn dyn_hash(&self) -> String {
         // Identifiers only: never the identity token or the access token.
-        let mut hasher = DefaultHasher::new();
-        self.exchange.hash(&mut hasher);
-        match self.source.as_ref() {
-            SubjectTokenSource::GitHubActions { audience, .. } => {
-                "github_actions".hash(&mut hasher);
-                audience.hash(&mut hasher);
-            }
-            SubjectTokenSource::File(path) => {
-                "file".hash(&mut hasher);
-                path.hash(&mut hasher);
-            }
-            SubjectTokenSource::Requested(source) => {
-                "requested".hash(&mut hasher);
-                source.hash_key().hash(&mut hasher);
-            }
-        }
-        hasher.finish().to_string()
+        hex(&Sha256::digest(self.shared.key.as_bytes()))
     }
 
     fn subscribe(&self) -> Option<watch::Receiver<String>> {
-        let mut secret_rx = self.rx.clone();
-        let (tx, rx) = watch::channel(secret_rx.borrow().expose_secret().to_string());
-        tokio::spawn(async move {
+        let runtime = REFRESH_RUNTIME.as_ref().ok()?;
+        // The subscription uses the provider, as the component's handle does, until it is
+        // dropped.
+        let handle = Self::register(Arc::clone(&self.component), Arc::clone(&self.shared));
+        let mut secret_rx = self.shared.rx.clone();
+        // Marked seen, so the subscription is notified only of refreshes after it.
+        let (tx, rx) = watch::channel(secret_rx.borrow_and_update().expose_secret().to_string());
+        runtime.spawn(async move {
+            let _handle = handle;
             loop {
                 tokio::select! {
                     () = tx.closed() => break,
@@ -1017,25 +1220,110 @@ impl TokenProvider for WorkloadIdentityTokenProvider {
 }
 
 impl WorkloadIdentityTokenProvider {
-    /// Exchanges an identity token from `source` with `exchange`'s provider, and keeps
-    /// exchanging before each access token expires. `component` names what the token
-    /// authenticates, as the logs show it, such as `model 'gpt' (openai)`.
+    /// A handle on the provider that exchanges identity tokens from `source` with `exchange`'s
+    /// provider and keeps exchanging before each access token expires, shared by every
+    /// component of this process that names the same source and exchange settings
+    /// ([`sharing_key`]). The first call exchanges a token; later calls exchange nothing while
+    /// the provider is in use. `component` names what the token authenticates, as the logs show
+    /// it, such as `model 'gpt' (openai)`; the logs of a shared provider name every component
+    /// that holds a handle. See [`SHARED_PROVIDERS`] for when a provider stops.
     ///
     /// # Errors
     ///
     /// When the first identity token cannot be read, or the provider refuses or cannot be
-    /// reached for the first exchange.
-    pub async fn try_new(
+    /// reached for the first exchange. A failed first exchange is not kept: the next call
+    /// exchanges again.
+    pub async fn shared(
         component: impl Into<Arc<str>>,
         source: SubjectTokenSource,
         exchange: Exchange,
-    ) -> Result<Self> {
+    ) -> Result<Arc<Self>> {
         let component: Arc<str> = component.into();
+        let key = sharing_key(&source, &exchange);
+        let cell = Arc::clone(SHARED_PROVIDERS.lock().entry(key.clone()).or_default());
+        let runtime = REFRESH_RUNTIME.as_ref().map_err(|error| {
+            RefreshRuntimeSnafu {
+                reason: error.to_string(),
+            }
+            .build()
+        })?;
+        runtime
+            .spawn(async move {
+                let provider = cell
+                    .get_or_try_init(|| {
+                        SharedProvider::start(Arc::clone(&component), key.clone(), source, exchange)
+                    })
+                    .await;
+                match provider {
+                    // Registered while the cell is held, so the provider is never seen unused
+                    // between its exchange and its first handle.
+                    Ok(provider) => {
+                        provider.ensure_unexpired()?;
+                        Ok(Arc::new(Self::register(component, Arc::clone(provider))))
+                    }
+                    Err(error) => {
+                        forget_failed(&key, &cell);
+                        Err(error)
+                    }
+                }
+            })
+            .await
+            .map_err(|error| {
+                RefreshRuntimeSnafu {
+                    reason: error.to_string(),
+                }
+                .build()
+            })?
+    }
+
+    /// A handle of `component` on `shared`, which names it until the handle is dropped.
+    fn register(component: Arc<str>, shared: Arc<SharedProvider>) -> Self {
+        shared.components.lock().push(Arc::clone(&component));
+        shared.usage_changed.notify_one();
+        Self { component, shared }
+    }
+}
+
+impl SharedProvider {
+    /// Fails when the current access token has expired, because every refresh since failed: a
+    /// component is never given an expired access token. Its load is retried, and succeeds once a
+    /// refresh does.
+    fn ensure_unexpired(&self) -> Result<()> {
+        let (expires_by, expired_at) = *self.expiry.lock();
+        if Instant::now() < expires_by {
+            return Ok(());
+        }
+        match self.source.as_ref() {
+            SubjectTokenSource::File(path) => SpentIdentityTokenSnafu {
+                provider: self.exchange.provider(),
+                path: path.clone(),
+                expired_at,
+            }
+            .fail(),
+            SubjectTokenSource::GitHubActions { .. } | SubjectTokenSource::Requested(_) => {
+                ExpiredAccessTokenSnafu {
+                    provider: self.exchange.provider(),
+                    expired_at,
+                }
+                .fail()
+            }
+        }
+    }
+
+    /// Exchanges an identity token from `source` with `exchange`'s provider, and starts the task
+    /// that exchanges again before each access token expires. The task stops once nothing uses
+    /// the provider of `key` ([`retire_if_unused`], [`SHARED_PROVIDERS`]).
+    async fn start(
+        component: Arc<str>,
+        key: String,
+        source: SubjectTokenSource,
+        exchange: Exchange,
+    ) -> Result<Arc<Self>> {
         let http = exchange_client()?;
         let source = Arc::new(source);
         let exchange = Arc::new(exchange);
 
-        let (first, first_digest) = self::exchange(&http, &source, &exchange).await?;
+        let (first, first_spent) = self::exchange(&http, &source, &exchange).await?;
         tracing::debug!(
             "Exchanged a workload identity token from {} for the {} access token of {component}; it expires in {}s",
             source.describe(),
@@ -1045,63 +1333,116 @@ impl WorkloadIdentityTokenProvider {
         let first_expires_in = first.expires_in;
         let (tx, rx) = watch::channel(first.token);
 
-        let task_component = Arc::clone(&component);
-        let task_source = Arc::clone(&source);
-        let task_exchange = Arc::clone(&exchange);
+        let usage_changed = Arc::new(Notify::new());
+        let expiry = Arc::new(Mutex::new((
+            Instant::now() + first_expires_in,
+            expiry_after(first_expires_in),
+        )));
+        let provider = Arc::new(Self {
+            components: Mutex::new(Vec::new()),
+            usage_changed: Arc::clone(&usage_changed),
+            key: key.clone(),
+            expiry: Arc::clone(&expiry),
+            source: Arc::clone(&source),
+            exchange: Arc::clone(&exchange),
+            rx,
+        });
+        // Weak, so the task alone does not count as a use of the provider.
+        let named = Arc::downgrade(&provider);
         tokio::spawn(async move {
+            let label = || {
+                named
+                    .upgrade()
+                    .map_or_default(|provider| components_label(&provider.components.lock()))
+            };
             let mut backoff = FibonacciBackoffBuilder::new()
                 .max_duration(Some(MAX_RETRY_WAIT))
                 .build();
             let mut life = first_expires_in;
-            let mut expires_at = expiry_after(first_expires_in);
-            let mut exchanged = first_digest;
-            let mut next_wait = next_refresh(&task_source, first_expires_in);
-            loop {
-                // A dropped provider closes the channel: stop exchanging tokens nothing reads.
-                let rotated = match task_source.as_ref() {
+            let (mut expires_by, mut expires_at) = *expiry.lock();
+            let mut spent = first_spent;
+            let mut next_wait = next_refresh(&source, first_expires_in);
+            // Whether the provider is kept unused past its refresh deadline.
+            let mut kept = false;
+            'refresh: loop {
+                let rotated = match source.as_ref() {
                     SubjectTokenSource::File(path) => {
-                        match wait_for_rotation(path, &exchanged, next_wait, file_poll(life), &tx)
-                            .await
-                        {
-                            Rotation::Rotated => true,
-                            Rotation::Unchanged => false,
-                            Rotation::Closed => break,
+                        let rotation =
+                            wait_for_rotation(path, &spent.digest, next_wait, file_poll(life));
+                        if kept {
+                            // Its refresh is due as soon as a component uses it again.
+                            tokio::select! {
+                                rotation = rotation => rotation == Rotation::Rotated,
+                                () = usage_changed.notified() => false,
+                            }
+                        } else {
+                            rotation.await == Rotation::Rotated
                         }
                     }
                     SubjectTokenSource::GitHubActions { .. } | SubjectTokenSource::Requested(_) => {
-                        tokio::select! {
-                            () = sleep(next_wait) => {}
-                            () = tx.closed() => break,
+                        let deadline = Instant::now() + next_wait;
+                        loop {
+                            tokio::select! {
+                                () = tokio::time::sleep_until(deadline) => break,
+                                () = usage_changed.notified() => {
+                                    if retire_if_unused(&key, false) == Usage::Retired {
+                                        break 'refresh;
+                                    }
+                                }
+                            }
                         }
                         true
                     }
                 };
-                match self::exchange(&http, &task_source, &task_exchange).await {
-                    Ok((token, digest)) => {
+                // An unused provider of a token file that has not rotated is kept while its access
+                // token or the file's spent identity token is valid: a component loaded before the
+                // rotation shares it rather than exchanging the spent token, which a provider that
+                // accepts each `jti` once refuses.
+                let keep_for = match source.as_ref() {
+                    SubjectTokenSource::File(_) if !rotated => expires_by
+                        .saturating_duration_since(Instant::now())
+                        .max(spent.life()),
+                    _ => Duration::ZERO,
+                };
+                match retire_if_unused(&key, !keep_for.is_zero()) {
+                    Usage::InUse => {}
+                    Usage::Kept => {
+                        kept = true;
+                        next_wait = keep_for;
+                        continue;
+                    }
+                    Usage::Retired => break,
+                }
+                kept = false;
+                match self::exchange(&http, &source, &exchange).await {
+                    Ok((token, exchanged)) => {
                         backoff.reset();
                         tracing::debug!(
-                            "Refreshed the {} access token of {task_component}; it expires in {}s",
-                            task_exchange.provider(),
+                            "Refreshed the {} access token of {}; it expires in {}s",
+                            exchange.provider(),
+                            label(),
                             token.expires_in.as_secs()
                         );
                         life = token.expires_in;
                         expires_at = expiry_after(token.expires_in);
-                        exchanged = digest;
-                        next_wait = next_refresh(&task_source, token.expires_in);
+                        expires_by = Instant::now() + token.expires_in;
+                        *expiry.lock() = (expires_by, expires_at);
+                        spent = exchanged;
+                        next_wait = next_refresh(&source, token.expires_in);
                         if tx.send(token.token).is_err() {
                             break;
                         }
                     }
                     Err(error) => {
                         next_wait = backoff.next_duration().unwrap_or(MAX_RETRY_WAIT);
-                        let unchanged_file = match task_source.as_ref() {
+                        let unchanged_file = match source.as_ref() {
                             SubjectTokenSource::File(path) if !rotated => Some(path.as_path()),
                             _ => None,
                         };
                         tracing::warn!(
                             "{}",
                             refresh_failure_message(
-                                &task_component,
+                                &label(),
                                 expires_at,
                                 Utc::now(),
                                 next_wait,
@@ -1112,14 +1453,13 @@ impl WorkloadIdentityTokenProvider {
                     }
                 }
             }
+            tracing::debug!(
+                "Stopped refreshing a {} access token that no component uses",
+                exchange.provider()
+            );
         });
 
-        Ok(Self {
-            component,
-            source,
-            exchange,
-            rx,
-        })
+        Ok(provider)
     }
 }
 
@@ -1153,6 +1493,8 @@ mod tests {
         expires_in: AtomicUsize,
         /// The exchange (1-based) to refuse once with a 503, or 0 for none.
         refuse_exchange: AtomicUsize,
+        /// The `jti` of each identity token the jti-once endpoint refused as reused.
+        refused_jtis: Mutex<Vec<String>>,
     }
 
     async fn id_token(
@@ -1197,6 +1539,11 @@ mod tests {
             exchanges.push(body);
             exchanges.len()
         };
+        answer(mock, attempt)
+    }
+
+    /// Answers the `attempt`th exchange request.
+    fn answer(mock: &Mock, attempt: usize) -> Response {
         if mock.refuse_exchange.load(Ordering::SeqCst) == attempt {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1211,6 +1558,40 @@ mod tests {
             "expires_in": mock.expires_in.load(Ordering::SeqCst),
         }))
         .into_response()
+    }
+
+    /// An Anthropic token endpoint that, as Anthropic does, accepts each identity token's `jti`
+    /// once and refuses a reused one.
+    async fn anthropic_jti_once(
+        State(mock): State<Arc<Mock>>,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let jti = body["assertion"]
+            .as_str()
+            .and_then(|assertion| assertion.split('.').nth(1))
+            .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+            .and_then(|payload| serde_json::from_slice::<Value>(&payload).ok())
+            .and_then(|claims| claims["jti"].as_str().map(str::to_string))
+            .expect("the assertion is a JWT with a `jti`");
+        // Checked and recorded under one lock, so concurrent exchanges of one `jti` cannot both
+        // be accepted.
+        let attempt = {
+            let mut exchanges = mock.exchanges.lock().expect("lock");
+            if exchanges.iter().any(|seen| seen["jti"] == json!(jti)) {
+                None
+            } else {
+                let mut record = body;
+                record["jti"] = json!(jti);
+                exchanges.push(record);
+                Some(exchanges.len())
+            }
+        };
+        if let Some(attempt) = attempt {
+            answer(&mock, attempt)
+        } else {
+            mock.refused_jtis.lock().expect("lock").push(jti);
+            refuse_anthropic().await
+        }
     }
 
     async fn refuse_anthropic() -> Response {
@@ -1268,6 +1649,7 @@ mod tests {
             .route("/id-token", get(id_token))
             .route("/token", post(token))
             .route("/refuse/anthropic", post(refuse_anthropic))
+            .route("/anthropic/jti-once", post(anthropic_jti_once))
             .route("/refuse/openai", post(refuse_openai))
             .route("/entra/token", post(form_token))
             .route("/refuse/entra", post(refuse_entra))
@@ -1337,7 +1719,7 @@ mod tests {
     #[tokio::test]
     async fn an_openai_token_is_exchanged_again_with_a_new_identity_token_before_it_expires() {
         let (base, mock) = start(4).await;
-        let provider = WorkloadIdentityTokenProvider::try_new(
+        let provider = WorkloadIdentityTokenProvider::shared(
             "model 'test' (openai)",
             github_actions(&base, "https://api.openai.com"),
             openai_at(format!("{base}/token")),
@@ -1392,14 +1774,14 @@ mod tests {
     #[tokio::test]
     async fn anthropic_receives_the_jwt_bearer_grant_with_its_identifiers() {
         let (base, mock) = start(3600).await;
-        let with_workspace = WorkloadIdentityTokenProvider::try_new(
+        let with_workspace = WorkloadIdentityTokenProvider::shared(
             "model 'test' (openai)",
             github_actions(&base, ANTHROPIC_AUDIENCE),
             anthropic_at(format!("{base}/token"), Some("wrkspc_1")),
         )
         .await
         .expect("an exchange naming the workspace");
-        let without_workspace = WorkloadIdentityTokenProvider::try_new(
+        let without_workspace = WorkloadIdentityTokenProvider::shared(
             "model 'test' (openai)",
             github_actions(&base, ANTHROPIC_AUDIENCE),
             anthropic_at(format!("{base}/token"), None),
@@ -1437,7 +1819,7 @@ mod tests {
     async fn entra_receives_the_client_credentials_grant_with_a_new_identity_token_as_its_assertion()
      {
         let (base, mock) = start(4).await;
-        let provider = WorkloadIdentityTokenProvider::try_new(
+        let provider = WorkloadIdentityTokenProvider::shared(
             "model 'gpt' (azure)",
             github_actions(&base, ENTRA_AUDIENCE),
             entra_at(format!("{base}/entra/token")),
@@ -1481,7 +1863,7 @@ mod tests {
     async fn databricks_receives_the_token_exchange_grant_with_a_new_identity_token_for_its_service_principal()
      {
         let (base, mock) = start(4).await;
-        let provider = WorkloadIdentityTokenProvider::try_new(
+        let provider = WorkloadIdentityTokenProvider::shared(
             "Databricks service principal 'client-1'",
             github_actions(&base, "account-1"),
             Exchange::databricks(format!("{base}/databricks/token"), "client-1"),
@@ -1593,7 +1975,7 @@ mod tests {
             .await
             .expect("write the token file");
 
-        let provider = WorkloadIdentityTokenProvider::try_new(
+        let provider = WorkloadIdentityTokenProvider::shared(
             "model 'test' (openai)",
             SubjectTokenSource::File(path.clone()),
             openai_at(format!("{base}/token")),
@@ -1623,7 +2005,7 @@ mod tests {
     async fn a_failed_refresh_keeps_the_current_token_and_is_retried() {
         let (base, mock) = start(4).await;
         mock.refuse_exchange.store(2, Ordering::SeqCst);
-        let provider = WorkloadIdentityTokenProvider::try_new(
+        let provider = WorkloadIdentityTokenProvider::shared(
             "model 'test' (openai)",
             github_actions(&base, "https://api.openai.com"),
             openai_at(format!("{base}/token")),
@@ -1639,7 +2021,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_exchange_names_the_provider_its_reason_and_where_to_look() {
         let (base, _mock) = start(3600).await;
-        let anthropic = WorkloadIdentityTokenProvider::try_new(
+        let anthropic = WorkloadIdentityTokenProvider::shared(
             "model 'test' (openai)",
             github_actions(&base, ANTHROPIC_AUDIENCE),
             anthropic_at(format!("{base}/refuse/anthropic"), None),
@@ -1651,7 +2033,7 @@ mod tests {
             "Anthropic refused to exchange the workload identity token for an access token (HTTP 401 Unauthorized): Authentication failed. Anthropic records why it refused an exchange only in its authentication history: https://platform.claude.com/settings/workload-identity-federation?tab=history"
         );
 
-        let openai = WorkloadIdentityTokenProvider::try_new(
+        let openai = WorkloadIdentityTokenProvider::shared(
             "model 'test' (openai)",
             github_actions(&base, "https://api.openai.com"),
             openai_at(format!("{base}/refuse/openai")),
@@ -1663,7 +2045,7 @@ mod tests {
             "OpenAI refused to exchange the workload identity token for an access token (HTTP 400 Bad Request): invalid_grant: No service account mapping matched the token. Verify the identity provider's issuer and audience, and that a service account mapping matches the token's claims: https://platform.openai.com/settings/organization/security/workload-identity-provider"
         );
 
-        let entra = WorkloadIdentityTokenProvider::try_new(
+        let entra = WorkloadIdentityTokenProvider::shared(
             "model 'gpt' (azure)",
             github_actions(&base, ENTRA_AUDIENCE),
             entra_at(format!("{base}/refuse/entra")),
@@ -1675,7 +2057,7 @@ mod tests {
             "Microsoft Entra ID refused to exchange the workload identity token for an access token (HTTP 400 Bad Request): invalid_client: AADSTS700213: No matching federated identity record found for presented assertion subject 'repo:org/repo:environment:prod'. Check your federated identity credential Subject, Audience and Issuer against the presented assertion. Verify that the application or managed identity 'client-1' has a federated credential whose issuer, subject and audience match the workload identity token: https://learn.microsoft.com/entra/workload-id/workload-identity-federation"
         );
 
-        let databricks = WorkloadIdentityTokenProvider::try_new(
+        let databricks = WorkloadIdentityTokenProvider::shared(
             "Databricks service principal 'client-1'",
             github_actions(&base, "account-1"),
             Exchange::databricks(format!("{base}/refuse/databricks"), "client-1"),
@@ -1691,7 +2073,7 @@ mod tests {
     #[tokio::test]
     async fn a_redirect_from_the_token_endpoint_is_not_followed() {
         let (base, mock) = start(3600).await;
-        let error = WorkloadIdentityTokenProvider::try_new(
+        let error = WorkloadIdentityTokenProvider::shared(
             "model 'test' (openai)",
             github_actions(&base, "https://api.openai.com"),
             openai_at(format!("{base}/redirect")),
@@ -1804,7 +2186,7 @@ mod tests {
         tokio::fs::write(&path, &token)
             .await
             .expect("write the token file");
-        let error = WorkloadIdentityTokenProvider::try_new(
+        let error = WorkloadIdentityTokenProvider::shared(
             "model 'claude' (anthropic)",
             SubjectTokenSource::File(path.clone()),
             anthropic_at(format!("{base}/refuse/anthropic"), None),
@@ -1865,7 +2247,7 @@ mod tests {
     async fn a_requested_identity_token_is_new_for_every_exchange() {
         let (base, mock) = start(4).await;
         let source = Arc::new(Counting(AtomicUsize::new(0)));
-        let provider = WorkloadIdentityTokenProvider::try_new(
+        let provider = WorkloadIdentityTokenProvider::shared(
             "model 'test' (openai)",
             SubjectTokenSource::Requested(Arc::clone(&source) as Arc<dyn IdentityTokenSource>),
             openai_at(format!("{base}/token")),
@@ -1890,7 +2272,7 @@ mod tests {
     #[tokio::test]
     async fn a_requested_identity_token_that_is_unavailable_names_its_source() {
         let (base, _mock) = start(3600).await;
-        let error = WorkloadIdentityTokenProvider::try_new(
+        let error = WorkloadIdentityTokenProvider::shared(
             "model 'test' (anthropic)",
             SubjectTokenSource::Requested(Arc::new(Unavailable)),
             anthropic_at(format!("{base}/token"), None),
@@ -1903,6 +2285,1082 @@ mod tests {
         );
     }
 
+    /// Two models sharing one projected token file, one of which also serves the Messages API:
+    /// three consumers with identical federation settings, two of them loading at once. A
+    /// provider that accepts each `jti` once refuses every exchange of the token after the first.
+    #[tokio::test]
+    async fn consumers_of_one_token_file_share_one_exchange_and_its_refreshes() {
+        // An 8 s token: the file is checked every second, and not re-sent before 6 s.
+        let (base, mock) = start(8).await;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token");
+        tokio::fs::write(&path, identity_token("jti-1"))
+            .await
+            .expect("write the token file");
+        let consumer = |component: &'static str| {
+            WorkloadIdentityTokenProvider::shared(
+                component,
+                SubjectTokenSource::File(path.clone()),
+                anthropic_at(format!("{base}/anthropic/jti-once"), Some("wrkspc_1")),
+            )
+        };
+
+        let (chat, messages) = tokio::join!(
+            consumer("model 'a' (anthropic)"),
+            consumer("model 'a' (anthropic)")
+        );
+        let second_model = consumer("model 'b' (anthropic)").await;
+        let (chat, messages, second_model) = match (chat, messages, second_model) {
+            (Ok(chat), Ok(messages), Ok(second_model)) => (chat, messages, second_model),
+            (chat, messages, second_model) => panic!(
+                "every consumer must get an access token: chat {:?}, messages {:?}, second model {:?}",
+                chat.map(|_| ()).map_err(|error| error.to_string()),
+                messages.map(|_| ()).map_err(|error| error.to_string()),
+                second_model.map(|_| ()).map_err(|error| error.to_string()),
+            ),
+        };
+        assert_eq!(
+            [
+                chat.get_token(),
+                messages.get_token(),
+                second_model.get_token()
+            ],
+            ["tok-1", "tok-1", "tok-1"].map(str::to_string)
+        );
+
+        // The platform rotates the token: one exchange of the new token refreshes every consumer.
+        tokio::fs::write(&path, identity_token("jti-2"))
+            .await
+            .expect("rotate the token file");
+        for consumer in [&chat, &messages, &second_model] {
+            wait_for_token(consumer, "tok-2").await;
+        }
+        let jtis: Vec<Value> = mock
+            .exchanges
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|body| body["jti"].clone())
+            .collect();
+        assert_eq!(jtis, vec![json!("jti-1"), json!("jti-2")]);
+        assert_eq!(
+            mock.refused_jtis.lock().expect("lock").clone(),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A token file Kubernetes projects is a link to `..data/token`, and `..data` a link to the
+    /// directory of the current token, which each rotation replaces. A component loaded after a
+    /// rotation shares the provider of one loaded before it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn consumers_of_a_projected_token_share_one_provider_across_rotations() {
+        use std::os::unix::fs::symlink;
+        // An 8 s token: the file is checked every second.
+        let (base, mock) = start(8).await;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let project = |version: &str, jti: &str| {
+            let versioned = dir.path().join(version);
+            std::fs::create_dir(&versioned).expect("a token directory");
+            std::fs::write(versioned.join("token"), identity_token(jti)).expect("a token");
+            // Replaced atomically, as Kubernetes replaces it.
+            let next = dir.path().join("..data_tmp");
+            symlink(version, &next).expect("a link to the token directory");
+            std::fs::rename(&next, dir.path().join("..data")).expect("replace ..data");
+        };
+        project("..v1", "jti-1");
+        let path = dir.path().join("token");
+        symlink("..data/token", &path).expect("the token file link");
+        let consumer = |component: &'static str| {
+            WorkloadIdentityTokenProvider::shared(
+                component,
+                SubjectTokenSource::File(path.clone()),
+                anthropic_at(format!("{base}/anthropic/jti-once"), None),
+            )
+        };
+
+        let first = consumer("model 'a' (anthropic)")
+            .await
+            .expect("the first exchange");
+        project("..v2", "jti-2");
+        wait_for_token(&first, "tok-2").await;
+        let second = consumer("model 'b' (anthropic)")
+            .await
+            .expect("the shared provider");
+        assert_eq!(second.get_token(), "tok-2");
+        let jtis: Vec<Value> = mock
+            .exchanges
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|body| body["jti"].clone())
+            .collect();
+        assert_eq!(jtis, vec![json!("jti-1"), json!("jti-2")]);
+    }
+
+    /// A component configured with a token file never gets an access token exchanged for another
+    /// file's token, even when a directory link another component's path goes through is moved
+    /// from its file's directory to the other's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_component_never_shares_the_provider_of_another_token_file() {
+        use std::os::unix::fs::symlink;
+        // An 8 s token: the file is checked every second.
+        let (base, mock) = start(8).await;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        for (name, jti) in [("a", "jti-a"), ("b", "jti-b")] {
+            std::fs::create_dir(dir.path().join(name)).expect("a token directory");
+            std::fs::write(dir.path().join(name).join("token"), identity_token(jti))
+                .expect("a token");
+        }
+        let current = dir.path().join("current");
+        symlink("a", &current).expect("a link to directory a");
+        let consumer = |component: &'static str, path: PathBuf| {
+            WorkloadIdentityTokenProvider::shared(
+                component,
+                SubjectTokenSource::File(path),
+                anthropic_at(format!("{base}/token"), None),
+            )
+        };
+
+        let through_link = consumer("model 'current' (anthropic)", current.join("token"))
+            .await
+            .expect("the first exchange");
+        // The link now leads to directory b, whose token the provider exchanges.
+        let next = dir.path().join("current_tmp");
+        symlink("b", &next).expect("a link to directory b");
+        std::fs::rename(&next, &current).expect("move the link");
+        wait_for_token(&through_link, "tok-2").await;
+
+        let direct = consumer("model 'a' (anthropic)", dir.path().join("a").join("token"))
+            .await
+            .expect("an exchange of directory a's token");
+        let jtis: Vec<Value> = mock
+            .exchanges
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|body| {
+                let payload = body["assertion"]
+                    .as_str()
+                    .and_then(|assertion| assertion.split('.').nth(1))
+                    .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+                    .expect("a JWT assertion");
+                serde_json::from_slice::<Value>(&payload).expect("JSON claims")["jti"].clone()
+            })
+            .collect();
+        assert_eq!(jtis, vec![json!("jti-a"), json!("jti-b"), json!("jti-a")]);
+        assert_eq!(direct.get_token(), "tok-3");
+    }
+
+    #[tokio::test]
+    async fn consumers_with_other_settings_or_another_token_file_get_their_own_provider() {
+        let (base, mock) = start(3600).await;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token");
+        let other_path = dir.path().join("other-token");
+        for file in [&path, &other_path] {
+            tokio::fs::write(file, "file-jwt")
+                .await
+                .expect("write the token file");
+        }
+        let anthropic = |workspace: &str| anthropic_at(format!("{base}/token"), Some(workspace));
+        let consumer = |path: PathBuf, exchange: Exchange| {
+            WorkloadIdentityTokenProvider::shared(
+                "model 'a' (anthropic)",
+                SubjectTokenSource::File(path),
+                exchange,
+            )
+        };
+
+        let first = consumer(path.clone(), anthropic("wrkspc_1"))
+            .await
+            .expect("the first exchange");
+        // The same file, spelled differently, with the same settings: no exchange.
+        let same = consumer(dir.path().join(".").join("token"), anthropic("wrkspc_1"))
+            .await
+            .expect("the shared provider");
+        let other_workspace = consumer(path.clone(), anthropic("wrkspc_2"))
+            .await
+            .expect("an exchange for the other workspace");
+        let other_file = consumer(other_path.clone(), anthropic("wrkspc_1"))
+            .await
+            .expect("an exchange of the other file's token");
+        let openai = consumer(path.clone(), openai_at(format!("{base}/token")))
+            .await
+            .expect("an exchange with another provider");
+
+        assert!(Arc::ptr_eq(&first.shared, &same.shared));
+        assert_eq!(
+            [&first, &same, &other_workspace, &other_file, &openai].map(|p| p.get_token()),
+            ["tok-1", "tok-1", "tok-2", "tok-3", "tok-4"].map(str::to_string)
+        );
+        assert_eq!(first.dyn_hash(), same.dyn_hash());
+        assert_ne!(first.dyn_hash(), other_workspace.dyn_hash());
+        assert_ne!(first.dyn_hash(), other_file.dyn_hash());
+        assert_eq!(
+            mock.exchanges
+                .lock()
+                .expect("lock")
+                .iter()
+                .map(|body| (
+                    body["workspace_id"].clone(),
+                    body.get("grant_type").cloned()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    json!("wrkspc_1"),
+                    Some(json!("urn:ietf:params:oauth:grant-type:jwt-bearer"))
+                ),
+                (
+                    json!("wrkspc_2"),
+                    Some(json!("urn:ietf:params:oauth:grant-type:jwt-bearer"))
+                ),
+                (
+                    json!("wrkspc_1"),
+                    Some(json!("urn:ietf:params:oauth:grant-type:jwt-bearer"))
+                ),
+                (
+                    Value::Null,
+                    Some(json!("urn:ietf:params:oauth:grant-type:token-exchange"))
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_exchange_is_not_shared_and_the_next_consumer_exchanges_again() {
+        let (base, mock) = start(3600).await;
+        mock.refuse_exchange.store(1, Ordering::SeqCst);
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token");
+        tokio::fs::write(&path, "file-jwt")
+            .await
+            .expect("write the token file");
+        let consumer = || {
+            WorkloadIdentityTokenProvider::shared(
+                "model 'a' (anthropic)",
+                SubjectTokenSource::File(path.clone()),
+                anthropic_at(format!("{base}/token"), None),
+            )
+        };
+        let error = consumer().await.expect_err("the refused first exchange");
+        assert_eq!(
+            error.to_string(),
+            "Anthropic refused to exchange the workload identity token for an access token (HTTP 503 Service Unavailable): temporarily_unavailable: try again. Anthropic records why it refused an exchange only in its authentication history: https://platform.claude.com/settings/workload-identity-federation?tab=history"
+        );
+        // Nothing is kept for the failed exchange.
+        let key = sharing_key(
+            &SubjectTokenSource::File(path.clone()),
+            &anthropic_at(format!("{base}/token"), None),
+        );
+        assert!(!SHARED_PROVIDERS.lock().contains_key(&key));
+        let provider = consumer().await.expect("the second exchange");
+        assert_eq!(provider.get_token(), "tok-1");
+        assert_eq!(mock.exchanges.lock().expect("lock").len(), 2);
+    }
+
+    /// A JWT identity token whose `jti` is `jti`.
+    fn identity_token(jti: &str) -> String {
+        jwt(&json!({
+            "iss": "https://issuer.example",
+            "sub": "system:serviceaccount:spice:spiced",
+            "aud": ANTHROPIC_AUDIENCE,
+            "jti": jti,
+        }))
+    }
+
+    /// Two components load on different Tokio runtimes and share one provider; the runtime of the
+    /// one that loaded first then shuts down. The other still gets the token of the rotated file.
+    #[test]
+    fn a_shared_provider_keeps_refreshing_after_the_runtime_that_started_it_shuts_down() {
+        let main = tokio::runtime::Runtime::new().expect("the main runtime");
+        // An 8 s token: the file is checked every second, and not re-sent before 6 s.
+        let (base, mock) = main.block_on(start(8));
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token");
+        std::fs::write(&path, identity_token("jti-1")).expect("write the token file");
+        let consumer = |component: &'static str| {
+            WorkloadIdentityTokenProvider::shared(
+                component,
+                SubjectTokenSource::File(path.clone()),
+                anthropic_at(format!("{base}/anthropic/jti-once"), None),
+            )
+        };
+
+        let other = tokio::runtime::Runtime::new().expect("another runtime");
+        let first = other
+            .block_on(consumer("model 'a' (anthropic)"))
+            .expect("the first exchange");
+        let second = main
+            .block_on(consumer("model 'b' (anthropic)"))
+            .expect("the shared provider");
+        assert_eq!(
+            [first.get_token(), second.get_token()],
+            ["tok-1", "tok-1"].map(str::to_string)
+        );
+        let mut subscription = other.block_on(async { first.subscribe().expect("a subscription") });
+        drop(other);
+
+        std::fs::write(&path, identity_token("jti-2")).expect("rotate the token file");
+        main.block_on(wait_for_token(&second, "tok-2"));
+        main.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                subscription.wait_for(|token| token == "tok-2"),
+            )
+            .await
+            .expect("the subscription gets the refreshed token within 15 s")
+            .expect("the subscription is still open");
+        });
+        let jtis: Vec<Value> = mock
+            .exchanges
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|body| body["jti"].clone())
+            .collect();
+        assert_eq!(jtis, vec![json!("jti-1"), json!("jti-2")]);
+    }
+
+    /// A component unloaded and loaded again before the token file rotates reuses its provider.
+    /// Once no component uses the provider, it stops at the next refresh rather than exchanging
+    /// tokens nothing reads, and the next component exchanges the rotated token.
+    #[tokio::test]
+    async fn a_provider_no_component_uses_stops_at_its_next_refresh() {
+        // An 8 s token: the file is checked every second, and re-sent at 6 s.
+        let (base, mock) = start(8).await;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token");
+        tokio::fs::write(&path, identity_token("jti-1"))
+            .await
+            .expect("write the token file");
+        let exchange = || anthropic_at(format!("{base}/anthropic/jti-once"), None);
+        let key = sharing_key(&SubjectTokenSource::File(path.clone()), &exchange());
+        let consumer = |component: &'static str| {
+            WorkloadIdentityTokenProvider::shared(
+                component,
+                SubjectTokenSource::File(path.clone()),
+                exchange(),
+            )
+        };
+
+        drop(
+            consumer("model 'a' (anthropic)")
+                .await
+                .expect("the first exchange"),
+        );
+        let reloaded = consumer("model 'a' (anthropic)")
+            .await
+            .expect("the provider, reused");
+        assert_eq!(reloaded.get_token(), "tok-1");
+        drop(reloaded);
+        assert_eq!(mock.exchanges.lock().expect("lock").len(), 1);
+
+        tokio::fs::write(&path, identity_token("jti-2"))
+            .await
+            .expect("rotate the token file");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while SHARED_PROVIDERS.lock().contains_key(&key) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the provider no component uses still refreshes"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(mock.exchanges.lock().expect("lock").len(), 1);
+
+        let next = consumer("model 'b' (anthropic)")
+            .await
+            .expect("an exchange of the rotated token");
+        assert_eq!(next.get_token(), "tok-2");
+        let jtis: Vec<Value> = mock
+            .exchanges
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|body| body["jti"].clone())
+            .collect();
+        assert_eq!(jtis, vec![json!("jti-1"), json!("jti-2")]);
+    }
+
+    /// A subscription to a provider's tokens keeps the provider refreshing after the component's
+    /// handle is dropped.
+    #[tokio::test]
+    async fn a_subscription_keeps_its_provider_refreshing() {
+        let (base, _mock) = start(8).await;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token");
+        tokio::fs::write(&path, identity_token("jti-1"))
+            .await
+            .expect("write the token file");
+        let provider = WorkloadIdentityTokenProvider::shared(
+            "model 'a' (anthropic)",
+            SubjectTokenSource::File(path.clone()),
+            anthropic_at(format!("{base}/anthropic/jti-once"), None),
+        )
+        .await
+        .expect("the first exchange");
+        let mut tokens = provider.subscribe().expect("a subscription");
+        let shared = Arc::clone(&provider.shared);
+        drop(provider);
+        // The logs still name the component that reads the tokens.
+        assert_eq!(
+            components_label(&shared.components.lock()),
+            "model 'a' (anthropic)"
+        );
+        drop(shared);
+
+        tokio::fs::write(&path, identity_token("jti-2"))
+            .await
+            .expect("rotate the token file");
+        tokio::time::timeout(Duration::from_secs(15), tokens.changed())
+            .await
+            .expect("a refresh within 15 s")
+            .expect("the provider still refreshes");
+        assert_eq!(*tokens.borrow(), "tok-2");
+    }
+
+    /// A provider is in use while a [`WorkloadIdentityTokenProvider::shared`] call is getting it,
+    /// which holds its cell, even when no component holds a handle yet.
+    #[tokio::test]
+    async fn a_provider_that_a_component_is_getting_is_not_retired() {
+        let (base, _mock) = start(3600).await;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token");
+        tokio::fs::write(&path, identity_token("jti-1"))
+            .await
+            .expect("write the token file");
+        let exchange = anthropic_at(format!("{base}/token"), None);
+        let key = sharing_key(&SubjectTokenSource::File(path.clone()), &exchange);
+        let provider = WorkloadIdentityTokenProvider::shared(
+            "model 'a' (anthropic)",
+            SubjectTokenSource::File(path),
+            exchange,
+        )
+        .await
+        .expect("the first exchange");
+        let getting = Arc::clone(SHARED_PROVIDERS.lock().get(&key).expect("the provider"));
+        drop(provider);
+
+        assert_eq!(retire_if_unused(&key, false), Usage::InUse);
+        drop(getting);
+        assert_eq!(retire_if_unused(&key, true), Usage::Kept);
+        assert_eq!(retire_if_unused(&key, false), Usage::Retired);
+        assert!(!SHARED_PROVIDERS.lock().contains_key(&key));
+    }
+
+    /// A requested source whose [`IdentityTokenSource::hash_key`] is its `0`.
+    struct Keyed(&'static str);
+
+    #[async_trait]
+    impl IdentityTokenSource for Keyed {
+        async fn fetch(&self) -> std::result::Result<SecretString, String> {
+            Ok(SecretString::from(self.0.to_string()))
+        }
+
+        fn describe(&self) -> String {
+            self.0.to_string()
+        }
+
+        fn hash_key(&self) -> String {
+            self.0.to_string()
+        }
+    }
+
+    /// Changing any identifier of the exchange, or the identity token source, gives another
+    /// provider; the same settings give the same one.
+    #[test]
+    fn every_exchange_identifier_and_identity_token_source_tells_providers_apart() {
+        let github = |url: &str, token: &str, audience: &str| SubjectTokenSource::GitHubActions {
+            request_url: url.to_string(),
+            request_token: SecretString::from(token.to_string()),
+            audience: audience.to_string(),
+        };
+        let sources = [
+            SubjectTokenSource::File(PathBuf::from("/var/run/token")),
+            SubjectTokenSource::File(PathBuf::from("/var/run/other-token")),
+            github(
+                "https://actions.example/id",
+                "request-1",
+                ANTHROPIC_AUDIENCE,
+            ),
+            github(
+                "https://actions.example/other",
+                "request-1",
+                ANTHROPIC_AUDIENCE,
+            ),
+            github(
+                "https://actions.example/id",
+                "request-2",
+                ANTHROPIC_AUDIENCE,
+            ),
+            github("https://actions.example/id", "request-1", OPENAI_AUDIENCE),
+            SubjectTokenSource::Requested(Arc::new(Keyed("aws role"))),
+            SubjectTokenSource::Requested(Arc::new(Keyed("google service account"))),
+        ];
+        let text = |value: &str| value.to_string();
+        // Each Anthropic exchange differs from the first in one identifier.
+        let anthropic = |changed: Option<usize>| {
+            let value = |field: usize| {
+                text(if changed == Some(field) {
+                    "other"
+                } else {
+                    "one"
+                })
+            };
+            Exchange::Anthropic {
+                token_url: value(0),
+                federation_rule_id: value(1),
+                organization_id: value(2),
+                service_account_id: value(3),
+                workspace_id: match changed {
+                    Some(4) => None,
+                    Some(5) => Some(text("other")),
+                    _ => Some(text("one")),
+                },
+            }
+        };
+        let mut exchanges: Vec<Exchange> =
+            [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)]
+                .into_iter()
+                .map(anthropic)
+                .collect();
+        for (token_url, identity_provider_id, service_account_id) in [
+            ("one", "one", "one"),
+            ("other", "one", "one"),
+            ("one", "other", "one"),
+            ("one", "one", "other"),
+        ] {
+            exchanges.push(Exchange::OpenAi {
+                token_url: text(token_url),
+                identity_provider_id: text(identity_provider_id),
+                service_account_id: text(service_account_id),
+            });
+        }
+        for (token_url, client_id, scope) in [
+            ("one", "one", "one"),
+            ("other", "one", "one"),
+            ("one", "other", "one"),
+            ("one", "one", "other"),
+        ] {
+            exchanges.push(Exchange::Entra {
+                token_url: text(token_url),
+                client_id: text(client_id),
+                scope: text(scope),
+            });
+        }
+        for (token_url, client_id) in [("one", "one"), ("other", "one"), ("one", "other")] {
+            exchanges.push(Exchange::Databricks {
+                token_url: text(token_url),
+                client_id: text(client_id),
+            });
+        }
+        let keys = || -> Vec<String> {
+            sources
+                .iter()
+                .flat_map(|source| {
+                    exchanges
+                        .iter()
+                        .map(move |exchange| sharing_key(&source.clone(), &exchange.clone()))
+                })
+                .collect()
+        };
+        let first = keys();
+        let distinct: std::collections::HashSet<&String> = first.iter().collect();
+        assert_eq!(distinct.len(), sources.len() * exchanges.len());
+        assert_eq!(first, keys());
+    }
+
+    /// A provider no component uses, whose token file has not rotated, keeps its access token
+    /// until it expires rather than stopping at its refresh: the file's token cannot be exchanged
+    /// again, so a component loaded before the rotation gets the current access token.
+    #[tokio::test]
+    async fn an_unused_provider_keeps_its_token_until_the_file_rotates_or_the_token_expires() {
+        // A 16 s token: refreshed at 12 s at the latest when the file has not changed.
+        let (base, mock) = start(16).await;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token");
+        tokio::fs::write(&path, identity_token("jti-1"))
+            .await
+            .expect("write the token file");
+        let consumer = |component: &'static str| {
+            WorkloadIdentityTokenProvider::shared(
+                component,
+                SubjectTokenSource::File(path.clone()),
+                anthropic_at(format!("{base}/anthropic/jti-once"), None),
+            )
+        };
+        drop(
+            consumer("model 'a' (anthropic)")
+                .await
+                .expect("the first exchange"),
+        );
+
+        // Past the refresh, before the access token expires.
+        tokio::time::sleep(Duration::from_secs(14)).await;
+        let reloaded = consumer("model 'a' (anthropic)")
+            .await
+            .expect("the provider, with its current access token");
+        assert_eq!(reloaded.get_token(), "tok-1");
+        assert_eq!(mock.exchanges.lock().expect("lock").len(), 1);
+        assert_eq!(
+            mock.refused_jtis.lock().expect("lock").clone(),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A component loaded onto a provider that was kept unused past its refresh deadline gets a
+    /// refreshed token before the kept one expires.
+    #[tokio::test]
+    async fn a_kept_provider_refreshes_as_soon_as_a_component_uses_it_again() {
+        // A 20 s token: refreshed at 15 s at the latest when the file has not changed.
+        let (base, mock) = start(20).await;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token");
+        tokio::fs::write(&path, identity_token("jti-1"))
+            .await
+            .expect("write the token file");
+        let consumer = || {
+            WorkloadIdentityTokenProvider::shared(
+                "model 'a' (openai)",
+                SubjectTokenSource::File(path.clone()),
+                openai_at(format!("{base}/token")),
+            )
+        };
+        drop(consumer().await.expect("the first exchange"));
+
+        // Past the refresh deadline, so the unused provider is kept; 3 s before expiry.
+        tokio::time::sleep(Duration::from_secs(17)).await;
+        let reloaded = consumer().await.expect("the kept provider");
+        assert_eq!(mock.exchanges.lock().expect("lock").len(), 1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while reloaded.get_token() != "tok-2" {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the kept token was not refreshed before it expires"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A JWT identity token whose `jti` is `jti` and that expires `expires_in` from now.
+    fn expiring_identity_token(jti: &str, expires_in: Duration) -> String {
+        let expires_at = Utc::now() + chrono::Duration::from_std(expires_in).expect("a duration");
+        jwt(&json!({
+            "iss": "https://issuer.example",
+            "sub": "system:serviceaccount:spice:spiced",
+            "aud": ANTHROPIC_AUDIENCE,
+            "jti": jti,
+            "exp": expires_at.timestamp(),
+        }))
+    }
+
+    /// A component loaded after the access token of an unused provider expired, before the token
+    /// file rotates, fails to load, naming why, rather than exchanging the spent identity token
+    /// or getting the expired access token; a load after the rotation succeeds.
+    #[tokio::test]
+    async fn an_unused_provider_is_kept_while_its_spent_file_token_is_valid() {
+        // A 4 s access token for an identity token valid for an hour.
+        let (base, mock) = start(4).await;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token");
+        tokio::fs::write(
+            &path,
+            expiring_identity_token("jti-1", Duration::from_secs(3600)),
+        )
+        .await
+        .expect("write the token file");
+        let consumer = || {
+            WorkloadIdentityTokenProvider::shared(
+                "model 'a' (anthropic)",
+                SubjectTokenSource::File(path.clone()),
+                anthropic_at(format!("{base}/anthropic/jti-once"), None),
+            )
+        };
+        drop(consumer().await.expect("the first exchange"));
+
+        // Past the access token's expiry: the load fails, naming why, without exchanging the
+        // spent token.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let error = consumer()
+            .await
+            .expect_err("the access token has expired")
+            .to_string();
+        assert!(
+            error.starts_with(&format!(
+                "The Anthropic access token exchanged for the identity token in '{}' expired at ",
+                path.display()
+            )) && error.ends_with(", and the file still holds that token, which a provider may accept only once. Spice exchanges the token again when the platform rotates the file."),
+            "{error}"
+        );
+        assert_eq!(mock.exchanges.lock().expect("lock").len(), 1);
+
+        // Once the platform rotates the file, a load succeeds.
+        tokio::fs::write(
+            &path,
+            expiring_identity_token("jti-2", Duration::from_secs(3600)),
+        )
+        .await
+        .expect("rotate the token file");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let reloaded = loop {
+            match consumer().await {
+                Ok(provider) => break provider,
+                Err(error) => assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "no load succeeded after the rotation: {error}"
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(reloaded.get_token(), "tok-2");
+        assert_eq!(
+            mock.refused_jtis.lock().expect("lock").clone(),
+            Vec::<String>::new()
+        );
+        let jtis: Vec<Value> = mock
+            .exchanges
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|body| body["jti"].clone())
+            .collect();
+        assert_eq!(jtis, vec![json!("jti-1"), json!("jti-2")]);
+    }
+
+    /// An unused provider is kept while its spent file token is valid even when the file cannot
+    /// be read for a while: a load after the file is readable again, still holding that token,
+    /// does not exchange it again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unused_provider_is_kept_while_its_token_file_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // A 2 s access token for an identity token valid for an hour.
+        let (base, mock) = start(2).await;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token");
+        tokio::fs::write(
+            &path,
+            expiring_identity_token("jti-1", Duration::from_secs(3600)),
+        )
+        .await
+        .expect("write the token file");
+        let consumer = || {
+            WorkloadIdentityTokenProvider::shared(
+                "model 'a' (anthropic)",
+                SubjectTokenSource::File(path.clone()),
+                anthropic_at(format!("{base}/anthropic/jti-once"), None),
+            )
+        };
+        drop(consumer().await.expect("the first exchange"));
+
+        // Unreadable past the access token's expiry, then readable again.
+        let set_mode = |mode: u32| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                .expect("set the token file's mode");
+        };
+        set_mode(0o000);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        set_mode(0o600);
+
+        let error = consumer()
+            .await
+            .expect_err("the access token has expired")
+            .to_string();
+        assert!(
+            error.starts_with("The Anthropic access token exchanged for the identity token in '"),
+            "{error}"
+        );
+        assert_eq!(mock.exchanges.lock().expect("lock").len(), 1);
+        assert_eq!(
+            mock.refused_jtis.lock().expect("lock").clone(),
+            Vec::<String>::new()
+        );
+    }
+
+    /// An unused provider stops once its access token and the file's spent identity token have
+    /// both expired, without exchanging the file's token again.
+    #[tokio::test]
+    async fn an_unused_provider_stops_when_its_spent_file_token_expires() {
+        // A 2 s access token for an identity token valid for 5 s.
+        let (base, mock) = start(2).await;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token");
+        tokio::fs::write(
+            &path,
+            expiring_identity_token("jti-1", Duration::from_secs(5)),
+        )
+        .await
+        .expect("write the token file");
+        let exchange = anthropic_at(format!("{base}/anthropic/jti-once"), None);
+        let key = sharing_key(&SubjectTokenSource::File(path.clone()), &exchange);
+        drop(
+            WorkloadIdentityTokenProvider::shared(
+                "model 'a' (anthropic)",
+                SubjectTokenSource::File(path),
+                exchange,
+            )
+            .await
+            .expect("the first exchange"),
+        );
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            SHARED_PROVIDERS.lock().contains_key(&key),
+            "the provider of a valid spent file token is kept"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while SHARED_PROVIDERS.lock().contains_key(&key) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the provider of an expired file token no component uses is still kept"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(mock.exchanges.lock().expect("lock").len(), 1);
+        assert_eq!(
+            mock.refused_jtis.lock().expect("lock").clone(),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A provider no component uses, whose token file has not rotated and holds a token that
+    /// names no expiry, stops once its access token expires, without exchanging the file's token
+    /// again.
+    #[tokio::test]
+    async fn an_unused_provider_of_an_unrotated_file_stops_when_its_token_expires() {
+        // A 4 s token: refreshed at 3 s at the latest when the file has not changed.
+        let (base, mock) = start(4).await;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token");
+        tokio::fs::write(&path, identity_token("jti-1"))
+            .await
+            .expect("write the token file");
+        let exchange = anthropic_at(format!("{base}/anthropic/jti-once"), None);
+        let key = sharing_key(&SubjectTokenSource::File(path.clone()), &exchange);
+        drop(
+            WorkloadIdentityTokenProvider::shared(
+                "model 'a' (anthropic)",
+                SubjectTokenSource::File(path),
+                exchange,
+            )
+            .await
+            .expect("the first exchange"),
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while SHARED_PROVIDERS.lock().contains_key(&key) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the provider of an expired token no component uses is still kept"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(mock.exchanges.lock().expect("lock").len(), 1);
+        assert_eq!(
+            mock.refused_jtis.lock().expect("lock").clone(),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A subscription starts with the current token and is notified of later refreshes only,
+    /// even when the provider refreshed before it subscribed.
+    #[tokio::test]
+    async fn a_subscription_after_a_refresh_is_notified_only_of_later_ones() {
+        // An 8 s token: the file is checked every second.
+        let (base, _mock) = start(8).await;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token");
+        tokio::fs::write(&path, identity_token("jti-1"))
+            .await
+            .expect("write the token file");
+        let provider = WorkloadIdentityTokenProvider::shared(
+            "model 'a' (anthropic)",
+            SubjectTokenSource::File(path.clone()),
+            anthropic_at(format!("{base}/anthropic/jti-once"), None),
+        )
+        .await
+        .expect("the first exchange");
+        tokio::fs::write(&path, identity_token("jti-2"))
+            .await
+            .expect("rotate the token file");
+        wait_for_token(&provider, "tok-2").await;
+
+        let mut tokens = provider.subscribe().expect("a subscription");
+        assert_eq!(*tokens.borrow_and_update(), "tok-2");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), tokens.changed())
+                .await
+                .is_err(),
+            "the subscription was notified of a refresh that happened before it"
+        );
+    }
+
+    /// A requested source that issues one token, then fails.
+    struct OnceOnly(AtomicUsize);
+
+    #[async_trait]
+    impl IdentityTokenSource for OnceOnly {
+        async fn fetch(&self) -> std::result::Result<SecretString, String> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(SecretString::from("requested-1".to_string()))
+            } else {
+                Err("the identity service is unavailable".to_string())
+            }
+        }
+
+        fn describe(&self) -> String {
+            "the test identity service".to_string()
+        }
+
+        fn hash_key(&self) -> String {
+            "once-only".to_string()
+        }
+    }
+
+    /// A component loaded onto a provider whose access token expired, because every refresh
+    /// since failed, fails to load rather than getting the expired token.
+    #[tokio::test]
+    async fn a_component_is_never_given_an_expired_access_token() {
+        // A 2 s access token, refreshed after 1 s; every refresh fails.
+        let (base, mock) = start(2).await;
+        let source: Arc<dyn IdentityTokenSource> = Arc::new(OnceOnly(AtomicUsize::new(0)));
+        let consumer = |component: &'static str| {
+            WorkloadIdentityTokenProvider::shared(
+                component,
+                SubjectTokenSource::Requested(Arc::clone(&source)),
+                openai_at(format!("{base}/token")),
+            )
+        };
+        let first = consumer("model 'a' (openai)")
+            .await
+            .expect("the first exchange");
+        assert_eq!(first.get_token(), "tok-1");
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let error = consumer("model 'b' (openai)")
+            .await
+            .expect_err("the access token has expired")
+            .to_string();
+        assert!(
+            error.starts_with("The OpenAI access token expired at ")
+                && error.ends_with(", and every exchange since failed; the logs name why. Spice keeps exchanging, and the next attempt to load succeeds once an exchange does."),
+            "{error}"
+        );
+        assert_eq!(mock.exchanges.lock().expect("lock").len(), 1);
+    }
+
+    /// A requested identity token is new for every exchange, so a provider of one stops as soon
+    /// as no component uses it.
+    #[tokio::test]
+    async fn a_provider_of_requested_tokens_stops_when_no_component_uses_it() {
+        let (base, mock) = start(3600).await;
+        let source = Arc::new(Counting(AtomicUsize::new(0)));
+        let exchange = || openai_at(format!("{base}/token"));
+        let key = sharing_key(
+            &SubjectTokenSource::Requested(Arc::clone(&source) as Arc<dyn IdentityTokenSource>),
+            &exchange(),
+        );
+        let provider = WorkloadIdentityTokenProvider::shared(
+            "model 'a' (openai)",
+            SubjectTokenSource::Requested(Arc::clone(&source) as Arc<dyn IdentityTokenSource>),
+            exchange(),
+        )
+        .await
+        .expect("the first exchange");
+        assert!(SHARED_PROVIDERS.lock().contains_key(&key));
+        drop(provider);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while SHARED_PROVIDERS.lock().contains_key(&key) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the provider no component uses still refreshes"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(mock.exchanges.lock().expect("lock").len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_files_whose_names_differ_only_in_bytes_that_are_not_utf8_are_told_apart() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        let exchange = anthropic_at("https://token.example".to_string(), None);
+        let key = |name: &[u8]| {
+            sharing_key(
+                &SubjectTokenSource::File(Path::new("/var/run").join(OsStr::from_bytes(name))),
+                &exchange,
+            )
+        };
+        assert_ne!(key(b"token-\xff"), key(b"token-\xfe"));
+    }
+
+    #[tokio::test]
+    async fn a_shared_provider_names_every_component_that_shares_it() {
+        let (base, _mock) = start(3600).await;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("token");
+        tokio::fs::write(&path, "file-jwt")
+            .await
+            .expect("write the token file");
+        let mut handles = Vec::new();
+        for component in [
+            "model 'a' (anthropic)",
+            "model 'a' (anthropic)",
+            "model 'b' (anthropic)",
+            "model 'c' (anthropic)",
+        ] {
+            handles.push(
+                WorkloadIdentityTokenProvider::shared(
+                    component,
+                    SubjectTokenSource::File(path.clone()),
+                    anthropic_at(format!("{base}/token"), None),
+                )
+                .await
+                .expect("the shared provider"),
+            );
+        }
+        let shared = Arc::clone(&handles[0].shared);
+        let label = || components_label(&shared.components.lock());
+        assert_eq!(
+            label(),
+            "model 'a' (anthropic), model 'b' (anthropic) and model 'c' (anthropic)"
+        );
+        // A component that stops using the provider is no longer named; one loaded twice is
+        // named while either handle lives.
+        drop(handles.remove(2));
+        assert_eq!(label(), "model 'a' (anthropic) and model 'c' (anthropic)");
+        drop(handles.remove(0));
+        assert_eq!(label(), "model 'a' (anthropic) and model 'c' (anthropic)");
+        drop(handles.remove(0));
+        assert_eq!(label(), "model 'c' (anthropic)");
+        assert_eq!(
+            [
+                components_label(&[]),
+                components_label(&[Arc::from("model 'a' (openai)")]),
+                components_label(&[
+                    Arc::from("model 'a' (openai)"),
+                    Arc::from("embedding 'e' (openai)")
+                ]),
+                components_label(&[
+                    Arc::from("model 'a' (openai)"),
+                    Arc::from("embedding 'e' (openai)"),
+                    Arc::from("model 'a' (openai)"),
+                ]),
+            ],
+            [
+                String::new(),
+                "model 'a' (openai)".to_string(),
+                "model 'a' (openai) and embedding 'e' (openai)".to_string(),
+                "model 'a' (openai) and embedding 'e' (openai)".to_string(),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn a_token_file_is_exchanged_again_when_it_changes_and_not_before() {
         let dir = tempfile::tempdir().expect("a temporary directory");
@@ -1911,17 +3369,9 @@ mod tests {
             .await
             .expect("write the token file");
         let exchanged = token_digest("jwt-1");
-        let (tx, _rx) = watch::channel(());
 
         assert_eq!(
-            wait_for_rotation(
-                &path,
-                &exchanged,
-                Duration::from_millis(300),
-                MIN_FILE_POLL,
-                &tx
-            )
-            .await,
+            wait_for_rotation(&path, &exchanged, Duration::from_millis(300), MIN_FILE_POLL,).await,
             Rotation::Unchanged
         );
         let writer = {
@@ -1934,14 +3384,7 @@ mod tests {
             })
         };
         assert_eq!(
-            wait_for_rotation(
-                &path,
-                &exchanged,
-                Duration::from_secs(10),
-                MIN_FILE_POLL,
-                &tx
-            )
-            .await,
+            wait_for_rotation(&path, &exchanged, Duration::from_secs(10), MIN_FILE_POLL,).await,
             Rotation::Rotated
         );
         writer.await.expect("the writer");

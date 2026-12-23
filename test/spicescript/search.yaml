@@ -1,9 +1,10 @@
 name: search
-duration: 13s
+duration: 12s
 description: >
   Full-text and vector search answer correctly on Cayenne in file and memory mode:
   text_search returns exactly the rows containing the term, ranked by how often
-  it occurs (bodies are the same length), multi-term searches match any term,
+  it occurs (bodies are the same length in words and in bytes), multi-term
+  searches match any term,
   and vector_search ranks as an exact cosine ranking over the stored
   embeddings does. Both follow the source after a refresh that adds and
   removes documents.
@@ -71,6 +72,12 @@ defaults:
 steps:
   - source-exec:
       src: { file: seed/search-postgres.sql }
+  # Cayenne's native index (object-native) normalizes BM25 by the UTF-8 bytes
+  # of a body, Tantivy by its words. A 3-byte filler, as long as `fox` and
+  # `dog`, makes every body 12 words and 47 bytes, so both rank by term
+  # frequency alone.
+  - source-exec:
+      src: UPDATE docs SET body = replace(body, 'stone', 'owl')
   - source-exec:
       src: CREATE TABLE docs_empty (id int PRIMARY KEY, body text)
   - start: { ready-timeout: 300s }
