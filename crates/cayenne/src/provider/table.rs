@@ -7051,6 +7051,117 @@ pub(crate) const ORPHANED_DV_CLEANUP_MIN_FILES: usize = 20;
 /// a large table the count can pass this while the previous rewrite's pace runs.
 pub(crate) const DELETION_VECTOR_RECLAIM_TRIGGER: usize = 64;
 
+/// Most key deletion vectors a merge reads at once, as a table's open does from
+/// an object store.
+const KEY_DELETION_VECTOR_MERGE_READ_CONCURRENCY: usize = 64;
+
+/// How a merge of key deletion vectors ended
+/// (`CayenneTableProvider::merge_key_deletion_vectors`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyDeletionVectorMerge {
+    /// The merged vector replaced its inputs.
+    Committed,
+    /// Fewer than two vectors could be merged, or their deletes could not all be
+    /// read.
+    NothingToMerge,
+    /// An input was removed after the merge listed it, so the merge changed
+    /// nothing.
+    Changed,
+}
+
+/// The key deletion vectors a merge rewrites into one: the pure key deletes (no
+/// data file, no re-insert sequence), less the largest ones while each holds
+/// more deletes than all the smaller ones together. A merge then rewrites a
+/// vector only once the deletes beside it at least match it, so a table whose
+/// deletes never stop writes each delete about log2(deletes) times rather than
+/// once a merge, and keeps at most about log2(deletes) large vectors.
+fn key_deletion_vector_merge_inputs(
+    files: Vec<crate::metadata::DeleteFile>,
+) -> Vec<crate::metadata::DeleteFile> {
+    let mut inputs: Vec<crate::metadata::DeleteFile> = files
+        .into_iter()
+        .filter(|file| file.source_data_file_path.is_none() && file.reinsert_sequence.is_none())
+        .collect();
+    inputs.sort_by_key(|file| std::cmp::Reverse(file.delete_count));
+    let mut smaller: i64 = inputs
+        .iter()
+        .map(|file| file.delete_count.max(0))
+        .fold(0, i64::saturating_add);
+    let mut kept = 0;
+    for file in &inputs {
+        smaller = smaller.saturating_sub(file.delete_count.max(0));
+        if file.delete_count > smaller {
+            kept += 1;
+        } else {
+            break;
+        }
+    }
+    inputs.split_off(kept)
+}
+
+#[cfg(test)]
+mod key_deletion_vector_merge_input_tests {
+    use super::key_deletion_vector_merge_inputs;
+    use crate::metadata::{DeleteFile, DeletionType};
+
+    fn vector(id: &str, delete_count: i64) -> DeleteFile {
+        DeleteFile {
+            delete_file_id: id.to_string(),
+            table_id: "t".to_string(),
+            source_data_file_path: None,
+            path: format!("deletions/{id}.arrow"),
+            path_is_relative: false,
+            format: "arrow_ipc".to_string(),
+            delete_count,
+            file_size_bytes: 1,
+            deletion_type: DeletionType::KeyBased,
+            sequence_number: 1,
+            reinsert_sequence: None,
+            inline: None,
+        }
+    }
+
+    fn ids(files: &[DeleteFile]) -> Vec<&str> {
+        let mut ids: Vec<&str> = files
+            .iter()
+            .map(|file| file.delete_file_id.as_str())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn merges_pure_key_deletes_and_keeps_vectors_larger_than_the_rest() {
+        let mut reinsert = vector("reinsert", 1);
+        reinsert.reinsert_sequence = Some(2);
+        let mut position = vector("position", 1);
+        position.source_data_file_path = Some("data.vortex".to_string());
+        // 100 > 11 + 5 + 4 + 1 and 11 > 5 + 4 + 1 stay; 5 is not above 4 + 1.
+        let files = vec![
+            vector("a", 1),
+            vector("b", 100),
+            vector("c", 4),
+            reinsert,
+            vector("d", 11),
+            position,
+            vector("e", 5),
+        ];
+        assert_eq!(
+            ids(&key_deletion_vector_merge_inputs(files)),
+            ["a", "c", "e"]
+        );
+    }
+
+    #[test]
+    fn a_vector_equal_to_the_rest_is_merged() {
+        let files = vec![vector("a", 3), vector("b", 1), vector("c", 2)];
+        assert_eq!(
+            ids(&key_deletion_vector_merge_inputs(files)),
+            ["a", "b", "c"]
+        );
+    }
+}
+
 /// Floor on how often a table samples its metastore footprint gauges.
 ///
 /// Matches the default background compaction interval, so at default settings
@@ -30518,6 +30629,245 @@ impl CayenneTableProvider {
         true
     }
 
+    /// Whether this table merges its key deletion vectors when they reach
+    /// [`DELETION_VECTOR_RECLAIM_TRIGGER`] and no rewrite can apply them
+    /// ([`Self::merge_key_deletion_vectors`]). Only for a table with a dataset
+    /// store, as only such a table writes vectors whose keys carry their own
+    /// sequences, and only on a catalog that retires the vectors it replaces.
+    fn merges_key_deletion_vectors(&self) -> bool {
+        self.data_in_store()
+            && self.catalog.keeps_retirement_record()
+            && !self.pk_deletion_strategy.is_position_based()
+            && !self.should_capture_positions()
+    }
+
+    /// [`Self::merge_key_deletion_vectors`], with its outcome counted under the
+    /// current-snapshot pass that runs it. A merge that does not commit waits
+    /// out the pace of a whole-table reclaim, so a table whose vectors cannot be
+    /// merged does not read its vector list on every trigger.
+    async fn merge_key_deletion_vectors_paced(&self) -> Result<bool> {
+        let table_name = self.table_metadata.table_name.as_str();
+        let started = Instant::now();
+        let result = self.merge_key_deletion_vectors().await;
+        let outcome = match &result {
+            Ok(KeyDeletionVectorMerge::Committed) => CompactionOutcome::Committed,
+            Ok(KeyDeletionVectorMerge::NothingToMerge) => CompactionOutcome::DeclinedNoCandidates,
+            Ok(KeyDeletionVectorMerge::Changed) => CompactionOutcome::AbortedConcurrentChange,
+            Err(_) => CompactionOutcome::Failed,
+        };
+        maintenance_metrics::track_compaction(table_name, CompactionKind::SubsetCurrent, outcome);
+        if !matches!(result, Ok(KeyDeletionVectorMerge::Committed)) {
+            if let Some(auto) = self.pk_deletion_mode.auto() {
+                auto.record_reclaim(started.elapsed(), Instant::now());
+            } else {
+                self.context
+                    .whole_table_reclaim_pace()
+                    .record(started.elapsed(), Instant::now());
+            }
+        }
+        result.map(|merge| matches!(merge, KeyDeletionVectorMerge::Committed))
+    }
+
+    /// Merge the table's pure key deletion vectors into one, in one metastore
+    /// commit that removes them and adds the merged vector.
+    ///
+    /// The merged vector holds each key at the highest delete sequence any input
+    /// holds for it (`KEY_DELETE_SEQUENCE_COLUMN`), and the catalog records it at
+    /// the highest of them, as a mem-tier checkpoint's merged vector is. A reader
+    /// merges vectors by taking each key's highest sequence, so it builds the
+    /// same deletion index from the merged vector as from its inputs: the merge
+    /// changes no row's visibility, and the in-memory index stays as it is. No
+    /// delete is cleared, so no rule about which rows a cleared delete may hide
+    /// applies. A vector that re-inserts its keys (`reinsert_sequence`) or names
+    /// a data file is not an input, and neither is one that holds a re-inserted
+    /// key ([`Self::pure_vectors_without_reinserted_keys`]).
+    ///
+    /// The commit is conditional on every input still being live
+    /// ([`MetadataCatalog::replace_key_delete_files`]): a delete that commits
+    /// meanwhile adds a vector the merge leaves alone, and an overwrite, rewrite
+    /// or sweep that removes an input makes the merge change nothing. The
+    /// retirement record keeps each input's object until no reader of an older
+    /// state can need it.
+    ///
+    /// Runs under `compaction_lock`, so no other pass of this instance removes
+    /// vectors while it runs.
+    async fn merge_key_deletion_vectors(&self) -> Result<KeyDeletionVectorMerge> {
+        let table_name = self.table_metadata.table_name.as_str();
+        let table_id = self.table_metadata.table_id.as_str();
+        let Some(storage) = self.dataset_storage.as_ref() else {
+            return Ok(KeyDeletionVectorMerge::NothingToMerge);
+        };
+        let listed = self.catalog.get_table_delete_files(table_id).await?;
+        let listed_count = listed
+            .iter()
+            .filter(|file| file.source_data_file_path.is_none())
+            .count();
+        let (pure, reinserting): (Vec<_>, Vec<_>) = listed
+            .into_iter()
+            .filter(|file| file.source_data_file_path.is_none())
+            .partition(|file| file.reinsert_sequence.is_none());
+        if pure.len() < 2 {
+            self.context.set_key_deletion_vector_files(listed_count);
+            return Ok(KeyDeletionVectorMerge::NothingToMerge);
+        }
+        let Some(pure) = self
+            .pure_vectors_without_reinserted_keys(pure, reinserting, storage)
+            .await?
+        else {
+            return Ok(KeyDeletionVectorMerge::NothingToMerge);
+        };
+        let pure_by_id: HashMap<&str, &HashMap<Box<[u8]>, i64>> = pure
+            .iter()
+            .map(|(file, keys)| (file.delete_file_id.as_str(), keys))
+            .collect();
+        let inputs =
+            key_deletion_vector_merge_inputs(pure.iter().map(|(file, _)| file.clone()).collect());
+        if inputs.len() < 2 {
+            self.context.set_key_deletion_vector_files(listed_count);
+            return Ok(KeyDeletionVectorMerge::NothingToMerge);
+        }
+        let mut deleted_row_keys: HashMap<Box<[u8]>, i64> = HashMap::new();
+        for file in &inputs {
+            for (key, &sequence) in pure_by_id
+                .get(file.delete_file_id.as_str())
+                .copied()
+                .into_iter()
+                .flatten()
+            {
+                deleted_row_keys
+                    .entry(key.clone())
+                    .and_modify(|merged| *merged = (*merged).max(sequence))
+                    .or_insert(sequence);
+            }
+        }
+        if deleted_row_keys.is_empty() {
+            return Ok(KeyDeletionVectorMerge::NothingToMerge);
+        }
+        let merged_keys = deleted_row_keys.len();
+        let written = DeletionVectorWriter::new(&self.table_metadata, Some(storage))
+            .write(vec![DeletionVectorWriteSpec::new_key_based_with_sequences(
+                deleted_row_keys.into_iter().collect(),
+            )])
+            .await?;
+        let [written] = <[DeletionVectorWriteResult; 1]>::try_from(written).map_err(|written| {
+            Error::Internal {
+                table: self.table_metadata.table_name.clone(),
+                message: format!(
+                    "Merging key deletion vectors wrote {} vectors instead of one",
+                    written.len()
+                ),
+            }
+        })?;
+        let merged = written.delete_file;
+        let merged_path = std::path::PathBuf::from(&merged.path);
+        let input_ids: Vec<String> = inputs
+            .iter()
+            .map(|file| file.delete_file_id.clone())
+            .collect();
+        // An error leaves the merged object held: the commit's outcome is not
+        // known, and the orphan sweep reclaims the object once no commit names it.
+        let committed = self
+            .catalog
+            .replace_key_delete_files(table_id, &input_ids, merged)
+            .await?;
+        if !committed {
+            super::delete::vector_io::cleanup_uncommitted_delete_paths(
+                std::slice::from_ref(&merged_path),
+                Some(storage.as_ref()),
+            )
+            .await;
+            return Ok(KeyDeletionVectorMerge::Changed);
+        }
+        // The writer record holds a vector from before its upload until something
+        // releases it, and the retirement sweep skips a held file. The commit
+        // removed the inputs, so nothing else would release them.
+        super::delete::vector_io::release_deletion_files(
+            Some(storage.as_ref()),
+            inputs
+                .iter()
+                .map(|file| std::path::Path::new(file.path.as_str())),
+        );
+        self.context
+            .set_key_deletion_vector_files(listed_count.saturating_sub(inputs.len()) + 1);
+        // A retired file's retention starts once a sweep sees it retired.
+        self.schedule_retired_file_sweep();
+        tracing::debug!(
+            target: "cayenne::compaction",
+            table = table_name,
+            merged_vectors = inputs.len(),
+            merged_keys,
+            "Merged {} key deletion vectors of table '{table_name}' into one",
+            inputs.len(),
+        );
+        Ok(KeyDeletionVectorMerge::Committed)
+    }
+
+    /// Each of the pure key deletion vectors `pure` with its keys, less every
+    /// vector that holds a key with a re-insert record: an insert record, or a
+    /// key of a vector in `reinserting`. `None` when a vector cannot be read
+    /// whole.
+    ///
+    /// Main-scan visibility keeps a deleted key visible only while a re-insert
+    /// record newer than its delete exists. A tombstone clear at or below a
+    /// sequence removes the re-insert records at or below it and the vectors
+    /// recorded at or below it, and a merged vector is recorded at its highest
+    /// key sequence. A key whose re-insert record lies between its own delete
+    /// and that highest sequence would keep its tombstone and lose the record,
+    /// so the row would be hidden. Such a key's vector is therefore not merged.
+    /// A record written after the merge has a sequence above every merged one,
+    /// and a clear that removes it removes the merged vector too.
+    async fn pure_vectors_without_reinserted_keys(
+        &self,
+        pure: Vec<crate::metadata::DeleteFile>,
+        reinserting: Vec<crate::metadata::DeleteFile>,
+        storage: &Arc<crate::dataset_storage::DatasetStorage>,
+    ) -> Result<Option<Vec<(crate::metadata::DeleteFile, HashMap<Box<[u8]>, i64>)>>> {
+        use futures::StreamExt as _;
+        let mut reinserted: HashSet<Box<[u8]>> = self
+            .catalog
+            .get_insert_records(&self.table_metadata.table_id)
+            .await?
+            .into_keys()
+            .collect();
+        if !reinserting.is_empty() {
+            let (_, deleted, reinserted_keys, missing) =
+                super::delete::read_deletion_vectors(reinserting, Some(Arc::clone(storage)))
+                    .await?;
+            if !missing.is_empty() {
+                return Ok(None);
+            }
+            reinserted.extend(deleted.into_keys());
+            reinserted.extend(reinserted_keys.into_keys());
+        }
+        let reads: Vec<_> = futures::stream::iter(pure)
+            .map(|file| {
+                let storage = Arc::clone(storage);
+                async move {
+                    let read =
+                        super::delete::read_deletion_vectors(vec![file.clone()], Some(storage))
+                            .await;
+                    (file, read)
+                }
+            })
+            .buffer_unordered(KEY_DELETION_VECTOR_MERGE_READ_CONCURRENCY)
+            .collect()
+            .await;
+        let mut kept = Vec::with_capacity(reads.len());
+        for (file, read) in reads {
+            let (_, deleted, reinserted_keys, missing) = read?;
+            // A pure vector carries no re-insert sequence; one that does, or that
+            // cannot be found, leaves the merge to a later pass.
+            if !missing.is_empty() || !reinserted_keys.is_empty() {
+                return Ok(None);
+            }
+            if deleted.keys().any(|key| reinserted.contains(key)) {
+                continue;
+            }
+            kept.push((file, deleted));
+        }
+        Ok(Some(kept))
+    }
+
     /// [`Self::deletion_index_reclaim_decision`], as the trigger to run with.
     #[cfg(test)]
     fn deletion_index_reclaim_trigger(&self) -> Option<SnapshotMaintenanceTrigger> {
@@ -30723,13 +31073,22 @@ impl CayenneTableProvider {
             let mut declined = reclaim.declined_outcome();
             // On key deletes the whole-table reclaim is for rows the bake cannot
             // reach, which are rows in the current snapshot: with none there, every
-            // row is in a protected snapshot and the bake reclaims the index.
+            // row is in a protected snapshot and the bake reclaims the index. The
+            // bake waits for its own trigger, though, so the key deletion vectors
+            // are merged into one here instead: every row an `INSERT INTO` writes
+            // to a keyed table is in a protected snapshot, and without the merge
+            // each later `DELETE` adds a vector that every open of the table reads.
             if deletion_index_trigger.is_some()
                 && !self
                     .list_snapshot_files_with_sizes(&self.get_current_snapshot_id())
                     .await
                     .is_ok_and(|files| !files.is_empty())
             {
+                if self.context.key_deletion_vector_files() >= DELETION_VECTOR_RECLAIM_TRIGGER
+                    && self.merges_key_deletion_vectors()
+                {
+                    return self.merge_key_deletion_vectors_paced().await;
+                }
                 deletion_index_trigger = None;
                 declined = CompactionOutcome::DeclinedBelowTrigger;
             }
