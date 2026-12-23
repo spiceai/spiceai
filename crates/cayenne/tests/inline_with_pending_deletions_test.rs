@@ -1571,3 +1571,81 @@ fn test_bloom_inline_tombstone_membership_composite_key() -> Result<(), String> 
         test_bloom_inline_tombstone_membership_composite_key_impl,
     )
 }
+
+/// A change-stream write of another same-record scope, committed but not yet
+/// published, holds an inline copy of a key the view readers see does not
+/// show. An upsert of that key outside the scope must still tombstone it
+/// inline, or the scope's row reappears beside the replacement once it
+/// publishes.
+async fn test_other_scope_held_publish_keeps_inline_tombstone_keys_impl(
+    fixture: TestFixture,
+) -> TestResult<()> {
+    const TABLE: &str = "other_scope_inline_membership";
+    const KEY: i64 = 5;
+    let config = cayenne::metadata::VortexConfig {
+        // A zero-byte exact-keyset budget forces the production Bloom fallback.
+        pk_keyset_cache_mb: Some(0),
+        // What the accelerator sets for tables in the object-native location.
+        cdc_durability: cayenne::metadata::CdcDurability::File,
+        ..cayenne::metadata::VortexConfig::default()
+    };
+    let (table, ctx) =
+        setup_table_with_config(&fixture, TABLE, simple_schema(), vec!["id".into()], config)
+            .await?;
+
+    let file_rows = i64::try_from(DEFAULT_INLINE_MAX_ROWS)? + 1;
+    let file_ids: Vec<(i64, i64)> = (0..file_rows).map(|id| (id, id * 10)).collect();
+    table
+        .write_cdc_append_stream(cdc_stream(&file_ids), &ctx.task_ctx())
+        .await?
+        .finish()
+        .await?;
+
+    // The scope upserts the file row KEY: the replacement is stored inline and
+    // its publish waits for the scope's owner.
+    let (result, after_commit) = cayenne::catalog::with_same_record_commits(async {
+        let write = table
+            .write_cdc_append_stream(cdc_stream(&[(KEY, 555)]), &ctx.task_ctx())
+            .await?;
+        let staged = write.has_pending_finalize();
+        write.finish().await?;
+        TestResult::Ok(staged)
+    })
+    .await;
+    assert!(!result?, "the scope's replacement is stored inline");
+    table.catalog().commit_pending_for(table.table_id()).await?;
+
+    // Outside the scope, a write too large to inline upserts every file row,
+    // KEY included. KEY is a Bloom hit, so it is a candidate inline tombstone
+    // key, and the view readers see does not hold the scope's inline copy.
+    let upserts: Vec<(i64, i64)> = (0..file_rows).map(|id| (id, 100_000 + id)).collect();
+    let outside = tokio::time::timeout(
+        Duration::from_secs(60),
+        table.write_cdc_append_stream(cdc_stream(&upserts), &ctx.task_ctx()),
+    )
+    .await
+    .expect("the outside write stages without waiting for the scope's publish")?;
+    assert!(
+        outside.has_pending_finalize(),
+        "the outside write is staged"
+    );
+
+    after_commit.run().await;
+    tokio::time::timeout(Duration::from_secs(60), outside.finish())
+        .await
+        .expect("the outside write publishes after the scope's publish")?;
+
+    let expected: Vec<(i64, i64)> = (0..file_rows).map(|id| (id, 100_000 + id)).collect();
+    assert_eq!(query_rows(&ctx, TABLE).await?, expected);
+    table.checkpoint_inlined_data().await?;
+    assert_eq!(query_rows(&ctx, TABLE).await?, expected);
+    Ok(())
+}
+
+#[test]
+fn test_other_scope_held_publish_keeps_inline_tombstone_keys() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        test_other_scope_held_publish_keeps_inline_tombstone_keys_impl,
+    )
+}
