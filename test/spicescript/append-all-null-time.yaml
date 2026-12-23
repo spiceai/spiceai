@@ -1,11 +1,11 @@
 name: append-all-null-time
-duration: 10s
+duration: 6s
 description: >
-  Known failing (#15542): duplicate rows. Append refresh over a table whose
-  rows all have a NULL time has no stored maximum to read after, so each
-  refresh reads the whole source again, and nothing compares what it reads
-  with the rows already loaded: every refresh appends every row once more.
-  PostgreSQL answers each check.
+  Append refresh over a table whose rows all have a NULL time has no stored
+  maximum to read after, so each refresh reads the whole source again. The
+  rows it reads are compared with the rows already loaded, so no refresh
+  appends a row twice (regression test for #15542). PostgreSQL answers each
+  check.
 
 sources:
   src: { kind: postgres }

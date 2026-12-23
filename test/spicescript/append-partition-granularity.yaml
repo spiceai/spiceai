@@ -1,15 +1,15 @@
 name: append-partition-granularity
-duration: 10s
+duration: 11s
 description: >
-  Known failing (#15542): silent, permanent row loss. Append refresh with a
-  timestamp time column beside a `time_partition_column` that is coarser than
-  the time column but is not a UTC day held as a date: an hour bucket, the
-  first day of the month, the day in a time zone west of UTC, a day held as
-  epoch seconds at midnight, and a partition value that is NULL. The filter
-  for new rows compares the partition column with the stored maximum time
-  itself (or its UTC day), so rows later in the partition of the stored
-  maximum are skipped, and never read again once a later partition arrives.
-  PostgreSQL answers each check.
+  Append refresh with a timestamp time column beside a
+  `time_partition_column` that is coarser than the time column but is not a
+  UTC day held as a date: an hour bucket, the first day of the month, the day
+  in a time zone west of UTC, a day held as epoch seconds at midnight, and a
+  partition value that is NULL. Rows later in the partition of the stored
+  maximum load. A partition bound taken from the stored maximum time itself
+  (or its UTC day) skips them, for good once a later partition arrives
+  (regression test for #15542); the bound is the partition value of the
+  newest stored row at or before the mark. PostgreSQL answers each check.
 
 sources:
   src: { kind: postgres }

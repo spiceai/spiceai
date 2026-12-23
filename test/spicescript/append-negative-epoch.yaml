@@ -1,17 +1,14 @@
 name: append-negative-epoch
-duration: 5s
+duration: 8s
 description: >
-  Known failing (#15542). Append refresh with epoch milliseconds as the time column
-  over rows before 1970: the initial load is right, but the next refresh
-  fails "Integer time column value -133200000 is negative and cannot be
-  used as a timestamp", the dataset goes to Error, and no later row loads.
-  Negative epoch values are ordinary pre-1970 times, and the same rows load
-  with a timestamp time column (append-time-partition.yaml).
-  A `refresh_append_overlap` window that reaches before 1970 stops at 1970,
-  for epoch milliseconds and for timestamps alike, so a late row before 1970
-  inside the window is never loaded. A `retention_period` that reaches before
-  1970 also stops there: rows before 1970 that are inside the period are
-  not kept.
+  Times before 1970 (regression test for #15542). Append refresh with epoch
+  milliseconds as the time column over rows before 1970: negative epoch
+  values are ordinary pre-1970 times, and later rows load as they do with a
+  timestamp time column (append-time-partition.yaml). A
+  `refresh_append_overlap` window that reaches before 1970 reads a late row
+  before 1970 inside the window, for epoch milliseconds and for timestamps
+  alike. A `retention_period` that reaches before 1970 keeps the rows before
+  1970 that are inside the period.
 
 sources:
   src: { kind: postgres }

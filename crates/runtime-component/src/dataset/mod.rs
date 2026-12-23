@@ -190,6 +190,20 @@ pub enum TimeFormat {
     Date,
 }
 
+impl TimeFormat {
+    /// The divisor that turns nanoseconds into this format's unit, for the
+    /// unix-epoch number formats. `None` for every other format.
+    #[must_use]
+    pub const fn unix_timestamp_scale(self) -> Option<u128> {
+        match self {
+            Self::UnixSeconds => Some(1_000_000_000),
+            Self::UnixMillis => Some(1_000_000),
+            Self::UnixNanos => Some(1),
+            Self::Timestamp | Self::Timestamptz | Self::ISO8601 | Self::Date => None,
+        }
+    }
+}
+
 impl From<spicepod_dataset::TimeFormat> for TimeFormat {
     fn from(time_format: spicepod_dataset::TimeFormat) -> Self {
         match time_format {
