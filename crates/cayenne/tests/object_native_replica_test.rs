@@ -1661,7 +1661,7 @@ async fn a_copy_opens_prepared_state_without_recovering_it() {
                     pending_durable_flips: &[],
                     dirty_pk_bytes: std::borrow::Cow::Borrowed(&[]),
                     files: &[],
-                    full_text_run: None,
+                    full_text_runs: &[],
                     lookup_runs: &[],
                 });
             writer.commit_publications(&publications).await

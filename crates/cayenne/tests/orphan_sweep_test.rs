@@ -928,7 +928,7 @@ async fn an_orphan_of_a_table_that_is_not_written_again_is_reclaimed_at_open() {
 }
 
 /// What the orphan sweep retires is deleted in batched requests: 1001 orphans
-/// go in two `DeleteObjects` requests, not one request each.
+/// go in `DELETE_BATCH`-sized `DeleteObjects` requests, not one request each.
 #[tokio::test]
 async fn the_orphan_sweep_deletes_in_batched_requests() {
     const ORPHANS: usize = 1001;
@@ -964,7 +964,12 @@ async fn the_orphan_sweep_deletes_in_batched_requests() {
             .len(),
             placed.count().await.expect("count"),
         ),
-        (ORPHANS, ORPHANS.div_ceil(1000), 0, (1000, 1000)),
+        (
+            ORPHANS,
+            ORPHANS.div_ceil(cayenne::dataset_storage::DELETE_BATCH),
+            0,
+            (1000, 1000)
+        ),
         "orphans retired, delete requests, orphans left, rows"
     );
 }

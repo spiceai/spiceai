@@ -1807,6 +1807,147 @@
               "width": 6,
               "height": 3
             }
+          },
+          {
+            "id": 1306,
+            "definition": {
+              "title": "Embedding Requests by Model",
+              "title_size": "16",
+              "title_align": "left",
+              "show_legend": true,
+              "legend_layout": "auto",
+              "legend_columns": [
+                "avg",
+                "min",
+                "max",
+                "value",
+                "sum"
+              ],
+              "type": "timeseries",
+              "requests": [
+                {
+                  "formulas": [
+                    {
+                      "formula": "query1"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "query1",
+                      "query": "sum:spiceai.embeddings_requests.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {model}.as_count()"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "bars"
+                }
+              ]
+            },
+            "layout": {
+              "x": 0,
+              "y": 6,
+              "width": 4,
+              "height": 3
+            }
+          },
+          {
+            "id": 1307,
+            "definition": {
+              "title": "Embedding Request Duration by Model",
+              "title_size": "16",
+              "title_align": "left",
+              "show_legend": true,
+              "legend_layout": "auto",
+              "legend_columns": [
+                "avg",
+                "min",
+                "max",
+                "value",
+                "sum"
+              ],
+              "type": "timeseries",
+              "requests": [
+                {
+                  "formulas": [
+                    {
+                      "formula": "query1"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "query1",
+                      "query": "max:spiceai.embeddings_internal_request_duration_ms_summary.quantile{$instance,$percentile,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {model}"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "line"
+                }
+              ]
+            },
+            "layout": {
+              "x": 4,
+              "y": 6,
+              "width": 4,
+              "height": 3
+            }
+          },
+          {
+            "id": 1308,
+            "definition": {
+              "title": "Embedding Failures by Model",
+              "title_size": "16",
+              "title_align": "left",
+              "show_legend": true,
+              "legend_layout": "auto",
+              "legend_columns": [
+                "avg",
+                "min",
+                "max",
+                "value",
+                "sum"
+              ],
+              "type": "timeseries",
+              "requests": [
+                {
+                  "formulas": [
+                    {
+                      "formula": "query1"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "query1",
+                      "query": "sum:spiceai.embeddings_failures.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {model}.as_count()"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "bars"
+                }
+              ]
+            },
+            "layout": {
+              "x": 8,
+              "y": 6,
+              "width": 4,
+              "height": 3
+            }
           }
         ]
       },
@@ -1814,7 +1955,7 @@
         "x": 0,
         "y": 33,
         "width": 12,
-        "height": 6
+        "height": 9
       }
     },
     {
@@ -2118,7 +2259,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 39,
+        "y": 42,
         "width": 12,
         "height": 7
       }
@@ -2238,7 +2379,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 46,
+        "y": 49,
         "width": 12,
         "height": 1
       }
@@ -2517,7 +2658,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 47,
+        "y": 50,
         "width": 12,
         "height": 1
       }
@@ -2629,7 +2770,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 48,
+        "y": 51,
         "width": 12,
         "height": 1
       }
@@ -2839,9 +2980,533 @@
       },
       "layout": {
         "x": 0,
-        "y": 49,
+        "y": 52,
         "width": 12,
         "height": 1
+      }
+    },
+    {
+      "id": 14,
+      "definition": {
+        "title": "🔌 Connector Rate Control",
+        "background_color": "vivid_purple",
+        "show_title": true,
+        "type": "group",
+        "layout_type": "ordered",
+        "widgets": [
+          {
+            "id": 1401,
+            "definition": {
+              "title": "In-Flight Source Operations by Connector",
+              "title_size": "16",
+              "title_align": "left",
+              "show_legend": true,
+              "legend_layout": "auto",
+              "legend_columns": [
+                "avg",
+                "min",
+                "max",
+                "value",
+                "sum"
+              ],
+              "type": "timeseries",
+              "requests": [
+                {
+                  "formulas": [
+                    {
+                      "alias": "http",
+                      "formula": "http"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "http",
+                      "query": "sum:spiceai.dataset_http_inflight_operations{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "line"
+                },
+                {
+                  "formulas": [
+                    {
+                      "alias": "graphql",
+                      "formula": "graphql"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "graphql",
+                      "query": "sum:spiceai.dataset_graphql_inflight_operations{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "line"
+                },
+                {
+                  "formulas": [
+                    {
+                      "alias": "databricks",
+                      "formula": "databricks"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "databricks",
+                      "query": "sum:spiceai.dataset_databricks_inflight_operations{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {name}"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "line"
+                },
+                {
+                  "formulas": [
+                    {
+                      "alias": "cosmosdb",
+                      "formula": "cosmosdb"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "cosmosdb",
+                      "query": "sum:spiceai.dataset_cosmosdb_inflight_operations{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {name}"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "line"
+                },
+                {
+                  "formulas": [
+                    {
+                      "alias": "git",
+                      "formula": "git"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "git",
+                      "query": "sum:spiceai.dataset_git_inflight_operations{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {name}"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "line"
+                }
+              ]
+            },
+            "layout": {
+              "x": 0,
+              "y": 0,
+              "width": 4,
+              "height": 3
+            }
+          },
+          {
+            "id": 1402,
+            "definition": {
+              "title": "Source Requests by Origin",
+              "title_size": "16",
+              "title_align": "left",
+              "show_legend": true,
+              "legend_layout": "auto",
+              "legend_columns": [
+                "avg",
+                "min",
+                "max",
+                "value",
+                "sum"
+              ],
+              "type": "timeseries",
+              "requests": [
+                {
+                  "formulas": [
+                    {
+                      "alias": "http",
+                      "formula": "http"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "http",
+                      "query": "sum:spiceai.dataset_http_rate_control_acquisitions.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "bars"
+                },
+                {
+                  "formulas": [
+                    {
+                      "alias": "graphql",
+                      "formula": "graphql"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "graphql",
+                      "query": "sum:spiceai.dataset_graphql_rate_control_acquisitions.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "bars"
+                }
+              ]
+            },
+            "layout": {
+              "x": 4,
+              "y": 0,
+              "width": 4,
+              "height": 3
+            }
+          },
+          {
+            "id": 1403,
+            "definition": {
+              "title": "Average Rate-Control Wait by Origin",
+              "title_size": "16",
+              "title_align": "left",
+              "show_legend": true,
+              "legend_layout": "auto",
+              "legend_columns": [
+                "avg",
+                "min",
+                "max",
+                "value",
+                "sum"
+              ],
+              "type": "timeseries",
+              "requests": [
+                {
+                  "formulas": [
+                    {
+                      "alias": "http",
+                      "formula": "http_wait / (http_admitted + http_refused)"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "http_wait",
+                      "query": "sum:spiceai.dataset_http_rate_control_wait_duration_ms.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
+                    },
+                    {
+                      "data_source": "metrics",
+                      "name": "http_admitted",
+                      "query": "sum:spiceai.dataset_http_rate_control_acquisitions.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
+                    },
+                    {
+                      "data_source": "metrics",
+                      "name": "http_refused",
+                      "query": "sum:spiceai.dataset_http_rate_control_acquire_errors.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "line"
+                },
+                {
+                  "formulas": [
+                    {
+                      "alias": "graphql",
+                      "formula": "graphql_wait / (graphql_admitted + graphql_refused)"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "graphql_wait",
+                      "query": "sum:spiceai.dataset_graphql_rate_control_wait_duration_ms.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
+                    },
+                    {
+                      "data_source": "metrics",
+                      "name": "graphql_admitted",
+                      "query": "sum:spiceai.dataset_graphql_rate_control_acquisitions.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
+                    },
+                    {
+                      "data_source": "metrics",
+                      "name": "graphql_refused",
+                      "query": "sum:spiceai.dataset_graphql_rate_control_acquire_errors.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "line"
+                }
+              ]
+            },
+            "layout": {
+              "x": 8,
+              "y": 0,
+              "width": 4,
+              "height": 3
+            }
+          },
+          {
+            "id": 1404,
+            "definition": {
+              "title": "Adaptive Admission Ratio by Origin",
+              "title_size": "16",
+              "title_align": "left",
+              "show_legend": true,
+              "legend_layout": "auto",
+              "legend_columns": [
+                "avg",
+                "min",
+                "max",
+                "value",
+                "sum"
+              ],
+              "type": "timeseries",
+              "requests": [
+                {
+                  "formulas": [
+                    {
+                      "alias": "http",
+                      "formula": "http"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "http",
+                      "query": "min:spiceai.dataset_http_rate_control_adaptive_admission_ratio{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "line"
+                },
+                {
+                  "formulas": [
+                    {
+                      "alias": "graphql",
+                      "formula": "graphql"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "graphql",
+                      "query": "min:spiceai.dataset_graphql_rate_control_adaptive_admission_ratio{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "line"
+                }
+              ]
+            },
+            "layout": {
+              "x": 0,
+              "y": 3,
+              "width": 4,
+              "height": 3
+            }
+          },
+          {
+            "id": 1405,
+            "definition": {
+              "title": "Adaptively Throttled Requests by Origin",
+              "title_size": "16",
+              "title_align": "left",
+              "show_legend": true,
+              "legend_layout": "auto",
+              "legend_columns": [
+                "avg",
+                "min",
+                "max",
+                "value",
+                "sum"
+              ],
+              "type": "timeseries",
+              "requests": [
+                {
+                  "formulas": [
+                    {
+                      "alias": "http",
+                      "formula": "http"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "http",
+                      "query": "sum:spiceai.dataset_http_rate_control_adaptive_throttled.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "bars"
+                },
+                {
+                  "formulas": [
+                    {
+                      "alias": "graphql",
+                      "formula": "graphql"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "graphql",
+                      "query": "sum:spiceai.dataset_graphql_rate_control_adaptive_throttled.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "bars"
+                }
+              ]
+            },
+            "layout": {
+              "x": 4,
+              "y": 3,
+              "width": 4,
+              "height": 3
+            }
+          },
+          {
+            "id": 1406,
+            "definition": {
+              "title": "Upstream Cooldown Waits by Origin",
+              "title_size": "16",
+              "title_align": "left",
+              "show_legend": true,
+              "legend_layout": "auto",
+              "legend_columns": [
+                "avg",
+                "min",
+                "max",
+                "value",
+                "sum"
+              ],
+              "type": "timeseries",
+              "requests": [
+                {
+                  "formulas": [
+                    {
+                      "alias": "http",
+                      "formula": "http"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "http",
+                      "query": "sum:spiceai.dataset_http_rate_limit_retry_after_waits.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "bars"
+                },
+                {
+                  "formulas": [
+                    {
+                      "alias": "graphql",
+                      "formula": "graphql"
+                    }
+                  ],
+                  "queries": [
+                    {
+                      "data_source": "metrics",
+                      "name": "graphql",
+                      "query": "sum:spiceai.dataset_graphql_rate_limit_retry_after_waits.count{$instance,$env,$kube_namespace,$kube_cluster_name,$pod_name} by {origin}.as_count()"
+                    }
+                  ],
+                  "response_format": "timeseries",
+                  "style": {
+                    "palette": "dog_classic",
+                    "line_type": "solid",
+                    "line_width": "normal"
+                  },
+                  "display_type": "bars"
+                }
+              ]
+            },
+            "layout": {
+              "x": 8,
+              "y": 3,
+              "width": 4,
+              "height": 3
+            }
+          }
+        ]
+      },
+      "layout": {
+        "x": 0,
+        "y": 53,
+        "width": 12,
+        "height": 7
       }
     },
     {
@@ -3320,7 +3985,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 50,
+        "y": 60,
         "width": 12,
         "height": 9
       }
@@ -3833,7 +4498,7 @@
       },
       "layout": {
         "x": 0,
-        "y": 59,
+        "y": 69,
         "width": 12,
         "height": 1
       }
