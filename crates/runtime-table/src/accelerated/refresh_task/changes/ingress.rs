@@ -24,7 +24,9 @@ use cache::Caching;
 use data_components::cdc::{self, ChangesStream};
 use datafusion::error::{DataFusionError, Result};
 use futures::{FutureExt, Stream, StreamExt};
-use runtime_acceleration::change_sink::batching::{CdcIngress, CoalescingLimits};
+use runtime_acceleration::change_sink::batching::{
+    CdcIngress, CoalescingLimits, cdc_buffer_budget_bytes,
+};
 use runtime_acceleration::change_sink::{
     ChangeBatch, DurabilityObserver, Recovery, StorageDurability, Submission, WriteOptions,
     WriteReceipt,
@@ -188,15 +190,29 @@ impl RefreshTask {
         self.set_refresh_status(sql.as_deref(), status::ComponentStatus::Refreshing)
             .await;
         let sink = self.change_sink().await;
-        let ingress = Arc::new(CdcIngress::new(
-            &dataset_name,
-            Arc::new(self.cdc_policy()),
-            CoalescingLimits {
-                max_inputs: config.max_coalesced_envelopes,
-                max_bytes: config.max_coalesced_bytes,
-                max_age: Duration::from_millis(config.max_coalesce_age_ms),
-            },
-        ));
+        // A table that commits each burst before serving it (one in the state
+        // location) holds its changes until that commit lands, so the bytes it
+        // buffers are bounded (`cdc_buffer_budget_bytes`, which startup reserves
+        // for each such dataset) and a burst beyond that holds the source back.
+        // The budget belongs to the sink, so a restarted stream shares it with
+        // its predecessor's unpublished bursts. Elsewhere the in-memory CDC tier
+        // bounds what is held.
+        let buffer_budget = sink
+            .capabilities()
+            .coalesces_while_publishing
+            .then(|| sink.buffer_budget(cdc_buffer_budget_bytes(config.max_coalesced_bytes)));
+        let ingress = Arc::new(
+            CdcIngress::new(
+                &dataset_name,
+                Arc::new(self.cdc_policy()),
+                CoalescingLimits {
+                    max_inputs: config.max_coalesced_envelopes,
+                    max_bytes: config.max_coalesced_bytes,
+                    max_age: Duration::from_millis(config.max_coalesce_age_ms),
+                },
+            )
+            .with_buffer_budget(buffer_budget),
+        );
         let observer = sink.capabilities().deferred_durability.then(|| {
             let observer = Arc::new(SourceDurabilityObserver::new(
                 dataset_name.clone(),
@@ -423,13 +439,20 @@ impl RefreshTask {
                     }
                     Event::Published(await_front(&mut pending).await)
                 } else {
-                    // reserve does not own `held`. Losing this select race to a
-                    // completion cannot drop source rows or their committer.
+                    // Neither wait owns `held`. Losing this select race to a
+                    // completion cannot drop source rows or their committer, and
+                    // drops any buffer charge or queue slot taken so far.
+                    let bytes = envelope.encoded_len();
+                    let reserve = async {
+                        let charge = ingress.reserve_buffer(bytes).await?;
+                        let permit = sink.reserve().await?;
+                        Ok::<_, DataFusionError>((charge, permit))
+                    };
                     tokio::select! {
                         biased;
                         result = await_front(&mut pending) => Event::Published(result),
-                        permit = sink.reserve() => {
-                            admission = Some(permit);
+                        reserved = reserve => {
+                            admission = Some(reserved);
                             Event::Admission
                         }
                     }
@@ -474,8 +497,8 @@ impl RefreshTask {
             };
             let result: Result<bool> = match event {
                 Event::Admission => {
-                    let permit = match admission {
-                        Some(Ok(permit)) => permit,
+                    let (charge, permit) = match admission {
+                        Some(Ok(reserved)) => reserved,
                         Some(Err(error)) => {
                             change_not_stored = true;
                             self.source_error(&context, &error).await;
@@ -506,7 +529,7 @@ impl RefreshTask {
                         delete_batch_size: config.delete_subbatch_max.max(1),
                     };
                     match permit.submit_with_position(
-                        ChangeBatch::cdc_rows(rows, Arc::clone(&ingress)),
+                        ChangeBatch::cdc_rows(rows, Arc::clone(&ingress), charge),
                         options,
                         position_write(committer.as_ref()),
                     ) {
@@ -833,6 +856,14 @@ impl RefreshTask {
             delete_batch_size: self.cdc_delete_subbatch_max(),
         };
         let sink = self.change_sink().await;
+        let rows = cdc::LazyChangeBatch::ready(batch);
+        let charge = match ingress.reserve_buffer(rows.encoded_len()).await {
+            Ok(charge) => charge,
+            Err(error) => {
+                self.source_error(context, &error).await;
+                return false;
+            }
+        };
         let permit = match sink.reserve().await {
             Ok(permit) => permit,
             Err(error) => {
@@ -841,7 +872,7 @@ impl RefreshTask {
             }
         };
         let submission = match permit.submit_with_position(
-            ChangeBatch::cdc_rows(cdc::LazyChangeBatch::ready(batch), Arc::clone(ingress)),
+            ChangeBatch::cdc_rows(rows, Arc::clone(ingress), charge),
             options,
             position_write(committer.as_ref()),
         ) {

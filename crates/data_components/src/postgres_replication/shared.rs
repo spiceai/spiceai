@@ -341,6 +341,14 @@ static COALESCING_LIMITS: LazyLock<CoalescingLimits> = LazyLock::new(|| Coalesci
     ),
 });
 
+/// The most estimated Arrow bytes one member's mailbox holds: what one dataset on a
+/// shared replication slot buffers upstream of its change sink. The runtime counts it
+/// in the memory it reserves for that dataset.
+#[must_use]
+pub fn member_mailbox_max_bytes() -> usize {
+    COALESCING_LIMITS.max_mailbox_bytes
+}
+
 fn env_u64_in_range(name: &'static str, default: u64, max: u64) -> u64 {
     let Ok(raw) = std::env::var(name) else {
         return default;
