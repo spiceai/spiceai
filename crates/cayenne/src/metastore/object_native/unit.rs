@@ -310,7 +310,7 @@ impl Units {
             members: Mutex::new(Vec::new()),
             held: tokio::sync::Mutex::new(Held::default()),
             holder: Mutex::new(None),
-            request_generation: Mutex::new(None),
+            last_checked_generation: Mutex::new(None),
             handled_request: Mutex::new(None),
             own_requests: Mutex::new(BTreeSet::new()),
             last_handoff: Mutex::new(None),
@@ -783,7 +783,7 @@ pub(super) struct UnitLease {
     /// The instance that held the lease when it was last read.
     holder: Mutex<Option<String>>,
     /// The last lease generation in which a check for a handoff request succeeded.
-    request_generation: Mutex<Option<u64>>,
+    last_checked_generation: Mutex<Option<u64>>,
     /// The version of the last handoff request this process read, whether it
     /// answered it or ignored it.
     handled_request: Mutex<Option<UpdateVersion>>,
@@ -2010,7 +2010,7 @@ impl UnitLease {
         let request = match self.store.get(&self.request).await {
             Ok(request) => request,
             Err(object_store::Error::NotFound { .. }) => {
-                *self.request_generation.lock() = Some(generation);
+                *self.last_checked_generation.lock() = Some(generation);
                 return;
             }
             Err(error) => {
@@ -2022,7 +2022,7 @@ impl UnitLease {
             e_tag: request.meta.e_tag.clone(),
             version: request.meta.version.clone(),
         };
-        if self.request_generation.lock().replace(generation) != Some(generation) {
+        if self.last_checked_generation.lock().replace(generation) != Some(generation) {
             *self.handled_request.lock() = Some(version);
             return;
         }
