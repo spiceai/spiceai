@@ -291,7 +291,8 @@ pub(super) enum Source {
 /// Why a page the floor uses is written again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Repack {
-    /// Its pack would keep fewer than half its pages.
+    /// Its pack would keep fewer than half its pages, or pages holding
+    /// fewer than half its page bytes.
     Sparse,
     /// Its pack is older than the newest `MAX_PACKS - 1` kept.
     BeyondMaxPacks,
@@ -305,7 +306,8 @@ pub(super) enum Repack {
 /// ([`Source::Repack`]) when:
 /// - it would not follow the page kept before it from the same pack;
 /// - its pack would keep fewer than half its pages ([`RoaringBitmap::len`]
-///   against the index);
+///   against the index), or pages holding fewer than half its page bytes,
+///   so a reader never fetches more than about twice the bytes it uses;
 /// - its pack is older than the newest `MAX_PACKS - 1` kept, leaving room
 ///   for the new object.
 ///
@@ -346,14 +348,23 @@ pub(super) fn plan(floor: &[FloorPack<'_>], pages: &[Wanted<'_>]) -> Result<Vec<
         };
         sources.push(source);
     }
-    let mut kept = vec![0_usize; floor.len()];
+    // The pages and bytes each pack would keep.
+    let mut kept = vec![(0_usize, 0_u64); floor.len()];
     for source in &sources {
-        if let Source::Keep { slot, .. } = source {
-            kept[*slot] += 1;
+        if let Source::Keep { slot, position } = *source
+            && let Some((_, range)) = floor[slot].parsed.page(position)
+        {
+            kept[slot].0 += 1;
+            kept[slot].1 += range.end - range.start;
         }
     }
     let mut dense: Vec<usize> = (0..floor.len())
-        .filter(|&slot| kept[slot] > 0 && kept[slot] * 2 >= floor[slot].parsed.count())
+        .filter(|&slot| {
+            let (pages, bytes) = kept[slot];
+            pages > 0
+                && pages * 2 >= floor[slot].parsed.count()
+                && u128::from(bytes) * 2 >= u128::from(floor[slot].pack.pages_len)
+        })
         .collect();
     dense.sort_unstable_by(|a, b| floor[*b].pack.at.cmp(&floor[*a].pack.at));
     let beyond: HashSet<usize> = dense
@@ -589,7 +600,7 @@ mod tests {
     /// pages: inserting, deleting, reordering, and giving or withholding the
     /// bytes of unchanged pages. Each opens to exactly the pages it was
     /// staged with; lists at most `MAX_PACKS` objects, each older one with at
-    /// least half its pages used; and every object it lists is present when
+    /// least half its pages and half its page bytes used; and every object it lists is present when
     /// only the objects the floor lists are kept, as collection keeps them.
     #[test]
     fn a_chain_of_checkpoints_rebuilds_each_root() {
@@ -656,13 +667,22 @@ mod tests {
                 assert_eq!(root[..], expected[..], "seed {seed} run {run} step {step}");
                 assert!(checkpoint.packs.len() <= MAX_PACKS, "seed {seed} run {run}");
                 for pack in &checkpoint.packs {
-                    let count = parse_index(&objects[&pack.at], pack)
-                        .expect("index")
-                        .count() as u64;
-                    let used = live(pack, count as usize).expect("live").len();
+                    let parsed = parse_index(&objects[&pack.at], pack).expect("index");
+                    let count = parsed.count() as u64;
+                    let live = live(pack, count as usize).expect("live");
+                    let used = live.len();
+                    let used_bytes: u64 = live
+                        .iter()
+                        .map(|position| {
+                            let (_, range) = parsed.page(position).expect("page");
+                            range.end - range.start
+                        })
+                        .sum();
                     assert!(
-                        pack.at == at || used * 2 >= count,
-                        "seed {seed} run {run} step {step}: {used} of {count} used"
+                        pack.at == at || (used * 2 >= count && used_bytes * 2 >= pack.pages_len),
+                        "seed {seed} run {run} step {step}: {used} of {count} pages, \
+                         {used_bytes} of {} bytes used",
+                        pack.pages_len
                     );
                 }
                 floor = Some(at);
@@ -733,16 +753,18 @@ mod tests {
                 })
                 .collect()
         };
+        // Pages of 4, 11, 18 and 25 bytes: 2 and 3 are half the pages and
+        // 43 of 58 bytes; 3 alone is a quarter of the pages.
         assert_eq!(
-            plan(&view, &wanted(&[0, 2])).expect("plan"),
+            plan(&view, &wanted(&[2, 3])).expect("plan"),
             vec![
                 Source::Keep {
                     slot: 0,
-                    position: 0
+                    position: 2
                 },
                 Source::Keep {
                     slot: 0,
-                    position: 2
+                    position: 3
                 }
             ]
         );
@@ -753,6 +775,78 @@ mod tests {
                 position: 3,
                 reason: Repack::Sparse
             }]
+        );
+    }
+
+    /// A pack whose kept pages hold fewer than half its page bytes is written
+    /// again even when most of its pages are kept: one large dead page is
+    /// not fetched by every reader and kept forever.
+    #[test]
+    fn plan_repacks_a_pack_whose_kept_pages_hold_less_than_half_its_bytes() {
+        let pages = vec![
+            Bytes::from(vec![1_u8; 1000]),
+            Bytes::from(vec![2_u8; 10]),
+            Bytes::from(vec![3_u8; 10]),
+        ];
+        let index = encode_index(&pages);
+        let mut all = RoaringBitmap::new();
+        all.insert_range(0..3);
+        let pack = PackRef {
+            at: 1,
+            index_digest: blake3::hash(&index).as_bytes().to_vec(),
+            index_len: index.len() as u64,
+            pages_len: 1020,
+            live: serialize(&all),
+        };
+        let object = encode_object(&index, &pages, &Checkpoint::default());
+        let parsed = parse_index(&object, &pack).expect("index");
+        let view = [FloorPack {
+            pack: &pack,
+            parsed: &parsed,
+            live: all,
+        }];
+        let digests: Vec<Vec<u8>> = pages
+            .iter()
+            .map(|p| blake3::hash(p).as_bytes().to_vec())
+            .collect();
+        let wanted = |ids: &[usize]| -> Vec<Wanted<'_>> {
+            ids.iter()
+                .map(|&i| Wanted {
+                    digest: &digests[i],
+                    len: pages[i].len() as u64,
+                    has_bytes: false,
+                })
+                .collect()
+        };
+        assert_eq!(
+            plan(&view, &wanted(&[1, 2])).expect("plan"),
+            vec![
+                Source::Repack {
+                    slot: 0,
+                    position: 1,
+                    reason: Repack::Sparse
+                },
+                Source::Repack {
+                    slot: 0,
+                    position: 2,
+                    reason: Repack::Sparse
+                }
+            ],
+            "two of three pages, but 20 of 1020 bytes"
+        );
+        assert_eq!(
+            plan(&view, &wanted(&[0, 1])).expect("plan"),
+            vec![
+                Source::Keep {
+                    slot: 0,
+                    position: 0
+                },
+                Source::Keep {
+                    slot: 0,
+                    position: 1
+                }
+            ],
+            "two of three pages and 1010 of 1020 bytes"
         );
     }
 }

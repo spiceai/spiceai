@@ -2585,7 +2585,8 @@ struct WholeRootCheckpoint {
 
 /// Logs an earlier version wrote are refused, never misread: a head listing
 /// `paged-checkpoints` (or any feature) is refused, and so is a floor whose
-/// checkpoint object holds a whole root, even when the head names its digest.
+/// checkpoint object holds a whole root, even when the head names its digest,
+/// by a reader and by a writer's next checkpoint.
 #[tokio::test]
 async fn headlog_refuses_logs_of_other_checkpoint_forms() {
     for backend in backends() {
@@ -2624,14 +2625,31 @@ async fn headlog_refuses_logs_of_other_checkpoint_forms() {
             refused.to_string().contains("header or trailer"),
             "{refused}"
         );
-        let resumed = Writer::resume(
+        // A writer reads no checkpoint to take the log over; its next
+        // checkpoint reads the floor's, and is refused.
+        let mut writer = Writer::take_over(
             Arc::clone(&backend.store),
             backend.prefix.clone(),
             config(),
             2,
         )
-        .await;
-        assert!(resumed.is_err(), "a writer refuses it too");
+        .await
+        .expect("take over");
+        for _ in 0..7 {
+            append(&mut writer, Bytes::from_static(b"between checkpoints")).await;
+        }
+        writer.wait_for_sealing().await;
+        let at = *writer.state().head.batches.last().expect("batch");
+        assert!(at > floor, "a later checkpoint");
+        let refused = writer
+            .stage_checkpoint(at, Bytes::from_static(b"next root"))
+            .expect("stage")
+            .await
+            .expect_err("a whole-root floor checkpoint is refused");
+        assert!(
+            refused.to_string().contains("header or trailer"),
+            "{refused}"
+        );
     }
     for backend in backends() {
         let writer = writer(&backend).await;
