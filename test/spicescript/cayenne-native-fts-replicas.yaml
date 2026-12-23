@@ -1,0 +1,189 @@
+name: cayenne-native-fts-replicas
+duration: 6s
+description: >
+  Two instances run the same Spicepod over one object-native local state
+  location. The first to start writes a Cayenne dataset with full-text search
+  and its index runs; the second serves it as a replica. The replica answers
+  `text_search` from the writer's runs, with the rows and BM25 scores DuckDB
+  computes over the source file, without loading the source or building an
+  index of its own. After the writer refreshes with a delete, a change and an
+  insert, the replica follows: deleted rows never match, and scores count only
+  live rows. A second dataset takes SQL writes on the writer (INSERT, UPDATE,
+  DELETE), and the replica's search follows each of them. With the writer
+  killed, the replica still answers.
+
+sources:
+  # One file and one state location for both instances.
+  src: { kind: files, shared: true }
+  state: { kind: files, shared: true }
+  duck: { kind: duckdb }
+
+variants:
+  a: { env: { SPICED_LOG: 'info,cayenne::native_fts=debug' } }
+  b: { env: { SPICED_LOG: 'info,cayenne::native_fts=debug' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-native-fts-replicas
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  datasets:
+    - from: file:${sources.src.path}/docs.csv
+      name: docs
+      params: { file_format: csv }
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        primary_key: DocId
+      columns:
+        - name: Body
+          full_text_search: { enabled: true, row_id: [DocId] }
+    # Loaded from a file once, then written to with SQL on the writer.
+    - from: file:${sources.src.path}/notes.csv
+      name: notes
+      params: { file_format: csv }
+      access: read_write
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        refresh_on_startup: auto
+        write_mode: acceleration
+        primary_key: NoteId
+      columns:
+        - name: Text
+          full_text_search: { enabled: true, row_id: [NoteId] }
+
+defaults:
+  # The instances work together, so they run side by side.
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: duck }
+
+steps:
+  - source-exec:
+      src: |
+        docs.csv: |
+          DocId,Body
+          1,apple pie
+          2,banana bread
+          3,apple tart with apple sauce
+          4,green apple
+          5,pear tart
+          6,
+          7,tart apple tart
+        notes.csv: |
+          NoteId,Text
+          1,red apple
+          2,blue plum
+    only: a
+  # Each instance has its own DuckDB database over the one shared file.
+  - source-exec:
+      duck: |
+        CREATE VIEW docs AS SELECT * FROM read_csv('${sources.src.path}/docs.csv', header = true, columns = {'DocId': 'BIGINT', 'Body': 'VARCHAR'});
+        CREATE TABLE notes ("NoteId" BIGINT PRIMARY KEY, "Text" VARCHAR);
+        INSERT INTO notes VALUES (1, 'red apple'), (2, 'blue plum');
+        CREATE MACRO toks(s) AS list_filter(regexp_split_to_array(lower(s), '[^\p{L}\p{N}]+'), lambda x: x <> '');
+        CREATE MACRO has(s, t) AS coalesce(list_contains(toks(s), t), false);
+        CREATE MACRO phrase(s, p) AS coalesce((' ' || array_to_string(toks(s), ' ') || ' ') LIKE ('% ' || p || ' %'), false);
+        -- Tantivy 0.26 rounds a field length down to one of these steps (`FIELD_NORMS_TABLE`).
+        CREATE MACRO qlen(x) AS list_max(list_filter([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,42,44,46,48,50,52,54,56,60,64,68,72,76,80,84,88,96,104,112,120,128,136,144,152,168,184,200,216,232,248,264,280,312,344,376,408,440,472,504,536,600,664,728,792,856,920,984], lambda v: v <= x));
+        CREATE MACRO bm25(t) AS TABLE
+          WITH d AS (SELECT "DocId" AS id, coalesce(strlen("Body"), 0)::DOUBLE AS dl, coalesce(len(list_filter(toks("Body"), lambda x: x = t)), 0)::DOUBLE AS f FROM docs),
+               s AS (SELECT count(*)::DOUBLE AS n, sum(dl) / count(*) AS avgdl, (count(*) FILTER (WHERE f > 0))::DOUBLE AS df FROM d)
+          SELECT id, ln(1 + (s.n - s.df + 0.5) / (s.df + 0.5)) * f * 2.2 / (f + 1.2 * (1 - 0.75 + 0.75 * qlen(dl) / s.avgdl)) AS score
+          FROM d, s WHERE f > 0;
+
+  # A starts first and writes the dataset; B then serves it as a replica.
+  - start: {}
+    only: a
+  - query: SELECT "DocId", "Body" FROM docs ORDER BY "DocId"
+    only: a
+    eventually: 60s
+  - start: {}
+    only: b
+
+  - query: SELECT "DocId" FROM text_search(docs, 'apple') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'apple') ORDER BY "DocId"
+    eventually: 60s
+  - query: SELECT "DocId" FROM text_search(docs, '"tart apple" OR pie') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE phrase("Body", 'tart apple') OR has("Body", 'pie') ORDER BY "DocId"
+  - query: SELECT "DocId", "_score" FROM text_search(docs, 'apple')
+    oracle-sql: SELECT id, score FROM bm25('apple')
+  - query: SELECT "_score" FROM text_search(docs, 'tart', 2) ORDER BY "_score" DESC LIMIT 2
+    oracle-sql: SELECT score FROM bm25('tart') ORDER BY score DESC LIMIT 2
+  # The replica read the writer's runs: it loaded nothing from the source and
+  # built no index of its own.
+  - assert-log:
+      count:
+        'Executed native Cayenne full-text search dataset="docs"': '>=4'
+        'Loaded \d+ rows .* for dataset docs': 0
+    only: b
+  - assert-log: { lacks: ['tantivy::indexer'] }
+    only: b
+
+  # The writer refreshes: row 1 is deleted, 4 changes, 8 is new.
+  - source-exec:
+      src: |
+        docs.csv: |
+          DocId,Body
+          2,banana bread
+          3,apple tart with apple sauce
+          4,green pear
+          5,pear tart
+          6,
+          7,tart apple tart
+          8,apple strudel
+    only: a
+  - refresh: docs
+    only: a
+  - query: SELECT "DocId" FROM text_search(docs, 'apple') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'apple') ORDER BY "DocId"
+    eventually: 60s
+  - query: SELECT "DocId", "_score" FROM text_search(docs, 'apple')
+    oracle-sql: SELECT id, score FROM bm25('apple')
+    eventually: 60s
+  - query: SELECT "DocId" FROM text_search(docs, 'pie OR "green apple"') ORDER BY "DocId"
+    oracle-sql: SELECT "DocId" FROM docs WHERE has("Body", 'pie') OR phrase("Body", 'green apple') ORDER BY "DocId"
+    expect-empty: true
+    eventually: 60s
+  - query: SELECT "DocId", "_score" FROM text_search(docs, 'pear')
+    oracle-sql: SELECT id, score FROM bm25('pear')
+    eventually: 60s
+
+  # SQL writes on the writer reach the replica's search.
+  - query: SELECT "NoteId" FROM text_search(notes, 'apple OR plum') ORDER BY "NoteId"
+    oracle-sql: SELECT "NoteId" FROM notes WHERE has("Text", 'apple') OR has("Text", 'plum') ORDER BY "NoteId"
+    eventually: 60s
+  - spice-exec: INSERT INTO notes VALUES (3, 'apple and plum'), (4, 'green apple')
+    only: a
+  - spice-exec: UPDATE notes SET "Text" = 'blue sky' WHERE "NoteId" = 2
+    only: a
+  - spice-exec: DELETE FROM notes WHERE "NoteId" = 1
+    only: a
+  - source-exec:
+      duck: |
+        INSERT INTO notes VALUES (3, 'apple and plum'), (4, 'green apple');
+        UPDATE notes SET "Text" = 'blue sky' WHERE "NoteId" = 2;
+        DELETE FROM notes WHERE "NoteId" = 1;
+  - query: SELECT "NoteId", "Text" FROM notes ORDER BY "NoteId"
+    eventually: 60s
+  - query: SELECT "NoteId" FROM text_search(notes, 'apple OR plum OR sky') ORDER BY "NoteId"
+    oracle-sql: SELECT "NoteId" FROM notes WHERE has("Text", 'apple') OR has("Text", 'plum') OR has("Text", 'sky') ORDER BY "NoteId"
+    eventually: 60s
+  - query: SELECT "NoteId" FROM text_search(notes, 'red')
+    oracle-sql: SELECT "NoteId" FROM notes WHERE has("Text", 'red')
+    expect-empty: true
+    eventually: 60s
+
+  # Without the writer, the replica still answers from the state location.
+  - kill-spiced: {}
+    only: a
+  - query: SELECT "DocId", "_score" FROM text_search(docs, 'apple OR pear')
+    oracle-sql: SELECT id, sum(score) FROM (SELECT * FROM bm25('apple') UNION ALL SELECT * FROM bm25('pear')) GROUP BY id
+    only: b

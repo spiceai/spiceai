@@ -31,6 +31,8 @@ limitations under the License.
 //! - the **seq-prefix bake** planner and the in-process compaction runner;
 //! - maintained-aggregate state (`maintained_aggregates`) and the per-table memory account.
 
+mod native_fts_demo;
+
 use super::column_stats::{ColumnStatsAccumulator, RowCountUpdate};
 use super::constants::{
     LOOKUP_INDEX_DIR_NAME, STAGING_DIR_NAME, STAGING_WAL_FILENAME, STAGING_WAL_TMP_FILENAME,
@@ -197,6 +199,7 @@ use vortex_datafusion::VortexRuntimeAccessPlanProvider;
 use vortex_datafusion::VortexWriteObserver;
 
 const POST_WRITE_MAINTENANCE_DEBOUNCE: Duration = Duration::from_millis(100);
+
 /// The post-write maintenance debounce of a table in the state location. Each
 /// pass that persists statistics commits a record to the dataset's log, and the
 /// log takes one commit at a time, so on a steady change stream a 100 ms
@@ -1123,7 +1126,7 @@ impl CayenneCdcWrite {
                 prepared.snapshot_sequence,
             )
             .await;
-        let full_text_run = table
+        let full_text_runs = table
             .stage_full_text_run(
                 publish.prepared_append.staging_snapshot_id(),
                 &prepared.target_snapshot_id,
@@ -1162,7 +1165,7 @@ impl CayenneCdcWrite {
                 catalog.as_ref(),
                 &prepared,
                 &manifest_rows,
-                full_text_run.as_ref(),
+                &full_text_runs,
                 &lookup_runs,
             )
             .await
@@ -1233,7 +1236,7 @@ impl CayenneCdcWrite {
         tokio::spawn(async move {
             let _permit = permit;
             let commit_start = Instant::now();
-            let committed = match commit_one_record(catalog.as_ref(), &prepared, &manifest_rows, full_text_run.as_ref(), &lookup_runs)
+            let committed = match commit_one_record(catalog.as_ref(), &prepared, &manifest_rows, &full_text_runs, &lookup_runs)
                 .await
             {
                 Ok(()) => {
@@ -1288,7 +1291,7 @@ async fn commit_one_record(
     catalog: &dyn MetadataCatalog,
     prepared: &PreparedOnConflictDeletionPublish,
     files: &[SnapshotFile],
-    full_text_run: Option<&crate::metadata::IndexRunRecord>,
+    full_text_runs: &[crate::metadata::IndexRunRecord],
     lookup_runs: &[crate::metadata::IndexRunRecord],
 ) -> CatalogResult<()> {
     let Some(mut publication) = prepared.catalog_publication() else {
@@ -1298,7 +1301,7 @@ async fn commit_one_record(
         });
     };
     publication.files = files;
-    publication.full_text_run = full_text_run;
+    publication.full_text_runs = full_text_runs;
     publication.lookup_runs = lookup_runs;
     catalog
         .commit_publications(std::slice::from_ref(&publication))
@@ -2841,12 +2844,17 @@ type DrainPublishHook = Box<dyn FnOnce(&ScanViewCache) + Send>;
 /// ONE build (dedup / no thundering herd). Errors are carried as `Arc` because
 /// `Shared` requires a `Clone` output; an errored build is dropped (not poisoned)
 /// on drain, and the awaiting scan re-enters to start a fresh build.
-type ScanViewBuild = futures::future::Shared<
-    futures::future::BoxFuture<
-        'static,
-        std::result::Result<Arc<ScanView>, Arc<datafusion_common::DataFusionError>>,
-    >,
+type ScanViewBuild = futures::future::Shared<ScanViewBuildWait>;
+
+/// Waits for one scan-view build.
+type ScanViewBuildWait = futures::future::BoxFuture<
+    'static,
+    std::result::Result<Arc<ScanView>, Arc<datafusion_common::DataFusionError>>,
 >;
+
+/// A test hook that wraps the future the waiters of a scan-view build share.
+#[cfg(test)]
+type TestScanViewBuildWaitHook = Box<dyn FnOnce(ScanViewBuildWait) -> ScanViewBuildWait + Send>;
 
 /// What a rewrite of the current snapshot captured for its commit: its output
 /// stream and scope, the current-dir generation and statistics epoch before it,
@@ -4068,6 +4076,9 @@ pub struct CayenneTableProvider {
     /// One-shot pause inside the blocking scan-view build.
     #[cfg(test)]
     test_scan_view_build_hook: Arc<ParkingMutex<Option<TestScanViewBuildHook>>>,
+    /// One-shot wrapper of the future the waiters of a scan-view build share.
+    #[cfg(test)]
+    test_scan_view_build_wait_hook: Arc<ParkingMutex<Option<TestScanViewBuildWaitHook>>>,
     /// One-shot signal before a scan waits for build admission.
     #[cfg(test)]
     test_pre_scan_view_admission_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
@@ -7074,7 +7085,7 @@ struct CheckpointCommitExtras {
     keep_file_statistics_of: Option<String>,
     /// See [`MemTierDurableCommit::manifest_files`].
     manifest_files: Vec<SnapshotFile>,
-    full_text_run: Option<crate::metadata::IndexRunRecord>,
+    full_text_runs: Vec<crate::metadata::IndexRunRecord>,
     lookup_runs: Vec<crate::metadata::IndexRunRecord>,
 }
 
@@ -14110,7 +14121,7 @@ impl CayenneTableProvider {
         files: &[(String, u64)],
         sequence: Option<i64>,
     ) -> Result<()> {
-        self.record_files_with_index_runs(snapshot_id, files, sequence, None, &[], false)
+        self.record_files_with_index_runs(snapshot_id, files, sequence, &[], &[], false)
             .await
     }
 
@@ -14167,7 +14178,7 @@ impl CayenneTableProvider {
         snapshot_id: &str,
         files: &[(String, u64)],
         sequence: Option<i64>,
-        full_text_run: Option<&crate::metadata::IndexRunRecord>,
+        full_text_runs: &[crate::metadata::IndexRunRecord],
         lookup_runs: &[crate::metadata::IndexRunRecord],
         requires_current: bool,
     ) -> Result<()> {
@@ -14181,7 +14192,7 @@ impl CayenneTableProvider {
             snapshot_id,
             crate::catalog::SnapshotManifest {
                 files: &rows,
-                full_text_run,
+                full_text_runs,
                 lookup_runs,
             },
             requires_current,
@@ -14195,7 +14206,7 @@ impl CayenneTableProvider {
         manifest: crate::catalog::SnapshotManifest<'_>,
         requires_current: bool,
     ) -> Result<()> {
-        let recorded = if manifest.full_text_run.is_some() || !manifest.lookup_runs.is_empty() {
+        let recorded = if !manifest.full_text_runs.is_empty() || !manifest.lookup_runs.is_empty() {
             self.catalog
                 .append_with_index_runs(snapshot_id, self.table_id(), manifest, requires_current)
                 .await
@@ -14232,7 +14243,7 @@ impl CayenneTableProvider {
         files: &[(String, u64)],
         sequence: Option<i64>,
     ) -> Result<()> {
-        self.record_files_with_index_runs(snapshot_id, files, sequence, None, &[], true)
+        self.record_files_with_index_runs(snapshot_id, files, sequence, &[], &[], true)
             .await
     }
 
@@ -14283,22 +14294,23 @@ impl CayenneTableProvider {
         }
     }
 
-    /// Build the run over this publication's final file keys and upload it
-    /// before returning the record for the data commit.
+    /// Build the runs over this publication's final file keys and upload them
+    /// before returning their records for the data commit. Files are grouped into
+    /// runs of about `NativeTextSearchConfig::run_target_rows` rows, encoded in parallel.
     pub(crate) async fn stage_full_text_run(
         &self,
         write_key: &str,
         snapshot_id: &str,
         files: &[(String, u64)],
-    ) -> Result<Option<crate::metadata::IndexRunRecord>> {
+    ) -> Result<Vec<crate::metadata::IndexRunRecord>> {
         let Some(config) = &self.full_text_write else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         if files.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let result = self
-            .stage_observed_full_text_run(config, write_key, snapshot_id, files)
+            .stage_observed_full_text_runs(config, write_key, snapshot_id, files)
             .await;
         if result.is_err() {
             // Nothing has been published. Leave these files for orphan cleanup
@@ -14306,16 +14318,16 @@ impl CayenneTableProvider {
             self.uncommitted_files
                 .drop_files(write_key, files.iter().map(|(name, _)| name.as_str()));
         }
-        result.map(Some)
+        result
     }
 
-    async fn stage_observed_full_text_run(
+    async fn stage_observed_full_text_runs(
         &self,
         config: &Arc<crate::full_text_index::FullTextWrite>,
         write_key: &str,
         snapshot_id: &str,
         files: &[(String, u64)],
-    ) -> Result<crate::metadata::IndexRunRecord> {
+    ) -> Result<Vec<crate::metadata::IndexRunRecord>> {
         let table = self.table_name();
         let inputs = files
             .iter()
@@ -14334,43 +14346,85 @@ impl CayenneTableProvider {
                 Ok((self.data_file_key(snapshot_id, name), captured))
             })
             .collect::<Result<Vec<_>>>()?;
-        let pool = Arc::clone(&self.context.runtime_env().memory_pool);
-        let worker_config = Arc::clone(config);
-        let (send, receive) = tokio::sync::oneshot::channel();
-        rayon::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::full_text_index::encode_observed(&worker_config, &inputs, &pool)
-            }))
-            .unwrap_or_else(|_| Err("Full-text index encoding task panicked".to_owned()));
-            let _ = send.send(result);
-        });
-        let (run, _run_memory) = receive
-            .await
-            .map_err(|error| Error::Internal {
-                table: table.to_owned(),
-                message: format!("Full-text index encoding task did not finish: {error}"),
-            })?
-            .map_err(|message| Error::Internal {
-                table: table.to_owned(),
-                message,
-            })?;
-        let record =
-            crate::full_text_index::index_run_record(self.table_id(), &config.column(), &run);
+        let search_config = config.search_config();
+        let target_rows = search_config.run_target_rows.get();
+        // Consecutive files, about `target_rows` rows per group; a file is never split.
+        let mut groups: Vec<Vec<(String, Arc<crate::full_text_index::ObservedFile>)>> = Vec::new();
+        let mut group_rows = 0_usize;
+        for input in inputs {
+            if groups.is_empty() || group_rows >= target_rows {
+                groups.push(Vec::new());
+                group_rows = 0;
+            }
+            group_rows = group_rows.saturating_add(input.1.row_count());
+            if let Some(group) = groups.last_mut() {
+                group.push(input);
+            }
+        }
         let url = ListingTableUrl::parse(Self::snapshot_dir_url(
             self.data_root(),
             self.table_id(),
             snapshot_id,
         ))?;
         let store = self.context.runtime_env().object_store(&url)?;
-        let path = crate::full_text_index::object_path(url.prefix(), &record);
-        crate::full_text_index::upload(&store, &path, run.bytes)
+        let encode_and_upload =
+            |group: Vec<(String, Arc<crate::full_text_index::ObservedFile>)>| {
+                let pool = Arc::clone(&self.context.runtime_env().memory_pool);
+                let worker_config = Arc::clone(config);
+                let store = Arc::clone(&store);
+                let prefix = url.prefix().clone();
+                let table_id = self.table_id().to_owned();
+                let config = Arc::clone(config);
+                async move {
+                    let (send, receive) = tokio::sync::oneshot::channel();
+                    rayon::spawn(move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            crate::full_text_index::encode_observed(&worker_config, &group, &pool)
+                        }))
+                        .unwrap_or_else(|_| {
+                            Err("Full-text index encoding task panicked".to_owned())
+                        });
+                        let _ = send.send(result);
+                    });
+                    let (run, run_memory) = receive
+                        .await
+                        .map_err(|error| Error::Internal {
+                            table: table.to_owned(),
+                            message: format!(
+                                "Full-text index encoding task did not finish: {error}"
+                            ),
+                        })?
+                        .map_err(|message| Error::Internal {
+                            table: table.to_owned(),
+                            message,
+                        })?;
+                    let record =
+                        crate::full_text_index::index_run_record(&table_id, &config.column(), &run);
+                    let path = crate::full_text_index::object_path(&prefix, &record);
+                    crate::full_text_index::upload(
+                        &store,
+                        &path,
+                        run.bytes,
+                        config.search_config().multipart,
+                    )
+                    .await
+                    .map_err(|source| Error::ObjectStore {
+                        operation: "write a full-text run",
+                        table: table.to_owned(),
+                        source,
+                    })?;
+                    drop(run_memory);
+                    Ok::<_, Error>(record)
+                }
+            };
+        let parallelism = cpu_budget::cpu_budget()
+            .cayenne_write_concurrency_ceiling()
+            .min(search_config.run_max_parallel.get());
+        futures::stream::iter(groups)
+            .map(encode_and_upload)
+            .buffered(parallelism)
+            .try_collect()
             .await
-            .map_err(|source| Error::ObjectStore {
-                operation: "write a full-text run",
-                table: table.to_owned(),
-                source,
-            })?;
-        Ok(record)
     }
 
     pub(super) fn require_object_store(&self) -> Result<&crate::metadata::ObjectStoreConfig> {
@@ -18067,6 +18121,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_post_scan_input_validation_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_scan_view_build_wait_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_pre_unsketched_persist_hook: Arc::new(ParkingMutex::new(None)),
@@ -18932,14 +18988,14 @@ impl CayenneTableProvider {
         &self,
         snapshot_id: &str,
         sequence_number: i64,
-        full_text_run: Option<&crate::metadata::IndexRunRecord>,
+        full_text_runs: &[crate::metadata::IndexRunRecord],
         lookup_runs: &[crate::metadata::IndexRunRecord],
     ) -> CatalogResult<()> {
         self.sync_local_snapshot_dir(snapshot_id).await?;
         let files = self
             .new_protected_snapshot_manifest(snapshot_id, sequence_number)
             .await?;
-        if full_text_run.is_some() || !lookup_runs.is_empty() {
+        if !full_text_runs.is_empty() || !lookup_runs.is_empty() {
             self.catalog
                 .publish_protected_with_index_runs(
                     snapshot_id,
@@ -18947,7 +19003,7 @@ impl CayenneTableProvider {
                     self.table_id(),
                     crate::catalog::SnapshotManifest {
                         files: &files,
-                        full_text_run,
+                        full_text_runs,
                         lookup_runs,
                     },
                 )
@@ -19073,7 +19129,7 @@ impl CayenneTableProvider {
         input_bytes: Option<u64>,
     ) -> Result<Option<util::stream_utils::ReservedSort>> {
         let task_ctx = SessionContext::new_with_config_rt(
-            util::session_state::session_config(),
+            self.context.session_config().clone(),
             super::compaction::compaction_runtime_env()
                 .unwrap_or_else(|| Arc::clone(self.context.runtime_env())),
         )
@@ -19211,7 +19267,6 @@ impl CayenneTableProvider {
             fan_out,
             encode_budget,
             routing,
-            observe_full_text,
             lookup_runs,
             max_shards,
             sorted_input,
@@ -19600,7 +19655,7 @@ impl CayenneTableProvider {
                 },
             ));
         }
-        if observe_full_text && let Some(config) = &self.full_text_write {
+        if let Some(config) = &self.full_text_write {
             observers.push(config.observer(
                 snapshot_id.to_owned(),
                 Arc::clone(&self.uncommitted_files),
@@ -21252,6 +21307,8 @@ impl CayenneTableProvider {
             test_post_scan_input_validation_hook: Arc::clone(
                 &self.test_post_scan_input_validation_hook,
             ),
+            #[cfg(test)]
+            test_scan_view_build_wait_hook: Arc::clone(&self.test_scan_view_build_wait_hook),
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::clone(&self.test_pre_rewrite_commit_hook),
             #[cfg(test)]
@@ -27633,7 +27690,7 @@ impl CayenneTableProvider {
                 table_statistics: extras.table_statistics,
                 keep_file_statistics_of: extras.keep_file_statistics_of,
                 manifest_files: extras.manifest_files,
-                full_text_run: extras.full_text_run,
+                full_text_runs: extras.full_text_runs,
                 lookup_runs: extras.lookup_runs,
                 // The files are a protected snapshot's, which is not current.
                 requires_current_snapshot: None,
@@ -32265,6 +32322,10 @@ impl CayenneTableProvider {
         #[cfg(test)]
         self.run_test_pre_rewrite_commit_hook().await;
 
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
+
         // 4. Atomic publish: generation fence + pointer flip. Key tombstones
         //    stay — unpicked files may still need merge-on-read. The picked
         //    files' position deletes are retired with the flip; the rest stay
@@ -32395,7 +32456,7 @@ impl CayenneTableProvider {
                 .as_deref()
                 .map(|files| crate::catalog::SnapshotManifest {
                     files,
-                    full_text_run: None,
+                    full_text_runs: &full_text_runs,
                     lookup_runs: &lookup_runs,
                 });
 
@@ -39121,13 +39182,16 @@ impl CayenneTableProvider {
             }
         };
 
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
         let lookup_runs = self.stage_rewrite_lookup_runs(&new_snapshot_id).await?;
         let native_manifest =
             native_manifest
                 .as_deref()
                 .map(|files| crate::catalog::SnapshotManifest {
                     files,
-                    full_text_run: None,
+                    full_text_runs: &full_text_runs,
                     lookup_runs: &lookup_runs,
                 });
 
@@ -40784,9 +40848,12 @@ impl CayenneTableProvider {
         // session's `ColdScanFiles` extension supplies its cold branch no files,
         // so no existing cold file is read: each is carried forward as is.
         let ctx = self.create_compaction_session_context_with_config(
-            util::session_state::session_config().with_extension(Arc::new(
-                super::cold_partition::ColdScanFiles(Arc::new(Vec::new())),
-            )),
+            self.context
+                .session_config()
+                .clone()
+                .with_extension(Arc::new(super::cold_partition::ColdScanFiles(Arc::new(
+                    Vec::new(),
+                )))),
         );
         let (plan, replaced_snapshot_id, read) = self.rewrite_scan_plan(&ctx).await?;
         tracing::debug!(
@@ -42510,6 +42577,9 @@ impl CayenneTableProvider {
         // --- Phase 3: CAS commit. ---
         let phase2_rewrite_ms = phase2_start.elapsed().as_millis();
         let phase3_start = std::time::Instant::now();
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
         let swapped = match self
             .catalog
             .swap_protected_snapshots(
@@ -42521,7 +42591,7 @@ impl CayenneTableProvider {
                     .as_deref()
                     .map(|files| crate::catalog::SnapshotManifest {
                         files,
-                        full_text_run: None,
+                        full_text_runs: &full_text_runs,
                         lookup_runs: &lookup_runs,
                     }),
             )
@@ -43539,6 +43609,9 @@ impl CayenneTableProvider {
         let lookup_runs = self.stage_rewrite_lookup_runs(&new_snapshot_id).await?;
 
         // --- Phase 3: CAS commit (atomically deactivate inputs, activate M). ---
+        let full_text_runs = self
+            .stage_compaction_full_text_runs(&new_snapshot_id)
+            .await?;
         let swapped = match self
             .catalog
             .swap_protected_snapshots(
@@ -43550,7 +43623,7 @@ impl CayenneTableProvider {
                     .as_deref()
                     .map(|files| crate::catalog::SnapshotManifest {
                         files,
-                        full_text_run: None,
+                        full_text_runs: &full_text_runs,
                         lookup_runs: &lookup_runs,
                     }),
             )
@@ -44122,6 +44195,31 @@ impl CayenneTableProvider {
         }
     }
 
+    async fn stage_compaction_full_text_runs(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Vec<crate::metadata::IndexRunRecord>> {
+        let Some(config) = &self.full_text_write else {
+            return Ok(Vec::new());
+        };
+        // Carried files are absent from the writer's record. Their physical
+        // addresses are unchanged and remain covered by their existing runs.
+        let files = self.uncommitted_files.files(snapshot_id);
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self
+            .stage_observed_full_text_runs(config, snapshot_id, snapshot_id, &files)
+            .await
+        {
+            Ok(runs) => Ok(runs),
+            Err(error) => {
+                self.cleanup_failed_compaction_snapshot(snapshot_id).await;
+                Err(error)
+            }
+        }
+    }
+
     async fn cleanup_failed_compaction_snapshot(&self, new_snapshot_id: &str) {
         if let Err(e) = self.clear_snapshot_dir(new_snapshot_id).await {
             tracing::warn!(
@@ -44247,7 +44345,7 @@ impl CayenneTableProvider {
     /// `cayenne_upload_concurrency`.
     pub(crate) fn create_session_context(&self) -> SessionContext {
         SessionContext::new_with_config_rt(
-            util::session_state::session_config(),
+            self.context.session_config().clone(),
             Arc::clone(self.context.runtime_env()),
         )
     }
@@ -44294,9 +44392,8 @@ impl CayenneTableProvider {
         })?;
         registry.register_store(&file_url, wrapped);
 
-        let runtime_env = RuntimeEnvBuilder::default()
+        let runtime_env = RuntimeEnvBuilder::from_runtime_env(shared)
             .with_object_store_registry(registry)
-            .with_memory_pool(Arc::clone(&shared.memory_pool))
             .build_arc()
             .map_err(|e| Error::Internal {
                 table: self.table_metadata.table_name.clone(),
@@ -44304,7 +44401,7 @@ impl CayenneTableProvider {
             })?;
 
         Ok(SessionContext::new_with_config_rt(
-            util::session_state::session_config(),
+            self.context.session_config().clone(),
             runtime_env,
         ))
     }
@@ -44976,7 +45073,7 @@ impl CayenneTableProvider {
     /// snapshot rewrite cannot starve concurrent queries. Falls back to the
     /// shared query environment when no dedicated compaction env is set.
     fn create_compaction_session_context(&self) -> SessionContext {
-        self.create_compaction_session_context_with_config(util::session_state::session_config())
+        self.create_compaction_session_context_with_config(self.context.session_config().clone())
     }
 
     /// [`Self::create_compaction_session_context`] with an explicit config —
@@ -52512,8 +52609,13 @@ impl CayenneTableProvider {
                 .map(Arc::new)
                 .map_err(Arc::new)
         }
-        .boxed()
-        .shared();
+        .boxed();
+        #[cfg(test)]
+        let build = match self.test_scan_view_build_wait_hook.lock().take() {
+            Some(wrap) => wrap(build),
+            None => build,
+        };
+        let build = build.shared();
         // Independent driver: drives the shared build to completion and publishes
         // `latest_complete` even if the originating scan is cancelled, so the next
         // hit is wait-free (no drain of `in_flight` required). It owns the build
@@ -55154,7 +55256,7 @@ impl CayenneTableProvider {
                     .stage_lookup_runs(&current_snapshot_id, &written)
                     .await?;
                 self.ensure_publication_outcome_known()?;
-                let full_text_run = self
+                let full_text_runs = self
                     .stage_full_text_run(&current_snapshot_id, &current_snapshot_id, &written)
                     .await?;
                 if !written.is_empty() {
@@ -55166,7 +55268,7 @@ impl CayenneTableProvider {
                         &current_snapshot_id,
                         crate::catalog::SnapshotManifest {
                             files: &rows,
-                            full_text_run: full_text_run.as_ref(),
+                            full_text_runs: &full_text_runs,
                             lookup_runs: &lookup_runs,
                         },
                         true,
@@ -55270,7 +55372,7 @@ impl CayenneTableProvider {
             let manifest_files = self
                 .new_protected_snapshot_manifest(&new_snapshot_id, sequence_number)
                 .await?;
-            let full_text_run = self
+            let full_text_runs = self
                 .stage_full_text_run(
                     &new_snapshot_id,
                     &new_snapshot_id,
@@ -55357,7 +55459,7 @@ impl CayenneTableProvider {
                         table_statistics: table_statistics.clone(),
                         keep_file_statistics_of: Some(self.get_current_snapshot_id()),
                         manifest_files,
-                        full_text_run,
+                        full_text_runs,
                         lookup_runs,
                     },
                 )
@@ -57990,7 +58092,7 @@ impl CayenneTableProvider {
             let manifest_files = self
                 .new_protected_snapshot_manifest(snapshot_id, sequence_number)
                 .await?;
-            let full_text_run = self
+            let full_text_runs = self
                 .stage_full_text_run(
                     snapshot_id,
                     snapshot_id,
@@ -58008,7 +58110,7 @@ impl CayenneTableProvider {
             });
             commit.insert_records = insert_records;
             commit.manifest_files = manifest_files;
-            commit.full_text_run = full_text_run;
+            commit.full_text_runs = full_text_runs;
             commit.lookup_runs = lookup_runs;
             self.catalog.commit_mem_tier_durable(commit).await?;
             self.catalog.commit_pending_for(&table_id).await?;
@@ -58155,7 +58257,7 @@ impl CayenneTableProvider {
 
         // The run over those files is uploaded before the publication begins, so
         // a failed upload leaves nothing to settle.
-        let full_text_run = self
+        let full_text_runs = self
             .stage_full_text_run(staging_snapshot_id, &target_snapshot_id, &final_key_files)
             .await?;
         let publication = InlineFlushPublication::begin(self);
@@ -58174,7 +58276,7 @@ impl CayenneTableProvider {
                 Err(error) => Err(error),
                 Ok(manifest_files) => {
                     commit.manifest_files = manifest_files;
-                    commit.full_text_run = full_text_run;
+                    commit.full_text_runs = full_text_runs;
                     commit.lookup_runs = lookup_runs;
                     let (buffered, after) = crate::catalog::with_same_record_commits(async {
                         self.catalog.commit_mem_tier_durable(commit).await?;
@@ -84246,6 +84348,51 @@ mod tests {
             session_partitions, cores,
             "the writer session bounds the shards the sink builds"
         );
+    }
+
+    #[tokio::test]
+    async fn cayenne_maintenance_sessions_use_the_runtime_spill_settings() {
+        use datafusion::config::SpillCompression;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let ctx = SessionContext::new();
+        let (mut provider, _temp_dir) = create_cayenne_table_with_config(
+            "spill_settings",
+            schema,
+            VortexConfig::default(),
+            vec![],
+            ctx.runtime_env(),
+        )
+        .await;
+        // The accelerator supplies the running engine's context on every open.
+        provider.context = CayenneContext::new(
+            &VortexConfig {
+                spill_compression: SpillCompression::Zstd,
+                ..provider.table_metadata.vortex_config.clone()
+            },
+            ctx.runtime_env(),
+            "spill_settings",
+        );
+        let writer = provider
+            .compaction_session_context(
+                crate::provider::compaction_writer::CompactionWriterConfig::for_ebs_tier(),
+                256 * 1024 * 1024,
+            )
+            .expect("custom compaction writer");
+        assert!(Arc::ptr_eq(
+            &writer.runtime_env().disk_manager,
+            &ctx.runtime_env().disk_manager
+        ));
+        for session in [
+            provider.create_session_context(),
+            provider.create_compaction_session_context(),
+            writer,
+        ] {
+            assert_eq!(
+                session.state().config().spill_compression(),
+                SpillCompression::Zstd
+            );
+        }
     }
 
     #[tokio::test]
@@ -116238,4 +116385,106 @@ mod tests {
     mod staged_publish_drain;
     mod update_visibility;
     mod warm_tier_uncommitted_files;
+
+    /// A query is cancelled just after the scan-view build it waits for finished. The
+    /// task that drives the build started waiting during the query's last poll, and it
+    /// holds the table's build admission until it is woken, so later queries, refreshes,
+    /// compactions and, behind a compaction, writes depend on that wake-up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_cancelled_query_does_not_strand_the_scan_view_build_it_shares() {
+        use std::sync::mpsc::channel;
+        use std::task::Poll;
+
+        const LIMIT: Duration = Duration::from_secs(30);
+
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) =
+            create_append_only_table("cancelled_scan_view", ctx.runtime_env()).await;
+        let provider = Arc::new(provider);
+        provider.init_scan_view_cache();
+        let schema = provider.table_schema();
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        provider
+            .flush_pending_maintenance()
+            .await
+            .expect("finish writing seed rows");
+
+        let polled = Arc::new(AtomicBool::new(false));
+        let query_polled = Arc::clone(&polled);
+        *provider.test_scan_view_build_wait_hook.lock() = Some(Box::new(move |build| {
+            let runtime = tokio::runtime::Handle::current();
+            // The runtime's only worker stays busy, so the driver, which is spawned next,
+            // does not run before `release`.
+            let (busy, is_busy) = channel();
+            let (release, released) = channel::<()>();
+            runtime.spawn(async move {
+                let _ = busy.send(());
+                let _ = released.recv();
+            });
+            is_busy.recv().expect("the worker is busy");
+            let mut build = Some(build);
+            let mut result = None;
+            Box::pin(futures::future::poll_fn(move |cx| {
+                let Some(build) = build.take() else {
+                    return Poll::Ready(result.take().expect("polled once after the build"));
+                };
+                // The build finishes and wakes its waiters while the query polls it, and the
+                // driver starts waiting before that poll returns.
+                result = Some(futures::executor::block_on(build));
+                cx.waker().wake_by_ref();
+                let _ = release.send(());
+                let (ran, has_run) = channel();
+                runtime.spawn(async move {
+                    let _ = ran.send(());
+                });
+                has_run.recv().expect("the worker ran the driver");
+                query_polled.store(true, Ordering::SeqCst);
+                Poll::Pending
+            }))
+        }));
+        let state = ctx.state();
+        let mut query = provider.scan(&state, None, &[], None);
+        while !polled.load(Ordering::SeqCst) {
+            assert!(futures::poll!(&mut query).is_pending());
+            tokio::task::yield_now().await;
+        }
+        drop(query);
+
+        let mut stuck = Vec::new();
+        if tokio::time::timeout(LIMIT, provider.scan(&state, None, &[], None))
+            .await
+            .is_err()
+        {
+            stuck.push("query");
+        }
+        if tokio::time::timeout(LIMIT, provider.prepare_scan_view_for_reads())
+            .await
+            .is_err()
+        {
+            stuck.push("refresh");
+        }
+        let write = insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[3], &[30]));
+        if tokio::time::timeout(LIMIT, write).await.is_err() {
+            stuck.push("write");
+        }
+        let compacted = Arc::clone(&provider);
+        let mut compaction = tokio::spawn(async move { compacted.force_full_compaction().await });
+        match tokio::time::timeout(LIMIT, &mut compaction).await {
+            Ok(done) => assert!(
+                done.expect("compaction joins")
+                    .expect("compaction succeeds"),
+                "the compaction commits"
+            ),
+            Err(_) => stuck.push("compaction"),
+        }
+        let write = insert_batch(&provider, id_value_batch(schema, &[4], &[40]));
+        if tokio::time::timeout(LIMIT, write).await.is_err() {
+            stuck.push("write after a compaction");
+        }
+        assert!(stuck.is_empty(), "{stuck:?} wait forever");
+    }
 }
