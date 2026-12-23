@@ -609,7 +609,7 @@ fn sanitize(raw: &str) -> String {
     out
 }
 
-fn xxh3_short_hash(s: &str) -> String {
+pub(super) fn xxh3_short_hash(s: &str) -> String {
     use std::hash::Hasher;
     let mut h = twox_hash::XxHash3_64::with_seed(0);
     h.write(s.as_bytes());

@@ -25,8 +25,9 @@ limitations under the License.
 //! The slot name alone does not tell this deployment's old slot from the slot
 //! of another deployment that replicates the same dataset through another
 //! location. So each instance records, in its data directory, the
-//! location-scoped slots it consumed for each dataset ([`SlotRecord`]). Only a
-//! slot in that record is ever dropped, and only when all of these hold:
+//! location-scoped slots it consumed for each dataset ([`SlotRecord`]), under
+//! its instance identity. Only a slot in that record is ever dropped, and only
+//! when all of these hold:
 //!
 //! - It is not the slot the dataset uses now, and it has the generated name for
 //!   this dataset (same family, 8 hex digits).
@@ -52,10 +53,11 @@ use super::previous_slot::generated_slot_family;
 use super::{CONNECTOR_DOCS, pg_error_detail};
 
 /// How long a recorded slot must stay inactive, with an unchanged confirmed
-/// position, before it is dropped. It is three times the object-native writer
-/// lease (30 s), so an instance on the old location that still writes the
-/// dataset has taken over and consumes the slot before then.
-pub const QUIET_PERIOD: Duration = Duration::from_secs(90);
+/// position, before it is dropped. An instance on the old location that still
+/// writes the dataset takes the writer lease within one lease (30 s) and sets
+/// up its slot within the setup retry limit (2 minutes), so it consumes the
+/// slot again well before this.
+pub const QUIET_PERIOD: Duration = Duration::from_mins(5);
 
 /// How often the slots are checked while waiting.
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
@@ -83,26 +85,31 @@ pub struct SlotRecord {
 static RECORD_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
 impl SlotRecord {
-    /// The record for the dataset whose current generated slot is `slot_name`,
-    /// kept below `data_dir`. `None` for a name with no generated family.
+    /// The record of instance `instance_id` for the dataset whose current
+    /// generated slot is `slot_name`, kept below `data_dir`. `None` for a name
+    /// with no generated family.
     #[must_use]
-    pub fn in_dir(data_dir: &Path, slot_name: &str) -> Option<Self> {
+    pub fn in_dir(data_dir: &Path, instance_id: &str, slot_name: &str) -> Option<Self> {
         let family = generated_slot_family(slot_name)?;
         let file = family.trim_end_matches('_');
         if file.is_empty() {
             return None;
         }
         Some(Self {
-            path: data_dir.join(RECORD_DIR).join(file),
+            path: data_dir
+                .join(RECORD_DIR)
+                .join(super::config::xxh3_short_hash(instance_id))
+                .join(file),
             family: family.to_string(),
         })
     }
 
-    /// The record below the Spice data directory (`.spice/data`).
+    /// This instance's record below the Spice data directory (`.spice/data`).
     #[must_use]
     pub fn for_slot(slot_name: &str) -> Option<Self> {
         Self::in_dir(
             Path::new(&util::spice_paths::spice_data_base_path()),
+            util::instance_id::instance_id(),
             slot_name,
         )
     }
@@ -258,15 +265,35 @@ pub enum Decision {
 }
 
 /// Tracks how long a recorded slot has been quiet: inactive, with one confirmed
-/// position, while the dataset consumes its slot in use.
+/// position, while the dataset consumes its slot in use, with no gap between
+/// readings longer than [`MAX_READING_GAP`].
 #[derive(Debug, Default)]
 pub struct QuietTracker {
     since: Option<(Instant, Option<String>)>,
+    last_reading: Option<Instant>,
 }
 
+/// The longest time between two readings that still counts as one quiet
+/// period. A consumer could attach and detach unseen in a longer gap.
+const MAX_READING_GAP: Duration = Duration::from_secs(2 * POLL_INTERVAL.as_secs());
+
 impl QuietTracker {
+    /// Forget the quiet period: the slot could not be read, so it may have
+    /// been used.
+    pub fn interrupt(&mut self) {
+        self.since = None;
+        self.last_reading = None;
+    }
+
     /// Decide what to do after `observation` at `now`.
     pub fn observe(&mut self, observation: Observation, now: Instant) -> Decision {
+        if self
+            .last_reading
+            .is_some_and(|last| now.saturating_duration_since(last) > MAX_READING_GAP)
+        {
+            self.since = None;
+        }
+        self.last_reading = Some(now);
         match observation {
             Observation::Absent => Decision::Forget,
             Observation::CurrentNotConsumed | Observation::InUse => {
@@ -403,6 +430,7 @@ where
             Ok(None) => errors = 0,
             Err(error) => {
                 errors += 1;
+                tracker.interrupt();
                 if errors >= MAX_CONSECUTIVE_ERRORS {
                     return EarlierSlotOutcome::Failed { error };
                 }
@@ -533,7 +561,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let on_a = config::default_slot_name_on("orders", Some("location-a"));
         let on_b = config::default_slot_name_on("orders", Some("location-b"));
-        let record = SlotRecord::in_dir(dir.path(), &on_b).expect("generated name");
+        let record = SlotRecord::in_dir(dir.path(), "instance-1", &on_b).expect("generated name");
         assert!(record.load().await.expect("load").is_empty());
         assert!(record.add(&on_a).await.expect("add a").is_empty());
         assert_eq!(
@@ -543,11 +571,15 @@ mod tests {
         // A line naming another dataset's slot, as an edited file could, is
         // never returned.
         let other = config::default_slot_name_on("orders2", Some("location-a"));
-        let path = dir.path().join(RECORD_DIR).join(
-            generated_slot_family(&on_b)
-                .expect("family")
-                .trim_end_matches('_'),
-        );
+        let path = dir
+            .path()
+            .join(RECORD_DIR)
+            .join(super::super::config::xxh3_short_hash("instance-1"))
+            .join(
+                generated_slot_family(&on_b)
+                    .expect("family")
+                    .trim_end_matches('_'),
+            );
         let mut text = std::fs::read_to_string(&path).expect("read");
         text.push_str(&other);
         text.push('\n');
@@ -560,60 +592,82 @@ mod tests {
         assert_eq!(record.load().await.expect("load"), BTreeSet::from([on_b]));
     }
 
+    /// Feed `observation` every [`POLL_INTERVAL`] from `from` until `until`,
+    /// returning the last decision and the time of the last reading.
+    fn feed(
+        tracker: &mut QuietTracker,
+        observation: &Observation,
+        from: Instant,
+        until: Instant,
+    ) -> (Decision, Instant) {
+        let mut now = from;
+        loop {
+            let decision = tracker.observe(observation.clone(), now);
+            if decision != Decision::Wait || now >= until {
+                return (decision, now);
+            }
+            now += POLL_INTERVAL;
+        }
+    }
+
+    fn quiet(lsn: &str) -> Observation {
+        Observation::Inactive {
+            confirmed: Some(lsn.to_string()),
+        }
+    }
+
     #[test]
     fn a_slot_is_dropped_only_after_a_full_quiet_period_at_one_position() {
         let start = Instant::now();
-        let quiet = |lsn: &str| Observation::Inactive {
-            confirmed: Some(lsn.to_string()),
-        };
         let mut tracker = QuietTracker::default();
-        assert_eq!(tracker.observe(quiet("0/10"), start), Decision::Wait);
+        let almost = start + QUIET_PERIOD.saturating_sub(POLL_INTERVAL);
         assert_eq!(
-            tracker.observe(
-                quiet("0/10"),
-                start + QUIET_PERIOD.saturating_sub(Duration::from_secs(1))
-            ),
-            Decision::Wait
+            feed(&mut tracker, &quiet("0/10"), start, almost),
+            (Decision::Wait, almost)
         );
         // Consumed in between: the position moved, so the period starts again.
-        assert_eq!(
-            tracker.observe(quiet("0/20"), start + QUIET_PERIOD),
-            Decision::Wait
+        let moved = almost + POLL_INTERVAL;
+        assert_eq!(tracker.observe(quiet("0/20"), moved), Decision::Wait);
+        let (decision, at) = feed(
+            &mut tracker,
+            &quiet("0/20"),
+            moved,
+            moved + QUIET_PERIOD * 2,
         );
         assert_eq!(
-            tracker.observe(
-                quiet("0/20"),
-                start + (QUIET_PERIOD * 2).saturating_sub(Duration::from_secs(1))
-            ),
-            Decision::Wait
-        );
-        assert_eq!(
-            tracker.observe(quiet("0/20"), start + QUIET_PERIOD * 2),
+            decision,
             Decision::Drop {
                 confirmed: Some("0/20".to_string())
             }
         );
+        assert_eq!(at, moved + QUIET_PERIOD);
     }
 
     #[test]
     fn use_by_another_consumer_or_an_unconsumed_current_slot_restarts_the_period() {
         let start = Instant::now();
-        let quiet = Observation::Inactive { confirmed: None };
+        let idle = Observation::Inactive { confirmed: None };
         for interruption in [Observation::InUse, Observation::CurrentNotConsumed] {
             let mut tracker = QuietTracker::default();
-            assert_eq!(tracker.observe(quiet.clone(), start), Decision::Wait);
-            assert_eq!(
-                tracker.observe(interruption.clone(), start + QUIET_PERIOD / 2),
-                Decision::Wait
+            let half = start + QUIET_PERIOD / 2;
+            assert_eq!(feed(&mut tracker, &idle, start, half).0, Decision::Wait);
+            let used = half + POLL_INTERVAL;
+            assert_eq!(tracker.observe(interruption.clone(), used), Decision::Wait);
+            let (decision, at) = feed(
+                &mut tracker,
+                &idle,
+                used + POLL_INTERVAL,
+                used + QUIET_PERIOD * 2,
             );
             assert_eq!(
-                tracker.observe(quiet.clone(), start + QUIET_PERIOD),
-                Decision::Wait,
+                decision,
+                Decision::Drop { confirmed: None },
                 "after {interruption:?}"
             );
             assert_eq!(
-                tracker.observe(quiet.clone(), start + QUIET_PERIOD * 2),
-                Decision::Drop { confirmed: None }
+                at,
+                used + POLL_INTERVAL + QUIET_PERIOD,
+                "after {interruption:?}"
             );
         }
         let mut tracker = QuietTracker::default();
@@ -624,14 +678,46 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_reading_or_a_long_gap_restarts_the_period() {
+        let start = Instant::now();
+        let idle = Observation::Inactive { confirmed: None };
+        let half = start + QUIET_PERIOD / 2;
+
+        let mut tracker = QuietTracker::default();
+        assert_eq!(feed(&mut tracker, &idle, start, half).0, Decision::Wait);
+        tracker.interrupt();
+        let resumed = half + POLL_INTERVAL;
+        let (decision, at) = feed(&mut tracker, &idle, resumed, resumed + QUIET_PERIOD * 2);
+        assert_eq!(decision, Decision::Drop { confirmed: None });
+        assert_eq!(at, resumed + QUIET_PERIOD);
+
+        let mut tracker = QuietTracker::default();
+        assert_eq!(feed(&mut tracker, &idle, start, half).0, Decision::Wait);
+        let after_gap = half + MAX_READING_GAP + Duration::from_secs(1);
+        let (decision, at) = feed(&mut tracker, &idle, after_gap, after_gap + QUIET_PERIOD * 2);
+        assert_eq!(decision, Decision::Drop { confirmed: None });
+        assert_eq!(at, after_gap + QUIET_PERIOD);
+    }
+
+    #[tokio::test]
+    async fn another_instance_has_its_own_record() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let on_a = config::default_slot_name_on("orders", Some("location-a"));
+        let mine = SlotRecord::in_dir(dir.path(), "instance-1", &on_a).expect("generated name");
+        let theirs = SlotRecord::in_dir(dir.path(), "instance-2", &on_a).expect("generated name");
+        mine.add(&on_a).await.expect("add");
+        assert!(theirs.load().await.expect("load").is_empty());
+    }
+
+    #[test]
     fn messages_name_the_dataset_the_slot_and_the_fix() {
         assert_eq!(
             dropped_message("orders", "spice_orders_fa4974_c6756664"),
-            "Dataset 'orders': dropped replication slot `spice_orders_fa4974_c6756664`, which this instance used for the dataset under an earlier state location and which nothing used for 90 seconds, so the source no longer retains WAL for it. See: https://spiceai.org/docs/components/data-connectors/postgres"
+            "Dataset 'orders': dropped replication slot `spice_orders_fa4974_c6756664`, which this instance used for the dataset under an earlier state location and which nothing used for 300 seconds, so the source no longer retains WAL for it. See: https://spiceai.org/docs/components/data-connectors/postgres"
         );
         assert_eq!(
             in_use_message("orders", "spice_orders_fa4974_c6756664"),
-            "Dataset 'orders': replication slot `spice_orders_fa4974_c6756664`, which this instance used for the dataset under an earlier state location, is still in use, so it is left in place. Spice drops it after nothing uses it for 90 seconds."
+            "Dataset 'orders': replication slot `spice_orders_fa4974_c6756664`, which this instance used for the dataset under an earlier state location, is still in use, so it is left in place. Spice drops it after nothing uses it for 300 seconds."
         );
         assert_eq!(
             drop_failed_message(

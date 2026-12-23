@@ -448,15 +448,15 @@ Spice recognizes the previous slot by the name the previous release generated fo
 
 When the state location of a dataset with a generated slot changes (for example, from the local default to `s3://…`, or from one S3 prefix to another), the dataset replicates through a new slot named for the new location. The slot of the old location stays on the source.
 
-Each instance records, in its `.spice/data` directory, the location-scoped slots it consumed for each dataset. After a location change, the writer drops a recorded slot of an earlier location when all of these are true:
+Each instance records, in its `.spice/data` directory and under its instance identity, the location-scoped slots it consumed for each dataset. After a location change, the writer drops a recorded slot of an earlier location when all of these are true:
 
 - The dataset consumes its new slot.
-- The old slot stayed inactive, with an unchanged confirmed position, for 90 seconds. An instance that still writes the dataset on the old location takes over the slot within this time, so Spice does not drop a slot that is in use.
+- The old slot stayed inactive, with an unchanged confirmed position, for 5 minutes. An instance that still writes the dataset on the old location takes the writer lease and sets up its slot well within this time, so Spice does not drop a slot that a running instance uses. A deployment on the old location that is stopped for longer than this loses the slot, and rebuilds its acceleration from the source when it starts again.
 
 Spice then logs at INFO:
 
 ```
-Dataset 'orders': dropped replication slot `spice_orders_fa4974_c6756664`, which this instance used for the dataset under an earlier state location and which nothing used for 90 seconds, so the source no longer retains WAL for it. See: https://spiceai.org/docs/components/data-connectors/postgres
+Dataset 'orders': dropped replication slot `spice_orders_fa4974_c6756664`, which this instance used for the dataset under an earlier state location and which nothing used for 300 seconds, so the source no longer retains WAL for it. See: https://spiceai.org/docs/components/data-connectors/postgres
 ```
 
 If the drop fails, Spice logs a WARN with the cause and the `pg_drop_replication_slot` statement, and tries again at the next start. The dataset continues to load.

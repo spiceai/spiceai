@@ -859,7 +859,8 @@ When a dataset's state location changes, its generated slot changes with it.
 Each instance records the location-scoped slots it consumed in its data
 directory, and the writer drops a recorded slot of an earlier location once the
 dataset consumes its new slot and the old slot has been inactive, at one
-confirmed position, for three writer leases. A slot with the generated name
+confirmed position, for 5 minutes (longer than a lease takeover plus slot
+setup on the old location). A slot with the generated name
 that the instance did not record can belong to another deployment on another
 location, so it is only reported (#17337).
 
