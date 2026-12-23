@@ -74,7 +74,7 @@ limitations under the License.
 //! its exports, and the lane's next batch takes its number.
 //!
 //! An export whose exporter stopped waiting while it was queued is dropped: the
-//! exporter was told nothing and retries it.
+//! exporter was never told it is stored, and may send it again.
 //!
 //! Limit: an export whose exporter stops waiting once a lane took it still
 //! commits with its batch. A batch whose outcome was still unknown at the
@@ -671,8 +671,8 @@ fn take(
 ) -> Option<(Vec<Export>, Turn)> {
     let late_after = stager.late_after();
     let mut waiting = stager.waiting.lock();
-    // Their exporters retry them, so storing these copies would store their
-    // rows twice.
+    // Their exporters may send them again, and storing these copies too would
+    // store their rows twice.
     waiting.drop_abandoned();
     let overdue = late_after.is_some_and(|after| {
         waiting
@@ -1154,7 +1154,7 @@ mod tests {
     }
 
     /// A queued export whose exporter stopped waiting is dropped and frees its
-    /// place: the exporter retries it, and both copies would be stored. One a
+    /// place: the exporter may send it again, and both copies would be stored. One a
     /// lane staged before is staged again, whether or not it is awaited.
     #[tokio::test]
     async fn only_a_queued_export_its_exporter_gave_up_on_is_dropped() {

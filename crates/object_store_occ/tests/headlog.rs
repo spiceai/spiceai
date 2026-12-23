@@ -471,6 +471,79 @@ async fn headlog_slow_head_write_commits_beside_its_copies() {
     append(&mut writer, Bytes::from_static(b"next")).await;
 }
 
+/// A head write that succeeds while the head is read back confirms the commit,
+/// even though that read gets no answer.
+#[tokio::test(start_paused = true)]
+async fn headlog_a_write_that_succeeds_during_the_read_back_is_accepted() {
+    let (faults, _, mut writer) = writer_behind_faults().await;
+    let attempt = writer
+        .prepare(Bytes::from_static(b"slow"))
+        .await
+        .expect("prepare");
+    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.gate_reads(is_head);
+    let (outcome, ()) = tokio::join!(commit_promptly(&mut writer, &attempt), async {
+        let slow = faults.wait_held(None).await;
+        faults.wait_gated(1).await;
+        faults.deliver(slow).await.expect("the write lands");
+        faults.respond(slow).expect("its answer arrives");
+    });
+    assert_eq!(outcome.expect("accepted"), Outcome::Accepted { commit: 1 });
+}
+
+/// A head write's success confirms the commit when the read back fails at the
+/// same moment.
+#[tokio::test(start_paused = true)]
+async fn headlog_a_write_that_succeeds_as_the_read_back_fails_is_accepted() {
+    // Repeated because an unordered choice between the two answers would pick
+    // the right one half of the time.
+    for _ in 0..16 {
+        let (faults, _, mut writer) = writer_behind_faults().await;
+        let attempt = writer
+            .prepare(Bytes::from_static(b"slow"))
+            .await
+            .expect("prepare");
+        faults.arm(Op::Cas, is_head, Fault::Hold);
+        faults.arm(Op::Get, is_head, Fault::Fail);
+        faults.gate_reads(is_head);
+        let (outcome, ()) = tokio::join!(commit_promptly(&mut writer, &attempt), async {
+            let slow = faults.wait_held(None).await;
+            faults.wait_gated(1).await;
+            faults.deliver(slow).await.expect("the write lands");
+            faults.respond(slow).expect("its answer arrives");
+            faults.open_reads();
+        });
+        assert_eq!(outcome.expect("accepted"), Outcome::Accepted { commit: 1 });
+    }
+}
+
+/// A copy of a head write that fails does not end the wait for a later copy.
+#[tokio::test(start_paused = true)]
+async fn headlog_a_failed_copy_leaves_a_later_one_its_time() {
+    let (faults, _, mut writer) = writer_behind_faults().await;
+    let attempt = writer
+        .prepare(Bytes::from_static(b"slow"))
+        .await
+        .expect("prepare");
+    let sent_so_far = || {
+        let log = faults.log();
+        log.iter().filter(|sent| sent.op == Op::Cas).count()
+    };
+    let before = sent_so_far();
+    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.arm(Op::Cas, is_head, Fault::Hold);
+    let (outcome, ()) = tokio::join!(commit_promptly(&mut writer, &attempt), async {
+        let first = faults.wait_held(None).await;
+        let second = faults.wait_held(Some(first)).await;
+        faults.drop_response(first).expect("the first copy fails");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        faults.deliver(second).await.expect("the second lands");
+        faults.respond(second).expect("its answer arrives");
+    });
+    assert_eq!(outcome.expect("accepted"), Outcome::Accepted { commit: 1 });
+    assert_eq!(sent_so_far(), before + 1, "no third copy was sent");
+}
+
 /// While the store answers neither the head write nor the read that would
 /// tell its outcome, a commit returns with the attempt undecided: nothing
 /// replaces it, and it resolves once the head can be read.
@@ -495,6 +568,31 @@ async fn headlog_unanswered_head_read_leaves_the_attempt_undecided() {
     faults.open_reads();
     assert_eq!(
         writer.resolve(&attempt).await.expect("resolved"),
+        Outcome::Accepted { commit: 1 }
+    );
+}
+
+/// Resolving an attempt waits for a store that does not answer, rather than
+/// fail once per head read and use up its caller's retries.
+#[tokio::test(start_paused = true)]
+async fn headlog_resolving_waits_for_a_store_that_does_not_answer() {
+    let (faults, _, mut writer) = writer_behind_faults().await;
+    let attempt = writer
+        .prepare(Bytes::from_static(b"undecided"))
+        .await
+        .expect("prepare");
+    faults.arm(Op::Cas, is_head, Fault::Hold);
+    faults.gate_reads(is_head);
+    commit_promptly(&mut writer, &attempt)
+        .await
+        .expect_err("the outcome is unknown");
+    let mut resolved = Box::pin(writer.resolve(&attempt));
+    tokio::time::timeout(Duration::from_mins(2), &mut resolved)
+        .await
+        .expect_err("the store has not answered");
+    faults.open_reads();
+    assert_eq!(
+        resolved.await.expect("resolved"),
         Outcome::Accepted { commit: 1 }
     );
 }

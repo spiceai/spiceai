@@ -143,6 +143,69 @@ async fn a_failed_send_is_retried_with_the_same_attempt() {
     assert_eq!(head_commit(&store).await, before + 1);
 }
 
+/// A commit outlasts an outage in which the store answers no head write,
+/// whether or not it answers head reads, for as long as the store's client
+/// waits: the log neither stops nor reopens, reads answer the state before the
+/// commit meanwhile, and the commit lands once when the store answers again.
+#[tokio::test(start_paused = true)]
+async fn a_commit_waits_out_a_store_that_does_not_answer() {
+    for reads_answered in [false, true] {
+        let (faults, store, catalog) = setup().await;
+        let catalog = Arc::new(catalog);
+        let before = head_commit(&store).await;
+        let lease = head_lease(&store).await;
+
+        faults.arm(Op::Cas, is_head, Fault::Stall);
+        if !reads_answered {
+            faults.gate_reads(is_head);
+        }
+        let commit = tokio::spawn({
+            let catalog = Arc::clone(&catalog);
+            async move {
+                catalog
+                    .set_sidecar_value("position", Some(b"2".to_vec()))
+                    .await
+            }
+        });
+        let stalled = faults.wait_held(None).await;
+        tokio::time::sleep(std::time::Duration::from_mins(30)).await;
+        assert!(
+            !commit.is_finished(),
+            "reads answered {reads_answered}: the commit gave up: {:?}",
+            commit.await
+        );
+        assert_eq!(
+            catalog
+                .sidecar_value("position")
+                .await
+                .expect("a read during the outage"),
+            Some(b"1".to_vec())
+        );
+
+        faults
+            .deliver(stalled)
+            .await
+            .expect("the first write lands late");
+        faults.open_reads();
+        faults.respond(stalled).expect("answer the first write");
+        tokio::time::timeout(std::time::Duration::from_mins(5), commit)
+            .await
+            .expect("the commit ends once the store answers")
+            .expect("the commit task")
+            .expect("the commit is confirmed once the store answers");
+        assert_eq!(head_commit(&store).await, before + 1);
+        catalog
+            .set_sidecar_value("position", Some(b"3".to_vec()))
+            .await
+            .expect("the log accepts the next change");
+        assert_eq!(
+            head_lease(&store).await,
+            lease,
+            "the log was not taken over again"
+        );
+    }
+}
+
 /// A read during a commit whose head write is held answers the state before
 /// the commit without waiting for it. When the write lands but its outcome
 /// cannot be confirmed, a read neither answers the unconfirmed change nor the
