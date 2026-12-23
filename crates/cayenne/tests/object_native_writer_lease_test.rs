@@ -1315,7 +1315,7 @@ async fn file_removing_delete_fenced_by_a_takeover(
     let mut reopens = a.native.reopen_watch(TABLE).expect("reopen requests");
     let head = a.native.dataset_log(TABLE).expect("a log").join("head");
     a.requests
-        .arm(Op::Cas, move |path: &Path| path == &head, Fault::Hold);
+        .arm(Op::Cas, move |path: &Path| path == &head, Fault::Stall);
     let ctx = a.ctx.clone();
     let delete = tokio::spawn(async move {
         ctx.sql(&format!("DELETE FROM {TABLE} WHERE id <= 15"))

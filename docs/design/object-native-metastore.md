@@ -785,7 +785,12 @@ deferred until a concrete use case justifies its semantics and surface.
 **C5. Distributed execution writes by source partition, not table partition.**
 A distributed query commits once with every successful task's output;
 distributed ingest gives each executor source partitions, as an independent
-writer.
+writer. The intended form of that writer is a stager: each source partition
+lands in one stager at a time, which stages its batches for the dataset's one
+publisher, and the publisher commits batches together only once it has verified
+their key independence (disjoint key footprints, or disjoint partition keys
+when the primary key determines the partition key). Not built.
+*Details:* [Partitioned datasets](object-native-metastore-technical.md#partitioned-datasets).
 
 **C6. Open: how a writer that loses a race keeps `seq` order.** Its buffered
 `seq`s are below the winner's, and decision L4's per-table rule must hold.

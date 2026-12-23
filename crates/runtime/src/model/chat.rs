@@ -856,9 +856,12 @@ fn spiceai(
 
     // A self-hosted Spice runtime may not require authentication, but the Spice.ai Cloud Platform
     // always does — so an unset key there is a misconfiguration, not a valid anonymous setup.
-    if api_key.is_none() && llms::spiceai::is_cloud_platform(Some(endpoint)) {
-        return Err(LlmError::FailedToLoadModel {
-            source: "Missing `spiceai_api_key`. Models served by the Spice.ai Cloud Platform require an API key. Set `spiceai_api_key`, or set `spiceai_endpoint` to the Spice runtime serving the model. See: https://spiceai.org/docs/components/models".into(),
+    // A blank key is what a reference to an unset variable leaves, so there it is an unset one.
+    if api_key.is_none_or(|key| key.trim().is_empty())
+        && llms::spiceai::is_cloud_platform(Some(endpoint))
+    {
+        return Err(LlmError::FailedToAuthenticate {
+            source: "Missing `spiceai_api_key`. Models served by the Spice.ai Cloud Platform require an API key. Set `spiceai_api_key`, or set `spiceai_endpoint` to the Spice runtime serving the model. See: https://spiceai.org/docs/components/models/spiceai".into(),
         });
     }
 
@@ -1596,7 +1599,19 @@ mod test {
         let Err(err) = spiceai(Some("openai/gpt-4o".to_string()), &params) else {
             panic!("the Spice.ai Cloud Platform requires an API key");
         };
-        assert!(matches!(err, LlmError::FailedToLoadModel { .. }));
+        assert!(matches!(err, LlmError::FailedToAuthenticate { .. }));
+    }
+
+    #[tokio::test]
+    async fn spiceai_cloud_platform_refuses_a_blank_api_key() {
+        for blank in ["", "  "] {
+            let params = spiceai_params(&[("spiceai_api_key", blank)]).await;
+
+            let Err(err) = spiceai(Some("openai/gpt-4o".to_string()), &params) else {
+                panic!("a blank API key is a missing one, got a client for {blank:?}");
+            };
+            assert!(matches!(err, LlmError::FailedToAuthenticate { .. }));
+        }
     }
 
     #[tokio::test]
@@ -1608,6 +1623,6 @@ mod test {
         let Err(err) = spiceai(Some("openai/gpt-4o".to_string()), &params) else {
             panic!("the Spice.ai Cloud Platform requires an API key");
         };
-        assert!(matches!(err, LlmError::FailedToLoadModel { .. }));
+        assert!(matches!(err, LlmError::FailedToAuthenticate { .. }));
     }
 }
