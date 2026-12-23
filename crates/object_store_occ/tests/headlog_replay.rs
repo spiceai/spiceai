@@ -361,7 +361,7 @@ impl Replay {
             .ok_or("no volatile receipt")?;
         let mut writer = self.writer(self.attempts[index].generation).await?;
         let last = self.store.held_ids().last().copied();
-        self.store.arm(Op::Cas, head_path, Fault::Hold);
+        self.store.arm(Op::Cas, head_path, Fault::Stall);
         let mut call = tokio::spawn(async move {
             let outcome = if resolve {
                 writer.resolve(&receipt).await
