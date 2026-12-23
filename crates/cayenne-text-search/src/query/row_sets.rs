@@ -136,9 +136,9 @@ impl<'a> RowSet<'a> {
         match (self, other) {
             (_, Self::All) => Self::empty(),
             (Self::All, Self::Rows(right)) => {
-                Self::Rows(Cow::Owned(and_not(Cow::Borrowed(universe.rows()), right)))
+                Self::Rows(Cow::Owned(and_not(Cow::Borrowed(universe.rows()), &right)))
             }
-            (Self::Rows(left), Self::Rows(right)) => Self::Rows(Cow::Owned(and_not(left, right))),
+            (Self::Rows(left), Self::Rows(right)) => Self::Rows(Cow::Owned(and_not(left, &right))),
         }
     }
 }
@@ -172,13 +172,13 @@ fn or(left: Cow<'_, RoaringBitmap>, right: Cow<'_, RoaringBitmap>) -> RoaringBit
     }
 }
 
-fn and_not(left: Cow<'_, RoaringBitmap>, right: Cow<'_, RoaringBitmap>) -> RoaringBitmap {
+fn and_not(left: Cow<'_, RoaringBitmap>, right: &RoaringBitmap) -> RoaringBitmap {
     match left {
         Cow::Owned(mut left) => {
-            left -= &*right;
+            left -= right;
             left
         }
-        Cow::Borrowed(left) => left - &*right,
+        Cow::Borrowed(left) => left - right,
     }
 }
 
@@ -237,7 +237,7 @@ impl<'a> Matched<'a> {
 /// [`Expr::matches`] over every row of `universe`: a term or expansion leaf matches surely
 /// on its rows, and a phrase possibly wherever all its terms (and, for a prefix phrase, one
 /// of its expansions) occur. Must clauses intersect; Should clauses unite and count only
-/// without a Must clause; MustNot clauses remove.
+/// without a Must clause; `MustNot` clauses remove.
 pub(super) fn evaluate<'a>(
     expr: &Expr,
     plan: &Plan,
@@ -330,7 +330,7 @@ mod tests {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
-        hash % 3 == 0 && !DELETED.contains(&row)
+        hash.is_multiple_of(3) && !DELETED.contains(&row)
     }
 
     fn fixture(plan: &Plan) -> Fixture {

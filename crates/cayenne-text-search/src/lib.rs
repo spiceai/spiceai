@@ -329,18 +329,17 @@ impl FileBuilder {
                 reason: "empty term"
             }
         );
-        let id = match self.ids.get(term) {
-            Some(&id) => id,
-            None => {
-                let id = self.postings.len();
-                self.ids.insert(term.into(), id);
-                self.postings.push(TermStream {
-                    last_row: 0,
-                    bytes: Vec::new(),
-                });
-                self.term_bytes += term.len();
-                id
-            }
+        let id = if let Some(&id) = self.ids.get(term) {
+            id
+        } else {
+            let id = self.postings.len();
+            self.ids.insert(term.into(), id);
+            self.postings.push(TermStream {
+                last_row: 0,
+                bytes: Vec::new(),
+            });
+            self.term_bytes += term.len();
+            id
         };
         self.row.push((id, position));
         Ok(())

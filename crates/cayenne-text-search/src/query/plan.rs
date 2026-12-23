@@ -143,6 +143,9 @@ pub(super) struct Phrase {
     pub(super) slop: u32,
 }
 
+/// A (lower, upper) byte range of dictionary terms.
+type TermRange<'a> = (Bound<&'a [u8]>, Bound<Vec<u8>>);
+
 /// Selects dictionary terms. Bounds and elements are already analyzed.
 pub(super) enum Pattern {
     Range {
@@ -202,7 +205,7 @@ impl Pattern {
     }
 
     /// The term ranges this pattern selects from, as (lower, upper) byte bounds.
-    fn ranges(&self) -> Vec<(Bound<&[u8]>, Bound<Vec<u8>>)> {
+    fn ranges(&self) -> Vec<TermRange<'_>> {
         fn bound(bound: &Bound<String>) -> Bound<&[u8]> {
             bound.as_ref().map(String::as_bytes)
         }
@@ -328,11 +331,6 @@ impl Plan {
             Leaf::All => Match::Yes,
             _ => Match::No,
         }) == Match::Yes
-    }
-
-    /// Whether matching reads positions: the query has a phrase or a prefix phrase.
-    pub(super) fn has_phrases(&self) -> bool {
-        !self.phrases.is_empty() || !self.prefix_phrases.is_empty()
     }
 
     /// Per term id, whether the query names the term as a leaf, not only inside a phrase or

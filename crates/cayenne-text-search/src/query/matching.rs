@@ -218,7 +218,7 @@ impl MatchPlan {
         let loads = files
             .into_iter()
             .filter_map(|name| self.reads.get(&name).cloned())
-            .map(|read| {
+            .map(move |read| {
                 let keep = Arc::clone(&keep);
                 async move {
                     if !keep(read.name()) {
@@ -228,7 +228,7 @@ impl MatchPlan {
                     let plan = Arc::clone(&self.plan);
                     let decided =
                         load_file_then(store, path, read, Arc::clone(&self.shape), move |file| {
-                            decide(file, &plan)
+                            Ok(decide(file, &plan))
                         })
                         .await?;
                     let (file, rows) = self.verify(store, runs, decided).await?;
@@ -293,7 +293,7 @@ enum Decided {
     Rows { name: String, rows: RoaringBitmap },
     /// Rows in `yes` match; rows in `unsure` match only if their phrases do.
     Unsure {
-        file: FilePostings,
+        file: Box<FilePostings>,
         yes: RoaringBitmap,
         unsure: RoaringBitmap,
     },
@@ -301,7 +301,7 @@ enum Decided {
 
 /// Evaluate `plan` on `file` by set operations. The postings are dropped unless a phrase
 /// needs them.
-fn decide(file: FilePostings, plan: &Plan) -> Result<Decided> {
+fn decide(file: FilePostings, plan: &Plan) -> Decided {
     let (yes, unsure) = {
         let universe = file.universe();
         match evaluate(&plan.expr, plan, &file, &universe) {
@@ -314,13 +314,17 @@ fn decide(file: FilePostings, plan: &Plan) -> Result<Decided> {
             }
         }
     };
-    Ok(match unsure {
-        Some(unsure) if !unsure.is_empty() => Decided::Unsure { file, yes, unsure },
+    match unsure {
+        Some(unsure) if !unsure.is_empty() => Decided::Unsure {
+            file: Box::new(file),
+            yes,
+            unsure,
+        },
         _ => Decided::Rows {
             name: file.name,
             rows: yes,
         },
-    })
+    }
 }
 
 /// Matched rows per file, up to a limit in all.
