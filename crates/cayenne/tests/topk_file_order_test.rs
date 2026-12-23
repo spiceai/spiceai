@@ -274,11 +274,12 @@ async fn only_a_small_top_k_under_a_merge_keeps_one_heap(
     Ok(())
 }
 
-test_on_data_store!(a_merge_that_also_sorts_by_the_branch_keeps_a_heap_in_each_partition);
+test_on_data_store!(a_merge_that_also_sorts_by_the_branch_keeps_its_plan);
 /// Each branch of a union holds one value of `tag`, so the top-K in each partition
 /// sorts by `ts` alone and leaves `tag` to the merge. One heap would mix the branches
-/// before the merge could tell them apart.
-async fn a_merge_that_also_sorts_by_the_branch_keeps_a_heap_in_each_partition(
+/// before the merge could tell them apart, and one file order would favor the branch
+/// with the newest rows over the one that comes first.
+async fn a_merge_that_also_sorts_by_the_branch_keeps_its_plan(
     fixture: common::TestFixture,
 ) -> TestResult<()> {
     let ctx = session(true);
@@ -287,15 +288,30 @@ async fn a_merge_that_also_sorts_by_the_branch_keeps_a_heap_in_each_partition(
         let rows = (0..5).map(|row| (Some(file * 100 + row), None, file * 5 + row));
         common::insert_batch(&table, batch(rows)).await?;
     }
-    let sql = format!(
-        "SELECT x, ROW_NUMBER() OVER (ORDER BY tag, ts DESC \
-             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS place \
-         FROM (SELECT tag, ts, id + 1 AS x FROM ( \
-             SELECT 'a' AS tag, ts, id FROM {TABLE} WHERE id < 30 \
-             UNION ALL SELECT 'b' AS tag, ts, id FROM {TABLE} WHERE id >= 30)) \
-         LIMIT 50"
-    );
-    let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+    let sql = |limit: usize| {
+        format!(
+            "SELECT x, ROW_NUMBER() OVER (ORDER BY tag, ts DESC \
+                 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS place \
+             FROM (SELECT tag, ts, id + 1 AS x FROM ( \
+                 SELECT 'a' AS tag, ts, id FROM {TABLE} WHERE id < 30 \
+                 UNION ALL SELECT 'b' AS tag, ts, id FROM {TABLE} WHERE id >= 30)) \
+             LIMIT {limit}"
+        )
+    };
+    let without = session(false);
+    without.register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    for limit in [2, 50, 1025] {
+        let plan = without
+            .sql(&sql(limit))
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_eq!(heaps(&plan), [true], "LIMIT {limit}, before the rule");
+        let after =
+            CayenneTopKFileOrder::new().optimize(Arc::clone(&plan), &ConfigOptions::default())?;
+        assert!(Arc::ptr_eq(&plan, &after), "LIMIT {limit}");
+    }
+    let plan = ctx.sql(&sql(50)).await?.create_physical_plan().await?;
     let shown = displayable(plan.as_ref()).indent(true).to_string();
     let rows = collect(plan, ctx.task_ctx()).await?;
     let ids: Vec<i64> = rows

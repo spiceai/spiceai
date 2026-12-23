@@ -321,25 +321,33 @@ impl PhysicalOptimizerRule for CayenneTopKFileOrder {
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
-        plan.transform_up(|node| {
+        plan.transform_down(|node| {
             if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
-                let input = match merge.fetch() {
-                    Some(fetch) if fetch <= ONE_HEAP_MAX_FETCH => {
-                        with_one_heap(merge.input(), fetch)?
-                    }
-                    _ => None,
+                let Some(sort) = top_k_of_each_partition(merge.input()) else {
+                    return Ok(Transformed::no(node));
                 };
+                let one_heap = with_one_heap(merge.input())?;
                 // The merge may also sort by a column that is constant in each
-                // partition, which one heap over all of them does not order by.
-                return match input {
-                    Some(input)
-                        if input
-                            .equivalence_properties()
-                            .ordering_satisfy(merge.expr().clone())? =>
-                    {
-                        with_child(node, input).map(Transformed::yes)
-                    }
-                    _ => Ok(Transformed::no(node)),
+                // partition. The partitions' rows are then not comparable by what the
+                // top-K sorts by, so neither one heap nor one file order fits them all.
+                if !one_heap
+                    .equivalence_properties()
+                    .ordering_satisfy(merge.expr().clone())?
+                {
+                    return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+                }
+                // Each partition's top-K returns up to its limit, so one may stand in for
+                // them only where the merge keeps no more. Over an input with an order each
+                // may stop early, which one over the coalesced partitions could not.
+                let fits = sort
+                    .fetch()
+                    .is_some_and(|fetch| fetch <= ONE_HEAP_MAX_FETCH)
+                    && sort.fetch() == merge.fetch()
+                    && sort.input().output_ordering().is_none();
+                return if fits {
+                    with_child(node, one_heap).map(Transformed::yes)
+                } else {
+                    Ok(Transformed::no(node))
                 };
             }
             let Some(sort) = node.downcast_ref::<SortExec>() else {
@@ -381,50 +389,32 @@ fn top_k_filter(sort: &SortExec) -> Option<u64> {
         .and_then(|filter| filter.expression_id())
 }
 
-/// The input of a merge that returns `fetch` rows, with the top-K beneath it
-/// keeping one heap over all of its partitions. `None` when no top-K beneath it
-/// does that merge's work, or no scan holds the top-K's filter.
-///
-/// A top-K over each partition returns up to `fetch` rows of each, so it may become
-/// one only where a merge keeps `fetch` rows of them all, and only nodes that
-/// return every row of their one input may stand between the two.
-fn with_one_heap(
-    plan: &Arc<dyn ExecutionPlan>,
-    fetch: usize,
-) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+/// The top-K that `plan` runs in each of its partitions, when a Cayenne scan holds its
+/// filter. Only nodes that return every row of their one input may stand above it.
+fn top_k_of_each_partition(plan: &Arc<dyn ExecutionPlan>) -> Option<&SortExec> {
     if plan.is::<CayenneAccelerationExec>() || plan.is::<SchemaCastScanExec>() {
-        let children = plan.children();
-        let [child] = children.as_slice() else {
-            return Ok(None);
+        let [child] = plan.children()[..] else {
+            return None;
         };
-        return with_one_heap(child, fetch)?
-            .map(|child| with_child(Arc::clone(plan), child))
-            .transpose();
+        return top_k_of_each_partition(child);
     }
-    let Some(sort) = plan.downcast_ref::<SortExec>() else {
-        return Ok(None);
-    };
-    // Over an input with an order, each partition's top-K may stop early, which one
-    // over the coalesced partitions could not.
-    if sort.fetch() != Some(fetch)
-        || !sort.preserve_partitioning()
-        || sort.input().output_ordering().is_some()
-    {
-        return Ok(None);
-    }
-    let Some(filter) = top_k_filter(sort) else {
-        return Ok(None);
-    };
-    if !sort
+    let sort = plan.downcast_ref::<SortExec>()?;
+    let filter = top_k_filter(sort)?;
+    let held = sort
         .input()
-        .exists(|scan| Ok(filter_column(scan, filter).is_some()))?
-    {
-        return Ok(None);
-    }
+        .exists(|scan| Ok(filter_column(scan, filter).is_some()));
+    (sort.preserve_partitioning() && held.ok()?).then_some(sort)
+}
+
+/// `plan` with its [`top_k_of_each_partition`] keeping one heap over all of them.
+fn with_one_heap(plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    let Some(sort) = plan.downcast_ref::<SortExec>() else {
+        return with_child(Arc::clone(plan), with_one_heap(plan.children()[0])?);
+    };
     // Both steps keep the filter that the scans hold.
     let input = Arc::new(CoalescePartitionsExec::new(Arc::clone(sort.input())));
     let sort = sort.clone().with_preserve_partitioning(false);
-    with_child(Arc::new(sort), input).map(Some)
+    with_child(Arc::new(sort), input)
 }
 
 fn vortex_scan(scan: &Arc<dyn ExecutionPlan>) -> Option<(&FileScanConfig, &VortexSource)> {
