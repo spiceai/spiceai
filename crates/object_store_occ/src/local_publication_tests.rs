@@ -772,7 +772,7 @@ fn create_request(
 /// A write's staged file is gone once its outcome is final, while the request
 /// that staged it is still alive. The worker replies after `publish` returns
 /// and drops the request after replying, so a caller that lists the directory
-/// as soon as its write is acknowledged must find nothing staged in it. An
+/// as soon as its write is acknowledged must find no staged file of it. An
 /// immutable create links its staged file into place and a refused one leaves
 /// it, so no rename clears either. Neither takes the directory's lock, so the
 /// object is the only name in its directory.
@@ -785,7 +785,16 @@ fn a_final_outcome_leaves_no_staged_file_while_its_request_is_alive() {
 
     let (mut created, _created_reply) = create_request(&root, b"bytes", true);
     let published = publish(&root, &root, true, &durability, &mut created);
-    assert!(published.is_ok(), "the create publishes: {published:?}");
+    assert!(
+        matches!(
+            published,
+            Ok(PutResult {
+                e_tag: None,
+                version: None
+            })
+        ),
+        "an immutable create publishes without a tag or a version: {published:?}"
+    );
     assert_eq!(
         names_in(&root.join("objects")),
         ["object"],
@@ -837,7 +846,16 @@ fn a_retry_keeps_its_staged_file_and_publishes_it() {
 
     lock.unlock().expect("release the directory's lock");
     let published = publish(&root, &root, true, &durability, &mut request);
-    assert!(published.is_ok(), "the retry publishes: {published:?}");
+    assert!(
+        matches!(
+            published,
+            Ok(PutResult {
+                e_tag: Some(_),
+                version: None
+            })
+        ),
+        "the retry publishes and reports the object's tag: {published:?}"
+    );
     assert_eq!(
         staged_in(&root.join("objects")),
         Vec::<String>::new(),

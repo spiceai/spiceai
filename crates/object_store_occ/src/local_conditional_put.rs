@@ -834,7 +834,8 @@ fn compatibility_guards(
 /// outcome but a retry is final, and a final outcome removes the write's
 /// staged file before this returns. The worker replies only after that, so a
 /// caller that lists the directory as soon as its write is acknowledged finds
-/// nothing staged in it. A retry keeps its staged file and publishes it later.
+/// no staged file of that write in it. A retry keeps its staged file and
+/// publishes it later.
 fn publish(
     root: &std::path::Path,
     base: &std::path::Path,
@@ -844,8 +845,9 @@ fn publish(
 ) -> Result<PutResult, PublishError> {
     let result = publish_once(root, base, durable, durability, request);
     if !matches!(result, Err(PublishError::Retry)) {
-        // A rename has already moved the staged file into place. An immutable
-        // create linked it and a refused write left it: the guard removes it.
+        // A rename has already moved the staged file into place. A create
+        // linked it, immutable or not, and a refused write left it: the guard
+        // removes it.
         request.prepared = None;
     }
     result
