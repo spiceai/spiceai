@@ -1582,7 +1582,7 @@ async fn subset_rewrite_aborts_when_retention_unlinks_a_picked_file(
             let deleted = expire_the_first_timed_file(&racer, &racer_ctx).await;
             assert_eq!(deleted, 50, "precondition: the expired file is deleted");
             assert!(
-                !racer.has_rows_hidden_from_file_statistics(),
+                !racer.has_pending_deletions(),
                 "precondition: the delete unlinked the file rather than hiding its rows"
             );
         })
@@ -1851,7 +1851,7 @@ async fn a_small_file_pass_aborts_when_retention_unlinks_a_file_it_listed() {
                 .await
                 .expect("retention delete executed");
             assert!(
-                !racer.has_rows_hidden_from_file_statistics(),
+                !racer.has_pending_deletions(),
                 "precondition: the delete unlinked the file rather than hiding its rows"
             );
         })
