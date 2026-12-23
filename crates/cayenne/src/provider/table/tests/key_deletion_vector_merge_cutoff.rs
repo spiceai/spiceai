@@ -20,13 +20,23 @@ const TABLE: &str = "dv_merge_cutoff";
 /// A local object-native location: the catalog in an in-memory store, the data
 /// in a `file://` dataset folder.
 struct Location {
-    _root: TempDir,
+    root: TempDir,
     data: PathBuf,
     prefix: String,
     store: Arc<dyn ObjectStore>,
+    /// A `file://` datalake folder, for a table with a cold tier.
+    cold: Option<PathBuf>,
 }
 
 impl Location {
+    fn with_cold_tier() -> Self {
+        let mut location = Self::new();
+        let cold = location.root.path().join("cold");
+        std::fs::create_dir_all(&cold).expect("cold dir");
+        location.cold = Some(cold);
+        location
+    }
+
     fn new() -> Self {
         let root =
             tempfile::tempdir_in(std::env::current_dir().expect("cwd")).expect("workspace tempdir");
@@ -38,8 +48,9 @@ impl Location {
         Self {
             prefix: format!("{}/catalog", location.to_string_lossy().trim_matches('/')),
             data,
-            _root: root,
+            root,
             store: Arc::new(InMemory::new()),
+            cold: None,
         }
     }
 
@@ -87,6 +98,13 @@ impl Location {
                     // The bake folds all but the newest protected snapshot.
                     compaction_trigger_protected_snapshots: 3,
                     compaction_background_interval_ms: 3_600_000,
+                    cold_tier_location: self
+                        .cold
+                        .as_ref()
+                        .map(|cold| format!("file://{}", cold.to_string_lossy())),
+                    cold_tier_warm_max_files: 1,
+                    cold_tier_gc_interval_ms: 300_000,
+                    cold_tier_background_interval_ms: 3_600_000,
                     ..VortexConfig::default()
                 },
             })
@@ -174,9 +192,9 @@ async fn vectors(table: &CayenneTableProvider) -> Vec<(i64, i64)> {
     out
 }
 
-/// Rows the SQL semantics give after the schedules below: key 0 deleted and
+/// Rows the SQL semantics give after the schedule below: key 0 deleted and
 /// inserted again with value 999, key 1 deleted.
-const EXPECTED: [(i64, i64); 7] = [
+const EXPECTED: [(i64, i64); 9] = [
     (0, 999),
     (2, 20),
     (3, 30),
@@ -184,31 +202,59 @@ const EXPECTED: [(i64, i64); 7] = [
     (11, 110),
     (20, 200),
     (21, 210),
+    (30, 300),
+    (40, 400),
 ];
 
-/// Snapshots at sequences 1, 3 and 4 hold the rows; key 0 is deleted at 2 and
-/// key 1 at 5. With `merge`, maintenance then tries to merge the two vectors.
-/// The bake folds the snapshots at 1 and 3, so it prunes key 0 (cutoff 3) and
-/// keeps key 1; the sweep then removes the vectors the snapshot at 4 no longer
-/// needs. Key 0 is inserted again with no tombstone left in memory and no
-/// cached key set, so the insert records no re-insert, and the table restarts.
+/// Snapshots at sequences 1 to 3 hold the rows; key 0 is deleted at 4,
+/// sequences 5 and 6 are reserved, and key 1 is deleted at 7. With `merge`, the
+/// two deletes merge into one vector recorded at 7 that holds key 0 at 4: no
+/// snapshot is published between them yet. The snapshots at 5 and 6 then
+/// publish, as a write that reserved its sequence before the merge read the
+/// table's state and publishes after it does. A bake folds the snapshots at 1
+/// to 5 (cutoff 5, between the two deletes) and keeps the one at 6, so the
+/// sweep keeps every vector recorded above 6. Key 0 is inserted again with no
+/// cached key set, and the table restarts.
 async fn bake_between_two_deletes(merge: bool) -> Vec<(i64, i64)> {
     let location = Location::new();
     let table = location.create().await;
     insert(&table, &[(0, 0), (1, 10), (2, 20), (3, 30)]).await;
-    delete(&table, 0).await;
     insert(&table, &[(10, 100), (11, 110)]).await;
     insert(&table, &[(20, 200), (21, 210)]).await;
+    delete(&table, 0).await;
+    let reserved = table
+        .reserve_sequences_local(2)
+        .await
+        .expect("reserve two sequences");
     delete(&table, 1).await;
     assert_eq!(
+        reserved, 5,
+        "precondition: the reserved sequences are 5 and 6"
+    );
+    assert_eq!(
         vectors(&table).await,
-        [(2, 1), (5, 1)],
-        "precondition: one vector per delete, at sequences 2 and 5"
+        [(4, 1), (7, 1)],
+        "precondition: one vector per delete, at sequences 4 and 7"
     );
     if merge {
-        table.merge_key_deletion_vectors().await.expect("merge");
+        assert_eq!(
+            table.merge_key_deletion_vectors().await.expect("merge"),
+            KeyDeletionVectorMerge::Committed,
+            "precondition: nothing at sequence 5 or 6 is published yet, so the deletes merge"
+        );
+        assert_eq!(vectors(&table).await, [(7, 2)], "one merged vector");
     }
-    let vectors_before_bake = vectors(&table).await;
+    for (offset, id) in [(0, 30), (1, 40)] {
+        table
+            .seed_protected_snapshot_at_sequence(
+                single_batch_stream(id_value_batch(schema(), &[id], &[id * 10])),
+                reserved + offset,
+                1,
+                None,
+            )
+            .await
+            .expect("publish a snapshot at a reserved sequence");
+    }
     assert!(
         table
             .bake_seq_prefix_protected_snapshots()
@@ -216,33 +262,37 @@ async fn bake_between_two_deletes(merge: bool) -> Vec<(i64, i64)> {
             .expect("bake"),
         "precondition: the bake commits"
     );
-    assert_eq!(
-        table.deletion_index_len(),
-        1,
-        "precondition: the bake pruned key 0 and kept key 1"
-    );
+    let index_after_bake = table.deletion_index_len();
     table.drain_orphan_dv_sweep(1).await;
+    let vectors_after_sweep = vectors(&table).await;
+    // Without the merge, key 0's own vector (at 4) leaves memory and the catalog
+    // together; key 1's (at 7) stays in both. With it, the merged vector stays.
+    assert_eq!(
+        vectors_after_sweep,
+        if merge { vec![(7, 2)] } else { vec![(7, 1)] },
+        "merge={merge}: the vectors the sweep keeps"
+    );
     table.clear_cached_pk_keyset();
     insert(&table, &[(0, 999)]).await;
     let live = rows(&table).await;
-    let vectors_after = vectors(&table).await;
     table.quiesce().await;
     drop(table);
     let reopened = location.reopen().await;
     let recovered = rows(&reopened).await;
     reopened.quiesce().await;
     eprintln!(
-        "merge={merge}: vectors before the bake {vectors_before_bake:?}, at restart \
-         {vectors_after:?}; live {live:?}; after restart {recovered:?}"
+        "merge={merge}: index after bake {index_after_bake}; vectors after sweep \
+         {vectors_after_sweep:?}; live {live:?}; after restart {recovered:?}"
     );
     assert_eq!(live, EXPECTED, "merge={merge}: live rows");
     recovered
 }
 
-/// A merged vector recorded at sequence 5 that holds key 0 at 2 would outlive
-/// the bake's cutoff 3, which prunes key 0 from memory: the insert of key 0
-/// then records no re-insert, and the restart hides it. Without the merge, the
-/// sweep removes key 0's own vector after the bake.
+/// A merged vector recorded at sequence 7 that holds key 0 at 4 outlives a
+/// bake whose cutoff (5) is between its keys. A prune at that cutoff would drop
+/// key 0 from memory: the insert of key 0 would then record no re-insert, and
+/// the restart would hide it. Without the merge, the sweep removes key 0's own
+/// vector after the bake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_inserted_again_after_a_bake_between_merged_deletes_survives_restart() {
     assert_eq!(
@@ -256,6 +306,18 @@ async fn a_key_inserted_again_after_a_bake_between_merged_deletes_survives_resta
         "with a merge: rows after restart"
     );
 }
+
+/// Rows after the clear schedule below: key 0 deleted and inserted again with
+/// value 999, key 1 deleted.
+const CLEARED: [(i64, i64); 7] = [
+    (0, 999),
+    (2, 20),
+    (3, 30),
+    (10, 100),
+    (11, 110),
+    (20, 200),
+    (21, 210),
+];
 
 /// Two deletes with no other state between them merge, and a tombstone clear at
 /// a cutoff between the two keys' sequences keeps the re-insert of a key the
@@ -286,81 +348,92 @@ async fn a_clear_between_merged_deletes_keeps_a_later_reinsert() {
         .await
         .expect("clear");
     table.prune_deletion_index_at_or_below(4);
-    assert_eq!(rows(&table).await, EXPECTED, "live rows");
+    assert_eq!(rows(&table).await, CLEARED, "live rows");
     table.quiesce().await;
     drop(table);
     let reopened = location.reopen().await;
-    assert_eq!(rows(&reopened).await, EXPECTED, "rows after restart");
+    assert_eq!(rows(&reopened).await, CLEARED, "rows after restart");
     reopened.quiesce().await;
 }
 
-/// A cutoff source can appear after a merge commits: writes that reserved their
-/// sequences before the merge read the table's state, and publish their
-/// snapshots after it, put data files inside the merged vector's sequence range.
-/// Here key 0 is deleted at 4, sequences 5 and 6 are reserved, key 1 is deleted
-/// at 7, and the two deletes merge into one vector recorded at 7. The snapshots
-/// at 5 and 6 then publish. A bake folds the one at 5 (cutoff 5, between the
-/// merged keys) and keeps the one at 6, so the sweep keeps the merged vector.
-/// Key 0 is then inserted again. After a restart, the merged vector must not
-/// hide that insert.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_snapshot_published_inside_a_merged_vector_keeps_a_later_reinsert() {
-    let location = Location::new();
+/// How a test removes tombstones from a table with a cold tier.
+#[derive(Debug, Clone, Copy)]
+enum ColdTombstoneRemoval {
+    /// The clear a datalake compaction runs once no cold row needs them.
+    Clear,
+    /// A current-snapshot rewrite, which clears up to the oldest cold file.
+    Rewrite,
+}
+
+/// A table with a cold tier holds a mem-tier checkpoint's vector for two
+/// sequences: absorbed deletes of keys 50 and 51 (never inserted), at a
+/// sequence below the newest datalake file and at one above it, recorded at the
+/// higher. `removal` then removes the tombstones at or below a cutoff from the
+/// datalake files' sequences, between the two keys. The vector must then leave
+/// the catalog, or both of its keys must stay in memory, which is what a
+/// restart reads back. Key 50 is inserted, and the table restarts.
+async fn checkpoint_vector_across_a_cold_cutoff(
+    removal: ColdTombstoneRemoval,
+) -> (Vec<(i64, i64)>, Vec<(i64, i64)>) {
+    let location = Location::with_cold_tier();
     let table = location.create().await;
-    insert(&table, &[(0, 0), (1, 10), (2, 20), (3, 30)]).await;
-    insert(&table, &[(10, 100), (11, 110)]).await;
-    insert(&table, &[(20, 200), (21, 210)]).await;
-    delete(&table, 0).await;
-    let reserved = table
-        .reserve_sequences_local(2)
+    insert(&table, &[(0, 0), (1, 10)]).await;
+    let low = table
+        .reserve_sequences_local(1)
         .await
-        .expect("reserve two sequences");
-    delete(&table, 1).await;
-    assert_eq!(
-        reserved, 5,
-        "precondition: the reserved sequences are 5 and 6"
-    );
-    assert_eq!(vectors(&table).await, [(4, 1), (7, 1)], "precondition");
-    assert_eq!(
-        table.merge_key_deletion_vectors().await.expect("merge"),
-        KeyDeletionVectorMerge::Committed,
-        "precondition: nothing at sequence 5 or 6 is published yet, so the deletes merge"
-    );
-    assert_eq!(vectors(&table).await, [(7, 2)], "one merged vector");
-    for (offset, id) in [(0, 30), (1, 40)] {
-        table
-            .seed_protected_snapshot_at_sequence(
-                single_batch_stream(id_value_batch(schema(), &[id], &[id * 10])),
-                reserved + offset,
-                1,
-                None,
-            )
-            .await
-            .expect("publish a snapshot at a reserved sequence");
-    }
+        .expect("reserve a sequence");
+    insert(&table, &[(2, 20), (3, 30)]).await;
     assert!(
-        table
-            .bake_seq_prefix_protected_snapshots()
-            .await
-            .expect("bake"),
-        "precondition: the bake commits"
+        table.promote_warm_to_cold().await.expect("promotion"),
+        "precondition: the promotion moves the rows to the datalake"
     );
-    let index_after_bake = table.deletion_index_len();
-    table.drain_orphan_dv_sweep(1).await;
-    let vectors_after_sweep = vectors(&table).await;
+    let high = table
+        .reserve_sequences_local(1)
+        .await
+        .expect("reserve a sequence");
+    let key = |id: i64| -> Box<[u8]> { id.to_be_bytes().to_vec().into_boxed_slice() };
+    let written = table
+        .write_key_deletion_vectors_by_sequence(vec![(low, vec![key(50)]), (high, vec![key(51)])])
+        .await
+        .expect("write the checkpoint's vector");
+    assert_eq!(
+        written.len(),
+        1,
+        "precondition: one vector for both sequences"
+    );
+    table
+        .catalog
+        .commit_on_conflict_deletions(
+            written,
+            &table.table_metadata.table_id,
+            Vec::new(),
+            high,
+            None,
+        )
+        .await
+        .expect("commit the checkpoint's vector");
+    if matches!(removal, ColdTombstoneRemoval::Rewrite) {
+        insert(&table, &[(60, 600)]).await;
+    }
+    table.quiesce().await;
+    drop(table);
+    let table = location.reopen().await;
+    assert_eq!(
+        table.deletion_index_len(),
+        2,
+        "precondition: both keys load"
+    );
+    match removal {
+        ColdTombstoneRemoval::Clear => table.clear_tombstones_no_cold_row_needs().await,
+        ColdTombstoneRemoval::Rewrite => assert!(
+            table.force_full_compaction().await.expect("rewrite"),
+            "precondition: the rewrite commits"
+        ),
+    }
+    let vectors_after = vectors(&table).await;
+    let index_after = table.deletion_index_len();
     table.clear_cached_pk_keyset();
-    insert(&table, &[(0, 999)]).await;
-    let expected = vec![
-        (0, 999),
-        (2, 20),
-        (3, 30),
-        (10, 100),
-        (11, 110),
-        (20, 200),
-        (21, 210),
-        (30, 300),
-        (40, 400),
-    ];
+    insert(&table, &[(50, 500)]).await;
     let live = rows(&table).await;
     table.quiesce().await;
     drop(table);
@@ -368,14 +441,40 @@ async fn a_snapshot_published_inside_a_merged_vector_keeps_a_later_reinsert() {
     let recovered = rows(&reopened).await;
     reopened.quiesce().await;
     eprintln!(
-        "index after bake {index_after_bake}; vectors after sweep {vectors_after_sweep:?}; \
-         live {live:?}; after restart {recovered:?}"
+        "{removal:?}: low {low}, high {high}; vectors after {vectors_after:?}, index after \
+         {index_after}; live {live:?}; after restart {recovered:?}"
     );
-    assert_eq!(
-        vectors_after_sweep,
-        [(7, 2)],
-        "precondition: the merged vector outlives the bake"
+    assert!(
+        vectors_after.is_empty() || index_after == 2,
+        "{removal:?}: the vector stays ({vectors_after:?}) with {index_after} of its 2 keys \
+         in memory"
     );
+    (live, recovered)
+}
+
+/// A datalake compaction's tombstone clear at a cutoff inside a mem-tier
+/// checkpoint's vector must not drop the vector's low keys from memory while
+/// the vector stays: an insert of such a key would record no re-insert, and the
+/// restart would hide it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_tombstone_clear_inside_a_checkpoint_vector_keeps_a_later_insert() {
+    let expected = vec![(0, 0), (1, 10), (2, 20), (3, 30), (50, 500)];
+    let (live, recovered) =
+        checkpoint_vector_across_a_cold_cutoff(ColdTombstoneRemoval::Clear).await;
     assert_eq!(live, expected, "live rows");
     assert_eq!(recovered, expected, "rows after restart");
+}
+
+/// The same for a current-snapshot rewrite, whose clear is capped at the
+/// oldest datalake file's sequence: the restart shows the rows the table showed
+/// before it, key 50 included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_capped_rewrite_inside_a_checkpoint_vector_keeps_a_later_insert() {
+    let (live, recovered) =
+        checkpoint_vector_across_a_cold_cutoff(ColdTombstoneRemoval::Rewrite).await;
+    assert!(
+        live.contains(&(50, 500)) && live.contains(&(60, 600)),
+        "live rows: {live:?}"
+    );
+    assert_eq!(recovered, live, "rows after restart");
 }

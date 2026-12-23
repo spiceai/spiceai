@@ -1446,7 +1446,7 @@ their count, not their bytes, sets the cost of commits and of opening a table.
   and hide the row. A vector that holds more deletes than all the
   smaller inputs together stays out of the merge, so each delete is rewritten
   about log2(deletes) times. The record retires the inputs like any removal.
-  - *No bake prune splits a key vector that spans sequences.* A bake prunes
+  - *No prune splits a key vector that spans sequences.* A bake prunes
     the in-memory index by each key's sequence, but the deletion-vector sweep
     removes a vector by its recorded sequence, the highest of its keys. A merged
     vector, and a mem-tier checkpoint's vector for several sequences, hold keys
@@ -1469,6 +1469,17 @@ their count, not their bytes, sets the cost of commits and of opening a table.
     the mem tier, the cold cap and the inline floor, including a source that
     appears after the merge, such as a write that reserved its sequence before
     the merge and publishes after it.
+  - *Clears that remove vectors and the index together use the same rule.* On
+    a table with a cold tier, three paths remove vectors (and insert records)
+    at or below a cutoff in the catalog and drop the keys at or below it from
+    the index: the tombstone clear after a datalake compaction, a promotion
+    that keeps the tombstones above a cutoff without rewriting them, and a
+    current-snapshot rewrite capped at the oldest datalake file. Each lowers
+    its cutoff to one that splits no span before it uses it, and uses that one
+    value for the catalog and for the index. Clearing less in both alike is
+    sound: the cutoff was chosen so that no tombstone at or below it hides a
+    row. A promotion that rewrites the tombstones it keeps replaces every
+    vector, one per sequence, so it splits none.
   - *Merge groups keep the bake from pruning less.* The merge reads, under the
     writer's lock, every sequence a cutoff is taken from (protected snapshot
     tags, each data file's sequence range, each inline entry, insert records,
@@ -1476,12 +1487,12 @@ their count, not their bytes, sets the cost of commits and of opening a table.
     two of them; a vector whose own keys span one is not merged, nor is a
     vector at or above the oldest delete still in the mem tier. This is not
     what keeps a prune from splitting a merged vector; it keeps the bake from
-    having to lower its cutoff. The current-snapshot rewrite prunes at a
-    sequence high-water mark, at or above every vector's recorded sequence, so
-    it splits no vector. A table with a cold tier does not merge: its tombstone
-    clear removes vectors and insert records at a cutoff taken from single
-    keys' sequences, and pruning less there would keep a tombstone whose
-    re-insert record the clear removed. Each group commits as its own record.
+    having to lower its cutoff. Without a cold tier, the current-snapshot
+    rewrite clears at a sequence high-water mark, at or above every vector's
+    recorded sequence, so it splits no vector. A table with a cold tier does
+    not merge: its datalake retention reads single keys, and merged vectors
+    would make its clears lower their cutoffs more often. Each group commits
+    as its own record.
 - **Sealed rows stay inline in the log.** A seal makes the mem-tier's rows
   durable as an inline record. Writing them as a data file instead makes the
   log smaller but the reopen and the commits slower (measured below), and a

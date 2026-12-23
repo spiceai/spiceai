@@ -43,6 +43,9 @@ spicepod:
           # prunes deleted keys from memory before the re-inserts below.
           cayenne_compaction_trigger_protected_snapshots: '2'
           cayenne_bake_deletion_index_trigger: '1'
+          # Writes of at most this many rows stay inline; larger ones are
+          # protected snapshots, which the bake folds.
+          cayenne_inline_max_rows: '1024'
 
 defaults:
   expect: { oracle: src }
@@ -108,12 +111,14 @@ steps:
   - query: SELECT "OrderId", "Val" FROM orders WHERE "OrderId" IN (4, 5, 6, 1000, 1001, 1400, 1401, 2999) ORDER BY "OrderId"
   - mark-metrics: deleted-again
 
-  # A new protected snapshot lets a bake run, which prunes the deleted keys
-  # from memory. Keys inserted again after that find no tombstone in memory;
-  # no deletion vector a restart reads may hide them.
-  - spice-exec: 'INSERT INTO orders SELECT CAST(value AS BIGINT) AS "OrderId", concat(''n'', CAST(value AS VARCHAR)) AS "Val" FROM generate_series(5001, 5100)'
+  # A second protected snapshot lets a bake run (it folds two or more), which
+  # prunes the deleted keys from memory. The insert is larger than
+  # `cayenne_inline_max_rows`, so it is written as a protected
+  # snapshot and not kept inline. Keys inserted again after the bake find no
+  # tombstone in memory; no deletion vector a restart reads may hide them.
+  - spice-exec: 'INSERT INTO orders SELECT CAST(value AS BIGINT) AS "OrderId", concat(''n'', CAST(value AS VARCHAR)) AS "Val" FROM generate_series(5001, 7000)'
   - source-exec:
-      src: INSERT INTO orders SELECT g, 'n' || g FROM generate_series(5001, 5100) g;
+      src: INSERT INTO orders SELECT g, 'n' || g FROM generate_series(5001, 7000) g;
   - wait-metric:
       name: cayenne_compaction_outcome_total
       labels: { table: orders, kind: bake, outcome: committed }

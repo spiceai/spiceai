@@ -30737,8 +30737,9 @@ impl CayenneTableProvider {
     /// store, as only such a table writes vectors whose keys carry their own
     /// sequences, and only on a catalog that retires the vectors it replaces.
     ///
-    /// Not for a table with a cold tier: its tombstone clear takes a cutoff from
-    /// the sequences of single keys, which can fall inside a merged vector.
+    /// Not for a table with a cold tier: its tombstone clears take cutoffs from
+    /// the sequences of single keys, and would lower them below every merged
+    /// vector they fall inside ([`KeyVectorSpans`]), keeping more tombstones.
     fn merges_key_deletion_vectors(&self) -> bool {
         self.data_in_store()
             && !self.table_metadata.vortex_config.cold_tier_enabled()
@@ -30800,8 +30801,8 @@ impl CayenneTableProvider {
     /// ([`Self::key_deletion_vector_merge_boundaries`]), so that the bake seldom
     /// has to prune less; a cutoff that appears after the merge (a write that
     /// reserved its sequence earlier and publishes later) only lowers that prune.
-    /// The tombstone clear of a table with a cold tier also removes vectors by
-    /// their recorded sequence, with no such guard, so such a table does not merge.
+    /// A table with a cold tier does not merge
+    /// ([`Self::merges_key_deletion_vectors`]).
     ///
     /// The commit is conditional on every input still being live
     /// ([`MetadataCatalog::replace_key_delete_files`]): a delete that commits
@@ -41396,6 +41397,15 @@ impl CayenneTableProvider {
             ),
             _ => None,
         };
+        // Without the rewrite, the commit keeps the vectors recorded above the
+        // cutoff and the index keeps the keys above it: lowered so that it splits
+        // no key vector span, in both alike. The rewrite replaces every vector.
+        let mut retention = retention;
+        if rewritten_delete_files.is_none() {
+            retention.retain_above = retention
+                .retain_above
+                .map(|cutoff| self.key_vector_spans.lock().unsplit_cutoff(cutoff).get());
+        }
         // A cold promotion has TWO visibility publication points: the metastore
         // commit (the cold manifest a scan's capture resolves) and the in-memory
         // snapshot flip (the warm snapshot id it captures). Publishing them at
@@ -41953,6 +41963,11 @@ impl CayenneTableProvider {
                 return;
             }
         };
+        // The clear removes a vector by its recorded sequence and the index by
+        // each key's, so a cutoff inside a vector's span would keep the vector
+        // and drop its low keys from memory. Clearing less, in the catalog and
+        // in memory alike, is always sound.
+        let cutoff = self.key_vector_spans.lock().unsplit_cutoff(cutoff).get();
         if let Err(error) = self
             .catalog
             .clear_key_tombstones_at_or_below(table_id, cutoff)
@@ -46625,6 +46640,9 @@ impl CayenneTableProvider {
     /// silently resurrects the stale cold version of every key it masked
     /// (observed as CH-benCH over-counts ≈ the update count on promoted tables).
     ///
+    /// The cap is lowered further so that it splits no key deletion vector span
+    /// ([`KeyVectorSpans`]): a rewrite clears the catalog and the index at it.
+    ///
     /// `None` = no cap (tier disabled, or empty cold manifest). On a metastore
     /// error, caps at `i64::MIN` so the pass prunes nothing — the conservative
     /// direction (retained tombstones cost memory, never correctness).
@@ -46637,7 +46655,13 @@ impl CayenneTableProvider {
             .list_cold_tier_files(&self.table_metadata.table_id)
             .await
         {
-            Ok(files) => files.iter().map(|f| f.max_sequence).min(),
+            // A rewrite clears the catalog and the index at this cap, by recorded
+            // and by key sequence: lowered so that it splits no key vector span.
+            Ok(files) => files
+                .iter()
+                .map(|f| f.max_sequence)
+                .min()
+                .map(|cap| self.key_vector_spans.lock().unsplit_cutoff(cap).get()),
             Err(error) => {
                 tracing::warn!(
                     target: "cayenne::compaction",
