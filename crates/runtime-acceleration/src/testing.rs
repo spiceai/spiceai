@@ -205,6 +205,10 @@ impl AccelerationSource for TestAccelerationSource {
         None
     }
 
+    fn native_full_text_column(&self) -> Option<&str> {
+        None
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

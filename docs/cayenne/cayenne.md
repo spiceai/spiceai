@@ -437,7 +437,7 @@ The same primitives produce visibly different trees depending on whether the wor
 
 **3 · Updates / deletes** (upserts + deletes, key-delete path): the current snapshot is scanned with the *full* deletion filter; each upsert publish adds a *protected* snapshot scanned with `delete_seq > threshold`; thresholds live in `cayenne_snapshot_sequence`; unflushed tombstones live in `cayenne_inlined_delete`. The scan is `current(FULL) ∪ A(partial) ∪ B(partial) ∪ mem-tier/inline`. Maintenance compaction folds the older protected prefix into one self-contained merged snapshot, keeps the newest *K* unbaked, and seq-prefix-bakes `delete_seq ≤ T` into the data.
 
-An explicit `cayenne_cluster_by` applies the same normalized Hilbert layout to warm compaction/full-rewrite output and to datalake promotion output. It is a complete layout instruction: inferred sort columns and the automatic hot-filter sort policy are not applied while it is set. `cayenne_sort_columns` and `cayenne_cluster_by` cannot be configured together; registration fails until one is removed. SQL-created Cayenne tables use the equivalent `CLUSTER BY (column, ...)` clause, which accepts column identifiers only.
+An explicit `cayenne_cluster_by` applies the same normalized Hilbert layout to warm compaction/full-rewrite output and to datalake promotion output. On a partitioned table it also orders the protected-snapshot merge and the seq-prefix bake, which write each partition key's files in the clustering order: a partitioned table that keeps its rows in protected snapshots gets no other rewrite, so without it those files would hold their rows in arrival order and a filter on the clustering columns would prune nothing inside them. It is a complete layout instruction: inferred sort columns and the automatic hot-filter sort policy are not applied while it is set. `cayenne_sort_columns` and `cayenne_cluster_by` cannot be configured together; registration fails until one is removed. SQL-created Cayenne tables use the equivalent `CLUSTER BY (column, ...)` clause, which accepts column identifiers only.
 
 ## Data in `runtime.state.location` (`cayenne_vnext`)
 
@@ -1319,7 +1319,7 @@ When an index covers every file in a scan, its candidate positions supply an ine
 
 **What a lookup does not use.** Nothing on the read path consults the PK keyset (`pk_keyset_cache`, `ShardedPkIndex`) or the persisted `cayenne_pk_index`: they exist so a write can tell whether an incoming key already exists (`auto` on-conflict), and are never probed to answer a query. Nor is the secondary index probed for a literal `IN` list, a range, an `OR`, or a cast on the column side — those shapes prune on statistics and scan as described above.
 
-**Knobs.** Both caches on this path are runtime-wide: `runtime.params.cayenne_footer_cache_mb` sizes the footer cache (DataFusion's metadata-cache default when unset), and `runtime.params.cayenne_segment_cache_mb` sizes the segment cache (1/64 of available memory, clamped to 256 MiB–2 GiB, when unset; `0` disables it).
+**Knobs.** Both caches on this path are runtime-wide: `runtime.params.cayenne_footer_cache_mb` sizes the footer cache (1/32 of available memory, clamped to 50 MiB–2 GiB, when unset), and `runtime.params.cayenne_segment_cache_mb` sizes the segment cache (1/64 of available memory, clamped to 256 MiB–2 GiB, when unset; `0` disables it).
 
 ## Many queries at once
 

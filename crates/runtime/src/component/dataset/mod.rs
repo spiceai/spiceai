@@ -243,6 +243,10 @@ impl AccelerationSource for Dataset {
         self.time_format.and_then(TimeFormat::unix_timestamp_scale)
     }
 
+    fn native_full_text_column(&self) -> Option<&str> {
+        DatasetSpec::native_full_text_column(self)
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

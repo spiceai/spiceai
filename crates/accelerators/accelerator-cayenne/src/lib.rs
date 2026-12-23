@@ -620,6 +620,7 @@ pub struct CayenneAccelerator {
     /// sibling when another instance already owned it).
     isolated_dirs: parking_lot::Mutex<HashMap<String, String>>,
     footer_cache_mb: Option<usize>,
+    spill_compression: datafusion::config::SpillCompression,
     /// The cluster membership of this process. A scheduler or executor keeps the
     /// SQLite metastore under `cayenne_vnext` (see [`Self::metastore_type_for`]).
     cluster_role: Option<runtime_component::ClusterRole>,
@@ -2283,6 +2284,7 @@ impl CayenneAccelerator {
     #[must_use]
     pub fn from_runtime_config(config: &data_accelerator_api::CayenneRuntimeConfig) -> Self {
         let mut accelerator = Self::with_footer_cache_mb(config.footer_cache_mb);
+        accelerator.spill_compression = config.spill_compression;
         accelerator.cluster_role.clone_from(&config.cluster_role);
         accelerator
     }
@@ -2307,6 +2309,7 @@ impl CayenneAccelerator {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             isolated_dirs: parking_lot::Mutex::new(HashMap::new()),
             footer_cache_mb,
+            spill_compression: datafusion::config::SpillCompression::default(),
             cluster_role: None,
             compaction_semaphore: cayenne::compaction_budget(),
             inherited_snapshot_dir_pins: parking_lot::Mutex::new(HashMap::new()),
@@ -2746,6 +2749,23 @@ impl CayenneAccelerator {
             .is_some_and(|acceleration| uses_small_write_refresh_profile(source, acceleration));
         let workload = autotune::WorkloadProfile::hardware_only(small_write);
         Self::get_vortex_config_with_footer_cache(table_name, source, None, &workload).await
+    }
+
+    async fn table_config(
+        &self,
+        table_name: &str,
+        source: &dyn AccelerationSource,
+        workload: &autotune::WorkloadProfile,
+    ) -> Result<cayenne::metadata::VortexConfig> {
+        let mut config = Self::get_vortex_config_with_footer_cache(
+            table_name,
+            source,
+            self.footer_cache_mb,
+            workload,
+        )
+        .await?;
+        config.spill_compression = self.spill_compression;
+        Ok(config)
     }
 
     async fn get_vortex_config_with_footer_cache(
@@ -3887,13 +3907,7 @@ impl CayenneAccelerator {
             on_conflict.as_ref(),
         )
         .with_placement(placement);
-        let mut vortex_config = Self::get_vortex_config_with_footer_cache(
-            table_name,
-            source,
-            self.footer_cache_mb,
-            &workload,
-        )
-        .await?;
+        let mut vortex_config = self.table_config(table_name, source, &workload).await?;
         if layout == PartitionLayout::FileTags
             && let Some(acceleration) = acceleration
         {
@@ -3962,6 +3976,7 @@ impl CayenneAccelerator {
         // goes through the durable local object store, so local and S3 run one code
         // path. With the flag off, local tables keep today's file I/O.
         let local_through_store = !memory_mode && Self::vnext_enabled(source)?;
+        let placed = placement.is_some();
         let new_in_location = placement.as_ref().is_some_and(|placement| placement.new);
         let mut disk_cache = None;
         let configured_data_dir = dir_path;
@@ -4009,7 +4024,7 @@ impl CayenneAccelerator {
             );
         }
 
-        let table_options = CreateTableOptions {
+        let mut table_options = CreateTableOptions {
             table_name: table_name.to_string(),
             schema: Arc::<arrow_schema::Schema>::clone(&schema),
             primary_key: primary_keys,
@@ -4018,6 +4033,22 @@ impl CayenneAccelerator {
             partition_column: None, // Non-partitioned table
             vortex_config,
         };
+
+        // Every table in the object-native location (`placed`) keeps its
+        // full-text index as runs beside its data, whatever its refresh mode,
+        // layout, access or store, when its source (a dataset or a view) asks
+        // for one. The runtime decides from the same spec and then builds no
+        // other index.
+        let native_text = source
+            .native_full_text_column()
+            .filter(|_| placed)
+            .map(|column| {
+                cayenne::full_text_index::FullTextWrite::for_local_search(column.to_string())
+            });
+        if native_text.is_some() {
+            table_options.vortex_config.inline_max_rows = 0;
+            table_options.vortex_config.inline_max_bytes = 0;
+        }
 
         // Create shared Cayenne context with the runtime's RuntimeEnv
         let context = cayenne::CayenneContext::new(
@@ -4052,6 +4083,9 @@ impl CayenneAccelerator {
             .with_replica_view_lag(changes_scan_view_lag(freshness_goal_secs))
             .with_secondary_indexes(secondary_index_columns(source))
             .with_schema_indexes(&schema);
+        if let Some(index) = native_text {
+            builder = builder.with_full_text_write(index);
+        }
         if layout == PartitionLayout::FileTags {
             builder = builder.with_partition_key(partition_key_fields(source, partition_by)?);
         }
@@ -6237,13 +6271,7 @@ impl DataAccelerator for CayenneAccelerator {
                 &stored_primary_keys,
                 partition_on_conflict.as_ref(),
             );
-            let mut vortex_config = Self::get_vortex_config_with_footer_cache(
-                &table_name,
-                source,
-                self.footer_cache_mb,
-                &workload,
-            )
-            .await?;
+            let mut vortex_config = self.table_config(&table_name, source, &workload).await?;
             // Partitioned tables are excluded from v1 schema evolution
             // (per-partition catalog tables would evolve lazily as each
             // partition opens, leaving mixed schemas across partitions); keep
@@ -6400,6 +6428,21 @@ impl DataAccelerator for CayenneAccelerator {
             }
             // Wrap in PolyTableProvider for proper deletion/retention support.
             // Cayenne resolves the keys every write repeats per `on_conflict` itself.
+            let native_text = cayenne_table.local_text_search_column().map(|column| {
+                let provider = Arc::clone(&cayenne_table);
+                Arc::new(search::index::native_text::NativeTextIndex::new(
+                    column.to_owned(),
+                    move |query, request| match request {
+                        search::index::native_text::NativeTextRequest::Search {
+                            limit,
+                            include_score,
+                        } => provider.local_text_search(query, limit, include_score),
+                        search::index::native_text::NativeTextRequest::Match => {
+                            provider.local_text_match(query)
+                        }
+                    },
+                )) as Arc<dyn Index + Send + Sync>
+            });
             let write_provider: Arc<dyn TableProvider> = cayenne_table;
 
             let mut schema_metadata = HashMap::new();
@@ -6415,12 +6458,20 @@ impl DataAccelerator for CayenneAccelerator {
             ))
             .into_table() as Arc<dyn TableProvider>;
 
-            Ok(wrap_with_native_vector_indexes(
+            let table_provider = wrap_with_native_vector_indexes(
                 table_provider,
                 &arrow_schema,
                 &table_name,
                 &stored_primary_keys,
-            ))
+            );
+            Ok(if let Some(index) = native_text {
+                spice_table::SpiceTable::over(
+                    Arc::new(IndexLayer::with_indexes(vec![index])),
+                    table_provider,
+                ) as Arc<dyn TableProvider>
+            } else {
+                table_provider
+            })
         }
     }
 
@@ -8525,7 +8576,7 @@ mod tests {
         let configured = |mb| {
             CayenneAccelerator::from_runtime_config(&CayenneRuntimeConfig {
                 footer_cache_mb: mb,
-                cluster_role: None,
+                ..CayenneRuntimeConfig::default()
             })
             .footer_cache_mb
         };
@@ -8555,8 +8606,8 @@ mod tests {
     /// `register_data_accelerator!` ignores its argument, so registering through it would
     /// build the engine with `new()` and drop the operator's setting while every direct
     /// test stayed green. This goes through the constructor the slice actually holds.
-    #[test]
-    fn the_registered_constructor_forwards_the_runtime_config() {
+    #[tokio::test]
+    async fn the_registered_constructor_forwards_the_runtime_config() {
         use data_accelerator_api::{
             AcceleratorRuntimeConfig, CayenneRuntimeConfig, DATA_ACCELERATOR_REGISTRATIONS,
         };
@@ -8569,6 +8620,7 @@ mod tests {
         let built =
             (registration.constructor)(&AcceleratorRuntimeConfig::Cayenne(CayenneRuntimeConfig {
                 footer_cache_mb: Some(321),
+                spill_compression: datafusion::config::SpillCompression::Zstd,
                 cluster_role: None,
             }))
             .expect("the Cayenne registration accepts Cayenne configuration");
@@ -8577,8 +8629,21 @@ mod tests {
             .downcast_ref::<CayenneAccelerator>()
             .expect("the Cayenne registration builds a CayenneAccelerator");
 
+        let source = TestAccelerationSource::new("orders").with_acceleration(Acceleration {
+            engine: Engine::Cayenne,
+            mode: Mode::File,
+            ..Default::default()
+        });
+        let config = cayenne
+            .table_config("orders", &source, &autotune::WorkloadProfile::default())
+            .await
+            .expect("build the table config used for both base tables and partitions");
         assert_eq!(
-            cayenne.footer_cache_mb(),
+            config.spill_compression,
+            datafusion::config::SpillCompression::Zstd
+        );
+        assert_eq!(
+            config.footer_cache_mb,
             Some(321),
             "the registered constructor must pass the runtime config to the engine"
         );
@@ -9215,8 +9280,8 @@ mod tests {
 
         let executor =
             CayenneAccelerator::from_runtime_config(&data_accelerator_api::CayenneRuntimeConfig {
-                footer_cache_mb: None,
                 cluster_role: Some(runtime_component::ClusterRole::Executor),
+                ..data_accelerator_api::CayenneRuntimeConfig::default()
             });
         executor
             .validate_init(&source)
