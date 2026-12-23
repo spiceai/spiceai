@@ -1428,6 +1428,24 @@ their count, not their bytes, sets the cost of commits and of opening a table.
   holds 64 key deletion vectors (`DELETION_VECTOR_RECLAIM_TRIGGER`) rewrites its
   current snapshot whole, paced, and the compaction's commit drops the vectors
   at or below its cutoff, so the count stays bounded under a steady stream.
+- **A merge when no rewrite can apply them.** A table whose current snapshot
+  holds no rows (every row an `INSERT INTO` writes to a keyed table is in a
+  protected snapshot) has nothing for that rewrite to apply its vectors to.
+  At the same trigger it merges its pure key vectors (no data file, no
+  re-insert sequence) into one merged key file, in one record that removes
+  them and adds it (`merge_key_deletion_vectors`, `replace_key_delete_files`).
+  The merged file holds each key at its highest delete sequence, which is what
+  a reader takes when it merges vectors, so the deletion index and every row's
+  visibility stay the same, and no delete is cleared. The record applies only
+  while every input is still live, checked under the writer's lock, so a
+  removal by an overwrite, a rewrite or a sweep after the merge read its list
+  makes the merge change nothing. A vector that holds a key with a re-insert
+  record (an insert record, or a key of a re-inserting vector) is not merged: a
+  tombstone clear at a sequence between that key's delete and the merged
+  vector's recorded sequence would remove the record and keep the tombstone,
+  and hide the row. A vector that holds more deletes than all the
+  smaller inputs together stays out of the merge, so each delete is rewritten
+  about log2(deletes) times. The record retires the inputs like any removal.
 - **Sealed rows stay inline in the log.** A seal makes the mem-tier's rows
   durable as an inline record. Writing them as a data file instead makes the
   log smaller but the reopen and the commits slower (measured below), and a
