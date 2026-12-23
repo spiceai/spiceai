@@ -125,6 +125,15 @@ steps:
       increases: true
       since: deleted-again
       timeout: 120s
+  # The bake pruned the deletion index, not only committed: 601 tombstones
+  # (keys 1 to 200, 1001 to 1400 and 2999) become at most 402. It prunes at
+  # least every key deleted before the oldest inline row (the re-inserts of 1
+  # to 100), which is keys 1 to 200 except 5, deleted again later.
+  - wait-metric:
+      name: cayenne_deletion_index_len
+      labels: { table: orders }
+      below: 403
+      timeout: 60s
   - spice-exec: 'INSERT INTO orders SELECT CAST(value AS BIGINT) AS "OrderId", concat(''x'', CAST(value AS VARCHAR)) AS "Val" FROM generate_series(1001, 1050)'
   - source-exec:
       src: INSERT INTO orders SELECT g, 'x' || g FROM generate_series(1001, 1050) g;

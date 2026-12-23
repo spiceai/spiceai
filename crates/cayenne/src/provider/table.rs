@@ -4021,6 +4021,12 @@ pub struct CayenneTableProvider {
     /// never read. Consumed on first fire.
     #[cfg(test)]
     test_pre_rewrite_commit_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only seam fired by the tombstone clear after a datalake compaction
+    /// ([`Self::clear_tombstones_no_cold_row_needs`]) once it has chosen its
+    /// cutoff, as late as a mem-tier checkpoint can still publish before the
+    /// clear, so a test can land one there. Consumed on first fire.
+    #[cfg(test)]
+    test_cold_tombstone_clear_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
     /// Test-only seam fired after the open-time sketch of unsketched files
     /// has read them and before it records their statistics, so a test can
     /// land an overwrite in between. Consumed on first fire.
@@ -18197,6 +18203,8 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_cold_tombstone_clear_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
             test_pre_unsketched_persist_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_rewrite_survivors_read_hook: Arc::new(ParkingMutex::new(None)),
@@ -21383,6 +21391,8 @@ impl CayenneTableProvider {
             ),
             #[cfg(test)]
             test_pre_rewrite_commit_hook: Arc::clone(&self.test_pre_rewrite_commit_hook),
+            #[cfg(test)]
+            test_cold_tombstone_clear_hook: Arc::clone(&self.test_cold_tombstone_clear_hook),
             #[cfg(test)]
             test_pre_unsketched_persist_hook: Arc::clone(&self.test_pre_unsketched_persist_hook),
             #[cfg(test)]
@@ -41963,6 +41973,15 @@ impl CayenneTableProvider {
                 return;
             }
         };
+        #[cfg(test)]
+        self.run_test_cold_tombstone_clear_hook().await;
+        // A mem-tier checkpoint or seal adds its vector's span, commits the
+        // vector and publishes its keys to the index all under
+        // `mem_checkpoint_lock`, and with one shard it takes no `write_lock`.
+        // Held from the span read to the prune, so no vector the read did not
+        // see can publish keys this prune would drop. Taken after `write_lock`,
+        // the order every holder of both uses.
+        let _checkpoint_guard = self.mem_checkpoint_lock_for_writer().lock_owned().await;
         // The clear removes a vector by its recorded sequence and the index by
         // each key's, so a cutoff inside a vector's span would keep the vector
         // and drop its low keys from memory. Clearing less, in the catalog and
@@ -47661,6 +47680,16 @@ impl CayenneTableProvider {
     #[cfg(test)]
     async fn run_test_pre_rewrite_commit_hook(&self) {
         let hook = self.test_pre_rewrite_commit_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only cold tombstone clear hook, if one is
+    /// installed. See [`Self::test_cold_tombstone_clear_hook`].
+    #[cfg(test)]
+    async fn run_test_cold_tombstone_clear_hook(&self) {
+        let hook = self.test_cold_tombstone_clear_hook.lock().take();
         if let Some(hook) = hook {
             hook().await;
         }

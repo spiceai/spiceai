@@ -192,6 +192,14 @@ async fn vectors(table: &CayenneTableProvider) -> Vec<(i64, i64)> {
     out
 }
 
+/// The delete sequence the in-memory deletion index holds for each of `ids`.
+fn tombstones(table: &CayenneTableProvider, ids: &[i64]) -> Vec<Option<i64>> {
+    let index = int64_tombstones(table);
+    ids.iter()
+        .map(|id| index.get(*id).map(|tombstone| tombstone.delete_sequence))
+        .collect()
+}
+
 /// Rows the SQL semantics give after the schedule below: key 0 deleted and
 /// inserted again with value 999, key 1 deleted.
 const EXPECTED: [(i64, i64); 9] = [
@@ -262,7 +270,19 @@ async fn bake_between_two_deletes(merge: bool) -> Vec<(i64, i64)> {
             .expect("bake"),
         "precondition: the bake commits"
     );
-    let index_after_bake = table.deletion_index_len();
+    let index_after_bake = tombstones(&table, &[0, 1]);
+    // Without the merge, the bake prunes key 0 (deleted at 4) at its cutoff 5.
+    // With it, the cutoff is lowered below the merged vector's lowest key, so
+    // key 0 stays in memory as long as the vector stays live.
+    assert_eq!(
+        index_after_bake,
+        if merge {
+            vec![Some(4), Some(7)]
+        } else {
+            vec![None, Some(7)]
+        },
+        "merge={merge}: the deletion index after the bake"
+    );
     table.drain_orphan_dv_sweep(1).await;
     let vectors_after_sweep = vectors(&table).await;
     // Without the merge, key 0's own vector (at 4) leaves memory and the catalog
@@ -281,7 +301,7 @@ async fn bake_between_two_deletes(merge: bool) -> Vec<(i64, i64)> {
     let recovered = rows(&reopened).await;
     reopened.quiesce().await;
     eprintln!(
-        "merge={merge}: index after bake {index_after_bake}; vectors after sweep \
+        "merge={merge}: index after bake {index_after_bake:?}; vectors after sweep \
          {vectors_after_sweep:?}; live {live:?}; after restart {recovered:?}"
     );
     assert_eq!(live, EXPECTED, "merge={merge}: live rows");
@@ -305,55 +325,6 @@ async fn a_key_inserted_again_after_a_bake_between_merged_deletes_survives_resta
         EXPECTED,
         "with a merge: rows after restart"
     );
-}
-
-/// Rows after the clear schedule below: key 0 deleted and inserted again with
-/// value 999, key 1 deleted.
-const CLEARED: [(i64, i64); 7] = [
-    (0, 999),
-    (2, 20),
-    (3, 30),
-    (10, 100),
-    (11, 110),
-    (20, 200),
-    (21, 210),
-];
-
-/// Two deletes with no other state between them merge, and a tombstone clear at
-/// a cutoff between the two keys' sequences keeps the re-insert of a key the
-/// merged vector holds: the re-insert commits after the merge, above every
-/// merged sequence.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_clear_between_merged_deletes_keeps_a_later_reinsert() {
-    let location = Location::new();
-    let table = location.create().await;
-    insert(&table, &[(0, 0), (1, 10), (2, 20), (3, 30)]).await;
-    insert(&table, &[(10, 100), (11, 110)]).await;
-    insert(&table, &[(20, 200), (21, 210)]).await;
-    delete(&table, 0).await;
-    delete(&table, 1).await;
-    assert_eq!(vectors(&table).await, [(4, 1), (5, 1)], "precondition");
-    assert_eq!(
-        table.merge_key_deletion_vectors().await.expect("merge"),
-        KeyDeletionVectorMerge::Committed,
-        "two deletes with nothing between them merge"
-    );
-    assert_eq!(vectors(&table).await, [(5, 2)], "one merged vector");
-    insert(&table, &[(0, 999)]).await;
-    // The pair the cold tier's tombstone clear runs, at a cutoff between the
-    // merged keys' sequences.
-    table
-        .catalog
-        .clear_key_tombstones_at_or_below(&table.table_metadata.table_id, 4)
-        .await
-        .expect("clear");
-    table.prune_deletion_index_at_or_below(4);
-    assert_eq!(rows(&table).await, CLEARED, "live rows");
-    table.quiesce().await;
-    drop(table);
-    let reopened = location.reopen().await;
-    assert_eq!(rows(&reopened).await, CLEARED, "rows after restart");
-    reopened.quiesce().await;
 }
 
 /// How a test removes tombstones from a table with a cold tier.
@@ -419,8 +390,8 @@ async fn checkpoint_vector_across_a_cold_cutoff(
     drop(table);
     let table = location.reopen().await;
     assert_eq!(
-        table.deletion_index_len(),
-        2,
+        tombstones(&table, &[50, 51]),
+        [Some(low), Some(high)],
         "precondition: both keys load"
     );
     match removal {
@@ -431,7 +402,7 @@ async fn checkpoint_vector_across_a_cold_cutoff(
         ),
     }
     let vectors_after = vectors(&table).await;
-    let index_after = table.deletion_index_len();
+    let index_after = tombstones(&table, &[50, 51]);
     table.clear_cached_pk_keyset();
     insert(&table, &[(50, 500)]).await;
     let live = rows(&table).await;
@@ -442,12 +413,12 @@ async fn checkpoint_vector_across_a_cold_cutoff(
     reopened.quiesce().await;
     eprintln!(
         "{removal:?}: low {low}, high {high}; vectors after {vectors_after:?}, index after \
-         {index_after}; live {live:?}; after restart {recovered:?}"
+         {index_after:?}; live {live:?}; after restart {recovered:?}"
     );
     assert!(
-        vectors_after.is_empty() || index_after == 2,
-        "{removal:?}: the vector stays ({vectors_after:?}) with {index_after} of its 2 keys \
-         in memory"
+        vectors_after.is_empty() || index_after == [Some(low), Some(high)],
+        "{removal:?}: the vector stays ({vectors_after:?}) with only {index_after:?} of its \
+         keys in memory"
     );
     (live, recovered)
 }
@@ -477,4 +448,81 @@ async fn a_cold_capped_rewrite_inside_a_checkpoint_vector_keeps_a_later_insert()
         "live rows: {live:?}"
     );
     assert_eq!(recovered, live, "rows after restart");
+}
+
+/// A mem-tier checkpoint that publishes while a datalake compaction's tombstone
+/// clear runs must not have its vector split by that clear. Deletes of keys 50
+/// and 51 are still in the mem tier: 50 at a sequence below the newest datalake
+/// file (an apply that reserved its sequence before the promotion's checkpoint
+/// and landed after it), 51 above. The checkpoint writes one vector for both,
+/// recorded at 51's sequence, and lands after the clear chose its cutoff. The
+/// vector must leave the catalog, or both of its keys must stay in memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpoint_during_a_cold_tombstone_clear_keeps_its_vector_whole() {
+    let location = Location::with_cold_tier();
+    let table = location.create().await;
+    insert(&table, &[(0, 0), (1, 10)]).await;
+    let low = table
+        .reserve_sequences_local(1)
+        .await
+        .expect("reserve a sequence");
+    insert(&table, &[(2, 20), (3, 30)]).await;
+    assert!(
+        table.promote_warm_to_cold().await.expect("promotion"),
+        "precondition: the promotion moves the rows to the datalake"
+    );
+    let high = table
+        .reserve_sequences_local(1)
+        .await
+        .expect("reserve a sequence");
+    for (sequence, id) in [(low, 50), (high, 51)] {
+        let mut tombstones = crate::provider::mem_tier::SegmentTombstones::from_int64_keys([id]);
+        tombstones.stamp(sequence);
+        let shard = table.mem_tier.shard(0);
+        let next = shard
+            .load()
+            .append_segment(Arc::new(vec![]), sequence, tombstones, 0, 0, 0);
+        shard.store(Arc::new(next));
+    }
+    let checkpointing = table.clone_for_write();
+    *table.test_cold_tombstone_clear_hook.lock() = Some(Box::new(move || {
+        Box::pin(async move {
+            checkpointing
+                .checkpoint_mem_tier()
+                .await
+                .expect("the checkpoint during the clear");
+        })
+    }));
+    table.clear_tombstones_no_cold_row_needs().await;
+    assert!(
+        table.test_cold_tombstone_clear_hook.lock().is_none(),
+        "precondition: the checkpoint ran inside the clear"
+    );
+    let vectors_after = vectors(&table).await;
+    let index_after = tombstones(&table, &[50, 51]);
+    table.clear_cached_pk_keyset();
+    insert(&table, &[(50, 500)]).await;
+    let live = rows(&table).await;
+    table.quiesce().await;
+    drop(table);
+    let reopened = location.reopen().await;
+    let recovered = rows(&reopened).await;
+    reopened.quiesce().await;
+    eprintln!(
+        "low {low}, high {high}; vectors after {vectors_after:?}, index after {index_after:?}; \
+         live {live:?}; after restart {recovered:?}"
+    );
+    assert_eq!(
+        vectors_after,
+        [(high, 2)],
+        "precondition: the checkpoint wrote one vector for both deletes"
+    );
+    assert_eq!(
+        index_after,
+        [Some(low), Some(high)],
+        "the vector stays, so both of its keys stay in memory"
+    );
+    let expected = vec![(0, 0), (1, 10), (2, 20), (3, 30), (50, 500)];
+    assert_eq!(live, expected, "live rows");
+    assert_eq!(recovered, expected, "rows after restart");
 }

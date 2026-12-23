@@ -1479,7 +1479,13 @@ their count, not their bytes, sets the cost of commits and of opening a table.
     value for the catalog and for the index. Clearing less in both alike is
     sound: the cutoff was chosen so that no tombstone at or below it hides a
     row. A promotion that rewrites the tombstones it keeps replaces every
-    vector, one per sequence, so it splits none.
+    vector, one per sequence, so it splits none. A mem-tier checkpoint or seal
+    adds its vector's span, commits the vector and publishes its keys all
+    under `mem_checkpoint_lock`, and with one shard it takes no `write_lock`.
+    So the clear after a datalake compaction holds `mem_checkpoint_lock`
+    (after `write_lock`, the order every holder of both uses) from its span
+    read to its prune: no vector its read did not see can publish keys the
+    prune would drop.
   - *Merge groups keep the bake from pruning less.* The merge reads, under the
     writer's lock, every sequence a cutoff is taken from (protected snapshot
     tags, each data file's sequence range, each inline entry, insert records,
